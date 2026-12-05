@@ -1,0 +1,453 @@
+/* Live status shimmer and wipe transition for active timeline rows. */
+package com.tajchert.trefoil.ui
+
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+
+/** 常态流光循环周期（毫秒）。 */
+internal const val LIVE_STATUS_SHIMMER_CYCLE_MS = 1_650
+
+/** 状态切换扫光过渡时长（毫秒）：让流光清晰地从左向右划过并带出新状态，避免瞬间跳变。 */
+internal const val LIVE_STATUS_WIPE_DURATION_MS = 680
+
+/** 常态循环中光带实际扫过内容的占比，末尾留出短暂停歇以保持自然呼吸节奏。 */
+private const val SHIMMER_ACTIVE_FRACTION = 0.80f
+
+/** 活跃工作态行快照：包含展示文案、可选矢量图标，以及可选启动中供应商驱动标识（优先展示供应商 Logo）。 */
+@Immutable
+internal data class LiveStatusSnapshot(
+    val label: String,
+    val icon: ImageVector? = null,
+    val providerDriver: String? = null,
+)
+
+/** 状态流光切换状态机：持有当前态、待擦除旧态、分类键与过渡代数。 */
+@Immutable
+internal data class LiveStatusTransitionState(
+    val current: LiveStatusSnapshot,
+    val previous: LiveStatusSnapshot? = null,
+    val transitionKey: Any? = current,
+    val wipeGeneration: Int = 0,
+)
+
+/**
+ * 推进流光状态机：
+ * - [animationsOff] 为 true 时直接切换至新态，不保留 [LiveStatusTransitionState.previous]；
+ * - 若 [nextKey] 与当前 [LiveStatusTransitionState.transitionKey] 一致（例如计时器每秒跳字），
+ *   仅刷新显示文案而不触发整行流光擦除；
+ * - 否则保留旧快照并递增过渡代数以触发扫光过渡。
+ */
+internal fun advanceLiveStatusState(
+    state: LiveStatusTransitionState,
+    next: LiveStatusSnapshot,
+    nextKey: Any? = next,
+    animationsOff: Boolean = false,
+): LiveStatusTransitionState {
+    if (next == state.current && nextKey == state.transitionKey) return state
+    if (animationsOff) {
+        return LiveStatusTransitionState(
+            current = next,
+            previous = null,
+            transitionKey = nextKey,
+            wipeGeneration = state.wipeGeneration,
+        )
+    }
+    if (nextKey == state.transitionKey) {
+        return state.copy(current = next)
+    }
+    return LiveStatusTransitionState(
+        current = next,
+        previous = state.current,
+        transitionKey = nextKey,
+        wipeGeneration = state.wipeGeneration + 1,
+    )
+}
+
+/** 仅当完成的代数仍与当前最新过渡一致时，才清空旧态并恢复常态流光。 */
+internal fun completeLiveStatusWipe(
+    state: LiveStatusTransitionState,
+    finishedGeneration: Int,
+): LiveStatusTransitionState =
+    if (state.wipeGeneration == finishedGeneration && state.previous != null) {
+        state.copy(previous = null)
+    } else {
+        state
+    }
+
+/**
+ * 提取工作态标题的切换类别键：将所有 `"Working for …"` 归为同一类别，
+ * 避免每秒数字递增误触发扫光重切；仅在 `"Working…"` 与 `"Working for …"` 切换时触发擦除。
+ */
+internal fun workingHeaderTransitionKey(label: String): String =
+    if (label.startsWith("Working for ")) "working-for-timer" else label
+
+internal fun shimmerBandWidthPx(contentWidthPx: Float, minBandWidthPx: Float): Float =
+    maxOf(contentWidthPx * 0.42f, minBandWidthPx).coerceAtLeast(1f)
+
+internal fun shimmerSweepCenterX(widthPx: Float, bandWidthPx: Float, progress: Float): Float {
+    val clamped = progress.coerceIn(0f, 1f)
+    val halfBand = bandWidthPx * 0.5f
+    return -halfBand + (widthPx + bandWidthPx) * clamped
+}
+
+internal fun defaultLiveShimmerHighlight(baseColor: Color, colors: TrefoilColors): Color =
+    if (baseColor == colors.muted) (if (colors.isDark) Color.White else colors.text)
+    else lerp(baseColor, Color.White, if (colors.isDark) 0.85f else 0.72f)
+
+private class ShimmerSharedBounds {
+    var widthPx: Float = 0f
+}
+
+/** 纯文本流光组件，支持平滑常态流光与状态变更时的扫光擦除过渡。 */
+@Composable
+internal fun ShimmerWipeText(
+    text: String,
+    modifier: Modifier = Modifier,
+    style: TextStyle = WorkRowText,
+    baseColor: Color = Tf.colors.muted,
+    highlightColor: Color = defaultLiveShimmerHighlight(baseColor, Tf.colors),
+    maxLines: Int = 1,
+    overflow: TextOverflow = TextOverflow.Ellipsis,
+    enabled: Boolean = true,
+    transitionKey: Any? = text,
+) {
+    LiveStatusShimmerRow(
+        snapshot = LiveStatusSnapshot(label = text),
+        modifier = modifier,
+        style = style,
+        baseColor = baseColor,
+        highlightColor = highlightColor,
+        maxLines = maxLines,
+        overflow = overflow,
+        enabled = enabled,
+        transitionKey = transitionKey,
+    )
+}
+
+/**
+ * 图标与文字一体化的状态流光行：
+ * - 常态下以约 2000ms 周期从左向右循环扫过柔和流光；
+ * - 状态切换时以约 460ms 扫光波前左侧绘制新状态、右侧绘制旧状态，并在离屏合成层用 SrcAtop 精准点亮笔画；
+ * - [rememberAnimationsOff] 为 true 或 [enabled] 为 false 时降级为静态渲染，不挂无限动画。
+ */
+@Composable
+internal fun LiveStatusShimmerRow(
+    snapshot: LiveStatusSnapshot,
+    modifier: Modifier = Modifier,
+    style: TextStyle = WorkRowText,
+    baseColor: Color = Tf.colors.muted,
+    highlightColor: Color = defaultLiveShimmerHighlight(baseColor, Tf.colors),
+    iconTint: Color = baseColor,
+    iconSize: Dp = 16.dp,
+    iconSpacing: Dp = 8.dp,
+    maxLines: Int = 1,
+    overflow: TextOverflow = TextOverflow.Ellipsis,
+    enabled: Boolean = true,
+    transitionKey: Any? = snapshot,
+    leading: (@Composable (LiveStatusSnapshot) -> Unit)? = null,
+) {
+    val animationsOff = rememberAnimationsOff()
+    val animate = enabled && !animationsOff
+
+    if (!animate) {
+        LiveStatusRowContent(
+            snapshot = snapshot,
+            modifier = modifier,
+            style = style,
+            baseColor = baseColor,
+            iconTint = iconTint,
+            iconSize = iconSize,
+            iconSpacing = iconSpacing,
+            maxLines = maxLines,
+            overflow = overflow,
+            leading = leading,
+        )
+        return
+    }
+
+    var transitionState by remember {
+        mutableStateOf(
+            LiveStatusTransitionState(
+                current = snapshot,
+                previous = null,
+                transitionKey = transitionKey,
+                wipeGeneration = 0,
+            ),
+        )
+    }
+    val effectiveState = advanceLiveStatusState(
+        state = transitionState,
+        next = snapshot,
+        nextKey = transitionKey,
+        animationsOff = false,
+    )
+    SideEffect {
+        if (effectiveState != transitionState) {
+            transitionState = effectiveState
+        }
+    }
+
+    val wipeAnim = remember { Animatable(1f) }
+    val startedGenerationState = remember { mutableIntStateOf(0) }
+    LaunchedEffect(effectiveState.wipeGeneration) {
+        val gen = effectiveState.wipeGeneration
+        if (gen == 0 || effectiveState.previous == null) {
+            startedGenerationState.intValue = gen
+            wipeAnim.snapTo(1f)
+            return@LaunchedEffect
+        }
+        wipeAnim.snapTo(0f)
+        startedGenerationState.intValue = gen
+        wipeAnim.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = LIVE_STATUS_WIPE_DURATION_MS, easing = LinearEasing),
+        )
+        transitionState = completeLiveStatusWipe(transitionState, gen)
+    }
+
+    val infiniteTransition = rememberInfiniteTransition(label = "live-status-shimmer")
+    val ambientProgressState: State<Float> = infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = LIVE_STATUS_SHIMMER_CYCLE_MS, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "live-status-shimmer-progress",
+    )
+
+    val activePrevious = effectiveState.previous
+    val hasPrevious = activePrevious != null
+    val wipeGeneration = effectiveState.wipeGeneration
+    val sharedBounds = remember { ShimmerSharedBounds() }
+    val brushCache = remember(highlightColor) { ShimmerBrushCache(buildShimmerColorStops(highlightColor)) }
+    val readWipeProgress: () -> Float = {
+        if (hasPrevious && startedGenerationState.intValue != wipeGeneration) 0f else wipeAnim.value
+    }
+
+    Layout(
+        content = {
+            if (activePrevious != null) {
+                // 旧状态仅做视觉过渡残影，屏蔽语义避免重复播报或干扰文本断言
+                Box(
+                    Modifier
+                        .clearAndSetSemantics {}
+                        .drawWithCache {
+                            val minBandWidthPx = 72.dp.toPx()
+                            onDrawWithContent {
+                                val totalW = sharedBounds.widthPx
+                                val band = shimmerBandWidthPx(totalW, minBandWidthPx)
+                                val sweepX = shimmerSweepCenterX(totalW, band, readWipeProgress())
+                                if (sweepX < totalW) {
+                                    clipRect(left = sweepX.coerceIn(0f, size.width)) {
+                                        this@onDrawWithContent.drawContent()
+                                    }
+                                }
+                            }
+                        },
+                ) {
+                    LiveStatusRowContent(
+                        snapshot = activePrevious,
+                        style = style,
+                        baseColor = baseColor,
+                        iconTint = iconTint,
+                        iconSize = iconSize,
+                        iconSpacing = iconSpacing,
+                        maxLines = maxLines,
+                        overflow = overflow,
+                        leading = leading,
+                    )
+                }
+            }
+            Box(
+                Modifier.drawWithCache {
+                    val minBandWidthPx = 72.dp.toPx()
+                    onDrawWithContent {
+                        if (hasPrevious) {
+                            val totalW = sharedBounds.widthPx
+                            val band = shimmerBandWidthPx(totalW, minBandWidthPx)
+                            val sweepX = shimmerSweepCenterX(totalW, band, readWipeProgress())
+                            if (sweepX > 0f) {
+                                clipRect(right = sweepX.coerceIn(0f, size.width)) {
+                                    this@onDrawWithContent.drawContent()
+                                }
+                            }
+                        } else {
+                            drawContent()
+                        }
+                    }
+                },
+            ) {
+                LiveStatusRowContent(
+                    snapshot = effectiveState.current,
+                    style = style,
+                    baseColor = baseColor,
+                    iconTint = iconTint,
+                    iconSize = iconSize,
+                    iconSpacing = iconSpacing,
+                    maxLines = maxLines,
+                    overflow = overflow,
+                    leading = leading,
+                )
+            }
+        },
+        modifier = modifier
+            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+            .drawWithCache {
+                val w = size.width
+                val h = size.height
+                val minBandWidthPx = 72.dp.toPx()
+                val band = shimmerBandWidthPx(w, minBandWidthPx)
+                onDrawWithContent {
+                    drawContent()
+                    val progress = if (hasPrevious) {
+                        readWipeProgress()
+                    } else {
+                        val ambient = ambientProgressState.value
+                        if (ambient >= SHIMMER_ACTIVE_FRACTION) return@onDrawWithContent
+                        (ambient / SHIMMER_ACTIVE_FRACTION).coerceIn(0f, 1f)
+                    }
+                    val brush = brushCache.getOrCreate(w, h, band, progress)
+                    if (brush != null) {
+                        drawRect(brush = brush, blendMode = BlendMode.SrcAtop)
+                    }
+                }
+            },
+    ) { measurables, constraints ->
+        val prevIndex = if (activePrevious != null && measurables.size > 1) 0 else -1
+        val currIndex = if (prevIndex == 0) 1 else 0
+        val currPlaceable = measurables[currIndex].measure(constraints)
+        val prevPlaceable = if (prevIndex >= 0) measurables[prevIndex].measure(constraints) else null
+        val width = maxOf(currPlaceable.width, prevPlaceable?.width ?: 0)
+            .coerceIn(constraints.minWidth, constraints.maxWidth)
+        val height = maxOf(currPlaceable.height, prevPlaceable?.height ?: 0)
+            .coerceIn(constraints.minHeight, constraints.maxHeight)
+        sharedBounds.widthPx = width.toFloat()
+        layout(width, height) {
+            prevPlaceable?.placeRelative(0, (height - prevPlaceable.height) / 2)
+            currPlaceable.placeRelative(0, (height - currPlaceable.height) / 2)
+        }
+    }
+}
+
+@Composable
+private fun LiveStatusRowContent(
+    snapshot: LiveStatusSnapshot,
+    modifier: Modifier = Modifier,
+    style: TextStyle,
+    baseColor: Color,
+    iconTint: Color,
+    iconSize: Dp,
+    iconSpacing: Dp,
+    maxLines: Int,
+    overflow: TextOverflow,
+    leading: (@Composable (LiveStatusSnapshot) -> Unit)?,
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(iconSpacing),
+    ) {
+        if (leading != null) {
+            leading(snapshot)
+        } else if (snapshot.icon != null) {
+            Icon(snapshot.icon, null, Modifier.size(iconSize), tint = iconTint)
+        }
+        Text(
+            text = snapshot.label,
+            style = style,
+            color = baseColor,
+            maxLines = maxLines,
+            overflow = overflow,
+        )
+    }
+}
+
+private fun buildShimmerColorStops(highlightColor: Color): Array<Pair<Float, Color>> {
+    val peakAlpha = highlightColor.alpha
+    return arrayOf(
+        0.00f to highlightColor.copy(alpha = 0f),
+        0.16f to highlightColor.copy(alpha = peakAlpha * 0.22f),
+        0.34f to highlightColor.copy(alpha = peakAlpha * 0.78f),
+        0.50f to highlightColor.copy(alpha = peakAlpha),
+        0.66f to highlightColor.copy(alpha = peakAlpha * 0.78f),
+        0.84f to highlightColor.copy(alpha = peakAlpha * 0.22f),
+        1.00f to highlightColor.copy(alpha = 0f),
+    )
+}
+
+private class ShimmerBrushCache(private val colorStops: Array<Pair<Float, Color>>) {
+    private var lastStartX = Float.NaN
+    private var lastEndX = Float.NaN
+    private var lastEndY = Float.NaN
+    private var lastBrush: Brush? = null
+
+    fun getOrCreate(
+        contentWidthPx: Float,
+        contentHeightPx: Float,
+        bandWidthPx: Float,
+        progress: Float,
+    ): Brush? {
+        if (contentWidthPx <= 0f || bandWidthPx <= 1f) return null
+        val halfBand = bandWidthPx * 0.5f
+        val centerX = shimmerSweepCenterX(contentWidthPx, bandWidthPx, progress)
+        val startX = centerX - halfBand
+        val endX = centerX + halfBand
+        if (endX <= 0f || startX >= contentWidthPx) return null
+        val endY = contentHeightPx * 0.18f
+        val cached = lastBrush
+        if (cached != null && startX == lastStartX && endX == lastEndX && endY == lastEndY) {
+            return cached
+        }
+        return Brush.linearGradient(
+            *colorStops,
+            start = Offset(startX, 0f),
+            end = Offset(endX, endY),
+        ).also {
+            lastStartX = startX
+            lastEndX = endX
+            lastEndY = endY
+            lastBrush = it
+        }
+    }
+}

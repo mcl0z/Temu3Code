@@ -1,0 +1,226 @@
+package com.tajchert.trefoil.ui
+
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.Box
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
+
+/** Material 3 emphasized curves shared by composer collapse/expand and floating pill motions. */
+internal val ComposerEmphasizedDecelerate = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1.0f)
+internal val ComposerEmphasizedAccelerate = CubicBezierEasing(0.3f, 0.0f, 0.8f, 0.15f)
+
+/** Distance the user must scroll upward into history before the composer auto-collapses. */
+internal val COMPOSER_AUTO_HIDE_COLLAPSE_DP = 36.dp
+
+/** Distance the user must scroll downward toward newer messages before the composer auto-expands. */
+internal val COMPOSER_AUTO_HIDE_EXPAND_DP = 28.dp
+
+/** Scroll-driven visibility state for the conversation composer. */
+internal data class ComposerAutoHideState(
+    val collapsed: Boolean = false,
+    val accumulatedDeltaPx: Float = 0f,
+)
+
+/** Entrance animation style for newly appended timeline messages. */
+internal enum class MessageEntranceStyle { UserSend, AssistantReply }
+
+/**
+ * Auto-hiding is only offered when there is scrollable history and no active blocking prompt or queue
+ * that needs the user's immediate attention at the bottom of the screen.
+ */
+internal fun canAutoHideComposer(
+    isDraft: Boolean,
+    hasEntries: Boolean,
+    hasRequests: Boolean,
+    hasQueued: Boolean,
+    waiting: Boolean,
+    readOnly: Boolean,
+    handoffClosesComposer: Boolean,
+): Boolean = !isDraft && hasEntries && !hasRequests && !hasQueued && !waiting && !readOnly && !handoffClosesComposer
+
+/**
+ * Pure state transition driven by vertical scroll deltas from user input:
+ * - Positive [consumedY] means the user dragged down to scroll upward into older history.
+ * - Negative [totalDownwardY] (consumed + overscroll) means the user dragged up to scroll back toward newer messages.
+ */
+internal fun stepComposerAutoHide(
+    state: ComposerAutoHideState,
+    consumedY: Float,
+    totalDownwardY: Float,
+    collapseThresholdPx: Float,
+    expandThresholdPx: Float,
+    canCollapse: Boolean,
+): ComposerAutoHideState {
+    if (!canCollapse) return ComposerAutoHideState(collapsed = false, accumulatedDeltaPx = 0f)
+    val delta = when {
+        consumedY > 0f -> consumedY
+        totalDownwardY < 0f -> totalDownwardY
+        else -> return state
+    }
+    val accumulated = if ((state.accumulatedDeltaPx > 0f) == (delta > 0f)) state.accumulatedDeltaPx + delta else delta
+    return when {
+        !state.collapsed && accumulated >= collapseThresholdPx -> ComposerAutoHideState(collapsed = true, accumulatedDeltaPx = 0f)
+        state.collapsed && accumulated <= -expandThresholdPx -> ComposerAutoHideState(collapsed = false, accumulatedDeltaPx = 0f)
+        else -> state.copy(accumulatedDeltaPx = accumulated)
+    }
+}
+
+/**
+ * Observes user scroll gestures on the conversation list without consuming any scroll offset.
+ * Programmatic scrolls (pagination anchor restores, auto-follow, keyboard resizes) are ignored.
+ */
+internal class ComposerAutoHideConnection(
+    private val collapseThresholdPx: Float,
+    private val expandThresholdPx: Float,
+    private val canCollapse: () -> Boolean,
+    private val getState: () -> ComposerAutoHideState,
+    private val onStateChange: (ComposerAutoHideState) -> Unit,
+) : NestedScrollConnection {
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+        if (source != NestedScrollSource.UserInput) return Offset.Zero
+        val current = getState()
+        val next = stepComposerAutoHide(
+            state = current,
+            consumedY = consumed.y,
+            totalDownwardY = consumed.y + available.y,
+            collapseThresholdPx = collapseThresholdPx,
+            expandThresholdPx = expandThresholdPx,
+            canCollapse = canCollapse(),
+        )
+        if (next != current) onStateChange(next)
+        return Offset.Zero
+    }
+}
+
+/**
+ * Returns keys and entrance styles for newly appended messages near the tail of [entries].
+ * Initial thread loads and prepended earlier history are excluded.
+ */
+internal fun newlyAppendedMessageStyles(
+    previousKeys: Set<String>,
+    entries: List<ConversationEntry>,
+    hadInitialSnapshot: Boolean,
+    expectingSend: Boolean,
+): Map<String, MessageEntranceStyle> {
+    if (!hadInitialSnapshot && !expectingSend) return emptyMap()
+    if (entries.isEmpty()) return emptyMap()
+    val tailStart = (entries.size - 2).coerceAtLeast(0)
+    return buildMap {
+        for (i in tailStart until entries.size) {
+            val entry = entries[i]
+            if (entry is ConversationEntry.Message && entry.key !in previousKeys) {
+                when (entry.message.role) {
+                    "user" -> put(entry.key, MessageEntranceStyle.UserSend)
+                    "assistant" -> if (hadInitialSnapshot) put(entry.key, MessageEntranceStyle.AssistantReply)
+                }
+            }
+        }
+    }
+}
+
+/** Convenience helper returning newly appended user-message keys. */
+internal fun newlySentUserMessageKeys(
+    previousKeys: Set<String>,
+    entries: List<ConversationEntry>,
+    hadInitialSnapshot: Boolean,
+    expectingSend: Boolean,
+): Set<String> = newlyAppendedMessageStyles(previousKeys, entries, hadInitialSnapshot, expectingSend)
+    .filterValues { it == MessageEntranceStyle.UserSend }
+    .keys
+
+private val USER_SEND_OFFSET_Y_DP = 36.dp
+private val USER_SEND_OFFSET_X_DP = 12.dp
+private const val USER_SEND_START_SCALE = 0.86f
+private const val USER_SEND_FADE_MS = 160
+private val ASSISTANT_REPLY_OFFSET_Y_DP = 12.dp
+private const val ASSISTANT_REPLY_DURATION_MS = 220
+
+/**
+ * GPU-layer entrance for freshly appended timeline messages:
+ * - [MessageEntranceStyle.UserSend]: lively spring toss from the bottom-right composer corner.
+ * - [MessageEntranceStyle.AssistantReply]: calm lift and fade-in as the assistant begins replying.
+ */
+@Composable
+internal fun SentMessageReveal(
+    style: MessageEntranceStyle?,
+    reducedMotion: Boolean,
+    content: @Composable () -> Unit,
+) {
+    if (style == null || reducedMotion) {
+        content()
+        return
+    }
+    val density = LocalDensity.current
+    val userOffsetY = with(density) { USER_SEND_OFFSET_Y_DP.toPx() }
+    val userOffsetX = with(density) { USER_SEND_OFFSET_X_DP.toPx() }
+    val replyOffsetY = with(density) { ASSISTANT_REPLY_OFFSET_Y_DP.toPx() }
+    val progress = remember { Animatable(0f) }
+    val alpha = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        when (style) {
+            MessageEntranceStyle.UserSend -> {
+                launch {
+                    progress.animateTo(
+                        targetValue = 1f,
+                        animationSpec = spring(dampingRatio = 0.74f, stiffness = 420f),
+                    )
+                }
+                launch {
+                    alpha.animateTo(
+                        targetValue = 1f,
+                        animationSpec = tween(USER_SEND_FADE_MS, easing = ComposerEmphasizedDecelerate),
+                    )
+                }
+            }
+            MessageEntranceStyle.AssistantReply -> {
+                launch {
+                    progress.animateTo(
+                        targetValue = 1f,
+                        animationSpec = tween(ASSISTANT_REPLY_DURATION_MS, easing = ComposerEmphasizedDecelerate),
+                    )
+                }
+                launch {
+                    alpha.animateTo(
+                        targetValue = 1f,
+                        animationSpec = tween(ASSISTANT_REPLY_DURATION_MS, easing = ComposerEmphasizedDecelerate),
+                    )
+                }
+            }
+        }
+    }
+    Box(
+        Modifier.graphicsLayer {
+            val p = progress.value
+            when (style) {
+                MessageEntranceStyle.UserSend -> {
+                    translationY = (1f - p) * userOffsetY
+                    translationX = (1f - p) * userOffsetX
+                    val s = USER_SEND_START_SCALE + (1f - USER_SEND_START_SCALE) * p
+                    scaleX = s
+                    scaleY = s
+                    transformOrigin = TransformOrigin(0.95f, 1f)
+                }
+                MessageEntranceStyle.AssistantReply -> {
+                    translationY = (1f - p) * replyOffsetY
+                }
+            }
+            this.alpha = alpha.value
+        }
+    ) {
+        content()
+    }
+}

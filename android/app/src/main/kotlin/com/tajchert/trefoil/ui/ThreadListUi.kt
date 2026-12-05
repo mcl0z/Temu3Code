@@ -1,0 +1,573 @@
+/* Presentation adapted from T3 Code mobile threadListV2 (MIT).
+ * Copyright (c) 2026 T3 Tools Inc. See licenses/T3-Code-MIT.txt.
+ */
+package com.tajchert.trefoil.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.unit.dp
+import com.tajchert.trefoil.ui.shell.RegisterShortcut
+import com.tajchert.trefoil.ui.shell.ShortcutId
+import com.tajchert.trefoil.ui.adaptive.LocalCompactHeight
+import com.tajchert.trefoil.ui.adaptive.ThreadListChrome
+import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.core.session.ComposerDraft
+import com.tajchert.trefoil.core.session.ComposerDraftKey
+import com.tajchert.trefoil.core.session.hasContent
+import com.tajchert.trefoil.core.session.isIndefiniteSnooze
+import java.time.Instant
+import java.util.Locale
+import kotlinx.coroutines.delay
+import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
+import kotlinx.coroutines.isActive
+import kotlin.coroutines.coroutineContext
+
+internal data class ThreadShelf(val title: String, val threads: List<ThreadSummary>)
+internal data class ThreadIndicator(val label: String, val kind: String)
+
+/** Indicator kinds [threadConnectionIndicator] produces. */
+internal val ThreadConnectionKinds = setOf("connecting", "reconnecting", "offline")
+
+/**
+ * T3 `resolveThreadConnectionStatus`: a thread the agent is still running (or idle on background work holding its
+ * completion) shows the environment's connection instead, since its status can no longer be trusted. Null when the
+ * connection is live or the thread is not active.
+ */
+internal fun threadConnectionIndicator(thread: ThreadSummary, connection: ConnectionStatus): ThreadIndicator? {
+    val held = thread.completionHeldBackgroundWork && thread.status != "failed"
+    val status = (thread.activityRunStatus ?: thread.status).lowercase(Locale.ROOT)
+    if (!held && status !in setOf("preparing", "queued", "starting", "running", "waiting")) return null
+    return when (connection) {
+        ConnectionStatus.Connected -> null
+        ConnectionStatus.Connecting -> ThreadIndicator(l10n("Connecting", "连接中"), "connecting")
+        ConnectionStatus.Reconnecting -> ThreadIndicator(l10n("Reconnecting", "重连中"), "reconnecting")
+        ConnectionStatus.Disconnected, ConnectionStatus.Error -> ThreadIndicator(l10n("Offline", "离线"), "offline")
+    }
+}
+
+/** [connection] defaults to live, which leaves the indicator on the thread's own status. */
+internal fun threadIndicator(thread: ThreadSummary, connection: ConnectionStatus = ConnectionStatus.Connected): ThreadIndicator {
+    val requests = listOfNotNull(thread.pendingRequestKind, thread.pendingChildRequestKind).map { it.lowercase(Locale.ROOT) }
+    val status = (if (thread.completionHeldBackgroundWork && thread.status != "failed") "idle" else thread.activityRunStatus ?: thread.status).lowercase(Locale.ROOT)
+    val offline = threadConnectionIndicator(thread, connection)
+    return when {
+        requests.any { it.contains("approval") } || status.contains("approval") -> ThreadIndicator(l10n("Needs approval", "需要批准"), "attention")
+        requests.any { it.contains("input") } || status in setOf("waiting_for_input", "awaiting_input") -> ThreadIndicator(l10n("Needs input", "需要输入"), "input")
+        requests.isNotEmpty() -> ThreadIndicator(l10n("Needs attention", "需要处理"), "attention")
+        offline != null -> offline
+        thread.blockedOnThreadWait == true -> ThreadIndicator(l10n("Waiting", "等待中"), "waiting")
+        status in setOf("preparing", "queued", "starting", "running", "waiting", "working", "streaming") -> ThreadIndicator(if (status == "queued") l10n("Queued", "排队中") else l10n("Working", "处理中"), "working")
+        status in setOf("failed", "error", "interrupted") -> ThreadIndicator(if (status == "interrupted") l10n("Interrupted", "已中断") else l10n("Failed", "失败"), "error")
+        status == "idle" -> ThreadIndicator(l10n("Waiting", "等待中"), "waiting")
+        else -> ThreadIndicator(l10n("Ready", "就绪"), "ready")
+    }
+}
+private fun timestamp(value: String?): Long = runCatching { Instant.parse(value).toEpochMilli() }.getOrDefault(0)
+internal fun relativeThreadTime(value: String?, now: Long = System.currentTimeMillis()): String {
+    val time = timestamp(value)
+    if (time == 0L) return ""
+    val minutes = ((now - time).coerceAtLeast(0) / 60_000)
+    return when {
+        minutes < 1 -> l10n("now", "刚刚")
+        minutes < 60 -> l10n("${minutes}m", "${minutes}分钟前")
+        minutes < 1440 -> l10n("${minutes / 60}h", "${minutes / 60}小时前")
+        minutes < 10080 -> l10n("${minutes / 1440}d", "${minutes / 1440}天前")
+        else -> l10n("${minutes / 10080}w", "${minutes / 10080}周前")
+    }
+}
+/**
+ * T3 hides child conversations before searching, counting or partitioning its lists, and the copy a moved thread left in
+ * [environmentId] once its continuation is listed too (T3 `movedThreadCopyKeys`).
+ */
+internal fun threadListRows(threads: List<ThreadSummary>, environmentId: String? = null): List<ThreadSummary> {
+    val active = threads.filter { !it.archived && it.archivedAt == null && it.deletedAt == null }
+    val byId = active.associateBy { it.id }
+    val requests = mutableMapOf<String, String>()
+    fun flag(id: String, kind: String) { if (requests[id] != "approval") requests[id] = kind }
+    active.forEach { child ->
+        val kind = child.pendingRequestKind?.takeIf { it != "auth_refresh" } ?: return@forEach
+        val parentId = child.parentThreadId ?: return@forEach
+        val request = if (kind == "user_input") "user_input" else "approval"
+        if (child.sideChat) { flag(parentId, request); return@forEach }
+        if (child.relationshipToParent != "subagent" || child.creationSource == "provider" || request == "user_input") return@forEach
+        val live = if (child.activityRunStatusPresent) child.activityRunStatus != null
+            else child.status in setOf("preparing", "starting", "running", "waiting")
+        if (!live) return@forEach
+        var parent: String? = parentId
+        val seen = mutableSetOf(child.id)
+        while (parent != null && seen.add(parent)) {
+            flag(parent, request)
+            val row = byId[parent]
+            parent = if (row?.relationshipToParent == "subagent" || row?.sideChat == true) row.parentThreadId else null
+        }
+    }
+    val movedCopies = movedThreadCopyIds(threads, environmentId)
+    return threads.filter { it.deletedAt == null && it.relationshipToParent != "subagent" && !it.sideChat && it.id !in movedCopies }.map {
+        val request = requests[it.id] ?: it.pendingChildRequestKind
+        if (request == it.pendingChildRequestKind) it else it.copy(pendingChildRequestKind = request)
+    }
+}
+
+private fun parsedTimestamp(value: String?): Long? = runCatching { Instant.parse(value).toEpochMilli() }.getOrNull()
+private fun threadIsSnoozed(
+    thread: ThreadSummary,
+    now: Long,
+    parse: (String?) -> Long? = ::parsedTimestamp,
+): Boolean {
+    if ((parse(thread.snoozedUntil) ?: return false) <= now) return false
+    val request = thread.pendingRequestKind
+    if (request != null && request != "user_input") return false
+    if (request == "user_input") {
+        val question = parse(thread.pendingRequestCreatedAt)
+        val snoozed = parse(thread.snoozedAt)
+        if (question == null || snoozed == null || question > snoozed) return false
+    }
+    if (thread.pendingChildRequestKind != null || thread.pendingGuestMessageCount > 0) return false
+    val runtimeStatus = if (thread.completionHeldBackgroundWork && thread.status != "failed") "idle" else thread.activityRunStatus ?: thread.status
+    if (runtimeStatus in setOf("failed", "error")) {
+        val failed = if (thread.latestRunId != null && thread.status == "failed") parse(thread.latestRunCompletedAt) else parse(thread.updatedAt)
+        val snoozed = parse(thread.snoozedAt)
+        if (snoozed == null || failed != null && failed > snoozed) return false
+    }
+    return true
+}
+
+internal fun threadIsWorking(thread: ThreadSummary): Boolean {
+    if (thread.pendingRequestKind != null && thread.pendingRequestKind != "auth_refresh" || thread.pendingChildRequestKind != null) return false
+    val status = if (thread.completionHeldBackgroundWork && thread.status != "failed") "idle" else thread.activityRunStatus ?: thread.status
+    val active = status in setOf("preparing", "queued", "starting", "running", "waiting", "working", "streaming")
+    val idle = status == "idle" && (thread.latestRunId != null || thread.activeProviderThreadId != null || thread.completionHeldBackgroundWork)
+    if (!active && !idle) return false
+    val terminalRun = thread.latestRunId != null && thread.status !in setOf("preparing", "queued", "starting", "running", "waiting") && thread.activeRunId != thread.latestRunId
+    return !(thread.interactionMode == "plan" && thread.hasActionableProposedPlan && terminalRun)
+}
+
+internal fun threadShelves(threads: List<ThreadSummary>, now: Long = System.currentTimeMillis()): List<ThreadShelf> {
+    val parsedCache = HashMap<String, Long?>()
+    fun parseCached(value: String?): Long? {
+        if (value == null) return null
+        return parsedCache.getOrPut(value) { parsedTimestamp(value) }
+    }
+    fun tsCached(value: String?): Long = parseCached(value) ?: 0L
+
+    val groups = threadListRows(threads).groupBy {
+        when {
+            it.archived || it.archivedAt != null -> "Archived"
+            threadIsSnoozed(it, now, ::parseCached) -> "Snoozed"
+            it.settledOverride == "settled" -> "Settled"
+            it.pinnedAt != null -> "Pinned"
+            threadIsWorking(it) -> "Working"
+            else -> "Threads"
+        }
+    }
+    return listOf("Pinned", "Threads", "Working", "Snoozed", "Settled", "Archived").mapNotNull { title ->
+        val rows = groups[title] ?: return@mapNotNull null
+        val sorted = if (title == "Pinned") {
+            rows.map { it to tsCached(it.createdAt) }
+                .sortedWith(
+                    compareBy<Pair<ThreadSummary, Long>> { it.first.pinOrderKey == null }
+                        .thenBy { it.first.pinOrderKey.orEmpty() }
+                        .thenByDescending { it.second }
+                        .thenBy { it.first.id },
+                )
+                .map { it.first }
+        } else {
+            rows.map { row ->
+                val sortKey = when (title) {
+                    "Working" -> maxOf(
+                        tsCached(if (row.latestUserAuthoredMessageAtPresent || row.latestUserAuthoredMessageAt != null) row.latestUserAuthoredMessageAt else row.latestRunRequestedAt),
+                        tsCached(row.createdAt),
+                    )
+                    "Settled" -> parseCached(row.settledAt)
+                        ?: listOfNotNull(
+                            parseCached(row.latestUserMessageAt),
+                            parseCached(row.latestRunRequestedAt),
+                            parseCached(row.latestRunStartedAt),
+                            parseCached(row.latestRunCompletedAt),
+                        ).maxOrNull()
+                        ?: tsCached(row.updatedAt)
+                    "Snoozed" -> -tsCached(row.snoozedUntil)
+                    "Threads" -> maxOf(
+                        tsCached(row.createdAt),
+                        tsCached(row.unsettledAt),
+                        tsCached(row.latestRunRequestedAt),
+                        tsCached(row.latestRunCompletedAt),
+                    )
+                    else -> tsCached(row.updatedAt)
+                }
+                row to sortKey
+            }.sortedWith(
+                compareByDescending<Pair<ThreadSummary, Long>> { it.second }
+                    .thenBy { it.first.id },
+            ).map { it.first }
+        }
+        ThreadShelf(title, sorted)
+    }
+}
+
+
+/** Chip filters on the thread list. */
+internal enum class ThreadFilter { All, NeedsYou, Working }
+
+/** A presentation group of the list. [folded] groups render as a single expandable row (Settled, Archived). */
+internal data class ThreadSection(val title: String, val threads: List<ThreadSummary>, val folded: Boolean = false)
+
+internal fun threadNeedsYou(thread: ThreadSummary): Boolean = threadIndicator(thread).kind in setOf("attention", "input")
+
+/**
+ * Maps T3's shelves onto the design's grouping without changing membership rules: open threads that need a
+ * reply are pulled up into "Needs you"; the inbox shelf ("Threads") is presented as "Recent"; Settled and
+ * Archived fold into expandable rows. Settled and snoozed threads are never pulled up.
+ */
+internal fun threadSections(shelves: List<ThreadShelf>, filter: ThreadFilter = ThreadFilter.All): List<ThreadSection> {
+    val shelf = shelves.associate { it.title to it.threads }
+    val pinned = shelf["Pinned"].orEmpty()
+    val working = shelf["Working"].orEmpty()
+    val inbox = shelf["Threads"].orEmpty()
+    val needs = (pinned + inbox + working).filter(::threadNeedsYou)
+    val needIds = needs.mapTo(HashSet()) { it.id }
+    fun open(rows: List<ThreadSummary>) = rows.filter { it.id !in needIds }
+    val sections = when (filter) {
+        ThreadFilter.NeedsYou -> listOf(ThreadSection("Needs you", needs))
+        ThreadFilter.Working -> listOf(ThreadSection("Working", open(pinned).filter(::threadIsWorking) + open(working)))
+        ThreadFilter.All -> listOf(
+            ThreadSection("Needs you", needs), ThreadSection("Pinned", open(pinned)), ThreadSection("Working", open(working)),
+            ThreadSection("Recent", open(inbox)), ThreadSection("Snoozed", shelf["Snoozed"].orEmpty()),
+            ThreadSection("Settled", shelf["Settled"].orEmpty(), folded = true), ThreadSection("Archived", shelf["Archived"].orEmpty(), folded = true))
+    }
+    return sections.filter { it.threads.isNotEmpty() }
+}
+
+internal fun threadFilterCounts(shelves: List<ThreadShelf>): Map<ThreadFilter, Int> = mapOf(
+    ThreadFilter.All to shelves.filter { it.title != "Archived" }.sumOf { it.threads.size },
+    ThreadFilter.NeedsYou to threadSections(shelves, ThreadFilter.NeedsYou).sumOf { it.threads.size },
+    ThreadFilter.Working to threadSections(shelves, ThreadFilter.Working).sumOf { it.threads.size },
+)
+
+private val defaultExpanded = listOf("Drafts", "Needs you", "Pinned", "Working", "Recent")
+
+/**
+ * Unsent new-thread prompts to list for [environmentId], newest first: only drafts with text whose project is in [projects]
+ * (a draft of a missing project stays stored but hidden), narrowed by the project filter and the search query.
+ */
+internal fun threadDraftRows(drafts: Map<ComposerDraftKey, ComposerDraft>, environmentId: String?, projects: Map<String, Project>, projectId: String?, query: String = ""): List<Pair<ComposerDraft, Project>> =
+    drafts.values.mapNotNull { draft ->
+        val key = draft.key as? ComposerDraftKey.NewThread ?: return@mapNotNull null
+        if (key.environmentId != environmentId || !draft.hasContent() || (projectId != null && key.projectId != projectId)) return@mapNotNull null
+        val project = projects[key.projectId] ?: return@mapNotNull null
+        if (query.isNotBlank() && !draft.text.contains(query.trim(), ignoreCase = true) && !project.title.contains(query.trim(), ignoreCase = true)) return@mapNotNull null
+        draft to project
+    }.sortedByDescending { it.first.updatedAtMillis }
+
+/**
+ * The machine has no shell snapshot yet ([ClientState.shellLoaded]) while a connection is being made or is live: the
+ * list shows placeholder rows, never "no threads", until the first snapshot arrives.
+ */
+internal fun threadListLoading(state: ClientState): Boolean = !state.hasShellRows() &&
+    state.connection in setOf(ConnectionStatus.Connecting, ConnectionStatus.Reconnecting, ConnectionStatus.Connected)
+
+/**
+ * Rows on screen are not live yet: kept from an earlier connection or restored from the on-device cache while the
+ * connection is made, or resuming before its `synchronized` marker. The list shows them under the progress bar.
+ */
+internal fun threadListUpdating(state: ClientState): Boolean = state.shellLoaded && !state.shellLive && state.threads.isNotEmpty() &&
+    state.connection in setOf(ConnectionStatus.Connecting, ConnectionStatus.Reconnecting, ConnectionStatus.Connected)
+
+/** "No threads" is a fact only about a loaded shell; while it is loading or never loaded the list stays blank. */
+internal fun threadListShowsEmpty(state: ClientState): Boolean = state.hasShellRows() && !state.busy
+
+/** Rows on screen came from a snapshot, also when a client does not report [ClientState.shellLoaded]. */
+private fun ClientState.hasShellRows() = shellLoaded || threads.isNotEmpty()
+
+/**
+ * Threads list: header (machine pill or machine title on the rail layout), inline search, filter chips,
+ * grouped rows and the New action. [selectedId] highlights a row only where the detail pane is visible.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ThreadList(
+    state: ClientState, select: (String) -> Unit, create: () -> Unit,
+    onAction: (ThreadTarget, ThreadAction, String?) -> Unit = { _, _, _ -> },
+    selectedId: String? = null,
+    shell: ShellActions? = null,
+    banner: @Composable () -> Unit = {},
+    isRefreshing: Boolean = false,
+    onRefresh: () -> Unit = {},
+    composerDrafts: ComposerDraftUi = ComposerDraftUi(),
+    onOpenDraft: (String) -> Unit = {},
+    onDiscardDraft: (ComposerDraft) -> Unit = {},
+    chrome: ThreadListChrome = ThreadListChrome(),
+) {
+    var query by rememberSaveable(state.environment?.id) { mutableStateOf("") }
+    var searching by rememberSaveable(state.environment?.id) { mutableStateOf(false) }
+    // Ctrl+K / Ctrl+F: the Search button's state change, then the query field takes focus (an open field is just focused, not closed).
+    val searchFocus = remember { FocusRequester() }
+    RegisterShortcut(ShortcutId.SearchThreads) {
+        if (searching || query.isNotEmpty()) runCatching { searchFocus.requestFocus() } else searching = true
+    }
+    var projectId by rememberSaveable(state.environment?.id) { mutableStateOf<String?>(null) }
+    var filter by rememberSaveable(state.environment?.id) { mutableStateOf(ThreadFilter.All) }
+    val projects = remember(state.projects) { state.projects.associateBy { it.id } }
+    LaunchedEffect(projects, projectId) { if (projectId != null && projectId !in projects) projectId = null }
+    val listed = remember(state.threads, state.environment?.id) { threadListRows(state.threads, state.environment?.id) }
+    val inProject = remember(listed, projectId) { listed.filter { projectId == null || it.projectId == projectId } }
+    val filtered = remember(query, inProject, projects) {
+        inProject.filter { thread -> query.isBlank() || listOf(thread.title, thread.latestMessage, projects[thread.projectId]?.title.orEmpty(), thread.branch.orEmpty()).any { it.contains(query.trim(), ignoreCase = true) } }
+    }
+    var expanded by rememberSaveable(state.environment?.id) { mutableStateOf(defaultExpanded) }
+    val fixedClock = LocalFixedClock.current
+    var snoozeTick by remember { mutableIntStateOf(0) }
+    val snoozeDeadlines = remember(filtered) {
+        filtered.mapNotNull { thread ->
+            thread.snoozedUntil?.takeUnless(::isIndefiniteSnooze)?.let(::validThreadInstant)
+        }.sorted()
+    }
+    var lastSnoozeCheckedAt by remember(filtered, fixedClock) {
+        mutableLongStateOf(fixedClock ?: System.currentTimeMillis())
+    }
+    PlatformForegroundEffect(snoozeDeadlines, fixedClock) {
+        if (fixedClock != null || snoozeDeadlines.isEmpty()) return@PlatformForegroundEffect
+        while (coroutineContext.isActive) {
+            val current = System.currentTimeMillis()
+            if (snoozeDeadlines.any { it in (lastSnoozeCheckedAt + 1)..current }) {
+                lastSnoozeCheckedAt = current
+                snoozeTick++
+            }
+            val nextDeadline = snoozeDeadlines.firstOrNull { it > current } ?: break
+            delay((nextDeadline - current).coerceAtLeast(1L))
+            val wokeAt = System.currentTimeMillis()
+            lastSnoozeCheckedAt = wokeAt
+            snoozeTick++
+        }
+    }
+    val shelves = remember(filtered, fixedClock, snoozeTick) {
+        threadShelves(filtered, fixedClock ?: System.currentTimeMillis())
+    }
+    val sections = remember(shelves, filter) { threadSections(shelves, filter) }
+    // Drafts belong to "All": the Needs you and Working chips are about threads.
+    // Keyed on the new-thread drafts only (equal maps): typing a reply does not rebuild the shelf.
+    val newThreadDrafts = remember(composerDrafts.drafts) { composerDrafts.drafts.filterKeys { it is ComposerDraftKey.NewThread } }
+    val draftRows = remember(newThreadDrafts, state.environment?.id, projects, projectId, query, filter) {
+        if (filter == ThreadFilter.All) threadDraftRows(newThreadDrafts, state.environment?.id, projects, projectId, query) else emptyList()
+    }
+    val counts = remember(shelves) { threadFilterCounts(shelves) }
+    // Creating a thread depends on the shell; users can choose any working directory even before any project exists.
+    val canCreate = state.canLaunchThreads && state.models.isNotEmpty()
+    val c = Tf.colors
+    // A rail beside the list already has the New action, so the list shows neither a FAB nor a button.
+    val railBeside = chrome.railPresent
+    Column(Modifier.fillMaxSize().background(c.bg)) {
+        ThreadListHeader(state, shell, onSearch = { if (searching || query.isNotEmpty()) { searching = false; query = "" } else searching = true },
+            chrome = chrome, compactHeight = LocalCompactHeight.current)
+        banner()
+        if (searching || query.isNotEmpty()) Box(Modifier.focusRequester(searchFocus).focusGroup()) { ThreadSearchField(query, { query = it }) { query = ""; searching = false } }
+        ThreadFilterChips(filter, counts, state.projects, projects[projectId], { filter = it }, { projectId = it },
+            tabletChrome = chrome != ThreadListChrome())
+        val loading = threadListLoading(state)
+        if ((state.busy || loading) && state.threads.isEmpty() || threadListUpdating(state)) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp).height(2.dp), color = c.accent, trackColor = c.s2)
+        PullToRefreshBox(isRefreshing, onRefresh, Modifier.weight(1f).fillMaxWidth()) {
+            val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottomInset + if (railBeside) 24.dp else 96.dp)) {
+                if (sections.isEmpty() && draftRows.isEmpty()) {
+                    if (loading) item(key = "loading") { ThreadListLoading() }
+                    else if (threadListShowsEmpty(state)) item(key = "empty") {
+                        ThreadListEmpty(searching = query.isNotBlank() || filter != ThreadFilter.All || projectId != null)
+                    }
+                }
+                if (draftRows.isNotEmpty()) {
+                    val draftsOpen = query.isNotBlank() || "Drafts" in expanded
+                    item(key = "shelf:Drafts", contentType = "shelf") {
+                        ShelfLabel("Drafts", draftRows.size, draftsOpen, dot = null) { expanded = if ("Drafts" in expanded) expanded - "Drafts" else expanded + "Drafts" }
+                    }
+                    if (draftsOpen) items(draftRows, key = { (draft, _) -> "draft:${(draft.key as ComposerDraftKey.NewThread).projectId}" }, contentType = { "draft" }) { (draft, project) ->
+                        DraftRowItem(draft, project, { onOpenDraft(project.id) }, tabletChrome = chrome != ThreadListChrome()) { onDiscardDraft(draft) }
+                    }
+                }
+                sections.forEach { section ->
+                    val open = query.isNotBlank() || filter != ThreadFilter.All || section.title in expanded
+                    val toggle = { expanded = if (section.title in expanded) expanded - section.title else expanded + section.title }
+                    item(key = "shelf:${section.title}", contentType = "shelf") {
+                        if (section.folded) FoldedShelfRow(section.title, section.threads.size, open, toggle)
+                        else ShelfLabel(section.title, section.threads.size, open, dot = if (section.title == "Needs you") c.amber else null, toggle = toggle)
+                    }
+                    if (open) items(section.threads, key = { "thread:${section.title}:${it.id}" }, contentType = { "thread" }) { thread ->
+                        ThreadRowItem(state, thread, projects[thread.projectId], selected = thread.id == selectedId, onAction = onAction,
+                            replyDraft = composerDrafts.drafts[ComposerDraftKey.Reply(state.environment?.id.orEmpty(), thread.id)]?.takeIf { it.hasContent() },
+                            tabletChrome = chrome != ThreadListChrome()) { select(thread.id) }
+                    }
+                }
+            }
+            // The FAB sits at the end; the pill leaves room for it and for the system bars.
+            HostPressureHostItem(state, select, Modifier.align(Alignment.BottomStart).navigationBarsPadding()
+                .padding(start = 16.dp, end = if (railBeside) 16.dp else 88.dp, bottom = 16.dp).avoidSnackbar())
+            if (!railBeside) NewThreadFab(canCreate, create, Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 16.dp, bottom = 16.dp).avoidSnackbar())
+        }
+    }
+}
+
+private fun nextWorkDurationDelay(now: Long, anchorMillis: Long): Long {
+    val elapsed = (now - anchorMillis).coerceAtLeast(0L)
+    return if (elapsed < 60_000L) 1_000L - (elapsed % 1_000L) else 60_000L - (elapsed % 60_000L)
+}
+
+private fun nextRelativeTimeDelay(now: Long, anchorMillis: Long): Long {
+    val elapsed = (now - anchorMillis).coerceAtLeast(0L)
+    return when {
+        elapsed < 60_000L -> 60_000L - elapsed
+        elapsed < 3_600_000L -> 60_000L - (elapsed % 60_000L)
+        elapsed < 86_400_000L -> 3_600_000L - (elapsed % 3_600_000L)
+        elapsed < 604_800_000L -> 86_400_000L - (elapsed % 86_400_000L)
+        else -> 604_800_000L - (elapsed % 604_800_000L)
+    }
+}
+
+private fun nextSnoozeBadgeDelay(now: Long, snoozeWakeMillis: Long): Long? {
+    val remaining = snoozeWakeMillis - now
+    if (remaining <= 0L) return null
+    val step = when {
+        remaining < 3_600_000L -> 60_000L
+        remaining < 86_400_000L -> 3_600_000L
+        else -> 86_400_000L
+    }
+    val mod = remaining % step
+    return if (mod == 0L) step else mod
+}
+
+private fun nextThreadRowClockDelay(
+    now: Long,
+    indicatorKind: String,
+    statusAnchorMillis: Long?,
+    rowTimeAnchorMillis: Long?,
+    snoozeWakeMillis: Long?,
+): Long? {
+    var best: Long? = null
+    fun consider(candidate: Long?) {
+        if (candidate == null) return
+        val clamped = candidate.coerceAtLeast(1L)
+        best = if (best == null) clamped else minOf(best!!, clamped)
+    }
+    if (statusAnchorMillis != null && (indicatorKind == "working" || indicatorKind == "waiting")) {
+        consider(nextWorkDurationDelay(now, statusAnchorMillis))
+    }
+    if (rowTimeAnchorMillis != null) {
+        if (indicatorKind == "working" && statusAnchorMillis != null) {
+            consider(nextWorkDurationDelay(now, statusAnchorMillis))
+        } else {
+            consider(nextRelativeTimeDelay(now, rowTimeAnchorMillis))
+        }
+    }
+    if (snoozeWakeMillis != null) {
+        consider(nextSnoozeBadgeDelay(now, snoozeWakeMillis))
+    }
+    return best
+}
+
+@Composable
+private fun ThreadRowItem(
+    state: ClientState,
+    thread: ThreadSummary,
+    project: Project?,
+    selected: Boolean,
+    onAction: (ThreadTarget, ThreadAction, String?) -> Unit,
+    replyDraft: ComposerDraft?,
+    tabletChrome: Boolean,
+    select: () -> Unit,
+) {
+    val fixedClock = LocalFixedClock.current
+    var now by remember(fixedClock) { mutableLongStateOf(fixedClock ?: System.currentTimeMillis()) }
+    val indicatorKind = remember(thread, state.connection) { threadIndicator(thread, state.connection).kind }
+    val statusAnchorMillis = remember(thread, indicatorKind) {
+        when (indicatorKind) {
+            "working" -> threadWorkStartedAt(thread)?.let(::validThreadInstant)
+            "waiting" -> validThreadInstant(thread.latestRunCompletedAt)
+            else -> null
+        }
+    }
+    val rowTimeAnchorMillis = remember(thread) {
+        validThreadInstant(thread.updatedAt ?: thread.latestRunCompletedAt ?: thread.createdAt)
+    }
+    val snoozeWakeMillis = remember(thread.snoozedUntil) {
+        thread.snoozedUntil?.takeUnless(::isIndefiniteSnooze)?.let(::validThreadInstant)
+    }
+    PlatformForegroundEffect(fixedClock, indicatorKind, statusAnchorMillis, rowTimeAnchorMillis, snoozeWakeMillis) {
+        if (fixedClock != null) {
+            now = fixedClock
+            return@PlatformForegroundEffect
+        }
+        while (coroutineContext.isActive) {
+            val current = System.currentTimeMillis()
+            now = current
+            val delayMs = nextThreadRowClockDelay(current, indicatorKind, statusAnchorMillis, rowTimeAnchorMillis, snoozeWakeMillis) ?: break
+            delay(delayMs)
+        }
+    }
+    ThreadRow(
+        state = state,
+        thread = thread,
+        project = project,
+        now = now,
+        selected = selected,
+        onAction = onAction,
+        replyDraft = replyDraft,
+        tabletChrome = tabletChrome,
+        select = select,
+    )
+}
+
+@Composable
+private fun DraftRowItem(
+    draft: ComposerDraft,
+    project: Project,
+    onOpen: () -> Unit,
+    tabletChrome: Boolean,
+    onDiscard: () -> Unit,
+) {
+    val fixedClock = LocalFixedClock.current
+    var now by remember(fixedClock) { mutableLongStateOf(fixedClock ?: System.currentTimeMillis()) }
+    PlatformForegroundEffect(fixedClock, draft.updatedAtMillis) {
+        if (fixedClock != null) {
+            now = fixedClock
+            return@PlatformForegroundEffect
+        }
+        while (coroutineContext.isActive) {
+            val current = System.currentTimeMillis()
+            now = current
+            delay(nextRelativeTimeDelay(current, draft.updatedAtMillis).coerceAtLeast(1L))
+        }
+    }
+    DraftRow(draft, project, now, onOpen, tabletChrome = tabletChrome, onDiscard = onDiscard)
+}
+
+@Composable
+private fun HostPressureHostItem(
+    state: ClientState,
+    onOpenThread: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (state.hostPressure == null || state.connection != ConnectionStatus.Connected) return
+    val fixedClock = LocalFixedClock.current
+    var now by remember(fixedClock) { mutableLongStateOf(fixedClock ?: System.currentTimeMillis()) }
+    PlatformForegroundEffect(fixedClock) {
+        if (fixedClock != null) {
+            now = fixedClock
+            return@PlatformForegroundEffect
+        }
+        while (coroutineContext.isActive) {
+            val current = System.currentTimeMillis()
+            now = current
+            delay((60_000L - Math.floorMod(current, 60_000L)).coerceAtLeast(1L))
+        }
+    }
+    HostPressureHost(state, now, onOpenThread, modifier)
+}

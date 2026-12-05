@@ -1,0 +1,626 @@
+/* Conversation layout adapted from T3 Code's ThreadFeed (MIT).
+ * Copyright (c) 2026 T3 Tools Inc. See licenses/T3-Code-MIT.txt.
+ */
+package com.tajchert.trefoil.ui
+
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.testTag
+import kotlin.math.roundToInt
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.ui.diff.LocalChangesEntry
+import com.tajchert.trefoil.ui.diff.OpenInChangesButton
+import com.tajchert.trefoil.ui.adaptive.TfIconButton
+import com.tajchert.trefoil.ui.adaptive.TfTooltip
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
+import com.tajchert.trefoil.ui.adaptive.handPointer
+import com.tajchert.trefoil.ui.adaptive.focusRing
+import com.tajchert.trefoil.ui.platform.rememberPlatformShareText
+
+/* ---------- Messages ---------- */
+
+/**
+ * Telegram-style delivery status for user messages:
+ * - [SentToServer] (single check): stored on T3 server/backend, waiting for the model to receive/read it.
+ * - [ReceivedByModel] (double check): delivered to and acknowledged/read by the model.
+ */
+internal enum class UserMessageDeliveryStatus {
+    SentToServer,
+    ReceivedByModel,
+}
+
+internal fun resolveUserMessageDeliveryStatus(
+    message: ConversationMessage,
+    runs: List<ConversationRun>,
+    activeRunId: String? = null,
+    messages: List<ConversationMessage> = emptyList(),
+    activities: List<ToolActivity> = emptyList(),
+): UserMessageDeliveryStatus {
+    if (message.status == "pending" || message.status == "waiting") {
+        return UserMessageDeliveryStatus.SentToServer
+    }
+    if (message.inputIntent == "queued_turn" && message.status != "completed") {
+        return UserMessageDeliveryStatus.SentToServer
+    }
+    val run = runs.firstOrNull { candidate ->
+        (message.runId != null && candidate.id == message.runId) ||
+            candidate.userMessageId == message.id
+    }
+    if (run != null && (run.status in setOf("queued", "preparing", "starting") || run.providerStarting)) {
+        return UserMessageDeliveryStatus.SentToServer
+    }
+    // While the message's run is still active (e.g. mid-turn steer on Antigravity/Codex where the server
+    // does not emit `steer.updated("pending")`, or initial prompt waiting for the first model step),
+    // keep single check until the model actually emits a response/activity ordered AFTER this user message.
+    val isInActiveRun = activeRunId != null && (message.runId == activeRunId || run?.id == activeRunId)
+    if (isInActiveRun) {
+        val msgOrdinal = message.ordinal
+        val hasModelResponseAfter = if (msgOrdinal != null) {
+            messages.any { candidate ->
+                candidate.role != "user" &&
+                    (candidate.runId == activeRunId || candidate.runId == null) &&
+                    (candidate.ordinal ?: Int.MIN_VALUE) > msgOrdinal
+            } || activities.any { activity ->
+                (activity.runId == activeRunId || activity.runId == null) &&
+                    activity.kind != "user_message" &&
+                    activity.kind != "notification" &&
+                    (activity.ordinal ?: Int.MIN_VALUE) > msgOrdinal
+            }
+        } else {
+            val idx = messages.indexOfFirst { it.id == message.id }
+            idx >= 0 && messages.drop(idx + 1).any { it.role != "user" }
+        }
+        if (!hasModelResponseAfter) {
+            return UserMessageDeliveryStatus.SentToServer
+        }
+    }
+    return UserMessageDeliveryStatus.ReceivedByModel
+}
+
+@Composable
+internal fun TelegramDeliveryTicks(
+    status: UserMessageDeliveryStatus,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    val delivered = status == UserMessageDeliveryStatus.ReceivedByModel
+    val tint = if (delivered) c.blue else c.muted.copy(alpha = 0.85f)
+    val description = if (delivered) {
+        tr("Delivered to model", "已送达模型，模型已知晓")
+    } else {
+        tr("Sent to T3 server, waiting for model", "已发送到 T3 服务端，等待模型读取")
+    }
+    TfTooltip(description) {
+        Canvas(
+            modifier = modifier
+                .size(width = if (delivered) 18.dp else 13.dp, height = 11.dp)
+                .testTag(if (delivered) "msg-delivery-double-check" else "msg-delivery-single-check")
+                .semantics { contentDescription = description },
+        ) {
+            val strokePx = 1.45.dp.toPx()
+            val stroke = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            val h = size.height
+            if (!delivered) {
+                val p = Path().apply {
+                    moveTo(size.width * 0.14f, h * 0.56f)
+                    lineTo(size.width * 0.42f, h * 0.84f)
+                    lineTo(size.width * 0.88f, h * 0.20f)
+                }
+                drawPath(p, color = tint, style = stroke)
+            } else {
+                val first = Path().apply {
+                    moveTo(size.width * 0.08f, h * 0.56f)
+                    lineTo(size.width * 0.29f, h * 0.84f)
+                    lineTo(size.width * 0.64f, h * 0.20f)
+                }
+                val second = Path().apply {
+                    moveTo(size.width * 0.42f, h * 0.66f)
+                    lineTo(size.width * 0.55f, h * 0.84f)
+                    lineTo(size.width * 0.92f, h * 0.20f)
+                }
+                drawPath(first, color = tint, style = stroke)
+                drawPath(second, color = tint, style = stroke)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun MessageRow(
+    message: ConversationMessage,
+    stacked: Boolean,
+    showMetadata: Boolean,
+    showStreamingIndicator: Boolean = true,
+    deliveryStatus: UserMessageDeliveryStatus? = null,
+) {
+    val c = Tf.colors
+    val user = message.role == "user"
+    val clipboard = LocalClipboardManager.current
+    val layout = LocalConversationLayout.current
+    // Both phone and wide columns shrink-wrap user bubbles up to their cap at the column's end; files sit under it (user) or at prose width.
+    val cardWidth = if (!layout.wide) Modifier.fillMaxWidth(if (user) .86f else 1f) else Modifier.widthIn(max = (if (user) layout.bubbleMax else layout.proseMax).dp).fillMaxWidth()
+    val inlineImagePaths = remember(message.text, user) { if (user) emptySet() else inlineMarkdownImagePaths(message.text) }
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = if (user) Alignment.End else Alignment.Start) {
+        if (user && message.freshContext) {
+            FreshSessionDividerRow(Modifier.padding(bottom = 10.dp))
+        }
+        if (user) {
+            if (message.text.isNotBlank()) Surface(shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp), color = c.s2, contentColor = c.text,
+                modifier = (if (layout.wide) Modifier.widthIn(max = layout.bubbleMax.dp) else Modifier.maxWidthFraction(.86f)).testTag("user-message-bubble")) {
+                // A message that quotes an assistant response shows the quote as a block, never the raw `t3-citation://` link.
+                val citations = remember(message.text) { collectAssistantCitations(message.text) }
+                SelectionContainer {
+                    // A thread reference shows as a chip with its label, never the `t3-context:` link (see UserWords).
+                    if (citations.isEmpty()) UserWords(message.text, Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+                    else CitedUserText(message.text, citations, Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+                }
+            }
+        } else {
+            MarkdownContent(message.text, Modifier.fillMaxWidth(), streaming = message.streaming, streamingId = message.id)
+        }
+        MessageFileCards(message, cardWidth, excludePaths = inlineImagePaths)
+        if (message.streaming && showStreamingIndicator) {
+            val animationsOff = rememberAnimationsOff()
+            LiveStatusShimmerRow(
+                snapshot = LiveStatusSnapshot(label = tr("Writing…", "正在回复…")),
+                modifier = Modifier.padding(top = 10.dp),
+                style = TrefoilType.meta,
+                baseColor = c.blue,
+                leading = { WorkingSpinner(size = 14.dp, animated = !animationsOff) },
+            )
+        } else if (!message.streaming && (showMetadata || (user && deliveryStatus != null))) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (user && showMetadata) {
+                    val onRewind = LocalMessageRewind.current
+                    val canRewind = onRewind != null && LocalConversationExtras.current.resolveRollbackTarget?.invoke(message) != null
+                    if (canRewind) {
+                        TfIconButton(
+                            Icons.Default.History,
+                            tr("Rewind and edit", "回滚并编辑"),
+                            { onRewind?.invoke(message) },
+                            Modifier.size(32.dp).testTag("rewind-message-${message.id}"),
+                            iconSize = 15.dp,
+                            tint = c.muted,
+                            tooltip = tr("Rewind and edit", "回滚并编辑"),
+                        )
+                    }
+                }
+                val time = if (showMetadata) messageTime(message.updatedAt ?: message.createdAt) else null
+                time?.let { Text((if (!user) "T3 · " else "") + it, Modifier.padding(top = 6.dp, end = if (user) 4.dp else 0.dp), style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.muted) }
+                if (user && deliveryStatus != null) {
+                    TelegramDeliveryTicks(
+                        status = deliveryStatus,
+                        modifier = Modifier.padding(top = 6.dp, end = 4.dp),
+                    )
+                }
+                // Wide column: with no timestamp in front, pull the 48dp button left so its glyph lines up with the prose edge (the hit area keeps its size).
+                if (!user && showMetadata) Box(if (layout.wide && time == null) Modifier.offset(x = (-16).dp) else Modifier) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TfIconButton(Icons.Default.ContentCopy, tr("Copy response", "复制回复"), { clipboard.setText(AnnotatedString(message.text)) }, iconSize = 15.dp, tint = c.muted)
+                        if (message.text.isNotBlank()) {
+                            val share = rememberPlatformShareText()
+                            TfIconButton(Icons.Default.Share, tr("Share response", "分享回复"), { share(message.text) }, iconSize = 15.dp, tint = c.muted)
+                        }
+                        val onCite = LocalAssistantCiting.current.onCite
+                        if (onCite != null && message.text.isNotBlank()) TfIconButton(TfIcons.Quote, tr("Cite part of this response", "引用此回复片段"), { onCite(message) }, iconSize = 15.dp, tint = c.muted)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private val messageTimeFormatter: DateTimeFormatter = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT)
+
+private fun messageTime(value: String?): String? = timelineInstant(value)?.let { messageTimeFormatter.withZone(ZoneId.systemDefault()).format(it) }
+
+/** Caps maximum width to [fraction] of the incoming maxWidth while letting the child shrink-wrap narrower content. */
+private fun Modifier.maxWidthFraction(fraction: Float): Modifier = layout { measurable, constraints ->
+    val maxWidth = if (constraints.hasBoundedWidth) (constraints.maxWidth * fraction).roundToInt() else constraints.maxWidth
+    val placeable = measurable.measure(constraints.copy(minWidth = minOf(constraints.minWidth, maxWidth), maxWidth = maxWidth))
+    layout(placeable.width, placeable.height) { placeable.placeRelative(0, 0) }
+}
+
+/* ---------- Work log: flat, muted rows (after T3 Code's TimelineWorkGroupRows) ---------- */
+
+internal val WorkRowText: androidx.compose.ui.text.TextStyle get() = TrefoilType.meta.copy(fontSize = 14.sp, fontWeight = FontWeight.Normal)
+
+private val WorkIcon.vector: ImageVector get() = when (this) {
+    WorkIcon.Read -> TfIcons.File
+    WorkIcon.Edit -> TfIcons.Edit
+    WorkIcon.Command -> TfIcons.Terminal
+    WorkIcon.CodeSearch -> TfIcons.Search
+    WorkIcon.WebSearch, WorkIcon.Browser -> TfIcons.Globe
+    WorkIcon.Device -> TfIcons.Screens
+    WorkIcon.Agent -> TfIcons.Agents
+    WorkIcon.Html -> TfIcons.Scan
+    WorkIcon.Other -> TfIcons.Wrench
+    WorkIcon.Mixed -> TfIcons.Hammer
+    WorkIcon.Reasoning -> TfIcons.Reasoning
+    WorkIcon.Error -> TfIcons.Alert
+}
+
+/** One 26dp row: icon (or spinner) + single-line label + optional trailing content + small chevron when it toggles something. */
+@Composable
+private fun WorkRow(
+    icon: ImageVector, iconTint: Color, label: String, labelColor: Color, expanded: Boolean?, onClick: (() -> Unit)?, onClickLabel: String,
+    spinner: Boolean = false, description: String? = null, wrapLabel: Boolean = false, labelWeight: FontWeight? = null,
+    trailing: @Composable RowScope.() -> Unit = {},
+) {
+    val c = Tf.colors
+    val stateDesc = if (expanded == true) tr("Expanded", "已展开") else tr("Collapsed", "已折叠")
+    Row(Modifier.fillMaxWidth().heightIn(min = 26.dp)
+        .then(if (onClick != null) Modifier.focusRing().handPointer().clickable(role = Role.Button, onClickLabel = onClickLabel, onClick = onClick) else Modifier)
+        .then(if (description != null || (expanded != null && onClick != null)) Modifier.semantics(mergeDescendants = true) {
+            description?.let { contentDescription = it }
+            if (expanded != null && onClick != null) stateDescription = stateDesc
+        } else Modifier)
+        .padding(vertical = 2.dp), verticalAlignment = if (wrapLabel) Alignment.Top else Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        val style = if (labelWeight != null) WorkRowText.copy(fontWeight = labelWeight) else WorkRowText
+        if (spinner && !wrapLabel) {
+            val animationsOff = rememberAnimationsOff()
+            LiveStatusShimmerRow(
+                snapshot = LiveStatusSnapshot(label = label, icon = icon),
+                modifier = Modifier.weight(1f, fill = false),
+                style = style,
+                baseColor = labelColor,
+                leading = { WorkingSpinner(size = 16.dp, animated = !animationsOff) },
+            )
+        } else {
+            // A wrapped label's icon centres on its first line (18sp line height) rather than the whole block.
+            val iconModifier = if (wrapLabel) Modifier.padding(top = 1.dp).size(16.dp) else Modifier.size(16.dp)
+            if (spinner) WorkingSpinner(size = 16.dp, animated = !rememberAnimationsOff()) else Icon(icon, null, iconModifier, tint = iconTint)
+            // Wrapped labels are notices: the whole text is the content, so it stays selectable (e.g. a login command to copy).
+            if (wrapLabel) SelectionContainer(Modifier.weight(1f, fill = false)) { Text(label, style = style, color = labelColor) }
+            else Text(label, Modifier.weight(1f, fill = false), style = style, color = labelColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        trailing()
+        if (expanded != null) Icon(if (expanded) TfIcons.ChevronDown else TfIcons.ChevronRight, null, Modifier.size(14.dp), tint = c.muted)
+    }
+}
+
+/** "Worked for 42s": a quiet fold row with a divider beneath; expanded it reveals the run's messages and work groups inline. */
+@Composable
+internal fun CompletedWork(
+    work: ConversationEntry.Work, canLoadActivity: Boolean, onLoadActivity: (String) -> Unit, initiallyExpanded: Boolean = false,
+    subagents: List<Subagent> = emptyList(), onOpenThread: ((String) -> Unit)? = null, onOpenAgents: (() -> Unit)? = null,
+) {
+    var expanded by rememberSaveable(work.key) { mutableStateOf(initiallyExpanded) }
+    val c = Tf.colors
+    val toggleLabel = if (expanded) tr("Collapse completed work", "折叠已完成工作") else tr("Expand completed work", "展开已完成工作")
+    val stateDesc = if (expanded) tr("Expanded", "已展开") else tr("Collapsed", "已折叠")
+    Column(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 32.dp).focusRing().handPointer().clickable(role = Role.Button, onClickLabel = toggleLabel) { expanded = !expanded }
+            .semantics { stateDescription = stateDesc }.padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(work.label, Modifier.weight(1f, fill = false), style = WorkRowText, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Icon(if (expanded) TfIcons.ChevronDown else TfIcons.ChevronRight, toggleLabel, Modifier.size(14.dp), tint = c.muted)
+        }
+        HorizontalDivider(color = c.line)
+        if (expanded) Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            work.entries.forEachIndexed { index, entry ->
+                val prev = work.entries.getOrNull(index - 1)
+                val extraTop = if (prev != null && (prev is ConversationEntry.Message || entry is ConversationEntry.Message)) 4.dp else 0.dp
+                key(entry.key) {
+                    Box(if (extraTop > 0.dp) Modifier.padding(top = extraTop) else Modifier) {
+                        when (entry) {
+                            is ConversationEntry.Message -> MessageRow(entry.message, false, false)
+                            is ConversationEntry.Activities -> if (entry.isSubagentGroup) SubagentActivityRows(entry.activities, subagents, onOpenThread, onOpenAgents)
+                                else WorkGroup(entry.activities, live = false, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity)
+                            is ConversationEntry.HtmlRender, is ConversationEntry.Work -> Unit
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * A run of consecutive activities. Zero visible entries render nothing, one renders as a single entry row, two or more get a
+ * summary header that toggles the entry rows. [live] means the group belongs to the active run. Failures stay subtle: no
+ * auto-expansion, and headers carry no failure visual (only the accessibility description).
+ */
+@Composable
+internal fun WorkGroup(activities: List<ToolActivity>, live: Boolean = false, canLoadActivity: Boolean = false, onLoadActivity: (String) -> Unit = {}, initiallyExpanded: Boolean = false) {
+    val visible = remember(activities) { activities.filter { it.visibleInGroup() } }
+    if (visible.isEmpty()) return
+    val c = Tf.colors
+    val images = remember(activities) { viewedImages(activities) }
+    Column(Modifier.fillMaxWidth()) {
+        if (visible.size == 1) WorkEntry(visible.single(), single = true, live = live, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity, initiallyExpanded = initiallyExpanded)
+        else {
+            val summary = remember(visible, isChineseLocale()) { summarizeWorkGroup(visible) }
+            var expanded by rememberSaveable(activities.first().id) { mutableStateOf(initiallyExpanded) }
+            val running = if (live) visible.lastOrNull { it.isRunning } else null
+            // A running entry outside the live run has an unknown outcome; the header must say so even while the group is collapsed.
+            val stale = visible.any { !live && it.isRunning }
+            val base = running?.let(::liveWorkLabel) ?: summary.label
+            val unknownOutcome = tr("outcome unknown", "结果未知")
+            val label = if (stale) "$base · $unknownOutcome" else base
+            val description = listOfNotNull(
+                if (summary.hasFailure) tr("tool call failed", "工具调用失败") else null,
+                if (stale) unknownOutcome else null,
+            )
+            WorkRow(summary.icon.vector, c.muted.copy(alpha = .7f), label, c.muted, expanded, { expanded = !expanded },
+                if (expanded) tr("Collapse work details", "折叠工作详情") else tr("Expand work details", "展开工作详情"),
+                spinner = running != null, description = if (description.isEmpty()) null else (listOf(base) + description).joinToString(tr(", ", "，")))
+            if (expanded) Column(Modifier.padding(start = 16.dp)) {
+                visible.forEach { activity -> key(activity.id) { WorkEntry(activity, single = false, live = live, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity) } }
+            }
+        }
+        if (images.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 24.dp, top = 4.dp, bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            images.forEach { reference -> key(reference.identity) { Box(Modifier.width(160.dp)) { InlineOrCard(reference) } } }
+        }
+    }
+}
+
+/** One entry row; expands to its flat detail when it has any. Failed entries tint their icon faintly red, `error` items are prominent. */
+@Composable
+private fun WorkEntry(activity: ToolActivity, single: Boolean, live: Boolean, canLoadActivity: Boolean, onLoadActivity: (String) -> Unit, initiallyExpanded: Boolean = false) {
+    val c = Tf.colors
+    val severe = activity.severeFailure
+    // T3 `system_notice`: the row is the whole message, wrapped, so it never expands to repeat itself.
+    val notice = activity.kind == "system_notice"
+    val warning = activity.isWarningNotice
+    val running = live && activity.isRunning
+    val stale = !live && activity.isRunning
+    val activeThreadId = LocalActiveThreadId.current ?: activity.sourceThreadId
+    val canStreamCommand = running && activity.kind == "command_execution" &&
+        LocalConversationExtras.current.observeCommandOutput != null && activeThreadId != null
+    val hasDetail = !notice && (activity.hasExpandableDetail() || canStreamCommand)
+    var expanded by rememberSaveable(activity.id) { mutableStateOf(initiallyExpanded) }
+    val label = remember(activity, running, single, isChineseLocale()) { if (running && single) liveWorkLabel(activity) else if (single) singleWorkLabel(activity) else workEntryLabel(activity) }
+    val failed = remember(activity) { activity.displayFailure }
+    val icon = remember(activity) { workEntryIcon(activity) }
+    val stats = remember(activity.diffStr) { if (activity.kind == "file_change") diffStats(activity.diffStr) else null }
+    // T3 `mcpSignIn` notice: with `providers:manage`, the row opens the sign-in until it is signed in, then reads "Signed in".
+    val mcp = LocalMcpSignIn.current
+    val mcpConversation = mcp.conversationThreadId
+    val mcpTarget = activity.mcpSignIn?.takeIf { notice && mcp.canSignIn && mcpConversation != null }
+    val mcpSignedIn = mcpTarget != null && mcp.isSignedIn(mcpTarget, activity.updatedAt)
+    val opensSignIn = mcpTarget != null && !mcpSignedIn
+    val baseDescription = if (warning) tr("Warning: $label", "警告：$label") else entryDescription(label, failed, stale, stats)
+    val proposedPlanUi = LocalProposedPlanUi.current
+    if (activity.kind == "proposed_plan" && activity.reasoningText.isNotBlank()) {
+        ProposedPlanActionCard(
+            planMarkdown = activity.reasoningText,
+            actionable = proposedPlanUi.actionable && !running,
+            busy = proposedPlanUi.busy,
+            onApproveAndImplement = { proposedPlanUi.onApprove(activity.id, activity.reasoningText) },
+            onRevise = proposedPlanUi.onRevise,
+            modifier = Modifier.padding(vertical = 4.dp),
+        )
+        return
+    }
+    Column(Modifier.fillMaxWidth()) {
+        WorkRow(if (severe || warning) TfIcons.Alert else if (notice) TfIcons.Bolt else icon.vector,
+            if (severe) c.red else if (warning) c.amber else if (failed) c.red.copy(alpha = .4f) else c.muted.copy(alpha = if (stale) .45f else .7f),
+            label, if (severe) c.red else if (warning) c.amber else c.muted, if (hasDetail) expanded else null,
+            if (opensSignIn) ({ mcp.onSignIn(mcpTarget!!, mcpConversation!!) }) else if (hasDetail) ({ expanded = !expanded }) else null,
+            if (opensSignIn) tr("Sign in to ${mcpTarget!!.server}", "登录 ${mcpTarget!!.server}") else if (expanded) tr("Collapse details", "折叠详情") else tr("Expand details", "展开详情"), spinner = running,
+            description = if (mcpTarget != null) "${baseDescription ?: label}${tr(", ", "，")}${if (mcpSignedIn) tr("signed in", "已登录") else tr("sign-in needed", "需要登录")}" else baseDescription,
+            wrapLabel = notice, labelWeight = if (warning) FontWeight.Medium else null) {
+            if (mcpTarget != null && mcpSignedIn) {
+                Icon(TfIcons.Check, null, Modifier.size(14.dp), tint = c.muted)
+                Text(tr("Signed in", "已登录"), style = WorkRowText, color = c.muted, maxLines = 1)
+            } else if (mcpTarget != null) Text(tr("Sign in", "登录"), style = WorkRowText.copy(fontWeight = FontWeight.SemiBold), color = c.accent, maxLines = 1)
+            if (stale) Text("· ${tr("outcome unknown", "结果未知")}", style = WorkRowText, color = c.muted.copy(alpha = .7f), maxLines = 1)
+            stats?.let { (added, removed) ->
+                Text("+$added", style = TrefoilType.mono, color = c.green)
+                Text("−$removed", style = TrefoilType.mono, color = c.red)
+            }
+        }
+        if (expanded && hasDetail) {
+            // With checkpoints the turn's diff has its own screen: the row keeps its +/- and opens Changes instead of dumping the raw diff.
+            val changes = LocalChangesEntry.current
+            if (changes != null && activity.kind == "file_change") OpenInChangesButton({ changes.open(activity.runId) }, Modifier.padding(start = 16.dp))
+            else WorkEntryDetail(activity, live = live, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity)
+        }
+    }
+}
+
+/** Announced text for a row whose visual extras (failure tint, stale caption, diff counts) would otherwise be replaced by a bare label. */
+internal fun entryDescription(label: String, failed: Boolean, stale: Boolean, stats: Pair<Int, Int>?): String? {
+    val parts = listOfNotNull(
+        if (failed) l10n("tool call failed", "工具调用失败") else null,
+        if (stale) l10n("outcome unknown", "结果未知") else null,
+        stats?.let { (added, removed) -> "+$added −$removed" },
+    )
+    return if (parts.isEmpty()) null else (listOf(label) + parts).joinToString(l10n(", ", "，"))
+}
+
+/** Detail worth expanding an entry for. Images are not part of it: they render once under the group. */
+internal fun ToolActivity.hasExpandableDetail(): Boolean =
+    listOf(input, output, diffStr, oldStr, newStr, searchResults, failure).any { !it.isNullOrBlank() } ||
+        (detail.isNotBlank() && !((kind == "checkpoint" || title.equals("checkpoint", true)) && detail.trim().equals("completed", true))) ||
+        outputOmitted || detailsOmitted || detailTruncated || (exitCode != null && exitCode != 0)
+
+@Composable
+private fun WorkEntryDetail(activity: ToolActivity, live: Boolean = false, canLoadActivity: Boolean, onLoadActivity: (String) -> Unit) {
+    val c = Tf.colors
+    val clipboard = LocalClipboardManager.current
+    val activeThreadId = LocalActiveThreadId.current ?: activity.sourceThreadId
+    val liveCommandStreaming = activity.kind == "command_execution" &&
+        live &&
+        activity.isRunning &&
+        activeThreadId != null &&
+        LocalConversationExtras.current.observeCommandOutput != null
+    val structured = listOfNotNull(activity.input, activity.output, activity.diffStr, activity.oldStr, activity.newStr, activity.searchResults, activity.failure).filter { it.isNotBlank() }
+    val fallback = activity.detail.takeIf { it.isNotBlank() && structured.isEmpty() }
+    val copyText = (structured + listOfNotNull(fallback)).distinct().joinToString("\n\n")
+    val code = TrefoilType.code.copy(fontSize = 12.sp, lineHeight = 17.sp)
+    Column(Modifier.fillMaxWidth().padding(start = 24.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (liveCommandStreaming && activeThreadId != null) {
+            val commandInput = activity.input?.takeIf { it.isNotBlank() }
+            if (commandInput != null || copyText.isNotBlank()) {
+                Row(verticalAlignment = Alignment.Top) {
+                    Box(Modifier.weight(1f).padding(top = 4.dp)) {
+                        if (commandInput != null) {
+                            SelectionContainer { Text("$ $commandInput", style = code) }
+                        }
+                    }
+                    if (copyText.isNotBlank()) {
+                        TfIconButton(Icons.Default.ContentCopy, tr("Copy activity", "复制详情"), { clipboard.setText(AnnotatedString(copyText)) }, Modifier.size(32.dp), iconSize = 14.dp, tint = c.muted)
+                    }
+                }
+            }
+            LiveCommandOutputBox(
+                threadId = activeThreadId,
+                itemId = activity.sourceItemId ?: activity.id,
+                fallbackOutput = activity.output,
+            )
+            activity.failure?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = c.red) }
+            activity.exitCode?.takeIf { it != 0 }?.let { Text(tr("exit $it", "退出码 $it"), style = code, color = c.red) }
+        } else {
+            Row(verticalAlignment = Alignment.Top) {
+                Column(Modifier.weight(1f).heightIn(max = 240.dp).verticalScroll(rememberScrollState()).padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    activity.fileName?.takeIf { it.isNotBlank() }?.let { SelectionContainer { Text(it, style = TrefoilType.mono, color = c.muted) } }
+                    if (activity.kind in setOf("reasoning", "proposed_plan")) MarkdownContent(activity.reasoningText)
+                    else SelectionContainer {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            activity.input?.takeIf { it.isNotBlank() }?.let { Text(if (activity.kind == "command_execution") "$ $it" else it, style = code) }
+                            val details = listOfNotNull(activity.output, activity.diffStr,
+                                activity.oldStr?.takeIf { activity.diffStr == null }?.let { "${tr("Before", "修改前")}\n$it" },
+                                activity.newStr?.takeIf { activity.diffStr == null }?.let { "${tr("After", "修改后")}\n$it" },
+                                activity.searchResults, fallback).distinct()
+                            details.forEach { Text(it, style = code, color = c.muted) }
+                            activity.failure?.takeIf { it.isNotBlank() && it !in details }?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = c.red) }
+                            activity.exitCode?.takeIf { it != 0 }?.let { Text(tr("exit $it", "退出码 $it"), style = code, color = c.red) }
+                        }
+                    }
+                }
+                if (copyText.isNotBlank()) TfIconButton(Icons.Default.ContentCopy, tr("Copy activity", "复制详情"), { clipboard.setText(AnnotatedString(copyText)) }, Modifier.size(32.dp), iconSize = 14.dp, tint = c.muted)
+            }
+            if (activity.outputOmitted || activity.detailsOmitted || activity.detailTruncated) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(when {
+                    activity.detailsOmitted -> tr("File details are not included in this snapshot.", "此快照未包含文件详情。")
+                    activity.detailTruncated -> tr("This notification is shortened in this snapshot.", "此通知在该快照中已截断。")
+                    else -> tr("Output is not included in this snapshot.", "此快照未包含输出内容。")
+                }, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = c.muted)
+                TextButton(onClick = { onLoadActivity(activity.id) }, enabled = canLoadActivity) {
+                    Text(when { activity.detailsOmitted -> tr("Load details", "加载详情"); activity.detailTruncated -> tr("Show full text", "显示全文"); else -> tr("Load output", "加载输出") })
+                }
+            }
+        }
+    }
+}
+
+/** Added/removed line counts from a unified diff, or null when there is no diff to count. */
+internal fun diffStats(diff: String?): Pair<Int, Int>? {
+    if (diff.isNullOrBlank()) return null
+    var added = 0
+    var removed = 0
+    diff.lineSequence().forEach { line ->
+        if (line.startsWith("+") && !line.startsWith("+++")) added++
+        else if (line.startsWith("-") && !line.startsWith("---")) removed++
+    }
+    return if (added + removed == 0) null else added to removed
+}
+
+internal fun activityHeadline(activity: ToolActivity): String {
+    if (activity.kind == "dynamic_tool") when {
+        activity.title.endsWith("html_render") -> return if (activity.isRunning) l10n("Rendering HTML", "正在渲染 HTML") else l10n("Rendered HTML", "已渲染 HTML")
+        activity.title.endsWith("html_preview") -> return if (activity.isRunning) l10n("Previewing HTML", "正在预览 HTML") else l10n("Previewed HTML", "已预览 HTML")
+    }
+    if (activity.title.replace(' ', '_') != activity.kind) return activity.title
+    return when (activity.kind) {
+        "reasoning" -> if (activity.isRunning) l10n("Thinking", "思考中") else l10n("Thought", "已思考")
+        "command_execution" -> l10n("Run command", "执行命令")
+        "file_change" -> l10n("File changes", "文件更改")
+        "file_search" -> l10n("Search files", "搜索文件")
+        "web_search" -> l10n("Search the web", "搜索网页")
+        else -> activity.title.replaceFirstChar { it.uppercase() }
+    }
+}
+/* ---------- Pending requests ---------- */
+
+/** A single-question, single-choice request maps onto quick-reply chips above the composer. */
+internal fun RuntimeRequest.quickReplyQuestion(): Question? =
+    questions.singleOrNull()?.takeIf { canApprove && it.options.isNotEmpty() && !it.multiple }
+
+// Allow, Deny and Submit are a Material Surface with onClick: it already reaches a 48dp touch area around the 40dp pill (touchBoundsInRoot),
+// and a disabled one does not respond, so a wide pane needs no wrapper here.
+@Composable
+internal fun TfButton(label: String, onClick: () -> Unit, enabled: Boolean, primary: Boolean, modifier: Modifier = Modifier) {
+    val c = Tf.colors
+    Surface(onClick = onClick, enabled = enabled, shape = RoundedCornerShape(20.dp), color = if (primary) c.accent else c.s2, contentColor = if (primary) c.onAccent else c.text,
+        modifier = modifier.alpha(if (enabled) 1f else .4f).focusRing(RoundedCornerShape(20.dp)).handPointer(enabled).semantics { role = Role.Button }) {
+        Box(Modifier.height(40.dp).padding(horizontal = 20.dp), contentAlignment = Alignment.Center) {
+            Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+internal fun RequestCard(request: RuntimeRequest, enabled: Boolean, respond: (String, String, Map<String, List<String>>) -> Unit) {
+    if (request.questions.isNotEmpty() && request.canApprove) {
+        AskQuestionCard(request = request, enabled = enabled, respond = respond)
+        return
+    }
+    val extras = LocalConversationExtras.current
+    EnhancedApprovalCard(
+        request = request,
+        enabled = enabled,
+        onRespond = { decision, feedback ->
+            val withFeedback = extras.onRespondWithFeedback
+            if (feedback != null && withFeedback != null) {
+                withFeedback(request.id, decision, emptyMap(), feedback)
+            } else {
+                respond(request.id, decision, emptyMap())
+            }
+        },
+    )
+}
+
+/** Quick replies for the first pending single-choice question, shown above the composer. */
+@Composable
+internal fun QuickReplies(requests: List<RuntimeRequest>, enabled: Boolean, respond: (String, String, Map<String, List<String>>) -> Unit) {
+    val request = requests.firstOrNull { it.quickReplyQuestion() != null } ?: return
+    val question = request.quickReplyQuestion() ?: return
+    val scroll = rememberScrollState()
+    // Wide: the dock lines the chips up with the reading column (its own side padding replaces the phone's 16dp).
+    ReadingDock {
+        Row(Modifier.fillMaxWidth().horizontalScroll(scroll).padding(horizontal = if (LocalConversationLayout.current.wide) 0.dp else 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            question.options.forEach { option -> TfChip(option, onClick = { respond(request.id, "accept", mapOf(question.id to listOf(option))) }, enabled = enabled) }
+        }
+    }
+}

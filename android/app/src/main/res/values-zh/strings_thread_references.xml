@@ -1,0 +1,19 @@
+<resources>
+    <!-- side chats and thread references -->
+    <string name="side_chats_row_description">旁支对话</string>
+    <string name="side_chat_untitled">旁支对话</string>
+    <string name="side_chat_chip_description">旁支对话：%1$s</string>
+    <string name="side_chat_chip_description_status">旁支对话：%1$s，%2$s</string>
+    <string name="side_chat_open">打开旁支对话</string>
+    <string name="side_chat_delete">删除旁支对话</string>
+    <string name="side_chat_actions">%1$s 的旁支对话操作</string>
+    <string name="side_chat_delete_title">删除此旁支对话？</string>
+    <string name="side_chat_delete_body">“%1$s”及其消息将从此设备中移除，且无法撤销。</string>
+    <string name="side_chat_delete_cancel">取消</string>
+    <string name="side_chat_hint">发送后将以该问题发起一条旁支对话。</string>
+    <string name="side_chat_starting">正在发起旁支对话…</string>
+    <string name="thread_reference_description">对话：%1$s</string>
+    <string name="context_reference_description">已附加上下文：%1$s</string>
+    <string name="thread_reference_remove">移除对话引用</string>
+    <string name="thread_reference_error_no_room">当前草稿已没有空间添加更多引用。</string>
+</resources>

@@ -1,0 +1,4571 @@
+package com.tajchert.trefoil.core.session
+
+import java.time.Instant
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.core.protocol.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.serialization.json.*
+import okhttp3.*
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+private const val FRESH_THREAD_WAIT_MS = 3_000L
+/** After a route verifies, how long better-ranked routes still in flight may take to answer before it is chosen. */
+internal const val ROUTE_HEAD_START_MS = 500L
+private const val LINK_STATE_TIMEOUT_MS = 5_000L
+/** T3 `UNANSWERED_REQUEST_CHECK_EVERY`: a request no frame has followed for this long checks the socket ([probeStalledSocket]). */
+internal const val UNANSWERED_REQUEST_MS = 1_000L
+/** T3 `SILENT_SOCKET_CHECK_AFTER`: a socket probe still unanswered this long asks the host over HTTP. */
+internal const val SILENT_SOCKET_CHECK_AFTER_MS = 500L
+/** T3 `SILENT_SOCKET_RECHECK_EVERY`: a radio still waking up or a stale pooled connection can fail one host check. */
+private const val SILENT_SOCKET_RECHECK_MS = 1_000L
+/** T3 `REMOTE_SILENT_SOCKET_AFTER`: off the LAN one lost packet can stall a live socket for a second. */
+internal const val REMOTE_SILENT_SOCKET_AFTER_MS = 2_500L
+private const val UNSUPPORTED_PROTOCOL = "This environment does not support orchestration protocol 2"
+/** Maximum characters kept in memory for one live command-output stream (`orchestration.subscribeCommandOutput`). */
+private const val MAX_COMMAND_OUTPUT_CHARS = 120_000
+
+/** Local and Tailnet addresses answer fast or not at all; public HTTPS, the tunnel and SSH forwards get longer. */
+internal fun routePreflightTimeoutMillis(kind: RouteKind): Long = when (kind) {
+    RouteKind.Lan, RouteKind.Tailnet -> 3_000L
+    RouteKind.Public, RouteKind.Ssh, RouteKind.Tunnel -> 15_000L
+}
+
+/** `ServerConfig.directEndpoints`: null when absent (the server did not say); entries without a kind or URL are skipped. */
+internal fun directEndpointHints(config: JsonObject): List<DirectEndpointHint>? {
+    val entries = config["directEndpoints"] as? JsonArray ?: return null
+    return entries.mapNotNull { entry ->
+        val value = entry as? JsonObject ?: return@mapNotNull null
+        val kind = (value["kind"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+        val url = (value["httpBaseUrl"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+        if (kind.isEmpty() || url.isEmpty()) null else DirectEndpointHint(kind, url)
+    }
+}
+
+/** `/api/connect/link-state` reply; every field is optional (`tunnelHostname` is newer than the protocol pin). */
+internal fun tunnelHint(state: JsonObject): TunnelHint {
+    fun flag(key: String) = (state[key] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+    val hostname = (state["tunnelHostname"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+    return when {
+        flag("linked") == false || flag("linkRevoked") == true -> TunnelHint.NotLinked
+        flag("linked") == true && flag("managedTunnelActive") != false && hostname.isNotEmpty() -> TunnelHint.Active(hostname)
+        else -> TunnelHint.Unknown
+    }
+}
+
+/** Native direct-environment client. Mutations are never retried or replayed. */
+class T3Client(
+    private val scope: CoroutineScope,
+    private val connectionTimeoutMillis: Long = 20_000,
+    private val requestTimeoutMillis: Long = 30_000,
+    /** `provider.mcpSignIn.*` may wait ~40 s on the provider (T3 Codex waits up to 10 s for the callback, then 30 s). */
+    private val mcpSignInTimeoutMillis: Long = 90_000,
+    /** Frames longer than this are not parsed; tests lower it (a test server cannot send a 16 MB frame). */
+    private val maxFrameChars: Int = EffectRpc.MAX_FRAME_CHARS,
+    private val usageClockMillis: () -> Long = System::currentTimeMillis,
+    /** Descriptor preflight timeout per route kind during [connect]. */
+    private val routeTimeoutMillis: (RouteKind) -> Long = ::routePreflightTimeoutMillis,
+    /**
+     * How long after the first route hint a first config snapshot's `directEndpoints` count as complete when no later
+     * snapshot changed them. T3 bounds its full discovery (Tailscale probe) to a few seconds.
+     */
+    private val directEndpointsSettleMillis: Long = 10_000,
+    /** This device's DPoP proof key, loaded lazily; needed for DPoP environments (null: bearer only). */
+    dpopKey: (() -> DpopKey)? = null,
+    /** Renews DPoP sessions; share one per process so renewals of an environment are serialized and persisted. */
+    private val tokens: EnvironmentTokenRenewer = EnvironmentTokenRenewer(dpopKey),
+    /**
+     * Share one per process with the renewer and the probe: this client derives its own from it and keeps its connection
+     * pool. A shared pool is never evicted by [close]; null gives this client a private pool that [close] evicts.
+     */
+    http: OkHttpClient? = null,
+    /** How long [startSideChat] waits for the shell to list the forked side chat before giving up; tests lower it. */
+    private val sideChatShellWaitMillis: Long = 10_000,
+    /** Parses turn diffs off the main thread; see [loadTurnDiff]. */
+    private val diffParser: DiffParser = UnifiedDiffParserAdapter,
+    /** How long a PR mutation (`runAction`, `comment`) waits before its outcome counts as unknown. */
+    private val pullRequestMutationTimeoutMillis: Long = 60_000,
+    /** Client timeout of one `POST /api/pull-requests/diff` page (T3 `pullRequestDiffHttp`). */
+    private val pullRequestDiffTimeoutMillis: Long = 60_000,
+    /** Budget of `issues.list` / `issues.detail`, which wait on tracker APIs. */
+    private val issueReadTimeoutMillis: Long = 45_000,
+    /** How long `threadHandoff.start` waits: the server answers only after the whole depart (pack, upload, import there). */
+    private val handoffStartTimeoutMillis: Long = 600_000,
+    /**
+     * Ping interval. T3 `PING_TIMEOUT`: a server busy for a few seconds stops answering pings, so the socket is dropped
+     * only when a whole interval (15 s) after a ping brought no frame of any kind.
+     */
+    private val heartbeatIntervalMillis: Long = 15_000,
+    /** T3 `CONNECTION_PROBE_TIMEOUT`: how long [probeStalledSocket] waits for any frame when the host check cannot decide. */
+    private val socketProbeTimeoutMillis: Long = 15_000,
+    /**
+     * This install's `server.reportClientActivity` client id (T3 mobile `mobile-<device id>`); null never reports, as for
+     * a widget's short-lived client. An invalid id is treated as null.
+     */
+    clientActivityId: String? = null,
+    /** How often a foreground app renews its activity lease; tests lower it. */
+    private val clientActivityIntervalMillis: Long = CLIENT_ACTIVITY_INTERVAL_MS,
+) : TrefoilClient {
+    private val clientActivityId = clientActivityId?.takeIf(::clientActivityIdValid)
+    private val authorizer = tokens.authorizer
+    private var renewJob: Job? = null
+    private val mutable = MutableStateFlow(ClientState())
+    override val state: StateFlow<ClientState> = mutable.asStateFlow()
+    private val childApprovalWatcher: Job = scope.launch {
+        mutable.map(::childApprovalTargetSignature).distinctUntilChanged().collectLatest { targets ->
+            refreshChildApprovals(targets)
+        }
+    }
+    private val ownsPool = http == null
+    private val http = (http ?: OkHttpClient()).newBuilder().followRedirects(false).followSslRedirects(false).build()
+    private val fileDownloads = mutableSetOf<Call>()
+    private val fileUploads = mutableSetOf<Call>()
+    @Volatile private var socket: WebSocket? = null
+    @Volatile private var generation = 0L
+    private var heartbeat: Job? = null
+    private var threadSubscription: String? = null
+    /** Server setting `promptSuggestionsEnabled` of the live connection (missing or not a boolean: false). Guarded by [lifecycleLock]. */
+    private var promptSuggestionsEnabled = false
+    /** Request id of the live `orchestration.subscribePromptSuggestion` stream; null once it ended. */
+    private var suggestionSubscription: String? = null
+    /** Thread the suggestion stream was started for; kept after the stream ends so it is never retried for that thread. */
+    private var suggestionThread: String? = null
+    /** Bumped on every suggestion stream start and stop; a handler of an older stream never publishes. */
+    private var suggestionGeneration = 0L
+    /** Capability `htmlPreviewTheme` of the live connection (only a JSON `true`). Guarded by [lifecycleLock]. */
+    private var htmlPreviewThemeSupported = false
+    /** The device's current `html_render` theme (see [setHtmlPreviewTheme]); a device setting, kept across connections. */
+    private var htmlPreviewTheme: HtmlPreviewTheme? = null
+    /** Request id of the live `subscribeHtmlPreviewTheme` stream; null once it ended. */
+    private var themeSubscription: String? = null
+    /** Thread and theme the stream was started for; kept after the stream ends so it is never retried for that pair. */
+    private var themeKey: Pair<String, HtmlPreviewTheme>? = null
+    private val visits = ThreadVisitTracker()
+    private var visitTimer: Job? = null
+    private var threadViewing = false
+    private var shellReady = false
+    /** The current shell subscription (not just the connection) delivered its `synchronized` marker; see [checkpointShell]. */
+    private var shellSynced = false
+    /** The connect of this generation decided how to subscribe the shell; a cache restore after that is refused. */
+    private var shellPlannedEpoch = -1L
+    /** A thread selected before the shell of this connection was synchronized; subscribed (or dropped) at the marker. */
+    private var deferredThread: String? = null
+    /** Request id of the live `orchestration.subscribeShell` stream; replaced by [refreshThreads]. */
+    private var shellSubscription: String? = null
+    /** Completes when the current shell stream's snapshot is synchronized; shared by concurrent [refreshThreads] calls. */
+    private var shellRefresh: CompletableDeferred<Unit>? = null
+    /** The live shell subscription sent `afterSequence` and is still replaying deltas; a full refresh upgrades it. */
+    private var shellReplaying = false
+    /** A full refresh asked for before the connect subscribed the shell: that subscription is then a full snapshot. */
+    private var shellFullWanted = false
+    /** Test seam: runs once the config is parsed, just before the connection is published. */
+    @Volatile internal var beforeConnectPublished: (() -> Unit)? = null
+    /** Shell origin of the live connection from its first server config; what [resyncThreads] resumes against. */
+    private var liveShellOrigin: ShellOrigin? = null
+    private var threadReady = false
+    private var authorized = false
+    private var previewAuthorized = false
+    /** The session holds `settings:write`; [ClientState.canWriteSettings] also needs a live shell. */
+    private var settingsAuthorized = false
+    /** `settings.providerInstances` the live connection's server last reported (null until loaded). Memory only, never logged. */
+    private var settingsProviderInstances: Map<String, JsonObject>? = null
+    /** Model preferences the live connection's server last reported, before [pendingFavorites] apply. */
+    private var serverPreferences = ModelPreferences()
+    /** Favourite changes sent on this connection and not answered yet, oldest first: shown optimistically, never resent. */
+    private val pendingFavorites = mutableListOf<FavoriteChange>()
+    /** Hidden model changes sent on this connection and not answered yet, oldest first. */
+    private val pendingHiddenModels = mutableListOf<HiddenModelChange>()
+    private var serverBrowser = false
+    private var browserScreensFresh = false
+    private var deviceScreensFresh = false
+    private var screenRead = 0L
+    private var deviceScreenRevision = -1L
+    private var previewScreenValue = JsonObject(emptyMap())
+    private val previewScreenEvents = ArrayDeque<JsonObject>()
+    private var previewScreenSubscription: String? = null
+    private var deviceScreenSubscription: String? = null
+    private val optionalScreenStreams = mutableSetOf<String>()
+    /** Request id of the live `subscribeDiscoveredLocalServers` stream; optional, never fails the session. */
+    private var discoverySubscription: String? = null
+    /** Connection generation the discovery stream was started (or rejected) for; it starts at most once per connection. */
+    private var discoveryEpoch = -1L
+    /** Loopback forwards of the live connection by remote port; see [LoopbackPortForwarder]. */
+    private val portForwarders = linkedMapOf<Int, LoopbackPortForwarder>()
+    /** The live connection's shared media ticket for tunnel connections, keyed by connection generation. */
+    private var tunnelTickets: Pair<Long, MediaTicketCache>? = null
+    /** One admission for every forward, matching [tunnelHttp]'s own dispatcher, so tunnels never queue or starve RPC. */
+    private val tunnelAdmission = TunnelAdmission()
+    private val tunnelHttp: OkHttpClient by lazy { tunnelClient(this.http, tunnelAdmission) }
+    @Volatile private var pongAt = 0L
+    /** Arrival of the live connection's latest frame of any kind; a large snapshot in transit keeps it fresh. */
+    @Volatile private var frameAt = 0L
+    /** Counts pongs of the live connection, so [verifyLink] can wait for one newer than its ping. */
+    private val pongs = MutableStateFlow(0L)
+    /** Frames of any kind the live socket delivered (T3 `inboundFrames`): proof the socket is alive that needs no reply. */
+    private val inboundFrames = MutableStateFlow(0L)
+    /** A request went out after the last frame came in (T3 `awaitingReply`). Guarded by [lifecycleLock]. */
+    private var awaitingReply = false
+    /** Watches [awaitingReply] while requests are unanswered; ends once the socket is quiet with nothing awaited. Guarded by [lifecycleLock]. */
+    private var replyWatch: Job? = null
+    /** Set by [setAppForeground]. Guarded by [lifecycleLock]. */
+    private var appForeground = false
+    /** Generation the activity reporter is armed for: set once a connection is published, reset with it. Guarded by [lifecycleLock]. */
+    private var activityEpoch = -1L
+    /** The armed connection's server rejected a report (older server, missing scope); nothing more is sent on it. Guarded by [lifecycleLock]. */
+    private var activityRejected = false
+    /** A foreground report went out on the armed connection, so backgrounding releases it with one report. Guarded by [lifecycleLock]. */
+    private var activityLeased = false
+    private var activityJob: Job? = null
+    private val serial = AtomicLong()
+    private val pending = ConcurrentHashMap<String, CompletableDeferred<JsonElement>>()
+    private val streams = ConcurrentHashMap<String, (JsonObject) -> Unit>()
+    /** Optional `orchestration.subscribeCommandOutput` streams keyed by request id; ending one never fails the session. */
+    private val commandOutputStreamEnders = ConcurrentHashMap<String, () -> Unit>()
+    private val lifecycleLock = Any()
+    private data class UsageKey(val environmentId: String, val range: UsageRange, val timeZone: String, val untilDay: String)
+    private data class CachedUsage(val report: UsageReport, val at: Long)
+    private val usageCache = mutableMapOf<UsageKey, CachedUsage>()
+    private val limitsFinished = mutableMapOf<String, Long>()
+    private var limitsInFlight: Pair<Long, Deferred<Boolean>>? = null
+    /** Validated base of the live connection's route; HTTP side calls (media tickets, downloads, link-state) use it. */
+    private var activeBase: HttpUrl? = null
+    /** Routes of the last multi-route connect, so [reconnect] walks the same plan. */
+    private var lastRoutes: Pair<String, List<EnvironmentRoute>>? = null
+    /** Rows and resume cursor per environment as of the last synchronized shell state; what the local cache stores. */
+    private class ShellCheckpoint(val projects: List<Project>, val threads: List<ThreadSummary>, val cursor: CachedShellCursor?)
+    private val shellCheckpoints = mutableMapOf<String, ShellCheckpoint>()
+    private val checkpoints = MutableSharedFlow<String>(extraBufferCapacity = 64, onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST)
+    /**
+     * Environment ids whose [shellCacheEntry] moved: emitted at each `synchronized` marker of a shell subscription (even
+     * when the rows did not change) and for each later change applied while it stays synchronized. Rows a subscription
+     * applies before its marker (a catch-up or a full refresh) never become a checkpoint, so a failure keeps the last one.
+     */
+    val shellCheckpointed: Flow<String> = checkpoints.asSharedFlow()
+    private val threadSnapshots = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 8, onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST)
+    /** Emits `(environmentId, threadId)` whenever an authoritative thread projection is published, for lightweight disk persistence. */
+    val threadSnapshotUpdated: Flow<Pair<String, String>> = threadSnapshots.asSharedFlow()
+    /** Environments whose server answered 404 to `/api/auth/websocket-ticket/rpc`; reconnects skip straight to the legacy ticket route. */
+    private val legacyTicketEnvironments = ConcurrentHashMap.newKeySet<String>()
+    private var prefetchJob: Job? = null
+    private val hints = MutableSharedFlow<RouteHints>(extraBufferCapacity = 8, onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST)
+    override val routeHints: Flow<RouteHints> = hints.asSharedFlow()
+    /** Last `directEndpoints` reported for the live connection (null: not reported); snapshots emit only on change. */
+    private var directEndpoints: List<DirectEndpointHint>? = null
+    private var configSubscription: String? = null
+    /** The live connection's first `subscribeServerConfig` snapshot while [firstServerConfig] waits for it. */
+    private var firstConfig: CompletableDeferred<JsonObject>? = null
+    /** Whether the connection published its first config; config stream events wait in [earlyConfigEvents] until then. */
+    private var configPublished = false
+    private val earlyConfigEvents = mutableListOf<JsonObject>()
+    /** The live connection's providers as the config stream last reported them: the base of `providerStatusDeltas`. */
+    private var configProviders: List<JsonObject> = emptyList()
+    /** The live connection's preview-tunnel config, kept current by [serverConfigEvent]. Guarded by [lifecycleLock]. */
+    private var tunnelConfig = PreviewTunnelConfig()
+    private var linkStateJob: Job? = null
+    /** [startRouteHints] for the live connection, run at its first shell `synchronized` marker. */
+    private var pendingRouteHints: (() -> Unit)? = null
+    /** Whether the first (first config + link-state) hint went out; earlier snapshots only update [directEndpoints]. */
+    private var initialHintSent = false
+    /**
+     * Whether [directEndpoints] came from the first config snapshot, which T3 builds before network discovery finishes
+     * (e.g. without the Tailscale endpoint), and no later snapshot or [directEndpointsSettleMillis] confirmed it yet.
+     * Hints from such a list only add routes.
+     */
+    private var endpointsProvisional = false
+    /** Mutations between their first local check and their outcome; see [isIdleForRouteSwitch]. */
+    private val mutationsInFlight = java.util.concurrent.atomic.AtomicInteger()
+    fun millisSinceLastPong(): Long? = synchronized(lifecycleLock) {
+        if (socket == null) null else (System.currentTimeMillis() - pongAt).coerceAtLeast(0)
+    }
+    private var refreshSignals: Channel<Unit>? = null
+    private var refreshJob: Job? = null
+    private var projection = JsonObject(emptyMap())
+    private var projectionRevision = 0L
+    private var threadGeneration = 0L
+    /**
+     * Server-paged history of the selected thread (see [loadEarlierHistory]); all guarded by [lifecycleLock]. [heldHistory]
+     * holds the top cursor and any older rows beyond [historyWindow], the last bounded window the server sent. The cursor
+     * is opaque and never logged.
+     */
+    private var heldHistory = HeldHistory.EMPTY
+    private var historyWindow: JsonObject? = null
+    private var historyLoading = false
+    private var historyError: String? = null
+    private var historyCursorKey = 0
+    /**
+     * Identity of the history top: the key of the oldest held row (or, with nothing held, of the window's oldest row).
+     * The server encodes its snapshot sequence into each cursor, so a refetch returns a new cursor string for the same top;
+     * the held cursor stays valid and is kept while this identity is unchanged.
+     */
+    private var historyTopKey: String? = null
+    /** Connection generation whose server lacks the orchestration thread routes (two consecutive 404s without a typed body). */
+    private var historyUnsupportedEpoch = -1L
+    /** Consecutive untyped 404s from the thread routes in [historyMissEpoch]; one can be a proxy during a server restart. */
+    private var historyRouteMisses = 0
+    private var historyMissEpoch = -1L
+    /** The server rejected the held cursor: the next window replaces the held history instead of keeping it. */
+    private var historyResetPending = false
+    // Memory only: navigation/foreground refreshes retain content without writing transcripts to disk. A retained state
+    // keeps its rows and `shellLoaded`, so reconnecting to it shows them at once; a new environment starts unloaded.
+    private val environmentStates = linkedMapOf<String, ClientState>()
+    // Recently viewed threads with their derived rows, so a revisit paints at once (memory only, bounded; see the class).
+    private val threadProjections = ThreadProjectionCache()
+    /** The read-only side-thread stream beside the selected thread; see [InspectorStream]. Guarded by [lifecycleLock]. */
+    private val inspector = InspectorStream(scope, lifecycleLock, object : InspectorStream.Host {
+        override val epoch: Long get() = generation
+        override fun subscribe(threadId: String, handler: (JsonObject) -> Unit): String =
+            subscribe("orchestration.subscribeThread", buildJsonObject { put("threadId", threadId); put("requestCompletionMarker", true) }, handler)
+        override fun interrupt(requestId: String) { streams.remove(requestId); runCatching { send(EffectRpc.signal("Interrupt", requestId)) } }
+        override suspend fun projection(threadId: String, epoch: Long): JsonObject =
+            rpc("orchestration.getThreadProjection", buildJsonObject { put("threadId", threadId) }, epoch).jsonObject
+        override fun publish(transform: (InspectorThread?) -> InspectorThread?) = update { it.copy(inspector = transform(it.inspector)) }
+        override fun cached(threadId: String): CachedThread? = state.value.environment?.id?.let { threadProjections[it to threadId] }
+        override fun remember(threadId: String, entry: CachedThread) {
+            val environmentId = state.value.environment?.id ?: return
+            threadProjections.put(environmentId to threadId, entry, keep = state.value.selectedThreadId?.let { environmentId to it })
+        }
+    })
+    /** Parsed turn diffs per environment (memory only, bounded); see [loadTurnDiff]. */
+    private val turnDiffs = TurnDiffCache()
+    /** Whether [projection] came from the selected thread's own stream since it was selected, not from [threadProjections]. */
+    private var projectionLive = false
+    private fun cacheState() {
+        val current = state.value
+        current.environment?.id?.let { id ->
+            environmentStates.remove(id)
+            environmentStates[id] = current.copy(canWrite = false, canWriteThreads = false, canWriteSettings = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = null, screens = ScreenCatalog(), localServers = LocalServerCatalog(), portForwards = emptyList(), promptSuggestion = null, inspector = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, hostPressure = null, canManageProviders = false, usageAccessAnswers = null, serverSettings = ServerSettingsState())
+            evictRetained()
+        }
+    }
+    /** Keeps the four most recently retained environments; an evicted one loses its cursor and thread projections. */
+    private fun evictRetained() {
+        while (environmentStates.size > 4) {
+            val evicted = environmentStates.keys.first()
+            environmentStates.remove(evicted)
+            if (evicted != state.value.environment?.id) shellCheckpoints.remove(evicted)
+            shellResume.forget(evicted)
+            threadProjections.forgetEnvironment(evicted)
+            turnDiffs.forgetEnvironment(evicted)
+        }
+    }
+    private fun update(block: (ClientState) -> ClientState) = mutable.update(block)
+    private fun url(value: String, allowInsecureHttp: Boolean = false): HttpUrl = validatedEnvironmentUrl(value, allowInsecureHttp)
+    /**
+     * [enqueued] runs the call on OkHttp's dispatcher and only suspends for it, so a cancelled caller returns at once
+     * even while the call is stuck where cancelling it does not reach (a DNS lookup); route preflights use it so a
+     * losing route never holds up the winner.
+     */
+    private suspend fun fetch(request: Request, timeoutMillis: Long? = null, enqueued: Boolean = false): JsonObject {
+        val call = http.newCall(request)
+        timeoutMillis?.let { call.timeout().timeout(it, java.util.concurrent.TimeUnit.MILLISECONDS) }
+        if (!enqueued) return execute(call)
+        val response = suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onResponse(call: Call, response: Response) { if (continuation.isActive) continuation.resume(response) else response.close() }
+                override fun onFailure(call: Call, e: java.io.IOException) { if (continuation.isActive) continuation.resumeWithException(e) }
+            })
+        }
+        // Cancelling the call reaches a body read stalled after the headers; the response is closed even when
+        // cancellation lands before the IO dispatch runs the read.
+        return try {
+            withContext(Dispatchers.IO) {
+                val cancellation = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) { try { awaitCancellation() } finally { call.cancel() } }
+                try { response.use(::parseFetched) } finally { cancellation.cancel() }
+            }
+        } finally { response.close() }
+    }
+    private fun parseFetched(response: Response): JsonObject {
+        if (!response.isSuccessful) throw HttpFailure(response.code, authorizer.shouldRetry(response), if (response.code in ERROR_BODY_STATUSES) errorBody(response) else null)
+        return EffectRpc.json.parseToJsonElement(response.body?.string() ?: error("Empty server response")).jsonObject
+    }
+    private suspend fun execute(call: Call): JsonObject = withContext(Dispatchers.IO) {
+        // A cancelled caller (superseded connect, abandoned preflight) cancels the blocking call instead of waiting it out.
+        val cancellation = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) { try { awaitCancellation() } finally { call.cancel() } }
+        try {
+            call.execute().use(::parseFetched)
+        } finally { cancellation.cancel() }
+    }
+    /**
+     * Authenticated HTTP to an already verified [url] with the saved token's scheme. A DPoP token due for renewal is
+     * renewed at [url]'s host first. A DPoP `replay` or clock-skew answer gets exactly one retry with a fresh proof; any
+     * other DPoP 401 renews once and retries; anything else propagates (401/403: pair again). [headers] are added to
+     * every attempt (e.g. [ORCHESTRATION_PROTOCOL_HEADER]).
+     */
+    private suspend fun authorizedFetch(environment: SavedEnvironment, method: String, url: HttpUrl, timeoutMillis: Long? = null, body: JsonObject? = null, headers: Map<String, String> = emptyMap()): JsonObject {
+        val base = url.newBuilder().encodedPath("/").query(null).fragment(null).build()
+        var current = usableToken(environment, base)
+        // Off the caller's thread: a DPoP proof is a keystore signature.
+        suspend fun request() = withContext(Dispatchers.IO) {
+            authorizer.authorize(Request.Builder().url(url).apply { headers.forEach { (name, value) -> header(name, value) } }, current, method, url).apply { if (method == "POST") post(body?.toString()?.toRequestBody(JSON_MEDIA_TYPE) ?: ByteArray(0).toRequestBody()) }.build()
+        }
+        return try { fetch(request(), timeoutMillis) } catch (error: HttpFailure) {
+            when {
+                error.dpopRetry -> fetch(request(), timeoutMillis)
+                error.status == 401 && current.tokenType == AccessTokenType.DPoP -> {
+                    current = tokens.fresh(current, base, rejectedToken = current.accessToken).also(::adoptToken)
+                    fetch(request(), timeoutMillis)
+                }
+                else -> throw error
+            }
+        }
+    }
+    /** The newest token for [environment], renewed when due; a renewal that cannot reach the host keeps an unexpired token. */
+    private suspend fun usableToken(environment: SavedEnvironment, base: HttpUrl): SavedEnvironment {
+        if (environment.tokenType != AccessTokenType.DPoP) return environment
+        return try { tokens.fresh(environment, base).also(::adoptToken) } catch (error: TokenRenewalUnavailable) {
+            tokens.current(environment).takeUnless(tokens::isExpired) ?: throw error
+        }
+    }
+    /**
+     * A renewal keeps the live session (and its socket); only the connected environment's token fields change, and only
+     * when [renewed] renews the live token's own session: a late renewal of an older session never replaces a newer pairing.
+     */
+    private fun adoptToken(renewed: SavedEnvironment) = synchronized(lifecycleLock) {
+        update { state ->
+            val live = state.environment?.takeIf { it.id == renewed.id && it.accessToken != renewed.accessToken } ?: return@update state
+            tokens.current(live).takeIf { it.accessToken == renewed.accessToken }?.let { state.copy(environment = live.withTokenOf(renewed)) } ?: state
+        }
+    }
+    /**
+     * Renews the live connection's DPoP token [EnvironmentTokenRenewer.RENEW_BEFORE_EXPIRY_MS] before it expires, at the
+     * verified [base]. A failed attempt retries (the session outlives the token); a definite refusal ends the connection.
+     */
+    private fun startRenewal(epoch: Long, base: HttpUrl) = synchronized(lifecycleLock) {
+        if (epoch != generation || state.value.environment?.tokenType != AccessTokenType.DPoP) return@synchronized
+        renewJob?.cancel()
+        renewJob = scope.launch {
+            var failed = false
+            while (isActive && epoch == generation) {
+                val environment = state.value.environment?.let(tokens::current) ?: break
+                val expiresAt = environment.accessTokenExpiresAtMillis ?: break
+                val now = System.currentTimeMillis()
+                val wait = expiresAt - EnvironmentTokenRenewer.RENEW_BEFORE_EXPIRY_MS - now
+                // The floor spaces out retries and keeps a short-lived token or a clock jump from spinning.
+                delay(if (failed) maxOf(wait, if (now < expiresAt) 5_000 else EnvironmentTokenRenewer.RENEW_BEFORE_EXPIRY_MS) else maxOf(wait, 0))
+                if (epoch != generation) break
+                failed = try { adoptToken(tokens.fresh(state.value.environment ?: break, base)); false }
+                catch (error: CancellationException) { throw error }
+                catch (_: TokenRenewalUnavailable) { true }
+                catch (error: Exception) { fail(epoch, error.message ?: "Sign-in expired; pair again"); break }
+                if (!failed) delay(1_000)
+            }
+        }
+    }
+    /** [dpopRetry]: a DPoP rejection one fresh proof can fix (see [EnvironmentAuthorizer.shouldRetry]). */
+    /** A small JSON error body (T3 HttpApi errors), or null; it may hold host text, so it is never logged. */
+    private fun errorBody(response: Response): JsonObject? =
+        runCatching { EffectRpc.json.parseToJsonElement(response.peekBody(65_536).string()) as? JsonObject }.getOrNull()
+    /** [body]: the parsed error object of a 400, 404, 500 or 503 (T3 HttpApi errors; PR endpoints answer their typed errors with a 503). */
+    private class HttpFailure(val status: Int, val dpopRetry: Boolean = false, val body: JsonObject? = null) : IllegalStateException(if (status == 401 || status == 403) "Authorization expired or denied; pair again" else "Server HTTP error $status")
+    /** The server answered with a failure Exit: a definite answer, not a lost reply. */
+    /**
+     * A definite rejection: [error] is the first typed `Fail` error as sent (PR failures map it), [reason] the same error reduced to
+     * content-free fields (null for a `Die`).
+     */
+    private class ServerRejected(val error: JsonObject? = null, val reason: RpcFailReason? = null) : IllegalStateException("Server rejected request; refresh before trying again")
+    /** A local check stopped the command before anything was transmitted: nothing changed, so the session stays usable. */
+    private class CommandNotSent : IllegalStateException("The thread changed or went stale; the command was not sent")
+    /** A success Exit whose value is not a dispatch receipt (`{sequence: non-negative integer}`): the outcome is uncertain. */
+    private class MalformedReceipt : IllegalStateException("Server answered without a command receipt")
+    /** Part of a stop was sent, but work remains that nothing this client may send can stop. */
+    private class PartialStop : IllegalStateException("Some agent work could not be stopped from here; use another T3 client")
+    /** The server answered with an interrupted Exit: it stopped handling the request, so the outcome is unknown. */
+    private class RequestInterrupted : IllegalStateException("Server interrupted the request; the outcome is uncertain")
+    /** No reply in time. Deliberately not a CancellationException, so callers cannot swallow it as cancellation. */
+    internal class RequestTimedOut : IllegalStateException("Server did not answer in time; the outcome is uncertain")
+    /** The config stream was rejected or ended before its first snapshot: the connect asks `server.getConfig` instead. */
+    private class ConfigStreamUnavailable : IllegalStateException("Server config stream unavailable")
+    /** Credential-free: the public descriptor never receives a token. */
+    private suspend fun descriptor(base: HttpUrl, timeoutMillis: Long? = null, enqueued: Boolean = false, requireProtocol: Boolean = true): JsonObject = fetch(Request.Builder().url(base.resolve("/.well-known/t3/environment")!!).build(), timeoutMillis, enqueued).also {
+        if (requireProtocol && !supportsProtocol(it)) throw PairingException(UNSUPPORTED_PROTOCOL)
+    }
+    private fun supportsProtocol(descriptor: JsonObject) = (descriptor["orchestrationProtocolVersion"] as? JsonPrimitive)?.intOrNull == 2
+    override suspend fun pair(pairingUrl: String, name: String, allowInsecureHttp: Boolean): SavedEnvironment = try {
+        val target = parsePairingLink(pairingUrl)
+        val base = url(target.baseUrl, allowInsecureHttp)
+        val credential = target.token
+        val info = descriptor(base)
+        val form = FormBody.Builder().add("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange")
+            .add("subject_token", credential).add("subject_token_type", "urn:t3:params:oauth:token-type:environment-bootstrap")
+            .add("requested_token_type", "urn:ietf:params:oauth:token-type:access_token")
+            .add("client_label", name.ifBlank { "Trefoil" }).add("client_device_type", "mobile").add("client_os", "Android").build()
+        currentCoroutineContext().ensureActive()
+        val tokenUrl = base.resolve("/oauth/token")!!
+        // A host advertising `accessTokenRenewal` binds a token exchanged with a proof (no `ath`) to this key, on a session
+        // the device renews itself (T3 client runtime `preparePairingRegistration`). It checks the proof before spending
+        // the credential, so one retry after `replay`/clock skew is safe. Other hosts, or no usable key: plain bearer.
+        val renewable = (info["capabilities"] as? JsonObject)?.get("accessTokenRenewal")?.let { it as? JsonPrimitive }?.takeUnless { it.isString }?.booleanOrNull == true
+        suspend fun exchange(): Request {
+            val proof = if (renewable && authorizer.supportsDpop) withContext(Dispatchers.IO) { try { authorizer.proof("POST", tokenUrl, null) } catch (_: DpopKeyUnavailable) { null } } else null
+            return Request.Builder().url(tokenUrl).post(form).apply { if (proof != null) header("DPoP", proof) }.build()
+        }
+        val sent = exchange()
+        val token = try { fetch(sent) } catch (error: HttpFailure) { if (!error.dpopRetry || sent.header("DPoP") == null) throw error; fetch(exchange()) }
+        currentCoroutineContext().ensureActive()
+        val tokenType = when (token.string("token_type")) {
+            "Bearer" -> AccessTokenType.Bearer
+            "DPoP" -> AccessTokenType.DPoP.also { require(sent.header("DPoP") != null) { "Server issued a DPoP token without a proof" } }
+            else -> throw IllegalArgumentException("Server issued an unsupported token type")
+        }
+        require(token.string("access_token").isNotBlank()) { "Server returned an empty access token" }
+        val expiresAt = (token["expires_in"] as? JsonPrimitive)?.takeUnless { it.isString }?.doubleOrNull?.takeIf { it > 0 }?.let { System.currentTimeMillis() + (it * 1000).toLong() }
+        SavedEnvironment(info.string("environmentId").ifBlank { error("Missing environment identity") }, name.ifBlank { info.string("label") }, base.toString(), token.string("access_token"), allowInsecureHttp = allowInsecureHttp && base.scheme == "http" && isPrivateLanAddress(base.host),
+            tokenType = tokenType, accessTokenExpiresAtMillis = expiresAt).also { tokens.forget(it.id) }
+    } catch (error: CancellationException) { throw error }
+    catch (error: PairingException) { throw error }
+    catch (error: HttpFailure) { throw PairingException(if (error.status == 401 || error.status == 403) "Pairing token expired or was denied. Generate a new pairing link." else "Pairing server returned HTTP ${error.status}. Check the server and try again.") }
+    catch (_: Exception) { throw PairingException("Pairing failed. Check the link, network, and server compatibility, then try again.") }
+
+    /** Connects to `environment.baseUrl` as a single route (an SSH environment's ephemeral loopback is an `Ssh` route). */
+    override suspend fun connect(environment: SavedEnvironment) {
+        val kind = if (environment.ssh != null) RouteKind.Ssh else classifyRoute(environment.baseUrl, environment.tunnelHost())
+        synchronized(lifecycleLock) { lastRoutes = null }
+        connectThrough(environment, listOf(EnvironmentRoute(kind, environment.baseUrl, RouteSource.Paired)))
+    }
+
+    override suspend fun connect(environment: SavedEnvironment, routes: List<EnvironmentRoute>) {
+        if (routes.isEmpty()) throw PairingException("No address to reach this machine. Pair it again.")
+        synchronized(lifecycleLock) { lastRoutes = environment.id to routes.toList() }
+        connectThrough(environment, routes)
+    }
+
+    private data class SelectedRoute(val route: EnvironmentRoute, val base: HttpUrl, val session: JsonObject)
+    /** A route's preflight that did not verify, with why ([ConnectFailure]). */
+    private class RouteFailure(val kind: ConnectFailure, val error: Exception, val incompatible: Boolean = false)
+    /** [selectRoute] found no usable route; [error] is the one reported (its message is kept), [kind] the typed reason. */
+    private class RouteSelectionFailed(val kind: ConnectFailure, val error: Exception, val incompatible: Boolean = false) : Exception(error.message)
+
+    /** A route that failed before a successful session check, other than a rejected sign-in, policy or identity. */
+    private fun preSessionKind(error: Exception): ConnectFailure = when (error) {
+        is PairingException -> ConnectFailure.Identity
+        else -> ConnectFailure.Unreachable
+    }
+
+    /**
+     * Preflights [routes] concurrently: each passes the URL policy and must answer the credential-free descriptor as
+     * `environment.id` within its kind's timeout before the bearer may go to it. The best-ranked verified route wins;
+     * once any route verifies, better-ranked routes still in flight get [ROUTE_HEAD_START_MS] (within their own
+     * timeout) to answer before a worse one is chosen. The token goes to the chosen route only. A route that is
+     * blocked, silent, failing or another machine is skipped, and so is one whose session read fails; a session that
+     * rejects the token (401/403 or not authenticated) stops, since the token belongs to the host and is dead on every
+     * route. Losers are cancelled. When every route fails, the error reported is, as in T3 `connectOverRoutes`
+     * (#43674, #44365): this machine answering with an unsupported protocol (the same server on every route), else a
+     * route that answered and then failed (it retries), else a direct route's refusal (URL policy or
+     * another machine: a silent route cannot explain why an answering host refused), else a route that never answered,
+     * else a tunnel refusal (a T3 Connect refusal says nothing about the direct routes, so it never outranks them).
+     * Within each, the last route's, as in a walk in order.
+     */
+    private suspend fun selectRoute(environment: SavedEnvironment, routes: List<EnvironmentRoute>, epoch: Long): SelectedRoute = coroutineScope {
+        // Per route: null while its preflight runs, then the verified base (HttpUrl) or the failure (Exception).
+        val preflights = java.util.concurrent.atomic.AtomicReferenceArray<Any?>(routes.size)
+        val settled = MutableStateFlow(0)
+        routes.forEachIndexed { index, route ->
+            launch {
+                val timeout = routeTimeoutMillis(route.kind)
+                val outcome: Any = try {
+                    val base = try { url(route.baseUrl, environment.allowInsecureHttp) }
+                        catch (error: PairingException) { throw RouteSelectionFailed(ConnectFailure.UrlPolicy, error) }
+                    // OkHttp's call timeout cannot interrupt a DNS lookup; the coroutine timeout ends the wait regardless.
+                    val answer = withTimeoutOrNull(timeout) { descriptor(base, timeout, enqueued = true, requireProtocol = false) } ?: throw java.io.InterruptedIOException("timeout")
+                    if (answer.string("environmentId") != environment.id) throw PairingException("Environment identity changed; pair again")
+                    // The saved machine itself answered: an incompatible server is the same server on every route (T3 `unsupported`).
+                    if (!supportsProtocol(answer)) throw RouteSelectionFailed(ConnectFailure.Identity, PairingException(UNSUPPORTED_PROTOCOL), incompatible = true)
+                    base
+                } catch (error: CancellationException) { throw error }
+                catch (error: RouteSelectionFailed) { RouteFailure(error.kind, error.error, error.incompatible) }
+                catch (error: Exception) { RouteFailure(preSessionKind(error), error) }
+                preflights.set(index, outcome)
+                settled.update { it + 1 }
+            }
+        }
+        val failures = arrayOfNulls<Exception>(routes.size)
+        val kinds = arrayOfNulls<ConnectFailure>(routes.size)
+        val tried = BooleanArray(routes.size)
+        // The route answered its descriptor as this machine, then its session read failed.
+        val answered = BooleanArray(routes.size)
+        // The route answered as this machine with an orchestration protocol this app does not speak.
+        val incompatible = BooleanArray(routes.size)
+        try {
+            while (true) {
+                val index = preferredRoute(preflights, tried, settled) ?: break
+                tried[index] = true
+                val base = preflights.get(index) as HttpUrl
+                currentCoroutineContext().ensureActive()
+                if (epoch != generation) throw RouteSelectionFailed(ConnectFailure.Other, IllegalStateException("Connection was cancelled"))
+                // Identity verified: the bearer goes to this route only.
+                val session = try { authorizedFetch(environment, "GET", base.resolve("/api/auth/session")!!) }
+                catch (error: CancellationException) { throw error }
+                catch (error: HttpFailure) {
+                    if (error.status == 401 || error.status == 403) throw RouteSelectionFailed(ConnectFailure.AuthRejected, error)
+                    failures[index] = error; kinds[index] = ConnectFailure.Unreachable; answered[index] = true; continue
+                }
+                catch (error: DpopKeyUnavailable) { throw RouteSelectionFailed(ConnectFailure.AuthRejected, error) }
+                catch (error: TokenRenewalRejected) { throw RouteSelectionFailed(ConnectFailure.AuthRejected, error) }
+                catch (error: Exception) { failures[index] = error; kinds[index] = ConnectFailure.Unreachable; answered[index] = true; continue }
+                if (session["authenticated"]?.jsonPrimitive?.booleanOrNull != true)
+                    throw RouteSelectionFailed(ConnectFailure.AuthRejected, IllegalArgumentException("Authorization expired; pair again"))
+                return@coroutineScope SelectedRoute(routes[index], base, session)
+            }
+            routes.indices.forEach { index ->
+                if (failures[index] == null) (preflights.get(index) as? RouteFailure)?.let { failures[index] = it.error; kinds[index] = it.kind; incompatible[index] = it.incompatible }
+            }
+            fun lastFailed(predicate: (Int) -> Boolean) = routes.indices.lastOrNull { failures[it] != null && predicate(it) }
+            val refused = { index: Int -> kinds[index] != ConnectFailure.Unreachable }
+            val reported = lastFailed { incompatible[it] }
+                ?: lastFailed { answered[it] }
+                ?: lastFailed { refused(it) && routes[it].kind != RouteKind.Tunnel }
+                ?: lastFailed { !refused(it) }
+                ?: lastFailed { true }
+                ?: throw RouteSelectionFailed(ConnectFailure.Other, PairingException("No address to reach this machine. Pair it again."))
+            throw RouteSelectionFailed(kinds[reported]!!, failures[reported]!!)
+        } finally { coroutineContext.cancelChildren() }
+    }
+
+    /**
+     * The best-ranked untried route whose preflight verified, once no better-ranked untried route is still running or
+     * the head start since a verified answer is over; null when every untried route failed its preflight.
+     */
+    private suspend fun preferredRoute(preflights: java.util.concurrent.atomic.AtomicReferenceArray<Any?>, tried: BooleanArray, settled: StateFlow<Int>): Int? {
+        var deadline: Long? = null
+        while (true) {
+            val seen = settled.value
+            var betterRunning = false
+            var verified = -1
+            for (index in 0 until preflights.length()) {
+                if (tried[index]) continue
+                when (preflights.get(index)) {
+                    null -> betterRunning = true
+                    is HttpUrl -> { verified = index; break }
+                }
+            }
+            if (!betterRunning) return verified.takeIf { it >= 0 }
+            if (verified < 0) { settled.first { it != seen }; continue }
+            val now = System.nanoTime()
+            val until = deadline ?: (now + ROUTE_HEAD_START_MS * 1_000_000).also { deadline = it }
+            val remaining = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(until - now)
+            if (remaining <= 0 || withTimeoutOrNull(remaining) { settled.first { it != seen } } == null) return verified
+        }
+    }
+
+    private suspend fun connectThrough(environment: SavedEnvironment, routes: List<EnvironmentRoute>) {
+        disconnect()
+        val epoch = generation
+        synchronized(lifecycleLock) {
+            if (state.value.environment?.id != environment.id) usageCache.clear()
+            forgetPullRequests { it != environment.id }
+            turnDiffs.retainOnly(environment.id)
+            val retained = environmentStates[environment.id] ?: ClientState()
+            projection = JsonObject(emptyMap())
+            // The inspector's stream ended with the old connection; a reconnect to the same environment keeps its stale rows.
+            val staleInspector = state.value.inspector?.takeIf { state.value.environment?.id == environment.id }?.copy(ready = false)
+            update { retained.copy(inspector = staleInspector, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, hostPressure = null, canManageProviders = false, usageAccessAnswers = null, environment = environment, connection = ConnectionStatus.Connecting, canWrite = false, canWriteThreads = false, canWriteSettings = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = null, settlementUndo = null, threadActionsConfigured = false, activeRoute = null,
+                localServers = LocalServerCatalog(), previewTunnelSetting = null, previewTunnelDisabled = false, portForwards = emptyList(), promptSuggestion = null) }
+        }
+        // Set once the session check succeeded: any later failure is [ConnectFailure.AfterSession].
+        var sessionChecked = false
+        try {
+            val (route, base, session) = selectRoute(environment, routes, epoch)
+            sessionChecked = true
+            suspend fun ticketRequest(path: String) = authorizedFetch(environment, "POST", base.resolve(path)!!)
+            val permissions = (session["permissions"] ?: session["scopes"]) as? JsonArray
+            val mayOperate = permissions?.any { it.jsonPrimitive.content == "orchestration:operate" } == true
+            val mayReadUsage = permissions?.any { (it as? JsonPrimitive)?.contentOrNull == "diagnostics:read" } == true
+            val mayWriteSettings = permissions?.any { (it as? JsonPrimitive)?.contentOrNull == "settings:write" } == true
+            val mayManageProviders = grantsProvidersManage(
+                (session["permissions"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull },
+                (session["scopes"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty())
+            val mayWriteSourceControl = permissions?.any { (it as? JsonPrimitive)?.contentOrNull == "source-control:write" } == true
+            val mayWriteAccess = permissions?.any { (it as? JsonPrimitive)?.contentOrNull == "access:write" } == true
+            val ticket = if (environment.id in legacyTicketEnvironments) {
+                ticketRequest("/api/auth/websocket-ticket")
+            } else {
+                try { ticketRequest("/api/auth/websocket-ticket/rpc") } catch (error: HttpFailure) {
+                    if (error.status != 404) throw error
+                    legacyTicketEnvironments.add(environment.id)
+                    ticketRequest("/api/auth/websocket-ticket")
+                }
+            }
+            require(ticket.string("ticket").isNotBlank()) { "Missing WebSocket ticket" }
+            synchronized(lifecycleLock) { check(epoch == generation) { "Connection was cancelled" }; activeBase = base }
+            val socketBase = base.newBuilder().encodedPath("/ws").query(null).build()
+            // A DPoP session's RPC ticket is bound to the key; the upgrade cannot carry headers, so its proof (GET, the
+            // http(s) /ws URL, `ath` over the ticket) travels in the `dpop` query parameter.
+            val upgradeProof = if (environment.tokenType == AccessTokenType.DPoP) withContext(Dispatchers.IO) { authorizer.proof("GET", socketBase, ticket.string("ticket")) } else null
+            val endpoint = socketBase.newBuilder().addQueryParameter("wsTicket", ticket.string("ticket")).addQueryParameter("orchestrationProtocol", "2")
+                .apply { if (upgradeProof != null) addQueryParameter("dpop", upgradeProof) }.build()
+            val opened = CompletableDeferred<Unit>()
+            socket = http.newWebSocket(Request.Builder().url(endpoint).build(), object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) { synchronized(lifecycleLock) { if (epoch == generation) opened.complete(Unit) else webSocket.cancel() } }
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val active = synchronized(lifecycleLock) {
+                        if (epoch != generation) false else {
+                            frameAt = System.currentTimeMillis(); awaitingReply = false; inboundFrames.update { it + 1 }; true
+                        }
+                    }
+                    if (!active) return
+                    // Decode large JSON frames outside lifecycleLock so UI/main-thread lock callers are never blocked by parsing.
+                    val decoded = try { EffectRpc.decode(text, maxFrameChars) }
+                        catch (error: FrameTooLarge) { synchronized(lifecycleLock) { if (epoch == generation) oversizedFrame(epoch, error) }; return }
+                        catch (_: Exception) { synchronized(lifecycleLock) { if (epoch == generation) fail(epoch, "Invalid server RPC response") }; return }
+                    for (frame in decoded) {
+                        if (epoch != generation) break
+                        synchronized(lifecycleLock) { if (epoch == generation) receive(frame) }
+                    }
+                }
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { opened.completeExceptionally(IllegalStateException("Connection failed")); fail(epoch, "Connection lost; any pending command outcome is uncertain. Reconnect to refresh.") }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { fail(epoch, "Connection closed; reconnect to refresh") }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+            })
+            withTimeout(connectionTimeoutMillis) { opened.await() }
+            pongAt = System.currentTimeMillis()
+            heartbeat = scope.launch {
+                // Frames counted when the last ping went out; null before the first. Counting frames instead of reading
+                // the clock keeps a device waking from doze from dropping a socket whose pong arrived before it slept.
+                var framesAtPing: Long? = null
+                while (isActive && epoch == generation) {
+                    delay(heartbeatIntervalMillis)
+                    // A socket torn down between the delay and the ping must not crash the app scope.
+                    synchronized(lifecycleLock) {
+                        if (epoch != generation) return@launch
+                        if (framesAtPing == inboundFrames.value) { fail(epoch, "Connection timed out; any pending command outcome is uncertain. Reconnect to refresh."); return@launch }
+                        if (socket?.send(EffectRpc.signal("Ping").toString()) != true) { fail(epoch, "Connection lost; reconnect to refresh"); return@launch }
+                        framesAtPing = inboundFrames.value
+                    }
+                }
+            }
+            // Without a cursor that could resume these rows, the shell snapshot does not depend on the config: ask for both
+            // at once (config first, so its small snapshot leads). With one, the config's origin decides whether the cursor
+            // still resumes, so the shell waits for it.
+            val early = synchronized(lifecycleLock) {
+                check(epoch == generation) { "Connection was cancelled" }
+                shellPlannedEpoch = epoch
+                !shellResume.mayResume(environment.id, ShellRows(state.value.projects, state.value.threads))
+            }
+            val config = coroutineScope {
+                val reply = async(start = CoroutineStart.UNDISPATCHED) { firstServerConfig(epoch, environment.id) }
+                if (early) subscribeShellBeforeOrigin(epoch, environment.id)
+                reply.await()
+            }
+            // Parsed outside the lock; the epoch check and everything this connection publishes then happen in one locked
+            // block, so a stream failure in between can never be overwritten by a stale Connected.
+            val mayPreview = permissions?.any { it.jsonPrimitive.content == "preview:operate" } == true
+            val browserCapable = config.obj("environment").obj("capabilities")["serverBrowser"]?.jsonPrimitive?.booleanOrNull == true
+            val threadStop = (config.obj("environment").obj("capabilities")["threadStop"] as? JsonPrimitive)?.booleanOrNull == true
+            val sideChats = (config.obj("environment").obj("capabilities")["sideChats"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull == true
+            val pullRequestsCapable = (config.obj("environment").obj("capabilities")["pullRequests"] as? JsonPrimitive)?.booleanOrNull == true
+            val pullRequestChecksCapable = (config.obj("environment").obj("capabilities")["pullRequestChecks"] as? JsonPrimitive)?.booleanOrNull == true
+            val issues = (config.obj("environment").obj("capabilities")["issues"] as? JsonPrimitive)?.booleanOrNull == true
+            val handoffSupported = threadHandoffSupported(config)
+            val workspaceMoves = threadWorkspaceMovesSupported(config)
+            val issueLinkedThreads = issues && (config.obj("environment").obj("capabilities")["issueLinkedThreads"] as? JsonPrimitive)?.booleanOrNull == true
+            // The capability only says the server honors `enablePreviewTunnel` (absent where the tunnel cannot be switched off);
+            // whether the tunnel is off comes from the config's effective value.
+            val tunnel = PreviewTunnelConfig().withConfig(config)
+            val models = catalogModels(config.objects("providers"))
+            val defaultMode = RuntimeMode.fromWire(config.obj("settings").string("defaultRuntimeMode"))
+            val (defaultModel, projectDefaults) = newThreadDefaults(config["settings"] as? JsonObject)
+            val preferences = modelPreferences(config["settings"] as? JsonObject, ModelPreferences())
+            val origin = shellOrigin(environment.id, config)
+            val providers = providerInstances(config)
+            val endpoints = directEndpointHints(config)
+            val suggestions = promptSuggestionsSetting(config["settings"] as? JsonObject)
+            val parsedServerSettings = parseServerSettings(config["settings"] as? JsonObject)
+            beforeConnectPublished?.invoke()
+            synchronized(lifecycleLock) {
+                check(epoch == generation) { "Connection was cancelled" }
+                promptSuggestionsEnabled = suggestions
+                htmlPreviewThemeSupported = htmlPreviewThemeCapability(config)
+                authorized = mayOperate; previewAuthorized = mayPreview; settingsAuthorized = mayWriteSettings; serverPreferences = preferences; serverBrowser = browserCapable
+                directEndpoints = endpoints; tunnelConfig = tunnel; liveShellOrigin = origin; shellResume.originKnown(origin)
+                configProviders = config.objects("providers")
+                val commands = catalogProviderCommands(configProviders)
+                applyScratchRoot(scratchWorkspaceRoot(config))
+                settingsProviderInstances = providerInstanceSettings(config["settings"] as? JsonObject)
+                update { it.copy(canManageProviders = mayManageProviders, usageAccessAnswers = settingsProviderInstances?.let(::usageAccessAnswers)) }
+                // An early shell synchronized before its origin was known has a checkpoint without its cursor.
+                if (shellSynced) checkpointShell(marker = false)
+                update { it.copy(connection = ConnectionStatus.Connected, threadActionsConfigured = true, activeRoute = route, canReadUsage = mayReadUsage, models = models, providers = providers, providerCommands = commands, defaultRuntimeMode = defaultMode, defaultModelSelection = defaultModel, projectDefaults = projectDefaults, modelPreferences = preferences, serverSettings = parsedServerSettings, threadStopSupported = threadStop, sideChatsSupported = sideChats, threadWorkspaceMovesSupported = workspaceMoves, issuesSupported = issues, issueLinkedThreadsSupported = issueLinkedThreads, pullRequestsSupported = pullRequestsCapable, pullRequestChecksSupported = pullRequestChecksCapable, threadHandoffSupported = handoffSupported, canWriteSourceControl = mayWriteSourceControl, canWriteAccess = mayWriteAccess, previewTunnelSetting = tunnel.capability, previewTunnelDisabled = tunnel.disabled,
+                    selectedModel = it.selectedModel?.let { selected -> models.firstOrNull { m -> m.instanceId == selected.instanceId && m.model == selected.model } ?: selected }) }
+                // Route hints (a second config snapshot and the link-state read) would compete with the snapshot on a slow
+                // link; they wait for the shell's synchronized marker.
+                pendingRouteHints = { startRouteHints(epoch, environment, base) }
+                syncPromptSuggestion()
+                syncHtmlPreviewTheme()
+                activityEpoch = epoch; activityRejected = false; activityLeased = false
+                scheduleActivityReports()
+                // Without a live config stream (rejected, or ended), nothing keeps the setting and policy current.
+                if (configSubscription == null) configStreamLost() else parseHostPressure(config["hostPressure"])?.let(::applyHostPressure)
+                // Stream events that followed the first snapshot apply on top of it, in order.
+                configPublished = true
+                earlyConfigEvents.toList().also { earlyConfigEvents.clear() }.forEach { serverConfigEvent(epoch, environment.id, it) }
+            }
+            if (!early) subscribeShell(epoch, environment.id, origin)
+            // An early shell may already be synchronized; writes still needed Connected, so re-evaluate them now.
+            synchronized(lifecycleLock) { if (epoch == generation) { writable(); shellLive() } }
+            startRenewal(epoch, base)
+            synchronized(lifecycleLock) {
+                if (epoch != generation) return@synchronized
+                // An early shell is already synchronized: a selected thread it no longer lists is dropped, never subscribed.
+                state.value.selectedThreadId?.let { id -> if (shellReady && state.value.threads.none { it.id == id }) clearThreadSelection() else selectThreadNow(id) }
+            }
+        } catch (error: CancellationException) {
+            if (error is TimeoutCancellationException && currentCoroutineContext().isActive) {
+                val message = "T3 connection timed out. Check the server and network, then try again."
+                fail(epoch, message)
+                throw PairingException(message, if (sessionChecked) ConnectFailure.AfterSession else ConnectFailure.Other)
+            }
+            // Superseded, paused or cancelled by the user: close, but never silently.
+            synchronized(lifecycleLock) { if (epoch == generation) disconnectNow("Connection attempt was cancelled. Reconnect to continue.") }
+            throw error
+        }
+        catch (thrown: Exception) {
+            val kind = when {
+                thrown is RouteSelectionFailed -> thrown.kind
+                sessionChecked -> ConnectFailure.AfterSession
+                else -> ConnectFailure.Other
+            }
+            val error = (thrown as? RouteSelectionFailed)?.error ?: thrown
+            val message = when (error) {
+                is PairingException -> error.message ?: "Connection failed"
+                is HttpFailure, is DpopKeyUnavailable, is TokenRenewalRejected, is TokenRenewalUnavailable -> error.message ?: "Connection failed"
+                is RequestTimedOut, is java.io.InterruptedIOException -> "T3 connection timed out. Check the server and network, then try again."
+                else -> "Connection failed. Check the network and server, or pair again."
+            }
+            fail(epoch, message)
+            throw PairingException(message, kind)
+        }
+    }
+
+    /**
+     * The connection's first server config: the first `subscribeServerConfig` snapshot (T3 mobile's `initialConfig`),
+     * so the full config never travels twice. The stream stays open for later updates (see [serverConfigEvent]); it
+     * is optional, so its later end never fails the session. A server that rejects or ends it before the snapshot
+     * answers `server.getConfig` instead, and the stream then counts as lost.
+     */
+    private suspend fun firstServerConfig(epoch: Long, environmentId: String): JsonObject {
+        val first = CompletableDeferred<JsonObject>()
+        synchronized(lifecycleLock) {
+            check(epoch == generation) { "Connection was cancelled" }
+            firstConfig = first; configPublished = false; earlyConfigEvents.clear()
+            configSubscription = subscribe("subscribeServerConfig", SERVER_CONFIG_SUBSCRIPTION_INPUT) { event -> serverConfigEvent(epoch, environmentId, event) }
+        }
+        val snapshot = try { withTimeoutOrNull(requestTimeoutMillis) { first.await() } ?: throw RequestTimedOut() } catch (_: ConfigStreamUnavailable) { null }
+        // getConfig resolves discovery fully; the stream's first snapshot may not have.
+        synchronized(lifecycleLock) { if (epoch == generation) endpointsProvisional = snapshot != null }
+        return snapshot ?: rpc("server.getConfig", buildJsonObject {}, epoch).jsonObject
+    }
+
+    /**
+     * Route hints of the live connection: one [RouteHints] with the first config's `directEndpoints` and the link-state
+     * tunnel, then one per `subscribeServerConfig` snapshot whose `directEndpoints` change. The link-state read dies
+     * with the connection. Started at the connection's first shell `synchronized` marker (see [shellLive]), never before.
+     */
+    private fun startRouteHints(epoch: Long, environment: SavedEnvironment, base: HttpUrl) = synchronized(lifecycleLock) {
+        if (epoch != generation) return@synchronized
+        linkStateJob = scope.launch {
+            val tunnel = linkState(base, environment)
+            synchronized(lifecycleLock) {
+                if (epoch == generation) { initialHintSent = true; hints.tryEmit(RouteHints(environment.id, directEndpoints, tunnel, additive = endpointsProvisional)) }
+            }
+            // No later snapshot changed the first snapshot's list: T3 found nothing more, so it may now remove routes.
+            if (synchronized(lifecycleLock) { !endpointsProvisional || directEndpoints == null }) return@launch
+            delay(directEndpointsSettleMillis)
+            synchronized(lifecycleLock) {
+                if (epoch == generation && endpointsProvisional) {
+                    endpointsProvisional = false
+                    directEndpoints?.let { hints.tryEmit(RouteHints(environment.id, it, TunnelHint.Unknown)) }
+                }
+            }
+        }
+    }
+
+    /**
+     * The first `snapshot` is the connection's first config ([firstServerConfig]); events after it wait until that config
+     * is published. Later, a `snapshot` feeds the route hints, the preview-tunnel config, the model preferences and the
+     * providers; a `settingsUpdated` event the tunnel config and preferences (it carries no policy, so the last snapshot's
+     * policy stands); `providerStatuses` and `providerStatusDeltas` the providers. Every other event is ignored. A
+     * snapshot without `directEndpoints` says nothing and keeps the last hint.
+     */
+    private fun serverConfigEvent(epoch: Long, environmentId: String, event: JsonObject) {
+        if (epoch != generation) return
+        firstConfig?.takeUnless { it.isCompleted }?.let { first ->
+            // The server sends its snapshot first; nothing before it can apply yet.
+            if (event.string("type") == "snapshot") (event["config"] as? JsonObject)?.let(first::complete) ?: first.completeExceptionally(IllegalStateException("Invalid server config"))
+            return
+        }
+        if (!configPublished) { earlyConfigEvents += event; return }
+        streamProviders(event, configProviders)?.let(::applyConfigProviders)
+        when (event.string("type")) {
+            "settingsUpdated" -> ((event["payload"] as? JsonObject)?.get("settings") as? JsonObject)?.let { applyTunnelConfig(tunnelConfig.withSettings(it)); applyModelPreferences(it); applyPromptSuggestionsSetting(promptSuggestionsSetting(it)); applyServerSettings(it) }
+            "snapshot" -> (event["config"] as? JsonObject)?.let { applyTunnelConfig(tunnelConfig.withConfig(it)); applyModelPreferences(it["settings"] as? JsonObject); applyPromptSuggestionsSetting(promptSuggestionsSetting(it["settings"] as? JsonObject)); applyServerSettings(it["settings"] as? JsonObject); parseHostPressure(it["hostPressure"])?.let(::applyHostPressure) }
+            "hostPressureUpdated" -> parseHostPressure(event["payload"])?.let(::applyHostPressure)
+        }
+        if (event.string("type") != "snapshot") return
+        val endpoints = directEndpointHints(event.obj("config")) ?: return
+        // A later snapshot carries T3's fully resolved list (it sends one only when that list differs).
+        if (endpoints == directEndpoints) return
+        directEndpoints = endpoints; endpointsProvisional = false
+        if (initialHintSent) hints.tryEmit(RouteHints(environmentId, endpoints, TunnelHint.Unknown))
+    }
+
+    /** Publishes the catalog and provider instances of the config stream's [providers]. Caller holds [lifecycleLock]. */
+    private fun applyConfigProviders(providers: List<JsonObject>) {
+        if (providers == configProviders) return
+        configProviders = providers
+        val models = catalogModels(providers)
+        val instances = providerInstances(providers)
+        val commands = catalogProviderCommands(providers, existing = state.value.providerCommands)
+        update { it.copy(models = models, providers = instances, providerCommands = commands,
+            selectedModel = it.selectedModel?.let { selected -> models.firstOrNull { m -> m.instanceId == selected.instanceId && m.model == selected.model } ?: selected }) }
+    }
+
+    private fun mergeProviders(existing: List<JsonObject>, incoming: List<JsonObject>): List<JsonObject> {
+        if (incoming.isEmpty()) return existing
+        if (existing.isEmpty()) return incoming
+        val byId = incoming.associateBy { it.string("instanceId") }
+        val merged = existing.map { byId[it.string("instanceId")] ?: it }.toMutableList()
+        val seen = existing.mapTo(mutableSetOf()) { it.string("instanceId") }
+        for (item in incoming) {
+            if (item.string("instanceId") !in seen) merged += item
+        }
+        return merged
+    }
+
+    /** Adopts [ServerSettingsState] and new-thread defaults from server [settings]. Caller holds [lifecycleLock]. */
+    private fun applyServerSettings(settings: JsonObject?) {
+        if (settings == null) return
+        val next = parseServerSettings(settings, state.value.serverSettings)
+        val defaultMode = RuntimeMode.fromWire(settings.string("defaultRuntimeMode"))
+        val (defaultModel, projDefaults) = newThreadDefaults(settings)
+        update {
+            it.copy(
+                serverSettings = next,
+                defaultRuntimeMode = defaultMode ?: it.defaultRuntimeMode,
+                defaultModelSelection = if ("defaultModelSelection" in settings) defaultModel else it.defaultModelSelection,
+                projectDefaults = if ("projectSettingsOverrides" in settings) projDefaults else it.projectDefaults,
+            )
+        }
+    }
+
+    /**
+     * The config stream is not live (it never started, ended or failed), so nothing keeps the connect-time setting and
+     * policy current: they stop counting, and the `TunnelDisabled` handshake decides. Prompt suggestions turn off, so a
+     * setting switched off meanwhile never keeps them running. Caller holds [lifecycleLock].
+     */
+    private fun configStreamLost() {
+        applyTunnelConfig(tunnelConfig.copy(settingEnabled = null, policyAllows = null))
+        applyPromptSuggestionsSetting(false)
+        applyHostPressure(null)
+    }
+
+    /** Publishes the host's live pressure (null clears it: the config stream that carried it is gone). Caller holds [lifecycleLock]. */
+    private fun applyHostPressure(pressure: HostPressure?) {
+        if (state.value.hostPressure != pressure) update { it.copy(hostPressure = pressure) }
+    }
+
+    /** Adopts the model preferences of server [settings] (a missing key keeps the last value). Caller holds [lifecycleLock]. */
+    private fun applyModelPreferences(settings: JsonObject?) {
+        serverPreferences = modelPreferences(settings, serverPreferences)
+        publishModelPreferences()
+        applyUsageAccessSettings(settings)
+    }
+    /** Adopts the usage access answers of server [settings] (absent settings keep the last ones). Caller holds [lifecycleLock]. */
+    private fun applyUsageAccessSettings(settings: JsonObject?) {
+        settingsProviderInstances = providerInstanceSettings(settings) ?: settingsProviderInstances
+        publishUsageAccess()
+    }
+    private fun publishUsageAccess() {
+        val answers = settingsProviderInstances?.let(::usageAccessAnswers)
+        if (state.value.usageAccessAnswers != answers) update { it.copy(usageAccessAnswers = answers) }
+    }
+    /** Publishes [serverPreferences] with [pendingFavorites] and [pendingHiddenModels] on top. Caller holds [lifecycleLock]. */
+    private fun publishModelPreferences() {
+        val favorites = pendingFavorites.fold(serverPreferences.favorites) { list, change ->
+            if (!change.favorite) list - change.key else if (change.key in list) list else list + change.key
+        }
+        val hiddenModels = pendingHiddenModels.fold(serverPreferences.hiddenModels) { map, change ->
+            val current = map[change.key.instanceId].orEmpty()
+            val updated = if (change.hidden) current + change.key.model else current - change.key.model
+            if (updated.isEmpty()) map - change.key.instanceId else map + (change.key.instanceId to updated)
+        }
+        val shown = serverPreferences.copy(favorites = favorites, hiddenModels = hiddenModels)
+        if (state.value.modelPreferences != shown) update { it.copy(modelPreferences = shown) }
+    }
+
+    /** Publishes the preview-tunnel config. Caller holds [lifecycleLock]. */
+    private fun applyTunnelConfig(config: PreviewTunnelConfig) {
+        tunnelConfig = config
+        if (state.value.previewTunnelDisabled != config.disabled) update { it.copy(previewTunnelDisabled = config.disabled) }
+    }
+
+    /** Adopts a `promptSuggestionsEnabled` value from a config snapshot or settings update. Caller holds [lifecycleLock]. */
+    private fun applyPromptSuggestionsSetting(enabled: Boolean) {
+        if (promptSuggestionsEnabled == enabled) return
+        promptSuggestionsEnabled = enabled
+        syncPromptSuggestion()
+    }
+
+    /**
+     * Keeps `orchestration.subscribePromptSuggestion` running for the selected thread exactly while the setting is on, the
+     * connection is up and that thread's own subscription is live. The stream is optional: its end or rejection clears the
+     * suggestion and is never retried for the same thread (a thread switch, setting change or reconnect starts afresh).
+     * Caller holds [lifecycleLock].
+     */
+    private fun syncPromptSuggestion() {
+        val threadId = state.value.selectedThreadId
+        val wanted = promptSuggestionsEnabled && socket != null && state.value.connection == ConnectionStatus.Connected &&
+            threadId != null && threadSubscription != null
+        if (wanted && suggestionThread == threadId) return
+        stopPromptSuggestion()
+        if (!wanted) return
+        val epoch = generation
+        val token = suggestionGeneration
+        suggestionThread = threadId
+        suggestionSubscription = runCatching {
+            subscribe("orchestration.subscribePromptSuggestion", buildJsonObject { put("threadId", threadId) }) { item ->
+                if (epoch == generation && token == suggestionGeneration && state.value.selectedThreadId == threadId) {
+                    val value = promptSuggestion(item)
+                    if (state.value.promptSuggestion != value) update { it.copy(promptSuggestion = value) }
+                }
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Keeps `subscribeHtmlPreviewTheme` running exactly while the server advertises `htmlPreviewTheme`, the app has a theme,
+     * the selected thread's conversation is on screen in the foreground and that thread's own subscription is live: the
+     * server then renders the agent's `html_render` pages with this device's colors. The theme is part of the request, so a
+     * new theme replaces the stream. The stream is optional: its end or rejection is silent and not retried for the same
+     * thread and theme (a thread switch, theme change or reconnect starts afresh). Caller holds [lifecycleLock].
+     */
+    private fun syncHtmlPreviewTheme() {
+        val threadId = state.value.selectedThreadId
+        val theme = htmlPreviewTheme
+        val wanted = htmlPreviewThemeSupported && theme != null && threadViewing && socket != null &&
+            state.value.connection == ConnectionStatus.Connected && threadId != null && threadSubscription != null
+        val key = if (threadId != null && theme != null) threadId to theme else null
+        if (wanted && themeKey == key) return
+        stopHtmlPreviewTheme()
+        if (!wanted || key == null) return
+        themeKey = key
+        themeSubscription = runCatching {
+            subscribe("subscribeHtmlPreviewTheme", htmlPreviewThemePayload(threadId!!, theme!!)) { }
+        }.getOrNull()
+    }
+
+    /** Interrupts the theme stream. Caller holds [lifecycleLock]. */
+    private fun stopHtmlPreviewTheme() {
+        themeSubscription?.let { streams.remove(it); runCatching { send(EffectRpc.signal("Interrupt", it)) } }
+        themeSubscription = null; themeKey = null
+    }
+
+    override fun setHtmlPreviewTheme(theme: HtmlPreviewTheme?) = synchronized(lifecycleLock) {
+        if (htmlPreviewTheme == theme) return@synchronized
+        htmlPreviewTheme = theme; syncHtmlPreviewTheme()
+    }
+
+    /** Interrupts the suggestion stream and clears its value. Caller holds [lifecycleLock]. */
+    private fun stopPromptSuggestion() {
+        suggestionGeneration++
+        suggestionSubscription?.let { streams.remove(it); runCatching { send(EffectRpc.signal("Interrupt", it)) } }
+        suggestionSubscription = null; suggestionThread = null
+        if (state.value.promptSuggestion != null) update { it.copy(promptSuggestion = null) }
+    }
+
+    /** `GET /api/connect/link-state` on the verified route; any failure is [TunnelHint.Unknown] and never fails the connection. */
+    private suspend fun linkState(base: HttpUrl, environment: SavedEnvironment): TunnelHint = try {
+        val state = withTimeoutOrNull(LINK_STATE_TIMEOUT_MS) {
+            authorizedFetch(environment, "GET", base.resolve("/api/connect/link-state")!!, LINK_STATE_TIMEOUT_MS)
+        }
+        if (state == null) TunnelHint.Unknown else tunnelHint(state)
+    } catch (error: CancellationException) { throw error } catch (_: Exception) { TunnelHint.Unknown }
+
+    override suspend fun preflight(environmentId: String, route: EnvironmentRoute, allowInsecureHttp: Boolean, timeoutMillis: Long): Boolean {
+        if (route.kind == RouteKind.Ssh || timeoutMillis <= 0) return false
+        val base = try { url(route.baseUrl, allowInsecureHttp) } catch (_: PairingException) { return false }
+        return try { withTimeoutOrNull(timeoutMillis) { descriptor(base, timeoutMillis).string("environmentId") == environmentId } == true }
+        catch (error: CancellationException) { throw error } catch (_: Exception) { false }
+    }
+
+    /**
+     * Counts every mutation from its first local check until its outcome: message send, interrupt, thread stop, queue changes, request response,
+     * runtime mode and model changes, model favourites, thread launch, subagent stop, thread actions and settlement undo. Reads
+     * (configuration, projections, usage, screens, downloads) do not count; a switch only re-reads them.
+     */
+    override fun isIdleForRouteSwitch(): Boolean =
+        mutationsInFlight.get() == 0 && pullRequestEnvironments.values.none { it.actions.hasSendingMutation() }
+
+    /** Any pong after this ping proves the socket; silence, a failed send or a drop meanwhile fails this connection only. */
+    override suspend fun verifyLink(timeoutMillis: Long): Boolean {
+        val lost = "Connection stopped answering; any pending command outcome is uncertain. Reconnect to refresh."
+        val (epoch, before) = synchronized(lifecycleLock) {
+            if (socket == null || state.value.connection != ConnectionStatus.Connected) return false
+            val epoch = generation; val before = pongs.value
+            if (socket?.send(EffectRpc.signal("Ping").toString()) != true) { fail(epoch, lost); return false }
+            epoch to before
+        }
+        val answered = withTimeoutOrNull(timeoutMillis) {
+            merge(pongs.filter { it > before }.map { true }, state.filter { it.connection != ConnectionStatus.Connected }.map { false }).first()
+        }
+        if (answered == true && epoch == generation) return true
+        fail(epoch, lost)
+        return false
+    }
+
+    private suspend fun <T> mutating(block: suspend () -> T): T {
+        mutationsInFlight.incrementAndGet()
+        try { return block() } finally { mutationsInFlight.decrementAndGet() }
+    }
+    private fun send(frame: JsonObject) {
+        check(socket?.send(frame.toString()) == true) { "Connection is unavailable" }
+        if ((frame["_tag"] as? JsonPrimitive)?.contentOrNull == "Request") requestSent()
+    }
+
+    /** Marks a reply awaited and starts [watchReplies] unless one runs. Nothing runs while no request is awaited. */
+    private fun requestSent() = synchronized(lifecycleLock) {
+        awaitingReply = true
+        if (socket == null || replyWatch?.isActive == true) return@synchronized
+        val epoch = generation
+        replyWatch = scope.launch { watchReplies(epoch) }
+    }
+
+    /**
+     * T3 supervisor `requestUnanswered` (#44784): a request that no frame of any kind followed for [UNANSWERED_REQUEST_MS]
+     * probes the socket ([probeStalledSocket]), which the heartbeat would otherwise leave stalled for 15 s or more. Ends
+     * as soon as a frame arrives with no request awaited, so an idle socket is never checked and costs no wakeups.
+     */
+    private suspend fun watchReplies(epoch: Long) {
+        val self = currentCoroutineContext()[Job]
+        while (true) {
+            val frames = synchronized(lifecycleLock) {
+                if (epoch != generation || !awaitingReply) { if (replyWatch === self) replyWatch = null; return }
+                inboundFrames.value
+            }
+            if (withTimeoutOrNull(UNANSWERED_REQUEST_MS) { inboundFrames.first { it != frames } } != null) continue
+            // During the connect, its own timeout covers a silent socket.
+            if (state.value.connection != ConnectionStatus.Connected) continue
+            if (!probeStalledSocket(epoch, frames)) return
+        }
+    }
+
+    /**
+     * Pings the live socket and, after [SILENT_SOCKET_CHECK_AFTER_MS], asks the host for its credential-free descriptor
+     * on the connection's own route (T3 `awaitSilentSocket`). Any frame proves the socket alive. When the host answers
+     * over HTTP while the socket stays silent (off the LAN only once [REMOTE_SILENT_SOCKET_AFTER_MS] passed), or nothing
+     * arrives within [socketProbeTimeoutMillis], the socket is dead: this connection fails, its in-flight requests fail
+     * and mutations become uncertain (never replayed), and the caller's reconnect replaces it. False once it failed.
+     * Nothing is probed when a frame arrived since [framesAtRequest] or no reply is awaited any more, and a frame that
+     * arrives before the failure takes the lock keeps the socket.
+     */
+    private suspend fun probeStalledSocket(epoch: Long, framesAtRequest: Long): Boolean {
+        val lost = "Connection stopped answering; any pending command outcome is uncertain. Reconnect to refresh."
+        data class Probe(val frames: Long, val base: HttpUrl?, val environmentId: String?, val quick: Boolean)
+        val probe = synchronized(lifecycleLock) {
+            if (epoch != generation) return false
+            val frames = inboundFrames.value
+            if (frames != framesAtRequest || !awaitingReply) return true
+            if (socket?.send(EffectRpc.signal("Ping").toString()) != true) { fail(epoch, lost); return false }
+            Probe(frames, activeBase, state.value.environment?.id, state.value.activeRoute?.kind == RouteKind.Lan)
+        }
+        val started = System.nanoTime()
+        suspend fun hostAnswers(base: HttpUrl, environmentId: String): Boolean = try {
+            withTimeoutOrNull(socketProbeTimeoutMillis) { descriptor(base, socketProbeTimeoutMillis, enqueued = true).string("environmentId") == environmentId } == true
+        } catch (error: CancellationException) { throw error } catch (_: Exception) { false }
+        val alive = withTimeoutOrNull(socketProbeTimeoutMillis) {
+            merge(
+                inboundFrames.filter { it != probe.frames }.map { true },
+                flow {
+                    if (probe.base == null || probe.environmentId == null) return@flow
+                    delay(SILENT_SOCKET_CHECK_AFTER_MS)
+                    while (!hostAnswers(probe.base, probe.environmentId)) delay(SILENT_SOCKET_RECHECK_MS)
+                    if (!probe.quick) {
+                        val remaining = REMOTE_SILENT_SOCKET_AFTER_MS - java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                        if (remaining > 0) delay(remaining)
+                    }
+                    emit(inboundFrames.value != probe.frames)
+                },
+            ).first()
+        }
+        if (alive == true) return true
+        synchronized(lifecycleLock) {
+            if (inboundFrames.value != probe.frames) return epoch == generation
+            fail(epoch, lost)
+        }
+        return false
+    }
+    /** [onSent] runs (under [lifecycleLock]) once the request frame is on the socket: failures before it were never sent. */
+    /** [onSettled] runs where the request settles (a reply under [lifecycleLock]), even if the caller was cancelled meanwhile. */
+    private suspend fun rpc(tag: String, payload: JsonObject, epoch: Long = generation, guard: () -> Boolean = { true }, timeoutMillis: Long = requestTimeoutMillis, onSent: () -> Unit = {}, onSettled: ((Throwable?) -> Unit)? = null): JsonElement {
+        check(pending.size < 64) { "Too many outstanding requests" }
+        val id = serial.incrementAndGet().toString()
+        val result = CompletableDeferred<JsonElement>()
+        onSettled?.let { handler -> result.invokeOnCompletion { cause -> handler(cause) } }
+        pending[id] = result
+        val context = currentCoroutineContext()
+        var sent = false
+        try { synchronized(lifecycleLock) {
+            context.ensureActive()
+            if (epoch != generation || !guard()) throw CommandNotSent()
+            send(EffectRpc.request(id, tag, payload)); sent = true; onSent()
+        }; return withTimeoutOrNull(timeoutMillis) { result.await() } ?: throw RequestTimedOut() }
+        finally { if (pending.remove(id) != null && sent) runCatching { send(EffectRpc.signal("Interrupt", id)) } }
+    }
+    private fun subscribe(tag: String, payload: JsonObject, handler: (JsonObject) -> Unit): String {
+        val id = serial.incrementAndGet().toString(); streams[id] = handler
+        try { send(EffectRpc.request(id, tag, payload)) } catch (error: Exception) { streams.remove(id); throw error }
+        return id
+    }
+    private fun receive(frame: JsonObject) {
+        val id = frame.string("requestId")
+        when (frame.string("_tag")) {
+            "Pong" -> { pongAt = System.currentTimeMillis(); pongs.update { it + 1 } }
+            "Chunk" -> {
+                val pullRequestStream = pullRequestStreams[id]
+                // PR refresh ticks are bare numbers.
+                if (pullRequestStream != null) (frame["values"] as? JsonArray)?.forEach(pullRequestStream.onValue)
+                // The suggestion stream's items may be `null` (no suggestion); it gets them as an empty object.
+                else if (id == suggestionSubscription) (frame["values"] as? JsonArray)?.forEach { streams[id]?.invoke(it as? JsonObject ?: JsonObject(emptyMap())) }
+                else frame.objects("values").forEach { streams[id]?.invoke(it) }
+                send(EffectRpc.signal("Ack", id))
+            }
+            "Exit" -> {
+                val exit = frame.obj("exit")
+                // An optional PR refresh stream ends on its own; it never fails the session.
+                pullRequestStreams.remove(id)?.onEnd?.invoke(exit)
+                val result = pending.remove(id)
+                if (exit.string("_tag") == "Success") result?.complete(exit["value"] ?: JsonNull)
+                else result?.completeExceptionally(if (exitInterruptedOnly(exit)) RequestInterrupted() else ServerRejected(exitFailError(exit), firstFailReason(exit)))
+                if (streams.remove(id) != null) {
+                    val commandOutputEnd = commandOutputStreamEnders.remove(id)
+                    if (commandOutputEnd != null) commandOutputEnd()
+                    // The config stream is optional: rejected before its snapshot, the connect asks `server.getConfig`; its
+                    // later end leaves the session alone.
+                    // Before publication, the connect sees the null subscription and reports the loss itself.
+                    else if (id == configSubscription) { configSubscription = null; firstConfig?.takeUnless { it.isCompleted }?.completeExceptionally(ConfigStreamUnavailable()); if (configPublished) configStreamLost() }
+                    // Prompt suggestions are optional too: an end or rejection clears the value, without a retry.
+                    else if (id == suggestionSubscription) { suggestionSubscription = null; suggestionGeneration++; if (state.value.promptSuggestion != null) update { it.copy(promptSuggestion = null) } }
+                    // The `html_render` theme stream is optional too: it ends silently and stays unsubscribed for that thread and theme.
+                    else if (id == themeSubscription) themeSubscription = null
+                    else if (id == discoverySubscription) discoveryEnded(exit)
+                    else if (optionalScreenStreams.remove(id)) {
+                        if (id == previewScreenSubscription) { previewScreenSubscription = null; browserScreensFresh = false }
+                        if (id == deviceScreenSubscription) { deviceScreenSubscription = null; deviceScreensFresh = false }
+                        update { it.copy(screens = it.screens.copy(error = "Remote screen updates ended. Refresh screens to try again.")) }
+                    } else if (id == inspector.subscription) inspector.ended(id, state.value.threads)
+                    else fail(generation, "Subscription ended; reconnect to refresh")
+                }
+            }
+            "Defect", "ClientProtocolError" -> fail(generation, "Server protocol failure; reconnect to refresh")
+        }
+    }
+    /**
+     * A frame too large to parse. The open thread's snapshot or refresh only closes that thread, and any other reply fails
+     * only its own request; a frame of another stream, or one that names no request, fails the session as before.
+     * Caller holds [lifecycleLock].
+     */
+    private fun oversizedFrame(epoch: Long, error: FrameTooLarge) {
+        if (epoch != generation) return
+        val id = error.requestId
+        when {
+            id != null && id == threadSubscription -> threadTooLarge()
+            id != null && id == inspector.subscription -> inspector.tooLarge()
+            id != null && commandOutputStreamEnders.containsKey(id) -> {
+                streams.remove(id)
+                commandOutputStreamEnders.remove(id)?.invoke()
+                runCatching { send(EffectRpc.signal("Interrupt", id)) }
+            }
+            id != null && pending.containsKey(id) && !streams.containsKey(id) -> pending[id]?.completeExceptionally(error)
+            else -> fail(epoch, "The server sent more data than this app can load; reconnect to retry")
+        }
+    }
+    /** Drops the selected thread whose data exceeds [EffectRpc.MAX_FRAME_CHARS]; the connection stays up. Caller holds [lifecycleLock]. */
+    private fun threadTooLarge() {
+        clearThreadSelection()
+        update { it.copy(error = THREAD_TOO_LARGE) }
+    }
+    private fun fail(epoch: Long, message: String) = synchronized(lifecycleLock) {
+        if (epoch != generation) return@synchronized
+        fileDownloads.forEach { it.cancel() }; fileDownloads.clear()
+        fileUploads.forEach { it.cancel() }; fileUploads.clear()
+        generation++
+        inspector.suspend()
+        // A history read in flight belongs to the lost connection; it is dropped when it answers, never replayed.
+        historyLoading = false; publishHistory()
+        refreshSignals?.close(); refreshJob?.cancel(); visits.reset(null); visitTimer?.cancel(); visitTimer = null
+        shellReady = false; shellSynced = false; deferredThread = null; threadReady = false; authorized = false; previewAuthorized = false; settingsAuthorized = false
+        endShellStream(message)
+        resetRoute()
+        resetScreens()
+        stopPortForwards()
+        undoPlan = null; pendingModelSelections = null; serverPreferences = ModelPreferences(); pendingFavorites.clear(); pendingHiddenModels.clear()
+        update { it.copy(connection =ConnectionStatus.Error, canWrite = false, canWriteThreads = false, canWriteSettings = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = message, threadActionsConfigured = false, settlementUndo = null, activeRoute = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, hostPressure = null, issuesSupported = false, issueLinkedThreadsSupported = false, canManageProviders = false, usageAccessAnswers = null) }
+        pending.values.forEach { it.completeExceptionally(IllegalStateException(message)) }; pending.clear()
+        streams.clear(); endCommandOutputStreams(); heartbeat?.cancel(); stopReplyWatch(); socket?.cancel(); socket = null
+        pullRequestSessionLost()
+    }
+    private fun stopReplyWatch() { replyWatch?.cancel(); replyWatch = null; awaitingReply = false }
+    private fun resetRoute() { prefetchJob?.cancel(); prefetchJob = null; endDiscovery(); tunnelConfig = PreviewTunnelConfig(); activeBase = null; liveShellOrigin = null; pendingRouteHints = null; directEndpoints = null; initialHintSent = false; endpointsProvisional = false; configSubscription = null
+        firstConfig?.completeExceptionally(IllegalStateException("Connection was cancelled")); firstConfig = null; configPublished = false; earlyConfigEvents.clear(); configProviders = emptyList(); scratchRoot = null; settingsProviderInstances = null; linkStateJob?.cancel(); linkStateJob = null; renewJob?.cancel(); renewJob = null
+        // The socket is gone with its streams; the next connection reads the setting again.
+        promptSuggestionsEnabled = false; stopPromptSuggestion()
+        htmlPreviewThemeSupported = false; stopHtmlPreviewTheme()
+        // The lease ends with the connection's session (its TTL); the next connection reports afresh.
+        activityJob?.cancel(); activityJob = null; activityEpoch = -1L; activityRejected = false; activityLeased = false }
+    override suspend fun disconnect() = disconnectNow()
+    /** [reason] replaces any stale error when the disconnect was not requested by the user. */
+    private fun disconnectNow(reason: String? = null) = synchronized(lifecycleLock) {
+        cacheState()
+        fileDownloads.forEach { it.cancel() }; fileDownloads.clear()
+        fileUploads.forEach { it.cancel() }; fileUploads.clear()
+        generation++; threadGeneration++; refreshSignals?.close(); refreshJob?.cancel(); heartbeat?.cancel(); heartbeat = null; stopReplyWatch()
+        visits.reset(null); visitTimer?.cancel(); visitTimer = null
+        inspector.suspend()
+        // A history read in flight belongs to the lost connection; it is dropped when it answers, never replayed.
+        historyLoading = false; publishHistory()
+        socket?.close(1000, null); socket = null
+        pending.values.forEach { it.completeExceptionally(IllegalStateException("Disconnected; pending command outcome may be uncertain")) }
+        pending.clear(); streams.clear(); endCommandOutputStreams(); pullRequestSessionLost(); threadSubscription = null; shellReady = false; shellSynced = false; deferredThread = null; threadReady = false; authorized = false; previewAuthorized = false; settingsAuthorized = false
+        endShellStream("Disconnected before the thread list refreshed")
+        resetRoute()
+        resetScreens()
+        stopPortForwards()
+        undoPlan = null; pendingModelSelections = null; serverPreferences = ModelPreferences(); pendingFavorites.clear(); pendingHiddenModels.clear()
+        update { it.copy(connection =ConnectionStatus.Disconnected, canWrite = false, canWriteThreads = false, canWriteSettings = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = reason ?: it.error, threadActionsConfigured = false, settlementUndo = null, activeRoute = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, hostPressure = null, issuesSupported = false, issueLinkedThreadsSupported = false, canManageProviders = false, usageAccessAnswers = null) }
+    }
+
+    private fun usageEnvironment(): SavedEnvironment {
+        if (socket == null || state.value.connection != ConnectionStatus.Connected) throw UsageException(UsageFailure.NotConnected, "Connect to view usage.")
+        return state.value.environment ?: throw UsageException(UsageFailure.NotConnected, "Connect to view usage.")
+    }
+
+    private suspend fun <T> usageRead(block: suspend () -> T): T = try { block() }
+    catch (error: CancellationException) { throw error }
+    catch (error: UsageException) { throw error }
+    catch (_: RequestTimedOut) { throw UsageException(UsageFailure.TimedOut, "Usage request timed out. Try again.") }
+    catch (_: Exception) { throw UsageException(UsageFailure.Failed, "This T3 server could not report usage.") }
+
+    override suspend fun usageReport(range: UsageRange, timeZone: String, awaitRefresh: Boolean): UsageReport = usageRead {
+        val captured = synchronized(lifecycleLock) {
+            val environment = usageEnvironment()
+            if (!state.value.canReadUsage) throw UsageException(UsageFailure.NoPermission, "This connection cannot read usage.")
+            generation to environment.id
+        }
+        val today = Instant.ofEpochMilli(usageClockMillis()).atZone(java.time.ZoneId.of(timeZone)).toLocalDate()
+        val (since, until) = usageWindow(range, today)
+        val key = UsageKey(captured.second, range, timeZone, until)
+        synchronized(lifecycleLock) {
+            check(captured.first == generation)
+            if (!awaitRefresh) usageCache[key]?.takeIf { usageClockMillis() - it.at in 0 until 60_000 }?.let { return@usageRead it.report }
+        }
+        val reply = rpc("server.getUsageSummary", buildJsonObject {
+            put("sinceDay", since); put("untilDay", until); put("timeZone", timeZone)
+            if (awaitRefresh) put("awaitRefresh", true) else put("provisional", true)
+        }, captured.first, timeoutMillis = if (awaitRefresh) 120_000 else requestTimeoutMillis).jsonObject
+        val report = usageSummary(reply, captured.second, range)
+        synchronized(lifecycleLock) {
+            check(captured.first == generation && captured.second == state.value.environment?.id)
+            // A slower provisional request must not replace a fresh result that arrived first.
+            if (!report.refreshing || usageCache[key]?.report?.refreshing != false) usageCache[key] = CachedUsage(report, usageClockMillis())
+        }
+        report
+    }
+
+    override suspend fun refreshUsageLimits(automatic: Boolean): Boolean {
+        val work = synchronized(lifecycleLock) {
+            val environment = usageEnvironment()
+            val epoch = generation
+            limitsInFlight?.takeIf { it.first == epoch }?.let { return@synchronized it.second }
+            if (automatic && limitsFinished[environment.id]?.let { usageClockMillis() - it in 0 until 300_000 } == true) return false
+            val result = CompletableDeferred<Boolean>()
+            limitsInFlight = epoch to result
+            // `limitsOnly` answers with no providers and leaves the result to the config stream, so it needs that stream live.
+            val limitsOnly = configSubscription != null
+            scope.launch {
+                val outcome = runCatching {
+                    usageRead {
+                        // `limitsOnly` re-reads limits only; the server answers with no providers and the config stream
+                        // carries the result. A server that predates it ignores the field and answers with the full list.
+                        val reply = rpc("server.refreshProviders", buildJsonObject { if (limitsOnly) put("limitsOnly", true) }, epoch).jsonObject
+                        val providers = reply["providers"] as? JsonArray ?: error("Missing providers")
+                        require(providers.all { it is JsonObject && it.string("instanceId").isNotBlank() && it.string("driver").isNotBlank() })
+                        val instances = providerInstances(reply)
+                        synchronized(lifecycleLock) {
+                            check(epoch == generation && environment.id == state.value.environment?.id)
+                            if (instances.isNotEmpty()) update { it.copy(providers = instances) }
+                        }
+                        true
+                    }
+                }
+                synchronized(lifecycleLock) {
+                    limitsFinished[environment.id] = usageClockMillis()
+                    if (limitsInFlight?.second === result) limitsInFlight = null
+                }
+                outcome.fold(result::complete, result::completeExceptionally)
+            }
+            result
+        }
+        return work.await()
+    }
+
+    /** Epoch of a live connection whose server serves issues (and linked threads when [linkedThreads]). */
+    private fun issueEpoch(linkedThreads: Boolean = false): Long = synchronized(lifecycleLock) {
+        val current = state.value
+        if (socket == null || current.connection != ConnectionStatus.Connected) throw IssueException(IssueFailure.NotConnected, "Connect to view issues.")
+        if (!current.issuesSupported || (linkedThreads && !current.issueLinkedThreadsSupported)) throw IssueException(IssueFailure.NotSupported, "This T3 server does not offer issues.")
+        generation
+    }
+
+    /**
+     * One read-only `issues.*` RPC. Failures become [IssueException] and never change the connection state; a reply that
+     * arrives after the connection changed is dropped. Nothing about the request or reply is logged.
+     */
+    private suspend fun <T> issueRead(tag: String, payload: JsonObject, timeoutMillis: Long = requestTimeoutMillis, linkedThreads: Boolean = false, parse: (JsonObject) -> T?): T {
+        val epoch = issueEpoch(linkedThreads)
+        val reply = try { rpc(tag, payload, epoch, timeoutMillis = timeoutMillis) }
+        catch (error: CancellationException) { throw error }
+        catch (error: ServerRejected) { throw issueRejection(error.reason) }
+        catch (_: RequestTimedOut) { throw IssueException(IssueFailure.TimedOut, "The issue request timed out. Try again.") }
+        catch (_: Exception) {
+            if (epoch != generation) throw IssueException(IssueFailure.NotConnected, "Connection changed; reload issues.")
+            throw IssueException(IssueFailure.Failed, "This T3 server could not load issues.")
+        }
+        if (epoch != generation) throw IssueException(IssueFailure.NotConnected, "Connection changed; reload issues.")
+        return (reply as? JsonObject)?.let(parse) ?: throw IssueException(IssueFailure.Failed, "This T3 server sent an unreadable issue reply.")
+    }
+
+    override suspend fun issuesList(query: IssueQuery, cursors: Map<String, String>?, limit: Int, refresh: Boolean): IssueListPage =
+        issueRead("issues.list", issueListInput(query, cursors, limit, refresh), issueReadTimeoutMillis, parse = ::parseIssueListPage)
+    override suspend fun issueDetail(ref: IssueRef): IssueDetail =
+        issueRead("issues.detail", issueRefPayload(ref), issueReadTimeoutMillis, parse = ::parseIssueDetail)
+    /**
+     * `issues.detail` with `refresh: true`. A server that predates the flag could refuse the payload (an untyped failure); that
+     * read, and only that read, is asked once more without it. Typed failures (not found, unavailable, rate limited) are final.
+     */
+    override suspend fun issueDetailRefreshed(ref: IssueRef): IssueDetail =
+        try { issueRead("issues.detail", issueRefPayload(ref, refresh = true), issueReadTimeoutMillis, parse = ::parseIssueDetail) }
+        catch (e: IssueException) { if (e.failure == IssueFailure.Failed) issueDetail(ref) else throw e }
+    override suspend fun issueComments(ref: IssueRef, cursor: String): IssueCommentsPage {
+        if (cursor.isBlank()) throw IssueException(IssueFailure.Failed, "No older comments to load.")
+        return issueRead("issues.comments", issueRefPayload(ref, cursor), parse = ::parseIssueCommentsPage)
+    }
+    override suspend fun issueLinkedThreads(key: IssueKey): List<IssueLinkedThread> =
+        issueRead("issues.linkedThreads", issueKeyPayload(key), linkedThreads = true, parse = ::parseIssueLinkedThreads)
+
+    /**
+     * `thread.issue.link`, like [performThreadAction]: a fresh commandId, sent once. A key the row already shows is refused
+     * locally. A definite rejection keeps the session; an uncertain outcome fails it and the shell row reconciles later.
+     */
+    override suspend fun linkIssue(target: ThreadTarget, link: ThreadIssueLink) = issueLinkCommand(target, "issue link") { row ->
+        check(row.issues.none { it.key.identity == link.key.identity }) { "Already linked" }
+        threadCommand("thread.issue.link", target.threadId, issueLinkFields(link))
+    }
+    /** `thread.issue.unlink`; a key the row does not show is refused locally. Same rules as [linkIssue]. */
+    override suspend fun unlinkIssue(target: ThreadTarget, key: IssueKey) = issueLinkCommand(target, "issue unlink") { row ->
+        check(row.issues.any { it.key.identity == key.identity }) { "Not linked" }
+        threadCommand("thread.issue.unlink", target.threadId, issueUnlinkFields(key))
+    }
+    private suspend fun issueLinkCommand(target: ThreadTarget, subject: String, build: (ThreadSummary) -> JsonObject): Unit = mutating {
+        val requestedEpoch = synchronized(lifecycleLock) { requireThreadWrite(); generation }
+        threadActionMutex.withLock {
+            val (epoch, payload) = synchronized(lifecycleLock) {
+                check(generation == requestedEpoch) { "Connection changed; action cancelled" }
+                requireThreadWrite()
+                if (!state.value.issuesSupported) throw IssueException(IssueFailure.NotSupported, "This T3 server does not offer issues.")
+                check(state.value.environment?.id == target.environmentId) { "Machine changed; reopen the action" }
+                val row = state.value.threads.firstOrNull { it.id == target.threadId && it.deletedAt == null && !it.archived && it.archivedAt == null } ?: error("Thread is unavailable")
+                generation to build(row)
+            }
+            mutation(epoch, subject) { requireReceipt(rpc("orchestration.dispatchCommand", payload, epoch)) }
+        }
+    }
+    override suspend fun selectThread(threadId: String) = selectThreadNow(threadId)
+    override suspend fun selectThreadIn(environmentId: String, threadId: String): Boolean = synchronized(lifecycleLock) {
+        // Checked under the lock that every environment switch takes, so the environment cannot change before the selection.
+        val current = state.value
+        // Only against the live, synchronized shell: retained or cached rows may list a thread deleted meanwhile.
+        if (current.environment?.id != environmentId || current.connection != ConnectionStatus.Connected || !current.shellLive ||
+            current.threads.none { it.id == threadId }) return@synchronized false
+        selectThreadNow(threadId)
+        true
+    }
+    /**
+     * Streams [threadId] read-only beside the selected thread (see [InspectorStream]). Needs a live, synchronized shell
+     * listing [threadId] as a side thread of the selected one (its side chat, or the child thread of one of its
+     * subagents). Opening the one already streaming is a no-op; any other open replaces it.
+     */
+    override suspend fun openInspector(threadId: String) {
+        synchronized(lifecycleLock) {
+            val current = state.value
+            check(socket != null && current.connection == ConnectionStatus.Connected && current.shellLive) { "Connect to open this thread" }
+            val parent = current.selectedThreadId ?: error("Open a thread first")
+            val child = current.threads.firstOrNull { it.id == threadId && it.id != parent } ?: error("This thread is not available")
+            val kind = child.sideThreadKind() ?: error("This thread does not open beside its parent")
+            check(child.parentThreadId == parent || current.subagents.any { it.childThreadId == threadId }) { "This thread does not belong to the open thread" }
+            if (!inspector.isLive(threadId)) inspector.open(threadId, kind)
+        }
+    }
+    override fun closeInspector() = synchronized(lifecycleLock) { inspector.close() }
+    /**
+     * Shows [threadId] and subscribes it once the current connection's shell is synchronized: a row shown from the cache
+     * (or retained) may name a thread deleted meanwhile, whose subscription the server would reject, failing the session.
+     * Before the marker the selection is remembered with any cached projection, and [shellItem] subscribes it at the
+     * marker only while the shell still lists it; otherwise the selection is cleared.
+     */
+    private fun selectThreadNow(threadId: String): Unit = synchronized(lifecycleLock) {
+        if (state.value.selectedThreadId != threadId) { fileDownloads.forEach { it.cancel() }; fileDownloads.clear(); fileUploads.forEach { it.cancel() }; fileUploads.clear(); resetScreens(interrupt = true); inspector.close(); resetHistory() }
+        if (state.value.connection != ConnectionStatus.Connected) {
+            val cached = state.value.environment?.id?.let { threadProjections[it to threadId] }
+            threadReady = false
+            if (cached != null) { applyCachedThread(cached, threadId); return@synchronized }
+            // While the connection comes up, the connect subscribes the selection (see above); offline, there is nothing to show.
+            check(state.value.connection == ConnectionStatus.Connecting || state.value.connection == ConnectionStatus.Reconnecting) { "Connect to load this thread" }
+            if (state.value.selectedThreadId != threadId) { projection = JsonObject(emptyMap()); showEmptySelection(threadId) }
+            return@synchronized
+        }
+        if (state.value.selectedThreadId == threadId && (threadSubscription != null || deferredThread == threadId)) return@synchronized
+        if (state.value.error == THREAD_TOO_LARGE) update { it.copy(error = null) }
+        threadSubscription?.let { streams.remove(it); send(EffectRpc.signal("Interrupt", it)) }
+        threadSubscription = null
+        syncPromptSuggestion()
+        syncHtmlPreviewTheme()
+        threadReady = false
+        val selection = ++threadGeneration
+        visits.reset(threadId); visitTimer?.cancel()
+        // A new subscription (switch or reconnect) starts again from its snapshot, without older rows.
+        resetHistory()
+        projection = JsonObject(emptyMap())
+        val cached = state.value.environment?.id?.let { threadProjections[it to threadId] }
+        if (cached != null) applyCachedThread(cached, threadId)
+        else if (state.value.selectedThreadId == threadId) update { it.copy(canWrite = false, canRead = false) }
+        else showEmptySelection(threadId)
+        val epoch = generation
+        refreshSignals?.close(); refreshJob?.cancel()
+        if (!shellReady) { deferredThread = threadId; return@synchronized }
+        deferredThread = null
+        val signals = Channel<Unit>(Channel.CONFLATED)
+        var revision = 0L
+        var appliedRevision = 0L
+        var synchronizedSeen = false
+        refreshSignals = signals
+        refreshJob = scope.launch(Dispatchers.Default) {
+            var lastRefreshAt = 0L
+            for (signal in signals) {
+                val now = System.currentTimeMillis()
+                val elapsed = now - lastRefreshAt
+                if (lastRefreshAt > 0L && elapsed < THREAD_REFRESH_DEBOUNCE_MS) {
+                    delay(THREAD_REFRESH_DEBOUNCE_MS - elapsed)
+                }
+                val startedRevision = synchronized(lifecycleLock) { revision }
+                try {
+                    val window = boundedWindow(threadId, epoch)
+                    val snap = synchronized(lifecycleLock) {
+                        if (epoch != generation || selection != threadGeneration || state.value.selectedThreadId != threadId) null
+                        else PreparedWindowSnap(historyResetPending, if (historyResetPending) HeldHistory.EMPTY else heldHistory, projection)
+                    } ?: continue
+                    // Run history merge, hydrated activity retention and presentation derivation off-lock on Dispatchers.Default.
+                    val (mergedValue, reconciled) = ThreadHistoryMerge.reconcileWindow(window.projection, snap.held, window.cursor, window.hasMore)
+                    val top = ThreadHistoryMerge.topKey(if (reconciled.expanded) reconciled.olderRows else ThreadHistoryMerge.visibleRows(mergedValue))
+                    val hydrated = retainHydratedActivities(mergedValue, snap.projection)
+                    val derived = threadPresentation(hydrated)
+                    synchronized(lifecycleLock) {
+                        if (epoch == generation && selection == threadGeneration && state.value.selectedThreadId == threadId) {
+                            val unchanged = historyResetPending == snap.reset && (snap.reset || heldHistory === snap.held) && projection === snap.projection
+                            if (unchanged) applyPreparedWindow(window.projection, reconciled, top, snap.reset, window.hasMore, hydrated, derived)
+                            else applyWindow(window.projection, window.cursor, window.hasMore)
+                            appliedRevision = startedRevision
+                            threadReady = synchronizedSeen
+                            writable()
+                        }
+                    }
+                    lastRefreshAt = System.currentTimeMillis()
+                } catch (error: CancellationException) { throw error }
+                catch (_: FrameTooLarge) { synchronized(lifecycleLock) { if (epoch == generation && selection == threadGeneration) threadTooLarge() }; break }
+                catch (_: Exception) { synchronized(lifecycleLock) { if (epoch == generation && selection == threadGeneration) fail(epoch, "Thread refresh failed; reconnect before writing") }; break }
+            }
+        }
+        // The bounded snapshot opt-in sends the latest window with its history cursor instead of the whole transcript.
+        threadSubscription = subscribe("orchestration.subscribeThread", buildJsonObject { put("threadId", threadId); put("requestCompletionMarker", true); put("acceptBoundedSnapshot", true) }) { item ->
+            if (generation == epoch && selection == threadGeneration && state.value.selectedThreadId == threadId) {
+                when (item.string("kind")) {
+                    "snapshot" -> { applyWindow(item.obj("projection"), item.cursor("historyCursor"), item.flagTrue("hasMoreHistory")); appliedRevision = revision }
+                    "synchronized" -> { synchronizedSeen = true; threadReady = true; writable() }
+                    "event" -> {
+                        revision++; projectionRevision++
+                        if (!synchronizedSeen) { threadReady = false; writable() }
+                        signals.trySend(Unit)
+                    }
+                }
+            }
+        }
+        syncPromptSuggestion()
+        syncHtmlPreviewTheme()
+    }
+    private fun showEmptySelection(threadId: String?) { update { projectionLive = false; it.copy(selectedThreadId = threadId, messages = emptyList(), requests = emptyList(), activities = emptyList(), runs = emptyList(), attempts = emptyList(), subagents = emptyList(), backgroundWork = emptyList(), queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, activeRunId = null, canWrite = false, selectedRuntimeMode = null, selectedModel = null, selectedModelOptions = emptyMap(), selectedProviderLocked = false, checkpoints = emptyList(), threadPullRequests = emptyList(), selectedThreadHandoff = null) }; publishHistory() }
+    /** Drops the selection of a thread the synchronized shell no longer lists, without touching the connection. Caller holds [lifecycleLock]. */
+    private fun clearThreadSelection() {
+        threadSubscription?.let { streams.remove(it); runCatching { send(EffectRpc.signal("Interrupt", it)) } }
+        threadSubscription = null; deferredThread = null; threadReady = false; threadGeneration++
+        stopPromptSuggestion()
+        stopHtmlPreviewTheme()
+        inspector.close()
+        refreshSignals?.close(); refreshJob?.cancel(); visits.reset(null); visitTimer?.cancel(); visitTimer = null
+        projection = JsonObject(emptyMap())
+        resetScreens(interrupt = true)
+        resetHistory()
+        showEmptySelection(null)
+        publishHistory()
+        writable()
+    }
+    /** The latest bounded window of a thread with its history cursor; [cursor] is null when the server reported none. */
+    private class BoundedWindow(val projection: JsonObject, val cursor: String?, val hasMore: Boolean)
+    /**
+     * Reads the selected thread's latest window: `GET /api/orchestration/threads/{id}/bounded` (which also reports the
+     * history cursor), or the `orchestration.getThreadProjection` RPC when that route answers a 404 without a typed body.
+     * After two consecutive such 404s the RPC stays in use for the connection and older history is hidden; an RPC answer
+     * too large to read clears that, so the next refetch tries the route again. A read; never replayed.
+     */
+    private suspend fun boundedWindow(threadId: String, epoch: Long): BoundedWindow {
+        val route = synchronized(lifecycleLock) {
+            if (epoch != generation || historyUnsupportedEpoch == epoch) null
+            else (state.value.environment ?: error("Disconnected")) to (activeBase ?: error("Disconnected"))
+        }
+        if (route != null) {
+            val (environment, base) = route
+            val url = base.resolve("/api/orchestration/threads/")!!.newBuilder().addPathSegment(threadId).addPathSegment("bounded").build()
+            try {
+                val body = authorizedFetch(environment, "GET", url, requestTimeoutMillis, headers = ORCHESTRATION_HEADERS)
+                val projection = body["projection"] as? JsonObject ?: error("Thread refresh returned no projection")
+                synchronized(lifecycleLock) { routeAnswered(epoch) }
+                return BoundedWindow(projection, body.cursor("historyCursor"), body.flagTrue("hasMoreHistory"))
+            } catch (error: HttpFailure) {
+                if (error.status != 404 || error.body?.get("_tag") != null) throw error
+                synchronized(lifecycleLock) { routeMissing(epoch) }
+            }
+        }
+        try {
+            return BoundedWindow(rpc("orchestration.getThreadProjection", buildJsonObject { put("threadId", threadId) }, epoch).jsonObject, null, false)
+        } catch (error: FrameTooLarge) {
+            // The full transcript does not fit; the bounded route is the only way to open this thread, so try it again.
+            synchronized(lifecycleLock) { if (epoch == generation) { historyRouteMisses = 0; if (historyUnsupportedEpoch == epoch) { historyUnsupportedEpoch = -1L; publishHistory() } } }
+            throw error
+        }
+    }
+    /** A thread route answered: earlier untyped 404s were transient. Caller holds [lifecycleLock]. */
+    private fun routeAnswered(epoch: Long) {
+        if (epoch == generation && historyMissEpoch == epoch) historyRouteMisses = 0
+    }
+    /**
+     * A thread route answered 404 without a typed body. The second in a row on this connection marks the routes missing
+     * (an older server). Returns whether they now count as missing. Caller holds [lifecycleLock].
+     */
+    private fun routeMissing(epoch: Long): Boolean {
+        if (epoch != generation) return false
+        if (historyMissEpoch != epoch) { historyMissEpoch = epoch; historyRouteMisses = 0 }
+        if (++historyRouteMisses >= 2 && historyUnsupportedEpoch != epoch) { historyUnsupportedEpoch = epoch; publishHistory() }
+        return historyUnsupportedEpoch == epoch
+    }
+    /**
+     * Shows a fresh bounded [window] of the selected thread, keeping held older rows that still connect to it (see
+     * [ThreadHistoryMerge.reconcileWindow]). Caller holds [lifecycleLock].
+     */
+    private fun applyWindow(window: JsonObject, cursor: String?, hasMore: Boolean) {
+        historyWindow = window
+        val reset = historyResetPending
+        val held = if (reset) HeldHistory.EMPTY else heldHistory
+        val (value, reconciled) = ThreadHistoryMerge.reconcileWindow(window, held, cursor, hasMore)
+        val top = ThreadHistoryMerge.topKey(if (reconciled.expanded) reconciled.olderRows else ThreadHistoryMerge.visibleRows(value))
+        // Same top: the held cursor (and a load reading it) stays; the window's new cursor string names the same place.
+        val sameTop = !reset && top != null && top == historyTopKey && heldHistory.cursor != null && (reconciled.expanded || hasMore)
+        val next = if (sameTop && !reconciled.expanded) reconciled.copy(cursor = heldHistory.cursor, hasMore = heldHistory.hasMore) else reconciled
+        if (!sameTop && (next.cursor != heldHistory.cursor || top != historyTopKey)) {
+            // A load of the top this window replaced is dropped when it answers; it no longer counts as loading.
+            historyLoading = false
+            historyCursorKey++
+        }
+        historyResetPending = false
+        heldHistory = next; historyTopKey = top
+        applyProjection(value)
+        publishHistory()
+    }
+    private class PreparedWindowSnap(val reset: Boolean, val held: HeldHistory, val projection: JsonObject)
+    /** Commits a bounded window already reconciled and derived off-lock on [Dispatchers.Default]. Caller holds [lifecycleLock]. */
+    private fun applyPreparedWindow(
+        window: JsonObject,
+        reconciled: HeldHistory,
+        top: String?,
+        reset: Boolean,
+        hasMore: Boolean,
+        hydrated: JsonObject,
+        derived: ThreadPresentation,
+    ) {
+        historyWindow = window
+        val sameTop = !reset && top != null && top == historyTopKey && heldHistory.cursor != null && (reconciled.expanded || hasMore)
+        val next = if (sameTop && !reconciled.expanded) reconciled.copy(cursor = heldHistory.cursor, hasMore = heldHistory.hasMore) else reconciled
+        if (!sameTop && (next.cursor != heldHistory.cursor || top != historyTopKey)) {
+            historyLoading = false
+            historyCursorKey++
+        }
+        historyResetPending = false
+        heldHistory = next; historyTopKey = top
+        projectionRevision++; projectionLive = true
+        showProjection(hydrated, derived, state.value.selectedThreadId)
+        publishHistory()
+    }
+    /** A page merged: a new history top. Caller holds [lifecycleLock]. */
+    private fun setHeldHistory(next: HeldHistory) {
+        historyCursorKey++
+        heldHistory = next; historyTopKey = ThreadHistoryMerge.topKey(next.olderRows)
+    }
+    /**
+     * Drops the selected thread's older rows and paging state, so the next window starts from its snapshot. A thread
+     * that held older rows is cached again as its bounded window only: expanded history never outlives the selection.
+     * Caller holds [lifecycleLock].
+     */
+    private fun resetHistory() {
+        val current = state.value
+        val window = historyWindow
+        val environmentId = current.environment?.id
+        val threadId = current.selectedThreadId
+        if (heldHistory.expanded && window != null && environmentId != null && threadId != null) {
+            threadProjections.put(environmentId to threadId, CachedThread(window, threadPresentation(window)))
+        }
+        if (heldHistory.cursor != null) historyCursorKey++
+        heldHistory = HeldHistory.EMPTY; historyTopKey = null; historyWindow = null; historyLoading = false; historyError = null; historyResetPending = false
+    }
+    /** Publishes [ClientState.threadHistory] for the selected thread. Caller holds [lifecycleLock]. */
+    private fun publishHistory() {
+        val history = ThreadHistoryState(
+            threadId = state.value.selectedThreadId,
+            hasMore = heldHistory.hasMore && heldHistory.cursor != null,
+            load = when { historyLoading -> HistoryLoadState.Loading; historyError != null -> HistoryLoadState.Error; else -> HistoryLoadState.Idle },
+            message = historyError.takeUnless { historyLoading },
+            supported = historyUnsupportedEpoch != generation,
+            cursorKey = historyCursorKey,
+        )
+        if (state.value.threadHistory != history) update { it.copy(threadHistory = history) }
+    }
+    /** What a [loadEarlierHistory] captured before its first read. */
+    private class HistoryRead(val epoch: Long, val selection: Long, val threadId: String, val environment: SavedEnvironment, val base: HttpUrl)
+    /** The load still owns the selected thread's history top: same connection, same selection, and [cursor] still held. */
+    private fun historyCurrent(read: HistoryRead, cursor: String): Boolean =
+        read.epoch == generation && read.selection == threadGeneration && state.value.selectedThreadId == read.threadId && heldHistory.cursor == cursor
+    /**
+     * Pages older history of the selected thread from the server (`GET …/history?cursor=`) and merges it in (T3
+     * `loadEarlier`): page after page, at most [MAX_HISTORY_PAGES], until the rows hold a turn start. A read, so it runs
+     * while connected even when the thread is stale; disconnected it fails at once, and it is never queued or replayed.
+     * A page is applied only while the held cursor is still the one it was read for; otherwise it is dropped.
+     */
+    override suspend fun loadEarlierHistory(): Result<Unit> {
+        val read: HistoryRead
+        var requestCursor: String
+        synchronized(lifecycleLock) {
+            val current = state.value
+            val threadId = current.selectedThreadId ?: return Result.failure(IllegalStateException("Select a thread"))
+            val environment = current.environment
+            val base = activeBase
+            if (!shellReady || current.connection != ConnectionStatus.Connected || socket == null || environment == null || base == null) {
+                historyLoading = false; historyError = HISTORY_RECONNECT; publishHistory()
+                return Result.failure(IllegalStateException(HISTORY_RECONNECT))
+            }
+            val cursor = heldHistory.cursor
+            // Unsupported, already loading, or nothing older: nothing to do.
+            if (historyUnsupportedEpoch == generation || historyLoading || cursor == null || !heldHistory.hasMore) return Result.success(Unit)
+            historyLoading = true; historyError = null; publishHistory()
+            read = HistoryRead(generation, threadGeneration, threadId, environment, base)
+            requestCursor = cursor
+        }
+        try {
+            var pages = 0
+            while (true) {
+                pages++
+                val page = try { historyPage(read, requestCursor) } catch (error: CancellationException) { throw error }
+                catch (error: Exception) { return historyFailed(read, requestCursor, error) }
+                synchronized(lifecycleLock) { routeAnswered(read.epoch) }
+                val keepPaging = page.hasMore && !ThreadHistoryMerge.startsTurn(page.items)
+                if (keepPaging && (page.nextCursor == null || page.nextCursor == requestCursor)) return historyFinished(read, requestCursor, HISTORY_NOT_ADVANCED)
+                val more = keepPaging && pages < MAX_HISTORY_PAGES
+                synchronized(lifecycleLock) {
+                    if (!historyCurrent(read, requestCursor)) {
+                        return if (read.epoch != generation) Result.failure(IllegalStateException(HISTORY_RECONNECT)) else Result.success(Unit)
+                    }
+                    val merged = ThreadHistoryMerge.mergeOlderPage(projection, page)
+                    val subagents = (heldHistory.subagents + page.subagents).distinctBy { it.string("id") }
+                    setHeldHistory(HeldHistory(ThreadHistoryMerge.visibleRows(merged), page.nextCursor, page.hasMore, subagents))
+                    historyLoading = more; historyError = null
+                    if (merged !== projection) applyProjection(merged, read.threadId, authoritative = false)
+                    publishHistory()
+                }
+                if (!more) return Result.success(Unit)
+                requestCursor = page.nextCursor ?: return Result.success(Unit)
+            }
+        } finally {
+            // A cancelled load leaves no spinner behind.
+            synchronized(lifecycleLock) { if (historyLoading && historyCurrent(read, requestCursor)) { historyLoading = false; publishHistory() } }
+        }
+    }
+    /** One history page. The cursor goes only into the query; it is never logged. */
+    private suspend fun historyPage(read: HistoryRead, cursor: String): HistoryPage {
+        val url = read.base.resolve("/api/orchestration/threads/")!!.newBuilder().addPathSegment(read.threadId).addPathSegment("history")
+            .addQueryParameter("cursor", cursor).build()
+        return HistoryPage.parse(authorizedFetch(read.environment, "GET", url, HISTORY_PAGE_TIMEOUT_MS, headers = ORCHESTRATION_HEADERS))
+    }
+    /** Maps a failed page read to a user-facing [ClientState.threadHistory] error; server detail is never shown. */
+    private fun historyFailed(read: HistoryRead, cursor: String, error: Exception): Result<Unit> {
+        val failure = error as? HttpFailure
+        return when {
+            failure?.status == 404 && failure.body?.get("_tag") == null -> synchronized(lifecycleLock) {
+                // A second untyped 404 in a row means the route is missing (an older server): hide older history for the
+                // rest of the connection. A single one may be a proxy while the server restarts; it stays retryable.
+                if (!routeMissing(read.epoch)) return historyFinished(read, cursor, HISTORY_FAILED)
+                if (historyCurrent(read, cursor)) historyLoading = false
+                publishHistory()
+                Result.failure(UnsupportedOperationException(HISTORY_FAILED))
+            }
+            failure?.status == 404 -> historyFinished(read, cursor, HISTORY_THREAD_GONE)
+            failure?.status == 400 && failure.body?.string("reason") == "invalid_history_cursor" -> {
+                // The next window replaces the held history and its cursor; ask for one now instead of waiting for an event.
+                synchronized(lifecycleLock) { if (historyCurrent(read, cursor)) { historyResetPending = true; refreshSignals?.trySend(Unit) } }
+                historyFinished(read, cursor, HISTORY_FAILED)
+            }
+            failure?.status == 401 || failure?.status == 403 -> historyFinished(read, cursor, failure.message ?: HISTORY_FAILED)
+            else -> historyFinished(read, cursor, HISTORY_FAILED)
+        }
+    }
+    private fun historyFinished(read: HistoryRead, cursor: String, message: String): Result<Unit> = synchronized(lifecycleLock) {
+        if (read.epoch != generation) return Result.failure(IllegalStateException(HISTORY_RECONNECT))
+        if (!historyCurrent(read, cursor)) return Result.success(Unit)
+        historyLoading = false; historyError = message; publishHistory()
+        Result.failure(IllegalStateException(message))
+    }
+    override fun setThreadViewing(viewing: Boolean) = synchronized(lifecycleLock) { threadViewing = viewing; noteThreadVisit(); syncHtmlPreviewTheme() }
+    override fun setAppForeground(foreground: Boolean) = synchronized(lifecycleLock) {
+        if (appForeground == foreground) return@synchronized
+        appForeground = foreground
+        scheduleActivityReports()
+    }
+
+    /**
+     * T3 mobile's activity reporter (`background-activity.ts`) for the armed connection: debounced, a report now, then a
+     * renewal every [clientActivityIntervalMillis] while the app is in the foreground; going to the background sends one
+     * `visible: false` report that releases a held lease, then stops. Reports are best effort: a timeout or a lost socket is
+     * ignored (the next renewal follows, the lease lapses on its TTL), and a rejection stops them for this connection
+     * without surfacing anything. Caller holds [lifecycleLock].
+     */
+    private fun scheduleActivityReports() {
+        activityJob?.cancel(); activityJob = null
+        val id = clientActivityId ?: return
+        if (activityEpoch != generation || activityRejected || (!appForeground && !activityLeased)) return
+        val epoch = generation
+        activityJob = scope.launch { reportActivity(epoch, id) }
+    }
+    private suspend fun reportActivity(epoch: Long, clientId: String) {
+        delay(CLIENT_ACTIVITY_DEBOUNCE_MS)
+        while (true) {
+            val (foreground, environmentId) = synchronized(lifecycleLock) {
+                if (epoch != generation || activityRejected || state.value.connection != ConnectionStatus.Connected) return
+                activityLeased = appForeground
+                appForeground to state.value.environment?.id
+            }
+            // Renewals keep T3's fixed cadence: the next one is due an interval after this one went out, not after it settled.
+            val startedAt = System.nanoTime()
+            try {
+                rpc("server.reportClientActivity", clientActivityPayload(environmentId, clientId, foreground, Instant.now()), epoch,
+                    guard = { state.value.connection == ConnectionStatus.Connected }, timeoutMillis = CLIENT_ACTIVITY_TIMEOUT_MS,
+                    // Recorded where the reply lands, so a foreground change that cancels this loop cannot lose the rejection.
+                    onSettled = { cause -> if (cause is ServerRejected) synchronized(lifecycleLock) { if (epoch == generation) activityRejected = true } })
+            } catch (error: CancellationException) { throw error }
+            catch (_: ServerRejected) { return }
+            catch (_: Exception) { /* Best effort; see scheduleActivityReports. */ }
+            if (!foreground) return
+            delay((clientActivityIntervalMillis - java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)).coerceAtLeast(0))
+        }
+    }
+    /** Records a visit (T3 `thread.visit`) once, fire-and-forget: a failure is dropped, never retried or surfaced. */
+    private fun noteThreadVisit() {
+        val current = state.value; val threadId = current.selectedThreadId
+        val eligible = threadViewing && current.connection == ConnectionStatus.Connected && current.canWrite
+        when (val action = visits.evaluate(threadId, eligible, projectionRevision, System.nanoTime() / 1_000_000)) {
+            ThreadVisitTracker.Action.None -> Unit
+            is ThreadVisitTracker.Action.Wait -> if (visitTimer?.isActive != true) {
+                val epoch = generation
+                visitTimer = scope.launch { delay(action.millis); synchronized(lifecycleLock) { visitTimer = null; if (epoch == generation) noteThreadVisit() } }
+            }
+            is ThreadVisitTracker.Action.Send -> {
+                val epoch = generation
+                val payload = ThreadVisitTracker.command(threadId!!, projection, action.opened) ?: return
+                scope.launch { try { rpc("orchestration.dispatchCommand", payload, epoch) } catch (error: CancellationException) { throw error } catch (_: Exception) {} }
+            }
+        }
+    }
+    /**
+     * A user refresh must correct stale rows, so it never resumes from the cursor: the cursor is dropped and a full
+     * snapshot requested; that snapshot then seeds a fresh cursor. Caller holds [lifecycleLock].
+     */
+    private fun subscribeFullShell() {
+        shellResume.invalidate()
+        shellSubscription = subscribeShellStream(null)
+        shellReplaying = false
+    }
+    /**
+     * A silent catch-up resumes from the cursor when it still describes the rows (same origin, same lists, recent);
+     * otherwise [ShellResume.begin] drops it and this is a full snapshot. Caller holds [lifecycleLock].
+     */
+    private fun subscribeResumedShell() {
+        val environmentId = state.value.environment?.id ?: error("Connect before refreshing threads")
+        val afterSequence = shellResume.begin(environmentId, liveShellOrigin, ShellRows(state.value.projects, state.value.threads), environmentStates.keys.toSet())
+        shellSubscription = subscribeShellStream(afterSequence)
+        shellReplaying = afterSequence != null
+    }
+    private fun endShellStream(message: String) {
+        shellSubscription = null
+        shellRefresh?.completeExceptionally(IllegalStateException(message)); shellRefresh = null; shellReplaying = false; shellFullWanted = false
+    }
+    override suspend fun refreshThreads() = refreshShell(resume = false)
+    override suspend fun resyncThreads() = refreshShell(resume = true)
+    /**
+     * [refreshThreads] (full snapshot, cursor dropped) and [resyncThreads] (resume from the cursor) share one pending
+     * refresh: a second call joins the unsynchronized stream already in flight (a refresh, or the connection's first
+     * one) rather than stacking a stream, except that a full refresh upgrades a stream that is replaying deltas from a
+     * cursor to a full snapshot on the same completion. Whether a stream replays is what it actually sent, not what
+     * was asked for: a resync without a usable cursor is already a full snapshot.
+     */
+    private suspend fun refreshShell(resume: Boolean) {
+        val (epoch, done) = synchronized(lifecycleLock) {
+            check(state.value.connection == ConnectionStatus.Connected && socket != null) { "Connect before refreshing threads" }
+            val pending = shellRefresh
+            val done = pending ?: CompletableDeferred()
+            // The first shell snapshot of this connection is still on its way (or not yet asked for).
+            val unsynchronized = pending != null || !shellReady || shellSubscription == null
+            if (unsynchronized && (resume || !shellReplaying)) {
+                if (!resume && shellSubscription == null) shellFullWanted = true
+                shellRefresh = done
+                return@synchronized generation to done
+            }
+            shellRefresh = done
+            // Stop the old stream first: its late frames are dropped, and the new answer is what the rows follow.
+            shellSubscription?.let { old -> streams.remove(old); runCatching { send(EffectRpc.signal("Interrupt", old)) } }
+            try { if (resume) subscribeResumedShell() else subscribeFullShell() } catch (error: Exception) {
+                shellRefresh = null; shellReplaying = false
+                fail(generation, "Thread list refresh failed; reconnect to refresh")
+                throw error
+            }
+            generation to done
+        }
+        val synced = withTimeoutOrNull(requestTimeoutMillis) { done.await() }
+        if (synced == null) {
+            // A slow snapshot on a healthy link keeps streaming into the list; only report this refresh. The pending
+            // refresh stays, so a retry joins it instead of restarting the snapshot. A dead link is dropped so reconnect
+            // handling runs, rather than leaving a list that silently stops updating.
+            if (linkStale()) fail(epoch, "Thread list refresh timed out; reconnect to refresh")
+            throw RequestTimedOut()
+        }
+    }
+    private fun linkStale(): Boolean = System.currentTimeMillis() - maxOf(pongAt, frameAt) > SHELL_REFRESH_STALE_LINK_MS
+    private fun writable() { updateWritable(); noteThreadVisit() }
+    private fun updateWritable() = update {
+        val fresh = shellReady && (it.selectedThreadId == null || threadReady) && it.connection == ConnectionStatus.Connected
+        it.copy(canRead = fresh, canWrite = authorized && fresh,
+            canWriteThreads = authorized && shellReady && it.connection == ConnectionStatus.Connected,
+            canWriteSettings = settingsAuthorized && shellReady && it.connection == ConnectionStatus.Connected,
+            shellLive = shellReady && it.connection == ConnectionStatus.Connected)
+    }
+    /** Memory-only shell cursors; see [ShellResume]. */
+    private val shellResume = ShellResume()
+    /**
+     * Retained rows of the same environment and server build resume from their cursor (`afterSequence`): the
+     * server replays the missed deltas, or answers a snapshot when it cannot (and old servers ignore the field).
+     * Writes stay disabled until the `synchronized` marker either way.
+     */
+    private fun subscribeShell(epoch: Long, environmentId: String, origin: ShellOrigin?) = synchronized(lifecycleLock) {
+        check(epoch == generation && state.value.environment?.id == environmentId) { "Connection was cancelled" }
+        val resumable = shellResume.begin(environmentId, origin, ShellRows(state.value.projects, state.value.threads), environmentStates.keys.toSet())
+        // A pull made while the config was on its way wants the stale rows corrected, not caught up.
+        val afterSequence = if (shellFullWanted) { shellResume.invalidate(); null } else resumable
+        shellFullWanted = false
+        shellSubscription = subscribeShellStream(afterSequence)
+        shellReplaying = afterSequence != null
+    }
+    /**
+     * The snapshot subscription of a connect with no resumable cursor, sent alongside `server.getConfig`; its cursor
+     * gets the origin once the config answers ([ShellResume.originKnown]).
+     */
+    private fun subscribeShellBeforeOrigin(epoch: Long, environmentId: String) = synchronized(lifecycleLock) {
+        check(epoch == generation && state.value.environment?.id == environmentId) { "Connection was cancelled" }
+        shellResume.beginBeforeOrigin(environmentId, environmentStates.keys.toSet())
+        shellSubscription = subscribeShellStream(null)
+        shellReplaying = false; shellFullWanted = false
+    }
+    /** Starts what waits for both a configured connection and a synchronized shell. Caller holds [lifecycleLock]. */
+    private fun shellLive() {
+        if (!shellReady || state.value.connection != ConnectionStatus.Connected) return
+        startDiscovery()
+        pullRequestSessionLive()
+        pendingRouteHints?.let { pendingRouteHints = null; it() }
+    }
+    /** Every shell stream starts unsynchronized: its rows become a checkpoint only from its own marker on. */
+    private fun subscribeShellStream(afterSequence: Long?): String {
+        shellSynced = false
+        return subscribe("orchestration.subscribeShell", shellSubscribeInput(afterSequence), ::shellItem)
+    }
+    /**
+     * Records the shown rows and cursor as the environment's checkpoint ([shellCacheEntry]) and emits
+     * [shellCheckpointed]; [marker] emits even when nothing changed. Caller holds [lifecycleLock] and the current shell
+     * subscription is synchronized.
+     */
+    private fun checkpointShell(marker: Boolean) {
+        val current = state.value
+        val id = current.environment?.id ?: return
+        if (!current.shellLoaded) return
+        val cursor = shellResume.cursor(id)?.takeIf { it.rows.sameAs(ShellRows(current.projects, current.threads)) }
+        val origin = cursor?.origin
+        val stored = if (cursor != null && origin != null) CachedShellCursor(origin.serverVersion, origin.databaseMigration, cursor.sequence, cursor.snapshotAtMillis) else null
+        val previous = shellCheckpoints[id]
+        if (!marker && previous != null && previous.projects === current.projects && previous.threads === current.threads && previous.cursor == stored) return
+        shellCheckpoints[id] = ShellCheckpoint(current.projects, current.threads, stored)
+        checkpoints.tryEmit(id)
+    }
+    private fun shellItem(item: JsonObject) {
+        if (item.string("kind") == "snapshot-required") {
+            // Only sent for `httpSnapshotFallback`, which Trefoil never asks for: drop the cursor and load a socket snapshot.
+            shellResume.invalidate()
+            shellSubscription?.let { streams.remove(it); runCatching { send(EffectRpc.signal("Interrupt", it)) } }
+            shellReady = false; shellReplaying = false; writable()
+            shellSubscription = subscribeShellStream(null)
+            return
+        }
+        when (item.string("kind")) {
+            "snapshot" -> {
+                val snapshot = item.obj("snapshot")
+                val projects = snapshot.objects("projects").map(::project)
+                if (item["resolvedRepositoryIdentityRoots"] is JsonArray) {
+                    // T3 marks project-only enrichment as a snapshot with empty thread arrays.
+                    // It supplements repository identity; it is never an authoritative thread reset.
+                    update { current -> current.copy(projects = current.projects.filterNot { p -> projects.any { it.id == p.id } } + projects) }
+                } else {
+                    // An authoritative snapshot: from here on an empty list means "no threads", not "loading".
+                    update { it.copy(projects = projects, threads = snapshot.objects("threads").map { threadSummary(it) } + snapshot.objects("archivedThreads").map { threadSummary(it, archived = true) }, shellLoaded = true) }
+                }
+            }
+            "project.updated" -> { val value = project(item.obj("project")); update { it.copy(projects = it.projects.replaceById(value) { p -> p.id }) } }
+            "project.removed" -> update { it.copy(projects = it.projects.filterNot { p -> p.id == item.string("projectId") }) }
+            "thread.updated" -> { val value = threadSummary(item.obj("thread"), archived = item.string("location") == "archive"); update { it.copy(threads = it.threads.replaceById(value) { t -> t.id }) } }
+            // Archive moves send `thread.removed` for the old location; it must not drop the row now in the other one.
+            "thread.removed" -> {
+                val archived = when (item.string("location")) { "archive" -> true; "active" -> false; else -> null }
+                update { it.copy(threads = it.threads.filterNot { t -> t.id == item.string("threadId") && (archived == null || (t.archived || t.archivedAt != null) == archived) }) }
+            }
+            "synchronized" -> {
+                shellReady = true; shellSynced = true; writable()
+                shellRefresh?.complete(Unit); shellRefresh = null; shellReplaying = false
+                shellLive()
+                deferredThread?.let { id ->
+                    deferredThread = null
+                    if (state.value.selectedThreadId == id && state.value.connection == ConnectionStatus.Connected) {
+                        if (state.value.threads.any { it.id == id }) selectThreadNow(id) else clearThreadSelection()
+                    }
+                }
+                scheduleThreadPrefetch(generation)
+            }
+        }
+        // After the rows changed: an item that failed to apply never moves the cursor.
+        shellResume.applied(item, ShellRows(state.value.projects, state.value.threads))
+        if (shellSynced) { checkpointShell(marker = item.string("kind") == "synchronized"); inspector.shellChanged(state.value.threads) }
+    }
+    /** `ServerConfig.scratchWorkspaceRoot` of the live connection; projects at it are scratch (T3 `isScratchProject`). */
+    @Volatile private var scratchRoot: String? = null
+    private fun project(value: JsonObject) = value.string("workspaceRoot").let { root ->
+        Project(value.string("id"), value.string("title"), root,
+            isScratch = isScratchProject(root, (value["isScratch"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull == true, scratchRoot))
+    }
+    /** Marks listed projects at the config's scratch root (a cached shell predates it; the next snapshot re-parses). Caller holds [lifecycleLock]. */
+    private fun applyScratchRoot(root: String?) {
+        scratchRoot = root
+        if (root != null) update { state -> state.copy(projects = state.projects.map { p -> if (!p.isScratch && isScratchProject(p.path, false, root)) p.copy(isScratch = true) else p }) }
+    }
+    private fun applyProjection(incoming: JsonObject, threadId: String? = state.value.selectedThreadId, authoritative: Boolean = true) {
+        if (authoritative) { projectionRevision++; projectionLive = true }
+        val value = if (authoritative) retainHydratedActivities(incoming, projection) else incoming
+        showProjection(value, threadPresentation(value), threadId)
+    }
+    /**
+     * Repaints a recently viewed thread from memory: no JSON is parsed, so selecting it on the main thread costs a state
+     * copy. Its rows are stale until the thread's own stream answers; the caller has already cleared `threadReady`, so writes
+     * stay disabled until then. Caller holds [lifecycleLock].
+     */
+    private fun applyCachedThread(cached: CachedThread, threadId: String) {
+        projectionRevision++; projectionLive = false
+        showProjection(cached.projection, cached.presentation, threadId)
+    }
+    /** Publishes [value] (already derived into [derived]) as the selected thread and remembers both. Caller holds [lifecycleLock]. */
+    private fun showProjection(value: JsonObject, derived: ThreadPresentation, threadId: String?) {
+        projection = value
+        val current = state.value
+        // Unchanged rows keep their instances, so the timeline skips them; on a switch nothing matches and [derived] is shown as is.
+        val shown = if (current.selectedThreadId != threadId) derived else derived.copy(
+            messages = stableRows(current.messages, derived.messages) { it.id },
+            activities = stableRows(current.activities, derived.activities) { it.id },
+            requests = stableValue(current.requests, derived.requests), runs = stableValue(current.runs, derived.runs),
+            attempts = stableValue(current.attempts, derived.attempts), subagents = stableValue(current.subagents, derived.subagents),
+            backgroundWork = stableValue(current.backgroundWork, derived.backgroundWork), queuedMessages = stableValue(current.queuedMessages, derived.queuedMessages),
+        )
+        val environmentId = current.environment?.id
+        if (environmentId != null && threadId != null) {
+            threadProjections.put(environmentId to threadId, CachedThread(value, shown))
+            if (projectionLive) threadSnapshots.tryEmit(environmentId to threadId)
+        }
+        // Small lists read straight from the projection (a cached repaint parses them again); unchanged ones keep their instances.
+        val sameThread = current.selectedThreadId == threadId
+        val thread = value.obj("thread")
+        val projectId = thread.string("projectId").ifBlank { current.threads.firstOrNull { it.id == threadId }?.projectId.orEmpty() }
+        val checkpoints = threadCheckpoints(value).let { if (sameThread) stableValue(current.checkpoints, it) else it }
+        val pullRequests = threadPullRequestLinks(thread, projectId).let { if (sameThread) stableValue(current.threadPullRequests, it) else it }
+        // Steer and Stop are live facts: a projection repainted from memory offers neither, connected or not, until the
+        // thread's own stream has answered (a later event only marks it stale, so a running turn keeps its Stop).
+        val live = current.connection == ConnectionStatus.Connected && projectionLive
+        update { it.copy(selectedThreadId = threadId, canWrite = it.canWrite && threadReady, canRead = it.canRead && threadReady, messages = shown.messages,
+            activities = shown.activities, requests = shown.requests, activeRunId = shown.activeRunId,
+            runs = shown.runs, attempts = shown.attempts, subagents = shown.subagents,
+            backgroundWork = shown.backgroundWork,
+            queuedMessages = shown.queuedMessages, queueHeld = shown.queueHeld,
+            canSteer = live && shown.steerable, canStop = live && shown.stoppable,
+            selectedRuntimeMode = shown.runtimeMode,
+            selectedModel = selectedModel(shown.modelSelection, it.models),
+            selectedModelOptions = shown.modelOptions,
+            selectedProviderLocked = shown.providerLocked,
+            checkpoints = checkpoints, threadPullRequests = pullRequests, selectedThreadHandoff = threadHandoff(thread["handoff"])) }
+        reconcilePendingModelSelections(threadId)
+        publishHistory()
+    }
+    /** T3 `thread.modelSelection {instanceId, model}`; prefers the server catalog entry for its label. */
+    private fun selectedModel(selection: JsonObject?, models: List<ModelOption>): ModelOption? {
+        val instanceId = selection?.string("instanceId").orEmpty(); val model = selection?.string("model").orEmpty()
+        if (instanceId.isBlank() || model.isBlank()) return null
+        return models.firstOrNull { it.instanceId == instanceId && it.model == model }
+            ?: ModelOption(instanceId, model, supportedRuntimeModes = models.firstOrNull { it.instanceId == instanceId }?.supportedRuntimeModes.orEmpty())
+    }
+    override suspend fun loadActivity(itemId: String) {
+        val (captured, shared, owner) = synchronized(lifecycleLock) {
+            check(state.value.connection == ConnectionStatus.Connected && threadReady) { "Wait for a fresh thread connection" }
+            val threadId = state.value.selectedThreadId ?: error("Select a thread")
+            val item = presentationItems(projection).firstOrNull { it.string("id") == itemId } ?: error("Activity is unavailable")
+            check(activityDetailsOmitted(item)) { "Activity details are already loaded" }
+            val read = ActivityRead(generation, threadGeneration, projectionRevision, threadId, item)
+            // A second tap on the same item revision joins the read in flight instead of sending another.
+            val joined = activityReads[read.key]
+            if (joined != null) Triple(read, joined, false)
+            else Triple(read, CompletableDeferred<Unit>().also { activityReads[read.key] = it }, true)
+        }
+        if (!owner) return shared.await()
+        try {
+            readActivity(itemId, captured)
+            shared.complete(Unit)
+        } catch (error: Throwable) {
+            shared.completeExceptionally(error)
+            throw error
+        } finally {
+            synchronized(lifecycleLock) { if (activityReads[captured.key] === shared) activityReads.remove(captured.key) }
+        }
+    }
+    private suspend fun readActivity(itemId: String, captured: ActivityRead) {
+        val sourceThreadId = captured.item.string("sourceThreadId").ifBlank { captured.threadId }
+        val sourceItemId = captured.item.string("sourceItemId").ifBlank { captured.item.string("id") }
+        fun current() = captured.generation == generation && captured.selection == threadGeneration &&
+            captured.revision == projectionRevision && state.value.selectedThreadId == captured.threadId &&
+            state.value.connection == ConnectionStatus.Connected && threadReady
+        val full = rpc("orchestration.getTurnItem", buildJsonObject {
+            put("threadId", sourceThreadId); put("itemId", sourceItemId)
+        }, captured.generation, guard = ::current).jsonObject["item"] as? JsonObject ?: error("Activity details are unavailable")
+        synchronized(lifecycleLock) {
+            check(current()) { "Activity changed; load its details again" }
+            check(full.string("id") == sourceItemId && full.string("type") == captured.item.string("type") &&
+                (full["outputOmitted"] as? JsonPrimitive)?.booleanOrNull != true &&
+                (full["detailTruncated"] as? JsonPrimitive)?.booleanOrNull != true) { "Activity details are unavailable" }
+            check(listOf("status", "startedAt", "completedAt", "updatedAt").all { full[it] == captured.item[it] }) {
+                "Activity changed; refresh its details"
+            }
+            applyProjection(hydrateActivityProjection(projection, itemId, full), captured.threadId, authoritative = false)
+        }
+    }
+    private data class ActivityRead(
+        val generation: Long, val selection: Long, val revision: Long, val threadId: String, val item: JsonObject,
+    ) {
+        val key get() = ActivityReadKey(generation, selection, revision, threadId, item.string("id"))
+    }
+    private data class ActivityReadKey(val generation: Long, val selection: Long, val revision: Long, val threadId: String, val itemId: String)
+    /** `orchestration.getTurnItem` reads in flight by connection, selection, projection revision and item (under [lifecycleLock]). */
+    private val activityReads = HashMap<ActivityReadKey, CompletableDeferred<Unit>>()
+    /**
+     * Reads one turn's diff of the selected thread and parses it on [Dispatchers.Default]. A reply for a thread, connection
+     * or environment that is no longer current is dropped ([TurnDiffException.THREAD_CHANGED]). Failures are scoped to
+     * this request ([TurnDiffException]); the session and its writes are untouched. Ready turns are cached in memory.
+     */
+    override suspend fun loadTurnDiff(turnCount: Int): DiffDocument {
+        val captured = synchronized(lifecycleLock) {
+            check(state.value.connection == ConnectionStatus.Connected && socket != null) { "Connect to load this diff" }
+            val threadId = state.value.selectedThreadId ?: error("Select a thread")
+            val environmentId = state.value.environment?.id ?: error("Select a thread")
+            val checkpoint = state.value.checkpoints.firstOrNull { it.turnCount == turnCount } ?: error("This turn has no diff")
+            DiffRead(generation, threadGeneration, environmentId, threadId, turnCount, checkpoint.status == CheckpointStatus.Ready)
+        }
+        turnDiffs.get(captured.environmentId, captured.threadId, turnCount)?.let { return it }
+        val request = turnDiffRequest(captured.threadId, turnCount)
+        val reply = try {
+            rpc(request.tag, request.payload, captured.generation, guard = { captured.current() }) as? JsonObject
+        } catch (error: CancellationException) { throw error }
+        catch (_: FrameTooLarge) { throw TurnDiffException(TurnDiffException.TOO_LARGE) }
+        catch (_: Exception) { throw TurnDiffException(if (synchronized(lifecycleLock) { captured.current() }) TurnDiffException.UNAVAILABLE else TurnDiffException.THREAD_CHANGED) }
+        reply ?: throw TurnDiffException(TurnDiffException.UNAVAILABLE)
+        if (!synchronized(lifecycleLock) { captured.current() }) throw TurnDiffException(TurnDiffException.THREAD_CHANGED)
+        val document = try { withContext(Dispatchers.Default) { diffParser.parse(turnDiffParts(reply)) } }
+        catch (error: CancellationException) { throw error }
+        catch (_: Exception) { throw TurnDiffException(TurnDiffException.UNAVAILABLE) }
+        synchronized(lifecycleLock) {
+            if (!captured.current()) throw TurnDiffException(TurnDiffException.THREAD_CHANGED)
+            if (captured.cacheable) turnDiffs.put(captured.environmentId, captured.threadId, turnCount, document)
+        }
+        return document
+    }
+    /** Caller holds [lifecycleLock]. */
+    private fun DiffRead.current() = generation == this@T3Client.generation && selection == threadGeneration &&
+        state.value.environment?.id == environmentId && state.value.selectedThreadId == threadId &&
+        state.value.connection == ConnectionStatus.Connected
+    private data class DiffRead(
+        val generation: Long, val selection: Long, val environmentId: String, val threadId: String, val turnCount: Int, val cacheable: Boolean,
+    )
+    private fun resetScreens(interrupt: Boolean = false) {
+        listOfNotNull(previewScreenSubscription, deviceScreenSubscription).forEach { id ->
+            optionalScreenStreams.remove(id)
+            streams.remove(id)
+            if (interrupt) runCatching { send(EffectRpc.signal("Interrupt", id)) }
+        }
+        previewScreenSubscription = null; deviceScreenSubscription = null
+        optionalScreenStreams.clear(); browserScreensFresh = false; deviceScreensFresh = false
+        deviceScreenRevision = -1L; previewScreenValue = JsonObject(emptyMap()); previewScreenEvents.clear(); screenRead++
+        update { it.copy(screens = ScreenCatalog()) }
+    }
+    private data class ScreenRead(val epoch: Long, val selection: Long, val read: Long, val threadId: String, val environment: SavedEnvironment)
+    private fun screenReadCurrent(read: ScreenRead) = read.epoch == generation && read.selection == threadGeneration &&
+        state.value.environment?.id == read.environment.id && state.value.selectedThreadId == read.threadId && state.value.connection == ConnectionStatus.Connected
+    private fun subscribeScreens(read: ScreenRead) {
+        if (serverBrowser && previewScreenSubscription == null) {
+            previewScreenSubscription = subscribe("subscribePreviewEvents", buildJsonObject {}) { event ->
+                if (screenReadCurrent(read) && event.string("threadId") == read.threadId) {
+                    previewScreenEvents.addLast(event)
+                    while (previewScreenEvents.size > 200) previewScreenEvents.removeFirst()
+                    val next = applyPreviewScreenEvent(previewScreenValue, event)
+                    if (next == null) {
+                        browserScreensFresh = false
+                        update { it.copy(screens = it.screens.copy(browsers = emptyList())) }
+                        scope.launch { runCatching { refreshScreens() } }
+                    } else {
+                        previewScreenValue = next
+                        update { it.copy(screens = it.screens.copy(browsers = browserScreens(next, read.threadId, previewAuthorized))) }
+                    }
+                }
+            }.also { optionalScreenStreams.add(it) }
+        }
+        if (deviceScreenSubscription == null) {
+            deviceScreenSubscription = subscribe("subscribeDeviceState", buildJsonObject {}) { value ->
+                if (screenReadCurrent(read)) applyDeviceScreens(value, read.threadId)
+            }.also { optionalScreenStreams.add(it) }
+        }
+    }
+    private fun applyDeviceScreens(value: JsonObject, threadId: String) {
+        val revision = (value["revision"] as? JsonPrimitive)?.longOrNull ?: return
+        if (revision < deviceScreenRevision) return
+        deviceScreenRevision = revision; deviceScreensFresh = true
+        update { it.copy(screens = it.screens.copy(devices = deviceScreens(value, threadId))) }
+    }
+    override suspend fun refreshScreens() {
+        val captured = synchronized(lifecycleLock) {
+            check(state.value.connection == ConnectionStatus.Connected && shellReady) { "Connect before refreshing screens" }
+            val threadId = state.value.selectedThreadId ?: error("Select a thread")
+            val read = ScreenRead(generation, threadGeneration, ++screenRead, threadId, state.value.environment ?: error("Connect an environment"))
+            update { it.copy(screens = it.screens.copy(loading = true, error = null)) }
+            subscribeScreens(read)
+            read
+        }
+        try {
+            supervisorScope {
+                val browser = async { if (serverBrowser) runCatching { rpc("preview.list", buildJsonObject { put("threadId", captured.threadId) }, captured.epoch).jsonObject } else Result.success(buildJsonObject { put("sessions", JsonArray(emptyList())) }) }
+                val device = async { runCatching { rpc("device.list", buildJsonObject { put("inspectOnly", true) }, captured.epoch).jsonObject } }
+                val browsers = browser.await(); val devices = device.await()
+                currentCoroutineContext().ensureActive()
+                synchronized(lifecycleLock) {
+                    if (!screenReadCurrent(captured) || captured.read != screenRead) return@synchronized
+                    browsers.getOrNull()?.let { listed ->
+                        val listedEpoch = listed.string("serverEpoch")
+                        val oldRevision = (previewScreenValue["revision"] as? JsonPrimitive)?.longOrNull ?: -1
+                        val listedRevision = (listed["revision"] as? JsonPrimitive)?.longOrNull ?: 0
+                        if (previewScreenValue.string("serverEpoch") != listedEpoch || listedRevision >= oldRevision) {
+                            previewScreenValue = previewScreenEvents.filter { it.string("serverEpoch") == listedEpoch }.fold(listed) { value, event -> applyPreviewScreenEvent(value, event) ?: value }
+                        }
+                        browserScreensFresh = true
+                        update { it.copy(screens = it.screens.copy(browsers = browserScreens(previewScreenValue, captured.threadId, previewAuthorized))) }
+                    }
+                    devices.getOrNull()?.let { applyDeviceScreens(it, captured.threadId) }
+                    if (browsers.isFailure) browserScreensFresh = false
+                    if (devices.isFailure) deviceScreensFresh = false
+                    update { it.copy(screens = it.screens.copy(loaded = true, loading = false,
+                        error = if (browsers.isFailure || devices.isFailure) "Some remote screens could not be loaded. Refresh to try again." else null)) }
+                }
+            }
+        } catch (error: CancellationException) {
+            synchronized(lifecycleLock) { if (screenReadCurrent(captured) && captured.read == screenRead) update { it.copy(screens = it.screens.copy(loading = false)) } }
+            throw error
+        }
+    }
+    private fun currentScreenTarget(target: ScreenTarget): ScreenTarget? = state.value.screens.targets.firstOrNull { sameScreenTarget(it, target) }
+    override fun isScreenAccessCurrent(access: ScreenAccess): Boolean = synchronized(lifecycleLock) {
+        val environment = state.value.environment ?: return@synchronized false
+        access.connectionGeneration == generation && access.selectionGeneration == threadGeneration && access.environmentId == environment.id &&
+            state.value.connection == ConnectionStatus.Connected && access.target.threadId == state.value.selectedThreadId &&
+            currentScreenTarget(access.target) != null && activeBase?.let { validateScreenAccess(access, environment.copy(baseUrl = it.toString(), routes = emptyList())) } == true &&
+            (if (access.target is ScreenTarget.Browser) browserScreensFresh else deviceScreensFresh)
+    }
+    private data class ScreenViewerRead(val epoch: Long, val selection: Long, val environment: SavedEnvironment, val target: ScreenTarget, val base: HttpUrl)
+    override suspend fun screenAccess(target: ScreenTarget): ScreenAccess {
+        val captured = synchronized(lifecycleLock) {
+            check(state.value.connection == ConnectionStatus.Connected && shellReady) { "Connect before opening a remote screen" }
+            check(target.threadId == state.value.selectedThreadId) { "Select this screen's thread" }
+            check(if (target is ScreenTarget.Browser) browserScreensFresh else deviceScreensFresh) { "Refresh remote screens before opening" }
+            val current = currentScreenTarget(target) ?: error("This remote screen is no longer available")
+            ScreenViewerRead(generation, threadGeneration, state.value.environment ?: error("Connect an environment"), current, activeBase ?: error("Connect an environment"))
+        }
+        val (epoch, selection, environment, currentTarget) = captured
+        // The live route's base: it passed the URL policy and the identity check before the bearer reached it.
+        val base = url(captured.base.toString(), environment.allowInsecureHttp)
+        // Media tickets stay unbound on T3 (one ticket serves several requests), so only the mint carries a proof.
+        val ticket = try { authorizedFetch(environment, "POST", base.resolve("/api/auth/websocket-ticket/media")!!, timeoutMillis = 8_000).string("ticket") }
+        catch (error: CancellationException) { throw error }
+        catch (_: Exception) { throw IllegalStateException("Remote screen access failed. Refresh and try again.") }
+        currentCoroutineContext().ensureActive()
+        check(ticket.isNotBlank()) { "Server returned no media ticket" }
+        return synchronized(lifecycleLock) {
+            check(epoch == generation && selection == threadGeneration && environment.id == state.value.environment?.id && currentScreenTarget(currentTarget) != null &&
+                state.value.connection == ConnectionStatus.Connected && currentTarget.threadId == state.value.selectedThreadId &&
+                (if (currentTarget is ScreenTarget.Browser) browserScreensFresh else deviceScreensFresh)) { "Remote screen changed; open it again" }
+            val httpBase = base.resolve(screenBasePath(currentTarget))!!.toString().removeSuffix("/")
+            ScreenAccess(environment.id, epoch, currentTarget, httpBase, httpBase.replaceFirst("http", "ws"),
+                buildMap { put("wsTicket", ticket); if (currentTarget is ScreenTarget.Device) put("hostId", currentTarget.hostId) },
+                interactive = if (currentTarget is ScreenTarget.Browser) previewAuthorized else authorized, selectionGeneration = selection)
+        }
+    }
+    /**
+     * `subscribeDiscoveredLocalServers {}` once the connection's shell is ready, at most once per connection. Each
+     * chunk is a full snapshot. A rejection (older server, unknown method, missing scope) marks the catalog
+     * unsupported and is never retried on this connection or surfaced as an error. Caller holds [lifecycleLock].
+     */
+    private fun startDiscovery() {
+        if (discoveryEpoch == generation || socket == null || state.value.connection != ConnectionStatus.Connected) return
+        val epoch = generation
+        discoveryEpoch = epoch
+        discoverySubscription = runCatching {
+            subscribe("subscribeDiscoveredLocalServers", buildJsonObject {}) { snapshot ->
+                if (epoch == generation) discoveredLocalServers(snapshot)?.let { catalog -> update { it.copy(localServers = catalog) } }
+            }
+        }.getOrNull()
+    }
+    /** A failed Exit is a rejection; an interrupted or successful one only ends the live stream. Caller holds [lifecycleLock]. */
+    private fun discoveryEnded(exit: JsonObject) {
+        discoverySubscription = null
+        val rejected = exit.string("_tag") != "Success" && !exitInterruptedOnly(exit)
+        update { it.copy(localServers = if (rejected) LocalServerCatalog(supported = false) else it.localServers.copy(live = false)) }
+    }
+    /** Drops the stream with its connection; the next connection asks again. Caller holds [lifecycleLock]. */
+    private fun endDiscovery() {
+        discoverySubscription = null
+        update { it.copy(localServers = LocalServerCatalog(supported = it.localServers.supported)) }
+    }
+
+    /**
+     * Forwards belong to the live connection: disconnect, reconnect, environment switch, [close] and a lost SSH
+     * tunnel (which fails the socket) all stop them, and nothing restarts them. Caller holds [lifecycleLock].
+     */
+    private fun stopPortForwards() {
+        val open = portForwarders.values.toList()
+        portForwarders.clear(); tunnelTickets = null
+        open.forEach { it.close() }
+        update { it.copy(portForwards = emptyList()) }
+    }
+    private fun publishPortForwards() = update { it.copy(portForwards = portForwarders.values.map { forwarder -> forwarder.snapshot() }) }
+
+    /**
+     * Binds the loopback listener for [remotePort] and returns its state. An existing forward is returned (after
+     * its bind finishes); a failed one is replaced, which is how the user retries. A bind failure returns a
+     * [PortForwardStatus.Failed] forward rather than throwing. Tunnel failures arrive later, per connection, in
+     * [ClientState.portForwards]. Throws when not connected or when the connection changed during the bind.
+     */
+    override suspend fun startPortForward(remotePort: Int): PortForward {
+        require(remotePort in 1..65535) { "Choose a port from 1 to 65535" }
+        val (forwarder, created) = synchronized(lifecycleLock) {
+            check(state.value.connection == ConnectionStatus.Connected && shellReady && socket != null) { "Connect before forwarding a port" }
+            val environment = state.value.environment ?: error("Connect an environment")
+            // The live route's base: it passed the URL policy and the identity check (an SSH route is its loopback forward).
+            val base = activeBase ?: error("Connect an environment")
+            val existing = portForwarders[remotePort]
+            if (existing != null && existing.snapshot().status != PortForwardStatus.Failed) return@synchronized existing to false
+            existing?.close()
+            val epoch = generation
+            val tickets = tunnelTickets?.takeIf { it.first == epoch }?.second
+                ?: MediaTicketCache { mintTunnelTicket(epoch, environment.id, base) }.also { tunnelTickets = epoch to it }
+            val tunnel = base.resolve("/api/preview/tunnel")!!
+            val forwarder = LoopbackPortForwarder(environment.id, remotePort, tunnelHttp,
+                { ticket -> tunnel.newBuilder().query(null).addQueryParameter("port", remotePort.toString()).addQueryParameter("wsTicket", ticket).build() },
+                tickets, onChange = { synchronized(lifecycleLock) { if (epoch == generation) publishPortForwards() } }, admission = tunnelAdmission)
+            portForwarders.remove(remotePort); portForwarders[remotePort] = forwarder
+            publishPortForwards()
+            forwarder to true
+        }
+        // Always finishes, so a cancelled caller never leaves a forward stuck in Starting.
+        if (created) withContext(NonCancellable + Dispatchers.IO) { forwarder.bind() } else forwarder.bound.await()
+        return synchronized(lifecycleLock) {
+            if (portForwarders[remotePort] !== forwarder) { if (created) forwarder.close(); error("Connection changed; forward the port again") }
+            publishPortForwards()
+            forwarder.snapshot()
+        }
+    }
+    override suspend fun stopPortForward(remotePort: Int) = synchronized(lifecycleLock) {
+        portForwarders.remove(remotePort)?.let { it.close(); publishPortForwards() }
+        Unit
+    }
+    /** Mints the connection's media ticket at the verified live base; failures map to how a tunnel connection fails. */
+    private suspend fun mintTunnelTicket(epoch: Long, environmentId: String, base: HttpUrl): MintedMediaTicket {
+        val environment = synchronized(lifecycleLock) {
+            state.value.environment?.takeIf { epoch == generation && it.id == environmentId } ?: throw MediaTicketUnavailable(PortForwardError.Unreachable)
+        }
+        val reply = try { authorizedFetch(environment, "POST", base.resolve("/api/auth/websocket-ticket/media")!!, timeoutMillis = 8_000) }
+        catch (error: CancellationException) { throw error }
+        catch (error: HttpFailure) {
+            throw MediaTicketUnavailable(when (error.status) { 401, 403 -> PortForwardError.Unauthorized; 404 -> PortForwardError.ServerOutdated; else -> PortForwardError.Unreachable })
+        }
+        catch (_: DpopKeyUnavailable) { throw MediaTicketUnavailable(PortForwardError.Unauthorized) }
+        catch (_: TokenRenewalRejected) { throw MediaTicketUnavailable(PortForwardError.Unauthorized) }
+        catch (_: Exception) { throw MediaTicketUnavailable(PortForwardError.Unreachable) }
+        val ticket = reply.string("ticket")
+        if (ticket.isBlank()) throw MediaTicketUnavailable(PortForwardError.Unreachable)
+        synchronized(lifecycleLock) { if (epoch != generation) throw MediaTicketUnavailable(PortForwardError.Unreachable) }
+        return MintedMediaTicket(ticket, mediaTicketExpiry(reply))
+    }
+    override suspend fun downloadFile(reference: RemoteFileReference, output: java.io.OutputStream, environmentId: String, threadId: String, onProgress: (FileDownloadProgress) -> Unit): DownloadedFile {
+        data class FileRead(val epoch: Long, val selection: Long, val environment: SavedEnvironment, val threadId: String)
+        currentCoroutineContext().ensureActive()
+        val captured = synchronized(lifecycleLock) {
+            check(state.value.environment?.id == environmentId && state.value.selectedThreadId == threadId) { "Download context changed" }
+            // Reading a file needs a synced session, not a fresh thread projection (that blinks on every event).
+            check(shellReady && state.value.connection == ConnectionStatus.Connected) { "Connect and refresh before downloading a file" }
+            // Downloads go to the live route, which passed the URL policy and the identity check.
+            val base = activeBase ?: error("Connect an environment")
+            FileRead(generation, threadGeneration, (state.value.environment ?: error("Connect an environment")).let { it.copy(baseUrl = base.toString()) }, state.value.selectedThreadId ?: error("Select a thread"))
+        }
+        fun current() = synchronized(lifecycleLock) {
+            generation == captured.epoch && threadGeneration == captured.selection && state.value.environment?.id == captured.environment.id &&
+                state.value.selectedThreadId == captured.threadId && state.value.connection == ConnectionStatus.Connected
+        }
+        try {
+            check(listOf(reference.path, reference.attachmentId, reference.toolOutputItemId).count { it != null } == 1) { "Invalid file reference" }
+            check(reference.toolOutputItemId != null || reference.toolOutputIndex == null) { "Invalid file reference" }
+            val sourceThreadId = reference.sourceThreadId ?: captured.threadId
+            check(sourceThreadId.isNotBlank() && sourceThreadId.length <= 256 && sourceThreadId.none { it.isISOControl() }) { "Invalid file reference" }
+            val resource = buildJsonObject {
+                val attachmentId = reference.attachmentId
+                if (attachmentId != null) {
+                    check(attachmentId.isNotBlank() && attachmentId.length <= 256) { "Invalid file reference" }
+                    put("_tag", "attachment"); put("attachmentId", attachmentId)
+                    put("fileName", safeDownloadFileName(reference.fileName)); put("disposition", "attachment")
+                    reference.mimeType?.takeIf { it.isNotBlank() && it.length <= 100 }?.let { put("mimeType", it) }
+                } else if (reference.toolOutputItemId != null) {
+                    val itemId = reference.toolOutputItemId ?: error("Invalid tool image reference")
+                    val index = reference.toolOutputIndex
+                    check(itemId.isNotBlank() && itemId.length <= 256 && index != null && index >= 0 && index < 8) { "Invalid tool image reference" }
+                    put("_tag", "tool-output-image"); put("threadId", sourceThreadId); put("itemId", itemId); put("index", index)
+                } else {
+                    val path = reference.path ?: error("Invalid file reference")
+                    check(path.isNotBlank() && path.length <= 1024 && path.none { it.isISOControl() }) { "Invalid file reference" }
+                    put("_tag", "media-file"); put("threadId", sourceThreadId); put("path", path); put("disposition", "attachment")
+                }
+            }
+            val asset = rpc("assets.createUrl", buildJsonObject { put("resource", resource) }, captured.epoch, ::current).jsonObject
+            currentCoroutineContext().ensureActive()
+            check(current()) { "Connection or selected thread changed; download cancelled" }
+            check((asset["expiresAt"] as? JsonPrimitive)?.doubleOrNull?.let { it.isFinite() && it > System.currentTimeMillis() } == true) { "Download access expired; try again" }
+            var registered: Call? = null
+            return SignedFileDownloader(http).download(captured.environment, asset.string("relativeUrl"), reference, output, onProgress, ::current) { call ->
+                synchronized(lifecycleLock) {
+                    if (call == null) { registered?.let { fileDownloads.remove(it) }; registered = null }
+                    else { check(current()) { "Connection or selected thread changed; download cancelled" }; registered = call; fileDownloads += call }
+                }
+            }
+        } catch (error: CancellationException) { throw error }
+        catch (_: Exception) { throw IllegalStateException(if (current()) "File download failed. The file may be unavailable or access may have been denied." else "Connection or selected thread changed; download cancelled") }
+    }
+    override suspend fun uploadAttachment(
+        spec: AttachmentUploadSpec,
+        openInput: () -> java.io.InputStream,
+        environmentId: String,
+        threadId: String?,
+        onProgress: (AttachmentUploadProgress) -> Unit,
+    ): UploadedAttachment {
+        val validated = validateAttachmentUploadSpec(spec.name, spec.mimeType, spec.sizeBytes).getOrThrow()
+        data class UploadTarget(val epoch: Long, val selection: Long, val environment: SavedEnvironment, val threadId: String?)
+        currentCoroutineContext().ensureActive()
+        val captured = synchronized(lifecycleLock) {
+            check(state.value.environment?.id == environmentId) { "Upload context changed" }
+            if (threadId != null) check(state.value.selectedThreadId == threadId) { "Upload context changed" }
+            check(threadWritable() && state.value.canWriteThreads) { "Wait for a fresh connection before uploading" }
+            val base = activeBase ?: error("Connect an environment")
+            UploadTarget(generation, threadGeneration, (state.value.environment ?: error("Connect an environment")).let { it.copy(baseUrl = base.toString()) }, threadId)
+        }
+        fun current() = synchronized(lifecycleLock) {
+            generation == captured.epoch &&
+                (captured.threadId == null || (threadGeneration == captured.selection && state.value.selectedThreadId == captured.threadId)) &&
+                state.value.environment?.id == captured.environment.id &&
+                state.value.connection == ConnectionStatus.Connected
+        }
+        val payload = buildJsonObject {
+            put("type", validated.kind.wire)
+            put("name", validated.name)
+            put("mimeType", validated.mimeType)
+            put("sizeBytes", validated.sizeBytes)
+        }
+        val ticket = try {
+            rpc("attachments.createUploadUrl", payload, captured.epoch, ::current).jsonObject
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: ServerRejected) {
+            val detail = error.error?.string("message")?.trim()?.takeIf { it.isNotEmpty() }?.take(240)
+            throw IllegalStateException(detail ?: "Server rejected the file upload.")
+        } catch (_: Exception) {
+            throw IllegalStateException(if (current()) "Could not start the file upload. Check the connection and try again." else "Connection or selected thread changed; upload cancelled")
+        }
+        currentCoroutineContext().ensureActive()
+        check(current()) { "Connection or selected thread changed; upload cancelled" }
+        val attachmentId = ticket.string("attachmentId")
+        check(isValidAttachmentId(attachmentId)) { "Server returned an invalid attachment identifier" }
+        check((ticket["expiresAt"] as? JsonPrimitive)?.doubleOrNull?.let { it.isFinite() && it > System.currentTimeMillis() } == true) { "Upload access expired; try again" }
+        var registered: Call? = null
+        SignedAttachmentUploader(http).upload(captured.environment, ticket.string("relativeUrl"), validated, openInput, onProgress, ::current) { call ->
+            synchronized(lifecycleLock) {
+                if (call == null) { registered?.let { fileUploads.remove(it) }; registered = null }
+                else { check(current()) { "Connection or selected thread changed; upload cancelled" }; registered = call; fileUploads += call }
+            }
+        }
+        return UploadedAttachment(validated.kind, attachmentId, validated.name, validated.mimeType, validated.sizeBytes)
+    }
+    override suspend fun discardAttachment(attachmentId: String, environmentId: String) {
+        if (!isValidAttachmentId(attachmentId)) return
+        val epoch = synchronized(lifecycleLock) {
+            if (!threadWritable() || state.value.environment?.id != environmentId) return
+            generation
+        }
+        runCatching { rpc("attachments.delete", buildJsonObject { put("attachmentId", attachmentId) }, epoch, guard = ::threadWritable) }
+    }
+    private fun requireWrite() { check(state.value.canWrite) { "Wait for a fresh connection before writing" } }
+    /** T3 `threadHandoffClosesComposer`: a thread moving, or moved, to another machine takes no messages here. */
+    private fun requireNotMoved() { check(!state.value.selectedHandoff.closesComposer) { "This thread moved to another machine" } }
+    /**
+     * Every thread event marks the projection stale until its refetch lands, which is routine while an
+     * agent works. A write issued in that gap waits briefly for the refresh instead of failing. It only
+     * proceeds on the same connection and thread selection, so nothing is ever sent late into a new
+     * session or another thread; [requireWrite] still decides.
+     */
+    private suspend fun awaitFreshThread() {
+        if (state.value.canWrite) return
+        val (epoch, selection) = synchronized(lifecycleLock) { generation to threadGeneration }
+        withTimeoutOrNull(FRESH_THREAD_WAIT_MS) { state.first { it.canWrite || it.connection != ConnectionStatus.Connected } }
+        synchronized(lifecycleLock) { check(epoch == generation && selection == threadGeneration) { "The thread changed; try again" } }
+    }
+    private fun command(type: String, extra: JsonObject): JsonObject = threadCommand(type, state.value.selectedThreadId ?: error("Select a thread"), extra)
+    /** Like [command], for a command that targets an explicit thread (for example a subagent's child). */
+    private fun threadCommand(type: String, threadId: String, extra: JsonObject = JsonObject(emptyMap())): JsonObject = buildJsonObject {
+        put("type", type); put("commandId", UUID.randomUUID().toString()); put("threadId", threadId); extra.forEach { (key, value) -> put(key, value) }
+    }
+    /**
+     * Sends one mutation once. [extra] runs under the lifecycle lock after the write check, so
+     * local validation fails before anything is sent. See [mutation] for failure handling.
+     */
+    private suspend fun dispatch(type: String, subject: String, extra: () -> JsonObject): Unit = dispatchCommand(subject) { command(type, extra()) }
+    /** Like [dispatch] for a command whose type is chosen under the lock: [build] returns the whole command. */
+    private suspend fun dispatchCommand(subject: String, build: () -> JsonObject): Unit = mutating {
+        awaitFreshThread()
+        val (epoch, payload) = synchronized(lifecycleLock) { requireWrite(); generation to build() }
+        mutation(epoch, subject) { requireReceipt(rpc("orchestration.dispatchCommand", payload, epoch)) }
+    }
+    /** A dispatch receipt is `{sequence}` with a non-negative integer; anything else is treated as an uncertain outcome. */
+    private fun requireReceipt(result: JsonElement) {
+        val sequence = ((result as? JsonObject)?.get("sequence") as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
+        if (sequence == null || sequence < 0) throw MalformedReceipt()
+    }
+    /**
+     * Like [dispatchCommand] for the follow-up, queue and stop commands: [build] runs under the lock with the selected
+     * thread captured, and [sendInSession] re-checks that the same thread is still selected and writable when sending.
+     */
+    private suspend fun dispatchSelected(subject: String, build: () -> JsonObject): Unit = mutating {
+        awaitFreshThread()
+        val (session, payload) = synchronized(lifecycleLock) { requireWrite(); threadSession() to build() }
+        sendInSession(session, subject, payload)
+    }
+    /**
+     * A definite server rejection (a failed Exit with a typed `Fail` or a `Die` defect) changed
+     * nothing, so the session stays usable and the caller gets a clear error, as does a [CommandNotSent] guard. Anything else after
+     * the send (timeout, disconnect, interrupted Exit) leaves server state unknown to this
+     * projection: the session fails (writes disabled) until a reconnect reconciles it.
+     */
+    private suspend fun <T> mutation(epoch: Long, subject: String, block: suspend () -> T): T = try { block() }
+    catch (error: Exception) {
+        if (error is CommandNotSent) throw error
+        if (error is ServerRejected) throw IllegalStateException("T3 rejected the $subject. Check the conversation and try again.", error)
+        val message = "${subject.replaceFirstChar { it.uppercase() }} outcome is uncertain. Reconnect and check the conversation before trying again."
+        synchronized(lifecycleLock) { if (epoch == generation) fail(epoch, message) }
+        // Caller cancellation still propagates; the session already records the uncertainty.
+        if (error is CancellationException) throw error
+        throw UncertainOutcomeException(message)
+    }
+    /** T3 requires creation provenance on every `message.dispatch`; the server stamps `createdBy` itself. */
+    private fun JsonObjectBuilder.provenance() { put("createdBy", "user"); put("creationSource", CREATION_SOURCE) }
+    /**
+     * T3 `message.dispatch` `context`: one record per thread reference marker in [text] that names a thread of this
+     * environment, so the server can tell the agent how to read it. Nothing when [text] has no resolvable marker.
+     * Caller holds [lifecycleLock].
+     */
+    private fun JsonObjectBuilder.threadContext(text: String) {
+        val environmentId = state.value.environment?.id ?: return
+        val records = threadContextRecords(text, state.value.threads, environmentId) ?: return
+        put("context", buildJsonObject { put("version", 1); put("records", records) })
+    }
+    override suspend fun sendMessage(text: String) = sendMessage(text, emptyList(), false)
+    override suspend fun sendMessage(text: String, attachments: List<UploadedAttachment>, freshContext: Boolean) {
+        require(text.isNotBlank() || attachments.isNotEmpty()) { "Message is empty" }
+        validateOutgoingAttachments(attachments.map(UploadedAttachment::toUploadSpec))?.let { throw IllegalArgumentException(it) }
+        dispatch("message.dispatch", "message") { requireNotMoved(); buildJsonObject {
+            provenance()
+            put("messageId", UUID.randomUUID().toString()); put("text", text); put("attachments", JsonArray(attachments.map(::uploadedAttachmentJson)))
+            threadContext(text)
+            if (freshContext) put("freshContext", JsonPrimitive(true))
+            put("dispatchMode", buildJsonObject { put("type", messageDispatchMode(state.value)) })
+        } }
+    }
+    /* Side chat start adapted from T3 Code mobile `useStartSideChat` (MIT).
+     * Copyright (c) 2026 T3 Tools Inc. See licenses/T3-Code-MIT.txt.
+     */
+    /**
+     * Forks the selected thread at its latest stable point into a side chat (`thread.fork` with a client-chosen target id and
+     * `sideChat: true`), waits for the shell to list it, then sends [question] there (`message.dispatch`). The selected thread
+     * stays selected. Each command is sent once through [mutation]: an uncertain fork or message fails the session and is
+     * never replayed. When the side chat never reaches the shell, or its message is definitely rejected, one
+     * `thread.delete {onlyIfUnused: true}` drops the empty side chat (a no-op once it has a message). The message carries the
+     * same fields as [sendMessage] (no model or runtime mode), so the side chat runs with the settings it forked.
+     */
+    override suspend fun startSideChat(question: String): String = mutating {
+        require(question.isNotBlank()) { "Message is empty" }
+        awaitFreshThread()
+        val target = UUID.randomUUID().toString()
+        val (session, fork) = synchronized(lifecycleLock) {
+            requireWrite()
+            val current = state.value
+            check(current.sideChatsSupported) { "This server does not support side chats" }
+            val parentId = current.selectedThreadId ?: error("Select a thread")
+            val parent = current.threads.firstOrNull { it.id == parentId } ?: error("Select a thread")
+            check(parent.sideThreadKind() == null) { "Side chats start from a main conversation" }
+            check(parent.latestUserMessageAt != null || current.messages.any { it.role == "user" }) { "Send a first message before starting a side chat" }
+            threadSession() to buildJsonObject {
+                put("type", "thread.fork"); put("commandId", UUID.randomUUID().toString())
+                provenance()
+                put("sourceThreadId", parentId); put("targetThreadId", target)
+                put("sourcePoint", buildJsonObject { put("type", "latest_stable") })
+                put("title", SIDE_CHAT_TITLE); put("sideChat", true)
+            }
+        }
+        sendInSession(session, "side chat", fork)
+        val epoch = session.epoch
+        val listed = withTimeoutOrNull(sideChatShellWaitMillis) {
+            state.first { s -> s.connection != ConnectionStatus.Connected || s.threads.any { it.id == target } }
+        }
+        val present = listed != null && synchronized(lifecycleLock) { epoch == generation && threadWritable() && state.value.threads.any { it.id == target } }
+        if (!present) {
+            discardSideChat(epoch, target)
+            error("The side chat was created, but it is not here yet. Check the thread list.")
+        }
+        val message = synchronized(lifecycleLock) {
+            if (epoch != generation || !threadWritable()) throw CommandNotSent()
+            threadCommand("message.dispatch", target, buildJsonObject {
+                provenance()
+                put("messageId", UUID.randomUUID().toString()); put("text", question); put("attachments", JsonArray(emptyList()))
+                threadContext(question)
+                put("dispatchMode", buildJsonObject { put("type", "start_immediately") })
+            })
+        }
+        try {
+            mutation(epoch, "side chat message") { requireReceipt(rpc("orchestration.dispatchCommand", message, epoch, guard = ::threadWritable)) }
+        } catch (error: Exception) {
+            // An uncertain message may have landed (and the session already failed): never delete then.
+            if (error is CancellationException || error is UncertainOutcomeException) throw error
+            discardSideChat(epoch, target)
+            throw error
+        }
+        target
+    }
+    /* Thread handoff calls adapted from T3 Code mobile `ThreadHandoffSheet` and `HandoffRequestCard` (MIT).
+     * Copyright (c) 2026 T3 Tools Inc. See licenses/T3-Code-MIT.txt.
+     */
+    override suspend fun handoffOptions(threadId: String): List<ThreadHandoffOption> {
+        val epoch = synchronized(lifecycleLock) {
+            check(state.value.threadHandoffSupported) { "This server cannot move threads" }
+            check(threadWritable()) { "Reconnect to move this thread" }
+            generation
+        }
+        val reply = try { rpc("threadHandoff.options", buildJsonObject { put("threadId", threadId) }, epoch) }
+        catch (error: CancellationException) { throw error }
+        catch (error: ServerRejected) { throw handoffRefusal(error, "Could not load linked machines.") }
+        catch (_: Exception) { error("Could not load linked machines.") }
+        check(epoch == generation) { "Connection changed; try again" }
+        return threadHandoffOptions(reply)
+    }
+    override suspend fun startHandoff(threadId: String, environmentId: String, projectId: String?, turnItemId: String?) =
+        handoffMutation("thread move", handoffStartTimeoutMillis, startedThreadId = threadId) {
+            threadHandoffStartPayload(threadId, environmentId, projectId, turnItemId) to "threadHandoff.start"
+        }
+    override suspend fun cancelHandoff(threadId: String, turnItemId: String?) =
+        handoffMutation(if (turnItemId == null) "keep-here request" else "move decline", requestTimeoutMillis) { threadHandoffCancelPayload(threadId, turnItemId) to "threadHandoff.cancel" }
+    /**
+     * Answers a pending `secret_request` (`secrets.answerRequest`), sent once while writable and never replayed.
+     * Only known server error tags (`SecretRequestError`, `EnvironmentAuthorizationError`) expose their message; any
+     * other error collapses to a generic refusal so typed secrets can never leak into UI or logs.
+     */
+    override suspend fun answerSecretRequest(threadId: String, turnItemId: String, answer: SecretRequestAnswer): Unit = mutating {
+        when (answer) {
+            is SecretRequestAnswer.SaveSecret -> if (answer.secret.trim().isEmpty()) throw SecretRequestRefused("Enter a value first.")
+            is SecretRequestAnswer.SaveValues -> if (answer.values.isEmpty() || answer.values.values.any { it.trim().isEmpty() }) throw SecretRequestRefused("Fill in all required fields.")
+            SecretRequestAnswer.Decline -> Unit
+        }
+        val epoch = synchronized(lifecycleLock) {
+            if (!threadWritable() || !state.value.canWriteThreads) throw SecretRequestRefused("Reconnect to answer this request.")
+            generation
+        }
+        val payload = secretRequestAnswerPayload(threadId, turnItemId, answer)
+        try {
+            rpc("secrets.answerRequest", payload, epoch, guard = ::threadWritable, timeoutMillis = requestTimeoutMillis)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: ServerRejected) {
+            val tag = error.error?.string("_tag")
+            val safeMessage = if (tag == "SecretRequestError" || tag == "EnvironmentAuthorizationError") {
+                error.error?.string("message")?.trim()?.takeIf { it.isNotEmpty() }?.take(300)
+            } else null
+            throw SecretRequestRefused(safeMessage ?: "Could not answer the request. Try again.")
+        } catch (_: Exception) {
+            throw SecretRequestRefused("Could not answer the request. Try again.")
+        }
+    }
+    /** Answers a pending `link_request` card (`peerLinks.answerRequest`); pairing codes are never logged or surfaced. */
+    override suspend fun answerLinkRequest(threadId: String, turnItemId: String, answer: LinkRequestAnswer): Unit = mutating {
+        if (answer is LinkRequestAnswer.Link) {
+            if (answer.urls.none { it.isNotBlank() }) throw LinkRequestRefused("Enter a machine address first.")
+            if (answer.pairingCode.isBlank()) throw LinkRequestRefused("Enter a pairing code first.")
+        }
+        val epoch = synchronized(lifecycleLock) {
+            if (!threadWritable() || !state.value.canWriteThreads) throw LinkRequestRefused("Reconnect to answer this link request.")
+            generation
+        }
+        val payload = linkRequestAnswerPayload(threadId, turnItemId, answer)
+        try {
+            rpc("peerLinks.answerRequest", payload, epoch, guard = ::threadWritable, timeoutMillis = requestTimeoutMillis)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: ServerRejected) {
+            val tag = error.error?.string("_tag")
+            val safeMessage = if (tag == "PeerLinkRequestError" || tag == "EnvironmentAuthorizationError") {
+                error.error?.string("message")?.trim()?.takeIf { it.isNotEmpty() }?.take(300)
+            } else null
+            throw LinkRequestRefused(safeMessage ?: "Could not answer the link request. Try again.")
+        } catch (_: Exception) {
+            throw LinkRequestRefused("Could not answer the link request. Try again.")
+        }
+    }
+    /** Answers a pending `feedback_request` card (`agentFeedback.answerRequest`). */
+    override suspend fun answerFeedbackRequest(threadId: String, turnItemId: String, send: Boolean, includeConversation: Boolean): Unit = mutating {
+        val epoch = synchronized(lifecycleLock) {
+            if (!threadWritable() || !state.value.canWriteThreads) throw FeedbackRequestRefused("Reconnect to answer this feedback request.")
+            generation
+        }
+        val payload = feedbackRequestAnswerPayload(threadId, turnItemId, send, includeConversation)
+        try {
+            rpc("agentFeedback.answerRequest", payload, epoch, guard = ::threadWritable, timeoutMillis = requestTimeoutMillis)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: ServerRejected) {
+            val tag = error.error?.string("_tag")
+            val safeMessage = if (tag == "AgentFeedbackRequestError" || tag == "EnvironmentAuthorizationError") {
+                error.error?.string("message")?.trim()?.takeIf { it.isNotEmpty() }?.take(300)
+            } else null
+            throw FeedbackRequestRefused(safeMessage ?: "Could not answer the feedback request. Try again.")
+        } catch (_: Exception) {
+            throw FeedbackRequestRefused("Could not answer the feedback request. Try again.")
+        }
+    }
+    override suspend fun adoptHandoff(environmentId: String, threadId: String) {
+        refusableMutation(environmentId, "take-over", "threadHandoff.adopt", threadHandoffAdoptPayload(threadId), HANDOFF_ADOPT_ERROR_TAGS,
+            "T3 did not let this thread be taken over.", ::ThreadHandoffRefused)
+    }
+    /* `threads.moveWorkspace` and the workspace check adapted from T3 Code mobile `useThreadWorkspace` (MIT).
+     * Copyright (c) 2026 T3 Tools Inc. See licenses/T3-Code-MIT.txt.
+     */
+    override suspend fun moveThreadWorkspace(environmentId: String, threadId: String, target: ThreadWorkspaceTarget): ThreadWorkspaceMove? {
+        val reply = refusableMutation(environmentId, "project change", "threads.moveWorkspace", threadMoveWorkspacePayload(threadId, target),
+            WORKSPACE_MOVE_ERROR_TAGS, "T3 could not change this thread's project.", { reason ->
+                if (isPartialWorkspaceMove(reason)) ThreadWorkspacePartiallyMoved(reason) else ThreadWorkspaceRefused(reason)
+            }) {
+            if (!state.value.threadWorkspaceMovesSupported) throw ThreadWorkspaceRefused("This server cannot change a thread's project")
+        }
+        return threadWorkspaceMove(reply)
+    }
+    override suspend fun checkWorkspacePath(environmentId: String, path: String): Boolean {
+        require(path.isNotBlank()) { "No folder to check" }
+        val epoch = synchronized(lifecycleLock) {
+            check(state.value.environment?.id == environmentId) { "Switch to that machine to check the folder" }
+            check(socket != null && state.value.connection == ConnectionStatus.Connected) { "Reconnect to check the folder" }
+            generation
+        }
+        val reply = try { rpc("filesystem.getMetadata", filesystemMetadataPayload(path), epoch) }
+        catch (error: CancellationException) { throw error }
+        catch (_: Exception) { error("Could not check the folder.") }
+        check(epoch == generation) { "Connection changed; try again" }
+        return filesystemPathIsDirectory(reply)
+    }
+    /* `provider.mcpSignIn.*` adapted from T3 Code mobile `McpSignInSheet` (MIT).
+     * Copyright (c) 2026 T3 Tools Inc. See licenses/T3-Code-MIT.txt.
+     */
+    override suspend fun startMcpSignIn(environmentId: String, target: McpSignInTarget): McpSignInStart =
+        mcpSignInStep(environmentId, "provider.mcpSignIn.start", mcpSignInStartPayload(target), ::mcpSignInStartResult)
+    override suspend fun completeMcpSignIn(environmentId: String, target: McpSignInTarget, callbackUrl: String): String {
+        if (!mcpCallbackUrlValid(callbackUrl)) throw McpSignInRefused("Paste the address the browser opened")
+        return mcpSignInStep(environmentId, "provider.mcpSignIn.complete", mcpSignInCompletePayload(target, callbackUrl), ::mcpSignInCompleteResult)
+    }
+    /**
+     * One MCP sign-in step on the connected [environmentId] with `providers:manage`, sent once while writable and never
+     * replayed. A typed refusal throws [McpSignInRefused]; anything else after the frame left throws
+     * [UncertainOutcomeException] without failing the session: the sign-in lives in the provider, not the projection, and
+     * starting again reports one that landed. Neither the payload nor the reply (URL, code) is ever logged.
+     */
+    private suspend fun <T> mcpSignInStep(environmentId: String, tag: String, payload: JsonObject, parse: (JsonElement?) -> T?): T = mutating {
+        val epoch = synchronized(lifecycleLock) {
+            check(state.value.environment?.id == environmentId) { "Switch to that machine first" }
+            if (!state.value.canManageProviders) throw McpSignInRefused("This session may not manage providers")
+            if (!providersWritable(environmentId)) throw CommandNotSent()
+            generation
+        }
+        var sent = false
+        // T3 authorizes both RPCs with `providers:manage` alone (no `orchestration:operate`); [rpc] also checks the generation.
+        val reply = try { rpc(tag, payload, epoch, guard = { providersWritable(environmentId) }, timeoutMillis = mcpSignInTimeoutMillis, onSent = { sent = true }) }
+        catch (error: CancellationException) { throw error }
+        catch (error: ServerRejected) {
+            throw McpSignInRefused(error.error?.let(::mcpSignInRefusal) ?: throw UncertainOutcomeException("The sign-in outcome is uncertain"))
+        }
+        catch (error: Exception) {
+            if (!sent) throw CommandNotSent()
+            throw UncertainOutcomeException("The sign-in outcome is uncertain")
+        }
+        parse(reply) ?: throw UncertainOutcomeException("The sign-in outcome is uncertain")
+    }
+    /**
+     * A thread mutation on the connected [environmentId], sent once while writable and never replayed. [precheck] runs under
+     * [lifecycleLock] before anything is sent. Only a typed failure whose `_tag` is in [definiteTags] is a definite rejection:
+     * it throws [refused] with the server's own `message` (else [fallback]). A defect, an untyped or unknown failure, or no
+     * reply may follow a persisted change, so it fails the session and throws [UncertainOutcomeException].
+     */
+    private suspend fun refusableMutation(environmentId: String, subject: String, tag: String, payload: JsonObject, definiteTags: Set<String>, fallback: String,
+        refused: (String) -> IllegalStateException, precheck: () -> Unit = {}): JsonElement = mutating {
+        val epoch = synchronized(lifecycleLock) {
+            check(state.value.environment?.id == environmentId) { "Switch to that machine first" }
+            precheck()
+            if (!threadWritable() || !state.value.canWriteThreads) throw CommandNotSent()
+            generation
+        }
+        try {
+            mutation(epoch, subject) {
+                try { rpc(tag, payload, epoch, guard = ::threadWritable) }
+                catch (error: ServerRejected) {
+                    // Rethrown as a plain failure, [mutation] treats it as uncertain.
+                    if (error.error?.string("_tag") !in definiteTags) throw IllegalStateException("Unrecognized failure", error)
+                    throw error
+                }
+            }
+        } catch (error: IllegalStateException) {
+            val rejected = error.cause as? ServerRejected ?: throw error
+            throw refused(rejected.error?.string("message")?.trim()?.takeIf { it.isNotEmpty() }?.take(300) ?: fallback)
+        }
+    }
+    /**
+     * One `threadHandoff.*` mutation, sent once while writable. A rejection keeps the session and carries the server's reason
+     * ([ThreadHandoffRefused]); anything uncertain fails it, except a start whose thread ([startedThreadId]) the stream already
+     * shows departing or departed: that move began, whatever became of the reply.
+     */
+    private suspend fun handoffMutation(subject: String, timeoutMillis: Long, startedThreadId: String? = null, build: () -> Pair<JsonObject, String>): Unit = mutating {
+        val (epoch, request) = synchronized(lifecycleLock) {
+            check(state.value.threadHandoffSupported) { "This server cannot move threads" }
+            if (!threadWritable() || !state.value.canWriteThreads) throw CommandNotSent()
+            generation to build()
+        }
+        try {
+            mutation(epoch, subject) {
+                try { rpc(request.second, request.first, epoch, guard = ::threadWritable, timeoutMillis = timeoutMillis) }
+                catch (error: CancellationException) { throw error }
+                catch (error: Exception) {
+                    if (error is ServerRejected || error is CommandNotSent || startedThreadId == null || !moveUnderWay(startedThreadId)) throw error
+                }
+            }
+        } catch (error: IllegalStateException) {
+            val rejected = error.cause as? ServerRejected ?: throw error
+            throw handoffRefusal(rejected, error.message ?: "T3 rejected the $subject.")
+        }
+    }
+    /** The stream shows [threadId]'s move under way (`departing` or `departed`). */
+    private fun moveUnderWay(threadId: String): Boolean {
+        val current = state.value
+        val handoff = (if (current.selectedThreadId == threadId) current.selectedThreadHandoff else null) ?: current.threads.firstOrNull { it.id == threadId }?.handoff
+        return handoff?.state == HandoffState.Departing || handoff?.state == HandoffState.Departed
+    }
+    /** The typed failure's own `message` (T3 `ThreadHandoffError`), else [fallback]. */
+    private fun handoffRefusal(error: ServerRejected, fallback: String): ThreadHandoffRefused =
+        ThreadHandoffRefused(error.error?.string("message")?.trim()?.takeIf { it.isNotEmpty() }?.take(300) ?: fallback)
+    /** Shell-level writes (no selected thread needed) on the live connection. Caller holds [lifecycleLock] or reads a snapshot. */
+    private fun threadWritable() = authorized && shellReady && state.value.connection == ConnectionStatus.Connected
+    /** `providers:manage` on the live, fresh (shell ready) connection to [environmentId]. Caller holds [lifecycleLock]. */
+    private fun providersWritable(environmentId: String) = state.value.canManageProviders && shellReady &&
+        state.value.connection == ConnectionStatus.Connected && state.value.environment?.id == environmentId
+    /**
+     * Best effort, after a definite failure only: deletes the side chat [threadId] if it is still unused. Sent once through
+     * [mutation] (an uncertain delete fails the session like any other); its own failure is not reported over the original.
+     */
+    private suspend fun discardSideChat(epoch: Long, threadId: String) {
+        val payload = synchronized(lifecycleLock) {
+            if (epoch != generation || !threadWritable()) return
+            threadCommand("thread.delete", threadId, buildJsonObject { put("onlyIfUnused", true) })
+        }
+        try { mutation(epoch, "side chat cleanup") { requireReceipt(rpc("orchestration.dispatchCommand", payload, epoch, guard = ::threadWritable)) } }
+        catch (error: Exception) { if (error is CancellationException) throw error }
+    }
+    /**
+     * Deletes the side chat [target] (`thread.delete`, no `onlyIfUnused`: the user chose it knowing it may hold messages). Sent once
+     * through [mutation] and never replayed: an uncertain outcome fails the session and the shell shows whether the row is gone.
+     * Refused locally for anything that is not a live side chat of the connected machine, or while the shell is not writable.
+     */
+    suspend fun deleteSideChat(target: ThreadTarget): Unit = mutating {
+        val (epoch, payload) = synchronized(lifecycleLock) {
+            requireThreadWrite()
+            check(state.value.environment?.id == target.environmentId) { "Machine changed; reopen the action" }
+            val row = state.value.threads.firstOrNull { it.id == target.threadId && it.deletedAt == null } ?: error("Thread is unavailable")
+            check(row.sideThreadKind() == SideThreadKind.SideChat) { "Only a side chat can be deleted here" }
+            generation to threadCommand("thread.delete", target.threadId)
+        }
+        mutation(epoch, "delete side chat") { requireReceipt(rpc("orchestration.dispatchCommand", payload, epoch, guard = ::threadWritable)) }
+    }
+    /**
+     * T3 `dispatchThreadMessage`: while the thread works, [FollowUpMode.Queue] is `queue_after_active` and
+     * [FollowUpMode.Steer] is `start_immediately` with `deliveryIntent: "steer"`, refused locally unless
+     * [ClientState.canSteer]. An idle thread starts immediately either way.
+     */
+    override suspend fun sendMessage(text: String, mode: FollowUpMode) = sendMessage(text, mode, emptyList(), false)
+    override suspend fun sendMessage(text: String, mode: FollowUpMode, attachments: List<UploadedAttachment>, freshContext: Boolean) {
+        require(text.isNotBlank() || attachments.isNotEmpty()) { "Message is empty" }
+        validateOutgoingAttachments(attachments.map(UploadedAttachment::toUploadSpec))?.let { throw IllegalArgumentException(it) }
+        dispatchSelected("message") {
+            requireNotMoved()
+            val current = state.value
+            val busy = messageDispatchMode(current) == "queue_after_active"
+            val steer = busy && mode == FollowUpMode.Steer && !freshContext
+            if (steer) check(current.canSteer) { "This turn cannot be steered right now; queue the message instead" }
+            command("message.dispatch", buildJsonObject {
+                provenance()
+                put("messageId", UUID.randomUUID().toString()); put("text", text); put("attachments", JsonArray(attachments.map(::uploadedAttachmentJson)))
+                threadContext(text)
+                if (freshContext) put("freshContext", JsonPrimitive(true))
+                if (steer) put("deliveryIntent", "steer")
+                put("dispatchMode", buildJsonObject { put("type", if (busy && !steer) "queue_after_active" else "start_immediately") })
+            })
+        }
+    }
+    private fun queuedRun(runId: String): QueuedMessage =
+        state.value.queuedMessages.firstOrNull { it.runId == runId } ?: error("This message is no longer queued")
+    override suspend fun cancelQueuedMessage(runId: String) {
+        dispatchSelected("queue change") { command("queued-run.cancel", buildJsonObject { put("runId", queuedRun(runId).runId) }) }
+    }
+    override suspend fun editQueuedMessage(runId: String, newText: String) {
+        dispatchSelected("queue edit") {
+            val threadId = state.value.selectedThreadId ?: error("Select a thread")
+            editQueuedRunCommand(threadId, queuedRun(runId).runId, newText, UUID.randomUUID().toString())
+        }
+    }
+    /**
+     * T3 "send now": `queued-run.start` when no run is active, else `queued-message.promote-to-steer` into it. Gated by the
+     * row's [QueuedMessage.canSendNow] (T3 queue eligibility), not the composer's [ClientState.canSteer].
+     */
+    override suspend fun steerQueuedMessage(runId: String) {
+        dispatchSelected("queue change") {
+            val queued = queuedRun(runId)
+            val active = activeThreadRun(projection)?.string("id")?.takeIf { it.isNotEmpty() }
+            if (active == null) {
+                check(queued.canSendNow) { "This conversation is archived" }
+                command("queued-run.start", buildJsonObject { put("runId", queued.runId) })
+            } else {
+                check(queued.canSendNow) { "This turn cannot take this message now; it stays queued" }
+                command("queued-message.promote-to-steer", buildJsonObject { put("queuedRunId", queued.runId); put("targetRunId", active) })
+            }
+        }
+    }
+    override suspend fun resumeQueue() {
+        dispatchSelected("queue change") { check(state.value.queueHeld) { "The queue is not paused" }; command("queue.resume", JsonObject(emptyMap())) }
+    }
+    /**
+     * Sends the draft's own `threadId` and `commandId`, so an explicit resend after an uncertain
+     * outcome is deduplicated by the server (`resumed`) instead of creating a second thread. The
+     * initial `messageId` is derived from the command so a resend carries the same one.
+     */
+    override suspend fun launchThread(draft: ThreadDraft, firstMessage: String): String = launchThread(draft, firstMessage, emptyList())
+    override suspend fun launchThread(draft: ThreadDraft, firstMessage: String, attachments: List<UploadedAttachment>): String = mutating {
+        require(firstMessage.isNotBlank() || attachments.isNotEmpty()) { "Message is empty" }
+        validateOutgoingAttachments(attachments.map(UploadedAttachment::toUploadSpec))?.let { throw IllegalArgumentException(it) }
+        require(draft.threadId.isNotBlank() && draft.commandId.isNotBlank()) { "Invalid draft identity" }
+        val (epoch, payload) = synchronized(lifecycleLock) {
+            // A new thread depends on the shell (projects, models), not on whichever thread is open.
+            requireThreadWrite()
+            check(state.value.projects.any { it.id == draft.projectId }) { "Choose a project from this environment" }
+            val model = state.value.models.firstOrNull { it.instanceId == draft.model.instanceId && it.model == draft.model.model } ?: error("Choose a server-provided model")
+            check(model.supportedRuntimeModes.isEmpty() || draft.runtimeMode in model.supportedRuntimeModes) { "${model.label} does not support ${draft.runtimeMode.label}" }
+            // Only values the catalog still offers are sent; the catalog may have changed since the draft picked them.
+            val options = model.validOptions(draft.modelOptions)
+            val titleSeed = firstMessage.ifBlank { attachments.first().name }
+            generation to buildJsonObject {
+                put("commandId", draft.commandId); put("threadId", draft.threadId); put("creationSource", CREATION_SOURCE)
+                put("projectId", draft.projectId); put("title", threadTitleSeed(titleSeed)); put("generateTitle", true)
+                put("modelSelection", buildJsonObject {
+                    put("instanceId", model.instanceId); put("model", model.model)
+                    if (options.isNotEmpty()) put("options", modelOptionsJson(options))
+                })
+                put("runtimeMode", draft.runtimeMode.wire); put("interactionMode", "default")
+                put("workspaceStrategy", buildJsonObject { put("type", "root") })
+                put("initialMessage", buildJsonObject {
+                    put("messageId", initialMessageId(draft.commandId)); put("text", firstMessage); put("attachments", JsonArray(attachments.map(::uploadedAttachmentJson)))
+                })
+            }
+        }
+        val result = mutation(epoch, "new conversation") { rpc("orchestration.launchThread", payload, epoch).jsonObject }
+        val threadId = result.string("threadId")
+        val projection = result["projection"] as? JsonObject
+        synchronized(lifecycleLock) {
+            val projectedId = projection?.obj("thread")?.string("id").orEmpty()
+            if (threadId != draft.threadId || (projectedId.isNotEmpty() && projectedId != threadId)) {
+                val message = "New conversation outcome is uncertain. Reconnect and check the thread list before trying again."
+                if (epoch == generation) fail(epoch, message)
+                throw UncertainOutcomeException(message)
+            }
+            // Seed the cache so selecting the new thread shows the first message before its stream syncs.
+            val environmentId = state.value.environment?.id
+            if (epoch == generation && environmentId != null && projection != null) {
+                threadProjections.put(environmentId to threadId, CachedThread(projection, threadPresentation(projection)))
+            }
+        }
+        threadId
+    }
+    override suspend fun setRuntimeMode(mode: RuntimeMode) {
+        dispatch("thread.runtime-mode.set", "mode change") { buildJsonObject { put("runtimeMode", mode.wire) } }
+    }
+    override suspend fun setInteractionMode(mode: String) {
+        val parsed = parseInteractionMode(mode)
+        dispatchSelected("interaction mode") {
+            val threadId = state.value.selectedThreadId ?: error("Select a thread")
+            setInteractionModeCommand(threadId, parsed, UUID.randomUUID().toString())
+        }
+    }
+    override suspend fun approveProposedPlan(planId: String?, planMarkdown: String) {
+        val currentMode = state.value.threads.firstOrNull { it.id == state.value.selectedThreadId }?.interactionMode
+        if (parseInteractionMode(currentMode) == ThreadInteractionMode.Plan) {
+            setInteractionMode(ThreadInteractionMode.Default.wire)
+        }
+        val request = ProposedPlanApprovalRequest(planId = planId, planMarkdown = planMarkdown)
+        dispatchSelected("plan approval") {
+            val threadId = state.value.selectedThreadId ?: error("Select a thread")
+            val messageId = UUID.randomUUID().toString()
+            command(
+                "message.dispatch",
+                buildPlanApprovalDispatchExtras(
+                    request = request,
+                    threadId = threadId,
+                    messageId = messageId,
+                    createdBy = "user",
+                    creationSource = CREATION_SOURCE,
+                ),
+            )
+        }
+    }
+    fun resolveRollbackTargetFor(userMessage: ConversationMessage): RollbackTarget? = synchronized(lifecycleLock) {
+        val current = state.value
+        val snapshot = projection
+        if (snapshot.isNotEmpty()) {
+            resolveRollbackTarget(snapshot, current.messages, userMessage)
+        } else {
+            resolveRollbackTarget(current.messages, current.checkpoints, userMessage)
+        }
+    }
+    suspend fun rollbackCheckpoint(target: RollbackTarget, restoreFiles: Boolean) {
+        dispatchSelected("checkpoint rollback") {
+            val threadId = state.value.selectedThreadId ?: error("Select a thread")
+            checkpointRollbackCommand(threadId, target, restoreFiles, UUID.randomUUID().toString())
+        }
+    }
+    suspend fun searchProjectEntries(cwd: String, query: String, limit: Int = 20): List<ProjectEntryMatch> {
+        val epoch = synchronized(lifecycleLock) {
+            if (!authorized || state.value.connection != ConnectionStatus.Connected) return emptyList()
+            generation
+        }
+        return try {
+            val raw = rpc(PROJECTS_SEARCH_ENTRIES_METHOD, searchProjectEntriesPayload(cwd, query, limit), epoch, timeoutMillis = 6_000L)
+            parseProjectEntriesResponse(raw)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+    /** Lists subdirectories of [partialPath] on the connected host via `filesystem.browse`. */
+    suspend fun browseFilesystem(partialPath: String, cwd: String? = null): Result<FilesystemBrowseResult> {
+        val epoch = synchronized(lifecycleLock) {
+            if (!authorized || state.value.connection != ConnectionStatus.Connected) {
+                return Result.failure(IllegalStateException("Not connected"))
+            }
+            generation
+        }
+        return try {
+            val raw = rpc(
+                FILESYSTEM_BROWSE_METHOD,
+                filesystemBrowsePayload(partialPath, cwd),
+                epoch,
+                timeoutMillis = 8_000L,
+            )
+            Result.success(parseFilesystemBrowseResponse(raw))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+    /**
+     * Resolves an existing project for [workspaceRoot], or registers a new project at that directory via
+     * `projects.mutate` (`project.create`). Never creates duplicate projects for an existing root.
+     */
+    suspend fun ensureProjectForDirectory(
+        workspaceRoot: String,
+        title: String? = null,
+        createIfMissing: Boolean = false,
+    ): Result<Project> {
+        val trimmed = workspaceRoot.trim()
+        if (trimmed.isEmpty()) return Result.failure(IllegalArgumentException("Choose a working directory"))
+        state.value.projects.firstOrNull { sameWorkspaceDirectory(it.path, trimmed) }?.let { return Result.success(it) }
+        val epoch = synchronized(lifecycleLock) {
+            if (!authorized || state.value.connection != ConnectionStatus.Connected) {
+                return Result.failure(IllegalStateException("Not connected"))
+            }
+            generation
+        }
+        val projectId = UUID.randomUUID().toString()
+        val commandId = UUID.randomUUID().toString()
+        val resolvedTitle = title?.trim()?.takeIf { it.isNotEmpty() } ?: workspaceDirectoryTitle(trimmed)
+        return try {
+            val raw = rpc(
+                PROJECTS_MUTATE_METHOD,
+                projectCreateMutationPayload(
+                    commandId = commandId,
+                    projectId = projectId,
+                    title = resolvedTitle,
+                    workspaceRoot = trimmed,
+                    createWorkspaceRootIfMissing = createIfMissing,
+                ),
+                epoch,
+                timeoutMillis = 12_000L,
+            )
+            val created = (raw as? JsonObject)?.let { obj ->
+                val target = obj["project"] as? JsonObject ?: obj
+                val parsedId = target.string("id").trim().ifEmpty { projectId }
+                val parsedTitle = target.string("title").trim().ifEmpty { resolvedTitle }
+                val parsedRoot = target.string("workspaceRoot").trim().ifEmpty { trimmed }
+                Project(
+                    id = parsedId,
+                    title = parsedTitle,
+                    path = parsedRoot,
+                    isScratch = isScratchProject(
+                        parsedRoot,
+                        (target["isScratch"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull == true,
+                        scratchRoot,
+                    ),
+                )
+            } ?: Project(id = projectId, title = resolvedTitle, path = trimmed)
+            synchronized(lifecycleLock) {
+                if (generation == epoch) {
+                    update { it.copy(projects = it.projects.replaceById(created) { p -> p.id }) }
+                }
+            }
+            Result.success(created)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // If the server resolved ~/ or symlinks to an already-registered project, reuse it seamlessly.
+            val msg = e.message.orEmpty()
+            val conflictMatch = Regex("project\\s+'?([A-Za-z0-9_\\-]+)'?", RegexOption.IGNORE_CASE).find(msg)
+            val conflictId = conflictMatch?.groupValues?.getOrNull(1)
+            val existing = state.value.projects.firstOrNull {
+                (conflictId != null && it.id == conflictId) || sameWorkspaceDirectory(it.path, trimmed)
+            }
+            if (existing != null) Result.success(existing) else Result.failure(e)
+        }
+    }
+    suspend fun searchThreadMessages(threadId: String, query: String): List<ThreadSearchHit> {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val (epoch, localMessages) = synchronized(lifecycleLock) {
+            val msgs = if (state.value.selectedThreadId == threadId) state.value.messages else emptyList()
+            if (!authorized || state.value.connection != ConnectionStatus.Connected) return searchLocalMessages(msgs, trimmed)
+            generation to msgs
+        }
+        return try {
+            val raw = rpc(ORCHESTRATION_SEARCH_THREAD_METHOD, searchThreadPayload(threadId, trimmed), epoch, timeoutMillis = 6_000L)
+            val hits = parseSearchThreadResponse(raw)
+            if (hits.isNotEmpty()) hits else searchLocalMessages(localMessages, trimmed)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            searchLocalMessages(localMessages, trimmed)
+        }
+    }
+    /**
+     * Keeps the thread's provider `options` (e.g. reasoning effort) when the model is unchanged and
+     * drops them for another model. A started thread whose provider cannot hand off stays on its
+     * provider instance ([ClientState.selectedProviderLocked]).
+     */
+    override suspend fun setModel(model: ModelOption) {
+        dispatchModelSelection("model change") { current, base, pending ->
+            val selected = current.models.firstOrNull { it.instanceId == model.instanceId && it.model == model.model } ?: error("Choose a server-provided model")
+            check(!current.selectedProviderLocked || base.instanceId.isBlank() || base.instanceId == selected.instanceId) {
+                "This conversation has started and its provider cannot change. Choose a model from the same provider."
+            }
+            val sameModel = base.instanceId == selected.instanceId && base.model == selected.model
+            val wire = projection.obj("thread").obj("modelSelection")["options"]
+            // Without an accepted change still pending, either projected wire form is passed through unchanged.
+            val options: JsonElement? = when {
+                !sameModel -> null
+                !pending -> wire?.takeIf { it is JsonObject || it is JsonArray }
+                base.options.isNotEmpty() -> modelOptionsJson(base.options)
+                else -> null
+            }
+            ModelSelection(selected.instanceId, selected.model, if (sameModel) base.options else emptyMap()) to buildJsonObject { put("modelSelection", buildJsonObject {
+                put("instanceId", selected.instanceId); put("model", selected.model); options?.let { put("options", it) }
+            }) }
+        }
+    }
+    /**
+     * Same instance and model with the thread's options merged: [id] gets [value], the others stay
+     * unless the current catalog no longer offers them. Sent in the canonical array form; an id or
+     * value the model does not offer is refused locally.
+     */
+    override suspend fun setModelOption(id: String, value: Any) {
+        dispatchModelSelection("model option change") { current, base, _ ->
+            check(base.instanceId.isNotBlank() && base.model.isNotBlank()) { "This conversation has no model yet" }
+            val model = current.models.firstOrNull { it.instanceId == base.instanceId && it.model == base.model } ?: error("The conversation's model is not offered by this server")
+            model.requireOptionValue(id, value)
+            val options = model.validOptions(base.options) + (id to value)
+            ModelSelection(model.instanceId, model.model, options) to buildJsonObject { put("modelSelection", buildJsonObject {
+                put("instanceId", model.instanceId); put("model", model.model); put("options", modelOptionsJson(options))
+            }) }
+        }
+    }
+    /** One favourite change; compared by identity, so two equal changes in flight stay separate. */
+    private class FavoriteChange(val key: ModelKey, val favorite: Boolean)
+    /**
+     * Shows the change at once and sends `server.updateSettings` `setModelFavorites` once on this connection. A reply
+     * confirms this key only (its whole-settings snapshot may be older than a `settingsUpdated` already applied); any
+     * failure drops this change only, so the last server value (and other changes
+     * still in flight) show again. A lost reply never fails the session: the config stream or the next connection
+     * reports the server's list. Refused without `settings:write`, a live shell, or a server that reports favourites.
+     */
+    override suspend fun setModelFavorite(key: ModelKey, favorite: Boolean): Unit = mutating {
+        val notSent = "Wait for a fresh connection before changing favourites"
+        val (epoch, change) = synchronized(lifecycleLock) {
+            check(state.value.canWriteSettings) { notSent }
+            val change = FavoriteChange(key, favorite)
+            pendingFavorites += change; publishModelPreferences()
+            generation to change
+        }
+        val payload = buildJsonObject { put("patch", buildJsonObject { put("setModelFavorites", buildJsonArray { add(buildJsonObject {
+            put("provider", key.instanceId); put("model", key.model); put("favorite", favorite)
+        }) }) }) }
+        try {
+            rpc("server.updateSettings", payload, epoch, guard = { state.value.canWriteSettings })
+            synchronized(lifecycleLock) {
+                if (epoch == generation) {
+                    pendingFavorites.remove(change)
+                    val list = serverPreferences.favorites
+                    serverPreferences = serverPreferences.copy(
+                        favorites = if (!favorite) list - key else if (key in list) list else list + key,
+                        synced = true,
+                    )
+                    publishModelPreferences()
+                }
+            }
+        } catch (error: Exception) {
+            synchronized(lifecycleLock) { if (epoch == generation && pendingFavorites.remove(change)) publishModelPreferences() }
+            if (error is CancellationException) throw error
+            throw IllegalStateException(when (error) {
+                is CommandNotSent -> notSent
+                is ServerRejected -> "T3 rejected the favourite change. Try again."
+                else -> "The favourite change was not confirmed. Favourites show the server's list once it reports it."
+            }, error)
+        }
+    }
+    /**
+     * Saves usage access answers one instance at a time with `server.updateSettings` (`providerInstanceMutation` upsert of
+     * the instance as last saved, plus `usageAccess`). Each request is sent once; a lost reply is never replayed, the
+     * config stream or the next connection reports the saved value. Stops at the first failure: answers confirmed before it
+     * stay applied and the rest stay unanswered.
+     */
+    override suspend fun answerUsageAccess(answers: List<UsageAccessAnswer>): Unit = mutating {
+        if (answers.isEmpty()) return@mutating
+        val epoch = synchronized(lifecycleLock) {
+            if (socket == null || state.value.connection != ConnectionStatus.Connected) throw UsageException(UsageFailure.NotConnected, "Connect to save usage access.")
+            if (!state.value.canManageProviders) throw UsageException(UsageFailure.NoPermission, "This connection cannot change provider settings.")
+            if (settingsProviderInstances == null) throw UsageException(UsageFailure.Failed, "The server settings have not loaded yet. Try again.")
+            // The upsert rebuilds the whole instance from the config stream's copy; without the stream it may be stale.
+            if (configSubscription == null) throw UsageException(UsageFailure.Failed, "Live server settings are unavailable. Reconnect and try again.")
+            generation
+        }
+        for (answer in answers.distinctBy { it.instanceId }) {
+            val instance = synchronized(lifecycleLock) { withUsageAccess(settingsProviderInstances?.get(answer.instanceId), answer) }
+            try {
+                rpc("server.updateSettings", usageAccessPayload(answer.instanceId, instance), epoch,
+                    guard = { state.value.canManageProviders && shellReady && state.value.connection == ConnectionStatus.Connected })
+                synchronized(lifecycleLock) {
+                    if (epoch == generation) {
+                        settingsProviderInstances = settingsProviderInstances.orEmpty() + (answer.instanceId to instance)
+                        publishUsageAccess()
+                    }
+                }
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                throw UsageException(if (error is CommandNotSent) UsageFailure.NotConnected else UsageFailure.Failed, when (error) {
+                    is CommandNotSent -> "Wait for a fresh connection before saving usage access."
+                    is ServerRejected -> "T3 rejected the usage access change. Try again."
+                    else -> "The usage access change was not confirmed. Check it before trying again."
+                })
+            }
+        }
+    }
+    /** One hidden-model change; compared by identity, so two equal changes in flight stay separate. */
+    private class HiddenModelChange(val key: ModelKey, val hidden: Boolean)
+
+    override suspend fun refreshProviders(refreshModels: Boolean, reloadSecrets: Boolean, instanceId: String?) {
+        val epoch = synchronized(lifecycleLock) {
+            check(socket != null && state.value.connection == ConnectionStatus.Connected) { "Connect before refreshing providers" }
+            generation
+        }
+        val payload = buildJsonObject {
+            put("refreshModels", refreshModels)
+            put("reloadSecrets", reloadSecrets)
+            if (instanceId != null) put("instanceId", instanceId)
+        }
+        val reply = rpc("server.refreshProviders", payload, epoch).jsonObject
+        val returned = reply.objects("providers")
+        synchronized(lifecycleLock) {
+            if (epoch == generation && returned.isNotEmpty()) {
+                applyConfigProviders(mergeProviders(configProviders, returned))
+            }
+        }
+    }
+
+    /**
+     * Fetches per-cwd slash commands and skills for [instanceId] in [cwd] via `server.refreshProviders`
+     * (`workspaceSnapshotsOnDemand: true`). Merges only the returned workspace snapshot into
+     * [ClientState.providerCommands] so the intentionally empty `models` list in on-demand replies never
+     * overwrites the machine catalog.
+     */
+    suspend fun refreshProviderWorkspaceCommands(
+        instanceId: String,
+        cwd: String,
+        fresh: Boolean = false,
+    ): Result<ProviderWorkspaceCommandSnapshot?> {
+        val cleanInstanceId = instanceId.trim()
+        val cleanCwd = cwd.trim()
+        if (cleanInstanceId.isEmpty() || cleanCwd.isEmpty()) return Result.success(null)
+        val epoch = synchronized(lifecycleLock) {
+            if (!authorized || state.value.connection != ConnectionStatus.Connected) {
+                return Result.failure(IllegalStateException("Not connected"))
+            }
+            generation
+        }
+        val payload = buildJsonObject {
+            put("instanceId", cleanInstanceId)
+            put("cwd", cleanCwd)
+            put("workspaceSnapshotsOnDemand", true)
+            if (fresh) put("fresh", true)
+        }
+        return try {
+            val reply = rpc("server.refreshProviders", payload, epoch, timeoutMillis = 15_000L).jsonObject
+            val fetchedAt = System.currentTimeMillis()
+            val providerObj = reply.objects("providers").firstOrNull { it.string("instanceId").trim() == cleanInstanceId }
+                ?: return Result.success(null)
+            val parsedSnapshots = parseProviderWorkspaceSnapshots(providerObj, fetchedAt)
+            val matchedSnapshot = parsedSnapshots[cleanCwd]
+                ?: parsedSnapshots.values.firstOrNull { sameWorkspaceDirectory(it.cwd, cleanCwd) }
+                ?: run {
+                    // Older servers ignoring workspaceSnapshotsOnDemand may return full machine commands/skills instead.
+                    val fallbackCommands = parseProviderSlashCommands(providerObj)
+                    val fallbackSkills = parseProviderSkills(providerObj)
+                    if (fallbackCommands.isNotEmpty() || fallbackSkills.isNotEmpty()) {
+                        ProviderWorkspaceCommandSnapshot(
+                            cwd = cleanCwd,
+                            slashCommands = fallbackCommands,
+                            skills = fallbackSkills,
+                            slashCommandsPending = false,
+                            fetchedAtMillis = fetchedAt,
+                        )
+                    } else null
+                }
+            val rescannedAt = (providerObj["workspaceRescannedAt"] as? JsonPrimitive)
+                ?.takeUnless { it is JsonNull }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            if (parsedSnapshots.isNotEmpty() || matchedSnapshot != null) {
+                synchronized(lifecycleLock) {
+                    if (epoch == generation) {
+                        update { current ->
+                            val existingCatalog = current.providerCommands[cleanInstanceId] ?: ProviderCommandCatalog()
+                            val additions = buildMap {
+                                putAll(parsedSnapshots)
+                                if (matchedSnapshot != null) put(matchedSnapshot.cwd, matchedSnapshot)
+                            }
+                            val nextCatalog = existingCatalog.copy(
+                                workspaceSnapshots = existingCatalog.workspaceSnapshots + additions,
+                                workspaceRescannedAt = rescannedAt ?: existingCatalog.workspaceRescannedAt,
+                            )
+                            current.copy(providerCommands = current.providerCommands + (cleanInstanceId to nextCatalog))
+                        }
+                    }
+                }
+            }
+            Result.success(matchedSnapshot)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun updateProvider(driver: String, instanceId: String?, targetVersion: String?): Unit = mutating {
+        val epoch = synchronized(lifecycleLock) {
+            check(socket != null && state.value.connection == ConnectionStatus.Connected) { "Connect before updating a provider" }
+            check(state.value.canManageProviders) { "This session cannot manage providers" }
+            generation
+        }
+        val payload = buildJsonObject {
+            put("provider", driver)
+            if (instanceId != null) put("instanceId", instanceId)
+            if (targetVersion != null) put("targetVersion", targetVersion)
+        }
+        val reply = try {
+            rpc(
+                "server.updateProvider",
+                payload,
+                epoch,
+                guard = { state.value.canManageProviders && state.value.connection == ConnectionStatus.Connected },
+                timeoutMillis = maxOf(requestTimeoutMillis, 120_000L),
+            ).jsonObject
+        } catch (error: ServerRejected) {
+            val reason = error.error?.string("reason")?.takeIf { it.isNotBlank() }
+                ?: error.error?.string("message")?.takeIf { it.isNotBlank() }
+                ?: error.reason?.reason?.takeIf { it.isNotBlank() }
+            throw IllegalStateException(reason ?: "Provider update failed", error)
+        }
+        val returned = reply.objects("providers")
+        synchronized(lifecycleLock) {
+            if (epoch == generation && returned.isNotEmpty()) {
+                applyConfigProviders(mergeProviders(configProviders, returned))
+            }
+        }
+    }
+
+    override suspend fun updateServerSettings(patch: Map<String, Any?>): Unit = mutating {
+        val epoch = synchronized(lifecycleLock) {
+            check(socket != null && state.value.connection == ConnectionStatus.Connected) { "Connect before changing settings" }
+            check(state.value.canWriteSettings) { "This session cannot change server settings" }
+            generation
+        }
+        val patchJson = buildJsonObject { patch.forEach { (k, v) -> put(k, anyToJsonElement(v)) } }
+        val payload = buildJsonObject { put("patch", patchJson) }
+        val reply = rpc(
+            "server.updateSettings",
+            payload,
+            epoch,
+            guard = { state.value.canWriteSettings && state.value.connection == ConnectionStatus.Connected },
+        )
+        val replyObj = reply as? JsonObject
+        synchronized(lifecycleLock) {
+            if (epoch == generation) {
+                val updatedSettings = if (replyObj != null && replyObj.isNotEmpty()) JsonObject(patchJson + replyObj) else patchJson
+                if ("enablePreviewTunnel" in updatedSettings) applyTunnelConfig(tunnelConfig.withSettings(updatedSettings))
+                if ("promptSuggestionsEnabled" in updatedSettings) applyPromptSuggestionsSetting(promptSuggestionsSetting(updatedSettings))
+                applyServerSettings(updatedSettings)
+                applyModelPreferences(updatedSettings)
+            }
+        }
+    }
+
+    override suspend fun updateProviderInstance(instanceId: String, displayName: String?, accentColor: String?, enabled: Boolean?): Unit = mutating {
+        val (epoch, mergedInstance) = synchronized(lifecycleLock) {
+            check(socket != null && state.value.connection == ConnectionStatus.Connected) { "Connect before changing provider settings" }
+            check(state.value.canManageProviders || state.value.canWriteSettings) { "This session cannot change provider settings" }
+            val saved = settingsProviderInstances?.get(instanceId)
+            val driver = (saved?.get("driver") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: state.value.providers.firstOrNull { it.instanceId == instanceId }?.driver
+                ?: configProviders.firstOrNull { it.string("instanceId") == instanceId }?.string("driver")?.takeIf { it.isNotBlank() }
+                ?: instanceId
+            val merged = buildJsonObject {
+                if (saved != null) {
+                    saved.forEach { (key, value) ->
+                        if ((key == "displayName" && displayName != null) ||
+                            (key == "accentColor" && accentColor != null) ||
+                            (key == "enabled" && enabled != null)
+                        ) return@forEach
+                        put(key, value)
+                    }
+                    if ("driver" !in saved) put("driver", driver)
+                } else {
+                    put("driver", driver)
+                }
+                if (displayName != null) {
+                    val trimmed = displayName.trim()
+                    if (trimmed.isNotEmpty()) put("displayName", trimmed)
+                }
+                if (accentColor != null) {
+                    val trimmed = accentColor.trim()
+                    if (trimmed.isNotEmpty()) put("accentColor", trimmed)
+                }
+                if (enabled != null) {
+                    put("enabled", enabled)
+                }
+            }
+            generation to merged
+        }
+        val payload = buildJsonObject {
+            put("patch", JsonObject(emptyMap()))
+            put("providerInstanceMutation", buildJsonObject {
+                put("operation", "upsert")
+                put("instanceId", instanceId)
+                put("instance", mergedInstance)
+            })
+        }
+        val reply = rpc(
+            "server.updateSettings",
+            payload,
+            epoch,
+            guard = { (state.value.canManageProviders || state.value.canWriteSettings) && state.value.connection == ConnectionStatus.Connected },
+        )
+        synchronized(lifecycleLock) {
+            if (epoch == generation) {
+                val replyInstances = (reply as? JsonObject)
+                    ?.takeIf { "providerInstances" in it }
+                    ?.let(::providerInstanceSettings)
+                settingsProviderInstances = replyInstances
+                    ?: (settingsProviderInstances.orEmpty() + (instanceId to mergedInstance))
+                publishUsageAccess()
+                val updatedProviders = state.value.providers.map { existing ->
+                    if (existing.instanceId != instanceId) existing
+                    else existing.copy(
+                        displayName = if (displayName != null) displayName.trim().takeIf { it.isNotEmpty() } else existing.displayName,
+                        accentColor = if (accentColor != null) accentColor.trim().takeIf { it.isNotEmpty() } else existing.accentColor,
+                        enabled = enabled ?: existing.enabled,
+                    )
+                }
+                if (updatedProviders != state.value.providers) {
+                    update { it.copy(providers = updatedProviders) }
+                }
+            }
+        }
+    }
+
+    override suspend fun setModelHidden(key: ModelKey, hidden: Boolean): Unit = mutating {
+        val notSent = "Wait for a fresh connection before changing hidden models"
+        val (epoch, change) = synchronized(lifecycleLock) {
+            check(state.value.canWriteSettings) { notSent }
+            val change = HiddenModelChange(key, hidden)
+            pendingHiddenModels += change
+            publishModelPreferences()
+            generation to change
+        }
+        val payload = buildJsonObject {
+            put("patch", buildJsonObject {
+                put("setModelsHidden", buildJsonArray {
+                    add(buildJsonObject {
+                        put("provider", key.instanceId)
+                        put("model", key.model)
+                        put("hidden", hidden)
+                    })
+                })
+            })
+        }
+        try {
+            rpc("server.updateSettings", payload, epoch, guard = { state.value.canWriteSettings })
+            synchronized(lifecycleLock) {
+                if (epoch == generation) {
+                    pendingHiddenModels.remove(change)
+                    val current = serverPreferences.hiddenModels[key.instanceId].orEmpty()
+                    val updated = if (hidden) current + key.model else current - key.model
+                    val nextMap = if (updated.isEmpty()) serverPreferences.hiddenModels - key.instanceId
+                    else serverPreferences.hiddenModels + (key.instanceId to updated)
+                    serverPreferences = serverPreferences.copy(hiddenModels = nextMap)
+                    publishModelPreferences()
+                }
+            }
+        } catch (error: Exception) {
+            synchronized(lifecycleLock) {
+                if (epoch == generation && pendingHiddenModels.remove(change)) publishModelPreferences()
+            }
+            if (error is CancellationException) throw error
+            throw IllegalStateException(when (error) {
+                is CommandNotSent -> notSent
+                is ServerRejected -> "T3 rejected the hidden model change. Try again."
+                else -> "The hidden model change was not confirmed."
+            }, error)
+        }
+    }
+
+    override suspend fun runStorageCleanup(): String? {
+        val epoch = synchronized(lifecycleLock) {
+            check(socket != null && state.value.connection == ConnectionStatus.Connected) { "Connect before running storage cleanup" }
+            check(state.value.canWriteSettings) { "This session cannot run storage cleanup" }
+            generation
+        }
+        val reply = rpc(
+            "server.runStorageCleanup",
+            JsonObject(emptyMap()),
+            epoch,
+            guard = { state.value.canWriteSettings && state.value.connection == ConnectionStatus.Connected },
+            timeoutMillis = maxOf(requestTimeoutMillis, 120_000L),
+        )
+        val report = reply as? JsonObject ?: return null
+        val counts = report["counts"] as? JsonObject
+        val removed = (counts?.get("removed") as? JsonPrimitive)?.longOrNull ?: 0L
+        val kept = (counts?.get("kept") as? JsonPrimitive)?.longOrNull ?: 0L
+        val failed = (counts?.get("failed") as? JsonPrimitive)?.longOrNull ?: 0L
+        val bytesFreed = (report["bytesFreed"] as? JsonPrimitive)?.longOrNull ?: 0L
+        if (counts == null && report["bytesFreed"] == null) return "Cleanup completed"
+        val bytesLabel = formatCleanupBytes(bytesFreed)
+        return if (failed > 0L) "$removed removed, $kept kept, $failed failed ($bytesLabel freed)"
+        else "$removed removed, $kept kept ($bytesLabel freed)"
+    }
+
+    /** A thread model selection compared by value: instance, model, and explicit options. */
+    private data class ModelSelection(val instanceId: String, val model: String, val options: ModelOptionValues)
+    /**
+     * Model selections T3 accepted for one connection and thread selection that the projection does
+     * not show yet, oldest first. The next model-selection change builds on the newest one instead of
+     * the stale projection. It is only ever a base for a new user-initiated change, never resent.
+     * [base] is the projected selection they were built on.
+     */
+    private class PendingModelSelections(val epoch: Long, val selection: Long, val threadId: String, var base: ModelSelection, val accepted: MutableList<ModelSelection>)
+    private var pendingModelSelections: PendingModelSelections? = null
+    private val modelSelectionMutex = Mutex()
+    private fun projectedModelSelection(current: ClientState = state.value): ModelSelection {
+        val selection = projection.obj("thread").obj("modelSelection")
+        return ModelSelection(
+            selection.string("instanceId").ifBlank { current.selectedModel?.instanceId.orEmpty() },
+            selection.string("model").ifBlank { current.selectedModel?.model.orEmpty() },
+            modelOptionValues(selection["options"]),
+        )
+    }
+    private fun livePendingModelSelections(): PendingModelSelections? = pendingModelSelections?.takeIf {
+        it.epoch == generation && it.selection == threadGeneration && it.threadId == state.value.selectedThreadId && it.accepted.isNotEmpty()
+    }
+    /**
+     * Drops pending selections the projection now shows (and older ones). A projection that shows
+     * neither them nor their base means another change landed: the overlay is discarded.
+     */
+    private fun reconcilePendingModelSelections(threadId: String?) {
+        val pending = pendingModelSelections ?: return
+        if (pending.epoch != generation || pending.selection != threadGeneration || pending.threadId != threadId) { pendingModelSelections = null; return }
+        val projected = projectedModelSelection()
+        val index = pending.accepted.lastIndexOf(projected)
+        if (index >= 0) {
+            repeat(index + 1) { pending.accepted.removeAt(0) }
+            pending.base = projected
+            if (pending.accepted.isEmpty()) pendingModelSelections = null
+        } else if (projected != pending.base) pendingModelSelections = null
+    }
+    /**
+     * Model-selection changes run one at a time: each builds its payload from the newest accepted
+     * selection ([build] gets that base and whether it is a pending one), so overlapping changes never
+     * drop each other. Failures follow [mutation]; a rejection records nothing, and an uncertain
+     * outcome fails the session, which discards the overlay with its connection generation.
+     */
+    private suspend fun dispatchModelSelection(subject: String, build: (ClientState, ModelSelection, Boolean) -> Pair<ModelSelection, JsonObject>) = modelSelectionMutex.withLock {
+        mutating {
+            awaitFreshThread()
+            data class Prepared(val epoch: Long, val selection: Long, val threadId: String, val projected: ModelSelection, val sent: ModelSelection, val payload: JsonObject)
+            val prepared = synchronized(lifecycleLock) {
+                requireWrite()
+                val current = state.value
+                val threadId = current.selectedThreadId ?: error("Select a thread")
+                val projected = projectedModelSelection(current)
+                val pending = livePendingModelSelections()
+                val (sent, extra) = build(current, pending?.accepted?.last() ?: projected, pending != null)
+                Prepared(generation, threadGeneration, threadId, projected, sent, command("thread.model-selection.set", extra))
+            }
+            try { mutation(prepared.epoch, subject) { rpc("orchestration.dispatchCommand", prepared.payload, prepared.epoch) } }
+            catch (error: Throwable) {
+                // After a rejection the next change starts again from the projection.
+                synchronized(lifecycleLock) { if (prepared.epoch == generation) pendingModelSelections = null }
+                throw error
+            }
+            synchronized(lifecycleLock) {
+                // Recorded only while the same session still shows the selection it was built on.
+                if (prepared.epoch == generation && prepared.selection == threadGeneration && state.value.selectedThreadId == prepared.threadId) {
+                    val projected = projectedModelSelection()
+                    val pending = livePendingModelSelections()
+                    when {
+                        projected == prepared.sent -> pendingModelSelections = null
+                        projected != prepared.projected -> pendingModelSelections = null
+                        pending != null -> pending.accepted += prepared.sent
+                        else -> pendingModelSelections = PendingModelSelections(prepared.epoch, prepared.selection, prepared.threadId, projected, mutableListOf(prepared.sent))
+                    }
+                }
+            }
+        }
+    }
+    private var undoPlan: Triple<SettlementUndo, Long, List<Pair<ThreadAction, String?>>>? = null
+    private val threadActionMutex = Mutex()
+
+    suspend fun threadAction(target: ThreadTarget, action: ThreadAction, value: String? = null): Unit = mutating {
+        val requestedEpoch = synchronized(lifecycleLock) { requireThreadWrite(); generation }
+        threadActionMutex.withLock {
+            performThreadAction(target, action, value, requestedEpoch)
+        }
+    }
+
+    private fun requireThreadWrite() { check(authorized && shellReady && state.value.connection == ConnectionStatus.Connected) { "Wait for a fresh connection before writing" } }
+
+    private suspend fun performThreadAction(target: ThreadTarget, action: ThreadAction, value: String?, expectedEpoch: Long, restoring: Boolean = false) {
+        val (epoch, row, payload) = synchronized(lifecycleLock) {
+            check(generation == expectedEpoch) { "Connection changed; action cancelled" }
+            requireThreadWrite()
+            check(state.value.environment?.id == target.environmentId) { "Machine changed; reopen the action" }
+            val allowArchived = action == ThreadAction.Unarchive || action == ThreadAction.Delete
+            val row = state.value.threads.firstOrNull {
+                it.id == target.threadId && it.deletedAt == null && (allowArchived || (!it.archived && it.archivedAt == null))
+            } ?: error("Thread is unavailable")
+            if (action in setOf(ThreadAction.Pin, ThreadAction.Unpin, ThreadAction.Snooze, ThreadAction.Wake)) check(state.value.threadActionsConfigured) { "Server configuration is unavailable" }
+            if (action == ThreadAction.Snooze && !restoring) check(canSnoozeThread(row)) { "Respond to pending requests or wait for the turn to start before snoozing" }
+            val actionValue = if (action == ThreadAction.Pin && !restoring && value == null) pinOrderKeyBefore(state.value.threads.filter { it.pinnedAt != null }.mapNotNull { it.pinOrderKey }.minOrNull()) else value
+            val command = threadActionCommand(target, action, actionValue, UUID.randomUUID().toString())
+            undoPlan = null
+            update { it.copy(settlementUndo = null) }
+            Triple(generation, row, command)
+        }
+        mutation(epoch, "thread action") { rpc("orchestration.dispatchCommand", payload, epoch) }
+        synchronized(lifecycleLock) {
+            if (epoch == generation && action == ThreadAction.Settle) {
+                val undo = SettlementUndo(UUID.randomUUID().toString(), target)
+                undoPlan = Triple(undo, epoch, settlementUndoSteps(row))
+                update { it.copy(settlementUndo = undo) }
+            }
+        }
+    }
+
+    suspend fun undoSettlement(undo: SettlementUndo): Unit = mutating { threadActionMutex.withLock {
+        val plan = synchronized(lifecycleLock) {
+            requireThreadWrite()
+            val plan = undoPlan ?: error("Undo expired")
+            check(plan.first == undo && plan.second == generation && state.value.environment?.id == undo.target.environmentId) { "Undo expired after connection changed" }
+            undoPlan = null
+            update { it.copy(settlementUndo = null) }
+            plan
+        }
+        for ((action, value) in plan.third) {
+            if (action == ThreadAction.Snooze && !Instant.parse(value).isAfter(Instant.now())) continue
+            performThreadAction(undo.target, action, value, plan.second, restoring = true)
+        }
+    } }
+    /**
+     * T3 client-runtime `interruptThreadTurn({threadId, subagentId})`. Provider-native: `subagent.stop`
+     * on the parent. App-owned: `subagent.stop` (older servers reject it, so a definite rejection is not
+     * fatal), then stop the child thread with `thread.stop`, or `run.interrupt` on its active run when
+     * the server lacks the `threadStop` capability. Each command is sent once; uncertain outcomes fail
+     * the session as for any mutation, and nothing further is sent after the session or selection changes.
+     */
+    override suspend fun stopSubagent(subagentId: String): Unit = mutating {
+        awaitFreshThread()
+        val (session, subagent) = synchronized(lifecycleLock) {
+            requireWrite()
+            val subagent = state.value.subagents.firstOrNull { it.id == subagentId } ?: error("Agent is no longer listed")
+            check(subagent.canStop) { "This agent cannot be stopped from here" }
+            threadSession() to subagent
+        }
+        stopSubagentIn(session, subagent)
+    }
+    /** The connection, thread selection and selected thread a multi-command stop was planned for. */
+    private data class ThreadSession(val epoch: Long, val selection: Long, val threadId: String)
+    /** Caller holds [lifecycleLock]. */
+    private fun threadSession() = ThreadSession(generation, threadGeneration, state.value.selectedThreadId ?: error("Select a thread"))
+    private fun sameSession(session: ThreadSession) = synchronized(lifecycleLock) {
+        session.epoch == generation && session.selection == threadGeneration && state.value.selectedThreadId == session.threadId &&
+            authorized && state.value.connection == ConnectionStatus.Connected
+    }
+    private fun writableSession(session: ThreadSession) = synchronized(lifecycleLock) { sameSession(session) && state.value.canWrite }
+    private fun requireSameSession(session: ThreadSession) { if (!sameSession(session)) throw CommandNotSent() }
+    /**
+     * Sends one command of [session] once, after waiting briefly for a stale projection to refresh (an earlier command of
+     * the same stop marks it stale). The guard re-checks selection and [ClientState.canWrite] under the send lock, so a
+     * selection change or a still-stale thread sends nothing ([CommandNotSent], which ends a multi-command stop).
+     */
+    private suspend fun sendInSession(session: ThreadSession, subject: String, payload: JsonObject) {
+        if (!state.value.canWrite) withTimeoutOrNull(FRESH_THREAD_WAIT_MS) { state.first { it.canWrite || it.connection != ConnectionStatus.Connected } }
+        if (!writableSession(session)) throw CommandNotSent()
+        mutation(session.epoch, subject) { requireReceipt(rpc("orchestration.dispatchCommand", payload, session.epoch, guard = { writableSession(session) })) }
+    }
+    /**
+     * [stoppedChildren] holds the child threads this batch already stopped: each task still gets its parent `subagent.stop`,
+     * but a child shared by several tasks is stopped once. Without `threadStop` the child gets T3's run-less fallback:
+     * `run.interrupt` on [stopRunTarget] (live run, else the run its background work hangs off), else its pull request
+     * watches unwatched; work that remains with nothing to stop it is a [PartialStop].
+     */
+    private suspend fun stopSubagentIn(session: ThreadSession, subagent: Subagent, stoppedChildren: MutableSet<String> = mutableSetOf()) {
+        val parentId = session.threadId
+        suspend fun send(payload: JsonObject) = sendInSession(session, "agent stop", payload)
+        val parentStop = subagent.runId?.let { runId -> threadCommand("subagent.stop", parentId, buildJsonObject { put("runId", runId); put("subagentId", subagent.id) }) }
+        if (!subagent.isAppOwned) { send(parentStop ?: error("This agent cannot be stopped from here")); return }
+        val childId = subagent.childThreadId ?: error("This agent cannot be stopped from here")
+        // The parent ends the task even when its child lost track of it; the child stop below still runs.
+        if (parentStop != null) try { send(parentStop) } catch (error: IllegalStateException) { if (error.cause !is ServerRejected) throw error }
+        if (!stoppedChildren.add(childId)) return
+        requireSameSession(session)
+        if (state.value.threadStopSupported) { send(threadCommand("thread.stop", childId)); return }
+        val child = rpc("orchestration.getThreadProjection", buildJsonObject { put("threadId", childId) }, session.epoch).jsonObject
+        currentCoroutineContext().ensureActive()
+        stopRunTarget(child)?.let { runId -> send(threadCommand("run.interrupt", childId, buildJsonObject { put("runId", runId); put("holdQueue", true) })); return }
+        pullRequestUnwatches(child).forEach { send(threadCommand("thread.pull-request.watch", childId, it)) }
+        val remaining = pendingBackgroundWork(child).any { !it.taskId.startsWith(PULL_REQUEST_WATCH_TASK_ID) } || subagents(child).any { it.isActive }
+        if (remaining) throw PartialStop()
+    }
+    /**
+     * T3 thread Stop (`interruptThreadTurn` without a run). With `threadStop`: one `thread.stop` (the server stops the live
+     * run or the run with pending background work, holding the queue, and the delegated tasks). Without it:
+     * `run.interrupt {runId, holdQueue: true}` on [stopRunTarget]; with no run to interrupt, each active stoppable
+     * subagent through [stopSubagentIn] (a shared child stopped once) and each pull request watch unwatched, one after
+     * another. Nothing to stop fails locally. Every command is sent once, only while the same thread stays selected and
+     * writable (a change ends the loop); a definite rejection or a [PartialStop] of one agent does not skip the others.
+     */
+    override suspend fun stopThread(): Unit = mutating {
+        awaitFreshThread()
+        data class Plan(val session: ThreadSession, val commands: List<JsonObject>, val agents: List<Subagent>)
+        val plan = synchronized(lifecycleLock) {
+            requireWrite()
+            val session = threadSession()
+            if (state.value.threadStopSupported) return@synchronized Plan(session, listOf(command("thread.stop", JsonObject(emptyMap()))), emptyList())
+            stopRunTarget(projection)?.let { runId ->
+                return@synchronized Plan(session, listOf(command("run.interrupt", buildJsonObject { put("runId", runId); put("holdQueue", true) })), emptyList())
+            }
+            val agents = state.value.subagents.filter { it.canStop }
+            val unwatches = pullRequestUnwatches(projection).map { command("thread.pull-request.watch", it) }
+            if (agents.isEmpty() && unwatches.isEmpty()) error(
+                if (state.value.subagents.any { it.isActive }) "These agents cannot be stopped from here; use another T3 client" else "Nothing is running on this thread"
+            )
+            Plan(session, unwatches, agents)
+        }
+        var failure: Exception? = null
+        val stoppedChildren = mutableSetOf<String>()
+        for (agent in plan.agents) {
+            try { stopSubagentIn(plan.session, agent, stoppedChildren) }
+            catch (error: IllegalStateException) { if (error !is PartialStop && error.cause !is ServerRejected) throw error; if (failure == null) failure = error }
+        }
+        for (payload in plan.commands) {
+            try { sendInSession(plan.session, "stop", payload) }
+            catch (error: IllegalStateException) { if (error.cause !is ServerRejected) throw error; if (failure == null) failure = error }
+        }
+        failure?.let { throw it }
+    }
+    /** Gracefully closes all active optional command-output streams when the session ends. */
+    private fun endCommandOutputStreams() {
+        val enders = commandOutputStreamEnders.values.toList()
+        commandOutputStreamEnders.clear()
+        enders.forEach { runCatching { it() } }
+    }
+
+    /**
+     * Streams live output for an expanded running `command_execution` (`orchestration.subscribeCommandOutput`).
+     * The stream is optional: its end, error, or disconnect closes this flow gracefully without affecting the main session.
+     */
+    override fun observeCommandOutput(threadId: String, itemId: String): Flow<LiveCommandOutput> = callbackFlow<LiveCommandOutput> {
+        val buffer = StringBuilder()
+        var everTruncated = false
+        var requestId: String? = null
+        var subscribedEpoch = -1L
+        val closeGracefully: () -> Unit = { close() }
+
+        val started = synchronized(lifecycleLock) {
+            if (socket == null || state.value.connection != ConnectionStatus.Connected) {
+                false
+            } else {
+                val epoch = generation
+                val payload = buildJsonObject {
+                    put("threadId", threadId)
+                    put("itemId", itemId)
+                }
+                val id = runCatching {
+                    subscribe("orchestration.subscribeCommandOutput", payload) { chunk ->
+                        if (epoch != generation) {
+                            closeGracefully()
+                            return@subscribe
+                        }
+                        val kind = chunk.string("kind")
+                        val text = (chunk["text"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: ""
+                        val frameTruncated = (chunk["truncated"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull == true
+                        val running = (chunk["running"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull != false
+
+                        if (kind == "replace") {
+                            buffer.clear()
+                            everTruncated = frameTruncated
+                            buffer.append(text)
+                        } else {
+                            if (frameTruncated) everTruncated = true
+                            buffer.append(text)
+                        }
+                        if (buffer.length > MAX_COMMAND_OUTPUT_CHARS) {
+                            buffer.delete(0, buffer.length - MAX_COMMAND_OUTPUT_CHARS)
+                            everTruncated = true
+                        }
+                        trySend(LiveCommandOutput(text = buffer.toString(), truncated = everTruncated, running = running))
+                        if (!running) {
+                            val rid = requestId
+                            if (rid != null) {
+                                streams.remove(rid)
+                                commandOutputStreamEnders.remove(rid)
+                                runCatching { this@T3Client.send(EffectRpc.signal("Interrupt", rid)) }
+                            }
+                            closeGracefully()
+                        }
+                    }
+                }.getOrNull()
+                if (id != null) {
+                    requestId = id
+                    subscribedEpoch = epoch
+                    commandOutputStreamEnders[id] = closeGracefully
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+
+        if (!started) {
+            close()
+            return@callbackFlow
+        }
+
+        awaitClose {
+            synchronized(lifecycleLock) {
+                val rid = requestId ?: return@synchronized
+                val removedStream = streams.remove(rid) != null
+                val removedEnder = commandOutputStreamEnders.remove(rid) != null
+                if ((removedStream || removedEnder) && subscribedEpoch == generation && socket != null) {
+                    runCatching { this@T3Client.send(EffectRpc.signal("Interrupt", rid)) }
+                }
+            }
+        }
+    }.buffer(Channel.CONFLATED)
+
+    /** Force-stops an unresponsive thread (`orchestration.forceStopThread`) and returns the server outcome string. */
+    override suspend fun forceStopThread(threadId: String, runId: String?): String = mutating {
+        val epoch = synchronized(lifecycleLock) {
+            check(threadWritable() && state.value.canWriteThreads) { "Reconnect to force stop this thread." }
+            generation
+        }
+        val payload = buildJsonObject {
+            put("threadId", threadId)
+            runId?.takeIf { it.isNotBlank() }?.let { put("runId", it) }
+        }
+        val reply = try {
+            rpc("orchestration.forceStopThread", payload, epoch, guard = ::threadWritable, timeoutMillis = requestTimeoutMillis)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: ServerRejected) {
+            val safeMessage = error.error?.string("message")?.trim()?.takeIf { it.isNotEmpty() }?.take(300)
+            throw IllegalStateException(safeMessage ?: "T3 rejected the force stop request. Check the thread status and try again.", error)
+        } catch (_: CommandNotSent) {
+            throw IllegalStateException("Reconnect to force stop this thread.")
+        } catch (_: RequestTimedOut) {
+            throw UncertainOutcomeException("Force stop timed out. Check the thread status before trying again.")
+        } catch (_: Exception) {
+            throw UncertainOutcomeException("Force stop outcome is uncertain. Check the thread status before trying again.")
+        }
+        ((reply as? JsonObject)?.get("outcome") as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() } ?: "killed"
+    }
+
+    override suspend fun respond(requestId: String, decision: String, answers: Map<String, List<String>>) =
+        respond(requestId, decision, answers, feedback = null)
+    override suspend fun respond(requestId: String, decision: String, answers: Map<String, List<String>>, feedback: String?): Unit = mutating {
+        awaitFreshThread()
+        requireWrite()
+        val request = state.value.requests.firstOrNull { it.id == requestId } ?: error("Request is no longer pending")
+        check(request.canApprove) { "Use another T3 client to respond to this request" }
+        val item = presentationItems(projection).firstOrNull { it.string("requestId") == requestId } ?: error("Missing request detail")
+        dispatch("runtime-request.respond", "response") { buildJsonObject {
+            put("requestId", requestId)
+            if (item.string("type") == "user_input_request") {
+                val questions = item.objects("questions")
+                questions.forEach { q -> if (q["required"]?.jsonPrimitive?.booleanOrNull != false) require(!answers[q.string("id")].isNullOrEmpty()) { "Answer each required question" } }
+                put("answers", buildJsonObject { questions.forEach { q ->
+                    val labels = answers[q.string("id")].orEmpty()
+                    val values = labels.map { label -> q.objects("options").firstOrNull { it.string("label") == label }?.let { it.string("value").ifBlank { label } } ?: label }
+                    put(q.string("id"), if (q["multiSelect"]?.jsonPrimitive?.booleanOrNull == true) JsonArray(values.map(::JsonPrimitive)) else JsonPrimitive(values.firstOrNull().orEmpty()))
+                } })
+            } else {
+                val offered = item.objects("options").map { it.string("decision") }
+                require(offered.isEmpty() || decision in offered) { "This response is not offered by the provider" }
+                require(decision in setOf("accept", "acceptForSession", "acceptAlways", "decline", "cancel")) { "Invalid approval decision" }
+                put("decision", decision)
+                feedback?.trim()?.takeIf { it.isNotEmpty() }?.let { put("feedback", it) }
+            }
+        } }
+    }
+    override suspend fun dismissUserInput(requestId: String): Unit = mutating {
+        awaitFreshThread()
+        requireWrite()
+        val request = state.value.requests.firstOrNull { it.id == requestId } ?: error("Request is no longer pending")
+        check(request.dismissible) { "This question cannot be dismissed" }
+        dispatch("thread.user-input.dismiss", "dismiss") { buildJsonObject { put("requestId", requestId) } }
+    }
+    override suspend fun respondChildApproval(childThreadId: String, requestId: String, decision: String, feedback: String?): Unit = mutating {
+        require(decision in setOf("accept", "acceptForSession", "acceptAlways", "decline", "cancel")) { "Invalid approval decision" }
+        val (epoch, payload) = synchronized(lifecycleLock) {
+            if (!threadWritable() || !state.value.canWriteThreads) throw CommandNotSent()
+            generation to threadCommand("runtime-request.respond", childThreadId, buildJsonObject {
+                put("requestId", requestId)
+                put("decision", decision)
+                feedback?.trim()?.takeIf { it.isNotEmpty() }?.let { put("feedback", it) }
+            })
+        }
+        mutation(epoch, "child approval") { requireReceipt(rpc("orchestration.dispatchCommand", payload, epoch, guard = ::threadWritable)) }
+        mutable.update { current ->
+            current.copy(childApprovals = current.childApprovals.filterNot { it.threadId == childThreadId && it.request.id == requestId })
+        }
+    }
+    private data class ChildApprovalTarget(val threadId: String, val title: String, val pendingKind: String)
+    private data class ChildApprovalSignature(val environmentId: String?, val parentThreadId: String, val targets: List<ChildApprovalTarget>)
+    private fun childApprovalTargetSignature(current: ClientState): ChildApprovalSignature? {
+        if (current.connection != ConnectionStatus.Connected) return null
+        val parent = current.selectedThreadId ?: return null
+        val subagentIds = current.subagents.mapNotNull { it.childThreadId }.toSet()
+        val targets = current.threads
+            .filter { row ->
+                row.id != parent &&
+                    (row.parentThreadId == parent || row.id in subagentIds) &&
+                    row.pendingRequestKind != null &&
+                    row.pendingRequestKind != "auth_refresh" &&
+                    row.pendingRequestKind != "user_input"
+            }
+            .map { ChildApprovalTarget(it.id, it.title.ifBlank { it.id }, it.pendingRequestKind!!) }
+            .sortedBy { it.threadId }
+        if (targets.isEmpty()) return null
+        return ChildApprovalSignature(current.environment?.id, parent, targets)
+    }
+    private suspend fun refreshChildApprovals(sig: ChildApprovalSignature?) {
+        if (sig == null) {
+            if (mutable.value.childApprovals.isNotEmpty()) {
+                mutable.update { it.copy(childApprovals = emptyList()) }
+            }
+            return
+        }
+        val epoch = synchronized(lifecycleLock) {
+            if (!shellReady || state.value.connection != ConnectionStatus.Connected) return
+            generation
+        }
+        val fetched = buildList {
+            for (target in sig.targets) {
+                val reply = try {
+                    rpc("orchestration.getThreadProjection", buildJsonObject { put("threadId", target.threadId) }, epoch, timeoutMillis = requestTimeoutMillis)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    continue
+                }
+                val proj = reply as? JsonObject ?: continue
+                val pending = pendingRuntimeRequests(proj).filter { it.questions.isEmpty() }
+                for (req in pending) {
+                    add(ChildPendingApproval(threadId = target.threadId, threadTitle = target.title, request = req))
+                }
+            }
+        }
+        mutable.update { current ->
+            if (current.selectedThreadId == sig.parentThreadId && current.environment?.id == sig.environmentId) {
+                current.copy(childApprovals = fetched)
+            } else current
+        }
+    }
+    override suspend fun reconnect() {
+        val environment = state.value.environment ?: error("Pair an environment first")
+        val routes = synchronized(lifecycleLock) { lastRoutes?.takeIf { it.first == environment.id }?.second }
+        if (routes != null) connect(environment, routes) else connect(environment)
+    }
+    /** Remove in-memory credentials as well as the local connection; no remote revoke. */
+    fun forgetEnvironment(environmentId: String? = state.value.environment?.id) = synchronized(lifecycleLock) {
+        if (environmentId == state.value.environment?.id) {
+            disconnectNow()
+            projection = JsonObject(emptyMap())
+            mutable.value = ClientState()
+        }
+        environmentStates.remove(environmentId)
+        shellCheckpoints.remove(environmentId)
+        environmentId?.let(shellResume::forget)
+        threadProjections.forgetEnvironment(environmentId)
+        turnDiffs.forgetEnvironment(environmentId)
+        forgetPullRequests { it == environmentId }
+        environmentId?.let(tokens::forget)
+    }
+    /**
+     * Stops showing [environmentId] (a failed cold-start connect returns to the machine list) without forgetting it: the
+     * connection closes and the visible state is cleared, while its retained rows, resume cursor, thread projections and
+     * renewed token stay, as after a disconnect. Unlike [forgetEnvironment], nothing about the machine is dropped.
+     */
+    fun deselectEnvironment(environmentId: String) = synchronized(lifecycleLock) {
+        if (environmentId != state.value.environment?.id) return@synchronized
+        disconnectNow()
+        projection = JsonObject(emptyMap())
+        mutable.value = ClientState()
+    }
+
+    /**
+     * Restores [shell] (read from the local cache) as [CachedShell.environmentId]'s retained rows, so its next connect
+     * shows them at once with `shellLoaded` and, when the cached cursor still matches the server origin and is recent,
+     * resumes with `afterSequence`. Restored rows are never live: `canRead`, `canWrite` and `canWriteThreads` stay false
+     * and `shellLive` false until the `synchronized` marker of a live connection, and nothing is sent. Rows this process
+     * already holds are newer and win, and a connection in progress takes the rows only until it decides how to subscribe
+     * the shell: a cache read that finishes later is dropped, never waited for. Returns whether [shell] was restored.
+     * The restored lists are [shell]'s own instances, which is what the cursor describes.
+     */
+    fun restoreShell(shell: CachedShell): Boolean = synchronized(lifecycleLock) {
+        val id = shell.environmentId
+        val current = state.value
+        val shown = current.environment?.id == id
+        val connecting = current.connection == ConnectionStatus.Connecting || current.connection == ConnectionStatus.Reconnecting
+        if (shown && (current.shellLoaded || current.connection == ConnectionStatus.Connected || connecting && shellPlannedEpoch == generation)) return false
+        if (environmentStates[id]?.shellLoaded == true) return false
+        val base = (if (shown) current else environmentStates[id]) ?: ClientState()
+        val restored = base.copy(projects = shell.projects, threads = shell.threads, shellLoaded = true, shellLive = false,
+            canWrite = false, canWriteThreads = false, canWriteSettings = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, canRead = false, canReadUsage = false, busy = false, promptSuggestion = null, hostPressure = null, canManageProviders = false, usageAccessAnswers = null)
+        if (shown) mutable.value = restored
+        environmentStates.remove(id)
+        environmentStates[id] = restored
+        evictRetained()
+        shellResume.forget(id)
+        if (shown || id in environmentStates) shellCheckpoints[id] = ShellCheckpoint(shell.projects, shell.threads, shell.cursor)
+        shell.cursor?.takeIf { shown || id in environmentStates }?.let { cursor ->
+            shellResume.restore(id, ShellCursor(ShellOrigin(id, cursor.serverVersion, cursor.databaseMigration), cursor.sequence,
+                cursor.snapshotAtMillis, ShellRows(shell.projects, shell.threads)))
+        }
+        true
+    }
+
+    /**
+     * What the local cache should hold for [environmentId]: its last checkpoint ([shellCheckpointed]), the rows and resume
+     * cursor of a synchronized shell; null before any. Rows a failed catch-up or refresh applied before its marker never
+     * replace it.
+     */
+    fun shellCacheEntry(environmentId: String, nowMillis: Long = System.currentTimeMillis()): CachedShell? = synchronized(lifecycleLock) {
+        val checkpoint = shellCheckpoints[environmentId] ?: return null
+        CachedShell(environmentId, checkpoint.projects, checkpoint.threads, checkpoint.cursor, nowMillis)
+    }
+
+    // --- Pull requests (SPEC "Diffs and pull requests") ---
+
+    /** One environment's PR caches and pending actions; memory only, dropped by [forgetEnvironment] or a switch. */
+    private class PullRequestEnvironment(val transport: PullRequestTransport, val reads: PullRequestReads, val actions: PullRequestActions)
+    /** An open `pullRequests.subscribeRefreshes`: [onValue] per tick, [onEnd] with its Exit (null: the session ended). */
+    private class PullRequestStream(val onValue: (JsonElement) -> Unit, val onEnd: (JsonObject?) -> Unit)
+    private val pullRequestEnvironments = ConcurrentHashMap<String, PullRequestEnvironment>()
+    private val pullRequestStreams = ConcurrentHashMap<String, PullRequestStream>()
+    private val emptyPanel: StateFlow<PrPanelState> = MutableStateFlow(PrPanelState()).asStateFlow()
+
+    /**
+     * [PullRequestTransport] bound to [environmentId]. PR failures are scoped to the request: a typed `Fail` is a
+     * [PrRpcFailure], a request that never left is [PrRequestNotSent], and a sent request without a definite answer
+     * (timeout, disconnect, oversized or interrupted reply) is an [UncertainOutcomeException]. None of them fails the
+     * session (unlike thread commands): PR mutations act on the code host, not on orchestration state.
+     */
+    private inner class PullRequestSocketTransport(private val environmentId: String) : PullRequestTransport {
+        // Lock-free: [PullRequestReads] asks while holding its own lock.
+        override fun isLive(): Boolean {
+            val current = state.value
+            return socket != null && current.environment?.id == environmentId && current.connection == ConnectionStatus.Connected &&
+                current.shellLive && current.pullRequestsSupported
+        }
+
+        override suspend fun request(tag: String, payload: JsonObject): JsonElement {
+            val epoch = synchronized(lifecycleLock) { if (!isLive()) throw PrRequestNotSent(); generation }
+            var sent = false
+            val timeout = if (tag == "pullRequests.runAction" || tag == "pullRequests.comment") pullRequestMutationTimeoutMillis else requestTimeoutMillis
+            return try {
+                rpc(tag, payload, epoch, guard = ::isLive, timeoutMillis = timeout, onSent = { sent = true })
+            } catch (error: CancellationException) { throw error }
+            catch (rejected: ServerRejected) { throw PrRpcFailure(tag, rejected.error ?: JsonObject(emptyMap())) }
+            catch (_: Exception) {
+                if (!sent) throw PrRequestNotSent()
+                throw UncertainOutcomeException("The server did not confirm this pull request request; the outcome is unknown")
+            }
+        }
+
+        override fun refreshes(): Flow<Long> = callbackFlow<Long> {
+            val id = synchronized(lifecycleLock) {
+                if (!isLive()) throw PrRequestNotSent()
+                val id = serial.incrementAndGet().toString()
+                pullRequestStreams[id] = PullRequestStream(
+                    onValue = { value -> (value as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull?.let { trySend(it) } },
+                    // A Success or Interrupt-only Exit (and the session's end) closes normally; anything else is an error
+                    // the reads layer ignores, since the stream is optional.
+                    onEnd = { exit ->
+                        if (exit == null || exit.string("_tag") == "Success" || exitInterruptedOnly(exit)) close()
+                        else close(IllegalStateException("Pull request refreshes ended"))
+                    },
+                )
+                try { this@T3Client.send(EffectRpc.request(id, "pullRequests.subscribeRefreshes", JsonObject(emptyMap()))) }
+                catch (error: Exception) { pullRequestStreams.remove(id); throw error }
+                id
+            }
+            awaitClose {
+                synchronized(lifecycleLock) { if (pullRequestStreams.remove(id) != null) runCatching { this@T3Client.send(EffectRpc.signal("Interrupt", id)) } }
+            }
+        }.buffer(Channel.CONFLATED)
+
+        override suspend fun postDiff(body: JsonObject): JsonObject {
+            val (epoch, environment, base) = synchronized(lifecycleLock) {
+                if (!isLive()) throw PrRequestNotSent("Reconnect to load the pull request diff")
+                // The live route passed the shared URL policy (and any private-LAN consent) and the identity check.
+                Triple(generation, state.value.environment ?: throw PrRequestNotSent(), activeBase ?: throw PrRequestNotSent())
+            }
+            val reply = try {
+                authorizedFetch(environment, "POST", base.resolve(PULL_REQUEST_DIFF_PATH)!!, pullRequestDiffTimeoutMillis, body)
+            } catch (error: CancellationException) { throw error }
+            catch (failure: HttpFailure) {
+                failure.body?.takeIf { failure.status == 503 }?.let { throw PrRpcFailure("pullRequests.diff", it) }
+                throw PullRequestReadException(if (failure.status == 401 || failure.status == 403) failure.message ?: PR_DIFF_FAILED else PR_DIFF_FAILED)
+            } catch (_: Exception) { throw PullRequestReadException(PR_DIFF_FAILED) }
+            synchronized(lifecycleLock) { if (epoch != generation) throw PullRequestReadException("The connection changed; load the diff again") }
+            return reply
+        }
+    }
+
+    private fun pullRequestEnvironment(): PullRequestEnvironment? {
+        val environmentId = state.value.environment?.id ?: return null
+        return pullRequestEnvironments.getOrPut(environmentId) {
+            val transport = PullRequestSocketTransport(environmentId)
+            val reads = PullRequestReads(transport, scope, checksSupported = {
+                state.value.let { it.environment?.id == environmentId && it.pullRequestChecksSupported }
+            })
+            PullRequestEnvironment(transport, reads, PullRequestActions(transport, reads))
+        }
+    }
+
+    /** Caller holds [lifecycleLock]. Reopens watched panels' refreshes and reconciles unknown actions, off the lock. */
+    private fun pullRequestSessionLive() {
+        val environment = state.value.environment?.id?.let(pullRequestEnvironments::get) ?: return
+        scope.launch {
+            environment.reads.sessionLive()
+            environment.actions.reconcile()
+        }
+    }
+
+    /** Caller holds [lifecycleLock]. Ends refresh streams and in-flight reads; cached panels stay for the stale view. */
+    private fun pullRequestSessionLost() {
+        pullRequestStreams.values.toList().also { pullRequestStreams.clear() }.forEach { it.onEnd(null) }
+        pullRequestEnvironments.values.forEach { it.reads.sessionLost() }
+    }
+
+    private fun forgetPullRequests(which: (String) -> Boolean) {
+        pullRequestEnvironments.keys.filter(which).forEach { id ->
+            pullRequestEnvironments.remove(id)?.let { it.reads.forget(); it.actions.forget() }
+        }
+    }
+
+    /**
+     * The connected environment's panel for [key], painted from the thread link's snapshot. The same flow comes back
+     * while it is collected, so recomposition never restarts its reads. Network reads need `pullRequests` support.
+     */
+    override fun prPanel(key: PullRequestKey): StateFlow<PrPanelState> {
+        val environment = pullRequestEnvironment() ?: return emptyPanel
+        val snapshot = state.value.threadPullRequests.firstOrNull { it.key == key }?.snapshot
+        return environment.reads.panel(key, snapshot)
+    }
+
+    override suspend fun refreshPullRequest(key: PullRequestKey) {
+        pullRequestEnvironment()?.reads?.refresh(key)
+    }
+
+    override suspend fun loadPullRequestDiff(key: PullRequestKey, cursor: String?): PrDiffPage {
+        check(state.value.pullRequestsSupported) { "This server does not offer pull requests" }
+        val environment = pullRequestEnvironment() ?: throw PrRequestNotSent("Connect to load the pull request diff")
+        return environment.reads.loadDiff(key, cursor)
+    }
+
+    override suspend fun pullRequestFilesViewed(key: PullRequestKey): PrFilesViewed {
+        check(state.value.pullRequestsSupported) { "This server does not offer pull requests" }
+        val environment = pullRequestEnvironment() ?: throw PrRequestNotSent("Connect to load the viewed files")
+        return environment.reads.loadFilesViewed(key)
+    }
+
+    override suspend fun setPullRequestFileViewed(key: PullRequestKey, path: String, viewed: Boolean) {
+        pullRequestWriter().actions.setFileViewed(key, path, viewed)
+    }
+
+    override suspend fun runPullRequestAction(key: PullRequestKey, action: PrAction, mergeMethod: PrMergeMethod?) {
+        pullRequestWriter().actions.run(key, action, mergeMethod)
+    }
+
+    override suspend fun commentOnPullRequest(key: PullRequestKey, body: String) {
+        pullRequestWriter().actions.comment(key, body)
+    }
+
+    private fun pullRequestWriter(): PullRequestEnvironment {
+        val current = state.value
+        check(current.pullRequestsSupported) { "This server does not offer pull requests" }
+        check(current.canWriteSourceControl) { "This connection cannot change pull requests" }
+        if (!current.canWrite) throw PrRequestNotSent("Wait for a fresh connection before changing this pull request")
+        return pullRequestEnvironment() ?: throw PrRequestNotSent()
+    }
+
+    /** Test hook: whether the connected environment's refresh stream is open. */
+    internal val pullRequestStreamOpen: Boolean get() = state.value.environment?.id?.let(pullRequestEnvironments::get)?.reads?.streamOpen == true
+
+    /**
+     * Background prefetch of the top recently updated main threads into [threadProjections] once the shell is
+     * synchronized, so tapping them paints instantly from memory. Best-effort: failures never affect the live session.
+     */
+    private fun scheduleThreadPrefetch(epoch: Long) {
+        prefetchJob?.cancel()
+        prefetchJob = scope.launch(Dispatchers.Default) {
+            delay(PREFETCH_INITIAL_DELAY_MS)
+            val targets = synchronized(lifecycleLock) {
+                if (epoch != generation || !shellReady) return@launch
+                val current = state.value
+                val envId = current.environment?.id ?: return@launch
+                val selected = current.selectedThreadId
+                current.threads.asSequence()
+                    .filter { !it.archived && it.archivedAt == null && it.deletedAt == null && it.parentThreadId == null && !it.sideChat }
+                    .filter { it.id != selected && threadProjections[envId to it.id] == null }
+                    .sortedByDescending { it.updatedAt ?: it.createdAt ?: "" }
+                    .take(PREFETCH_THREAD_LIMIT)
+                    .map { envId to it.id }
+                    .toList()
+            }
+            if (targets.isEmpty()) return@launch
+            for ((envId, id) in targets) {
+                if (epoch != generation) break
+                val skip = synchronized(lifecycleLock) {
+                    epoch != generation || state.value.environment?.id != envId || state.value.selectedThreadId == id || threadProjections[envId to id] != null
+                }
+                if (skip) continue
+                try {
+                    val window = boundedWindow(id, epoch)
+                    val derived = threadPresentation(window.projection)
+                    synchronized(lifecycleLock) {
+                        if (epoch == generation && state.value.environment?.id == envId && threadProjections[envId to id] == null) {
+                            val keep = state.value.selectedThreadId?.let { envId to it }
+                            threadProjections.put(envId to id, CachedThread(window.projection, derived), keep = keep)
+                        }
+                    }
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { /* Best-effort cache warm-up. */ }
+            }
+        }
+    }
+
+    /** Serializes the cached projection of `(environmentId, threadId)` for lightweight encrypted persistence, or null if absent/too large. */
+    fun exportThreadSnapshot(environmentId: String, threadId: String): ByteArray? {
+        val raw = synchronized(lifecycleLock) {
+            val current = state.value
+            if (current.environment?.id == environmentId && current.selectedThreadId == threadId && historyWindow != null) historyWindow
+            else threadProjections[environmentId to threadId]?.projection
+        } ?: return null
+        val bytes = raw.toString().toByteArray(Charsets.UTF_8)
+        return bytes.takeIf { it.size <= MAX_THREAD_SNAPSHOT_BYTES }
+    }
+
+    /**
+     * Restores a persisted snapshot into [threadProjections] (decoding off-lock). If `(environmentId, threadId)` is
+     * currently selected without live data yet, paints it immediately so cold-start reopens show content at 0ms.
+     */
+    fun restoreThreadSnapshot(environmentId: String, threadId: String, payload: ByteArray) {
+        if (payload.isEmpty() || payload.size > MAX_THREAD_SNAPSHOT_BYTES) return
+        val parsed = try {
+            EffectRpc.json.parseToJsonElement(payload.decodeToString()) as? JsonObject
+        } catch (_: Exception) { null } ?: return
+        val derived = try { threadPresentation(parsed) } catch (_: Exception) { return }
+        val entry = CachedThread(parsed, derived)
+        synchronized(lifecycleLock) {
+            if (threadProjections[environmentId to threadId] != null) return
+            val current = state.value
+            val keep = current.environment?.id?.let { e -> current.selectedThreadId?.let { e to it } }
+            threadProjections.put(environmentId to threadId, entry, keep = keep)
+            if (current.environment?.id == environmentId && current.selectedThreadId == threadId && !projectionLive && current.messages.isEmpty()) {
+                applyCachedThread(entry, threadId)
+            }
+        }
+    }
+
+    override fun close() {
+        disconnectNow(); forgetPullRequests { true }; environmentStates.clear(); shellCheckpoints.clear(); shellResume.forget(null); threadProjections.clear()
+        // Only this client's own calls and socket end above; a pool shared with the probe, the renewer and sibling clients keeps its warm connections.
+        if (ownsPool) http.connectionPool.evictAll()
+    }
+}
+
+private const val CREATION_SOURCE = "mobile"
+/** T3 mobile's fork title for a new side chat (`useStartSideChat`). */
+private const val SIDE_CHAT_TITLE = "Side chat"
+private val JSON_MEDIA_TYPE = "application/json".toMediaType()
+private const val PULL_REQUEST_DIFF_PATH = "/api/pull-requests/diff"
+private const val PR_DIFF_FAILED = "Couldn't load the pull request diff"
+/** Error statuses whose small JSON body ([HttpFailure.body]) is read: T3 HttpApi errors carry `{_tag, code, reason}`. */
+private val ERROR_BODY_STATUSES = setOf(400, 404, 500, 503)
+/** T3 `ORCHESTRATION_PROTOCOL_HEADER`; a required literal on `/api/orchestration` routes (missing: 400). */
+internal const val ORCHESTRATION_PROTOCOL_HEADER = "x-t3-orchestration-protocol"
+private val ORCHESTRATION_HEADERS = mapOf(ORCHESTRATION_PROTOCOL_HEADER to "2")
+/** One older-history page read, like T3's own (6 s) with room for a slow tunnel. */
+internal const val HISTORY_PAGE_TIMEOUT_MS = 15_000L
+/** Pages one [T3Client.loadEarlierHistory] reads at most while looking for a turn start. */
+internal const val MAX_HISTORY_PAGES = 5
+internal const val HISTORY_RECONNECT = "Reconnect to load earlier messages"
+internal const val HISTORY_FAILED = "Couldn't load earlier messages"
+internal const val HISTORY_NOT_ADVANCED = "History did not advance."
+internal const val HISTORY_THREAD_GONE = "This thread is no longer available"
+
+/** The typed error of a failure Exit (`Fail` reason), or null for defects and interruptions. */
+internal fun exitFailError(exit: JsonObject): JsonObject? {
+    val reasons = when (val cause = exit["cause"]) {
+        is JsonArray -> cause.mapNotNull { it as? JsonObject }
+        is JsonObject -> listOf(cause)
+        else -> emptyList()
+    }
+    return reasons.firstOrNull { it.string("_tag") == "Fail" }?.get("error") as? JsonObject
+}
+/** Shown when the selected thread's data is larger than this app loads (no bounded snapshots yet). */
+internal const val THREAD_TOO_LARGE = "This thread is too large to open on mobile yet. Open it in T3 Code on your computer."
+
+/** No pong or frame for this long (two missed 15 s heartbeats) means a timed-out shell refresh sits on a dead link. */
+internal const val SHELL_REFRESH_STALE_LINK_MS = 30_000L
+
+/** Server setting `promptSuggestionsEnabled`; only a JSON `true` counts (older servers omit it and lack the method). */
+internal fun promptSuggestionsSetting(settings: JsonObject?): Boolean =
+    (settings?.get("promptSuggestionsEnabled") as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull == true
+
+/** Parses [ServerSettingsState] from server `settings` JSON, keeping [fallback] for any omitted or non-matching field. */
+internal fun parseServerSettings(settings: JsonObject?, fallback: ServerSettingsState = ServerSettingsState()): ServerSettingsState {
+    if (settings == null) return fallback
+    fun bool(key: String, default: Boolean): Boolean =
+        (settings[key] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull ?: default
+    val previewTunnel = (settings["enablePreviewTunnel"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+        ?: fallback.enablePreviewTunnel
+    return ServerSettingsState(
+        promptSuggestionsEnabled = bool("promptSuggestionsEnabled", fallback.promptSuggestionsEnabled),
+        enableProviderUpdateChecks = bool("enableProviderUpdateChecks", fallback.enableProviderUpdateChecks),
+        continueThreadsAfterServerUpdate = bool("continueThreadsAfterServerUpdate", fallback.continueThreadsAfterServerUpdate),
+        autoResumeLimitedThreads = bool("autoResumeLimitedThreads", fallback.autoResumeLimitedThreads),
+        snoozeLimitedThreads = bool("snoozeLimitedThreads", fallback.snoozeLimitedThreads),
+        enablePreviewTunnel = previewTunnel,
+    )
+}
+
+private fun anyToJsonElement(value: Any?): JsonElement = when (value) {
+    null -> JsonNull
+    is JsonElement -> value
+    is Boolean -> JsonPrimitive(value)
+    is Number -> JsonPrimitive(value)
+    is String -> JsonPrimitive(value)
+    is Map<*, *> -> buildJsonObject {
+        value.forEach { (k, v) -> if (k != null) put(k.toString(), anyToJsonElement(v)) }
+    }
+    is Iterable<*> -> buildJsonArray { value.forEach { add(anyToJsonElement(it)) } }
+    is Array<*> -> buildJsonArray { value.forEach { add(anyToJsonElement(it)) } }
+    else -> JsonPrimitive(value.toString())
+}
+
+private fun formatCleanupBytes(bytes: Long): String = when {
+    bytes < 1024L -> "$bytes B"
+    bytes < 1024L * 1024L -> "${bytes / 1024L} KB"
+    bytes < 1024L * 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    else -> String.format(java.util.Locale.US, "%.1f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+}
+
+/** Capability `environment.capabilities.htmlPreviewTheme`: only a JSON `true` means the server has `subscribeHtmlPreviewTheme`. */
+internal fun htmlPreviewThemeCapability(config: JsonObject): Boolean =
+    ((config["environment"] as? JsonObject)?.get("capabilities") as? JsonObject)?.get("htmlPreviewTheme").let { it is JsonPrimitive && !it.isString && it.booleanOrNull == true }
+
+/** `subscribeHtmlPreviewTheme` payload: `{threadId, theme: {appearance, colors}}` (T3 `HtmlPreviewTheme`). */
+internal fun htmlPreviewThemePayload(threadId: String, theme: HtmlPreviewTheme): JsonObject = buildJsonObject {
+    put("threadId", threadId)
+    put("theme", buildJsonObject {
+        put("appearance", theme.appearance)
+        put("colors", buildJsonObject { theme.colors.forEach { (name, value) -> put(name, value) } })
+    })
+}
+
+/** One `orchestration.subscribePromptSuggestion` item; `null`, a malformed item or blank text is no suggestion. */
+internal fun promptSuggestion(item: JsonObject): PromptSuggestion? {
+    val runId = (item["runId"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() } ?: return null
+    val text = (item["text"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() } ?: return null
+    return PromptSuggestion(runId, text)
+}
+
+/** Stable per launch command, so an explicit resend of the same draft names the same first message. */
+internal fun initialMessageId(commandId: String): String = UUID.nameUUIDFromBytes("$commandId:initial-message".toByteArray()).toString()
+
+private const val THREAD_REFRESH_DEBOUNCE_MS = 180L
+private const val PREFETCH_INITIAL_DELAY_MS = 350L
+private const val PREFETCH_THREAD_LIMIT = 4
+private const val MAX_THREAD_SNAPSHOT_BYTES = 512 * 1024
+private val WHITESPACE_REGEX = Regex("\\s+")
+
+private inline fun <T> List<T>.replaceById(item: T, idOf: (T) -> String): List<T> {
+    val targetId = idOf(item)
+    val next = ArrayList<T>(size + 1)
+    for (existing in this) if (idOf(existing) != targetId) next.add(existing)
+    next.add(item)
+    return next
+}
+
+/** T3 client-runtime `deriveThreadTitleSeed`: whitespace-normalized, at most 50 code points plus "...". */
+internal fun threadTitleSeed(text: String, maxLength: Int = 50): String {
+    val normalized = text.trim().replace(WHITESPACE_REGEX, " ")
+    if (normalized.isEmpty()) return "New thread"
+    val count = normalized.codePointCount(0, normalized.length)
+    if (count <= maxLength) return normalized
+    return normalized.substring(0, normalized.offsetByCodePoints(0, maxLength)) + "..."
+}
+
+/** Policy applies before every environment request; redirects remain disabled on the HTTP client. */
+internal fun validatedEnvironmentUrl(value: String, allowInsecureHttp: Boolean = false): HttpUrl {
+    val target = try { value.toHttpUrl() } catch (_: Exception) { throw PairingException("Invalid environment address") }
+    if (target.username.isNotEmpty() || target.password.isNotEmpty()) throw PairingException("Credentials in URL authority are unsupported")
+    if (target.isHttps) return target
+    if (target.host in setOf("localhost", "127.0.0.1", "::1")) return target
+    val literalHost = try { java.net.URI(value).host } catch (_: Exception) { null }
+    if (literalHost == target.host && isPrivateLanAddress(target.host)) {
+        if (allowInsecureHttp) return target
+        throw PairingException("This link uses unencrypted HTTP. Enable private LAN HTTP for this environment or use SSH/HTTPS.")
+    }
+    throw PairingException("Use HTTPS or SSH for remote environments. HTTP is only allowed for private LAN IP addresses with explicit consent.")
+}

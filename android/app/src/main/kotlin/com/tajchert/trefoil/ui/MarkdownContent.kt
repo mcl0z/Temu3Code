@@ -1,0 +1,707 @@
+package com.tajchert.trefoil.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.Immutable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.tajchert.trefoil.ui.adaptive.TfIconButton
+import kotlin.math.roundToInt
+
+private val fenceRegex = Regex("^(`{3,}|~{3,})(.*)$")
+
+internal data class MarkdownBlock(val text: String, val code: Boolean = false, val language: String = "")
+internal data class MarkdownBlockSlice(val block: MarkdownBlock, val nextOffset: Int)
+
+internal fun markdownBlocksWithOffsets(text: String): List<MarkdownBlockSlice> {
+    if (text.isEmpty()) return emptyList()
+    val result = mutableListOf<MarkdownBlockSlice>()
+    val lines = mutableListOf<String>()
+    var code = false
+    var language = ""
+    var fenceCharacter = '`'
+    var fenceLength = 0
+    fun flush(nextOffset: Int) {
+        if (lines.isNotEmpty()) {
+            result += MarkdownBlockSlice(MarkdownBlock(lines.joinToString("\n"), code, language), nextOffset)
+            lines.clear()
+        }
+    }
+    var pos = 0
+    while (true) {
+        var lineEnd = pos
+        while (lineEnd < text.length && text[lineEnd] != '\n' && text[lineEnd] != '\r') lineEnd++
+        val hasNewline = lineEnd < text.length
+        val nextPos = if (!hasNewline) {
+            text.length
+        } else if (text[lineEnd] == '\r' && lineEnd + 1 < text.length && text[lineEnd + 1] == '\n') {
+            lineEnd + 2
+        } else {
+            lineEnd + 1
+        }
+        val line = text.substring(pos, lineEnd)
+        val trimmed = line.trimStart()
+        val fence = fenceRegex.matchEntire(trimmed)
+        val marker = fence?.groupValues?.get(1)
+        if (!code && marker != null) {
+            flush(pos)
+            code = true
+            fenceCharacter = marker.first()
+            fenceLength = marker.length
+            language = fence.groupValues[2].trim()
+        } else if (code && marker != null && marker.first() == fenceCharacter && marker.length >= fenceLength && fence.groupValues[2].isBlank()) {
+            flush(nextPos)
+            code = false
+            language = ""
+        } else if (!code && line.isBlank()) {
+            flush(nextPos)
+        } else {
+            lines += line
+        }
+        if (!hasNewline) break
+        pos = nextPos
+    }
+    flush(text.length)
+    return result
+}
+
+internal fun markdownBlocks(text: String): List<MarkdownBlock> =
+    markdownBlocksWithOffsets(text).map { it.block }
+
+internal fun MarkdownBlock.toMdNodes(): List<MdNode> =
+    if (code) listOf(MdNode.Code(text, language)) else parseProse(text.lines())
+
+internal enum class MdAlign { Start, Center, End }
+@Immutable
+internal data class MdListItem(val depth: Int, val marker: String, val checked: Boolean?, val text: String)
+
+@Immutable
+internal sealed interface MdNode {
+    @Immutable
+    data class Code(val text: String, val language: String) : MdNode
+    @Immutable
+    data class Heading(val level: Int, val text: String) : MdNode
+    @Immutable
+    data class Paragraph(val text: String) : MdNode
+    @Immutable
+    data class Image(val alt: String, val src: String) : MdNode
+    @Immutable
+    data class ListBlock(val items: List<MdListItem>) : MdNode
+    @Immutable
+    data class Quote(val text: String) : MdNode
+    @Immutable
+    data object Rule : MdNode
+    @Immutable
+    data class Table(val header: List<String>, val align: List<MdAlign>, val rows: List<List<String>>) : MdNode
+}
+
+private val ruleRegex = Regex("^\\s{0,3}([-*_])(\\s*\\1){2,}\\s*$")
+private val headingRegex = Regex("^\\s{0,3}(#{1,6})\\s+(.*?)(\\s+#+)?\\s*$")
+private val listRegex = Regex("^(\\s*)([-*+]|\\d{1,9}[.)])\\s+(.*)$")
+private val quoteRegex = Regex("^\\s{0,3}>\\s?(.*)$")
+private val taskRegex = Regex("^\\[([ xX])]\\s+(.*)$")
+private val separatorCell = Regex("^:?-+:?$")
+private val mdImageRegex = Regex("!\\[((?:[^\\[\\]]|\\[[^\\]]*])*)\\]\\(\\s*(?:<([^>\\n]+)>|([^\\s)]+))(?:\\s+[\"'][^\\n]*?[\"'])?\\s*\\)")
+private val standaloneImageRegex = Regex("^\\s*" + mdImageRegex.pattern + "\\s*$")
+
+/** Splits a table row on unescaped pipes; `\|` becomes a literal pipe inside the cell. */
+internal fun splitTableRow(line: String): List<String> {
+    var s = line.trim()
+    if (s.startsWith("|")) s = s.substring(1)
+    if (s.endsWith("|") && !s.endsWith("\\|")) s = s.dropLast(1)
+    val cells = mutableListOf<String>()
+    val cell = StringBuilder()
+    var i = 0
+    while (i < s.length) {
+        val ch = s[i]
+        if (ch == '\\' && i + 1 < s.length && s[i + 1] == '|') { cell.append('|'); i += 2; continue }
+        if (ch == '|') { cells += cell.toString().trim(); cell.clear() } else cell.append(ch)
+        i++
+    }
+    cells += cell.toString().trim()
+    return cells
+}
+
+private fun isTableStart(lines: List<String>, i: Int): Boolean {
+    if (i + 1 >= lines.size || !lines[i].contains('|') || !lines[i + 1].contains('-')) return false
+    val sep = splitTableRow(lines[i + 1])
+    return sep.all { separatorCell.matches(it) } && sep.size == splitTableRow(lines[i]).size
+}
+
+private fun startsBlock(lines: List<String>, i: Int): Boolean {
+    val line = lines[i]
+    return ruleRegex.matches(line) || headingRegex.matches(line) || listRegex.matches(line) || quoteRegex.matches(line) || standaloneImageRegex.matches(line) || isTableStart(lines, i)
+}
+
+/** Splits any paragraph containing inline `![alt](src)` images into ordered text and [MdNode.Image] nodes. */
+private fun splitParagraphWithImages(text: String): List<MdNode> {
+    if (!text.contains("![")) return listOf(MdNode.Paragraph(text))
+    val out = mutableListOf<MdNode>()
+    var cursor = 0
+    mdImageRegex.findAll(text).forEach { m ->
+        val before = text.substring(cursor, m.range.first).trim()
+        if (before.isNotEmpty()) out += MdNode.Paragraph(before)
+        val src = (m.groups[2]?.value ?: m.groups[3]?.value).orEmpty().trim()
+        out += MdNode.Image(m.groupValues[1], src)
+        cursor = m.range.last + 1
+    }
+    if (out.isEmpty()) return listOf(MdNode.Paragraph(text))
+    val tail = text.substring(cursor).trim()
+    if (tail.isNotEmpty()) out += MdNode.Paragraph(tail)
+    return out
+}
+
+internal fun parseProse(lines: List<String>): List<MdNode> {
+    val out = mutableListOf<MdNode>()
+    var i = 0
+    while (i < lines.size) {
+        val line = lines[i]
+        if (line.isBlank()) { i++; continue }
+        val heading = headingRegex.matchEntire(line)
+        val standaloneImage = standaloneImageRegex.matchEntire(line)
+        when {
+            ruleRegex.matches(line) -> { out += MdNode.Rule; i++ }
+            heading != null -> { out += MdNode.Heading(heading.groupValues[1].length, heading.groupValues[2]); i++ }
+            standaloneImage != null -> {
+                val src = (standaloneImage.groups[2]?.value ?: standaloneImage.groups[3]?.value).orEmpty().trim()
+                out += MdNode.Image(standaloneImage.groupValues[1], src)
+                i++
+            }
+            isTableStart(lines, i) -> {
+                val header = splitTableRow(line)
+                val align = splitTableRow(lines[i + 1]).map { c ->
+                    when { c.startsWith(":") && c.endsWith(":") -> MdAlign.Center; c.endsWith(":") -> MdAlign.End; else -> MdAlign.Start }
+                }
+                i += 2
+                val rows = mutableListOf<List<String>>()
+                while (i < lines.size && lines[i].isNotBlank() && lines[i].contains('|')) {
+                    val cells = splitTableRow(lines[i])
+                    rows += List(header.size) { cells.getOrElse(it) { "" } }
+                    i++
+                }
+                out += MdNode.Table(header, align, rows)
+            }
+            quoteRegex.matches(line) -> {
+                val quoted = mutableListOf<String>()
+                while (i < lines.size) { val m = quoteRegex.matchEntire(lines[i]) ?: break; quoted += m.groupValues[1]; i++ }
+                out += MdNode.Quote(quoted.joinToString("\n"))
+            }
+            listRegex.matches(line) -> {
+                val items = mutableListOf<MdListItem>()
+                val indents = mutableListOf<Int>()
+                while (i < lines.size) {
+                    val current = lines[i]
+                    val m = listRegex.matchEntire(current)
+                    if (m != null && !ruleRegex.matches(current)) {
+                        val indent = m.groupValues[1].replace("\t", "    ").length
+                        while (indents.isNotEmpty() && indent < indents.last()) indents.removeAt(indents.lastIndex)
+                        if (indents.isEmpty() || indent > indents.last()) indents += indent
+                        val marker = m.groupValues[2]
+                        val task = taskRegex.matchEntire(m.groupValues[3])
+                        items += MdListItem((indents.size - 1).coerceAtMost(3), if (marker.first().isDigit()) marker else "•",
+                            task?.let { it.groupValues[1] != " " }, task?.groupValues?.get(2) ?: m.groupValues[3])
+                        i++
+                    } else if (current.isNotBlank() && current.first().isWhitespace() && !startsBlock(lines, i) && items.isNotEmpty()) {
+                        items[items.lastIndex] = items.last().let { it.copy(text = it.text + "\n" + current.trim()) }
+                        i++
+                    } else break
+                }
+                out += MdNode.ListBlock(items)
+            }
+            else -> {
+                val para = mutableListOf(line.trimEnd())
+                i++
+                while (i < lines.size && lines[i].isNotBlank() && !startsBlock(lines, i)) { para += lines[i].trimEnd(); i++ }
+                out += splitParagraphWithImages(para.joinToString("\n"))
+            }
+        }
+    }
+    return out
+}
+
+internal fun parseMarkdown(text: String): List<MdNode> = markdownBlocks(text).flatMap { it.toMdNodes() }
+
+/** Host image paths already rendered inline inside [MarkdownContent], so [MessageFileCards] does not duplicate them below. */
+internal fun inlineMarkdownImagePaths(text: String): Set<String> = buildSet {
+    if (!text.contains("![")) return@buildSet
+    parseMarkdown(text).forEach { node ->
+        if (node is MdNode.Image) resolveMarkdownImageReference(node.src)?.path?.let(::add)
+    }
+}
+
+private val inlineRegex = Regex(
+    "\\\\([\\\\`*_{}\\[\\]()#+\\-.!|~>])" +                      // 1 escape
+        "|`([^`]+)`" +                                            // 2 code
+        "|!?\\[((?:[^\\[\\]]|\\[[^\\]]*])+)]\\(\\s*(?:<([^>\\n]+)>|([^)\\s]+))(?:\\s+\"[^\"]*\")?\\s*\\)" + // 3,4,5 image or link
+        "|<(https?://[^\\s<>]+)>|((?<![\\w/])https?://[^\\s<>`]+)" + // 6,7 autolink, bare URL
+        "|\\*\\*\\*(?=\\S)(.+?)(?<=\\S)\\*\\*\\*" +                // 8 bold italic
+        "|\\*\\*(?=\\S)(.+?)(?<=\\S)\\*\\*|(?<!\\w)__(?=\\S)(.+?)(?<=\\S)__(?!\\w)" + // 9,10 bold
+        "|~~(?=\\S)(.+?)(?<=\\S)~~" +                              // 11 strike
+        "|\\*(?=\\S)([^*]+?)(?<=\\S)\\*|(?<!\\w)_(?=\\S)([^_]+?)(?<=\\S)_(?!\\w)") // 12,13 italic
+
+private const val BARE_URL = "(?<![\\w/])https?://[^\\s<>`]+"
+private val bareUrlRegex = Regex(BARE_URL, RegexOption.IGNORE_CASE)
+
+/** Drops sentence punctuation, markdown markers and unbalanced closers a bare URL match swallowed. */
+internal fun trimBareUrl(raw: String): String {
+    var end = raw.length
+    while (end > 0) {
+        val ch = raw[end - 1]
+        val open = when (ch) { ')' -> '('; ']' -> '['; '}' -> '{'; else -> null }
+        val drop = if (open != null) raw.substring(0, end).let { u -> u.count { it == ch } > u.count { it == open } } else ch in ".,;:!?'\"*_~|"
+        if (!drop) break
+        end--
+    }
+    return raw.substring(0, end)
+}
+
+/** Ranges of bare http(s) URLs in plain text. */
+internal fun bareUrlRanges(text: String): List<IntRange> = bareUrlRegex.findAll(text).mapNotNull { m ->
+    val url = trimBareUrl(m.value)
+    if (url.substringAfter("://").isEmpty()) null else m.range.first until m.range.first + url.length
+}.toList()
+
+private fun AnnotatedString.Builder.appendLink(url: String, c: TrefoilColors, onLink: (String) -> Unit, content: AnnotatedString.Builder.() -> Unit) =
+    withLink(LinkAnnotation.Clickable(url, TextLinkStyles(SpanStyle(color = c.accent)), { onLink(url) })) { content() }
+
+/** Plain text (no markdown) with bare URLs made tappable. */
+@Composable
+internal fun rememberLinkified(text: String): AnnotatedString {
+    val c = Tf.colors
+    val uri = LocalUriHandler.current
+    return remember(text, c) {
+        buildAnnotatedString {
+            var cursor = 0
+            bareUrlRanges(text).forEach { r ->
+                append(text.substring(cursor, r.first))
+                val url = text.substring(r)
+                appendLink(url, c, { runCatching { uri.openUri(it) } }) { append(url) }
+                cursor = r.last + 1
+            }
+            append(text.substring(cursor))
+        }
+    }
+}
+
+internal fun isSafeLink(url: String) = url.startsWith("http://", true) || url.startsWith("https://", true)
+
+private val fileExtensionPattern = Regex(
+    """(?i)^(?:[.~]?/)?(?:[\w.\-@]+/)*[\w.\-@]+\.(?:kt|kts|java|go|ts|tsx|js|jsx|mjs|cjs|py|rs|rb|c|cc|cpp|h|hpp|cs|swift|m|php|sh|zsh|bash|sql|json|jsonl|yaml|yml|toml|xml|html|htm|css|scss|less|md|txt|gradle|properties|env|conf|cfg|ini|lock|apk|zip|tar|gz|png|jpg|jpeg|webp|svg|pdf|proto|graphql)(?::\d+(?:-\d+|:\d+)?)?$"""
+)
+private val pathLikePattern = Regex("""^(?:[.~]?/[\w.\-@/]+|[\w.\-]+/[\w.\-@/]+)(?::\d+(?:-\d+|:\d+)?)?$""")
+private val dottedSymbolPattern = Regex("""^[a-zA-Z_][\w$]*(?:\.[a-zA-Z_][\w$]*)+(?:\(\))?$""")
+private val functionCallPattern = Regex("""^[a-zA-Z_][\w$]*\([^)\n]{0,32}\)$""")
+private val badgeCodePattern = Regex("""^(?:[A-Z]{1,5}-\d{1,6}|P[0-4]|CVE-\d{4}-\d+|[A-Z][A-Z0-9_]{2,})$""")
+private val queryOrFlagPattern = Regex("""^(?:\?[a-zA-Z0-9_=&-]+|--?[a-zA-Z0-9][\w-]*|/[a-zA-Z0-9._:/-]+)$""")
+private val pascalTypePattern = Regex("""^[A-Z][a-z0-9]+(?:[A-Z][a-zA-Z0-9]*)+$""")
+
+/**
+ * Semantic styling for inline code spans (inspired by T3 Code & GitHub/Shiki restrained palettes):
+ * - File names / paths -> sky blue
+ * - Dotted RPC / method / function calls -> soft violet
+ * - Issue/ticket IDs & UPPER_CONSTANTS -> warm amber
+ * - Query params / CLI flags / routes -> mint green
+ * - PascalCase types -> soft teal
+ * - Other identifiers -> subtle tinted neutral
+ */
+private fun inlineCodeSpanStyle(token: String, c: TrefoilColors, codeSize: TextUnit, defaultBg: Color, codeFont: FontFamily = TrefoilType.codeFontFamily): SpanStyle {
+    val t = token.trim()
+    val hasExplicitBg = defaultBg != Color.Transparent
+    fun bg(dark: Long, light: Long): Color = if (!hasExplicitBg) Color.Transparent else Color(if (c.isDark) dark else light)
+    fun fg(dark: Long, light: Long): Color = Color(if (c.isDark) dark else light)
+    return when {
+        fileExtensionPattern.matches(t) || pathLikePattern.matches(t) -> SpanStyle(
+            fontFamily = codeFont,
+            fontSize = codeSize,
+            fontWeight = FontWeight.Medium,
+            color = fg(0xFF7DD3FC, 0xFF0369A1),
+            background = bg(0xFF152534, 0xFFE5F2FA),
+        )
+        dottedSymbolPattern.matches(t) || functionCallPattern.matches(t) -> SpanStyle(
+            fontFamily = codeFont,
+            fontSize = codeSize,
+            color = fg(0xFFC4B5FD, 0xFF6D28D9),
+            background = bg(0xFF221D33, 0xFFF0EBFA),
+        )
+        badgeCodePattern.matches(t) -> SpanStyle(
+            fontFamily = codeFont,
+            fontSize = codeSize,
+            fontWeight = FontWeight.Medium,
+            color = fg(0xFFF5C26B, 0xFFB45309),
+            background = bg(0xFF2B2214, 0xFFFAF0DE),
+        )
+        queryOrFlagPattern.matches(t) -> SpanStyle(
+            fontFamily = codeFont,
+            fontSize = codeSize,
+            color = fg(0xFF7AD8A8, 0xFF047857),
+            background = bg(0xFF152820, 0xFFE3F4EC),
+        )
+        pascalTypePattern.matches(t) -> SpanStyle(
+            fontFamily = codeFont,
+            fontSize = codeSize,
+            color = fg(0xFF7DD8D8, 0xFF0E7490),
+            background = defaultBg,
+        )
+        else -> SpanStyle(
+            fontFamily = codeFont,
+            fontSize = codeSize,
+            color = fg(0xFFE6C8A8, 0xFF334155),
+            background = defaultBg,
+        )
+    }
+}
+
+private val codeHighlightKeywords = setOf(
+    "fun", "val", "var", "class", "object", "interface", "enum", "sealed", "data", "override", "suspend",
+    "private", "public", "internal", "protected", "return", "if", "else", "when", "for", "while", "do",
+    "try", "catch", "finally", "throw", "import", "package", "func", "type", "struct", "map", "chan",
+    "go", "defer", "select", "case", "default", "switch", "break", "continue", "const", "let", "function",
+    "async", "await", "export", "from", "new", "typeof", "readonly", "def", "lambda", "with", "as",
+    "in", "not", "and", "or", "is", "pass", "yield", "raise", "fn", "pub", "mut", "impl", "trait",
+    "match", "use", "mod", "SELECT", "FROM", "WHERE", "INSERT", "UPDATE", "DELETE", "JOIN", "CREATE",
+    "TABLE", "ORDER", "GROUP", "BY", "LIMIT",
+)
+private val codeHighlightLiterals = setOf("true", "false", "null", "nil", "None", "True", "False", "undefined", "this", "self", "super")
+private val codeTokenRegex = Regex(
+    """(//[^\n]*|/\*[\s\S]*?\*/|#[^\n]*)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\\n])*`)|(@[A-Za-z_]\w*)|(\b\d+(?:\.\d+)?(?:[uUlLfF]*)\b)|(\b[A-Za-z_]\w*\b)"""
+)
+
+private val hashCommentLanguages = setOf(
+    "py", "python", "sh", "bash", "zsh", "shell", "yaml", "yml", "toml", "ruby", "rb", "dockerfile", "makefile", "",
+)
+
+private fun highlightCodeBlock(code: String, language: String, c: TrefoilColors): AnnotatedString {
+    if (code.length > 24_000) return AnnotatedString(code)
+    val commentColor = c.muted.copy(alpha = 0.82f)
+    val stringColor = Color(if (c.isDark) 0xFF7AD8A8 else 0xFF047857)
+    val keywordColor = Color(if (c.isDark) 0xFFC4B5FD else 0xFF6D28D9)
+    val numberColor = Color(if (c.isDark) 0xFFF5C26B else 0xFFB45309)
+    val typeColor = Color(if (c.isDark) 0xFF7DD3FC else 0xFF0369A1)
+    val annotationColor = Color(if (c.isDark) 0xFFF4B55B else 0xFF955700)
+    val hashIsComment = language.lowercase() in hashCommentLanguages
+    return buildAnnotatedString {
+        var cursor = 0
+        codeTokenRegex.findAll(code).forEach { m ->
+            val raw = m.value
+            if (m.groups[1] != null && raw.startsWith("#") && !hashIsComment) return@forEach
+            if (m.range.first > cursor) append(code.substring(cursor, m.range.first))
+            val style = when {
+                m.groups[1] != null -> SpanStyle(color = commentColor, fontStyle = FontStyle.Italic)
+                m.groups[2] != null -> SpanStyle(color = stringColor)
+                m.groups[3] != null -> SpanStyle(color = annotationColor)
+                m.groups[4] != null -> SpanStyle(color = numberColor)
+                m.groups[5] != null -> when {
+                    raw in codeHighlightKeywords -> SpanStyle(color = keywordColor, fontWeight = FontWeight.Medium)
+                    raw in codeHighlightLiterals -> SpanStyle(color = numberColor)
+                    raw.first().isUpperCase() && raw.any { it.isLowerCase() } -> SpanStyle(color = typeColor)
+                    else -> null
+                }
+                else -> null
+            }
+            if (style != null) withStyle(style) { append(raw) } else append(raw)
+            cursor = m.range.last + 1
+        }
+        if (cursor < code.length) append(code.substring(cursor))
+    }
+}
+
+private fun AnnotatedString.Builder.appendInline(text: String, c: TrefoilColors, codeSize: TextUnit, codeBg: Color, codeFont: FontFamily = TrefoilType.codeFontFamily, onLink: (String) -> Unit) {
+    var cursor = 0
+    inlineRegex.findAll(text).forEach { m ->
+        append(text.substring(cursor, m.range.first))
+        val g = m.groups
+        fun inner(s: String) = appendInline(s, c, codeSize, codeBg, codeFont, onLink)
+        when {
+            g[1] != null -> append(g[1]!!.value)
+            g[2] != null -> withStyle(inlineCodeSpanStyle(g[2]!!.value, c, codeSize, codeBg, codeFont)) { append(g[2]!!.value) }
+            g[3] != null -> {
+                val label = g[3]!!.value
+                val url = (g[4] ?: g[5])!!.value
+                if (isSafeLink(url)) {
+                    appendLink(url, c, onLink) { inner(label) }
+                } else if (url.startsWith("/") || url.startsWith("file://", true) || fileExtensionPattern.matches(label.trim())) {
+                    withStyle(inlineCodeSpanStyle(label, c, codeSize, codeBg, codeFont)) { append(label) }
+                } else inner(label)
+            }
+            g[6] != null -> g[6]!!.value.let { url -> appendLink(url, c, onLink) { append(url) } }
+            g[7] != null -> {
+                // Trimmed punctuation and markers go back to the scanner, so `**https://x**` still closes its bold.
+                val url = trimBareUrl(g[7]!!.value)
+                if (url.substringAfter("://").isEmpty()) append(url) else appendLink(url, c, onLink) { append(url) }
+                cursor = m.range.first + url.length
+                return@forEach
+            }
+            g[8] != null -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, fontStyle = FontStyle.Italic)) { inner(g[8]!!.value) }
+            g[9] != null || g[10] != null -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { inner((g[9] ?: g[10])!!.value) }
+            g[11] != null -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { inner(g[11]!!.value) }
+            else -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { inner((g[12] ?: g[13])!!.value) }
+        }
+        cursor = m.range.last + 1
+    }
+    append(text.substring(cursor))
+}
+
+/** What a markdown fragment shows as text, without styling or links: the exact characters [appendInline] puts on screen. */
+internal fun inlinePlainText(text: String): String = buildAnnotatedString { appendInline(text, TrefoilLight, 13.sp, Color.Transparent) {} }.text
+
+@Composable
+private fun rememberInline(text: String, codeSize: TextUnit = LocalCodeFontSizeSp.current.sp, codeBg: Color = Tf.colors.s2): AnnotatedString {
+    val c = Tf.colors
+    val codeFont = LocalCodeFontFamily.current
+    val uri = LocalUriHandler.current
+    return remember(text, c, codeSize, codeBg, codeFont) { buildAnnotatedString { appendInline(text, c, codeSize, codeBg, codeFont) { runCatching { uri.openUri(it) } } } }
+}
+
+@Composable
+internal fun MarkdownContent(
+    text: String,
+    modifier: Modifier = Modifier,
+    streaming: Boolean = false,
+    streamingId: String? = null,
+) {
+    val reducedMotion = rememberAnimationsOff()
+    val textAtMount = remember(streamingId) { text }
+    val remounted = remember(streamingId) { streamingId != null && ShownStreamingIds.has(streamingId) }
+    LaunchedEffect(streaming, streamingId) {
+        if (streaming && streamingId != null) ShownStreamingIds.mark(streamingId)
+    }
+
+    val nodes = rememberStreamingMarkdownNodes(text = text, streaming = streaming)
+    val initialNodeCount = remember(streamingId) { if (textAtMount.isEmpty()) 0 else nodes.size }
+    val streamingAnimActive = shouldAnimateStreaming(
+        streaming = streaming,
+        reducedMotion = reducedMotion,
+        remounted = remounted,
+        text = text,
+        textAtMount = textAtMount,
+    )
+
+    SelectionContainer(modifier) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            nodes.forEachIndexed { index, node ->
+                key(index) {
+                    val isNewBlock = index >= initialNodeCount
+                    val isLastBlock = index == nodes.lastIndex
+                    StreamingBlockReveal(animate = streamingAnimActive && isNewBlock) {
+                        MdNodeView(
+                            node = node,
+                            streaming = streaming,
+                            trackTail = streaming && isLastBlock,
+                            tailFadeActive = streamingAnimActive && isLastBlock,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun rememberOptionalTailText(
+    base: AnnotatedString,
+    trackTail: Boolean,
+    tailFadeActive: Boolean,
+    textColor: Color,
+): AnnotatedString =
+    if (trackTail) rememberStreamingAnnotatedString(base, active = tailFadeActive, textColor = textColor) else base
+
+@Composable
+private fun MdNodeView(
+    node: MdNode,
+    streaming: Boolean = false,
+    trackTail: Boolean = false,
+    tailFadeActive: Boolean = false,
+) {
+    val c = Tf.colors
+    val clipboard = LocalClipboardManager.current
+    // Wide column: prose-like nodes read at prose width, start-aligned; code and tables keep the whole column (same start edge).
+    val layout = LocalConversationLayout.current
+    val prose = Modifier.proseWidth(layout)
+    when (node) {
+        is MdNode.Code -> Surface(shape = RoundedCornerShape(14.dp), color = c.s1, contentColor = c.text, border = BorderStroke(1.dp, c.line)) {
+            Column(Modifier.fillMaxWidth()) {
+                // Wide pane: a 48dp hit area for Copy (the header row grows by 12dp, the end inset shrinks so the glyph stays put).
+                Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = if (layout.wide) 2.dp else 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(node.language.ifBlank { "Code" }, Modifier.weight(1f), style = TrefoilType.mono.copy(fontSize = 11.sp), color = c.muted)
+                    TfIconButton(Icons.Default.ContentCopy, "Copy code", { clipboard.setText(AnnotatedString(node.text)) }, Modifier.size(if (layout.wide) 48.dp else 36.dp), iconSize = 15.dp, tint = c.muted)
+                }
+                val codeScroll = rememberScrollState()
+                val baseCode = remember(node.text, node.language, c) { highlightCodeBlock(node.text, node.language, c) }
+                val codeText = rememberOptionalTailText(baseCode, trackTail, tailFadeActive, c.text)
+                // Wide pane: a long line fades out at the edge it can still scroll towards.
+                Text(codeText, Modifier.then(if (layout.wide) Modifier.scrollEdgeFades(codeScroll, c.s1, CodeFadeWidth) else Modifier)
+                    .horizontalScroll(codeScroll).padding(start = 14.dp, end = 14.dp, bottom = 12.dp), style = TrefoilType.code, color = c.text)
+            }
+        }
+        is MdNode.Heading -> {
+            val size = when (node.level) { 1 -> 21; 2 -> 19; 3 -> 17; else -> 15 }
+            val headingText = rememberOptionalTailText(rememberInline(node.text, (size - 2).sp), trackTail, tailFadeActive, c.text)
+            Text(headingText, prose, style = TrefoilType.message.copy(fontSize = size.sp, lineHeight = (size + 7).sp, fontWeight = FontWeight.SemiBold), color = c.text)
+        }
+        is MdNode.Paragraph -> Text(rememberOptionalTailText(rememberInline(node.text), trackTail, tailFadeActive, c.text), prose, style = TrefoilType.message, color = c.text)
+        is MdNode.Image -> MarkdownInlineImage(node.alt, node.src, streaming, prose)
+        MdNode.Rule -> Box(prose.fillMaxWidth().padding(vertical = 4.dp).height(1.dp).background(c.line))
+        is MdNode.Quote -> Row(prose.height(IntrinsicSize.Min)) {
+            Box(Modifier.width(3.dp).fillMaxHeight().background(c.line, RoundedCornerShape(2.dp)))
+            Text(rememberOptionalTailText(rememberInline(node.text), trackTail, tailFadeActive, c.muted), Modifier.padding(start = 12.dp), style = TrefoilType.message, color = c.muted)
+        }
+        is MdNode.ListBlock -> Column(prose, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            node.items.forEachIndexed { itemIndex, item ->
+                Row(Modifier.padding(start = (item.depth * 20).dp), verticalAlignment = Alignment.Top) {
+                    if (item.checked != null) {
+                        Box(Modifier.padding(top = 4.dp, end = 8.dp).size(16.dp).clip(RoundedCornerShape(4.dp))
+                            .background(if (item.checked) c.accent else Color.Transparent)
+                            .border(1.5.dp, if (item.checked) c.accent else c.muted, RoundedCornerShape(4.dp)), contentAlignment = Alignment.Center) {
+                            if (item.checked) Icon(Icons.Default.Check, null, Modifier.size(12.dp), tint = c.onAccent)
+                        }
+                    } else Text(item.marker, Modifier.widthIn(min = 20.dp).padding(end = 4.dp), style = TrefoilType.message, color = c.muted)
+                    val itemColor = if (item.checked == true) c.muted else c.text
+                    val isLastItem = itemIndex == node.items.lastIndex
+                    val itemText = rememberOptionalTailText(
+                        base = rememberInline(item.text),
+                        trackTail = trackTail && isLastItem,
+                        tailFadeActive = tailFadeActive && isLastItem,
+                        textColor = itemColor,
+                    )
+                    Text(itemText, Modifier.weight(1f), style = TrefoilType.message, color = itemColor)
+                }
+            }
+        }
+        is MdNode.Table -> MdTable(node)
+    }
+}
+
+private val TableMinColumn = 64.dp
+private val TableMaxColumn = 280.dp
+private val TableMaxColumnWide = 520.dp
+private const val TableMaxColumnWideFraction = .65f
+private val CodeFadeWidth = 24.dp
+
+/**
+ * Widest a single table column may get, in px. Phone panes keep [TableMaxColumn]; a wide pane lets one column grow to
+ * min([TableMaxColumnWide], 65% of the width the table has) so a long unbroken token is not split mid-word.
+ * Many columns still shrink or scroll through [tableColumnWidths]; only this per-column cap moves.
+ */
+internal fun tableMaxColumnPx(wide: Boolean, availablePx: Int, density: Float): Int {
+    val narrow = (TableMaxColumn.value * density).roundToInt()
+    if (!wide || availablePx == Constraints.Infinity) return narrow
+    return minOf((TableMaxColumnWide.value * density).roundToInt(), (availablePx * TableMaxColumnWideFraction).toInt())
+}
+
+/**
+ * Draws a [width]-wide fade to [color] at each end of the scrolling viewport that can still scroll towards that end.
+ * Apply it OUTSIDE the scrolling modifier so the fade sits on the viewport edge, not on the scrolled content.
+ */
+internal fun Modifier.scrollEdgeFades(state: ScrollState, color: Color, width: Dp): Modifier = drawWithContent {
+    drawContent()
+    val w = width.toPx().coerceAtMost(size.width / 2f)
+    if (state.canScrollBackward) drawRect(Brush.horizontalGradient(listOf(color, Color.Transparent), startX = 0f, endX = w), size = Size(w, size.height))
+    if (state.canScrollForward) drawRect(Brush.horizontalGradient(listOf(Color.Transparent, color), startX = size.width - w, endX = size.width), topLeft = Offset(size.width - w, 0f), size = Size(w, size.height))
+}
+
+@Composable
+private fun MdTable(table: MdNode.Table) {
+    val c = Tf.colors
+    val cols = table.header.size
+    val shape = RoundedCornerShape(10.dp)
+    val cellStyle = TrefoilType.message.copy(fontSize = 13.5.sp, lineHeight = 19.sp)
+    val rowCount = table.rows.size + 1
+    val wide = LocalConversationLayout.current.wide
+    BoxWithConstraints {
+    val available = constraints.maxWidth
+    Box(Modifier.clip(shape).border(1.dp, c.line, shape).horizontalScroll(rememberScrollState())) {
+        Layout(content = {
+            for (r in 0 until rowCount) for (col in 0 until cols) {
+                val header = r == 0
+                val raw = if (header) table.header[col] else table.rows[r - 1][col]
+                val align = table.align.getOrElse(col) { MdAlign.Start }
+                val lastCol = col == cols - 1
+                val lastRow = r == rowCount - 1
+                Box(Modifier.fillMaxSize().background(if (header) c.s2 else Color.Transparent).drawBehind {
+                    val t = 1.dp.toPx()
+                    if (!lastCol) drawRect(c.line, Offset(size.width - t, 0f), Size(t, size.height))
+                    if (!lastRow) drawRect(c.line, Offset(0f, size.height - t), Size(size.width, t))
+                }.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                    Text(rememberInline(raw, 12.5.sp, if (header) c.s3 else c.s2), Modifier.fillMaxWidth(),
+                        style = cellStyle.copy(fontWeight = if (header) FontWeight.SemiBold else cellStyle.fontWeight,
+                            textAlign = when (align) { MdAlign.Start -> TextAlign.Start; MdAlign.Center -> TextAlign.Center; MdAlign.End -> TextAlign.End }),
+                        color = c.text)
+                }
+            }
+        }) { measurables, _ ->
+            val minW = TableMinColumn.roundToPx(); val maxW = tableMaxColumnPx(wide, available, density).coerceAtLeast(minW)
+            val natural = IntArray(cols) { col ->
+                (0 until rowCount).maxOf { r -> measurables[r * cols + col].maxIntrinsicWidth(Int.MAX_VALUE) }.coerceIn(minW, maxW)
+            }
+            // Longest unbreakable word per column: below this a cell can't wrap any narrower.
+            val tightest = IntArray(cols) { col ->
+                (0 until rowCount).maxOf { r -> measurables[r * cols + col].minIntrinsicWidth(Int.MAX_VALUE) }.coerceIn(minW, natural[col])
+            }
+            val widths = tableColumnWidths(natural, tightest, available)
+            val heights = IntArray(rowCount) { r -> (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(widths[col]) } }
+            val placeables = measurables.mapIndexed { index, m -> m.measure(Constraints.fixed(widths[index % cols], heights[index / cols])) }
+            layout(widths.sum(), heights.sum()) {
+                var y = 0
+                for (r in 0 until rowCount) {
+                    var x = 0
+                    for (col in 0 until cols) { placeables[r * cols + col].placeRelative(x, y); x += widths[col] }
+                    y += heights[r]
+                }
+            }
+        }
+    }
+    }
+}
+
+/**
+ * Auto table layout: natural widths when they fit; otherwise columns give up their slack in proportion,
+ * wrapping text, down to their longest word. Only a table that can't fit even then scrolls sideways.
+ */
+internal fun tableColumnWidths(natural: IntArray, tightest: IntArray, available: Int): IntArray {
+    val naturalSum = natural.sum(); val tightSum = tightest.sum()
+    if (available == Constraints.Infinity || naturalSum <= available) return natural
+    if (tightSum >= available) return tightest
+    val ratio = (available - tightSum).toDouble() / (naturalSum - tightSum)
+    val widths = IntArray(natural.size) { tightest[it] + ((natural[it] - tightest[it]) * ratio).toInt() }
+    widths[widths.indices.maxBy { natural[it] - tightest[it] }] += available - widths.sum()
+    return widths
+}

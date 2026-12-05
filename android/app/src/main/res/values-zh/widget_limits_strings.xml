@@ -1,0 +1,7 @@
+<resources>
+    <!-- Owned by the limits widgets stream. -->
+    <string name="widget_limit_bars_label">用量额度</string>
+    <string name="widget_limit_bars_description">按窗口显示各服务商剩余额度及重置倒计时</string>
+    <string name="widget_limit_rings_label">额度仪表盘</string>
+    <string name="widget_limit_rings_description">以环形仪表展示各服务商剩余额度比例</string>
+</resources>

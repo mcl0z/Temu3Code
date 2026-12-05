@@ -1,0 +1,8 @@
+<!-- Temu3Code tri-blade mark, sized for the adaptive icon safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <group android:translateX="16.3" android:translateY="16.88" android:scaleX="1.16" android:scaleY="1.16">
+        <path android:fillColor="#BCEFC3" android:pathData="M16,14.5 H50.5 C52.4,14.5 53.6,16.5 52.7,18.2 L49.2,24.5 H14.5 C12.6,24.5 11.4,22.5 12.3,20.8 L16,14.5 Z" />
+        <path android:fillColor="#79DB95" android:pathData="M22,27 H45.5 C47.4,27 48.6,29 47.7,30.7 L44.2,37 H20.5 C18.6,37 17.4,35 18.3,33.3 L22,27 Z" />
+        <path android:fillColor="#46B56A" android:pathData="M16,39.5 H39.5 C41.4,39.5 42.6,41.5 41.7,43.2 L38.2,49.5 H14.5 C12.6,49.5 11.4,47.5 12.3,45.8 L16,39.5 Z" />
+    </group>
+</vector>

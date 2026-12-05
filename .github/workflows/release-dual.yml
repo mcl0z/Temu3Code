@@ -1,0 +1,102 @@
+name: Build Dual Platform (Temu3Code Android + Windows Desktop)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional existing GitHub Release tag (e.g. v1.0.0) to attach built artifacts"
+        required: false
+        default: ""
+      build_android:
+        description: "Build Android Release APK"
+        type: boolean
+        default: false
+      build_windows:
+        description: "Build Windows Desktop (.zip portable + .msi installer)"
+        type: boolean
+        default: true
+
+jobs:
+  android-apk:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_android }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+      - name: Build Android Release APK
+        working-directory: android
+        run: ./gradlew :app:assembleRelease --no-daemon -Dorg.gradle.jvmargs=-Xmx3g -Dkotlin.daemon.jvm.options=-Xmx7g
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: temu3code-android-release
+          path: android/app/build/outputs/apk/release/*.apk
+
+  windows-desktop:
+    if: ${{ github.event_name == 'push' || inputs.build_windows }}
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+      - name: Speed up Windows runner (disable Defender realtime scan)
+        shell: pwsh
+        run: |
+          try { Set-MpPreference -DisableRealtimeMonitoring $true } catch { Write-Host "Skip Defender tweak: $_" }
+      - name: Build Windows Portable & MSI
+        shell: bash
+        working-directory: android
+        run: ./gradlew :desktop:createDistributable :desktop:packageMsi --no-daemon "-Dorg.gradle.jvmargs=-Xmx3g" "-Dkotlin.daemon.jvm.options=-Xmx7g"
+      - name: Package Windows Portable ZIP
+        shell: pwsh
+        run: |
+          $appDir = "android/desktop/build/compose/binaries/main/app/Temu3Code"
+          if (-not (Test-Path $appDir)) {
+            $appDir = Get-ChildItem "android/desktop/build/compose/binaries/main/app" -Directory | Select-Object -First 1 -ExpandProperty FullName
+          }
+          Compress-Archive -Path "$appDir\*" -DestinationPath "Temu3Code-windows-x64-portable.zip" -Force
+          $msi = Get-ChildItem "android/desktop/build/compose/binaries/main/msi" -Filter "*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($msi) { Copy-Item $msi.FullName "Temu3Code-windows-x64.msi" -Force }
+      - name: Upload Windows Desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: temu3code-windows-desktop
+          path: |
+            Temu3Code-windows-x64-portable.zip
+            Temu3Code-windows-x64.msi
+      - name: Attach Windows builds to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        shell: pwsh
+        run: |
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } elseif ($env:REF_TYPE -eq "tag") { $env:REF_NAME } else { "" }
+          if (-not $tag) {
+            Write-Host "No release tag resolved; skipping release upload."
+            exit 0
+          }
+          Write-Host "Attaching Windows builds to release $tag..."
+          gh release upload "$tag" Temu3Code-windows-x64-portable.zip --clobber
+          if (Test-Path "Temu3Code-windows-x64.msi") {
+            gh release upload "$tag" Temu3Code-windows-x64.msi --clobber
+          }

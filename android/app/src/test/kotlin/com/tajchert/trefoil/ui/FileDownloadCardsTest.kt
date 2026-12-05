@@ -1,0 +1,346 @@
+package com.tajchert.trefoil.ui
+
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.unit.dp
+import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.downloads.*
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.File
+import java.util.Locale
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class FileDownloadCardsTest {
+    @get:Rule val compose = createComposeRule()
+    private val originalLocale = Locale.getDefault()
+    private val apk = RemoteFileReference(path = "/fixture/client/build/mymess-586-dev.apk", fileName = "mymess-586-dev.apk")
+    private val key = DownloadKey("environment", "thread", apk.identity)
+    private val saved = CompletedDownload(Uri.parse("content://media/external/downloads/123"), apk.fileName, DownloadFileActions.APK_MIME, 24_000_000)
+
+    @After fun restoreLocale() {
+        Locale.setDefault(originalLocale)
+    }
+
+    @Test fun prosePathCardDownloadsFromItsOriginAndNeverInstallsOnDownload() {
+        var requested: Triple<String, String, RemoteFileReference>? = null
+        var installs = 0
+        val message = ConversationMessage("answer", "assistant", "Path: `${apk.path}`")
+        compose.setContent { TrefoilTheme { CompositionLocalProvider(LocalFileDownloadUi provides FileDownloadUi(
+            "environment", "thread", true, onDownload = { e, t, r -> requested = Triple(e, t, r) }, onInstall = { installs++ })) {
+            MessageFileCards(message)
+        } } }
+        compose.onNodeWithText(apk.fileName).assertExists()
+        compose.onNodeWithContentDescription("Download ${apk.fileName}").performClick()
+        assertEquals(Triple("environment", "thread", apk), requested)
+        assertEquals(0, installs)
+    }
+
+    @Test fun staleCardDisablesDownloadAndStreamingPartialPathsStayHidden() {
+        compose.setContent { TrefoilTheme { CompositionLocalProvider(LocalFileDownloadUi provides FileDownloadUi("environment", "thread")) {
+            Column {
+                DownloadFileCard(apk)
+                MessageFileCards(ConversationMessage("stream", "assistant", "Path: `/fixture/incomplete.apk`", streaming = true))
+            }
+        } } }
+        compose.onNodeWithContentDescription("Download ${apk.fileName}").assertIsNotEnabled()
+        compose.onNodeWithText("incomplete.apk").assertDoesNotExist()
+    }
+
+    @Test fun progressCanBeCancelledAndCompletedApkActionsWorkOffline() {
+        val download = androidx.compose.runtime.mutableStateOf(FileDownloadState(apk, DownloadStatus.Downloading, 12_000_000, 24_000_000))
+        var cancels = 0; var installs = 0; var shares = 0
+        compose.setContent { TrefoilTheme { Surface { CompositionLocalProvider(LocalFileDownloadUi provides FileDownloadUi(
+            "environment", "thread", downloads = mapOf(key to download.value), onCancel = { _, _, _ -> cancels++ },
+            onInstall = { assertEquals(saved, it); installs++ }, onShare = { assertEquals(saved, it); shares++ })) {
+            Box(Modifier.width(379.dp).padding(8.dp)) { DownloadFileCard(apk) }
+        } } } }
+        compose.onNode(hasProgressBarRangeInfo(androidx.compose.ui.semantics.ProgressBarRangeInfo(.5f, 0f..1f))).assertExists()
+        compose.onNodeWithContentDescription("Cancel download ${apk.fileName}").performClick()
+        assertEquals(1, cancels)
+        compose.runOnIdle { download.value = download.value.copy(status = DownloadStatus.Complete, completed = saved) }
+        assertEquals(0, installs)
+        compose.onNodeWithText("Install").assertIsEnabled().performClick()
+        compose.onNodeWithContentDescription("Share ${apk.fileName}").assertIsEnabled().performClick()
+        compose.onNodeWithContentDescription("Download fresh copy of ${apk.fileName}").assertIsNotEnabled()
+        assertEquals(1, installs); assertEquals(1, shares)
+        compose.waitForIdle()
+        val output = File("build/reports/ui/file-download-apk.png").apply { parentFile?.mkdirs() }
+        output.outputStream().use { compose.onRoot().captureToImage().asAndroidBitmap().compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    @Test fun genericCompletedFileOpensAndFailedDownloadOffersExplicitRetry() {
+        val document = RemoteFileReference(path = "/fixture/report.pdf", fileName = "report.pdf")
+        val complete = CompletedDownload(Uri.parse("content://media/external/downloads/124"), document.fileName, "application/pdf", 100)
+        var opened = false; var retries = 0
+        compose.setContent { TrefoilTheme { CompositionLocalProvider(LocalFileDownloadUi provides FileDownloadUi(
+            "environment", "thread", true, downloads = mapOf(
+                DownloadKey("environment", "thread", document.identity) to FileDownloadState(document, DownloadStatus.Complete, completed = complete),
+                key to FileDownloadState(apk, DownloadStatus.Failed)), onOpen = { opened = it == complete }, onDownload = { _, _, _ -> retries++ })) {
+            Column { DownloadFileCard(document); DownloadFileCard(apk) }
+        } } }
+        compose.onNodeWithText("Open").performClick()
+        compose.onNodeWithContentDescription("Retry download ${apk.fileName}").performClick()
+        assertTrue(opened); assertEquals(1, retries)
+        compose.onNodeWithText("Install").assertDoesNotExist()
+    }
+
+    @Test fun completedBuildCanBeExplicitlyDownloadedAgain() {
+        var downloads = 0
+        compose.setContent { TrefoilTheme { CompositionLocalProvider(LocalFileDownloadUi provides FileDownloadUi(
+            "environment", "thread", true, mapOf(key to FileDownloadState(apk, DownloadStatus.Complete, completed = saved)),
+            onDownload = { _, _, _ -> downloads++ })) { DownloadFileCard(apk) } } }
+        compose.onNodeWithContentDescription("Download fresh copy of ${apk.fileName}").assertIsEnabled().performClick()
+        assertEquals(1, downloads)
+    }
+
+    @Test fun oneOrTwoFilesRenderStandaloneCardsWithoutGroupToggle() {
+        val message = ConversationMessage("two", "assistant", "Updated `/src/One.kt` and `/src/Two.kt`.")
+        compose.setContent {
+            TrefoilTheme {
+                CompositionLocalProvider(LocalFileDownloadUi provides FileDownloadUi("environment", "thread", true)) {
+                    MessageFileCards(message)
+                }
+            }
+        }
+        compose.onNodeWithTag("file-group-toggle").assertDoesNotExist()
+        compose.onNodeWithText("One.kt").assertExists()
+        compose.onNodeWithText("Two.kt").assertExists()
+        compose.onNodeWithContentDescription("Download One.kt").assertExists()
+        compose.onNodeWithContentDescription("Download Two.kt").assertExists()
+    }
+
+    @Test fun eightSourceFilesCollapseByDefaultAndExpandProgressively() {
+        Locale.setDefault(Locale.US)
+        val enConfig = Configuration().apply { setLocale(Locale.US) }
+        val paths = (1..8).joinToString(" ") { "`/src/File$it.kt`" }
+        val message = ConversationMessage("eight", "assistant", "Edited $paths")
+        compose.setContent {
+            CompositionLocalProvider(LocalConfiguration provides enConfig) {
+                TrefoilTheme {
+                    CompositionLocalProvider(LocalFileDownloadUi provides FileDownloadUi("environment", "thread", true)) {
+                        MessageFileCards(message)
+                    }
+                }
+            }
+        }
+
+        compose.onNodeWithTag("file-group-toggle").assertExists()
+        compose.onNodeWithText("8 files").assertExists()
+        compose.onNodeWithText("File1.kt · File2.kt +6").assertExists()
+        compose.onNodeWithText("File1.kt").assertDoesNotExist()
+        compose.onNodeWithText("File8.kt").assertDoesNotExist()
+
+        compose.onNodeWithTag("file-group-toggle").performClick()
+        (1..6).forEach { compose.onNodeWithText("File$it.kt").assertExists() }
+        compose.onNodeWithText("File7.kt").assertDoesNotExist()
+        compose.onNodeWithText("File8.kt").assertDoesNotExist()
+        // Idle regular files omit redundant "File" subtitle.
+        compose.onNodeWithText("File").assertDoesNotExist()
+        compose.onNodeWithTag("file-group-show-all").assertExists()
+        compose.onNodeWithText("Show all 8 files").assertExists()
+
+        compose.onNodeWithTag("file-group-show-all").performClick()
+        (1..8).forEach { compose.onNodeWithText("File$it.kt").assertExists() }
+        compose.onNodeWithTag("file-group-show-all").assertDoesNotExist()
+    }
+
+    @Test fun priorityApkStaysStandaloneAboveCollapsedSourceGroup() {
+        Locale.setDefault(Locale.US)
+        val enConfig = Configuration().apply { setLocale(Locale.US) }
+        val prose = (1..5).joinToString(" ") { "`/src/Module$it.kt`" }
+        val message = ConversationMessage("mixed", "assistant", "Build `/build/app-release.apk` from $prose")
+        compose.setContent {
+            CompositionLocalProvider(LocalConfiguration provides enConfig) {
+                TrefoilTheme {
+                    CompositionLocalProvider(LocalFileDownloadUi provides FileDownloadUi("environment", "thread", true)) {
+                        MessageFileCards(message)
+                    }
+                }
+            }
+        }
+
+        // APK stays outside as a full DownloadFileCard.
+        compose.onNodeWithText("app-release.apk").assertExists()
+        compose.onNodeWithText("Android package").assertExists()
+        compose.onNodeWithContentDescription("Download app-release.apk").assertExists()
+
+        // Remaining 5 .kt files are collapsed into one group card.
+        compose.onNodeWithTag("file-group-toggle").assertExists()
+        compose.onNodeWithText("5 files").assertExists()
+        compose.onNodeWithText("Module1.kt").assertDoesNotExist()
+
+        compose.onNodeWithTag("file-group-toggle").performClick()
+        (1..5).forEach { compose.onNodeWithText("Module$it.kt").assertExists() }
+        compose.onNodeWithTag("file-group-show-all").assertDoesNotExist()
+    }
+
+    @Test fun threePriorityDeliverablesCollapseIntoGroupCard() {
+        Locale.setDefault(Locale.US)
+        val enConfig = Configuration().apply { setLocale(Locale.US) }
+        val message = ConversationMessage(
+            "apks",
+            "assistant",
+            "Builds: `/build/a.apk` `/build/b.apk` `/build/c.apk`",
+        )
+        compose.setContent {
+            CompositionLocalProvider(LocalConfiguration provides enConfig) {
+                TrefoilTheme {
+                    CompositionLocalProvider(LocalFileDownloadUi provides FileDownloadUi("environment", "thread", true)) {
+                        MessageFileCards(message)
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("file-group-toggle").assertExists()
+        compose.onNodeWithText("3 files").assertExists()
+        compose.onNodeWithText("Android package").assertDoesNotExist()
+    }
+
+    @Test fun compactGroupRowsSupportDownloadCancelAndCompletedActions() {
+        Locale.setDefault(Locale.US)
+        val enConfig = Configuration().apply { setLocale(Locale.US) }
+        val f1 = RemoteFileReference(path = "/src/A.kt", fileName = "A.kt")
+        val f2 = RemoteFileReference(path = "/src/B.kt", fileName = "B.kt")
+        val f3 = RemoteFileReference(path = "/src/C.kt", fileName = "C.kt")
+        val completedB = CompletedDownload(Uri.parse("content://media/external/downloads/200"), "B.kt", "text/plain", 2048)
+        val downloads = mapOf(
+            DownloadKey("environment", "thread", f1.identity) to FileDownloadState(f1, DownloadStatus.Downloading, 512, 1024),
+            DownloadKey("environment", "thread", f2.identity) to FileDownloadState(f2, DownloadStatus.Complete, completed = completedB),
+        )
+        var cancelled: RemoteFileReference? = null
+        var downloaded: RemoteFileReference? = null
+        var opened: CompletedDownload? = null
+        var shared: CompletedDownload? = null
+        compose.setContent {
+            CompositionLocalProvider(LocalConfiguration provides enConfig) {
+                TrefoilTheme {
+                    CompositionLocalProvider(
+                        LocalFileDownloadUi provides FileDownloadUi(
+                            environmentId = "environment",
+                            threadId = "thread",
+                            canDownload = true,
+                            downloads = downloads,
+                            onDownload = { _, _, r -> downloaded = r },
+                            onCancel = { _, _, r -> cancelled = r },
+                            onOpen = { opened = it },
+                            onShare = { shared = it },
+                        ),
+                    ) {
+                        CompactFileGroupCard(listOf(f1, f2, f3))
+                    }
+                }
+            }
+        }
+
+        compose.onNodeWithText("3 files · 1 downloading · 1 saved").assertExists()
+        compose.onNodeWithTag("file-group-toggle").performClick()
+
+        compose.onNodeWithContentDescription("Cancel download A.kt").performClick()
+        assertEquals(f1, cancelled)
+
+        compose.onNodeWithContentDescription("Share B.kt").performClick()
+        assertEquals(completedB, shared)
+        compose.onNodeWithContentDescription("Open B.kt").performClick()
+        assertEquals(completedB, opened)
+
+        compose.onNodeWithContentDescription("Download C.kt").performClick()
+        assertEquals(f3, downloaded)
+    }
+
+    @Test fun chineseLocaleRendersLocalizedGroupSummaryAndShowAllButton() {
+        Locale.setDefault(Locale.SIMPLIFIED_CHINESE)
+        val zhConfig = Configuration().apply { setLocale(Locale.SIMPLIFIED_CHINESE) }
+        val paths = (1..8).joinToString(" ") { "`/src/File$it.kt`" }
+        val message = ConversationMessage("zh-eight", "assistant", "修改了 $paths")
+        compose.setContent {
+            CompositionLocalProvider(LocalConfiguration provides zhConfig) {
+                TrefoilTheme {
+                    CompositionLocalProvider(LocalFileDownloadUi provides FileDownloadUi("environment", "thread", true)) {
+                        MessageFileCards(message)
+                    }
+                }
+            }
+        }
+
+        compose.onNodeWithText("8 个文件").assertExists()
+        compose.onNodeWithTag("file-group-toggle").performClick()
+        compose.onNodeWithText("显示全部 8 个文件").assertExists()
+    }
+
+    @Test fun trayShowsHeroTilesAndGroupAndSaveAllSkipsSavedFiles() {
+        Locale.setDefault(Locale.US)
+        val enConfig = Configuration().apply { setLocale(Locale.US) }
+        val message = ConversationMessage(
+            "tray",
+            "assistant",
+            "Built `/build/app.apk`, `/build/win.msi` and `/build/win.zip` from `/src/A.kt` `/src/B.kt`",
+        )
+        val builtApk = RemoteFileReference(path = "/build/app.apk", fileName = "app.apk")
+        val savedApk = CompletedDownload(Uri.parse("content://media/external/downloads/300"), "app.apk", DownloadFileActions.APK_MIME, 1024)
+        val requested = mutableListOf<String>()
+        compose.setContent {
+            CompositionLocalProvider(LocalConfiguration provides enConfig) {
+                TrefoilTheme {
+                    CompositionLocalProvider(LocalFileDownloadUi provides FileDownloadUi(
+                        "environment", "thread", true,
+                        downloads = mapOf(DownloadKey("environment", "thread", builtApk.identity) to FileDownloadState(builtApk, DownloadStatus.Complete, completed = savedApk)),
+                        onDownload = { _, _, r -> requested += r.fileName },
+                    )) { MessageFileCards(message) }
+                }
+            }
+        }
+        compose.onNodeWithTag("file-tray").assertExists()
+        compose.onNodeWithText("Deliverables").assertExists()
+        compose.onNodeWithText("3 packages · 2 files").assertExists()
+        compose.onNodeWithTag("file-hero-card").assertExists()
+        compose.onNodeWithText("Install").assertExists()
+        compose.onAllNodesWithTag("file-tile").assertCountEquals(2)
+        compose.onNodeWithText("2 files").assertExists()
+        compose.onNodeWithTag("file-tray-save-all").performClick()
+        assertEquals(listOf("win.msi", "win.zip", "A.kt", "B.kt"), requested)
+    }
+
+    @Test fun threadSheetFiltersByKindAndMarksOlderBuildsSuperseded() {
+        Locale.setDefault(Locale.US)
+        val enConfig = Configuration().apply { setLocale(Locale.US) }
+        val groups = ThreadArtifactIndex().collect(listOf(
+            ConversationMessage("a1", "assistant", "Built `/build/app-36-release.apk`"),
+            ConversationMessage("a2", "assistant", "Built `/build/app-37-release.apk` with `/build/NOTES.md`"),
+        ))
+        compose.setContent {
+            CompositionLocalProvider(LocalConfiguration provides enConfig) {
+                TrefoilTheme {
+                    CompositionLocalProvider(LocalFileDownloadUi provides FileDownloadUi("environment", "thread", true)) {
+                        ThreadArtifactsSheet(groups, onDismiss = {})
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("Thread deliverables").assertExists()
+        compose.onNodeWithText("Latest").assertExists()
+        compose.onNodeWithText("app-37-release.apk").assertExists()
+        compose.onNodeWithText("Superseded").assertExists()
+        compose.onNodeWithText("NOTES.md").assertExists()
+        compose.onNodeWithText("Packages 2").performClick()
+        compose.onNodeWithText("NOTES.md").assertDoesNotExist()
+        compose.onNodeWithText("app-36-release.apk").assertExists()
+    }
+}

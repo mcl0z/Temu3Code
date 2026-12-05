@@ -1,0 +1,156 @@
+package com.tajchert.trefoil.ui.settings
+
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.staticCompositionLocalOf
+import java.util.Locale
+
+enum class AppThemeMode(val wire: String) {
+    System("system"),
+    Dark("dark"),
+    Light("light");
+
+    companion object {
+        fun fromWire(value: String?): AppThemeMode =
+            entries.firstOrNull { it.wire == value } ?: System
+    }
+}
+
+enum class AppLanguageMode(val wire: String) {
+    System("system"),
+    Chinese("zh"),
+    English("en");
+
+    companion object {
+        fun fromWire(value: String?): AppLanguageMode =
+            entries.firstOrNull { it.wire == value } ?: System
+    }
+}
+
+enum class AppUiFont(val wire: String) {
+    Inter("inter"),
+    SystemSans("system"),
+    Serif("serif"),
+    Monospace("mono"),
+    ComicSans("comic_sans"),
+    ComicSansBold("comic_sans_bold"),
+    Huninn("huninn");
+
+    companion object {
+        fun fromWire(value: String?): AppUiFont =
+            entries.firstOrNull { it.wire == value } ?: Inter
+    }
+}
+
+enum class AppCodeFont(val wire: String) {
+    JetBrainsMono("jetbrains"),
+    SystemMono("system"),
+    ComicSans("comic_sans"),
+    ComicSansBold("comic_sans_bold"),
+    Huninn("huninn");
+
+    companion object {
+        fun fromWire(value: String?): AppCodeFont =
+            entries.firstOrNull { it.wire == value } ?: JetBrainsMono
+    }
+}
+
+enum class ChatWidthMode(val wire: String) {
+    Comfortable("comfortable"),
+    Wide("wide"),
+    Full("full");
+
+    companion object {
+        fun fromWire(value: String?): ChatWidthMode =
+            entries.firstOrNull { it.wire == value } ?: Comfortable
+    }
+}
+
+enum class TimestampFormatMode(val wire: String) {
+    System("system"),
+    H24("24h"),
+    H12("12h");
+
+    companion object {
+        fun fromWire(value: String?): TimestampFormatMode =
+            entries.firstOrNull { it.wire == value } ?: System
+    }
+}
+
+enum class SideThreadOpenMode(val wire: String) {
+    Auto("auto"),
+    Panel("panel"),
+    Main("main");
+
+    companion object {
+        fun fromWire(value: String?): SideThreadOpenMode =
+            entries.firstOrNull { it.wire == value } ?: Auto
+    }
+}
+
+internal const val MIN_UI_FONT_SCALE = 0.85f
+internal const val MAX_UI_FONT_SCALE = 1.30f
+internal const val MIN_CODE_FONT_SIZE_SP = 10
+internal const val MAX_CODE_FONT_SIZE_SP = 18
+
+@Immutable
+data class ClientAppearanceSettings(
+    val themeMode: AppThemeMode = AppThemeMode.System,
+    val language: AppLanguageMode = AppLanguageMode.System,
+    val uiFont: AppUiFont = AppUiFont.Inter,
+    val codeFont: AppCodeFont = AppCodeFont.JetBrainsMono,
+    val fontScale: Float = 1.0f,
+    val codeFontSizeSp: Int = 13,
+    val chatWidth: ChatWidthMode = ChatWidthMode.Comfortable,
+    val timestampFormat: TimestampFormatMode = TimestampFormatMode.System,
+    val sideThreadOpenMode: SideThreadOpenMode = SideThreadOpenMode.Auto,
+    val todoBarTucked: Boolean = false,
+) {
+    fun toWireMap(): Map<String, String> = mapOf(
+        KEY_THEME_MODE to themeMode.wire,
+        KEY_LANGUAGE to language.wire,
+        KEY_UI_FONT to uiFont.wire,
+        KEY_CODE_FONT to codeFont.wire,
+        KEY_FONT_SCALE to String.format(Locale.ROOT, "%.2f", fontScale.coerceIn(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)),
+        KEY_CODE_FONT_SIZE_SP to codeFontSizeSp.coerceIn(MIN_CODE_FONT_SIZE_SP, MAX_CODE_FONT_SIZE_SP).toString(),
+        KEY_CHAT_WIDTH to chatWidth.wire,
+        KEY_TIMESTAMP_FORMAT to timestampFormat.wire,
+        KEY_SIDE_THREAD_OPEN_MODE to sideThreadOpenMode.wire,
+        KEY_TODO_BAR_TUCKED to todoBarTucked.toString(),
+    )
+
+    companion object {
+        private const val KEY_THEME_MODE = "themeMode"
+        private const val KEY_LANGUAGE = "language"
+        private const val KEY_UI_FONT = "uiFont"
+        private const val KEY_CODE_FONT = "codeFont"
+        private const val KEY_FONT_SCALE = "fontScale"
+        private const val KEY_CODE_FONT_SIZE_SP = "codeFontSizeSp"
+        private const val KEY_CHAT_WIDTH = "chatWidth"
+        private const val KEY_TIMESTAMP_FORMAT = "timestampFormat"
+        private const val KEY_SIDE_THREAD_OPEN_MODE = "sideThreadOpenMode"
+        private const val KEY_TODO_BAR_TUCKED = "todoBarTucked"
+
+        fun fromWireMap(map: Map<String, String>): ClientAppearanceSettings {
+            val defaults = ClientAppearanceSettings()
+            return ClientAppearanceSettings(
+                themeMode = AppThemeMode.fromWire(map[KEY_THEME_MODE]),
+                language = AppLanguageMode.fromWire(map[KEY_LANGUAGE]),
+                uiFont = AppUiFont.fromWire(map[KEY_UI_FONT]),
+                codeFont = AppCodeFont.fromWire(map[KEY_CODE_FONT]),
+                fontScale = map[KEY_FONT_SCALE]?.toFloatOrNull()
+                    ?.takeIf { it.isFinite() }
+                    ?.coerceIn(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
+                    ?: defaults.fontScale,
+                codeFontSizeSp = map[KEY_CODE_FONT_SIZE_SP]?.toIntOrNull()
+                    ?.coerceIn(MIN_CODE_FONT_SIZE_SP, MAX_CODE_FONT_SIZE_SP)
+                    ?: defaults.codeFontSizeSp,
+                chatWidth = ChatWidthMode.fromWire(map[KEY_CHAT_WIDTH]),
+                timestampFormat = TimestampFormatMode.fromWire(map[KEY_TIMESTAMP_FORMAT]),
+                sideThreadOpenMode = SideThreadOpenMode.fromWire(map[KEY_SIDE_THREAD_OPEN_MODE]),
+                todoBarTucked = map[KEY_TODO_BAR_TUCKED]?.toBooleanStrictOrNull() ?: defaults.todoBarTucked,
+            )
+        }
+    }
+}
+
+val LocalClientAppearance = staticCompositionLocalOf { ClientAppearanceSettings() }

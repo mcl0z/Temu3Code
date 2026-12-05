@@ -1,0 +1,2022 @@
+package com.tajchert.trefoil.ui.settings
+
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.tajchert.trefoil.core.model.ClientState
+import com.tajchert.trefoil.core.model.ConnectionStatus
+import com.tajchert.trefoil.core.model.ModelKey
+import com.tajchert.trefoil.core.model.ModelOption
+import com.tajchert.trefoil.core.model.ProviderInstance
+import com.tajchert.trefoil.core.model.RouteKind
+import com.tajchert.trefoil.core.model.RuntimeMode
+import com.tajchert.trefoil.ui.ProviderMark
+import com.tajchert.trefoil.ui.SectionLabel
+import com.tajchert.trefoil.ui.StatusDot
+import com.tajchert.trefoil.ui.Tf
+import com.tajchert.trefoil.ui.TfIcons
+import com.tajchert.trefoil.ui.TrefoilMark
+import com.tajchert.trefoil.ui.TrefoilType
+import com.tajchert.trefoil.ui.WorkingSpinner
+import com.tajchert.trefoil.ui.adaptive.TfIconButton
+import com.tajchert.trefoil.ui.adaptive.focusRing
+import com.tajchert.trefoil.ui.adaptive.handPointer
+import com.tajchert.trefoil.ui.adaptive.maxContentWidth
+import com.tajchert.trefoil.ui.platform.PlatformBackHandler
+import com.tajchert.trefoil.ui.platform.parsePlatformHexColor
+import com.tajchert.trefoil.ui.providerDisplayName
+import com.tajchert.trefoil.ui.resolveCodeFontFamily
+import com.tajchert.trefoil.ui.resolveUiFontFamily
+import com.tajchert.trefoil.ui.tr
+import java.util.Locale
+import kotlin.math.roundToInt
+
+data class SettingsActions(
+    val onUpdateAppearance: (ClientAppearanceSettings) -> Unit = {},
+    val onResetAppearance: () -> Unit = {},
+    val keepConnected: Boolean = false,
+    val onKeepConnectedChange: (Boolean) -> Unit = {},
+    val agentNotifications: Boolean = true,
+    val onAgentNotificationsChange: (Boolean) -> Unit = {},
+    val hideTestFiles: Boolean = false,
+    val onHideTestFilesChange: (Boolean) -> Unit = {},
+    val isDesktop: Boolean = false,
+    val onRefreshProviders: () -> Unit = {},
+    val onUpdateProvider: (driver: String, instanceId: String?, targetVersion: String?) -> Unit = { _, _, _ -> },
+    val onUpdateAllProviders: () -> Unit = {},
+    val onUpdateProviderInstance: (instanceId: String, displayName: String?, accentColor: String?, enabled: Boolean?) -> Unit = { _, _, _, _ -> },
+    val onToggleModelFavorite: (ModelKey, Boolean) -> Unit = { _, _ -> },
+    val onToggleModelHidden: (ModelKey, Boolean) -> Unit = { _, _ -> },
+    val onUpdateServerSettings: (Map<String, Any?>) -> Unit = {},
+    val onSetDefaultRuntimeMode: (RuntimeMode) -> Unit = {},
+    val onRunStorageCleanup: () -> Unit = {},
+    val providerActionBusy: Set<String> = emptySet(),
+    val settingsNotice: String? = null,
+    val appVersionLabel: String = "v0.28.0-custom.18",
+)
+
+private enum class SettingsSection {
+    General,
+    Appearance,
+    Providers,
+    Server,
+    About,
+}
+
+@Composable
+private fun SettingsSection.title(): String = when (this) {
+    SettingsSection.General -> tr("General", "通用")
+    SettingsSection.Appearance -> tr("Appearance", "外观与排版")
+    SettingsSection.Providers -> tr("Providers & models", "供应商与模型")
+    SettingsSection.Server -> tr("Threads & server", "对话与服务端")
+    SettingsSection.About -> tr("Maintenance & about", "维护与关于")
+}
+
+@Composable
+private fun SettingsSection.subtitle(): String = when (this) {
+    SettingsSection.General -> tr("Language, timestamps, notifications & diff defaults", "语言、时间格式、通知与变更默认项")
+    SettingsSection.Appearance -> tr("Theme, fonts, scale, reading width & side threads", "主题、字体、缩放、阅读宽度与子线程")
+    SettingsSection.Providers -> tr("Runtime status, upgrades, aliases & model visibility", "运行状态、升级、别名与模型显示")
+    SettingsSection.Server -> tr("Default runtime mode, suggestions & server policies", "默认权限、提示词建议与服务端策略")
+    SettingsSection.About -> tr("Storage cleanup, connection diagnostics & version", "存储清理、连接诊断与版本信息")
+}
+
+private fun SettingsSection.icon(): ImageVector = when (this) {
+    SettingsSection.General -> Icons.Default.Tune
+    SettingsSection.Appearance -> Icons.Default.Palette
+    SettingsSection.Providers -> TfIcons.Sparkle
+    SettingsSection.Server -> TfIcons.Server
+    SettingsSection.About -> Icons.Default.Info
+}
+
+@Composable
+private fun SettingsSection.matches(query: String, state: ClientState): Boolean {
+    if (query.isBlank()) return true
+    val q = query.trim().lowercase(Locale.ROOT)
+    val keywords = when (this) {
+        SettingsSection.General -> listOf(
+            title(), subtitle(),
+            "language", "语言", "简体中文", "english",
+            "timestamp", "时间格式", "24h", "12h",
+            "keep alive", "保活", "notification", "通知",
+            "test files", "测试文件", "diff", "reset", "恢复默认",
+        )
+        SettingsSection.Appearance -> listOf(
+            title(), subtitle(),
+            "theme", "主题", "dark", "light", "深色", "浅色",
+            "font", "字体", "inter", "serif", "monospace", "jetbrains",
+            "scale", "字号", "缩放", "chat width", "阅读宽度",
+            "side thread", "子线程", "分屏",
+        )
+        SettingsSection.Providers -> listOf(
+            title(), subtitle(),
+            "provider", "供应商", "model", "模型", "upgrade", "更新",
+            "favorite", "收藏", "hide", "隐藏", "accent", "强调色",
+        ) + state.providers.flatMap { listOfNotNull(it.driver, it.instanceId, it.displayName) } +
+            state.models.flatMap { listOf(it.label, it.model) }
+        SettingsSection.Server -> listOf(
+            title(), subtitle(),
+            "runtime", "权限", "supervised", "auto", "full access",
+            "prompt suggestion", "提示词建议", "provider update", "自动检查",
+            "continue sessions", "继续会话", "usage limit", "限额",
+            "preview tunnel", "预览隧道",
+        )
+        SettingsSection.About -> listOf(
+            title(), subtitle(),
+            "cleanup", "清理", "storage", "存储", "about", "关于",
+            "version", "版本", "route", "路由",
+        )
+    }
+    return keywords.any { q in it.lowercase(Locale.ROOT) }
+}
+
+@Composable
+internal fun SettingsScreen(
+    state: ClientState,
+    appearance: ClientAppearanceSettings,
+    actions: SettingsActions,
+    onBack: () -> Unit,
+    showBack: Boolean = true,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    var selectedSection by rememberSaveable { mutableStateOf(SettingsSection.General) }
+    var mobileOpenSection by rememberSaveable { mutableStateOf<SettingsSection?>(null) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var showResetDialog by remember { mutableStateOf(false) }
+
+    BoxWithConstraints(modifier.fillMaxSize().background(c.bg).statusBarsPadding()) {
+        val wide = maxWidth >= 720.dp
+        val matchingSections = SettingsSection.entries.filter { it.matches(searchQuery, state) }
+        val activeWideSection = if (selectedSection in matchingSections) {
+            selectedSection
+        } else {
+            matchingSections.firstOrNull() ?: selectedSection
+        }
+
+        PlatformBackHandler(enabled = (!wide && mobileOpenSection != null) || showBack) {
+            if (!wide && mobileOpenSection != null) {
+                mobileOpenSection = null
+            } else {
+                onBack()
+            }
+        }
+
+        if (wide) {
+            Row(Modifier.fillMaxSize()) {
+                SettingsSidebar(
+                    sections = matchingSections,
+                    selected = activeWideSection,
+                    searchQuery = searchQuery,
+                    onSearchChange = { searchQuery = it },
+                    onSelect = { selectedSection = it },
+                    onBack = if (showBack) onBack else null,
+                    modifier = Modifier.width(220.dp).fillMaxHeight(),
+                )
+                Box(Modifier.width(1.dp).fillMaxHeight().background(c.line))
+                SettingsDetailPane(
+                    section = activeWideSection,
+                    state = state,
+                    appearance = appearance,
+                    actions = actions,
+                    searchQuery = searchQuery,
+                    onRequestReset = { showResetDialog = true },
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                )
+            }
+        } else {
+            AnimatedContent(
+                targetState = mobileOpenSection,
+                transitionSpec = { fadeIn() togetherWith fadeOut() },
+                label = "settings_mobile_nav",
+            ) { opened ->
+                if (opened == null) {
+                    SettingsMobileMenu(
+                        sections = matchingSections,
+                        searchQuery = searchQuery,
+                        onSearchChange = { searchQuery = it },
+                        onOpenSection = { mobileOpenSection = it },
+                        onBack = if (showBack) onBack else null,
+                        settingsNotice = actions.settingsNotice,
+                        state = state,
+                    )
+                } else {
+                    Column(Modifier.fillMaxSize()) {
+                        SettingsTopBar(
+                            title = opened.title(),
+                            subtitle = state.environment?.name,
+                            onBack = { mobileOpenSection = null },
+                        )
+                        HorizontalDivider(color = c.line)
+                        SettingsDetailPane(
+                            section = opened,
+                            state = state,
+                            appearance = appearance,
+                            actions = actions,
+                            searchQuery = searchQuery,
+                            showHeader = false,
+                            onRequestReset = { showResetDialog = true },
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showResetDialog) {
+        AlertDialog(
+            onDismissRequest = { showResetDialog = false },
+            containerColor = c.sheet,
+            titleContentColor = c.text,
+            textContentColor = c.muted,
+            title = { Text(tr("Reset appearance settings?", "恢复默认外观设置？")) },
+            text = {
+                Text(
+                    tr(
+                        "Restore theme, language, fonts, font sizes, chat width and side-thread behavior to their defaults.",
+                        "将主题、语言、字体、字号、阅读宽度及子线程打开方式恢复为默认配置。",
+                    ),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showResetDialog = false
+                    actions.onResetAppearance()
+                }) {
+                    Text(tr("Reset", "恢复默认"), color = c.red)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetDialog = false }) {
+                    Text(tr("Cancel", "取消"), color = c.text)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun SettingsTopBar(
+    title: String,
+    subtitle: String? = null,
+    onBack: (() -> Unit)? = null,
+) {
+    val c = Tf.colors
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = if (onBack != null) 4.dp else 16.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (onBack != null) {
+            TfIconButton(TfIcons.Back, tr("Back", "返回"), onBack, iconSize = 22.dp, tint = c.text)
+        }
+        Column(Modifier.weight(1f).padding(start = if (onBack != null) 4.dp else 0.dp)) {
+            Text(title, Modifier.semantics { heading() }, style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (!subtitle.isNullOrBlank()) {
+                Text(subtitle, style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsSidebar(
+    sections: List<SettingsSection>,
+    selected: SettingsSection,
+    searchQuery: String,
+    onSearchChange: (String) -> Unit,
+    onSelect: (SettingsSection) -> Unit,
+    onBack: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    Column(modifier.background(c.rail).padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (onBack != null) {
+                TfIconButton(TfIcons.Back, tr("Back", "返回"), onBack, Modifier.size(36.dp), iconSize = 20.dp, tint = c.text)
+            }
+            Text(
+                tr("Settings", "设置"),
+                Modifier.semantics { heading() },
+                style = MaterialTheme.typography.titleMedium,
+                color = c.text,
+            )
+        }
+        SettingsSearchField(searchQuery, onSearchChange)
+        if (sections.isEmpty()) {
+            Text(
+                tr("No matching sections", "无匹配设置项"),
+                style = TrefoilType.meta,
+                color = c.muted,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp),
+            )
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                sections.forEach { section ->
+                    val isSelected = section == selected
+                    Surface(
+                        onClick = { onSelect(section) },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isSelected) c.s2 else Color.Transparent,
+                        contentColor = if (isSelected) c.text else c.muted,
+                        modifier = Modifier.fillMaxWidth().focusRing(RoundedCornerShape(10.dp)).handPointer()
+                            .semantics { this.selected = isSelected; role = Role.Tab },
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                section.icon(),
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                                tint = if (isSelected) c.accent else c.muted,
+                            )
+                            Text(
+                                section.title(),
+                                style = TrefoilType.meta.copy(
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                    fontSize = 13.5.sp,
+                                ),
+                                color = if (isSelected) c.text else c.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsMobileMenu(
+    sections: List<SettingsSection>,
+    searchQuery: String,
+    onSearchChange: (String) -> Unit,
+    onOpenSection: (SettingsSection) -> Unit,
+    onBack: (() -> Unit)?,
+    settingsNotice: String?,
+    state: ClientState,
+) {
+    val c = Tf.colors
+    Column(Modifier.fillMaxSize()) {
+        SettingsTopBar(
+            title = tr("Settings", "设置"),
+            subtitle = state.environment?.name,
+            onBack = onBack,
+        )
+        HorizontalDivider(color = c.line)
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (!settingsNotice.isNullOrBlank()) {
+                item { SettingsNoticeBanner(settingsNotice) }
+            }
+            item {
+                SettingsSearchField(searchQuery, onSearchChange)
+            }
+            if (sections.isEmpty()) {
+                item {
+                    SettingsCard {
+                        Text(
+                            tr("No settings matched your search.", "未找到匹配的设置分组。"),
+                            style = TrefoilType.preview,
+                            color = c.muted,
+                        )
+                    }
+                }
+            } else {
+                sections.forEach { section ->
+                    item(key = section.name) {
+                        Surface(
+                            onClick = { onOpenSection(section) },
+                            shape = RoundedCornerShape(14.dp),
+                            color = c.s1,
+                            border = BorderStroke(1.dp, c.line),
+                            modifier = Modifier.fillMaxWidth().focusRing(RoundedCornerShape(14.dp)).handPointer(),
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            ) {
+                                Box(
+                                    Modifier.size(36.dp).background(c.s2, RoundedCornerShape(10.dp)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(section.icon(), null, Modifier.size(18.dp), tint = c.accent)
+                                }
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(section.title(), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
+                                    Text(section.subtitle(), style = TrefoilType.meta, color = c.muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                                Icon(TfIcons.ChevronRight, null, Modifier.size(18.dp), tint = c.muted)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsSearchField(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = c.s1,
+        border = BorderStroke(1.dp, c.line),
+        modifier = modifier.fillMaxWidth().height(38.dp),
+    ) {
+        Row(
+            Modifier.fillMaxSize().padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(TfIcons.Search, null, Modifier.size(16.dp), tint = c.muted)
+            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                if (query.isEmpty()) {
+                    Text(
+                        tr("Search settings…", "搜索设置…"),
+                        style = TrefoilType.meta,
+                        color = c.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                BasicTextField(
+                    value = query,
+                    onValueChange = onQueryChange,
+                    singleLine = true,
+                    textStyle = TrefoilType.meta.copy(color = c.text),
+                    cursorBrush = SolidColor(c.accent),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            if (query.isNotEmpty()) {
+                TfIconButton(
+                    TfIcons.Close,
+                    tr("Clear search", "清除搜索"),
+                    { onQueryChange("") },
+                    Modifier.size(24.dp),
+                    iconSize = 14.dp,
+                    tint = c.muted,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsDetailPane(
+    section: SettingsSection,
+    state: ClientState,
+    appearance: ClientAppearanceSettings,
+    actions: SettingsActions,
+    searchQuery: String,
+    showHeader: Boolean = true,
+    onRequestReset: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    LazyColumn(
+        modifier = modifier.background(c.bg),
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp),
+    ) {
+        item {
+            Column(
+                Modifier.maxContentWidth(680.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                if (showHeader) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            section.title(),
+                            Modifier.semantics { heading() },
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = c.text,
+                        )
+                        Text(section.subtitle(), style = TrefoilType.preview, color = c.muted)
+                    }
+                    HorizontalDivider(color = c.line)
+                }
+                if (!actions.settingsNotice.isNullOrBlank()) {
+                    SettingsNoticeBanner(actions.settingsNotice)
+                }
+                when (section) {
+                    SettingsSection.General -> GeneralSettingsSection(appearance, actions, onRequestReset)
+                    SettingsSection.Appearance -> AppearanceSettingsSection(appearance, actions)
+                    SettingsSection.Providers -> ProvidersSettingsSection(state, actions, searchQuery)
+                    SettingsSection.Server -> ServerSettingsSection(state, actions)
+                    SettingsSection.About -> AboutSettingsSection(state, actions)
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsNoticeBanner(message: String) {
+    val c = Tf.colors
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = c.accentSoft,
+        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            StatusDot(c.accent, size = 8.dp)
+            Text(message, style = TrefoilType.meta, color = c.text)
+        }
+    }
+}
+
+@Composable
+private fun SettingsCard(
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val c = Tf.colors
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = c.s1,
+        border = BorderStroke(1.dp, c.line),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Column(
+            Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            content = content,
+        )
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(
+    title: String,
+    subtitle: String? = null,
+    checked: Boolean,
+    enabled: Boolean = true,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val c = Tf.colors
+    Row(
+        Modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled) { onCheckedChange(!checked) }
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                title,
+                style = TrefoilType.rowTitle.copy(fontSize = 15.sp),
+                color = if (enabled) c.text else c.muted,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(subtitle, style = TrefoilType.meta, color = c.muted)
+            }
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            enabled = enabled,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = c.onAccent,
+                checkedTrackColor = c.accent,
+                uncheckedThumbColor = c.muted,
+                uncheckedTrackColor = c.s2,
+                uncheckedBorderColor = c.line,
+            ),
+        )
+    }
+}
+
+@Composable
+private fun <T> SettingsSegmentedSelector(
+    options: List<Pair<T, String>>,
+    selected: T,
+    onSelect: (T) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = c.s2,
+        border = BorderStroke(1.dp, c.line),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            options.forEach { (value, label) ->
+                val isSelected = value == selected
+                Surface(
+                    onClick = { onSelect(value) },
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (isSelected) c.s1 else Color.Transparent,
+                    border = if (isSelected) BorderStroke(1.dp, c.line) else null,
+                    modifier = Modifier.weight(1f).focusRing(RoundedCornerShape(8.dp)).handPointer(),
+                ) {
+                    Box(
+                        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            label,
+                            style = TrefoilType.meta.copy(
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            ),
+                            color = if (isSelected) c.text else c.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GeneralSettingsSection(
+    appearance: ClientAppearanceSettings,
+    actions: SettingsActions,
+    onRequestReset: () -> Unit,
+) {
+    val c = Tf.colors
+    SectionLabel(tr("Language & regional", "语言与时间"))
+    SettingsCard {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(tr("Interface language", "界面语言"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
+            Text(
+                tr("Changes apply immediately without restarting.", "切换后全应用界面立即生效，无需重启。"),
+                style = TrefoilType.meta,
+                color = c.muted,
+            )
+            SettingsSegmentedSelector(
+                options = listOf(
+                    AppLanguageMode.System to tr("System", "跟随系统"),
+                    AppLanguageMode.Chinese to "简体中文",
+                    AppLanguageMode.English to "English",
+                ),
+                selected = appearance.language,
+                onSelect = { actions.onUpdateAppearance(appearance.copy(language = it)) },
+            )
+        }
+        HorizontalDivider(color = c.line)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(tr("Timestamp format", "时间显示格式"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
+            SettingsSegmentedSelector(
+                options = listOf(
+                    TimestampFormatMode.System to tr("System", "跟随系统"),
+                    TimestampFormatMode.H24 to tr("24-hour", "24小时"),
+                    TimestampFormatMode.H12 to tr("12-hour", "12小时"),
+                ),
+                selected = appearance.timestampFormat,
+                onSelect = { actions.onUpdateAppearance(appearance.copy(timestampFormat = it)) },
+            )
+        }
+    }
+
+    if (!actions.isDesktop) {
+        SectionLabel(tr("Background & alerts", "后台与通知"))
+        SettingsCard {
+            SettingsSwitchRow(
+                title = tr("Keep connected in background", "后台保持连接"),
+                subtitle = tr("Maintain live streams while the app is minimized.", "切到后台时维持服务连接与实时流。"),
+                checked = actions.keepConnected,
+                onCheckedChange = actions.onKeepConnectedChange,
+            )
+            HorizontalDivider(color = c.line)
+            SettingsSwitchRow(
+                title = tr("Agent notifications", "代理状态通知"),
+                subtitle = tr("Notify when a turn needs approval or finishes.", "当任务需要确认或执行完成时推送提醒。"),
+                checked = actions.agentNotifications,
+                onCheckedChange = actions.onAgentNotificationsChange,
+            )
+        }
+    }
+
+    SectionLabel(tr("Workspace & defaults", "工作区与默认项"))
+    SettingsCard {
+        SettingsSwitchRow(
+            title = tr("Hide test files in diffs", "在变更中隐藏测试文件"),
+            subtitle = tr("Collapse test files by default in turn diff views.", "默认在轮次变更列表中过滤测试文件。"),
+            checked = actions.hideTestFiles,
+            onCheckedChange = actions.onHideTestFilesChange,
+        )
+        HorizontalDivider(color = c.line)
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(tr("Reset local preferences", "恢复默认设置"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
+                Text(
+                    tr("Restore theme, fonts, scale and layout defaults.", "将外观、字体、字号和布局恢复到默认配置。"),
+                    style = TrefoilType.meta,
+                    color = c.muted,
+                )
+            }
+            OutlinedButton(
+                onClick = onRequestReset,
+                border = BorderStroke(1.dp, c.red.copy(alpha = 0.5f)),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = c.red),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text(tr("Restore defaults", "恢复默认设置"))
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppearanceSettingsSection(
+    appearance: ClientAppearanceSettings,
+    actions: SettingsActions,
+) {
+    val c = Tf.colors
+    SectionLabel(tr("Theme & fonts", "主题与字体"))
+    SettingsCard {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(tr("Color theme", "主题模式"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
+            SettingsSegmentedSelector(
+                options = listOf(
+                    AppThemeMode.System to tr("System", "跟随系统"),
+                    AppThemeMode.Dark to tr("Dark", "深色"),
+                    AppThemeMode.Light to tr("Light", "浅色"),
+                ),
+                selected = appearance.themeMode,
+                onSelect = { actions.onUpdateAppearance(appearance.copy(themeMode = it)) },
+            )
+        }
+        HorizontalDivider(color = c.line)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(tr("UI font family", "界面字体"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
+            val uiFonts = listOf(
+                AppUiFont.Inter to tr("Inter", "Inter"),
+                AppUiFont.SystemSans to tr("System Sans", "系统无衬线"),
+                AppUiFont.Serif to tr("Serif", "衬线体"),
+                AppUiFont.Monospace to tr("Monospace", "等宽"),
+                AppUiFont.ComicSans to "Comic Sans",
+                AppUiFont.ComicSansBold to tr("Comic Sans Bold", "Comic Sans 粗体"),
+                AppUiFont.Huninn to tr("Huninn (Rounded)", "粉圆体"),
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                uiFonts.chunked(2).forEach { rowFonts ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        rowFonts.forEach { (font, label) ->
+                            val isSelected = appearance.uiFont == font
+                            val family = resolveUiFontFamily(font)
+                            Surface(
+                                onClick = { actions.onUpdateAppearance(appearance.copy(uiFont = font)) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isSelected) c.accentSoft else c.s2,
+                                border = BorderStroke(1.dp, if (isSelected) c.accent else c.line),
+                                modifier = Modifier.weight(1f).focusRing(RoundedCornerShape(12.dp)).handPointer(),
+                            ) {
+                                Column(
+                                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            label,
+                                            style = TextStyle(fontFamily = family, fontWeight = FontWeight.SemiBold, fontSize = 14.sp),
+                                            color = c.text,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (isSelected) {
+                                            Icon(TfIcons.Check, null, Modifier.size(16.dp), tint = c.accent)
+                                        }
+                                    }
+                                    Text(
+                                        tr("AaBbCc · Sample", "AaBb · 排版示例"),
+                                        style = TextStyle(fontFamily = family, fontWeight = FontWeight.Normal, fontSize = 12.sp),
+                                        color = c.muted,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                        if (rowFonts.size == 1) {
+                            Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+        HorizontalDivider(color = c.line)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(tr("Code font family", "代码字体"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
+            val codeFonts = listOf(
+                AppCodeFont.JetBrainsMono to "JetBrains Mono",
+                AppCodeFont.SystemMono to tr("System Mono", "系统等宽"),
+                AppCodeFont.ComicSans to "Comic Sans",
+                AppCodeFont.ComicSansBold to tr("Comic Sans Bold", "Comic Sans 粗体"),
+                AppCodeFont.Huninn to tr("Huninn (Rounded)", "粉圆体"),
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                codeFonts.chunked(2).forEach { rowFonts ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        rowFonts.forEach { (font, label) ->
+                            val isSelected = appearance.codeFont == font
+                            val family = resolveCodeFontFamily(font)
+                            Surface(
+                                onClick = { actions.onUpdateAppearance(appearance.copy(codeFont = font)) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isSelected) c.accentSoft else c.s2,
+                                border = BorderStroke(1.dp, if (isSelected) c.accent else c.line),
+                                modifier = Modifier.weight(1f).focusRing(RoundedCornerShape(12.dp)).handPointer(),
+                            ) {
+                                Column(
+                                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            label,
+                                            style = TextStyle(fontFamily = family, fontWeight = FontWeight.Medium, fontSize = 13.sp),
+                                            color = c.text,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (isSelected) {
+                                            Icon(TfIcons.Check, null, Modifier.size(16.dp), tint = c.accent)
+                                        }
+                                    }
+                                    Text(
+                                        "val n = 42",
+                                        style = TextStyle(fontFamily = family, fontSize = 12.sp),
+                                        color = c.muted,
+                                    )
+                                }
+                            }
+                        }
+                        if (rowFonts.size == 1) {
+                            Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    SectionLabel(tr("Sizing & live preview", "字号缩放与实时预览"))
+    SettingsCard {
+        val percent = (appearance.fontScale * 100f).roundToInt()
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(tr("Global UI scale", "全局界面字号"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
+                Surface(shape = RoundedCornerShape(8.dp), color = c.s2) {
+                    Text(
+                        "$percent%",
+                        style = TrefoilType.mono,
+                        color = c.accent,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+            }
+            Slider(
+                value = appearance.fontScale.coerceIn(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE),
+                onValueChange = { raw ->
+                    val stepped = ((raw * 20f).roundToInt() / 20f).coerceIn(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
+                    actions.onUpdateAppearance(appearance.copy(fontScale = stepped))
+                },
+                valueRange = MIN_UI_FONT_SCALE..MAX_UI_FONT_SCALE,
+                steps = 8,
+                colors = SliderDefaults.colors(
+                    thumbColor = c.accent,
+                    activeTrackColor = c.accent,
+                    inactiveTrackColor = c.s3,
+                ),
+            )
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = c.bg,
+                border = BorderStroke(1.dp, c.line),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                val previewFamily = resolveUiFontFamily(appearance.uiFont)
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        tr("Typography preview", "排版效果预览"),
+                        style = TextStyle(fontFamily = previewFamily, fontWeight = FontWeight.SemiBold, fontSize = 14.sp),
+                        color = c.text,
+                    )
+                    Text(
+                        tr(
+                            "Assistant messages, thread titles and tool summaries scale seamlessly with your preference.",
+                            "对话正文、列表标题与工具摘要将按照当前比例实时渲染。",
+                        ),
+                        style = TextStyle(fontFamily = previewFamily, fontWeight = FontWeight.Normal, fontSize = 13.sp, lineHeight = 19.sp),
+                        color = c.muted,
+                    )
+                }
+            }
+        }
+        HorizontalDivider(color = c.line)
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(tr("Code font size", "代码字号"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
+                Surface(shape = RoundedCornerShape(8.dp), color = c.s2) {
+                    Text(
+                        "${appearance.codeFontSizeSp}sp",
+                        style = TrefoilType.mono,
+                        color = c.accent,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+            }
+            Slider(
+                value = appearance.codeFontSizeSp.coerceIn(MIN_CODE_FONT_SIZE_SP, MAX_CODE_FONT_SIZE_SP).toFloat(),
+                onValueChange = { raw ->
+                    actions.onUpdateAppearance(appearance.copy(codeFontSizeSp = raw.roundToInt().coerceIn(MIN_CODE_FONT_SIZE_SP, MAX_CODE_FONT_SIZE_SP)))
+                },
+                valueRange = MIN_CODE_FONT_SIZE_SP.toFloat()..MAX_CODE_FONT_SIZE_SP.toFloat(),
+                steps = MAX_CODE_FONT_SIZE_SP - MIN_CODE_FONT_SIZE_SP - 1,
+                colors = SliderDefaults.colors(
+                    thumbColor = c.accent,
+                    activeTrackColor = c.accent,
+                    inactiveTrackColor = c.s3,
+                ),
+            )
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = c.bg,
+                border = BorderStroke(1.dp, c.line),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                val codeFamily = resolveCodeFontFamily(appearance.codeFont)
+                Text(
+                    text = "fun greet(name: String): String {\n    return \"Hello, \$name\"\n}",
+                    style = TextStyle(
+                        fontFamily = codeFamily,
+                        fontSize = appearance.codeFontSizeSp.sp,
+                        lineHeight = (appearance.codeFontSizeSp + 6).sp,
+                    ),
+                    color = c.text,
+                    modifier = Modifier.padding(12.dp),
+                )
+            }
+        }
+    }
+
+    SectionLabel(tr("Layout & navigation", "阅读宽度与分屏行为"))
+    SettingsCard {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(tr("Chat reading width", "对话阅读宽度"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
+            Text(
+                tr("Controls maximum prose width on wide displays.", "在平板或桌面宽屏下限制对话正文的最大阅读宽度。"),
+                style = TrefoilType.meta,
+                color = c.muted,
+            )
+            SettingsSegmentedSelector(
+                options = listOf(
+                    ChatWidthMode.Comfortable to tr("Comfortable", "舒适"),
+                    ChatWidthMode.Wide to tr("Wide", "宽屏"),
+                    ChatWidthMode.Full to tr("Full", "全宽"),
+                ),
+                selected = appearance.chatWidth,
+                onSelect = { actions.onUpdateAppearance(appearance.copy(chatWidth = it)) },
+            )
+        }
+        HorizontalDivider(color = c.line)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(tr("Side thread opening", "子线程打开方式"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
+            Text(
+                tr("Choose where subagent or side-chat threads appear.", "决定打开子代理或旁支对话时的默认展示区域。"),
+                style = TrefoilType.meta,
+                color = c.muted,
+            )
+            SettingsSegmentedSelector(
+                options = listOf(
+                    SideThreadOpenMode.Auto to tr("Auto", "自动"),
+                    SideThreadOpenMode.Panel to tr("Side panel", "优先右侧分屏"),
+                    SideThreadOpenMode.Main to tr("Main view", "主视图"),
+                ),
+                selected = appearance.sideThreadOpenMode,
+                onSelect = { actions.onUpdateAppearance(appearance.copy(sideThreadOpenMode = it)) },
+            )
+        }
+    }
+}
+
+private val providerAccentPalette = listOf(
+    "#8EDB9B",
+    "#82BCFF",
+    "#F4B55B",
+    "#F28B82",
+    "#C5A3FF",
+    "#6ED8C7",
+)
+
+@Composable
+private fun ProvidersSettingsSection(
+    state: ClientState,
+    actions: SettingsActions,
+    searchQuery: String,
+) {
+    val c = Tf.colors
+    val connected = state.connection == ConnectionStatus.Connected
+    val refreshing = "refresh_all" in actions.providerActionBusy || "refresh" in actions.providerActionBusy || "all" in actions.providerActionBusy
+    val updatingAll = "update_all" in actions.providerActionBusy || "updateAll" in actions.providerActionBusy
+    val anyUpdateAvailable = state.providers.any {
+        val flag: Boolean? = it.updateAvailable
+        flag == true
+    }
+
+    SettingsCard {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        state.environment?.name ?: tr("No environment selected", "未选择环境"),
+                        style = TrefoilType.rowTitle.copy(fontSize = 15.sp),
+                        color = c.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        StatusDot(if (connected) c.green else c.amber, size = 7.dp)
+                        Text(
+                            if (connected) {
+                                tr("${state.providers.size} providers configured", "已配置 ${state.providers.size} 个供应商")
+                            } else {
+                                tr("Connect to manage providers", "连接环境后可管理供应商")
+                            },
+                            style = TrefoilType.meta,
+                            color = c.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedButton(
+                    onClick = actions.onRefreshProviders,
+                    enabled = connected && !refreshing,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, c.line),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.height(34.dp),
+                ) {
+                    if (refreshing) {
+                        WorkingSpinner(size = 13.dp, color = c.accent)
+                        Spacer(Modifier.width(6.dp))
+                    } else {
+                        Icon(TfIcons.Refresh, null, Modifier.size(14.dp), tint = c.text)
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(tr("Refresh", "刷新状态"), style = TrefoilType.meta, color = c.text, maxLines = 1, softWrap = false)
+                }
+                if (anyUpdateAvailable && state.canManageProviders) {
+                    Button(
+                        onClick = actions.onUpdateAllProviders,
+                        enabled = connected && !updatingAll,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        modifier = Modifier.height(34.dp),
+                    ) {
+                        if (updatingAll) {
+                            WorkingSpinner(size = 13.dp, color = c.onAccent)
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Text(
+                            tr("Update all", "全部更新"),
+                            style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (!connected && state.providers.isEmpty()) {
+        SettingsCard {
+            Column(
+                Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(TfIcons.Sparkle, null, Modifier.size(28.dp), tint = c.muted)
+                Text(
+                    tr("Connect to a machine", "请先连接一台设备"),
+                    style = TrefoilType.rowTitle,
+                    color = c.text,
+                )
+                Text(
+                    tr(
+                        "Provider runtimes, CLI upgrades and model preferences are synced from the connected host.",
+                        "供应商运行状态、CLI 升级与模型显示偏好将从已连接的主机同步。",
+                    ),
+                    style = TrefoilType.meta,
+                    color = c.muted,
+                )
+            }
+        }
+        return
+    }
+
+    if (state.providers.isEmpty()) {
+        SettingsCard {
+            Column(
+                Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(TfIcons.Sparkle, null, Modifier.size(28.dp), tint = c.muted)
+                Text(tr("No providers reported", "暂无供应商实例"), style = TrefoilType.rowTitle, color = c.text)
+                Text(
+                    tr("Try refreshing status to probe available agent CLIs on this host.", "点击右上角「刷新状态」以重新探测主机上的可用代理。"),
+                    style = TrefoilType.meta,
+                    color = c.muted,
+                )
+            }
+        }
+        return
+    }
+
+    val expandedMap = remember { mutableStateMapOf<String, Boolean>() }
+    val normalizedQuery = searchQuery.trim().lowercase(Locale.ROOT)
+    val visibleProviders = if (normalizedQuery.isEmpty()) {
+        state.providers
+    } else {
+        state.providers.filter { p ->
+            val pModels = state.models.filter { it.instanceId == p.instanceId }
+            val hitSelf = listOfNotNull(p.driver, p.instanceId, p.displayName, providerDisplayName(p))
+                .any { normalizedQuery in it.lowercase(Locale.ROOT) }
+            val hitModel = pModels.any { normalizedQuery in it.label.lowercase(Locale.ROOT) || normalizedQuery in it.model.lowercase(Locale.ROOT) }
+            hitSelf || hitModel
+        }.ifEmpty { state.providers }
+    }
+
+    visibleProviders.forEach { p ->
+        val providerModels = remember(state.models, p.instanceId) {
+            state.models.filter { it.instanceId == p.instanceId }
+        }
+        val expanded = expandedMap[p.instanceId] == true
+        ProviderInstanceCard(
+            provider = p,
+            models = providerModels,
+            state = state,
+            actions = actions,
+            connected = connected,
+            expanded = expanded,
+            onToggleExpand = { expandedMap[p.instanceId] = !expanded },
+        )
+    }
+}
+
+@Composable
+private fun ProviderInstanceCard(
+    provider: ProviderInstance,
+    models: List<ModelOption>,
+    state: ClientState,
+    actions: SettingsActions,
+    connected: Boolean,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+) {
+    val c = Tf.colors
+    val clipboard = LocalClipboardManager.current
+    val displayName = providerDisplayName(provider)
+    val pStatus: String? = provider.status
+    val pVersion: String? = provider.version
+    val pAuthLabel: String? = provider.authLabel
+    val pMessage: String? = provider.message
+    val pUpdateAvailable: Boolean? = provider.updateAvailable
+    val pLatestVersion: String? = provider.latestVersion
+    val pUpdateCommand: String? = provider.updateCommand
+    val pUpdateStatus: String? = provider.updateStatus
+    val pUpdateMessage: String? = provider.updateMessage
+
+    val isUpdating = provider.instanceId in actions.providerActionBusy ||
+        provider.driver in actions.providerActionBusy ||
+        pUpdateStatus.equals("updating", ignoreCase = true) ||
+        pUpdateStatus.equals("running", ignoreCase = true)
+
+    val statusDotColor = when {
+        !provider.enabled -> c.muted
+        pStatus.equals("ready", ignoreCase = true) -> c.green
+        pStatus.equals("error", ignoreCase = true) || pStatus.equals("unauthenticated", ignoreCase = true) -> c.red
+        pStatus.equals("warning", ignoreCase = true) || pStatus.equals("degraded", ignoreCase = true) -> c.amber
+        else -> c.blue
+    }
+    val driverBadge = provider.driver.takeIf { it.isNotBlank() && !it.equals(displayName, ignoreCase = true) }
+    val summaryParts = listOfNotNull(
+        pStatus?.takeIf { it.isNotBlank() }?.let { localizedProviderStatus(it) },
+        driverBadge,
+        pAuthLabel?.takeIf { it.isNotBlank() },
+        pMessage?.takeIf { it.isNotBlank() },
+    )
+    val accentParsed = provider.accentColor?.trim()?.let(::parsePlatformHexColor)
+    val localizedUpdateMessage = when {
+        pUpdateMessage.isNullOrBlank() -> null
+        pUpdateMessage.equals("Provider updated.", ignoreCase = true) -> tr("Provider updated.", "供应商已更新完成")
+        else -> pUpdateMessage
+    }
+    val showUpdateBar = pUpdateAvailable == true || isUpdating || !localizedUpdateMessage.isNullOrBlank() ||
+        (!pUpdateStatus.isNullOrBlank() && !pUpdateStatus.equals("idle", ignoreCase = true))
+
+    SettingsCard {
+        Row(
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onToggleExpand),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier.size(34.dp).background(c.s2, CircleShape).border(1.dp, c.line, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    ProviderMark(provider.driver, displayName, Modifier.size(21.dp))
+                }
+                if (accentParsed != null) {
+                    Box(
+                        Modifier.align(Alignment.BottomEnd)
+                            .size(10.dp)
+                            .background(accentParsed, CircleShape)
+                            .border(1.5.dp, c.s1, CircleShape),
+                    )
+                }
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        displayName,
+                        modifier = Modifier.weight(1f, fill = false),
+                        style = TrefoilType.rowTitle.copy(fontSize = 15.sp),
+                        color = c.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!pVersion.isNullOrBlank()) {
+                        Surface(shape = RoundedCornerShape(6.dp), color = c.s2) {
+                            Text(
+                                pVersion,
+                                style = TrefoilType.mono.copy(fontSize = 11.sp),
+                                color = c.muted,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    StatusDot(statusDotColor, size = 7.dp)
+                    Text(
+                        summaryParts.joinToString(" · ").ifEmpty {
+                            if (provider.enabled) tr("Enabled", "已启用") else tr("Disabled", "已禁用")
+                        },
+                        style = TrefoilType.meta,
+                        color = c.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Switch(
+                checked = provider.enabled,
+                onCheckedChange = { next ->
+                    actions.onUpdateProviderInstance(provider.instanceId, null, null, next)
+                },
+                enabled = connected && state.canManageProviders,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = c.onAccent,
+                    checkedTrackColor = c.accent,
+                    uncheckedThumbColor = c.muted,
+                    uncheckedTrackColor = c.s2,
+                    uncheckedBorderColor = c.line,
+                ),
+            )
+            Icon(
+                if (expanded) TfIcons.ChevronDown else TfIcons.ChevronRight,
+                contentDescription = tr("Expand provider", "展开供应商详情"),
+                modifier = Modifier.size(18.dp),
+                tint = c.muted,
+            )
+        }
+
+        if (showUpdateBar) {
+            val isSuccess = pUpdateStatus.equals("succeeded", ignoreCase = true) ||
+                pUpdateMessage.equals("Provider updated.", ignoreCase = true)
+            val isFailed = pUpdateStatus.equals("failed", ignoreCase = true)
+            val barText = when {
+                isUpdating -> tr("Updating provider…", "正在更新供应商…")
+                !localizedUpdateMessage.isNullOrBlank() && pUpdateAvailable != true -> localizedUpdateMessage
+                !pLatestVersion.isNullOrBlank() -> tr("Update available · $pLatestVersion", "可更新至 $pLatestVersion")
+                !localizedUpdateMessage.isNullOrBlank() -> localizedUpdateMessage
+                else -> tr("Update available", "有可用更新")
+            }
+            val barTextColor = when {
+                isFailed -> c.red
+                isSuccess && pUpdateAvailable != true -> c.green
+                pUpdateAvailable == true -> c.text
+                else -> c.muted
+            }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = c.s2,
+                border = BorderStroke(1.dp, if (pUpdateAvailable == true) c.accent.copy(alpha = 0.28f) else c.line),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (isUpdating) {
+                        WorkingSpinner(size = 13.dp, color = c.accent)
+                    } else if (isSuccess && pUpdateAvailable != true) {
+                        Icon(TfIcons.Check, null, Modifier.size(14.dp), tint = c.green)
+                    } else {
+                        StatusDot(if (isFailed) c.red else c.accent, size = 7.dp)
+                    }
+                    Text(
+                        text = barText,
+                        modifier = Modifier.weight(1f),
+                        style = TrefoilType.meta,
+                        color = barTextColor,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (pUpdateAvailable == true || isUpdating) {
+                        OutlinedButton(
+                            onClick = { actions.onUpdateProvider(provider.driver, provider.instanceId, pLatestVersion) },
+                            enabled = connected && state.canManageProviders && !isUpdating,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, c.accent.copy(alpha = 0.6f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            modifier = Modifier.height(28.dp),
+                        ) {
+                            Text(
+                                text = if (isUpdating) tr("Updating", "更新中") else tr("Update", "立即更新"),
+                                style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                                color = c.accent,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        AnimatedVisibility(visible = expanded) {
+            Column(
+                Modifier.fillMaxWidth().padding(top = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                HorizontalDivider(color = c.line)
+                var nameDraft by remember(provider.instanceId, provider.displayName) {
+                    mutableStateOf(provider.displayName.orEmpty())
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = nameDraft,
+                        onValueChange = { nameDraft = it },
+                        singleLine = true,
+                        enabled = connected && state.canManageProviders,
+                        label = { Text(tr("Display name", "显示名称")) },
+                        placeholder = { Text(displayName) },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = c.accent,
+                            unfocusedBorderColor = c.line,
+                            focusedTextColor = c.text,
+                            unfocusedTextColor = c.text,
+                            focusedLabelColor = c.accent,
+                            unfocusedLabelColor = c.muted,
+                        ),
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        onClick = {
+                            actions.onUpdateProviderInstance(
+                                provider.instanceId,
+                                nameDraft.trim().ifEmpty { null },
+                                null,
+                                null,
+                            )
+                        },
+                        enabled = connected && state.canManageProviders && nameDraft.trim() != provider.displayName.orEmpty(),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
+                    ) {
+                        Text(tr("Save", "保存"))
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(tr("Accent color", "强调色"), style = TrefoilType.meta, color = c.muted)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        providerAccentPalette.forEach { hex ->
+                            val swatch = parsePlatformHexColor(hex) ?: c.accent
+                            val selectedSwatch = provider.accentColor.equals(hex, ignoreCase = true)
+                            Box(
+                                Modifier.size(28.dp)
+                                    .clip(CircleShape)
+                                    .background(swatch, CircleShape)
+                                    .border(
+                                        width = if (selectedSwatch) 2.5.dp else 1.dp,
+                                        color = if (selectedSwatch) c.text else c.line,
+                                        shape = CircleShape,
+                                    )
+                                    .clickable(enabled = connected && state.canManageProviders) {
+                                        actions.onUpdateProviderInstance(provider.instanceId, null, hex, null)
+                                    }
+                                    .handPointer(connected && state.canManageProviders),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (selectedSwatch) {
+                                    Icon(
+                                        TfIcons.Check,
+                                        null,
+                                        Modifier.size(14.dp),
+                                        tint = if (swatch.luminance() > 0.4f) Color.Black else Color.White,
+                                    )
+                                }
+                            }
+                        }
+                        if (!provider.accentColor.isNullOrBlank()) {
+                            TextButton(
+                                onClick = { actions.onUpdateProviderInstance(provider.instanceId, null, "", null) },
+                                enabled = connected && state.canManageProviders,
+                            ) {
+                                Text(tr("Clear", "清除"), style = TrefoilType.meta, color = c.muted)
+                            }
+                        }
+                    }
+                }
+
+                if (!pUpdateCommand.isNullOrBlank()) {
+                    var copied by remember(pUpdateCommand) { mutableStateOf(false) }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(tr("Upgrade command", "升级命令"), style = TrefoilType.meta, color = c.muted)
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = c.bg,
+                            border = BorderStroke(1.dp, c.line),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    pUpdateCommand,
+                                    style = TrefoilType.mono,
+                                    color = c.text,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TfIconButton(
+                                    icon = if (copied) TfIcons.Check else Icons.Default.ContentCopy,
+                                    label = if (copied) tr("Copied", "已复制") else tr("Copy command", "复制命令"),
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString(pUpdateCommand))
+                                        copied = true
+                                    },
+                                    Modifier.size(32.dp),
+                                    iconSize = 16.dp,
+                                    tint = if (copied) c.accent else c.muted,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        tr("Models (${models.size})", "可用模型 (${models.size})"),
+                        style = TrefoilType.meta,
+                        color = c.muted,
+                    )
+                    if (models.isEmpty()) {
+                        Text(
+                            tr("No models reported for this provider.", "该供应商暂无可用模型。"),
+                            style = TrefoilType.meta,
+                            color = c.muted,
+                        )
+                    } else {
+                        val hiddenSet = state.modelPreferences.hiddenModels[provider.instanceId].orEmpty()
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            models.forEach { model ->
+                                val key = ModelKey.of(model)
+                                val isFav = state.modelPreferences.isFavorite(model)
+                                val isHidden = model.model in hiddenSet
+                                val canEditPrefs = connected && state.canWriteSettings
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = c.bg,
+                                    border = BorderStroke(1.dp, c.line),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                Text(
+                                                    model.label,
+                                                    style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold),
+                                                    color = if (isHidden) c.muted else c.text,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                model.badge?.takeIf { it.isNotBlank() }?.let { badge ->
+                                                    Surface(shape = RoundedCornerShape(5.dp), color = c.accentSoft) {
+                                                        Text(
+                                                            badge,
+                                                            style = TrefoilType.meta.copy(fontSize = 10.sp),
+                                                            color = c.accent,
+                                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            Text(
+                                                model.model,
+                                                style = TrefoilType.mono.copy(fontSize = 11.sp),
+                                                color = c.muted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        TfIconButton(
+                                            icon = if (isFav) TfIcons.StarFilled else TfIcons.Star,
+                                            label = if (isFav) tr("Unstar model", "取消收藏") else tr("Favorite model", "收藏模型"),
+                                            onClick = { actions.onToggleModelFavorite(key, !isFav) },
+                                            Modifier.size(34.dp),
+                                            enabled = canEditPrefs,
+                                            iconSize = 17.dp,
+                                            tint = if (isFav) c.amber else c.muted,
+                                        )
+                                        TfIconButton(
+                                            icon = if (isHidden) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                            label = if (isHidden) tr("Show model", "显示模型") else tr("Hide model", "隐藏模型"),
+                                            onClick = { actions.onToggleModelHidden(key, !isHidden) },
+                                            Modifier.size(34.dp),
+                                            enabled = canEditPrefs,
+                                            iconSize = 17.dp,
+                                            tint = if (isHidden) c.muted else c.text,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun localizedProviderStatus(status: String): String = when (status.lowercase(Locale.ROOT)) {
+    "ready" -> tr("Ready", "就绪")
+    "error" -> tr("Error", "异常")
+    "warning" -> tr("Warning", "警告")
+    "disabled" -> tr("Disabled", "已禁用")
+    "unauthenticated" -> tr("Not signed in", "未登录")
+    else -> status
+}
+
+@Composable
+private fun ServerSettingsSection(
+    state: ClientState,
+    actions: SettingsActions,
+) {
+    val c = Tf.colors
+    val connected = state.connection == ConnectionStatus.Connected
+    val canWriteSettings = connected && state.canWriteSettings
+    val canWriteAccess = connected && state.canWriteAccess
+    val serverSettings = state.serverSettings
+
+    if (!connected) {
+        SettingsNoticeBanner(
+            tr(
+                "Disconnected. Server policy controls become editable after connecting.",
+                "当前未连接，连接环境后可修改服务端对话与运行策略。",
+            ),
+        )
+    }
+
+    SectionLabel(tr("Default runtime permission", "默认运行权限"))
+    SettingsCard {
+        Text(
+            tr(
+                "Applied when starting a new thread unless overridden per project.",
+                "新建对话时默认采用该运行权限级别（项目单独覆盖除外）。",
+            ),
+            style = TrefoilType.meta,
+            color = c.muted,
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            RuntimeMode.entries.forEach { mode ->
+                val isSelected = state.defaultRuntimeMode == mode
+                Surface(
+                    onClick = { actions.onSetDefaultRuntimeMode(mode) },
+                    enabled = canWriteSettings,
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (isSelected) c.accentSoft else c.s2,
+                    border = BorderStroke(1.dp, if (isSelected) c.accent else c.line),
+                    modifier = Modifier.fillMaxWidth().focusRing(RoundedCornerShape(12.dp)).handPointer(canWriteSettings),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        RadioButton(
+                            selected = isSelected,
+                            onClick = null,
+                            enabled = canWriteSettings,
+                        )
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                localizedRuntimeModeLabel(mode),
+                                style = TrefoilType.rowTitle.copy(fontSize = 14.sp),
+                                color = if (canWriteSettings || isSelected) c.text else c.muted,
+                            )
+                            Text(
+                                localizedRuntimeModeDesc(mode),
+                                style = TrefoilType.meta,
+                                color = c.muted,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    SectionLabel(tr("Server behavior", "对话与服务端行为"))
+    SettingsCard {
+        SettingsSwitchRow(
+            title = tr("Prompt suggestions", "提示词建议"),
+            subtitle = tr("Predict likely follow-up prompts after a turn completes.", "在轮次完成后智能预测并提示下一条常用指令。"),
+            checked = serverSettings.promptSuggestionsEnabled,
+            enabled = canWriteSettings,
+            onCheckedChange = { actions.onUpdateServerSettings(mapOf("promptSuggestionsEnabled" to it)) },
+        )
+        HorizontalDivider(color = c.line)
+        SettingsSwitchRow(
+            title = tr("Automatic provider update checks", "自动检查供应商更新"),
+            subtitle = tr("Periodically check installed agent CLIs for newer versions.", "定期检查主机上各代理 CLI 是否有新版本可用。"),
+            checked = serverSettings.enableProviderUpdateChecks,
+            enabled = canWriteSettings,
+            onCheckedChange = { actions.onUpdateServerSettings(mapOf("enableProviderUpdateChecks" to it)) },
+        )
+        HorizontalDivider(color = c.line)
+        SettingsSwitchRow(
+            title = tr("Continue sessions after server update", "服务端更新后继续会话"),
+            subtitle = tr("Automatically resume interrupted runs when the server restarts.", "服务端升级重启后自动恢复先前中断的执行会话。"),
+            checked = serverSettings.continueThreadsAfterServerUpdate,
+            enabled = canWriteSettings,
+            onCheckedChange = { actions.onUpdateServerSettings(mapOf("continueThreadsAfterServerUpdate" to it)) },
+        )
+        HorizontalDivider(color = c.line)
+        SettingsSwitchRow(
+            title = tr("Auto-resume after usage limit", "限额恢复后自动继续"),
+            subtitle = tr("Resume paused threads once provider rate limits reset.", "当供应商速率或额度限制解除时自动恢复暂停的对话。"),
+            checked = serverSettings.autoResumeLimitedThreads,
+            enabled = canWriteSettings,
+            onCheckedChange = { actions.onUpdateServerSettings(mapOf("autoResumeLimitedThreads" to it)) },
+        )
+        HorizontalDivider(color = c.line)
+        SettingsSwitchRow(
+            title = tr("Auto-snooze on usage limit", "触及限额自动延后"),
+            subtitle = tr("Snooze threads waiting on usage limits until the reset window.", "对话触及额度上限时自动延后提醒直至重置窗口。"),
+            checked = serverSettings.snoozeLimitedThreads,
+            enabled = canWriteSettings,
+            onCheckedChange = { actions.onUpdateServerSettings(mapOf("snoozeLimitedThreads" to it)) },
+        )
+    }
+
+    if (state.previewTunnelSetting != null) {
+        SectionLabel(tr("Preview tunnel", "预览隧道"))
+        SettingsCard {
+            val tunnelEnabled = serverSettings.enablePreviewTunnel ?: !state.previewTunnelDisabled
+            SettingsSwitchRow(
+                title = tr("Enable preview tunnel", "启用预览隧道"),
+                subtitle = tr(
+                    "Allow forwarding local dev servers from this host through the encrypted tunnel.",
+                    "允许通过加密隧道将主机上的本地开发服务转发到客户端预览。",
+                ),
+                checked = tunnelEnabled,
+                enabled = canWriteAccess,
+                onCheckedChange = { actions.onUpdateServerSettings(mapOf("enablePreviewTunnel" to it)) },
+            )
+            if (state.previewTunnelDisabled && serverSettings.enablePreviewTunnel == true) {
+                Text(
+                    tr("Blocked by host managed policy.", "当前被主机托管策略禁用。"),
+                    style = TrefoilType.meta,
+                    color = c.amber,
+                )
+            }
+            if (connected && !state.canWriteAccess) {
+                Text(
+                    tr("Requires access:write permission on this session.", "需要当前会话具备 access:write 权限方可更改。"),
+                    style = TrefoilType.meta,
+                    color = c.amber,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AboutSettingsSection(
+    state: ClientState,
+    actions: SettingsActions,
+) {
+    val c = Tf.colors
+    val connected = state.connection == ConnectionStatus.Connected
+
+    SectionLabel(tr("Server maintenance", "服务端维护"))
+    SettingsCard {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(tr("Server storage cleanup", "清理服务端存储"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
+                Text(
+                    tr(
+                        "Prune expired caches, orphan attachments and stale temporary workspaces.",
+                        "清理过期缓存、孤立附件与陈旧的临时工作区快照。",
+                    ),
+                    style = TrefoilType.meta,
+                    color = c.muted,
+                )
+            }
+            OutlinedButton(
+                onClick = actions.onRunStorageCleanup,
+                enabled = connected,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, c.line),
+            ) {
+                Icon(TfIcons.Trash, null, Modifier.size(15.dp), tint = if (connected) c.text else c.muted)
+                Spacer(Modifier.width(6.dp))
+                Text(tr("Run cleanup", "立即清理"), color = if (connected) c.text else c.muted)
+            }
+        }
+    }
+
+    SectionLabel(tr("Active environment", "当前连接信息"))
+    SettingsCard {
+        SettingsInfoRow(
+            label = tr("Machine", "连接机器"),
+            value = state.environment?.name ?: tr("None", "未连接"),
+        )
+        HorizontalDivider(color = c.line)
+        SettingsInfoRow(
+            label = tr("Connection status", "连接状态"),
+            value = localizedConnectionStatus(state.connection),
+        )
+        HorizontalDivider(color = c.line)
+        SettingsInfoRow(
+            label = tr("Active route", "当前路由"),
+            value = localizedRouteKind(state.activeRoute?.kind),
+        )
+    }
+
+    SectionLabel(tr("About Temu3Code", "关于 Temu3Code"))
+    SettingsCard {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                Modifier.size(42.dp).background(c.s2, RoundedCornerShape(12.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                TrefoilMark(Modifier.size(26.dp))
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Temu3Code", style = TrefoilType.rowTitle, color = c.text)
+                Text(
+                    actions.appVersionLabel,
+                    style = TrefoilType.mono,
+                    color = c.accent,
+                )
+            }
+        }
+        HorizontalDivider(color = c.line)
+        Text(
+            tr(
+                "Cross-platform Compose client for T3 Code with real-time WebSocket RPC streams, DPoP device-bound credentials, and encrypted local vault storage.",
+                "基于纯 Compose 双端同源架构构建的 T3 Code 客户端，采用实时 WebSocket RPC 同步流、DPoP 设备绑定令牌与本地加密凭证库。",
+            ),
+            style = TrefoilType.meta,
+            color = c.muted,
+        )
+    }
+}
+
+@Composable
+private fun SettingsInfoRow(label: String, value: String) {
+    val c = Tf.colors
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, style = TrefoilType.meta, color = c.muted)
+        Text(value, style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold), color = c.text)
+    }
+}
+
+@Composable
+private fun localizedRuntimeModeLabel(mode: RuntimeMode): String = when (mode) {
+    RuntimeMode.ApprovalRequired -> tr("Supervised", "受监管（操作前询问）")
+    RuntimeMode.AutoAcceptEdits -> tr("Auto-accept edits", "自动接受文件编辑")
+    RuntimeMode.Auto -> tr("Auto", "自动")
+    RuntimeMode.FullAccess -> tr("Full access", "完全访问")
+}
+
+@Composable
+private fun localizedRuntimeModeDesc(mode: RuntimeMode): String = when (mode) {
+    RuntimeMode.ApprovalRequired -> tr("Ask before commands and file changes.", "执行命令与修改文件前均需确认。")
+    RuntimeMode.AutoAcceptEdits -> tr("Auto-approve edits, ask before other actions.", "自动批准文件编辑，其余操作前询问。")
+    RuntimeMode.Auto -> tr("Supported providers approve routine actions; others still ask.", "支持的供应商自动批准常规操作，其余仍会询问。")
+    RuntimeMode.FullAccess -> tr("Allow commands and edits without prompts.", "无需确认直接允许命令与编辑。")
+}
+
+@Composable
+private fun localizedConnectionStatus(status: ConnectionStatus): String = when (status) {
+    ConnectionStatus.Disconnected -> tr("Disconnected", "已断开")
+    ConnectionStatus.Connecting -> tr("Connecting", "连接中")
+    ConnectionStatus.Connected -> tr("Connected", "已连接")
+    ConnectionStatus.Reconnecting -> tr("Reconnecting", "重连中")
+    ConnectionStatus.Error -> tr("Error", "连接异常")
+}
+
+@Composable
+private fun localizedRouteKind(kind: RouteKind?): String = when (kind) {
+    RouteKind.Lan -> tr("Local network (LAN)", "局域网直连 (LAN)")
+    RouteKind.Tailnet -> tr("Tailnet", "Tailnet 专网")
+    RouteKind.Public -> tr("Public HTTPS", "公网 HTTPS")
+    RouteKind.Ssh -> tr("SSH tunnel", "SSH 隧道")
+    RouteKind.Tunnel -> tr("T3 Connect tunnel", "T3 Connect 隧道")
+    null -> tr("Not active", "无活动路由")
+}

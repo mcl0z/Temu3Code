@@ -1,0 +1,89 @@
+import java.util.Properties
+
+plugins { alias(libs.plugins.android.application); alias(libs.plugins.compose.compiler); alias(libs.plugins.kotlin.serialization); alias(libs.plugins.baselineprofile) }
+
+// Adapted from Flocket's release signing setup (Apache-2.0). See docs/RELEASING.md.
+val keystoreProperties = Properties().apply {
+    rootProject.file("keystore.properties").takeIf { it.exists() }?.inputStream()?.use(::load)
+}
+fun signingValue(property: String, name: String): String? =
+    (keystoreProperties.getProperty(property) ?: System.getenv(name) ?: providers.gradleProperty(name).orNull)
+        ?.takeIf { it.isNotBlank() }
+
+val releaseStoreFile = signingValue("storeFile", "TREFOIL_KEYSTORE_FILE")
+val releaseStorePassword = signingValue("storePassword", "TREFOIL_KEYSTORE_PASSWORD")
+val releaseKeyAlias = signingValue("keyAlias", "TREFOIL_KEY_ALIAS")
+val releaseKeyPassword = signingValue("keyPassword", "TREFOIL_KEY_PASSWORD")
+val hasReleaseSigning = listOf(releaseStoreFile, releaseStorePassword, releaseKeyAlias, releaseKeyPassword).all { it != null }
+
+android {
+    namespace = "com.tajchert.trefoil"
+    compileSdk = 37
+    defaultConfig { applicationId = "com.mcl0z.temu3code"; minSdk = 29; targetSdk = 37; versionCode = 47; versionName = "0.28.0"; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
+    buildFeatures { compose = true }
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+        // Compose Preview Screenshot Testing via AGP test suites; see src/screenshotTest/.../screenshots/README.md.
+        screenshotTests.create("screenshotTest") {
+            engineVersion = libs.versions.screenshot.get()
+            targetVariants.add("debug")
+            dependencies {
+                implementation(project.dependencies.platform(libs.compose.bom))
+                implementation(libs.compose.ui.tooling)
+                implementation(libs.screenshot.validation.api)
+            }
+        }
+    }
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
+    compileOptions { sourceCompatibility = JavaVersion.VERSION_21; targetCompatibility = JavaVersion.VERSION_21 }
+    if (hasReleaseSigning) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(releaseStoreFile!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+        buildTypes.getByName("release").signingConfig = signingConfigs.getByName("release")
+    }
+}
+// One screenshot run renders every preview in a single test JVM; Gradle's 512 MB default runs out of heap.
+tasks.withType<Test>().configureEach { if (name.contains("ScreenshotTest")) maxHeapSize = "2g" }
+dependencies {
+    implementation(project(":core:model")); implementation(project(":core:session")); implementation(project(":core:ssh"))
+    implementation(platform(libs.compose.bom))
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
+    implementation("androidx.compose.foundation:foundation")
+    implementation(libs.activity.compose)
+    implementation(libs.lifecycle.viewmodel.compose)
+    implementation(libs.lifecycle.runtime.compose)
+    implementation(libs.coroutines.android)
+    implementation(libs.glance.appwidget)
+    implementation(libs.glance.material3)
+    implementation(libs.glance.preview)
+    implementation(libs.glance.appwidget.preview)
+    implementation(libs.work.runtime)
+    implementation(libs.webkit)
+    implementation(libs.okhttp)
+    implementation(libs.profileinstaller)
+    implementation(libs.window)
+    baselineProfile(project(":baselineprofile"))
+    testImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.ext.junit)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.glance.appwidget.testing)
+    testImplementation(libs.work.testing)
+    testImplementation(libs.coroutines.test)
+    testImplementation(platform(libs.compose.bom))
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
+}

@@ -1,0 +1,264 @@
+/* Thread references and action semantics adapted from T3 Code mobile (MIT).
+ * Copyright (c) 2026 T3 Tools Inc. See licenses/T3-Code-MIT.txt.
+ */
+package com.tajchert.trefoil.ui
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.dp
+import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.core.session.INDEFINITE_SNOOZE_UNTIL
+import com.tajchert.trefoil.core.session.ThreadInteractionMode
+import com.tajchert.trefoil.core.session.canSnoozeThread
+import com.tajchert.trefoil.core.session.parseInteractionMode
+import com.tajchert.trefoil.ui.adaptive.TfIconButton
+import com.tajchert.trefoil.ui.platform.PlatformSnoozeDateTimeDialog
+import java.net.URLEncoder
+import java.time.*
+
+internal fun threadCopyReference(target: ThreadTarget): String {
+    fun segment(value: String) = URLEncoder.encode(value, "UTF-8").replace("+", "%20").replace(".", "%2E").replace("*", "%2A")
+    return "https://app.t3.codes/threads/${segment(target.environmentId)}/${segment(target.threadId)}"
+}
+
+internal fun selectedThreadActionsVisible(wide: Boolean, showThread: Boolean, draft: ThreadDraft?, threadId: String?): Boolean =
+    (wide || showThread) && draft == null && threadId != null
+
+/** Settling the open thread from its header returns a single-pane layout to the thread list; two panes already show it. */
+internal fun settleLeavesConversation(action: ThreadAction, twoPane: Boolean): Boolean = action == ThreadAction.Settle && !twoPane
+
+/** Overflow button for a thread (conversation header). List rows open [ThreadActionsDropdown] on long-press instead. */
+@Composable
+internal fun ThreadActionsMenu(
+    state: ClientState, thread: ThreadSummary, onOpenAgents: (() -> Unit)? = null, onOpenChanges: (() -> Unit)? = null,
+    /** Items the shell demotes from a narrow conversation header, shown first; call `close` before acting. */
+    leadingItems: (@Composable ColumnScope.(close: () -> Unit) -> Unit)? = null,
+    /** Opens "Continue on another machine"; null hides the item (the thread cannot be moved from here now). */
+    onContinueElsewhere: (() -> Unit)? = null,
+    /** Opens "Change project" (`threads.moveWorkspace`); null hides the item (unsupported, not writable now, or the thread is not eligible). */
+    onChangeProject: (() -> Unit)? = null,
+    onAction: (ThreadTarget, ThreadAction, String?) -> Unit,
+) {
+    val environmentId = state.environment?.id ?: return
+    key(environmentId, thread.id) {
+        var open by remember { mutableStateOf(false) }
+        Box {
+            TfIconButton(TfIcons.More, tr("Thread actions for ${thread.title}", "${thread.title} 的对话操作"), { open = true }, iconSize = 22.dp, tooltip = tr("Thread actions", "对话操作"))
+            ThreadActionsDropdown(state, thread, onAction, open, { open = it }, onOpenAgents = onOpenAgents, onOpenChanges = onOpenChanges, leadingItems = leadingItems, onContinueElsewhere = onContinueElsewhere, onChangeProject = onChangeProject)
+        }
+    }
+}
+
+/** Thread action menu plus its rename/snooze dialogs, anchored to the caller's enclosing Box. */
+@Composable
+internal fun ThreadActionsDropdown(
+    state: ClientState, thread: ThreadSummary, onAction: (ThreadTarget, ThreadAction, String?) -> Unit,
+    expanded: Boolean, onExpandedChange: (Boolean) -> Unit, offset: DpOffset = DpOffset.Zero,
+    /** Opens the Agents sheet; null hides the item (no agents in the selected thread). */
+    onOpenAgents: (() -> Unit)? = null,
+    /** Opens the Changes screen; null hides the item (the selected thread has no checkpoints). */
+    onOpenChanges: (() -> Unit)? = null,
+    leadingItems: (@Composable ColumnScope.(close: () -> Unit) -> Unit)? = null,
+    onContinueElsewhere: (() -> Unit)? = null,
+    onChangeProject: (() -> Unit)? = null,
+) {
+    val environmentId = state.environment?.id ?: return
+    val target = ThreadTarget(environmentId, thread.id)
+    key(target) {
+        var rename by rememberSaveable { mutableStateOf(false) }
+        var title by rememberSaveable(thread.title) { mutableStateOf(thread.title) }
+        var snooze by rememberSaveable { mutableStateOf(false) }
+        var customSnooze by rememberSaveable { mutableStateOf(false) }
+        var runtimeModeOpen by rememberSaveable { mutableStateOf(false) }
+        var iconEditorOpen by rememberSaveable { mutableStateOf(false) }
+        var confirmDelete by rememberSaveable { mutableStateOf(false) }
+        val clipboard = LocalClipboardManager.current
+        val isArchived = thread.archived || thread.archivedAt != null
+        val canManageDeleted = state.canWriteThreads && state.connection == ConnectionStatus.Connected && !state.busy && thread.deletedAt == null
+        val writable = canManageDeleted && !isArchived
+        val configured = writable && state.threadActionsConfigured
+        fun close() = onExpandedChange(false)
+        fun act(action: ThreadAction, value: String? = null) { close(); onAction(target, action, value) }
+        DropdownMenu(expanded, { close() }, offset = offset) {
+            if (leadingItems != null) { leadingItems { close() }; HorizontalDivider() }
+            if (onOpenAgents != null) {
+                DropdownMenuItem(text = { Text(tr("Agents", "代理")) }, leadingIcon = { Icon(TfIcons.Agents, null, Modifier.size(18.dp)) }, onClick = { close(); onOpenAgents() })
+            }
+            if (onOpenChanges != null) {
+                DropdownMenuItem(text = { Text(tr("Changes", "变更")) }, leadingIcon = { Icon(TfIcons.Changes, null, Modifier.size(18.dp)) }, onClick = { close(); onOpenChanges() })
+            }
+            if (onContinueElsewhere != null) {
+                DropdownMenuItem(text = { Text(tr("Continue on another machine…", "在其他设备上继续…")) }, leadingIcon = { Icon(TfIcons.Laptop, null, Modifier.size(18.dp)) }, onClick = { close(); onContinueElsewhere() })
+            }
+            if (onChangeProject != null) {
+                DropdownMenuItem(text = { Text(tr("Change project…", "更换项目…")) }, leadingIcon = { Icon(TfIcons.File, null, Modifier.size(18.dp)) }, onClick = { close(); onChangeProject() })
+            }
+            val extras = LocalConversationExtras.current
+            val onSetRuntimeMode = extras.onSetRuntimeMode
+            val canSetRuntimeMode = onSetRuntimeMode != null && thread.id == state.selectedThreadId
+            if (canSetRuntimeMode) {
+                val currentRuntimeMode = state.selectedRuntimeMode
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(tr("Permissions", "运行权限"))
+                            Text(
+                                currentRuntimeMode?.label ?: tr("Not set", "未设置"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Tf.colors.muted,
+                            )
+                        }
+                    },
+                    leadingIcon = { Icon(currentRuntimeMode?.icon ?: TfIcons.Shield, null, Modifier.size(18.dp), tint = Tf.colors.muted) },
+                    enabled = writable && state.canWrite,
+                    onClick = { close(); runtimeModeOpen = true },
+                )
+            }
+            val onSetInteractionMode = extras.onSetInteractionMode
+            val canTogglePlan = onSetInteractionMode != null && thread.id == state.selectedThreadId
+            if (canTogglePlan) {
+                val isPlan = parseInteractionMode(thread.interactionMode) == ThreadInteractionMode.Plan
+                val nextMode = if (isPlan) ThreadInteractionMode.Default else ThreadInteractionMode.Plan
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(tr("Plan mode", "计划模式"))
+                            Text(
+                                if (isPlan) tr("Active · tap to switch to default", "已开启 · 点击切回默认") else tr("Default · tap to plan before editing", "默认模式 · 点击开启先规划再执行"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Tf.colors.muted,
+                            )
+                        }
+                    },
+                    leadingIcon = { Icon(TfIcons.Reasoning, null, Modifier.size(18.dp), tint = if (isPlan) Tf.colors.accent else Tf.colors.muted) },
+                    trailingIcon = if (isPlan) ({ Icon(TfIcons.Check, tr("Enabled", "已开启"), Modifier.size(18.dp), tint = Tf.colors.accent) }) else null,
+                    enabled = writable && state.canWrite,
+                    onClick = { close(); onSetInteractionMode.invoke(nextMode.wire) },
+                )
+            }
+            DropdownMenuItem(
+                text = { Text(tr("Custom icon", "自定义图标")) },
+                leadingIcon = { Icon(TfIcons.Sparkle, null, Modifier.size(18.dp), tint = Tf.colors.muted) },
+                onClick = { close(); iconEditorOpen = true },
+            )
+            HorizontalDivider()
+            DropdownMenuItem(text = { Text(if (thread.settledOverride == "settled") tr("Un-settle", "恢复对话") else tr("Settle", "结束对话")) }, enabled = writable,
+                onClick = { act(if (thread.settledOverride == "settled") ThreadAction.Unsettle else ThreadAction.Settle) })
+            DropdownMenuItem(text = { Text(if (thread.pinnedAt != null) tr("Unpin", "取消置顶") else tr("Pin", "置顶")) }, enabled = configured,
+                onClick = { act(if (thread.pinnedAt != null) ThreadAction.Unpin else ThreadAction.Pin) })
+            DropdownMenuItem(text = { Text(tr("Rename", "重命名")) }, enabled = writable, onClick = { close(); rename = true })
+            DropdownMenuItem(text = { Text(tr("Regenerate title", "AI 重新生成标题")) }, enabled = writable, onClick = { act(ThreadAction.RegenerateTitle) })
+            val sleeping = runCatching { Instant.parse(thread.snoozedUntil).isAfter(Instant.now()) }.getOrDefault(false)
+            DropdownMenuItem(text = { Text(if (sleeping) tr("Wake", "唤醒") else tr("Snooze…", "延后…")) }, enabled = configured && (sleeping || canSnoozeThread(thread)),
+                onClick = { if (sleeping) act(ThreadAction.Wake) else { close(); snooze = true } })
+            DropdownMenuItem(
+                text = { Text(if (isArchived) tr("Unarchive", "取消归档") else tr("Archive", "归档")) },
+                enabled = canManageDeleted,
+                onClick = { act(if (isArchived) ThreadAction.Unarchive else ThreadAction.Archive) },
+            )
+            HorizontalDivider()
+            DropdownMenuItem(text = { Text(tr("Copy thread", "复制对话")) }, onClick = { clipboard.setText(AnnotatedString(threadCopyReference(target))); close() })
+            DropdownMenuItem(text = { Text(tr("Copy thread ID", "复制对话 ID")) }, onClick = { clipboard.setText(AnnotatedString(target.threadId)); close() })
+            HorizontalDivider()
+            DropdownMenuItem(
+                text = { Text(tr("Delete thread…", "删除对话…"), color = Tf.colors.red) },
+                enabled = canManageDeleted,
+                onClick = { close(); confirmDelete = true },
+            )
+        }
+        if (runtimeModeOpen && LocalConversationExtras.current.onSetRuntimeMode != null) {
+            val currentMode = state.selectedRuntimeMode
+            val setRuntime = LocalConversationExtras.current.onSetRuntimeMode
+            AlertDialog(
+                onDismissRequest = { runtimeModeOpen = false },
+                title = { Text(tr("Permissions", "运行权限")) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        allowedRuntimeModes(state.selectedModel).forEach { option ->
+                            val selected = option == currentMode
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable(enabled = writable && state.canWrite) {
+                                        runtimeModeOpen = false
+                                        setRuntime?.invoke(option)
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Icon(option.icon, null, Modifier.size(18.dp), tint = if (selected) Tf.colors.accent else Tf.colors.muted)
+                                Column(Modifier.weight(1f)) {
+                                    Text(option.label, style = MaterialTheme.typography.bodyMedium, color = Tf.colors.text)
+                                    Text(option.description, style = MaterialTheme.typography.labelSmall, color = Tf.colors.muted)
+                                }
+                                if (selected) Icon(TfIcons.Check, tr("Selected", "已选择"), Modifier.size(18.dp), tint = Tf.colors.accent)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {},
+                dismissButton = { TextButton(onClick = { runtimeModeOpen = false }) { Text(tr("Cancel", "取消")) } },
+            )
+        }
+        if (iconEditorOpen) {
+            val fallbackProjectTitle = state.projects.firstOrNull { it.id == thread.projectId }?.title ?: "?"
+            ThreadIconEditorDialog(
+                environmentId = environmentId,
+                threadId = thread.id,
+                threadTitle = thread.title,
+                fallbackProjectTitle = fallbackProjectTitle,
+                onDismiss = { iconEditorOpen = false },
+            )
+        }
+        if (confirmDelete) DeleteThreadConfirmDialog(
+            threadTitle = thread.title.ifBlank { tr("Untitled conversation", "无标题对话") },
+            busy = state.busy,
+            onDismiss = { confirmDelete = false },
+            onConfirm = { confirmDelete = false; onAction(target, ThreadAction.Delete, null) },
+        )
+        if (rename) AlertDialog(onDismissRequest = { rename = false }, title = { Text(tr("Rename thread", "重命名对话")) }, text = {
+            OutlinedTextField(title, { title = it }, label = { Text(tr("Title", "标题")) }, singleLine = true)
+        }, confirmButton = { TextButton(enabled = writable && title.isNotBlank(), onClick = { rename = false; act(ThreadAction.Rename, title) }) { Text(tr("Save", "保存")) } },
+            dismissButton = { TextButton(onClick = { rename = false }) { Text(tr("Cancel", "取消")) } })
+        if (snooze) AlertDialog(onDismissRequest = { snooze = false }, title = { Text(tr("Snooze thread", "延后对话")) }, text = {
+            Column {
+                listOf(
+                    tr("For one hour", "1 小时后") to ZonedDateTime.now().plusHours(1),
+                    tr("Tomorrow at 9 AM", "明天上午 9 点") to LocalDate.now().plusDays(1).atTime(9, 0).atZone(ZoneId.systemDefault()),
+                    tr("In one week", "1 周后") to ZonedDateTime.now().plusWeeks(1),
+                ).forEach { (label, time) ->
+                    TextButton(enabled = configured, onClick = { snooze = false; act(ThreadAction.Snooze, time.toInstant().toString()) }) { Text(label) }
+                }
+                TextButton(enabled = configured, onClick = { snooze = false; act(ThreadAction.Snooze, INDEFINITE_SNOOZE_UNTIL) }) { Text(tr("Indefinitely", "无限期")) }
+                TextButton(enabled = configured, onClick = {
+                    snooze = false
+                    customSnooze = true
+                }) { Text(tr("Custom date and time…", "自定义日期和时间…")) }
+            }
+        }, confirmButton = {}, dismissButton = { TextButton(onClick = { snooze = false }) { Text(tr("Cancel", "取消")) } })
+        if (customSnooze) {
+            val nowMillis = remember(customSnooze) { System.currentTimeMillis() }
+            PlatformSnoozeDateTimeDialog(
+                initialMillis = nowMillis,
+                minMillis = nowMillis,
+                onDismiss = { customSnooze = false },
+                onConfirm = { millis ->
+                    customSnooze = false
+                    act(ThreadAction.Snooze, Instant.ofEpochMilli(millis).toString())
+                },
+            )
+        }
+    }
+}

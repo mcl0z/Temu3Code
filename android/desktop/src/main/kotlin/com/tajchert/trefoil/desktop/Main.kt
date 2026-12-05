@@ -1,0 +1,495 @@
+package com.tajchert.trefoil.desktop
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.painter.BitmapPainter
+import androidx.compose.ui.graphics.toComposeImageBitmap
+import org.jetbrains.skia.Image as SkiaImage
+import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Window
+import androidx.compose.ui.window.application
+import androidx.compose.ui.window.rememberWindowState
+import com.tajchert.trefoil.core.model.ConnectionStatus
+import com.tajchert.trefoil.core.model.closesComposer
+import com.tajchert.trefoil.core.model.selectedHandoff
+import com.tajchert.trefoil.handoffUi
+import com.tajchert.trefoil.mcpSignInUi
+import com.tajchert.trefoil.threadAdoption
+import com.tajchert.trefoil.ui.*
+import com.tajchert.trefoil.ui.adaptive.ProvideWindowFold
+import com.tajchert.trefoil.ui.diff.ChangesUi
+import com.tajchert.trefoil.ui.issues.IssuesUi
+import com.tajchert.trefoil.ui.platform.DesktopWindowMetrics
+import com.tajchert.trefoil.ui.platform.LocalDesktopWindowMetrics
+import com.tajchert.trefoil.ui.pr.PullRequestUi
+import com.tajchert.trefoil.ui.settings.SettingsActions
+import java.awt.datatransfer.DataFlavor
+import java.awt.dnd.DnDConstants
+import java.awt.dnd.DropTarget
+import java.awt.dnd.DropTargetAdapter
+import java.awt.dnd.DropTargetDragEvent
+import java.awt.dnd.DropTargetDropEvent
+import java.awt.dnd.DropTargetEvent
+import java.io.File
+import kotlinx.coroutines.launch
+
+fun main() {
+    System.setProperty("awt.useSystemAAFontSettings", "on")
+    System.setProperty("swing.aatext", "true")
+    val model = DesktopAppModel()
+    application {
+        val windowState = rememberWindowState(size = DpSize(1280.dp, 840.dp))
+        val appIcon = remember {
+            runCatching {
+                Thread.currentThread().contextClassLoader
+                    ?.getResourceAsStream("icons/temu3code.png")
+                    ?.use { BitmapPainter(SkiaImage.makeFromEncoded(it.readBytes()).toComposeImageBitmap()) }
+            }.getOrNull()
+        }
+        Window(
+            onCloseRequest = {
+                model.close()
+                exitApplication()
+            },
+            state = windowState,
+            title = "Temu3Code",
+            icon = appIcon,
+        ) {
+            var draggingFiles by remember { mutableStateOf(false) }
+            val scope = rememberCoroutineScope()
+            DisposableEffect(window, model, scope) {
+                val listener = object : DropTargetAdapter() {
+                    override fun dragEnter(dtde: DropTargetDragEvent) {
+                        if (dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                            dtde.acceptDrag(DnDConstants.ACTION_COPY)
+                            scope.launch { draggingFiles = true }
+                        } else {
+                            dtde.rejectDrag()
+                        }
+                    }
+
+                    override fun dragOver(dtde: DropTargetDragEvent) {
+                        if (dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                            dtde.acceptDrag(DnDConstants.ACTION_COPY)
+                            if (!draggingFiles) scope.launch { draggingFiles = true }
+                        } else {
+                            dtde.rejectDrag()
+                        }
+                    }
+
+                    override fun dragExit(dte: DropTargetEvent) {
+                        scope.launch { draggingFiles = false }
+                    }
+
+                    override fun drop(dtde: DropTargetDropEvent) {
+                        scope.launch { draggingFiles = false }
+                        if (!dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                            dtde.rejectDrop()
+                            return
+                        }
+                        dtde.acceptDrop(DnDConstants.ACTION_COPY)
+                        val handled = runCatching {
+                            val raw = dtde.transferable.getTransferData(DataFlavor.javaFileListFlavor) as? List<*>
+                            val paths = raw.orEmpty()
+                                .filterIsInstance<File>()
+                                .filter { it.exists() && it.isFile }
+                                .map { it.absolutePath }
+                            val currentState = model.state.value
+                            val currentDraft = model.draft.value
+                            val composerKey = currentDraft?.let { draftComposerKey(it) } ?: currentState.selectedThreadId
+                            val canAttach = if (currentDraft != null) {
+                                currentState.canLaunchThreads
+                            } else {
+                                currentState.canWrite && !currentState.selectedHandoff.closesComposer
+                            }
+                            if (composerKey != null && paths.isNotEmpty() && canAttach && !currentState.busy) {
+                                val attachmentKey = currentState.environment?.id?.let { "$it:$composerKey" } ?: composerKey
+                                model.addComposerAttachments(attachmentKey, paths)
+                                true
+                            } else {
+                                false
+                            }
+                        }.getOrDefault(false)
+                        dtde.dropComplete(handled)
+                    }
+                }
+                window.dropTarget = DropTarget(window, DnDConstants.ACTION_COPY, listener, true)
+                onDispose {
+                    draggingFiles = false
+                    window.dropTarget = null
+                }
+            }
+            BoxWithConstraints(Modifier.fillMaxSize()) {
+                val metrics = remember(maxWidth, maxHeight) {
+                    DesktopWindowMetrics(
+                        widthDp = maxWidth.value.toInt().coerceAtLeast(360),
+                        heightDp = maxHeight.value.toInt().coerceAtLeast(480),
+                    )
+                }
+                val appearance by model.appearance.collectAsState()
+                CompositionLocalProvider(LocalDesktopWindowMetrics provides metrics) {
+                    TrefoilTheme(appearance = appearance) {
+                        Box(Modifier.fillMaxSize()) {
+                            DesktopAppContent(model)
+                            AnimatedVisibility(
+                                visible = draggingFiles,
+                                enter = fadeIn(tween(120)),
+                                exit = fadeOut(tween(100)),
+                                modifier = Modifier.fillMaxSize(),
+                            ) {
+                                DesktopDropFilesOverlay()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DesktopAppContent(model: DesktopAppModel) {
+    val state by model.state.collectAsState()
+    val screenViewer by model.screenSessions.state.collectAsState()
+    val downloads by model.fileDownloads.state.collectAsState()
+    val environments by model.environments.collectAsState()
+    val draft by model.draft.collectAsState()
+    val notice by model.notice.collectAsState()
+    val sendOutcomes by model.sendOutcomes.collectAsState()
+    val sendsInFlight by model.sendsInFlight.collectAsState()
+    val stopPending by model.stopPending.collectAsState()
+    val queueOperations by model.queueOperationPending.collectAsState()
+    val working by model.working.collectAsState()
+    val sshHostKey by model.sshHostKey.collectAsState()
+    val sshLogin by model.sshLogin.collectAsState()
+    val connectionAttempt by model.connectionAttempt.collectAsState()
+    val machineProbes by model.machineProbes.collectAsState()
+    val usage by model.usage.collectAsState()
+    val issueList by model.issues.collectAsState()
+    val issueDetail by model.issueDetail.collectAsState()
+    val issueLinkPending by model.issueLinkPending.collectAsState()
+    val issueStart by model.issueStart.collectAsState()
+    val issueLinkNotice by model.issueLinkNotice.collectAsState()
+    val hideTestFiles by model.hideTestFiles.collectAsState()
+    val portBrowser by model.portForwards.browser.collectAsState()
+    val stoppedForwards by model.portForwards.stoppedNotices.collectAsState()
+    val refreshing by model.isRefreshing.collectAsState()
+    val newThreadDrafts by model.newThreadComposerDrafts.collectAsState()
+    val replyPreviews by model.replyDraftPreviews.collectAsState()
+    val draftsLoaded by model.composerDraftsLoaded.collectAsState()
+    val composerAttachmentsMap by model.composerAttachments.collectAsState()
+    val attachmentUploading by model.attachmentUploading.collectAsState()
+    val attachmentUploadProgress by model.attachmentUploadProgress.collectAsState()
+    val attachmentError by model.attachmentError.collectAsState()
+    val dismissedSuggestions by model.dismissedPromptSuggestions.collectAsState()
+    val sideChatState by model.sideChat.collectAsState()
+    val handoffState by model.handoff.state.collectAsState()
+    val workspaceMissing by model.workspaceRecovery.state.collectAsState()
+    val workspaceMoves by model.workspaceMoves.state.collectAsState()
+    val mcpSignInState by model.mcpSignIn.state.collectAsState()
+    val appearance by model.appearance.collectAsState()
+    val threadIcons by model.threadIcons.collectAsState()
+    val providerActionBusy by model.providerActionBusy.collectAsState()
+    val settingsNotice by model.settingsNotice.collectAsState()
+    val settingsActions = remember(hideTestFiles, providerActionBusy, settingsNotice) {
+        SettingsActions(
+            onUpdateAppearance = model::updateAppearance,
+            onResetAppearance = model::resetAppearance,
+            keepConnected = false,
+            onKeepConnectedChange = {},
+            agentNotifications = false,
+            onAgentNotificationsChange = {},
+            hideTestFiles = hideTestFiles,
+            onHideTestFilesChange = model::setHideTestFiles,
+            isDesktop = true,
+            onRefreshProviders = model::refreshProviders,
+            onUpdateProvider = model::updateProvider,
+            onUpdateAllProviders = model::updateAllProviders,
+            onUpdateProviderInstance = model::updateProviderInstance,
+            onToggleModelFavorite = model::setModelFavorite,
+            onToggleModelHidden = model::setModelHidden,
+            onUpdateServerSettings = model::updateServerSettings,
+            onSetDefaultRuntimeMode = model::setDefaultRuntimeMode,
+            onRunStorageCleanup = model::runStorageCleanup,
+            providerActionBusy = providerActionBusy,
+            settingsNotice = settingsNotice,
+            appVersionLabel = "v0.28.0-custom.37",
+        )
+    }
+
+    val issuesUi = remember(issueList, issueDetail, issueLinkPending, issueStart, issueLinkNotice) {
+        IssuesUi(
+            issueList, issueDetail, model.issuesController::open, model.issuesController::setQuery, model.issuesController::refresh,
+            model.issuesController::loadMore, model.issuesController::retry, model.issueDetailController::open,
+            model.issueDetailController::refresh, model.issueDetailController::retry, model.issueDetailController::loadOlderComments,
+            model::openIssueThread, model.issuesController::resolveLink, model::linkIssue, model::unlinkIssue, issueLinkPending,
+            issueStart, model::startThreadFromIssue, model::replaceIssueStartDraft, model::keepIssueStartDraft, model::cancelIssueStart,
+            issueLinkNotice, model::retryIssueLink, model::dismissIssueLinkNotice, onRetryTracker = model.issuesController::retryTracker,
+        )
+    }
+    val changesUi = remember(hideTestFiles) { ChangesUi(model::loadTurnDiff, hideTestFiles, model::setHideTestFiles) }
+    val pullRequestUi = remember {
+        PullRequestUi(
+            model::prPanel, model::refreshPullRequest, model::loadPullRequestDiff, model::runPullRequestAction, model::commentOnPullRequest,
+            model.pullRequestBusy, model.pullRequestErrors, model::dismissPullRequestError,
+            loadFilesViewed = model::loadPullRequestFilesViewed, setFileViewed = model::setPullRequestFileViewed,
+        )
+    }
+    val composerDraftUi = remember(newThreadDrafts, replyPreviews, draftsLoaded) {
+        ComposerDraftUi(
+            newThreadDrafts + replyPreviews, model::composerDraft, model::updateComposerDraft, model::clearComposerDraft,
+            model::discardComposerDraft, model::restoreComposerDraft, model::moveComposerDraft, model::updateComposerDraftText, draftsLoaded,
+        )
+    }
+    val composerAttachmentUi = remember(composerAttachmentsMap, Triple(attachmentUploading, attachmentUploadProgress, attachmentError)) {
+        ComposerAttachmentUi(
+            pendingForKey = { key -> composerAttachmentsMap[key].orEmpty() },
+            uploading = attachmentUploading,
+            uploadProgress = attachmentUploadProgress,
+            error = attachmentError,
+            onAddUris = model::addComposerAttachments,
+            onRemove = model::removeComposerAttachment,
+            onClearError = model::clearAttachmentError,
+        )
+    }
+    val sideChatUi = remember(sideChatState) {
+        SideChatUi(sideChatState.inFlight, sideChatState.result, model::startSideChat, model::consumeSideChatResult, model::deleteSideChat)
+    }
+    val adoption = threadAdoption(handoffState, state)
+    val handoffUi = remember(handoffState, environments, state.threadHandoffSupported, state.canWriteThreads, state.connection, state.shellLive, adoption) {
+        handoffUi(handoffState, environments, state, model.handoff, model::openHandoffThread)
+    }
+    val canMoveWorkspace = workspaceMoves.allows(state)
+    val workspaceUi = remember(workspaceMissing, workspaceMoves, canMoveWorkspace) {
+        ThreadWorkspaceUi(
+            workspaceMissing, canMoveWorkspace, workspaceMoves.sheet, workspaceMoves.busy,
+            model.workspaceRecovery::checkAgain, model.workspaceMoves::openSheet, model.workspaceMoves::move, model.workspaceMoves::closeSheet,
+        )
+    }
+    val promptSuggestionUi = remember(dismissedSuggestions) { PromptSuggestionUi(dismissedSuggestions, model::dismissPromptSuggestion) }
+    val mcpSignInUi = remember(mcpSignInState, state.environment?.id, state.connection, state.canManageProviders) {
+        mcpSignInUi(mcpSignInState, state, model.mcpSignIn)
+    }
+    val conversationExtrasUi = remember(model) {
+        ConversationExtrasUi(
+            onSetRuntimeMode = model::setRuntimeMode,
+            onSetInteractionMode = model::setInteractionMode,
+            onApproveProposedPlan = model::approveProposedPlan,
+            onAnswerSecretRequest = model::answerSecretRequest,
+            onAnswerLinkRequest = model::answerLinkRequest,
+            onAnswerFeedbackRequest = model::answerFeedbackRequest,
+            onRespondWithFeedback = model::respondWithFeedback,
+            onDismissUserInput = model::dismissUserInput,
+            onRespondChildApproval = model::respondChildApproval,
+            observeCommandOutput = model::observeCommandOutput,
+            onForceStopThread = model::forceStopThread,
+            onSetTodoBarTucked = model::setTodoBarTucked,
+            resolveRollbackTarget = model::resolveRollbackTarget,
+            onRollbackCheckpoint = model::rollbackCheckpoint,
+            onEditQueuedMessage = model::editQueued,
+            onSearchProjectEntries = model::searchProjectEntries,
+            onSearchThreadMessages = model::searchThreadMessages,
+            onBrowseFilesystem = model::browseFilesystem,
+            onEnsureProjectForDirectory = model::ensureProjectForDirectory,
+            onRefreshProviderWorkspaceCommands = model::refreshProviderWorkspaceCommands,
+        )
+    }
+
+    val threadIconStore = remember(threadIcons, model) {
+        ThreadIconStoreUi(
+            icons = threadIcons,
+            onSave = model::saveThreadIcon,
+            onClear = model::clearThreadIcon,
+            onImportImage = model::importThreadIconImage,
+        )
+    }
+
+    ProvideWindowFold {
+        CompositionLocalProvider(
+            LocalMcpSignIn provides mcpSignInUi,
+            LocalConversationExtras provides conversationExtrasUi,
+            LocalThreadIcons provides threadIconStore,
+        ) {
+            TrefoilApp(
+                onThreadShown = model::setThreadShown,
+                onHtmlPreviewTheme = model::setHtmlPreviewTheme,
+                usageOpenRequest = null,
+                pairLinkRequest = null,
+                openedThread = null,
+                onOpenedThreadShown = {},
+                usage = usage,
+                issues = issuesUi,
+                onOpenUsage = model.usageController::open,
+                onUsageRange = model.usageController::selectRange,
+                onRefreshUsage = model.usageController::refresh,
+                onRetryUsage = model.usageController::retry,
+                onAnswerUsageAccess = model.usageController::answerAccess,
+                state = state.copy(error = notice ?: state.error, busy = working || state.busy),
+                savedEnvironments = environments,
+                onPair = model::pair,
+                onConnect = model::selectMachine,
+                onSelectThread = model::selectThread,
+                onSend = model::send,
+                onSubmitMessage = model::submitMessage,
+                onConsumeSendOutcome = model::consumeSendOutcome,
+                stopPendingKeys = stopPending,
+                queueOperationKeys = queueOperations,
+                sendOutcomes = sendOutcomes,
+                sendsInFlight = sendsInFlight,
+                onStop = model::stopThread,
+                onCancelQueued = model::cancelQueued,
+                onSteerQueued = model::steerQueued,
+                onResumeQueue = model::resumeQueue,
+                onStopSubagent = model::stopSubagent,
+                onOpenInspector = model::openInspector,
+                onCloseInspector = model::closeInspector,
+                onThreadAction = model::threadAction,
+                isRefreshing = refreshing,
+                onRefresh = model::refresh,
+                composerDrafts = composerDraftUi,
+                composerAttachments = composerAttachmentUi,
+                onSendWithAttachments = model::sendWithAttachments,
+                promptSuggestions = promptSuggestionUi,
+                sideChat = sideChatUi,
+                handoff = handoffUi,
+                workspace = workspaceUi,
+                onUndoSettlement = model::undoSettlement,
+                onLoadActivity = model::loadActivity,
+                history = state.threadHistory,
+                onLoadEarlierHistory = model::loadEarlierHistory,
+                screenViewer = screenViewer,
+                onRefreshScreens = model.screenSessions::refresh,
+                onOpenScreen = model.screenSessions::open,
+                onCloseScreen = model.screenSessions::close,
+                isScreenAccessCurrent = model.screenSessions::isCurrent,
+                fileDownloadUi = FileDownloadUi(
+                    state.environment?.id,
+                    state.selectedThreadId,
+                    state.connection == ConnectionStatus.Connected && (state.canRead || state.canWrite),
+                    downloads,
+                    { environmentId, threadId, reference -> model.fileDownloads.download(reference, environmentId, threadId) },
+                    { environmentId, threadId, reference -> model.fileDownloads.cancel(reference, environmentId, threadId) },
+                    { model.openDownloaded(it) },
+                    { model.revealDownloaded(it) },
+                    { model.openDownloaded(it) },
+                    imageLoader = model.fileDownloads.images,
+                    htmlLoader = model.fileDownloads.htmlRenders,
+                ),
+                portBrowser = portBrowser,
+                onOpenPortInApp = model.portForwards::openInApp,
+                onOpenPortExternal = model.portForwards::openExternal,
+                onStopPortForward = model.portForwards::stop,
+                onForwardPort = model.portForwards::forwardManual,
+                onClosePortBrowser = model.portForwards::closeBrowser,
+                stoppedForwards = stoppedForwards,
+                onDismissStoppedForwards = model::dismissStoppedForwards,
+                onRespond = model::respond,
+                draft = draft,
+                sendFailed = model.sendFailed,
+                onStartDraft = model::startDraft,
+                onCancelDraft = model::cancelDraft,
+                onSetRuntimeMode = model::setRuntimeMode,
+                onSetModel = model::setModel,
+                onSetModelOption = model::setModelOption,
+                onSetModelFavorite = model::setModelFavorite,
+                onReconnect = model::reconnect,
+                onDisconnect = model::disconnect,
+                onForget = model::forget,
+                onSshConnect = model::connectSsh,
+                sshHostKey = sshHostKey,
+                onTrustSsh = model::trustSsh,
+                onCancelSsh = model::cancelSsh,
+                sshLogin = sshLogin,
+                connectionAttempt = connectionAttempt,
+                onSshKeyPickerActive = {},
+                machineProbes = machineProbes,
+                onAllowLocalNetworkHttp = model::allowLocalNetworkHttp,
+                keepConnected = false,
+                onKeepConnectedChange = {},
+                agentNotifications = false,
+                onAgentNotificationsChange = {},
+                changes = changesUi,
+                pullRequests = pullRequestUi,
+                appearance = appearance,
+                settingsActions = settingsActions,
+            )
+        }
+    }
+}
+
+@Composable
+private fun DesktopDropFilesOverlay() {
+    val c = Tf.colors
+    val cardShape = RoundedCornerShape(18.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(c.bg.copy(alpha = 0.52f))
+            .padding(24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(
+            shape = cardShape,
+            color = c.sheet.copy(alpha = 0.94f),
+            tonalElevation = 2.dp,
+            shadowElevation = 6.dp,
+            modifier = Modifier
+                .clip(cardShape)
+                .drawWithContent {
+                    drawContent()
+                    val strokePx = 1.5.dp.toPx()
+                    val radiusPx = 18.dp.toPx()
+                    drawRoundRect(
+                        color = c.accent.copy(alpha = 0.72f),
+                        cornerRadius = CornerRadius(radiusPx, radiusPx),
+                        style = Stroke(
+                            width = strokePx,
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f),
+                        ),
+                    )
+                },
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 36.dp, vertical = 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = TfIcons.Attach,
+                    contentDescription = null,
+                    tint = c.accent,
+                    modifier = Modifier.size(28.dp),
+                )
+                Text(
+                    text = tr("Drop files to attach", "松手添加文件为附件"),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = c.text,
+                )
+            }
+        }
+    }
+}

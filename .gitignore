@@ -1,0 +1,13 @@
+.gradle/
+.kotlin/
+**/build/
+local.properties
+*.jks
+*.keystore
+*.p12
+keystore.properties
+.superpowers/
+.worktrees/
+.DS_Store
+
+__pycache__/

@@ -1,0 +1,19 @@
+<resources>
+    <!-- assistant citations -->
+    <string name="citation_label">引用自回复</string>
+    <string name="citation_quote_description">引用自回复：%1$s</string>
+    <string name="citation_cite_action">引用此回复片段</string>
+    <string name="citation_sheet_title">引用回复</string>
+    <string name="citation_sheet_hint">长按文本并拖动，选择要引用的片段。</string>
+    <string name="citation_selected_count">已选 %1$d / %2$d 字符</string>
+    <string name="citation_comment_label">补充说明（可选）</string>
+    <string name="citation_add">添加引用</string>
+    <string name="citation_cancel">取消</string>
+    <string name="citation_save">保存</string>
+    <string name="citation_remove">移除引用</string>
+    <string name="citation_edit_title">引用</string>
+    <string name="citation_go_to_message">定位到原消息</string>
+    <string name="citation_error_too_long">引用最多不能超过 %1$d 个字符。</string>
+    <string name="citation_error_comment_too_long">补充说明最多不能超过 %1$d 个字符。</string>
+    <string name="citation_error_no_room">当前草稿已没有空间添加更多引用。</string>
+</resources>

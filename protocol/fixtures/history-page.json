@@ -1,0 +1,16 @@
+{
+  "snapshotSequence": 42,
+  "items": [
+    {"position": 0, "visibility": "local", "sourceThreadId": "thread-fixture", "sourceItemId": "item-0",
+     "item": {"id": "item-0", "type": "user_message", "threadId": "thread-fixture", "runId": null, "nodeId": null, "messageId": "message-0", "text": "Fixture question", "ordinal": 1, "status": "completed"}},
+    {"position": 1, "visibility": "local", "sourceThreadId": "thread-fixture", "sourceItemId": "item-1",
+     "item": {"id": "item-1", "type": "assistant_message", "threadId": "thread-fixture", "runId": null, "nodeId": null, "messageId": "message-1", "text": "Fixture answer one", "ordinal": 2, "status": "completed"}},
+    {"position": 2, "visibility": "local", "sourceThreadId": "thread-fixture", "sourceItemId": "item-2",
+     "item": {"id": "item-2", "type": "assistant_message", "threadId": "thread-fixture", "runId": null, "nodeId": null, "messageId": "message-2", "text": "Fixture answer two", "ordinal": 3, "status": "completed"}}
+  ],
+  "nextCursor": "fixture-cursor-before-0",
+  "hasMoreHistory": true,
+  "subagents": [
+    {"id": "agent-fixture", "parentThreadId": "thread-fixture", "childThreadId": "thread-fixture-child", "status": "completed", "model": "fixture-model"}
+  ]
+}

@@ -1,0 +1,386 @@
+package com.tajchert.trefoil.core.session
+
+import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.core.protocol.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
+import kotlinx.serialization.json.*
+import okhttp3.*
+import okhttp3.mockwebserver.*
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.Timeout
+import java.util.concurrent.TimeUnit
+
+class T3ClientTest {
+ /** A hang fails in seconds instead of parking the test worker. */
+ @get:Rule val timeout: Timeout = Timeout.seconds(30)
+ private fun T3Client.derivedHttp() = T3Client::class.java.getDeclaredField("http").apply { isAccessible = true }.get(this) as OkHttpClient
+
+ @Test fun sharedHttpKeepsThePoolAndClosingASiblingLeavesItWarm() = runBlocking {
+   val server = MockWebServer(); server.start()
+   val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+   val shared = OkHttpClient()
+   val client = T3Client(scope, http = shared); val sibling = T3Client(scope, http = shared)
+   try {
+     val http = client.derivedHttp()
+     assertSame(shared.connectionPool, http.connectionPool)
+     assertSame(shared.connectionPool, sibling.derivedHttp().connectionPool)
+     assertFalse(http.followRedirects); assertFalse(http.followSslRedirects)
+     assertTrue("The shared client itself is left as it was", shared.followRedirects)
+     repeat(2) { server.enqueue(MockResponse().setBody("ok")) }
+     http.newCall(Request.Builder().url(server.url("/a")).build()).execute().use { it.body!!.string() }
+     assertEquals(0, server.takeRequest().sequenceNumber)
+     sibling.close()
+     assertEquals("Closing a sibling keeps the shared pool's warm connection", 1, shared.connectionPool.idleConnectionCount())
+     http.newCall(Request.Builder().url(server.url("/b")).build()).execute().use { it.body!!.string() }
+     assertEquals("Second request reuses the pooled connection", 1, server.takeRequest().sequenceNumber)
+   } finally { client.close(); scope.cancel(); shared.connectionPool.evictAll(); server.shutdown() }
+ }
+
+ @Test fun privatePoolIsEvictedOnClose() = runBlocking {
+   val server = MockWebServer(); server.start()
+   val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+   val client = T3Client(scope)
+   try {
+     server.enqueue(MockResponse().setBody("ok"))
+     val http = client.derivedHttp()
+     http.newCall(Request.Builder().url(server.url("/a")).build()).execute().use { it.body!!.string() }
+     assertEquals(1, http.connectionPool.idleConnectionCount())
+     client.close()
+     assertEquals(0, http.connectionPool.idleConnectionCount())
+   } finally { scope.cancel(); server.shutdown() }
+ }
+
+ @Test fun cancellationDuringConfigurationClosesSession() = runBlocking {
+   val server = MockWebServer(); server.start()
+   val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+   val client = T3Client(scope)
+   val requested = CompletableDeferred<Unit>()
+   server.enqueue(json(descriptor))
+   server.enqueue(json("""{"authenticated":true,"permissions":["orchestration:operate"]}"""))
+   server.enqueue(json("""{"ticket":"fixture-ticket"}"""))
+   server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+     override fun onMessage(webSocket: WebSocket, text: String) { if (text.contains("subscribeServerConfig")) requested.complete(Unit) }
+     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+   }))
+   try {
+     val attempt = launch { client.connect(SavedEnvironment("env-1", "Test", server.url("/").toString(), "fixture-token")) }
+     withTimeout(5000) { requested.await() }
+     attempt.cancelAndJoin()
+     assertEquals(ConnectionStatus.Disconnected, client.state.value.connection)
+     assertFalse(client.state.value.canWrite)
+   } finally { client.close(); scope.cancel(); server.shutdown() }
+ }
+
+ @Test fun configurationTimeoutClosesSessionAndReportsFailure() = runBlocking {
+   val server = MockWebServer(); server.start()
+   val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+   val client = T3Client(scope, requestTimeoutMillis = 100)
+   server.enqueue(json(descriptor))
+   server.enqueue(json("""{"authenticated":true,"permissions":["orchestration:operate"]}"""))
+   server.enqueue(json("""{"ticket":"fixture-ticket"}"""))
+   server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+   }))
+   try {
+     try { client.connect(SavedEnvironment("env-1", "Test", server.url("/").toString(), "fixture-token")); fail("A configuration timeout must fail") }
+     catch (error: PairingException) { assertTrue(error.message.orEmpty().contains("timed out")) }
+     assertEquals(ConnectionStatus.Error, client.state.value.connection)
+     assertFalse(client.state.value.canWrite)
+     assertTrue(client.state.value.error.orEmpty().contains("timed out"))
+   } finally { client.close(); scope.cancel(); runCatching { server.shutdown() } }
+ }
+
+ private val descriptor = """{"environmentId":"env-1","label":"Test","orchestrationProtocolVersion":2,"capabilities":{}}"""
+ private fun json(body: String) = MockResponse().setHeader("Content-Type", "application/json").setBody(body)
+ @Test fun privateLanHttpRequiresOptInAndNeverAllowsPublicHosts() = runBlocking {
+   val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default); val client = T3Client(scope)
+   try {
+     try { client.pair("http://192.168.1.20:3773/pair#token=fixture-token", "Phone"); fail("Consent required before any request") }
+     catch (error: PairingException) { assertTrue(error.message.orEmpty().contains("unencrypted HTTP")); assertFalse(error.message.orEmpty().contains("fixture-token")) }
+     val savedLan = SavedEnvironment("fixture", "Test", "http://192.168.1.20/", "fixture-token", allowInsecureHttp = true)
+     assertEquals("192.168.1.20", validatedEnvironmentUrl(savedLan.baseUrl, savedLan.allowInsecureHttp).host)
+     try { validatedEnvironmentUrl(savedLan.baseUrl, savedLan.copy(allowInsecureHttp = false).allowInsecureHttp); fail("Saved LAN flag is required") } catch (_: PairingException) { }
+     listOf("http://8.8.8.8/", "http://192.168.1.20.example.test/", "http://169.254.1.1/", "http://100.64.1.1/", "http://010.0.0.1/", "http://10.1/", "http://%31%30.0.0.1/").forEach {
+       try { validatedEnvironmentUrl(it, true); fail("Public or ambiguous HTTP must fail") } catch (_: PairingException) { }
+     }
+     assertTrue(validatedEnvironmentUrl("https://example.test/", false).isHttps)
+     try { client.connect(SavedEnvironment("fixture", "Test", "http://8.8.8.8/", "fixture-token", allowInsecureHttp = true)); fail("Saved flag cannot allow public HTTP") } catch (_: PairingException) { }
+   } finally { client.close(); scope.cancel() }
+ }
+ @Test fun loopbackNeedsNoConsentAndServerResponsesAreSanitized() = runBlocking {
+   val server = MockWebServer(); server.start()
+   val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default); val client = T3Client(scope)
+   try {
+     server.enqueue(json(descriptor)); server.enqueue(json("""{"access_token":"fixture-token","token_type":"Bearer"}"""))
+     val saved = client.pair(server.url("/pair#token=fixture-bootstrap").toString(), "Phone", true)
+     // Loopback requires no exception and does not persist an unnecessary LAN permission.
+     assertFalse(saved.allowInsecureHttp)
+     server.enqueue(json(descriptor)); server.enqueue(json("invalid fixture-sensitive-response"))
+     try { client.pair(server.url("/pair#token=fixture-bootstrap").toString(), "Phone"); fail("Invalid response") }
+     catch (error: PairingException) { assertFalse(error.message.orEmpty().contains("fixture-sensitive-response")) }
+   } finally { client.close(); scope.cancel(); server.shutdown() }
+ }
+ @Test fun exchangesOnlyBootstrapAndRejectsRedirect() = runBlocking {
+   val server = MockWebServer(); server.start()
+   val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default); val client = T3Client(scope)
+   try {
+     server.enqueue(json(descriptor)); server.enqueue(json("""{"access_token":"bearer-secret","token_type":"Bearer"}"""))
+     val saved = client.pair(server.url("/pair#token=bootstrap-secret").toString(), "Phone")
+     assertEquals("bearer-secret", saved.accessToken); assertFalse(saved.baseUrl.contains("secret"))
+     assertEquals("/.well-known/t3/environment", server.takeRequest().path)
+     val exchange = server.takeRequest(); assertEquals("/oauth/token", exchange.path)
+     assertTrue(exchange.body.readUtf8().contains("subject_token=bootstrap-secret"))
+     server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "https://elsewhere.invalid/"))
+     try { client.pair(server.url("/pair#token=secret").toString(), "Phone"); fail("Redirect must fail") } catch (_: PairingException) { }
+     assertEquals(3, server.requestCount)
+   } finally { client.disconnect(); scope.cancel(); runCatching { server.shutdown() } }
+ }
+ @Test fun rejectsRemoteHttpAndIncompatibleProtocolBeforeTokenExchange() = runBlocking {
+   val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default); val client = T3Client(scope)
+   val server = MockWebServer(); server.start()
+   try {
+     try { client.pair("http://remote.example/pair#token=secret", "Phone"); fail("TLS required") } catch (_: IllegalArgumentException) { }
+     server.enqueue(json("""{"environmentId":"env","orchestrationProtocolVersion":1}"""))
+     try { client.pair(server.url("/pair#token=secret").toString(), "Phone"); fail("Protocol must fail") } catch (_: IllegalArgumentException) { }
+     assertEquals(1, server.requestCount)
+   } finally { client.disconnect(); scope.cancel(); server.shutdown() }
+ }
+ @Test fun newerEventKeepsWritesDisabledUntilItsRefreshCompletes() = runBlocking {
+   val server = MockWebServer(); server.dispatcher = LinkStateTolerantQueue(); server.start()
+   val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default); val client = T3Client(scope)
+   val websocket = CompletableDeferred<WebSocket>(); val threadStream = CompletableDeferred<String>()
+   val reads = kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+   val projection = """{"thread":{"id":"t"},"messages":[],"runs":[],"turnItems":[],"runtimeRequests":[]}"""
+   val listener = object : WebSocketListener() {
+     override fun onOpen(webSocket: WebSocket, response: Response) { websocket.complete(webSocket) }
+     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+     override fun onMessage(webSocket: WebSocket, text: String) {
+       val frame = EffectRpc.decode(text).single(); if (frame.string("_tag") != "Request") return
+       val id = frame.string("id")
+       when (frame.string("tag")) {
+         "server.getConfig" -> webSocket.send("""{"_tag":"Exit","requestId":"$id","exit":{"_tag":"Success","value":{"providers":[]}}}""")
+         "subscribeServerConfig" -> webSocket.send("""{"_tag":"Chunk","requestId":"$id","values":[{"version":1,"type":"snapshot","config":{"providers":[]}}]}""")
+         "orchestration.subscribeShell" -> webSocket.send("""{"_tag":"Chunk","requestId":"$id","values":[{"kind":"snapshot","snapshot":{"projects":[],"threads":[]}},{"kind":"synchronized"}]}""")
+         "orchestration.subscribeThread" -> { threadStream.complete(id); webSocket.send("""{"_tag":"Chunk","requestId":"$id","values":[{"kind":"snapshot","projection":$projection},{"kind":"event","sequence":0,"event":{"type":"future.additive"}},{"kind":"synchronized"}]}""") }
+         "orchestration.getThreadProjection" -> reads.trySend(id)
+       }
+     }
+   }
+   try {
+     server.enqueue(json(descriptor)); server.enqueue(json("""{"authenticated":true,"permissions":["orchestration:operate"]}""")); server.enqueue(json("""{"ticket":"ticket"}""")); server.enqueue(MockResponse().withWebSocketUpgrade(listener))
+     client.connect(SavedEnvironment("env-1", "Test", server.url("/").toString(), "secret"))
+     withTimeout(5000) { client.state.first { it.canWrite } }; client.selectThread("t")
+     val socket = websocket.await(); val stream = threadStream.await()
+     val replayRead = withTimeout(5000) { reads.receive() }; assertFalse(client.state.value.canWrite)
+     socket.send("""{"_tag":"Exit","requestId":"$replayRead","exit":{"_tag":"Success","value":$projection}}""")
+     withTimeout(5000) { client.state.first { it.canWrite } }
+     fun event(sequence: Int) { socket.send("""{"_tag":"Chunk","requestId":"$stream","values":[{"kind":"event","sequence":$sequence,"event":{"type":"future.additive"}}]}""") }
+     fun complete(id: String) { socket.send("""{"_tag":"Exit","requestId":"$id","exit":{"_tag":"Success","value":$projection}}""") }
+     event(1); val first = withTimeout(5000) { reads.receive() }; assertFalse(client.state.value.canWrite)
+     event(2)
+     // The next ping is processed after event 2 on the ordered WebSocket input.
+     socket.send("""{"_tag":"Pong"}""")
+     delay(100)
+     complete(first)
+     val second = withTimeout(5000) { reads.receive() }; assertFalse(client.state.value.canWrite)
+     complete(second); withTimeout(5000) { client.state.first { it.canWrite } }; Unit
+   } finally { client.disconnect(); scope.cancel(); server.shutdown() }
+ }
+ @Test fun writeDuringEventRefreshWaitsForFreshProjectionAndSendsOnce() = runBlocking {
+   val server = MockWebServer(); server.dispatcher = LinkStateTolerantQueue(); server.start()
+   val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default); val client = T3Client(scope)
+   val websocket = CompletableDeferred<WebSocket>(); val threadStream = CompletableDeferred<String>()
+   val reads = kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+   val dispatched = kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+   val projection = """{"thread":{"id":"t"},"messages":[],"runs":[],"turnItems":[],"runtimeRequests":[]}"""
+   val listener = object : WebSocketListener() {
+     override fun onOpen(webSocket: WebSocket, response: Response) { websocket.complete(webSocket) }
+     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+     override fun onMessage(webSocket: WebSocket, text: String) {
+       val frame = EffectRpc.decode(text).single(); if (frame.string("_tag") != "Request") return
+       val id = frame.string("id")
+       when (frame.string("tag")) {
+         "server.getConfig" -> webSocket.send("""{"_tag":"Exit","requestId":"$id","exit":{"_tag":"Success","value":{"providers":[]}}}""")
+         "subscribeServerConfig" -> webSocket.send("""{"_tag":"Chunk","requestId":"$id","values":[{"version":1,"type":"snapshot","config":{"providers":[]}}]}""")
+         "orchestration.subscribeShell" -> webSocket.send("""{"_tag":"Chunk","requestId":"$id","values":[{"kind":"snapshot","snapshot":{"projects":[],"threads":[]}},{"kind":"synchronized"}]}""")
+         "orchestration.subscribeThread" -> { threadStream.complete(id); webSocket.send("""{"_tag":"Chunk","requestId":"$id","values":[{"kind":"snapshot","projection":$projection},{"kind":"synchronized"}]}""") }
+         "orchestration.getThreadProjection" -> reads.trySend(id)
+         "orchestration.dispatchCommand" -> { dispatched.trySend(frame.obj("payload").string("type")); webSocket.send("""{"_tag":"Exit","requestId":"$id","exit":{"_tag":"Success","value":{"sequence":9}}}""") }
+       }
+     }
+   }
+   try {
+     server.enqueue(json(descriptor)); server.enqueue(json("""{"authenticated":true,"permissions":["orchestration:operate"]}""")); server.enqueue(json("""{"ticket":"ticket"}""")); server.enqueue(MockResponse().withWebSocketUpgrade(listener))
+     client.connect(SavedEnvironment("env-1", "Test", server.url("/").toString(), "secret"))
+     withTimeout(5000) { client.state.first { it.canWrite } }; client.selectThread("t")
+     val socket = websocket.await(); val stream = threadStream.await()
+     withTimeout(5000) { client.state.first { it.canWrite && it.selectedThreadId == "t" } }
+     // An agent event makes the projection stale; the shell (and so new threads) stays writable.
+     socket.send("""{"_tag":"Chunk","requestId":"$stream","values":[{"kind":"event","sequence":1,"event":{"type":"future.additive"}}]}""")
+     val read = withTimeout(5000) { reads.receive() }
+     assertFalse(client.state.value.canWrite); assertTrue(client.state.value.canWriteThreads)
+     val send = scope.async { client.sendMessage("fixture") }
+     delay(200)
+     assertTrue("nothing is sent against a stale projection", dispatched.tryReceive().isFailure)
+     socket.send("""{"_tag":"Exit","requestId":"$read","exit":{"_tag":"Success","value":$projection}}""")
+     withTimeout(5000) { send.await() }
+     assertEquals("message.dispatch", dispatched.tryReceive().getOrNull())
+     delay(100); assertTrue("sent exactly once", dispatched.tryReceive().isFailure)
+   } finally { client.disconnect(); scope.cancel(); server.shutdown() }
+ }
+ @Test fun writeWaitingForRefreshFailsWithoutSendingWhenConnectionDrops() = runBlocking {
+   val server = MockWebServer(); server.dispatcher = LinkStateTolerantQueue(); server.start()
+   val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default); val client = T3Client(scope)
+   val websocket = CompletableDeferred<WebSocket>(); val threadStream = CompletableDeferred<String>()
+   val reads = kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+   val dispatched = java.util.concurrent.atomic.AtomicInteger()
+   val projection = """{"thread":{"id":"t"},"messages":[],"runs":[],"turnItems":[],"runtimeRequests":[]}"""
+   val listener = object : WebSocketListener() {
+     override fun onOpen(webSocket: WebSocket, response: Response) { websocket.complete(webSocket) }
+     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+     override fun onMessage(webSocket: WebSocket, text: String) {
+       val frame = EffectRpc.decode(text).single(); if (frame.string("_tag") != "Request") return
+       val id = frame.string("id")
+       when (frame.string("tag")) {
+         "server.getConfig" -> webSocket.send("""{"_tag":"Exit","requestId":"$id","exit":{"_tag":"Success","value":{"providers":[]}}}""")
+         "subscribeServerConfig" -> webSocket.send("""{"_tag":"Chunk","requestId":"$id","values":[{"version":1,"type":"snapshot","config":{"providers":[]}}]}""")
+         "orchestration.subscribeShell" -> webSocket.send("""{"_tag":"Chunk","requestId":"$id","values":[{"kind":"snapshot","snapshot":{"projects":[],"threads":[]}},{"kind":"synchronized"}]}""")
+         "orchestration.subscribeThread" -> { threadStream.complete(id); webSocket.send("""{"_tag":"Chunk","requestId":"$id","values":[{"kind":"snapshot","projection":$projection},{"kind":"synchronized"}]}""") }
+         "orchestration.getThreadProjection" -> reads.trySend(id)
+         "orchestration.dispatchCommand" -> dispatched.incrementAndGet()
+       }
+     }
+   }
+   try {
+     server.enqueue(json(descriptor)); server.enqueue(json("""{"authenticated":true,"permissions":["orchestration:operate"]}""")); server.enqueue(json("""{"ticket":"ticket"}""")); server.enqueue(MockResponse().withWebSocketUpgrade(listener))
+     client.connect(SavedEnvironment("env-1", "Test", server.url("/").toString(), "secret"))
+     withTimeout(5000) { client.state.first { it.canWrite } }; client.selectThread("t")
+     val socket = websocket.await(); val stream = threadStream.await()
+     withTimeout(5000) { client.state.first { it.canWrite && it.selectedThreadId == "t" } }
+     socket.send("""{"_tag":"Chunk","requestId":"$stream","values":[{"kind":"event","sequence":1,"event":{"type":"future.additive"}}]}""")
+     withTimeout(5000) { reads.receive() }
+     val send = scope.async { runCatching { client.sendMessage("fixture") } }
+     delay(200)
+     socket.close(1001, "fixture drop")
+     assertTrue(withTimeout(5000) { send.await() }.isFailure)
+     delay(100); assertEquals(0, dispatched.get())
+   } finally { client.disconnect(); scope.cancel(); server.shutdown() }
+ }
+ @Test fun streamsFullProjectionAcknowledgesAndDoesNotReplayMutation() = runBlocking {
+   val server = MockWebServer(); server.dispatcher = LinkStateTolerantQueue(); server.start()
+   val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default); val client = T3Client(scope)
+   val mutations = mutableListOf<JsonObject>(); val acks = mutableListOf<String>()
+   var ws: WebSocket? = null
+   val listener = object : WebSocketListener() {
+     override fun onOpen(webSocket: WebSocket, response: Response) { ws = webSocket }
+     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+     override fun onMessage(webSocket: WebSocket, text: String) {
+       val request = EffectRpc.decode(text).single()
+       if (request.string("_tag") == "Ack") { synchronized(acks) { acks.add(request.string("requestId")) }; return }
+       if (request.string("_tag") != "Request") return
+       val id = request.string("id")
+       fun chunk(value: String) { webSocket.send("""{"_tag":"Chunk","requestId":"$id","values":[$value]}""") }
+       when (request.string("tag")) {
+         "server.getConfig" -> webSocket.send("""{"_tag":"Exit","requestId":"$id","exit":{"_tag":"Success","value":{"providers":[{"instanceId":"codex","driver":"codex","displayName":"Fixture Codex","accentColor":"#123456","enabled":true,"models":[{"slug":"test","name":"Test"}]},{"instanceId":"historical-account","driver":"claudeAgent","displayName":"Previous account","enabled":false,"models":[{"slug":"hidden","name":"Hidden"}]}]}}}""")
+         "subscribeServerConfig" -> webSocket.send("""{"_tag":"Chunk","requestId":"$id","values":[{"version":1,"type":"snapshot","config":{"providers":[{"instanceId":"codex","driver":"codex","displayName":"Fixture Codex","accentColor":"#123456","enabled":true,"models":[{"slug":"test","name":"Test"}]},{"instanceId":"historical-account","driver":"claudeAgent","displayName":"Previous account","enabled":false,"models":[{"slug":"hidden","name":"Hidden"}]}]}}]}""")
+         "orchestration.subscribeShell" -> chunk("""{"kind":"snapshot","snapshot":{"snapshotSequence":1,"projects":[{"id":"p","title":"Project","workspaceRoot":"/tmp/p"}],"threads":[{"id":"t","projectId":"p","title":"Thread","status":"idle"}],"archivedThreads":[]}}, {"kind":"synchronized"}""")
+         "orchestration.subscribeThread" -> chunk("""{"kind":"snapshot","snapshotSequence":2,"projection":{"thread":{"id":"t"},"runs":[{"id":"run","status":"waiting","requestedAt":"2026-11-06T10:00:00Z","activeAttemptId":"attempt"}],"attempts":[{"id":"attempt","runId":"run","status":"running","attemptOrdinal":1,"reason":"initial"}],"messages":[{"id":"m","role":"assistant","text":"Hello","streaming":true}],"turnItems":[{"id":"item","type":"user_input_request","requestId":"optional","questions":[{"id":"q","question":"Optional?","options":[],"required":false}]}],"runtimeRequests":[{"id":"optional","kind":"user_input","status":"pending","responseCapability":{"type":"live"}},{"id":"unsupported","kind":"auth_refresh","status":"pending","responseCapability":{"type":"not_resumable"}}]}}, {"kind":"synchronized"}""")
+         "orchestration.dispatchCommand" -> { synchronized(mutations) { mutations.add(request.obj("payload")) }
+           if (request.obj("payload").string("type") == "runtime-request.respond") webSocket.send("""{"_tag":"Exit","requestId":"$id","exit":{"_tag":"Success","value":{"sequence":3}}}""")
+           else webSocket.close(1000, "disconnect before receipt") }
+       }
+     }
+   }
+   fun enqueueConnect() {
+     server.enqueue(json(descriptor))
+     server.enqueue(json("""{"authenticated":true,"permissions":["orchestration:read","orchestration:operate"]}"""))
+     server.enqueue(json("""{"ticket":"ticket-secret"}""")); server.enqueue(MockResponse().withWebSocketUpgrade(listener))
+   }
+   try {
+     enqueueConnect()
+     val env = SavedEnvironment("env-1", "Test", server.url("/").toString(), "bearer-secret")
+     client.connect(env)
+     withTimeout(5_000) { client.state.first { it.canWrite } }
+     client.selectThread("t")
+     val ready = withTimeout(5_000) { client.state.first { it.canWrite && it.messages.isNotEmpty() } }
+     assertEquals("Hello", ready.messages.single().text); assertEquals("run", ready.activeRunId)
+     assertEquals(listOf("codex", "historical-account"), ready.providers.map { it.instanceId })
+     assertEquals("Fixture Codex", ready.providers.first().displayName)
+     assertEquals("#123456", ready.providers.first().accentColor)
+     assertFalse(ready.providers.last().enabled)
+     assertEquals(listOf("test"), ready.models.map { it.model })
+     assertEquals("2026-11-06T10:00:00Z", ready.runs.single().requestedAt)
+     assertEquals("attempt", ready.attempts.single().id)
+     assertFalse(ready.requests.first { it.id == "optional" }.questions.single().required)
+     assertTrue(ready.requests.first { it.id == "optional" }.canApprove)
+     assertFalse(ready.requests.first { it.id == "unsupported" }.canApprove)
+     try { client.respond("unsupported", "accept"); fail("Unsupported request must fail") } catch (_: IllegalStateException) { }
+     client.respond("optional", "", emptyMap())
+     assertEquals("", mutations.single().obj("answers").string("q"))
+     try { client.sendMessage("next"); fail("Uncertain mutation must fail explicitly") } catch (_: IllegalStateException) { }
+     assertFalse(client.state.value.canWrite)
+     assertEquals("queue_after_active", mutations.last().obj("dispatchMode").string("type"))
+     assertTrue(mutations.last().string("commandId").isNotBlank())
+     enqueueConnect(); client.reconnect(); withTimeout(5_000) { client.state.first { it.canWrite } }
+     assertEquals(2, mutations.size)
+     assertTrue(synchronized(acks) { acks.size >= 2 })
+     val requests = (1..8).mapNotNull { server.takeRequest(1, TimeUnit.SECONDS) }
+     assertTrue(requests.any { it.path?.startsWith("/ws?wsTicket=ticket-secret&orchestrationProtocol=2") == true })
+     assertTrue(requests.filter { it.path?.contains("websocket-ticket") == true }.all { it.getHeader("Authorization") == "Bearer bearer-secret" })
+     client.forgetEnvironment()
+     assertNull(client.state.value.environment)
+     assertFalse(client.state.value.canWrite)
+     assertTrue(client.state.value.messages.isEmpty())
+     assertTrue(client.state.value.runs.isEmpty())
+     assertTrue(client.state.value.attempts.isEmpty())
+     assertTrue(client.state.value.providers.isEmpty())
+   } finally { client.disconnect(); scope.cancel(); runCatching { server.shutdown() } }
+ }
+ /** Connects to a fixture server that answers `Ping` with `Pong` only when [answerPings]. */
+ private suspend fun linkCheck(answerPings: Boolean, check: suspend (T3Client) -> Unit) {
+   val server = MockWebServer(); server.start()
+   val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default); val client = T3Client(scope)
+   val listener = object : WebSocketListener() {
+     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+     override fun onMessage(webSocket: WebSocket, text: String) {
+       val frame = EffectRpc.decode(text).single()
+       if (frame.string("_tag") == "Ping") { if (answerPings) webSocket.send("""{"_tag":"Pong"}"""); return }
+       if (frame.string("_tag") != "Request") return
+       val id = frame.string("id")
+       when (frame.string("tag")) {
+         "server.getConfig" -> webSocket.send("""{"_tag":"Exit","requestId":"$id","exit":{"_tag":"Success","value":{"providers":[]}}}""")
+         "subscribeServerConfig" -> webSocket.send("""{"_tag":"Chunk","requestId":"$id","values":[{"version":1,"type":"snapshot","config":{"providers":[]}}]}""")
+         "orchestration.subscribeShell" -> webSocket.send("""{"_tag":"Chunk","requestId":"$id","values":[{"kind":"snapshot","snapshot":{"projects":[],"threads":[]}},{"kind":"synchronized"}]}""")
+       }
+     }
+   }
+   try {
+     server.enqueue(json(descriptor)); server.enqueue(json("""{"authenticated":true,"permissions":["orchestration:operate"]}""")); server.enqueue(json("""{"ticket":"ticket"}""")); server.enqueue(MockResponse().withWebSocketUpgrade(listener))
+     client.connect(SavedEnvironment("env-1", "Test", server.url("/").toString(), "secret"))
+     withTimeout(5000) { client.state.first { it.canWrite } }
+     check(client)
+   } finally { client.disconnect(); scope.cancel(); runCatching { server.shutdown() } }
+ }
+
+ @Test fun linkCheckPassesWhenThePongArrives() = runBlocking {
+   linkCheck(answerPings = true) { client ->
+     assertTrue(client.verifyLink(5_000))
+     assertEquals(ConnectionStatus.Connected, client.state.value.connection)
+     assertTrue(client.state.value.canWrite)
+   }
+ }
+
+ @Test fun silentLinkFailsTheConnectionWithWritesDisabled() = runBlocking {
+   linkCheck(answerPings = false) { client ->
+     assertFalse(client.verifyLink(300))
+     assertEquals(ConnectionStatus.Error, client.state.value.connection)
+     assertFalse(client.state.value.canWrite)
+     assertNull(client.state.value.activeRoute)
+     assertTrue(client.state.value.error.orEmpty().contains("uncertain"))
+     assertFalse("nothing left to verify", client.verifyLink(300))
+   }
+ }
+}

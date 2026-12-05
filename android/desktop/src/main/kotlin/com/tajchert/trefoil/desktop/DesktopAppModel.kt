@@ -1,0 +1,1286 @@
+package com.tajchert.trefoil.desktop
+
+import com.tajchert.trefoil.*
+import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.core.session.*
+import com.tajchert.trefoil.core.ssh.*
+import com.tajchert.trefoil.downloads.CompletedDownload
+import com.tajchert.trefoil.downloads.DesktopDownloadStore
+import com.tajchert.trefoil.downloads.DownloadFileActions
+import com.tajchert.trefoil.downloads.FileDownloadCoordinator
+import com.tajchert.trefoil.security.EnvironmentStore
+import com.tajchert.trefoil.security.EnvironmentWrites
+import com.tajchert.trefoil.ui.*
+import com.tajchert.trefoil.ui.AttachmentUploadProgress as UiAttachmentUploadProgress
+import com.tajchert.trefoil.ui.settings.ClientAppearanceSettings
+import com.tajchert.trefoil.ui.platform.platformElapsedRealtime
+import com.tajchert.trefoil.ui.platform.platformOpenExternalUrl
+import com.tajchert.trefoil.ui.ports.PortForwardCoordinator
+import com.tajchert.trefoil.ui.pr.PullRequestSender
+import com.tajchert.trefoil.ui.screens.ScreenSessionCoordinator
+import java.awt.RenderingHints
+import java.awt.image.BufferedImage
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.net.URI
+import java.net.URLEncoder
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.Properties
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+import javax.imageio.ImageIO
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import okhttp3.OkHttpClient
+import org.jetbrains.skia.EncodedImageFormat
+import org.jetbrains.skia.Image as SkiaImage
+
+/**
+ * Desktop application state & session controller driving the exact same shared [TrefoilApp] UI
+ * as Android, backed by [T3Client], shared pure-JVM controllers, and [DesktopStorage].
+ */
+internal class DesktopAppModel(
+    private val dataDir: File = defaultDesktopDataDir(),
+    private val http: OkHttpClient = AppHttp.client,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val secretBox = DesktopSecretBox(dataDir)
+    private val vault: EnvironmentStore = DesktopEnvironmentVault(dataDir, secretBox)
+    private val environmentWrites = EnvironmentWrites(vault)
+    private val shellCache: ShellCacheStore = DesktopShellCacheStore(dataDir, secretBox)
+    private val threadSnapshotStore = DesktopThreadSnapshotStore(dataDir, secretBox)
+    private val prefs = DesktopPrefs(dataDir)
+    private val downloadStore = DesktopDownloadStore()
+    val downloadActions = DownloadFileActions()
+
+    private val tokens = EnvironmentTokenRenewer(
+        dpopKey = { DesktopDpopKey.loadOrCreate(dataDir, secretBox) },
+        http = http,
+        storeRenewed = { renewed, replaces -> saveRenewedToken(renewed, replaces) },
+    )
+    private val client = T3Client(scope, tokens = tokens, http = http, clientActivityId = prefs.clientActivityId)
+    val state: StateFlow<ClientState> = client.state
+
+    private val vaultMutex = Mutex()
+    private val connectionMutex = Mutex()
+    private val mutationsInFlight = AtomicInteger()
+    private val connector = SshTunnelConnector()
+
+    private val _environments = MutableStateFlow<List<SavedEnvironment>>(emptyList())
+    val environments: StateFlow<List<SavedEnvironment>> = _environments.asStateFlow()
+    private val _notice = MutableStateFlow<String?>(null)
+    val notice: StateFlow<String?> = _notice.asStateFlow()
+    private val _working = MutableStateFlow(false)
+    val working: StateFlow<Boolean> = _working.asStateFlow()
+    private val _isRefreshing = MutableStateFlow(false)
+    val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
+    private val _connectionAttempt = MutableStateFlow(ConnectionAttempt())
+    val connectionAttempt: StateFlow<ConnectionAttempt> = _connectionAttempt.asStateFlow()
+    private val _machineProbes = MutableStateFlow<Map<String, MachineProbe>>(emptyMap())
+    val machineProbes: StateFlow<Map<String, MachineProbe>> = _machineProbes.asStateFlow()
+    private val _sshHostKey = MutableStateFlow<SshHostKey?>(null)
+    val sshHostKey: StateFlow<SshHostKey?> = _sshHostKey.asStateFlow()
+    private val _sshLogin = MutableStateFlow<SshConnectionInput?>(null)
+    val sshLogin: StateFlow<SshConnectionInput?> = _sshLogin.asStateFlow()
+    private val _hideTestFiles = MutableStateFlow(prefs.hideTestFiles)
+    val hideTestFiles: StateFlow<Boolean> = _hideTestFiles.asStateFlow()
+    private val _appearance = MutableStateFlow(loadAppearanceSettings())
+    val appearance: StateFlow<ClientAppearanceSettings> = _appearance.asStateFlow()
+    private val threadIconsFile = File(dataDir, "thread-icons.properties")
+    private val threadIconsDir = File(dataDir, "thread_icons")
+    private val threadIconsLock = Any()
+    private val _threadIcons = MutableStateFlow(loadThreadIcons())
+    val threadIcons: StateFlow<Map<String, ThreadIconSpec>> = _threadIcons.asStateFlow()
+    private val _providerActionBusy = MutableStateFlow<Set<String>>(emptySet())
+    val providerActionBusy: StateFlow<Set<String>> = _providerActionBusy.asStateFlow()
+    private val _settingsNotice = MutableStateFlow<String?>(null)
+    val settingsNotice: StateFlow<String?> = _settingsNotice.asStateFlow()
+
+    private fun loadAppearanceSettings(): ClientAppearanceSettings {
+        val keys = listOf("themeMode", "language", "uiFont", "codeFont", "fontScale", "codeFontSizeSp", "chatWidth", "timestampFormat", "sideThreadOpenMode", "todoBarTucked")
+        val map = buildMap {
+            for (k in keys) prefs.getString("appearance_$k")?.let { put(k, it) }
+        }
+        return ClientAppearanceSettings.fromWireMap(map)
+    }
+
+    fun updateAppearance(next: ClientAppearanceSettings) {
+        _appearance.value = next
+        next.toWireMap().forEach { (k, v) -> prefs.setString("appearance_$k", v) }
+    }
+
+    fun resetAppearance() = updateAppearance(ClientAppearanceSettings())
+
+    fun setTodoBarTucked(tucked: Boolean) {
+        if (_appearance.value.todoBarTucked != tucked) {
+            updateAppearance(_appearance.value.copy(todoBarTucked = tucked))
+        }
+    }
+
+    private fun loadThreadIcons(): Map<String, ThreadIconSpec> = synchronized(threadIconsLock) {
+        if (!threadIconsFile.isFile) return@synchronized emptyMap()
+        runCatching {
+            val props = Properties()
+            threadIconsFile.bufferedReader(Charsets.UTF_8).use { props.load(it) }
+            buildMap {
+                for (key in props.stringPropertyNames()) {
+                    val raw = props.getProperty(key) ?: continue
+                    decodeThreadIconSpec(raw)?.let { put(key, it) }
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun persistThreadIcons(map: Map<String, ThreadIconSpec>) {
+        synchronized(threadIconsLock) {
+            runCatching {
+                dataDir.mkdirs()
+                val props = Properties()
+                map.forEach { (k, v) -> props.setProperty(k, encodeThreadIconSpec(v)) }
+                val tmp = File(dataDir, "${threadIconsFile.name}.tmp")
+                tmp.bufferedWriter(Charsets.UTF_8).use { props.store(it, "Trefoil Custom Thread Icons") }
+                try {
+                    Files.move(tmp.toPath(), threadIconsFile.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                } catch (_: Exception) {
+                    Files.move(tmp.toPath(), threadIconsFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
+            }
+            pruneUnusedThreadIconFilesLocked(map)
+        }
+    }
+
+    private fun pruneUnusedThreadIconFilesLocked(active: Map<String, ThreadIconSpec>) {
+        runCatching {
+            if (!threadIconsDir.isDirectory) return
+            val referenced = active.values
+                .filterIsInstance<ThreadIconSpec.ImageFile>()
+                .mapNotNull { runCatching { File(it.path).canonicalPath }.getOrNull() }
+                .toSet()
+            threadIconsDir.listFiles()?.forEach { file ->
+                if (file.isFile) {
+                    val canonical = runCatching { file.canonicalPath }.getOrNull()
+                    if (canonical != null && canonical !in referenced) {
+                        runCatching { file.delete() }
+                    }
+                }
+            }
+        }
+    }
+
+    fun saveThreadIcon(environmentId: String?, threadId: String, spec: ThreadIconSpec) {
+        val key = threadIconKey(environmentId, threadId)
+        val next = _threadIcons.updateAndGet { it + (key to spec) }
+        persistThreadIcons(next)
+    }
+
+    fun clearThreadIcon(environmentId: String?, threadId: String) {
+        val key = threadIconKey(environmentId, threadId)
+        val fallbackKey = threadIconKey(null, threadId)
+        val next = _threadIcons.updateAndGet { it - key - fallbackKey }
+        persistThreadIcons(next)
+    }
+
+    suspend fun importThreadIconImage(sourcePath: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val trimmed = sourcePath.trim().removeSurrounding("\"").removeSurrounding("'")
+            require(trimmed.isNotEmpty()) { l10n("Please choose an image file.", "请选择图片文件。") }
+            val file = if (trimmed.startsWith("file://", ignoreCase = true)) {
+                File(URI(trimmed))
+            } else {
+                File(trimmed)
+            }
+            require(file.isFile && file.canRead()) { l10n("Image file not found.", "找不到该图片文件。") }
+
+            val decoded: BufferedImage = ImageIO.read(file) ?: run {
+                val bytes = file.readBytes()
+                val pngBytes = SkiaImage.makeFromEncoded(bytes).use { skia ->
+                    skia.encodeToData(EncodedImageFormat.PNG)?.use { it.bytes }
+                } ?: error(l10n("Unsupported image format.", "不支持的图片格式。"))
+                ByteArrayInputStream(pngBytes).use { ImageIO.read(it) }
+                    ?: error(l10n("Could not decode image.", "无法解码该图片。"))
+            }
+
+            val srcW = decoded.width
+            val srcH = decoded.height
+            require(srcW > 0 && srcH > 0) { l10n("Invalid image dimensions.", "图片尺寸无效。") }
+
+            val side = minOf(srcW, srcH)
+            val cropX = (srcW - side) / 2
+            val cropY = (srcH - side) / 2
+            val targetSize = 256
+            val scaled = BufferedImage(targetSize, targetSize, BufferedImage.TYPE_INT_ARGB)
+            val g = scaled.createGraphics()
+            try {
+                g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC)
+                g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY)
+                g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                g.drawImage(decoded, 0, 0, targetSize, targetSize, cropX, cropY, cropX + side, cropY + side, null)
+            } finally {
+                g.dispose()
+            }
+
+            threadIconsDir.mkdirs()
+            val dest = File(threadIconsDir, "${UUID.randomUUID()}.png")
+            val ok = ImageIO.write(scaled, "png", dest)
+            require(ok && dest.isFile && dest.length() > 0L) {
+                l10n("Could not save icon image.", "无法保存图标图片。")
+            }
+            dest.absolutePath
+        }
+    }
+
+    fun refreshProviders() {
+        val busyKey = "refresh_all"
+        if (busyKey in _providerActionBusy.value) return
+        scope.launch {
+            _settingsNotice.value = null
+            _providerActionBusy.update { it + busyKey }
+            try {
+                client.refreshProviders(refreshModels = true, reloadSecrets = true)
+                _settingsNotice.value = l10n("Provider status refreshed.", "供应商状态已刷新。")
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                _settingsNotice.value = e.message ?: l10n("Could not refresh providers.", "刷新供应商状态失败。")
+            } finally {
+                _providerActionBusy.update { it - busyKey }
+            }
+        }
+    }
+
+    fun updateProvider(driver: String, instanceId: String?, targetVersion: String?) {
+        val busyKey = instanceId ?: driver
+        if (busyKey in _providerActionBusy.value) return
+        scope.launch {
+            _settingsNotice.value = null
+            _providerActionBusy.update { it + busyKey }
+            try {
+                mutationsInFlight.tracked { client.updateProvider(driver, instanceId, targetVersion) }
+                _settingsNotice.value = l10n("Provider update triggered.", "已触发供应商更新。")
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                _settingsNotice.value = e.message ?: l10n("Could not update provider.", "更新供应商失败。")
+            } finally {
+                _providerActionBusy.update { it - busyKey }
+            }
+        }
+    }
+
+    fun updateAllProviders() {
+        val updatable = state.value.providers.filter { it.updateAvailable }
+        if (updatable.isEmpty()) return
+        val busyKey = "update_all"
+        if (busyKey in _providerActionBusy.value) return
+        scope.launch {
+            _settingsNotice.value = null
+            _providerActionBusy.update { it + busyKey }
+            var failures = 0
+            try {
+                for (provider in updatable) {
+                    val key = provider.instanceId.ifBlank { provider.driver }
+                    _providerActionBusy.update { it + key }
+                    try {
+                        mutationsInFlight.tracked {
+                            client.updateProvider(provider.driver, provider.instanceId.takeIf { it.isNotBlank() }, provider.latestVersion)
+                        }
+                    } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { failures++ }
+                    finally { _providerActionBusy.update { it - key } }
+                }
+                _settingsNotice.value = if (failures == 0) {
+                    l10n("Updated ${updatable.size} providers.", "已更新 ${updatable.size} 个供应商。")
+                } else {
+                    l10n("Updated with $failures failure(s).", "更新完成，其中 $failures 项失败。")
+                }
+            } finally {
+                _providerActionBusy.update { it - busyKey }
+            }
+        }
+    }
+
+    fun updateProviderInstance(instanceId: String, displayName: String?, accentColor: String?, enabled: Boolean?) {
+        scope.launch {
+            _settingsNotice.value = null
+            _providerActionBusy.update { it + instanceId }
+            try {
+                mutationsInFlight.tracked { client.updateProviderInstance(instanceId, displayName, accentColor, enabled) }
+                _settingsNotice.value = l10n("Provider settings saved.", "供应商配置已保存。")
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                _settingsNotice.value = e.message ?: l10n("Could not update provider.", "保存供应商配置失败。")
+            } finally {
+                _providerActionBusy.update { it - instanceId }
+            }
+        }
+    }
+
+    fun setModelHidden(key: ModelKey, hidden: Boolean) {
+        scope.launch {
+            _settingsNotice.value = null
+            try {
+                mutationsInFlight.tracked { client.setModelHidden(key, hidden) }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                _settingsNotice.value = e.message ?: l10n("Could not update model visibility.", "更新模型显隐失败。")
+            }
+        }
+    }
+
+    fun updateServerSettings(patch: Map<String, Any?>) {
+        scope.launch {
+            _settingsNotice.value = null
+            try {
+                mutationsInFlight.tracked { client.updateServerSettings(patch) }
+                _settingsNotice.value = l10n("Server settings updated.", "服务端设置已同步。")
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                _settingsNotice.value = e.message ?: l10n("Could not update server settings.", "更新服务端设置失败。")
+            }
+        }
+    }
+
+    fun setDefaultRuntimeMode(mode: RuntimeMode) = updateServerSettings(mapOf("defaultRuntimeMode" to mode.wire))
+
+    fun runStorageCleanup() {
+        val busyKey = "storage_cleanup"
+        if (busyKey in _providerActionBusy.value) return
+        scope.launch {
+            _settingsNotice.value = null
+            _providerActionBusy.update { it + busyKey }
+            try {
+                val summary = mutationsInFlight.tracked { client.runStorageCleanup() }
+                _settingsNotice.value = summary ?: l10n("Storage cleanup complete.", "服务端存储清理完成。")
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                _settingsNotice.value = e.message ?: l10n("Storage cleanup failed.", "存储清理失败。")
+            } finally {
+                _providerActionBusy.update { it - busyKey }
+            }
+        }
+    }
+
+    val usageController = UsageController(scope, { client })
+    val usage = usageController.state
+    val issuesController = IssuesController(scope, { client }, { client.state.value })
+    val issueDetailController = IssueDetailController(scope, { client }, { client.state.value })
+    val issues = issuesController.state
+    val issueDetail = issueDetailController.state
+    private val issueLinkController = IssueLinkController(scope, { client }, { _notice.value = it },
+        { issueDetailController.refreshLinkedThreads() }, track = { block -> mutationsInFlight.tracked { block() } })
+    val issueLinkPending = issueLinkController.pending
+    val composerDraftStore = DesktopComposerDraftStore.get(dataDir, secretBox)
+    val composerDrafts = composerDraftStore.drafts
+    val composerDraftsLoaded = composerDraftStore.loaded
+    val newThreadComposerDrafts = composerDraftStore.records
+        .map { all -> all.filterKeys { it is ComposerDraftKey.NewThread } }.distinctUntilChanged()
+        .stateIn(scope, SharingStarted.Eagerly, emptyMap())
+    val replyDraftPreviews = composerDraftStore.drafts
+        .map { all ->
+            all.filterKeys { it is ComposerDraftKey.Reply }.mapValues { (_, d) ->
+                val preview = assistantCitationsToPlainText(d.text).lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
+                d.copy(text = preview, updatedAtMillis = 0)
+            }
+        }
+        .distinctUntilChanged().stateIn(scope, SharingStarted.Eagerly, emptyMap())
+    private val issueStartController = IssueStartController(scope, { client.state.value },
+        { key -> composerDraftStore.get(key)?.text }, { key, text -> composerDraftStore.updateText(key, text) }, { composerDraftStore.awaitLoaded() })
+    val issueStart = issueStartController.request
+    val screenSessions = ScreenSessionCoordinator(scope, client)
+    val fileDownloads = FileDownloadCoordinator(scope, client, downloadStore)
+    val portForwards = PortForwardCoordinator(scope, client, clock = ::platformElapsedRealtime) { _notice.value = it }
+    val handoff = HandoffController(scope, client, track = { block -> mutationsInFlight.tracked { block() } }, notify = { _notice.value = it })
+    val workspaceRecovery = WorkspaceRecoveryController(scope, client)
+    val workspaceMoves = WorkspaceMoveController(scope, client, track = { block -> mutationsInFlight.tracked { block() } }, notify = { _notice.value = it })
+    val mcpSignIn = McpSignInController(scope, client, track = { block -> mutationsInFlight.tracked { block() } })
+
+    private val drafts = ThreadDraftController(scope, client) { _notice.value = it }
+    val draft: StateFlow<ThreadDraft?> = drafts.draft
+    val issueLinkNotice: StateFlow<IssueLinkNotice?> = drafts.issueLinkNotice
+    val sendFailed: SharedFlow<Unit> = drafts.sendFailed
+
+    private val _sendOutcomes = MutableStateFlow<Map<String, SendOutcome>>(emptyMap())
+    val sendOutcomes: StateFlow<Map<String, SendOutcome>> = _sendOutcomes.asStateFlow()
+    private val _sendsInFlight = MutableStateFlow<Set<String>>(emptySet())
+    val sendsInFlight: StateFlow<Set<String>> = _sendsInFlight.asStateFlow()
+    private val _dismissedPromptSuggestions = MutableStateFlow<Set<String>>(emptySet())
+    val dismissedPromptSuggestions: StateFlow<Set<String>> = _dismissedPromptSuggestions.asStateFlow()
+    private val _sideChat = MutableStateFlow(SideChatState())
+    internal val sideChat: StateFlow<SideChatState> = _sideChat.asStateFlow()
+    private val stopGuard = StopGuard(::platformElapsedRealtime)
+    val stopPending: StateFlow<Set<String>> = stopGuard.pending
+    private val queueGuard = QueueOperationGuard(StopGuard(::platformElapsedRealtime))
+    val queueOperationPending: StateFlow<Set<String>> = queueGuard.pending
+    private val _composerAttachments = MutableStateFlow<Map<String, List<PendingComposerAttachment>>>(emptyMap())
+    val composerAttachments: StateFlow<Map<String, List<PendingComposerAttachment>>> = _composerAttachments.asStateFlow()
+    private val _attachmentUploading = MutableStateFlow(false)
+    val attachmentUploading: StateFlow<Boolean> = _attachmentUploading.asStateFlow()
+    private val _attachmentUploadProgress = MutableStateFlow<UiAttachmentUploadProgress?>(null)
+    val attachmentUploadProgress: StateFlow<UiAttachmentUploadProgress?> = _attachmentUploadProgress.asStateFlow()
+    private val _attachmentError = MutableStateFlow<String?>(null)
+    val attachmentError: StateFlow<String?> = _attachmentError.asStateFlow()
+
+    private val pullRequestSender = PullRequestSender(
+        scope,
+        sendAction = { key, action, method -> mutationsInFlight.tracked { client.runPullRequestAction(key, action, method) } },
+        sendComment = { key, body -> mutationsInFlight.tracked { client.commentOnPullRequest(key, body) } },
+    )
+    val pullRequestBusy: StateFlow<Set<PullRequestKey>> = pullRequestSender.busy
+    val pullRequestErrors: StateFlow<Map<PullRequestKey, String>> = pullRequestSender.errors
+
+    private var hostKeys = emptyList<SshHostKey>()
+    private var hostKeysLoaded = false
+    private var pendingInput: SshConnectionInput? = null
+    private var tunnel: SshTunnel? = null
+    private var tunnelMonitor: Job? = null
+    private var connectionJob: Job? = null
+    private var probeJob: Job? = null
+    private var autoReconnectJob: Job? = null
+    private var threadSnapshotSaveJob: Job? = null
+    private var selectedEnvironment: SavedEnvironment? = null
+    private var liveEnvironment: SavedEnvironment? = null
+    private var connectionEpoch = 0L
+    private val shellCacheRead = mutableSetOf<String>()
+    private val restoredThreadSnapshots = mutableSetOf<Pair<String, String>>()
+    private val unsavedHints = mutableMapOf<String, List<RouteHints>>()
+
+    private val shellCacheWriter = ShellCacheWriter(shellCache, CoroutineScope(SupervisorJob() + Dispatchers.IO), snapshot = { id ->
+        if (_environments.value.any { it.id == id }) client.shellCacheEntry(id) else null
+    })
+
+    private val initialized = scope.async {
+        try {
+            vaultMutex.withLock {
+                _environments.value = withContext(Dispatchers.IO) { environmentWrites.load() }
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { _notice.value = l10n("Saved credentials could not be unlocked.", "无法解锁已保存的凭据。") }
+    }
+
+    private val hostKeysInitialized = scope.async {
+        try {
+            val loaded = withContext(Dispatchers.IO) { vault.readHostKeys() }
+            vaultMutex.withLock {
+                if (!hostKeysLoaded) { hostKeys = loaded; hostKeysLoaded = true }
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) {}
+    }
+
+    init {
+        client.setAppForeground(true)
+        prefs.lastEnvironmentId?.let { envId ->
+            restoreShellCacheInBackground(envId)
+            prefs.getLastThreadId(envId)?.let { tid -> restoreThreadSnapshotInBackground(envId, tid) }
+        }
+        scope.launch {
+            client.state.map { it.environment?.id }.distinctUntilChanged().collect {
+                usageController.reset()
+                issuesController.reset()
+                issueDetailController.reset()
+                issueStartController.cancel()
+            }
+        }
+        scope.launch {
+            client.state.map { Triple(it.connection, it.issuesSupported, it.issueLinkedThreadsSupported) }.distinctUntilChanged().collect { (connection, issuesOn, _) ->
+                if (connection == ConnectionStatus.Connected && !issuesOn) { issuesController.reset(); issueDetailController.reset() }
+                issuesController.syncLive(); issueDetailController.syncLive()
+            }
+        }
+        scope.launch {
+            client.state
+                .map { Triple(stopKey(it.environment?.id, it.selectedThreadId), it.canStop, it.queueSignature()) }
+                .distinctUntilChanged()
+                .collect { (key, canStop, signature) ->
+                    if (!canStop) stopGuard.release(key)
+                    queueGuard.onState(key) { signature }
+                }
+        }
+        scope.launch { client.shellCheckpointed.collect(shellCacheWriter::changed) }
+        scope.launch {
+            client.threadSnapshotUpdated.collect { (envId, threadId) ->
+                if (_environments.value.none { it.id == envId }) return@collect
+                prefs.setLastThreadId(envId, threadId)
+                threadSnapshotSaveJob?.cancel()
+                threadSnapshotSaveJob = scope.launch(Dispatchers.Default) {
+                    delay(1_500L)
+                    val bytes = client.exportThreadSnapshot(envId, threadId) ?: return@launch
+                    threadSnapshotStore.writeAsync(envId, threadId, bytes)
+                }
+            }
+        }
+        scope.launch { client.routeHints.collect { learnRoutes(it) } }
+        scope.launch {
+            mcpSignIn.pageOpens.collect { page ->
+                val url = mcpSignIn.pageToOpen(page) ?: return@collect
+                if (!platformOpenExternalUrl(url)) mcpSignIn.pageOpenFailed()
+            }
+        }
+        scope.launch {
+            portForwards.externalUrls.collect { req ->
+                if (!platformOpenExternalUrl(req.url)) _notice.value = l10n("No browser found to open the dev server.", "未找到可用浏览器打开开发服务器。")
+            }
+        }
+        scope.launch {
+            client.state.map { it.connection to it.environment?.id }.distinctUntilChanged().collect { (connection, id) ->
+                if (id != null && (connection == ConnectionStatus.Disconnected || connection == ConnectionStatus.Error)) {
+                    shellCacheWriter.flush(id)
+                    connectionDropped(id)
+                }
+            }
+        }
+        scope.launch {
+            initialized.await()
+            val lastId = prefs.lastEnvironmentId
+            val lastEnv = lastId?.let { id -> _environments.value.firstOrNull { it.id == id } }
+            if (lastEnv != null) selectMachine(lastEnv)
+            probeMachines(skipId = lastEnv?.id)
+        }
+    }
+
+    private suspend fun awaitHostKeys(): List<SshHostKey> {
+        hostKeysInitialized.await()
+        return hostKeys
+    }
+
+    private fun restoreShellCacheInBackground(environmentId: String) {
+        if (!shellCacheRead.add(environmentId)) return
+        val ticket = shellCache.ticket(environmentId)
+        scope.launch {
+            val cached = runCatching { shellCache.read(environmentId) }.getOrNull() ?: return@launch
+            initialized.await()
+            if (_environments.value.none { it.id == environmentId }) return@launch
+            if (!shellCache.valid(environmentId, ticket)) return@launch
+            shellCacheWriter.markWritten(cached)
+            client.restoreShell(cached)
+        }
+    }
+
+    private fun restoreThreadSnapshotInBackground(environmentId: String, threadId: String) {
+        if (!restoredThreadSnapshots.add(environmentId to threadId)) return
+        scope.launch {
+            runCatching {
+                val payload = withContext(Dispatchers.IO) { threadSnapshotStore.read(environmentId, threadId) } ?: return@launch
+                withContext(Dispatchers.Default) { client.restoreThreadSnapshot(environmentId, threadId, payload) }
+            }
+        }
+    }
+
+    private suspend fun save(newPairing: Boolean = false, change: (List<SavedEnvironment>) -> List<SavedEnvironment>) {
+        val hints = unsavedHints.toMap()
+        val stored = withContext(Dispatchers.IO) {
+            environmentWrites.write(newPairing) { current ->
+                change(current).map { env -> hints[env.id]?.fold(env) { e, h -> e.withRouteHints(h) } ?: env }
+                    .map { it.forStorage() }
+            }
+        }
+        stored.forEach { unsavedHints.remove(it.id) }
+        val removedIds = _environments.value.filter { prev -> stored.none { it.id == prev.id } }.map { it.id }
+        _environments.value = stored
+        if (removedIds.isNotEmpty() || newPairing) {
+            shellCacheWriter.retainOnly(stored.mapTo(HashSet()) { it.id })
+            removedIds.forEach { id ->
+                threadSnapshotStore.clearAsync(id)
+                prefs.setLastThreadId(id, null)
+            }
+        }
+    }
+
+    private suspend fun saveRenewedToken(renewed: SavedEnvironment, replaces: Set<String>): Boolean {
+        initialized.await()
+        return vaultMutex.withLock {
+            save { saved -> saved.map { if (it.id == renewed.id && it.accessToken in replaces) it.withTokenOf(renewed) else it } }
+            _environments.value.any { it.id == renewed.id && it.accessToken == renewed.accessToken }
+        }
+    }
+
+    private suspend fun learnRoutes(hints: RouteHints) {
+        runCatching {
+            initialized.await()
+            vaultMutex.withLock {
+                val id = hints.environmentId
+                val currentList = _environments.value
+                val existing = currentList.firstOrNull { it.id == id }
+                if (existing == null) {
+                    if (id !in unsavedHints && unsavedHints.size >= 4) unsavedHints.clear()
+                    unsavedHints[id] = (unsavedHints[id].orEmpty() + hints).takeLast(4)
+                    return@withLock
+                }
+                val updated = existing.withRouteHints(hints)
+                if (updated == existing) return@withLock
+                save { saved -> saved.map { if (it.id == id) it.withRouteHints(hints) else it } }
+                val routes = _environments.value.first { it.id == id }.routes
+                selectedEnvironment?.takeIf { it.id == id }?.let { selectedEnvironment = it.copy(routes = routes) }
+                liveEnvironment?.takeIf { it.id == id }?.let { liveEnvironment = it.copy(routes = routes) }
+            }
+        }
+    }
+
+    private fun action(failure: String, block: suspend () -> Unit) {
+        scope.launch {
+            _notice.value = null
+            try { block() }
+            catch (e: CancellationException) { coroutineContext.ensureActive(); _notice.value = failure }
+            catch (_: Exception) { _notice.value = failure }
+        }
+    }
+
+    private fun mutation(failure: String, block: suspend () -> Unit) = action(failure) { mutationsInFlight.tracked { block() } }
+
+    private fun connectionAction(failure: String, kind: ConnectionKind = ConnectionKind.Saved, block: suspend () -> Unit): Job {
+        val epoch = ++connectionEpoch
+        autoReconnectJob?.cancel(); autoReconnectJob = null
+        connectionJob?.cancel()
+        _sshHostKey.value = null
+        if (kind != ConnectionKind.Ssh) _sshLogin.value = null
+        pendingInput = null
+        _notice.value = null
+        _working.value = true
+        _connectionAttempt.value = ConnectionAttempt(epoch, kind, ConnectionPhase.Testing, l10n("Testing connection…", "正在测试连接…"))
+        connectionJob = scope.launch {
+            try {
+                initialized.await()
+                connectionMutex.withLock {
+                    if (epoch != connectionEpoch) return@withLock
+                    try {
+                        block()
+                        if (epoch == connectionEpoch) {
+                            _connectionAttempt.value = ConnectionAttempt(epoch, kind, ConnectionPhase.Succeeded, l10n("Connected", "已连接"))
+                            _sshLogin.value = null
+                            if (state.value.connection == ConnectionStatus.Connected) {
+                                liveEnvironment = selectedEnvironment ?: state.value.environment?.forStorage()
+                            }
+                            (selectedEnvironment ?: state.value.environment)?.id?.let { id ->
+                                prefs.lastEnvironmentId = id
+                                _machineProbes.update { it + (id to MachineProbe.Online) }
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        coroutineContext.ensureActive()
+                        if (epoch == connectionEpoch) { pendingInput = null; connectionFailed(epoch, kind, failure) }
+                    } catch (e: SshHostKeyException) {
+                        if (epoch == connectionEpoch) {
+                            if (e.changed) {
+                                pendingInput = null
+                                connectionFailed(epoch, kind, "SSH host key changed for ${e.presented.host}:${e.presented.port}.")
+                            } else {
+                                _sshHostKey.value = e.presented
+                                _connectionAttempt.value = ConnectionAttempt(epoch, kind, ConnectionPhase.AwaitingTrust, l10n("Confirm SSH host fingerprint.", "请确认 SSH 主机指纹。"))
+                            }
+                        }
+                    } catch (e: DesktopSshLoginRequired) {
+                        if (epoch == connectionEpoch) { pendingInput = null; _connectionAttempt.value = ConnectionAttempt(); _sshLogin.value = e.input }
+                    } catch (e: SshConnectionException) {
+                        if (epoch == connectionEpoch) { pendingInput = null; connectionFailed(epoch, kind, e.message ?: failure) }
+                    } catch (e: PairingException) {
+                        if (epoch == connectionEpoch) { pendingInput = null; connectionFailed(epoch, kind, e.message ?: failure) }
+                    } catch (_: Exception) {
+                        if (epoch == connectionEpoch) { pendingInput = null; connectionFailed(epoch, kind, failure) }
+                    }
+                }
+            } finally { if (epoch == connectionEpoch) _working.value = false }
+        }
+        return connectionJob!!
+    }
+
+    private fun connectionFailed(epoch: Long, kind: ConnectionKind, message: String) {
+        _notice.value = message
+        _connectionAttempt.value = ConnectionAttempt(epoch, kind, ConnectionPhase.Failed, message)
+    }
+
+    private fun connectionStage(message: String) {
+        _connectionAttempt.update { it.copy(phase = ConnectionPhase.Testing, message = message) }
+    }
+
+    private suspend fun disconnectCurrent() {
+        liveEnvironment = null
+        tunnelMonitor?.cancel(); tunnelMonitor = null
+        client.disconnect()
+        tunnel?.let { active -> tunnel = null; withContext(NonCancellable + Dispatchers.IO) { active.close() } }
+    }
+
+    private class DesktopSshLoginRequired(val input: SshConnectionInput) : Exception()
+
+    private suspend fun connectThroughPlan(environment: SavedEnvironment, interactive: Boolean = true) {
+        portForwards.releaseAll()
+        disconnectCurrent()
+        restoreShellCacheInBackground(environment.id)
+        prefs.getLastThreadId(environment.id)?.let { restoreThreadSnapshotInBackground(environment.id, it) }
+        selectedEnvironment = environment
+        val plan = environment.candidateRoutes()
+        val directRoutes = plan.filter { it.kind != RouteKind.Ssh }
+        val input = environment.ssh?.let { environment.sshInput() }
+        var failure: Exception? = null
+        if (directRoutes.isNotEmpty()) {
+            try {
+                connectionStage(l10n("Connecting…", "正在连接…"))
+                client.connect(environment, directRoutes)
+                return
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { failure = e }
+        }
+        if (input != null) {
+            val hasSavedLogin = !input.password.isNullOrBlank() || !input.privateKey.isNullOrBlank()
+            if (hasSavedLogin) {
+                openSsh(input)
+                return
+            }
+            if (interactive) throw DesktopSshLoginRequired(input)
+            throw PairingException(l10n("SSH login required.", "需要 SSH 登录凭据。"))
+        }
+        throw (failure ?: PairingException(l10n("Could not connect to machine.", "无法连接到该机器。")))
+    }
+
+    private suspend fun openSsh(input: SshConnectionInput) {
+        sshInputValidationError(input)?.let { throw SshConnectionException(it) }
+        disconnectCurrent()
+        val normalized = input.copy(host = input.host.trim(), username = input.username.trim())
+        initialized.await()
+        val saved = normalized.savedEnvironmentId?.let { id -> _environments.value.firstOrNull { it.id == id && it.ssh != null } }
+        saved?.let { restoreShellCacheInBackground(it.id) }
+        val currentKeys = awaitHostKeys()
+        val expected = currentKeys.firstOrNull { it.host.equals(normalized.host, ignoreCase = true) && it.port == normalized.port }?.fingerprint
+            ?: saved?.ssh?.takeIf { it.host.equals(normalized.host, ignoreCase = true) && it.port == normalized.port }?.fingerprint
+        pendingInput = normalized
+        connectionStage(l10n("Connecting over SSH…", "正在通过 SSH 连接…"))
+        val opened = connector.open(normalized, expected)
+        pendingInput = null
+        var adopted = false
+        try {
+            currentCoroutineContext().ensureActive()
+            val environment = if (saved == null) {
+                connectionStage(l10n("Obtaining pairing credential…", "正在获取配对凭据…"))
+                val credential = opened.issuePairingCredential()
+                val link = opened.baseUrl.trimEnd('/') + "/pair#token=" + URLEncoder.encode(credential, "UTF-8")
+                client.pair(link, normalized.name)
+            } else saved.copy(baseUrl = opened.baseUrl)
+            val configured = environment.copy(name = normalized.name, ssh = normalized.savedProfile(opened.hostKey))
+            connectionStage(l10n("Testing T3 session…", "正在验证 T3 会话…"))
+            client.connect(configured)
+            currentCoroutineContext().ensureActive()
+            check(opened.active.value) { "SSH tunnel closed" }
+            vaultMutex.withLock {
+                save(newPairing = saved == null) { stored ->
+                    val merged = stored.firstOrNull { it.id == configured.id }?.let { prev ->
+                        if (configured.routes.isEmpty()) configured.copy(routes = prev.routes) else configured
+                    } ?: configured
+                    stored.filterNot { it.id == merged.id } + merged
+                }
+            }
+            selectedEnvironment = _environments.value.firstOrNull { it.id == configured.id } ?: configured.forStorage()
+            tunnel = opened; adopted = true
+            tunnelMonitor = scope.launch {
+                opened.active.filter { !it }.first()
+                connectionMutex.withLock {
+                    if (tunnel === opened) {
+                        client.disconnect(); tunnel = null
+                        withContext(NonCancellable + Dispatchers.IO) { opened.close() }
+                        _notice.value = l10n("SSH tunnel closed.", "SSH 隧道已断开。")
+                    }
+                }
+            }
+        } finally {
+            if (!adopted) { client.disconnect(); withContext(NonCancellable + Dispatchers.IO) { opened.close() } }
+        }
+    }
+
+    private fun connectionDropped(environmentId: String) {
+        val live = liveEnvironment ?: return
+        if (live.id != environmentId || _working.value || _sshLogin.value != null) return
+        liveEnvironment = null
+        autoReconnectJob?.cancel()
+        autoReconnectJob = scope.launch {
+            var epoch = connectionEpoch
+            for (wait in listOf(300L, 2_000L, 5_000L, 15_000L)) {
+                delay(wait)
+                if (epoch != connectionEpoch || _environments.value.none { it.id == live.id }) return@launch
+                val attempt = connectionAction(l10n("Connection lost.", "连接已断开。")) { connectThroughPlan(live, interactive = false) }
+                epoch = connectionEpoch
+                attempt.join()
+                if (state.value.connection == ConnectionStatus.Connected && state.value.environment?.id == live.id) return@launch
+            }
+        }
+    }
+
+    private fun probeMachines(skipId: String? = null) {
+        probeJob?.cancel()
+        probeJob = scope.launch {
+            initialized.await()
+            val targets = _environments.value.filter { it.id != skipId }
+            val keys = if (targets.any { it.ssh != null }) awaitHostKeys() else emptyList()
+            _machineProbes.update { probes -> probes + targets.associate { it.id to MachineProbe.Checking } }
+            val probe = EnvironmentProbe(http = http, dpopKey = { DesktopDpopKey.loadOrCreate(dataDir, secretBox) })
+            supervisorScope {
+                targets.forEach { env ->
+                    launch {
+                        val result = runCatching {
+                            probe.probe(env, env.candidateRoutes()).result
+                        }.getOrDefault(MachineProbe.Unknown)
+                        _machineProbes.update { it + (env.id to result) }
+                    }
+                }
+            }
+        }
+    }
+
+    fun pair(url: String, name: String, allowInsecureHttp: Boolean) {
+        connectionAction(l10n("Pairing failed.", "配对失败，请检查链接和网络。"), ConnectionKind.Pairing) {
+            portForwards.releaseAll()
+            disconnectCurrent()
+            val paired = client.pair(url, name, allowInsecureHttp)
+            client.connect(paired)
+            vaultMutex.withLock {
+                save(newPairing = true) { stored ->
+                    val merged = stored.firstOrNull { it.id == paired.id }?.let { prev ->
+                        if (paired.routes.isEmpty()) paired.copy(routes = prev.routes) else paired
+                    } ?: paired
+                    stored.filterNot { it.id == merged.id } + merged
+                }
+            }
+            selectedEnvironment = _environments.value.firstOrNull { it.id == paired.id } ?: paired.forStorage()
+        }
+    }
+
+    fun selectMachine(environment: SavedEnvironment) {
+        connectionAction(l10n("Could not connect to ${environment.name}.", "无法连接到 ${environment.name}。")) {
+            val latest = _environments.value.firstOrNull { it.id == environment.id } ?: environment
+            connectThroughPlan(latest, interactive = true)
+        }
+    }
+
+    fun connectSsh(input: SshConnectionInput) {
+        connectionAction(l10n("SSH connection failed.", "SSH 连接失败。"), ConnectionKind.Ssh) { openSsh(input) }
+    }
+
+    fun trustSsh() {
+        val input = pendingInput ?: return
+        val key = _sshHostKey.value ?: return
+        _sshHostKey.value = null; pendingInput = null
+        action(l10n("Could not save SSH host trust.", "无法保存 SSH 主机指纹。")) {
+            hostKeysInitialized.await()
+            vaultMutex.withLock {
+                val keys = hostKeys.filterNot { it.host.equals(key.host, ignoreCase = true) && it.port == key.port } + key
+                withContext(Dispatchers.IO) { vault.writeHostKeys(keys) }
+                hostKeys = keys; hostKeysLoaded = true
+            }
+            connectSsh(input)
+        }
+    }
+
+    fun cancelSsh() {
+        connectionEpoch++; connectionJob?.cancel()
+        pendingInput = null; _sshHostKey.value = null; _sshLogin.value = null
+        _working.value = false; _connectionAttempt.value = ConnectionAttempt()
+    }
+
+    fun selectThread(id: String) {
+        drafts.clear()
+        state.value.environment?.id?.let { envId ->
+            prefs.setLastThreadId(envId, id)
+            restoreThreadSnapshotInBackground(envId, id)
+        }
+        action(l10n("Could not open the thread.", "无法打开该会话。")) { client.selectThread(id) }
+    }
+
+    suspend fun openIssueThread(environmentId: String, threadId: String): Boolean {
+        drafts.clear()
+        return runCatching { client.selectThreadIn(environmentId, threadId) }.getOrDefault(false)
+    }
+
+    fun openHandoffThread(environmentId: String, threadId: String) {
+        drafts.clear()
+        action(l10n("Could not open thread.", "无法打开会话。")) { client.selectThreadIn(environmentId, threadId) }
+    }
+
+    fun send(text: String) = drafts.send(text)
+    fun clearAttachmentError() { _attachmentError.value = null }
+
+    fun addComposerAttachments(key: String, paths: List<String>) {
+        if (paths.isEmpty()) return
+        scope.launch {
+            _attachmentError.value = null
+            val existing = _composerAttachments.value[key].orEmpty()
+            val added = mutableListOf<PendingComposerAttachment>()
+            var firstError: String? = null
+            val seen = existing.mapTo(mutableSetOf()) { it.uriString }
+            withContext(Dispatchers.IO) {
+                for (raw in paths) {
+                    if (!seen.add(raw)) continue
+                    val file = if (raw.startsWith("file://")) runCatching { File(URI(raw)) }.getOrNull() else File(raw)
+                    if (file == null || !file.isFile) {
+                        if (firstError == null) firstError = l10n("Could not read file.", "无法读取文件。")
+                        continue
+                    }
+                    val mime = runCatching { Files.probeContentType(file.toPath()) }.getOrNull()
+                    validateAttachmentUploadSpec(file.name, mime, file.length()).onSuccess { spec ->
+                        val item = PendingComposerAttachment(UUID.randomUUID().toString(), file.absolutePath, spec)
+                        val limitErr = validateOutgoingAttachments((existing + added + item).map { it.spec })
+                        if (limitErr != null) { if (firstError == null) firstError = limitErr }
+                        else added += item
+                    }.onFailure { err ->
+                        if (firstError == null) firstError = err.message ?: l10n("Could not attach file.", "无法添加附件。")
+                    }
+                }
+            }
+            if (added.isNotEmpty()) _composerAttachments.update { it + (key to (it[key].orEmpty() + added)) }
+            if (firstError != null) _attachmentError.value = firstError
+        }
+    }
+
+    fun removeComposerAttachment(key: String, localId: String) {
+        _attachmentError.value = null
+        _composerAttachments.update { map ->
+            val next = map[key].orEmpty().filterNot { it.localId == localId }
+            if (next.isEmpty()) map - key else map + (key to next)
+        }
+    }
+
+    private suspend fun uploadPendingAttachments(
+        environmentId: String,
+        threadId: String?,
+        items: List<PendingComposerAttachment>,
+    ): List<UploadedAttachment> {
+        if (items.isEmpty()) return emptyList()
+        val uploaded = mutableListOf<UploadedAttachment>()
+        val completedIds = mutableSetOf<String>()
+        _attachmentUploading.value = true
+        try {
+            items.forEachIndexed { index, item ->
+                val isImage = item.spec.kind == OutgoingAttachmentKind.Image
+                var lastPct = -1L
+                _attachmentUploadProgress.value = UiAttachmentUploadProgress(
+                    activeLocalId = item.localId,
+                    fileName = item.spec.name,
+                    isImage = isImage,
+                    currentIndex = index + 1,
+                    totalCount = items.size,
+                    bytesUploaded = 0L,
+                    totalBytes = item.spec.sizeBytes,
+                    completedIds = completedIds.toSet(),
+                )
+                val file = File(item.uriString)
+                val result = client.uploadAttachment(
+                    spec = item.spec,
+                    openInput = { file.inputStream() },
+                    environmentId = environmentId,
+                    threadId = threadId,
+                    onProgress = { p ->
+                        val total = if (p.totalBytes > 0L) p.totalBytes else item.spec.sizeBytes
+                        val pct = if (total > 0L) ((p.bytesUploaded * 100L) / total).coerceIn(0L, 100L) else 0L
+                        if (pct != lastPct || (total > 0L && p.bytesUploaded >= total)) {
+                            lastPct = pct
+                            _attachmentUploadProgress.value = UiAttachmentUploadProgress(
+                                activeLocalId = item.localId,
+                                fileName = item.spec.name,
+                                isImage = isImage,
+                                currentIndex = index + 1,
+                                totalCount = items.size,
+                                bytesUploaded = p.bytesUploaded.coerceAtMost(total.coerceAtLeast(p.bytesUploaded)),
+                                totalBytes = total,
+                                completedIds = completedIds.toSet(),
+                            )
+                        }
+                    },
+                )
+                uploaded += result
+                completedIds += item.localId
+            }
+            return uploaded
+        } catch (error: Throwable) {
+            withContext(NonCancellable) { uploaded.forEach { client.discardAttachment(it.id, environmentId) } }
+            throw error
+        } finally {
+            _attachmentUploading.value = false
+            _attachmentUploadProgress.value = null
+        }
+    }
+
+    fun sendWithAttachments(text: String, attachments: List<PendingComposerAttachment>, attachmentKey: String?) {
+        if (attachments.isEmpty()) { drafts.send(text); return }
+        if (_attachmentUploading.value) return
+        scope.launch {
+            _notice.value = null; _attachmentError.value = null
+            val current = client.state.value
+            val environmentId = current.environment?.id ?: run {
+                _notice.value = l10n("Connect before sending attachments.", "请先连接后再发送附件。")
+                return@launch
+            }
+            val uploaded = try {
+                uploadPendingAttachments(environmentId, if (draft.value != null) null else current.selectedThreadId, attachments)
+            } catch (e: CancellationException) {
+                coroutineContext.ensureActive(); _notice.value = l10n("File upload was cancelled.", "文件上传已取消。"); return@launch
+            } catch (e: Exception) {
+                _attachmentError.value = e.message ?: l10n("Upload failed.", "上传失败。"); return@launch
+            }
+            if (draft.value != null) {
+                drafts.send(text, uploaded)
+                if (attachmentKey != null) _composerAttachments.update { it - attachmentKey }
+            } else {
+                try {
+                    mutationsInFlight.tracked { client.sendMessage(text, uploaded) }
+                    if (attachmentKey != null) _composerAttachments.update { it - attachmentKey }
+                } catch (e: Exception) {
+                    _notice.value = e.message ?: l10n("Send failed.", "发送失败。")
+                }
+            }
+        }
+    }
+
+    fun submitMessage(submission: ComposerSubmission, mode: FollowUpMode?, freshContext: Boolean = false) {
+        val attachments = submission.attachments
+        if (attachments.isNotEmpty() && _attachmentUploading.value) return
+        _sendsInFlight.update { it + submission.id }
+        scope.launch {
+            var outcome: SendOutcome = SendOutcome.Failed
+            try {
+                val current = client.state.value
+                val envId = submission.environmentId ?: current.environment?.id
+                val uploaded = if (attachments.isNotEmpty() && envId != null) {
+                    uploadPendingAttachments(envId, submission.threadId ?: current.selectedThreadId, attachments)
+                } else emptyList()
+                val isFreshContext = freshContext || submission.freshContext
+                mutationsInFlight.tracked {
+                    if (mode == null) client.sendMessage(submission.text, uploaded, isFreshContext)
+                    else client.sendMessage(submission.text, mode, uploaded, isFreshContext)
+                }
+                submission.attachmentKey?.let { key -> _composerAttachments.update { it - key } }
+                composerDraftStore.clear(ComposerDraftKey.Reply(envId.orEmpty(), submission.threadId.orEmpty()))
+                outcome = SendOutcome.Accepted
+            } catch (e: CancellationException) {
+                coroutineContext.ensureActive()
+            } catch (e: Exception) {
+                _notice.value = e.message ?: l10n("Message delivery failed.", "发送消息失败。")
+            } finally {
+                _sendOutcomes.update { it + (submission.id to outcome) }
+                _sendsInFlight.update { it - submission.id }
+            }
+        }
+    }
+
+    fun consumeSendOutcome(id: String) { _sendOutcomes.update { it - id } }
+    fun dismissPromptSuggestion(key: String) { _dismissedPromptSuggestions.update { (it + key).toList().takeLast(200).toSet() } }
+    fun startSideChat(question: String) {
+        val current = client.state.value
+        val environmentId = current.environment?.id ?: return
+        val parentId = current.selectedThreadId ?: return
+        val idle = _sideChat.value
+        if (idle.inFlight || !_sideChat.compareAndSet(idle, SideChatState(inFlight = true))) return
+        scope.launch {
+            val result = try {
+                SideChatResult.Started(environmentId, parentId, mutationsInFlight.tracked { client.startSideChat(question) })
+            } catch (e: CancellationException) {
+                coroutineContext.ensureActive()
+                SideChatResult.Failed(environmentId, parentId, UNCERTAIN_MESSAGE)
+            } catch (e: Exception) {
+                SideChatResult.Failed(environmentId, parentId, e.message ?: l10n("Side chat failed.", "发起子对话失败。"))
+            }
+            _sideChat.value = SideChatState(inFlight = false, result = result)
+        }
+    }
+    fun consumeSideChatResult() { _sideChat.update { it.copy(result = null) } }
+    fun deleteSideChat(target: ThreadTarget) = mutation(l10n("Could not delete side chat.", "无法删除子对话。")) { client.deleteSideChat(target) }
+
+    fun stopThread() {
+        val key = stopKey(state.value.environment?.id, state.value.selectedThreadId)
+        if (!stopGuard.tryBegin(key)) return
+        scope.launch { delay(stopGuard.holdMs); stopGuard.expire(key) }
+        mutation(l10n("Could not stop thread.", "无法停止当前会话。")) {
+            try { client.stopThread() } catch (e: Throwable) { stopGuard.release(key); throw e }
+        }
+    }
+    private fun queueOp(failure: String, block: suspend () -> Unit) {
+        val current = state.value
+        val key = stopKey(current.environment?.id, current.selectedThreadId)
+        val token = queueGuard.tryBegin(key, current.queueSignature()) ?: return
+        scope.launch { delay(queueGuard.holdMs); queueGuard.expire(key, token) }
+        mutation(failure) {
+            try {
+                block()
+                val now = state.value
+                queueGuard.completed(key, token, now.queueSignature().takeIf { stopKey(now.environment?.id, now.selectedThreadId) == key })
+            } catch (e: Throwable) { queueGuard.failed(key, token); throw e }
+        }
+    }
+    fun cancelQueued(runId: String) = queueOp(l10n("Could not cancel queued message.", "无法取消排队消息。")) { client.cancelQueuedMessage(runId) }
+    fun editQueued(runId: String, newText: String) = queueOp(l10n("Could not edit queued message.", "无法编辑排队消息。")) { client.editQueuedMessage(runId, newText) }
+    fun steerQueued(runId: String) = queueOp(l10n("Could not steer queued message.", "无法转向发送。")) { client.steerQueuedMessage(runId) }
+    fun resumeQueue() = queueOp(l10n("Could not resume queue.", "无法继续队列。")) { client.resumeQueue() }
+    fun setInteractionMode(mode: String) = mutation(l10n("Could not change mode.", "无法切换模式。")) { client.setInteractionMode(mode) }
+    fun approveProposedPlan(planId: String?, planMarkdown: String) = mutation(l10n("Could not approve plan.", "无法批准计划。")) { client.approveProposedPlan(planId, planMarkdown) }
+    suspend fun answerSecretRequest(threadId: String, turnItemId: String, answer: SecretRequestAnswer): Result<Unit> =
+        try {
+            mutationsInFlight.tracked { client.answerSecretRequest(threadId, turnItemId, answer) }
+            Result.success(Unit)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: SecretRequestRefused) {
+            Result.failure(error)
+        } catch (_: Exception) {
+            Result.failure(SecretRequestRefused(l10n("Could not answer the request. Try again.", "无法提交该请求，请重试。")))
+        }
+    suspend fun answerLinkRequest(threadId: String, turnItemId: String, answer: LinkRequestAnswer): Result<Unit> =
+        try {
+            mutationsInFlight.tracked { client.answerLinkRequest(threadId, turnItemId, answer) }
+            Result.success(Unit)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: LinkRequestRefused) {
+            Result.failure(error)
+        } catch (_: Exception) {
+            Result.failure(LinkRequestRefused(l10n("Could not answer the link request. Try again.", "无法提交关联请求，请重试。")))
+        }
+    suspend fun answerFeedbackRequest(threadId: String, turnItemId: String, send: Boolean, includeConversation: Boolean): Result<Unit> =
+        try {
+            mutationsInFlight.tracked { client.answerFeedbackRequest(threadId, turnItemId, send, includeConversation) }
+            Result.success(Unit)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: FeedbackRequestRefused) {
+            Result.failure(error)
+        } catch (_: Exception) {
+            Result.failure(FeedbackRequestRefused(l10n("Could not answer the feedback request. Try again.", "无法提交反馈请求，请重试。")))
+        }
+    fun respondWithFeedback(id: String, decision: String, answers: Map<String, List<String>> = emptyMap(), feedback: String? = null) =
+        mutation(l10n("Could not submit response.", "提交回复失败。")) { client.respond(id, decision, answers, feedback) }
+    fun dismissUserInput(id: String) =
+        mutation(l10n("Could not dismiss question.", "无法忽略该问题。")) { client.dismissUserInput(id) }
+    suspend fun respondChildApproval(childThreadId: String, requestId: String, decision: String, feedback: String? = null): Result<Unit> =
+        try {
+            mutationsInFlight.tracked { client.respondChildApproval(childThreadId, requestId, decision, feedback) }
+            Result.success(Unit)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Result.failure(error)
+        }
+    fun observeCommandOutput(threadId: String, itemId: String): Flow<LiveCommandOutput> =
+        client.observeCommandOutput(threadId, itemId)
+    suspend fun forceStopThread(threadId: String, runId: String? = null): Result<String> =
+        try {
+            Result.success(mutationsInFlight.tracked { client.forceStopThread(threadId, runId) })
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Result.failure(error)
+        }
+    fun resolveRollbackTarget(message: ConversationMessage): RollbackTarget? = client.resolveRollbackTargetFor(message)
+    suspend fun rollbackCheckpoint(target: RollbackTarget, restoreFiles: Boolean): Result<Unit> = runCatching {
+        mutationsInFlight.tracked { client.rollbackCheckpoint(target, restoreFiles) }
+    }
+    suspend fun searchProjectEntries(cwd: String, query: String): List<ProjectEntryMatch> =
+        runCatching { client.searchProjectEntries(cwd, query) }.getOrDefault(emptyList())
+    suspend fun searchThreadMessages(threadId: String, query: String): List<ThreadSearchHit> =
+        runCatching { client.searchThreadMessages(threadId, query) }.getOrDefault(emptyList())
+    suspend fun browseFilesystem(partialPath: String, cwd: String? = null): Result<FilesystemBrowseResult> =
+        client.browseFilesystem(partialPath, cwd)
+    suspend fun ensureProjectForDirectory(workspaceRoot: String, createIfMissing: Boolean = false): Result<Project> =
+        mutationsInFlight.tracked { client.ensureProjectForDirectory(workspaceRoot, createIfMissing = createIfMissing) }
+    suspend fun refreshProviderWorkspaceCommands(instanceId: String, cwd: String, fresh: Boolean = false): Result<ProviderWorkspaceCommandSnapshot?> =
+        client.refreshProviderWorkspaceCommands(instanceId, cwd, fresh)
+    fun loadActivity(id: String) = action(l10n("Could not load activity.", "无法加载活动详情。")) { client.loadActivity(id) }
+    fun loadEarlierHistory() = action(l10n("Could not load earlier history.", "无法加载更早记录。")) { client.loadEarlierHistory() }
+    fun openInspector(id: String) = action(l10n("Could not open thread.", "无法打开子代理线程。")) { client.openInspector(id) }
+    fun closeInspector() = client.closeInspector()
+    fun stopSubagent(id: String) = mutation(l10n("Could not stop subagent.", "无法停止子代理。")) { client.stopSubagent(id) }
+    fun threadAction(target: ThreadTarget, operation: ThreadAction, value: String?) = mutation(l10n("Could not update thread.", "无法更新会话。")) { client.threadAction(target, operation, value) }
+    fun undoSettlement(undo: SettlementUndo) = mutation(l10n("Could not undo settlement.", "无法撤销归档。")) { client.undoSettlement(undo) }
+    fun respond(id: String, decision: String, answers: Map<String, List<String>>) = mutation(l10n("Could not submit response.", "提交回复失败。")) { client.respond(id, decision, answers) }
+    fun startDraft(draft: ThreadDraft) = drafts.start(draft)
+    fun cancelDraft() = drafts.clear()
+    fun composerDraft(key: ComposerDraftKey): ComposerDraft? = composerDraftStore.get(key)
+    fun updateComposerDraft(key: ComposerDraftKey, text: String, modelInstanceId: String? = null, model: String? = null, runtimeMode: String? = null, effort: String? = null, fastMode: Boolean? = null) =
+        composerDraftStore.update(key, text, modelInstanceId, model, runtimeMode, effort, fastMode)
+    fun updateComposerDraftText(key: ComposerDraftKey, text: String) = composerDraftStore.updateText(key, text)
+    fun clearComposerDraft(key: ComposerDraftKey) = composerDraftStore.clear(key)
+    fun moveComposerDraft(from: ComposerDraftKey, to: ComposerDraftKey, keepSource: Boolean): Boolean = composerDraftStore.move(from, to, keepSource)
+    fun discardComposerDraft(key: ComposerDraftKey): ComposerDraftDiscard? = composerDraftStore.discard(key)
+    fun restoreComposerDraft(discard: ComposerDraftDiscard) { composerDraftStore.restore(discard) }
+    fun setRuntimeMode(mode: RuntimeMode) = drafts.setRuntimeMode(mode)
+    fun setModel(model: ModelOption) = drafts.setModel(model)
+    fun setModelOption(id: String, value: Any) = drafts.setModelOption(id, value)
+    fun setModelFavorite(key: ModelKey, favorite: Boolean) = mutation(l10n("Could not update favorite.", "无法更新收藏模型。")) { client.setModelFavorite(key, favorite) }
+    fun startThreadFromIssue(environmentId: String?, summary: IssueSummary?) = issueStartController.start(environmentId, summary)
+    fun replaceIssueStartDraft() = issueStartController.replace()
+    fun keepIssueStartDraft() = issueStartController.keep()
+    fun cancelIssueStart() = issueStartController.cancel()
+    fun linkIssue(link: ThreadIssueLink) = issueLinkController.link(link)
+    fun unlinkIssue(key: IssueKey) = issueLinkController.unlink(key)
+    fun retryIssueLink() = drafts.retryIssueLink()
+    fun dismissIssueLinkNotice() = drafts.dismissIssueLinkNotice()
+    fun dismissStoppedForwards(environmentId: String) { portForwards.dismissStoppedNotice(environmentId) }
+    fun setHideTestFiles(hidden: Boolean) { _hideTestFiles.value = hidden; prefs.hideTestFiles = hidden }
+    suspend fun loadTurnDiff(turnCount: Int): DiffDocument = client.loadTurnDiff(turnCount)
+    fun prPanel(key: PullRequestKey): StateFlow<PrPanelState> = client.prPanel(key)
+    suspend fun refreshPullRequest(key: PullRequestKey) = client.refreshPullRequest(key)
+    suspend fun loadPullRequestDiff(key: PullRequestKey, cursor: String?): PrDiffPage = client.loadPullRequestDiff(key, cursor)
+    suspend fun loadPullRequestFilesViewed(key: PullRequestKey): PrFilesViewed = client.pullRequestFilesViewed(key)
+    suspend fun setPullRequestFileViewed(key: PullRequestKey, path: String, viewed: Boolean) = client.setPullRequestFileViewed(key, path, viewed)
+    fun runPullRequestAction(key: PullRequestKey, action: PrAction, method: PrMergeMethod?) = pullRequestSender.run(key, action, method)
+    fun commentOnPullRequest(key: PullRequestKey, body: String) = pullRequestSender.comment(key, body)
+    fun dismissPullRequestError(key: PullRequestKey) = pullRequestSender.dismissError(key)
+    fun setThreadShown(shown: Boolean) = client.setThreadViewing(shown)
+    fun setHtmlPreviewTheme(theme: HtmlPreviewTheme?) = client.setHtmlPreviewTheme(theme)
+
+    fun reconnect() {
+        val target = selectedEnvironment ?: state.value.environment?.forStorage() ?: return
+        selectMachine(target)
+    }
+
+    fun refresh() {
+        if (_isRefreshing.value) return
+        scope.launch {
+            _isRefreshing.value = true
+            try { client.refreshThreads() }
+            catch (_: Exception) {}
+            finally { _isRefreshing.value = false }
+        }
+    }
+
+    fun disconnect() {
+        connectionEpoch++; autoReconnectJob?.cancel(); connectionJob?.cancel()
+        scope.launch { connectionMutex.withLock { portForwards.releaseAll(); disconnectCurrent() } }
+    }
+
+    fun allowLocalNetworkHttp(environmentId: String, allowed: Boolean) = action(l10n("Could not save setting.", "无法保存设置。")) {
+        initialized.await()
+        vaultMutex.withLock {
+            save { saved -> saved.map { if (it.id == environmentId) it.copy(allowInsecureHttp = allowed) else it } }
+        }
+    }
+
+    fun forget(environment: SavedEnvironment) = action(l10n("Could not remove machine.", "无法移除机器。")) {
+        initialized.await()
+        if (state.value.environment?.id == environment.id) disconnect()
+        vaultMutex.withLock { save { saved -> saved.filterNot { it.id == environment.id } } }
+        if (prefs.lastEnvironmentId == environment.id) prefs.lastEnvironmentId = null
+    }
+
+    fun openDownloaded(completed: CompletedDownload) {
+        if (!downloadActions.openFile(completed)) {
+            _notice.value = l10n("Could not open ${completed.displayName}.", "无法打开 ${completed.displayName}。")
+        }
+    }
+
+    fun revealDownloaded(completed: CompletedDownload) {
+        downloadActions.openDirectory(completed)
+    }
+
+    fun close() {
+        runCatching { runBlocking { withTimeoutOrNull(1_500L) { composerDraftStore.flush() } } }
+        probeJob?.cancel()
+        autoReconnectJob?.cancel()
+        screenSessions.close()
+        tunnelMonitor?.cancel()
+        val closing = tunnel; tunnel = null
+        if (closing != null) runCatching { closing.close() }
+        shellCacheWriter.close(state.value.environment?.id)
+        client.close()
+        scope.cancel()
+    }
+}
+
+private suspend inline fun <T> AtomicInteger.tracked(block: suspend () -> T): T {
+    incrementAndGet()
+    return try { block() } finally { decrementAndGet() }
+}

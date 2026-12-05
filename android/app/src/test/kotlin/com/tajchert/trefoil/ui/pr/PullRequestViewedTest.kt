@@ -1,0 +1,144 @@
+package com.tajchert.trefoil.ui.pr
+
+import com.tajchert.trefoil.core.model.ClientState
+import com.tajchert.trefoil.core.model.ConnectionStatus
+import com.tajchert.trefoil.core.model.DiffRow
+import com.tajchert.trefoil.core.model.PrFilesViewed
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class PullRequestViewedTest {
+    private fun doc(vararg paths: String) = paths.fold(com.tajchert.trefoil.core.model.DiffDocument.Empty) { base, path ->
+        appendDiffPage(base, com.tajchert.trefoil.core.model.DiffDocument(
+            files = listOf(com.tajchert.trefoil.core.model.DiffFile(0, path, change = com.tajchert.trefoil.core.model.DiffChange.Modified, additions = 1, deletions = 0, firstRowIndex = 0, endRowIndex = 2)),
+            rows = listOf(DiffRow.FileHeader(0, 0), DiffRow.Hunk(1, 0, "@@ -1 +1 @@")),
+        ))
+    }
+
+    @Test fun hidingViewedFilesRenumbersTheRest() {
+        val shown = hideViewedFiles(doc("a", "b", "c"), setOf("b"))
+        assertEquals(listOf("a", "c"), shown.files.map { it.path })
+        assertEquals(listOf(0, 1), shown.files.map { it.index })
+        assertEquals(listOf(0 to 2, 2 to 4), shown.files.map { it.firstRowIndex to it.endRowIndex })
+        assertEquals(listOf(0, 0, 1, 1), shown.rows.map { it.fileIndex })
+        assertEquals(listOf(0L, 1L, 4L, 5L), shown.rows.map { it.id })
+    }
+
+    @Test fun hidingNothingKeepsTheSameDocumentAndHidingEverythingEmptiesIt() {
+        val document = doc("a", "b")
+        assertSame(document, hideViewedFiles(document, emptySet()))
+        assertSame(document, hideViewedFiles(document, setOf("elsewhere")))
+        val none = hideViewedFiles(document, setOf("a", "b"))
+        assertTrue(none.files.isEmpty() && none.rows.isEmpty())
+    }
+
+    private class Fixture(val scope: kotlinx.coroutines.CoroutineScope, supported: Boolean = true) {
+        var reads = 0
+        val sets = mutableListOf<Pair<String, Boolean>>()
+        var viewed = setOf("a")
+        var readFailure: Exception? = null
+        var setFailure: Exception? = null
+        var gate: CompletableDeferred<Unit>? = null
+        val loader = PrViewedLoader(
+            scope, supported,
+            load = { reads++; readFailure?.let { throw it }; PrFilesViewed(viewed) },
+            set = { path, on -> sets += path to on; gate?.await(); setFailure?.let { throw it } },
+        )
+    }
+
+    private fun TestScope.fixture(supported: Boolean = true) = Fixture(CoroutineScopeOf(this), supported)
+    @Suppress("FunctionName") private fun CoroutineScopeOf(test: TestScope) = kotlinx.coroutines.CoroutineScope(StandardTestDispatcher(test.testScheduler))
+
+    @Test fun anUnsupportedServerNeverReadsOrOffersControls() = runTest {
+        val f = fixture(supported = false)
+        f.loader.ensure(); advanceUntilIdle()
+        assertEquals(0, f.reads)
+        assertFalse(f.loader.state.available)
+    }
+
+    @Test fun readsOnceThenToggleSendsOneMarkAndKeepsItOnSuccess() = runTest {
+        val f = fixture()
+        f.loader.ensure(); f.loader.ensure(); advanceUntilIdle()
+        assertEquals(1, f.reads)
+        assertTrue(f.loader.state.available && f.loader.state.isViewed("a") && !f.loader.state.isViewed("b"))
+        f.loader.toggle("b"); advanceUntilIdle()
+        assertEquals(listOf("b" to true), f.sets)
+        assertTrue(f.loader.state.isViewed("b")); assertTrue(f.loader.state.pending.isEmpty())
+        f.loader.toggle("a"); advanceUntilIdle()
+        assertEquals(listOf("b" to true, "a" to false), f.sets)
+        assertEquals(setOf("b"), f.loader.state.shown)
+    }
+
+    @Test fun aMarkInFlightShowsAsAppliedAndASecondTapIsDroppedNotResent() = runTest {
+        val f = fixture(); f.gate = CompletableDeferred()
+        f.loader.ensure(); advanceUntilIdle()
+        f.loader.toggle("b"); advanceUntilIdle()
+        assertTrue(f.loader.state.isViewed("b"))
+        f.loader.toggle("b"); advanceUntilIdle()
+        assertEquals(1, f.sets.size)
+        f.gate!!.complete(Unit); advanceUntilIdle()
+        assertEquals(1, f.sets.size)
+        assertTrue(f.loader.state.isViewed("b"))
+    }
+
+    @Test fun aFailedMarkRevertsShowsTheNoticeAndReadsAgainWithoutResending() = runTest {
+        val f = fixture()
+        f.loader.ensure(); advanceUntilIdle()
+        f.setFailure = IllegalStateException("Could not update this file")
+        f.loader.toggle("b"); advanceUntilIdle()
+        assertFalse(f.loader.state.isViewed("b"))
+        assertEquals("Could not update this file", f.loader.state.error)
+        assertEquals(1, f.sets.size)
+        assertEquals(2, f.reads)
+    }
+
+    @Test fun refreshReadsTheMarksAgainOnlyOnceLoadedAndKeepsThemOnAFailedRead() = runTest {
+        val f = fixture()
+        f.loader.refresh(); advanceUntilIdle()
+        assertEquals("nothing to refresh before the first read", 0, f.reads)
+        f.loader.ensure(); advanceUntilIdle()
+        f.viewed = setOf("a", "c")
+        f.loader.refresh(); advanceUntilIdle()
+        assertEquals(2, f.reads)
+        assertTrue(f.loader.state.isViewed("c"))
+        f.readFailure = IllegalStateException("offline")
+        f.loader.refresh(); advanceUntilIdle()
+        assertTrue(f.loader.state.available && f.loader.state.isViewed("c"))
+        assertEquals(null, f.loader.state.error)
+    }
+
+    @Test fun marksAreOnlyOfferedToASessionThatCanWriteSourceControl() {
+        val writer = ClientState(
+            connection = ConnectionStatus.Connected, canWrite = true, canWriteSourceControl = true, pullRequestsSupported = true,
+        )
+        assertTrue(canMarkViewedFiles(writer))
+        assertFalse(canMarkViewedFiles(writer.copy(canWriteSourceControl = false)))
+        assertFalse(canMarkViewedFiles(writer.copy(canWrite = false)))
+        assertFalse(canMarkViewedFiles(writer.copy(pullRequestsSupported = false)))
+        assertFalse(canMarkViewedFiles(writer.copy(connection = ConnectionStatus.Reconnecting)))
+    }
+
+    @Test fun aFailedFirstReadKeepsControlsOffWithANoticeAndRetriesOnTheNextEnsure() = runTest {
+        val f = fixture()
+        f.readFailure = IllegalStateException("x")
+        f.loader.ensure(); advanceUntilIdle()
+        assertFalse(f.loader.state.available)
+        assertEquals(PR_VIEWED_READ_ERROR, f.loader.state.error)
+        f.loader.toggle("b"); advanceUntilIdle()
+        assertTrue(f.sets.isEmpty())
+        f.readFailure = null
+        f.loader.ensure(); advanceUntilIdle()
+        assertTrue(f.loader.state.available)
+        assertEquals(null, f.loader.state.error)
+    }
+}

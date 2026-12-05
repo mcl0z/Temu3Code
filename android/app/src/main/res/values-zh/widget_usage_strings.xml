@@ -1,0 +1,9 @@
+<resources>
+    <!-- Owned by the cost and tokens widgets stream. -->
+    <string name="widget_usage_summary_label">用量概览</string>
+    <string name="widget_usage_summary_description">今日、近 7 天及近 30 天的预估费用与 Token 用量</string>
+    <string name="widget_usage_chart_label">用量图表</string>
+    <string name="widget_usage_chart_description">按日展示预估费用或 Token 的柱状图</string>
+    <string name="widget_usage_table_label">用量排行</string>
+    <string name="widget_usage_table_description">按使用量排序的服务商与模型列表</string>
+</resources>
