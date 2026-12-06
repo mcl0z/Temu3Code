@@ -212,6 +212,29 @@ private fun DesktopAppContent(model: DesktopAppModel) {
     val workspaceMoves by model.workspaceMoves.state.collectAsState()
     val mcpSignInState by model.mcpSignIn.state.collectAsState()
     val appearance by model.appearance.collectAsState()
+    val promptTemplates by model.promptTemplates.collectAsState()
+    val promptTemplatesUi = remember(promptTemplates, model) {
+        PromptTemplatesUi(
+            templates = promptTemplates,
+            onSave = model::savePromptTemplate,
+            onDelete = model::deletePromptTemplate,
+            onMove = model::movePromptTemplate,
+            onResetDefaults = model::resetPromptTemplates,
+        )
+    }
+    val inboxAggregation by model.inbox.collectAsState()
+    val inboxRefreshing by model.inboxRefreshing.collectAsState()
+    val inboxUi = remember(inboxAggregation, inboxRefreshing, model) {
+        com.tajchert.trefoil.ui.inbox.InboxUi(
+            aggregation = inboxAggregation,
+            isRefreshing = inboxRefreshing,
+            onSetVisible = model.inboxController::setVisible,
+            onRefreshAll = model.inboxController::refreshAll,
+            onRefreshMachine = model.inboxController::refreshMachine,
+            onOpenEntry = model::openInboxThread,
+        )
+    }
+    val openedThread by model.openedThread.collectAsState()
     val threadIcons by model.threadIcons.collectAsState()
     val providerActionBusy by model.providerActionBusy.collectAsState()
     val settingsNotice by model.settingsNotice.collectAsState()
@@ -237,7 +260,7 @@ private fun DesktopAppContent(model: DesktopAppModel) {
             onRunStorageCleanup = model::runStorageCleanup,
             providerActionBusy = providerActionBusy,
             settingsNotice = settingsNotice,
-            appVersionLabel = "v0.28.0-custom.37",
+            appVersionLabel = "v0.29.0",
         )
     }
 
@@ -333,14 +356,16 @@ private fun DesktopAppContent(model: DesktopAppModel) {
             LocalMcpSignIn provides mcpSignInUi,
             LocalConversationExtras provides conversationExtrasUi,
             LocalThreadIcons provides threadIconStore,
+            LocalPromptTemplates provides promptTemplatesUi,
+            com.tajchert.trefoil.ui.inbox.LocalInboxUi provides inboxUi,
         ) {
             TrefoilApp(
                 onThreadShown = model::setThreadShown,
                 onHtmlPreviewTheme = model::setHtmlPreviewTheme,
                 usageOpenRequest = null,
                 pairLinkRequest = null,
-                openedThread = null,
-                onOpenedThreadShown = {},
+                openedThread = openedThread,
+                onOpenedThreadShown = model::consumeOpenedThread,
                 usage = usage,
                 issues = issuesUi,
                 onOpenUsage = model.usageController::open,

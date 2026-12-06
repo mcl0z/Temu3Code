@@ -172,6 +172,10 @@ object TfIcons {
     val Hammer by lazy { strokeIcon("hammer", "M14 10L4.5 19.5a2.1 2.1 0 0 0 3 3L17 13M13 5l5-2 3 3-2 5-3-1-4-4z") }
     val Alert by lazy { strokeIcon("alert", "M12 4l9 16H3z", "M12 10v4M12 17h.01") }
     val Cloud by lazy { strokeIcon("cloud", "M7 18a4 4 0 0 1-.6-7.96A5.5 5.5 0 0 1 17 9.5a4.2 4.2 0 0 1 .5 8.5z") }
+    /** Cross-machine inbox tray with downward arrow. */
+    val Inbox by lazy { strokeIcon("inbox", "M3 13l2.2-7A2 2 0 0 1 7.1 4.5h9.8a2 2 0 0 1 1.9 1.5L21 13v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M3 13h5l1.5 2.5h5L16 13h5", "M12 7.5v4.5M9.8 10.2L12 12.4l2.2-2.2") }
+    val ArrowUp by lazy { strokeIcon("arrowUp", "M12 19V5M6 11l6-6 6 6") }
+    val ArrowDown by lazy { strokeIcon("arrowDown", "M12 5v14M6 13l6 6 6-6") }
 }
 
 /* ---------- Brand mark ---------- */

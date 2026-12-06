@@ -1,6 +1,5 @@
 package com.tajchert.trefoil.ui
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -11,7 +10,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.Immutable
@@ -26,7 +24,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.Layout
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -44,12 +41,11 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import kotlin.math.roundToInt
 
 private val fenceRegex = Regex("^(`{3,}|~{3,})(.*)$")
 
-internal data class MarkdownBlock(val text: String, val code: Boolean = false, val language: String = "")
+internal data class MarkdownBlock(val text: String, val code: Boolean = false, val language: String = "", val closed: Boolean = true)
 internal data class MarkdownBlockSlice(val block: MarkdownBlock, val nextOffset: Int)
 
 internal fun markdownBlocksWithOffsets(text: String): List<MarkdownBlockSlice> {
@@ -60,9 +56,9 @@ internal fun markdownBlocksWithOffsets(text: String): List<MarkdownBlockSlice> {
     var language = ""
     var fenceCharacter = '`'
     var fenceLength = 0
-    fun flush(nextOffset: Int) {
+    fun flush(nextOffset: Int, blockClosed: Boolean = true) {
         if (lines.isNotEmpty()) {
-            result += MarkdownBlockSlice(MarkdownBlock(lines.joinToString("\n"), code, language), nextOffset)
+            result += MarkdownBlockSlice(MarkdownBlock(lines.joinToString("\n"), code, language, blockClosed), nextOffset)
             lines.clear()
         }
     }
@@ -83,32 +79,66 @@ internal fun markdownBlocksWithOffsets(text: String): List<MarkdownBlockSlice> {
         val fence = fenceRegex.matchEntire(trimmed)
         val marker = fence?.groupValues?.get(1)
         if (!code && marker != null) {
-            flush(pos)
+            flush(pos, blockClosed = true)
             code = true
             fenceCharacter = marker.first()
             fenceLength = marker.length
             language = fence.groupValues[2].trim()
         } else if (code && marker != null && marker.first() == fenceCharacter && marker.length >= fenceLength && fence.groupValues[2].isBlank()) {
-            flush(nextPos)
+            flush(nextPos, blockClosed = true)
             code = false
             language = ""
         } else if (!code && line.isBlank()) {
-            flush(nextPos)
+            flush(nextPos, blockClosed = true)
         } else {
             lines += line
         }
         if (!hasNewline) break
         pos = nextPos
     }
-    flush(text.length)
+    flush(text.length, blockClosed = !code)
     return result
+}
+
+/** Returns true when [text] ends inside an unclosed fenced code block. */
+internal fun hasUnclosedCodeFence(text: String): Boolean {
+    if (text.isEmpty()) return false
+    var code = false
+    var fenceCharacter = '`'
+    var fenceLength = 0
+    var pos = 0
+    while (true) {
+        var lineEnd = pos
+        while (lineEnd < text.length && text[lineEnd] != '\n' && text[lineEnd] != '\r') lineEnd++
+        val hasNewline = lineEnd < text.length
+        val nextPos = if (!hasNewline) {
+            text.length
+        } else if (text[lineEnd] == '\r' && lineEnd + 1 < text.length && text[lineEnd + 1] == '\n') {
+            lineEnd + 2
+        } else {
+            lineEnd + 1
+        }
+        val line = text.substring(pos, lineEnd).trimStart()
+        val fence = fenceRegex.matchEntire(line)
+        val marker = fence?.groupValues?.get(1)
+        if (!code && marker != null) {
+            code = true
+            fenceCharacter = marker.first()
+            fenceLength = marker.length
+        } else if (code && marker != null && marker.first() == fenceCharacter && marker.length >= fenceLength && fence.groupValues[2].isBlank()) {
+            code = false
+        }
+        if (!hasNewline) break
+        pos = nextPos
+    }
+    return code
 }
 
 internal fun markdownBlocks(text: String): List<MarkdownBlock> =
     markdownBlocksWithOffsets(text).map { it.block }
 
 internal fun MarkdownBlock.toMdNodes(): List<MdNode> =
-    if (code) listOf(MdNode.Code(text, language)) else parseProse(text.lines())
+    if (code) listOf(MdNode.Code(text, language, closed)) else parseProse(text.lines())
 
 internal enum class MdAlign { Start, Center, End }
 @Immutable
@@ -117,7 +147,7 @@ internal data class MdListItem(val depth: Int, val marker: String, val checked: 
 @Immutable
 internal sealed interface MdNode {
     @Immutable
-    data class Code(val text: String, val language: String) : MdNode
+    data class Code(val text: String, val language: String, val closed: Boolean = true) : MdNode
     @Immutable
     data class Heading(val level: Int, val text: String) : MdNode
     @Immutable
@@ -409,7 +439,7 @@ private val hashCommentLanguages = setOf(
     "py", "python", "sh", "bash", "zsh", "shell", "yaml", "yml", "toml", "ruby", "rb", "dockerfile", "makefile", "",
 )
 
-private fun highlightCodeBlock(code: String, language: String, c: TrefoilColors): AnnotatedString {
+internal fun highlightCodeBlock(code: String, language: String, c: TrefoilColors): AnnotatedString {
     if (code.length > 24_000) return AnnotatedString(code)
     val commentColor = c.muted.copy(alpha = 0.82f)
     val stringColor = Color(if (c.isDark) 0xFF7AD8A8 else 0xFF047857)
@@ -552,25 +582,25 @@ private fun MdNodeView(
     tailFadeActive: Boolean = false,
 ) {
     val c = Tf.colors
-    val clipboard = LocalClipboardManager.current
     // Wide column: prose-like nodes read at prose width, start-aligned; code and tables keep the whole column (same start edge).
     val layout = LocalConversationLayout.current
     val prose = Modifier.proseWidth(layout)
     when (node) {
-        is MdNode.Code -> Surface(shape = RoundedCornerShape(14.dp), color = c.s1, contentColor = c.text, border = BorderStroke(1.dp, c.line)) {
-            Column(Modifier.fillMaxWidth()) {
-                // Wide pane: a 48dp hit area for Copy (the header row grows by 12dp, the end inset shrinks so the glyph stays put).
-                Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = if (layout.wide) 2.dp else 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(node.language.ifBlank { "Code" }, Modifier.weight(1f), style = TrefoilType.mono.copy(fontSize = 11.sp), color = c.muted)
-                    TfIconButton(Icons.Default.ContentCopy, "Copy code", { clipboard.setText(AnnotatedString(node.text)) }, Modifier.size(if (layout.wide) 48.dp else 36.dp), iconSize = 15.dp, tint = c.muted)
-                }
-                val codeScroll = rememberScrollState()
-                val baseCode = remember(node.text, node.language, c) { highlightCodeBlock(node.text, node.language, c) }
-                val codeText = rememberOptionalTailText(baseCode, trackTail, tailFadeActive, c.text)
-                // Wide pane: a long line fades out at the edge it can still scroll towards.
-                Text(codeText, Modifier.then(if (layout.wide) Modifier.scrollEdgeFades(codeScroll, c.s1, CodeFadeWidth) else Modifier)
-                    .horizontalScroll(codeScroll).padding(start = 14.dp, end = 14.dp, bottom = 12.dp), style = TrefoilType.code, color = c.text)
-            }
+        is MdNode.Code -> if (isMermaidLanguage(node.language)) {
+            MermaidBlockCard(
+                code = node.text,
+                closed = node.closed,
+                streaming = streaming,
+            )
+        } else {
+            CodeBlockCard(
+                code = node.text,
+                rawLanguage = node.language,
+                closed = node.closed,
+                streaming = streaming,
+                trackTail = trackTail,
+                tailFadeActive = tailFadeActive,
+            )
         }
         is MdNode.Heading -> {
             val size = when (node.level) { 1 -> 21; 2 -> 19; 3 -> 17; else -> 15 }
@@ -614,7 +644,6 @@ private val TableMinColumn = 64.dp
 private val TableMaxColumn = 280.dp
 private val TableMaxColumnWide = 520.dp
 private const val TableMaxColumnWideFraction = .65f
-private val CodeFadeWidth = 24.dp
 
 /**
  * Widest a single table column may get, in px. Phone panes keep [TableMaxColumn]; a wide pane lets one column grow to

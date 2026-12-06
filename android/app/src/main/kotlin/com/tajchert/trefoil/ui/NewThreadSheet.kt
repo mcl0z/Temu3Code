@@ -382,9 +382,10 @@ internal fun NewThreadSheetContent(
         val activeSlash = if (!state.busy && !launchingProject && loaded && promptValue.selection.collapsed) {
             detectSlashTrigger(promptValue.text, promptValue.selection.end)
         } else null
-        val sheetSlashItems = remember(activeSlash, state.providerCommands, state.providers, model, selectedDirectory, effectiveProjectId) {
+        val sheetTemplates = LocalPromptTemplates.current.templates
+        val sheetSlashItems = remember(activeSlash, state.providerCommands, state.providers, model, selectedDirectory, effectiveProjectId, sheetTemplates) {
             if (activeSlash == null) emptyList()
-            else buildSlashMenuItems(activeSlash, state, previewDraft, hasAttachments = false, cwd = selectedDirectory)
+            else buildSlashMenuItems(activeSlash, state, previewDraft, hasAttachments = false, cwd = selectedDirectory, templates = sheetTemplates)
         }
         if (activeSlash != null && (sheetSlashItems.isNotEmpty() || sheetSlashScanning)) {
             Box(Modifier.padding(top = top)) {
@@ -400,6 +401,10 @@ internal fun NewThreadSheetContent(
                             SlashMenuAction.ArmFreshSession -> Unit
                             is SlashMenuAction.InsertText -> {
                                 val next = applySlashMenuSelection(promptValue, activeSlash, action.replacement)
+                                promptEdit = next; prompt = next.text; touched = true; persist(text = next.text)
+                            }
+                            is SlashMenuAction.ApplyTemplate -> {
+                                val next = applySlashMenuSelection(promptValue, activeSlash, action.renderedText)
                                 promptEdit = next; prompt = next.text; touched = true; persist(text = next.text)
                             }
                         }

@@ -18,7 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -30,6 +30,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -44,11 +45,13 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.tajchert.trefoil.core.model.Project
 import com.tajchert.trefoil.core.model.ThreadSummary
 import com.tajchert.trefoil.core.model.threadReferenceMarker
 import com.tajchert.trefoil.core.session.ProjectEntryMatch
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.handPointer
+import java.time.Instant
 
 /** An active `@` mention token at the cursor in the composer text field. */
 data class MentionTrigger(
@@ -93,6 +96,12 @@ fun applyMentionSelection(
     return TextFieldValue(nextText, TextRange(nextCursor))
 }
 
+enum class MentionThreadStatus {
+    NeedsYou,
+    Working,
+    Idle,
+}
+
 sealed interface MentionMenuItem {
     val id: String
     val label: String
@@ -116,15 +125,29 @@ sealed interface MentionMenuItem {
         override val insertion: String get() = "@${entry.path} "
     }
 
-    data class ThreadItem(val thread: ThreadSummary) : MentionMenuItem {
+    data class ThreadItem(
+        val thread: ThreadSummary,
+        val projectName: String = "",
+        val status: MentionThreadStatus = MentionThreadStatus.Idle,
+        val statusText: String = "",
+        val timeText: String = "",
+    ) : MentionMenuItem {
         override val id: String get() = "thread:${thread.id}"
         override val label: String
             get() = thread.title.ifBlank { l10n("Untitled thread", "未命名对话") }
         override val description: String
-            get() = listOfNotNull(
-                thread.branch?.takeIf { it.isNotBlank() },
-                thread.latestMessage.trim().takeIf { it.isNotBlank() }?.take(60),
-            ).joinToString(" · ")
+            get() {
+                val meta = listOfNotNull(
+                    projectName.takeIf { it.isNotBlank() },
+                    statusText.takeIf { it.isNotBlank() },
+                    timeText.takeIf { it.isNotBlank() },
+                )
+                if (meta.isNotEmpty()) return meta.joinToString(" · ")
+                return listOfNotNull(
+                    thread.branch?.takeIf { it.isNotBlank() },
+                    thread.latestMessage.trim().takeIf { it.isNotBlank() }?.take(60),
+                ).joinToString(" · ")
+            }
         override val insertion: String get() = "${threadReferenceMarker(thread.id, label)} "
     }
 }
@@ -133,40 +156,94 @@ private const val MAX_THREAD_MENTION_ITEMS = 6
 
 /**
  * Combines matching thread references and workspace file/directory entries for `@` completion.
- * Excludes [currentThreadId], archived threads, and deleted threads.
+ * Excludes [currentThreadId], archived threads, deleted threads, and child/subagent rows.
+ *
+ * Thread ranking priority:
+ * 1. Current project (`thread.projectId == currentProjectId`)
+ * 2. Needs you (`threadNeedsYou`)
+ * 3. Most recently active timestamp
+ * (When [query] is non-empty, text match relevance breaks ties with the same 3-level priority.)
  */
 fun buildMentionItems(
     query: String,
     files: List<ProjectEntryMatch>,
     threads: List<ThreadSummary>,
     currentThreadId: String?,
+    currentProjectId: String? = null,
+    projects: Map<String, Project> = emptyMap(),
+    nowMillis: Long = System.currentTimeMillis(),
 ): List<MentionMenuItem> {
     val normalizedQuery = query.trim().lowercase()
 
     val eligibleThreads = threads.asSequence()
-        .filter { it.id != currentThreadId && it.deletedAt == null && !it.archived && it.archivedAt == null }
+        .filter {
+            it.id != currentThreadId &&
+                it.deletedAt == null &&
+                !it.archived &&
+                it.archivedAt == null &&
+                it.relationshipToParent != "subagent"
+        }
         .distinctBy { it.id }
+
+    fun toThreadItem(thread: ThreadSummary): MentionMenuItem.ThreadItem {
+        val needs = threadNeedsYou(thread)
+        val working = !needs && threadIsWorking(thread)
+        val status = when {
+            needs -> MentionThreadStatus.NeedsYou
+            working -> MentionThreadStatus.Working
+            else -> MentionThreadStatus.Idle
+        }
+        val statusLabel = when (status) {
+            MentionThreadStatus.NeedsYou -> l10n("Needs you", "需要你")
+            MentionThreadStatus.Working -> l10n("Working", "运行中")
+            MentionThreadStatus.Idle -> ""
+        }
+        val projectTitle = projects[thread.projectId]?.title?.takeIf { it.isNotBlank() }.orEmpty()
+        val timeLabel = if (working) {
+            val started = parseMentionInstant(thread.activityRunStartedAt ?: thread.latestRunStartedAt ?: thread.latestRunRequestedAt)
+            if (started != null) formatWorkDuration((nowMillis - started).coerceAtLeast(0L))
+            else relativeThreadTime(thread.updatedAt ?: thread.latestUserMessageAt ?: thread.createdAt, nowMillis)
+        } else {
+            relativeThreadTime(
+                thread.pendingRequestCreatedAt ?: thread.updatedAt ?: thread.latestRunCompletedAt ?: thread.latestUserMessageAt ?: thread.createdAt,
+                nowMillis,
+            )
+        }
+        return MentionMenuItem.ThreadItem(
+            thread = thread,
+            projectName = projectTitle,
+            status = status,
+            statusText = statusLabel,
+            timeText = timeLabel,
+        )
+    }
+
+    val threadRankComparator = compareByDescending<ThreadSummary> { currentProjectId != null && it.projectId == currentProjectId }
+        .thenByDescending { threadNeedsYou(it) }
+        .thenByDescending { it.updatedAt ?: it.latestRunCompletedAt ?: it.latestUserMessageAt ?: it.createdAt.orEmpty() }
+
     val matchedThreads = if (normalizedQuery.isEmpty()) {
         eligibleThreads
-            .sortedByDescending { it.updatedAt ?: it.latestUserMessageAt ?: it.createdAt.orEmpty() }
+            .sortedWith(threadRankComparator)
             .take(MAX_THREAD_MENTION_ITEMS)
-            .map { MentionMenuItem.ThreadItem(it) }
+            .map(::toThreadItem)
             .toList()
     } else {
         eligibleThreads
             .mapNotNull { thread ->
                 val titleScore = mentionScore(thread.title.lowercase(), normalizedQuery, base = 0)
-                val branchScore = thread.branch?.lowercase()?.let { mentionScore(it, normalizedQuery, base = 10) }
+                val projectScore = projects[thread.projectId]?.title?.lowercase()?.let { mentionScore(it, normalizedQuery, base = 8) }
+                val branchScore = thread.branch?.lowercase()?.let { mentionScore(it, normalizedQuery, base = 12) }
                 val messageScore = mentionScore(thread.latestMessage.lowercase(), normalizedQuery, base = 20)
-                val best = listOfNotNull(titleScore, branchScore, messageScore).minOrNull()
+                val best = listOfNotNull(titleScore, projectScore, branchScore, messageScore).minOrNull()
                 best?.let { thread to it }
             }
             .sortedWith(
                 compareBy<Pair<ThreadSummary, Int>> { it.second }
-                    .thenByDescending { it.first.updatedAt ?: it.first.latestUserMessageAt ?: "" },
+                    .thenComparator { a, b -> threadRankComparator.compare(a.first, b.first) },
             )
             .take(MAX_THREAD_MENTION_ITEMS)
-            .map { MentionMenuItem.ThreadItem(it.first) }
+            .map { toThreadItem(it.first) }
             .toList()
     }
 
@@ -192,6 +269,9 @@ fun buildMentionItems(
     return matchedThreads + matchedFiles
 }
 
+private fun parseMentionInstant(value: String?): Long? =
+    value?.takeIf { it.isNotBlank() }?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
+
 private fun mentionScore(value: String, query: String, base: Int): Int? {
     if (value == query) return base
     if (value.startsWith(query)) return base + 1
@@ -201,7 +281,38 @@ private fun mentionScore(value: String, query: String, base: Int): Int? {
     return base + if (atBoundary) 2 else 4
 }
 
-private val MENTION_MENU_MAX_HEIGHT = 220.dp
+private sealed interface MentionDisplayRow {
+    val key: String
+    data class Header(override val key: String, val en: String, val zh: String) : MentionDisplayRow
+    data class Entry(val itemIndex: Int, val item: MentionMenuItem) : MentionDisplayRow {
+        override val key: String get() = item.id
+    }
+}
+
+private fun buildMentionDisplayRows(items: List<MentionMenuItem>): List<MentionDisplayRow> = buildList {
+    var addedThreadHeader = false
+    var addedFileHeader = false
+    items.forEachIndexed { index, item ->
+        when (item) {
+            is MentionMenuItem.ThreadItem -> {
+                if (!addedThreadHeader) {
+                    add(MentionDisplayRow.Header("header:threads", "Threads · reference context", "对话 · 引用其上下文"))
+                    addedThreadHeader = true
+                }
+                add(MentionDisplayRow.Entry(index, item))
+            }
+            is MentionMenuItem.FileItem -> {
+                if (!addedFileHeader) {
+                    add(MentionDisplayRow.Header("header:files", "Files", "文件"))
+                    addedFileHeader = true
+                }
+                add(MentionDisplayRow.Entry(index, item))
+            }
+        }
+    }
+}
+
+private val MENTION_MENU_MAX_HEIGHT = 260.dp
 
 @Composable
 internal fun MentionCompletionMenu(
@@ -215,17 +326,22 @@ internal fun MentionCompletionMenu(
     val c = Tf.colors
     val shape = RoundedCornerShape(16.dp)
     val listState = rememberLazyListState()
+    val displayRows = remember(items) { buildMentionDisplayRows(items) }
     val safeSelected = if (items.isEmpty()) -1 else selectedIndex.coerceIn(0, items.lastIndex)
-    LaunchedEffect(safeSelected, items.size) {
-        if (safeSelected < 0) return@LaunchedEffect
+    val selectedLazyIndex = remember(displayRows, safeSelected) {
+        if (safeSelected < 0) -1
+        else displayRows.indexOfFirst { it is MentionDisplayRow.Entry && it.itemIndex == safeSelected }
+    }
+    LaunchedEffect(selectedLazyIndex, displayRows.size) {
+        if (selectedLazyIndex < 0) return@LaunchedEffect
         val info = listState.layoutInfo
         val isFullyVisible = info.visibleItemsInfo.any {
-            it.index == safeSelected &&
+            it.index == selectedLazyIndex &&
                 it.offset >= info.viewportStartOffset &&
                 it.offset + it.size <= info.viewportEndOffset
         }
         if (!isFullyVisible) {
-            listState.animateScrollToItem(safeSelected)
+            listState.animateScrollToItem(selectedLazyIndex)
         }
     }
     Surface(
@@ -289,13 +405,29 @@ internal fun MentionCompletionMenu(
                             .heightIn(max = MENTION_MENU_MAX_HEIGHT),
                         contentPadding = PaddingValues(vertical = 4.dp),
                     ) {
-                        itemsIndexed(items, key = { _, item -> item.id }) { index, item ->
-                            MentionMenuRow(
-                                item = item,
-                                selected = index == safeSelected,
-                                onHover = if (onHoverIndex != null) ({ onHoverIndex(index) }) else null,
-                                onClick = { onSelect(item) },
-                            )
+                        items(displayRows, key = { it.key }) { row ->
+                            when (row) {
+                                is MentionDisplayRow.Header -> {
+                                    Text(
+                                        tr(row.en, row.zh),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 14.dp, end = 12.dp, top = 8.dp, bottom = 4.dp)
+                                            .testTag("composer-mention-${row.key}"),
+                                        style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                                        color = c.muted,
+                                        maxLines = 1,
+                                    )
+                                }
+                                is MentionDisplayRow.Entry -> {
+                                    MentionMenuRow(
+                                        item = row.item,
+                                        selected = row.itemIndex == safeSelected,
+                                        onHover = if (onHoverIndex != null) ({ onHoverIndex(row.itemIndex) }) else null,
+                                        onClick = { onSelect(row.item) },
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -312,16 +444,6 @@ private fun MentionMenuRow(
     onClick: () -> Unit,
 ) {
     val c = Tf.colors
-    val icon = when (item) {
-        is MentionMenuItem.FileItem -> if (item.entry.isDirectory) Icons.Outlined.Folder else TfIcons.File
-        is MentionMenuItem.ThreadItem -> TfIcons.Threads
-    }
-    val tint = when {
-        selected -> c.accent
-        item is MentionMenuItem.ThreadItem -> c.accent
-        item is MentionMenuItem.FileItem -> if (item.entry.isDirectory) c.amber else c.muted
-        else -> c.muted
-    }
     val badge = when (item) {
         is MentionMenuItem.FileItem -> if (item.entry.isDirectory) tr("Dir", "目录") else tr("File", "文件")
         is MentionMenuItem.ThreadItem -> tr("Thread", "对话")
@@ -368,7 +490,27 @@ private fun MentionMenuRow(
                 .clip(RoundedCornerShape(999.dp))
                 .background(if (selected) c.accent else Color.Transparent),
         )
-        Icon(icon, null, Modifier.size(16.dp), tint = tint)
+        when (item) {
+            is MentionMenuItem.ThreadItem -> {
+                val dotColor = when (item.status) {
+                    MentionThreadStatus.NeedsYou -> c.amber
+                    MentionThreadStatus.Working -> c.green
+                    MentionThreadStatus.Idle -> c.muted.copy(alpha = 0.45f)
+                }
+                Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
+                    StatusDot(dotColor, size = 7.dp)
+                }
+            }
+            is MentionMenuItem.FileItem -> {
+                val icon = if (item.entry.isDirectory) Icons.Outlined.Folder else TfIcons.File
+                val tint = when {
+                    selected -> c.accent
+                    item.entry.isDirectory -> c.amber
+                    else -> c.muted
+                }
+                Icon(icon, null, Modifier.size(16.dp), tint = tint)
+            }
+        }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 item.label,

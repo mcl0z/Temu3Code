@@ -19,6 +19,7 @@ import com.tajchert.trefoil.core.model.Project
 import com.tajchert.trefoil.core.model.ProviderWorkspaceCommandSnapshot
 import com.tajchert.trefoil.core.model.RuntimeMode
 import com.tajchert.trefoil.core.model.SecretRequestAnswer
+import com.tajchert.trefoil.core.model.ThreadDraft
 import com.tajchert.trefoil.core.model.ThreadSummary
 import kotlinx.coroutines.flow.Flow
 import com.tajchert.trefoil.core.session.FilesystemBrowseResult
@@ -172,16 +173,28 @@ internal fun ComposerMentionHost(
     selectedIndex: Int = 0,
     onHoverIndex: ((Int) -> Unit)? = null,
     onItemsChanged: ((List<MentionMenuItem>) -> Unit)? = null,
+    projects: List<Project> = emptyList(),
+    currentProjectId: String? = null,
 ) {
     if (trigger == null) {
         LaunchedEffect(Unit) { onItemsChanged?.invoke(emptyList()) }
         return
     }
     val extras = LocalConversationExtras.current
+    var debouncedQuery by remember { mutableStateOf(trigger.query) }
     var files by remember { mutableStateOf<List<ProjectEntryMatch>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
 
-    LaunchedEffect(trigger.query, projectPath) {
+    LaunchedEffect(trigger.query) {
+        if (trigger.query.isEmpty()) {
+            debouncedQuery = ""
+        } else {
+            delay(80)
+            debouncedQuery = trigger.query
+        }
+    }
+
+    LaunchedEffect(debouncedQuery, projectPath) {
         val searcher = extras.onSearchProjectEntries
         if (searcher == null || projectPath.isBlank()) {
             files = emptyList()
@@ -189,13 +202,20 @@ internal fun ComposerMentionHost(
             return@LaunchedEffect
         }
         loading = true
-        delay(150)
-        files = runCatching { searcher(projectPath, trigger.query) }.getOrDefault(emptyList())
+        files = runCatching { searcher(projectPath, debouncedQuery) }.getOrDefault(emptyList())
         loading = false
     }
 
-    val items = remember(trigger.query, files, threads, selectedThreadId) {
-        buildMentionItems(trigger.query, files, threads, selectedThreadId)
+    val projectMap = remember(projects) { projects.associateBy { it.id } }
+    val items = remember(debouncedQuery, files, threads, selectedThreadId, currentProjectId, projectMap) {
+        buildMentionItems(
+            query = debouncedQuery,
+            files = files,
+            threads = threads,
+            currentThreadId = selectedThreadId,
+            currentProjectId = currentProjectId,
+            projects = projectMap,
+        )
     }
     LaunchedEffect(items) { onItemsChanged?.invoke(items) }
     if (items.isNotEmpty() || loading) {
@@ -208,6 +228,10 @@ internal fun ComposerMentionHost(
         )
     }
 }
+
+/** Resolves the active project id for the open conversation or new-thread draft. */
+internal fun activeComposerProjectId(state: com.tajchert.trefoil.core.model.ClientState, draft: ThreadDraft?): String? =
+    draft?.projectId ?: state.threads.firstOrNull { it.id == state.selectedThreadId }?.projectId
 
 /**
  * Isolated leaf text for the conversation header work timer so 1Hz clock ticks only recompose this label,

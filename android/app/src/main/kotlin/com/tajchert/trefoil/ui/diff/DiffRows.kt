@@ -15,6 +15,9 @@ internal enum class DiffItemKind { FileHeader, Hunk, Line, Notice, Collapsed }
 internal class VisibleDiffRows(private val document: DiffDocument, private val codes: IntArray) {
     val size: Int get() = codes.size
 
+    /** Raw encoded row index at [index]: `>= 0` for a document row, `< 0` for a collapsed file placeholder. */
+    internal fun codeAt(index: Int): Int = codes[index]
+
     /** The document row at [index], or null for a collapsed placeholder. */
     fun row(index: Int): DiffRow? = codes[index].let { if (it >= 0) document.rows[it] else null }
 

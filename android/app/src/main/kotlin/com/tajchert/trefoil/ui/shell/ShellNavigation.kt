@@ -72,7 +72,7 @@ internal class ShellNavModel(
     val limitPercent = tightestLimitPercent(state.providers)
     fun selected(d: ShellDestination) = when (d) {
         ShellDestination.Threads -> destination == d && !portBrowserOpen
-        ShellDestination.Servers -> destination == d || (portBrowserOpen && destination != ShellDestination.Usage && destination != ShellDestination.Machines && destination != ShellDestination.Issues)
+        ShellDestination.Servers -> destination == d || (portBrowserOpen && destination != ShellDestination.Inbox && destination != ShellDestination.Usage && destination != ShellDestination.Machines && destination != ShellDestination.Issues)
         else -> destination == d
     }
 }
@@ -117,6 +117,12 @@ internal fun ShellNavigationRail(model: ShellNavModel, modifier: Modifier = Modi
             // machine switcher below stay pinned, and the section takes whatever room is left.
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                val inboxCount = model.actions.inboxNeedsYou
+                val inboxNeedState = if (inboxCount > 0) tr("$inboxCount need you across machines", "跨主机 $inboxCount 个需要处理") else null
+                if (entries.inbox) NavigationRailItem(model.selected(ShellDestination.Inbox), { model.actions.onInbox?.invoke() }, colors = colors,
+                    icon = { CountBadge(inboxCount, c.amber) { Icon(TfIcons.Inbox, null, Modifier.size(22.dp)) } },
+                    label = { RailLabel(tr("Inbox", "收件箱")) },
+                    modifier = Modifier.semantics { if (inboxNeedState != null) stateDescription = inboxNeedState })
                 val needYouState = if (model.needsYou > 0) tr("${model.needsYou} need you", "${model.needsYou} 个需要处理") else null
                 NavigationRailItem(model.selected(ShellDestination.Threads), model.onThreads, colors = colors,
                     icon = { CountBadge(model.needsYou, c.amber) { Icon(TfIcons.Threads, null, Modifier.size(22.dp)) } },
@@ -306,8 +312,12 @@ internal fun ShellDrawerSheet(model: ShellNavModel, drawerState: DrawerState, cl
                 selectedBadgeColor = c.text, unselectedBadgeColor = c.muted,
             )
             fun go(action: (() -> Unit)?): () -> Unit = { close(); action?.invoke() }
+            val inboxCount = model.actions.inboxNeedsYou
+            val inboxNeedState = inboxCount.takeIf { it > 0 }?.let { tr("$it need you across machines", "跨主机 $it 个需要处理") }
             val needsYouState = model.needsYou.takeIf { it > 0 }?.let { tr("$it need you", "$it 个需要处理") }
             val forwardsState = model.forwards.takeIf { it > 0 }?.let { tr("$it forwarded", "已转发 $it 个") }
+            if (entries.inbox) DrawerItem(tr("Inbox", "收件箱"), TfIcons.Inbox, model.selected(ShellDestination.Inbox), true, colors, go(model.actions.onInbox),
+                badge = inboxCount.takeIf { it > 0 }?.let { n -> { DrawerCount(n, c.amber) } }, state = inboxNeedState)
             DrawerItem(tr("Threads", "对话"), TfIcons.Threads, model.selected(ShellDestination.Threads), true, colors, go(model.onThreads),
                 badge = model.needsYou.takeIf { it > 0 }?.let { n -> { DrawerCount(n, c.amber) } }, state = needsYouState)
             if (entries.screens) DrawerItem(tr("Screens", "屏幕"), TfIcons.Screens, model.selected(ShellDestination.Screens), entries.screensEnabled, colors, go(model.actions.onScreens))

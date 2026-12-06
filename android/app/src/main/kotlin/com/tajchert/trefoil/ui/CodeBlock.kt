@@ -1,0 +1,494 @@
+package com.tajchert.trefoil.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.tajchert.trefoil.ui.adaptive.handPointer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+
+internal const val CODE_BLOCK_COLLAPSE_THRESHOLD = 18
+internal const val CODE_HIGHLIGHT_ASYNC_THRESHOLD = 2_000
+private const val CODE_HIGHLIGHT_CACHE_CAPACITY = 128
+
+private val CodeBlockFadeWidth = 24.dp
+
+/** Code-block-only vector icons (24dp, 1.8 stroke), kept out of DesignSystem.kt. */
+internal object CodeBlockIcons {
+    private fun stroke(name: String, vararg paths: String): ImageVector =
+        ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f).apply {
+            paths.forEach { d ->
+                addPath(
+                    pathData = PathParser().parsePathString(d).toNodes(),
+                    stroke = SolidColor(Color.Black),
+                    strokeLineWidth = 1.8f,
+                    strokeLineCap = StrokeCap.Round,
+                    strokeLineJoin = StrokeJoin.Round,
+                    fill = null,
+                )
+            }
+        }.build()
+
+    val WrapText by lazy { stroke("codeWrap", "M3 6h18M3 12h15a3 3 0 0 1 0 6h-4", "M16 16l-2 2 2 2M3 18h7") }
+    val ChevronUp by lazy { stroke("codeChevronUp", "M18 15l-6-6-6 6") }
+    val FullScreen by lazy { stroke("codeFullScreen", "M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7") }
+}
+
+@Immutable
+internal data class CodeFenceMeta(
+    val language: String,
+    val fileName: String?,
+)
+
+private val keyValueFileRegex = Regex("""(?i)(?:title|file|path|filename)\s*=\s*["']?([^\s"']+)["']?""")
+private val fileNameLikeRegex = Regex("""^[A-Za-z0-9_.\-@/]+(?:/[A-Za-z0-9_.\-@]+)*\.[A-Za-z0-9]{1,10}$""")
+private val firstLineCommentFileRegex = Regex("""^\s*(?://|#|/\*|--)\s*([A-Za-z0-9_.\-@/]+\.[A-Za-z0-9]{1,10})\s*(?:\*/)?\s*$""")
+
+/** Extracts language badge and optional inferred filename from a fence info string or first-line comment. */
+internal fun parseCodeFenceMeta(rawInfo: String, code: String): CodeFenceMeta {
+    val trimmed = rawInfo.trim()
+    if (trimmed.isEmpty()) {
+        return CodeFenceMeta(language = "", fileName = inferFileNameFromFirstLine(code))
+    }
+    var language = ""
+    var fileName: String? = null
+    val tokens = trimmed.split(Regex("\\s+")).filter { it.isNotEmpty() }
+    val first = tokens.first()
+    val colonIndex = first.indexOf(':')
+    if (colonIndex > 0 && colonIndex < first.lastIndex) {
+        language = first.substring(0, colonIndex)
+        val candidate = first.substring(colonIndex + 1).trim('"', '\'')
+        if (fileNameLikeRegex.matches(candidate)) fileName = candidate
+    } else {
+        language = first
+    }
+    if (fileName == null) {
+        for (i in 1 until tokens.size) {
+            val token = tokens[i]
+            val kv = keyValueFileRegex.matchEntire(token)
+            if (kv != null) {
+                val candidate = kv.groupValues[1]
+                if (fileNameLikeRegex.matches(candidate)) {
+                    fileName = candidate
+                    break
+                }
+            }
+            val cleaned = token.trim('"', '\'')
+            if (fileNameLikeRegex.matches(cleaned)) {
+                fileName = cleaned
+                break
+            }
+        }
+    }
+    if (fileName == null) {
+        fileName = inferFileNameFromFirstLine(code)
+    }
+    return CodeFenceMeta(language = language, fileName = fileName)
+}
+
+private fun inferFileNameFromFirstLine(code: String): String? {
+    if (code.isEmpty()) return null
+    val nl = code.indexOf('\n')
+    val firstLine = if (nl >= 0) code.substring(0, nl) else code
+    val match = firstLineCommentFileRegex.matchEntire(firstLine) ?: return null
+    val candidate = match.groupValues[1]
+    return candidate.takeIf { fileNameLikeRegex.matches(it) }
+}
+
+/** Counts logical lines in a code block (`""` -> 0, `"a"` -> 1, `"a\nb"` -> 2). */
+internal fun countCodeLines(code: String): Int {
+    if (code.isEmpty()) return 0
+    var lines = 1
+    for (i in code.indices) {
+        if (code[i] == '\n') lines++
+    }
+    return lines
+}
+
+@Immutable
+internal data class CodeCollapsePlan(
+    val totalLines: Int,
+    val collapsible: Boolean,
+    val visibleLines: Int,
+    val hiddenLines: Int,
+    val previewText: String,
+)
+
+/**
+ * Computes whether a code block should collapse by default (> [maxLines] lines) and slices out
+ * only the first [maxLines] lines as [CodeCollapsePlan.previewText] so collapsed rendering never
+ * highlights hidden lines.
+ */
+internal fun computeCodeCollapsePlan(
+    code: String,
+    maxLines: Int = CODE_BLOCK_COLLAPSE_THRESHOLD,
+): CodeCollapsePlan {
+    val safeMax = maxLines.coerceAtLeast(1)
+    val total = countCodeLines(code)
+    if (total <= safeMax) {
+        return CodeCollapsePlan(
+            totalLines = total,
+            collapsible = false,
+            visibleLines = total,
+            hiddenLines = 0,
+            previewText = code,
+        )
+    }
+    var seenLines = 0
+    var cutIndex = code.length
+    for (i in code.indices) {
+        if (code[i] == '\n') {
+            seenLines++
+            if (seenLines == safeMax) {
+                cutIndex = i
+                break
+            }
+        }
+    }
+    return CodeCollapsePlan(
+        totalLines = total,
+        collapsible = true,
+        visibleLines = safeMax,
+        hiddenLines = total - safeMax,
+        previewText = code.substring(0, cutIndex),
+    )
+}
+
+/** Streaming unclosed fences stay plain monospace text until the fence closes or streaming stops. */
+internal fun shouldHighlightCodeBlock(streaming: Boolean, closed: Boolean): Boolean = !streaming || closed
+
+/** Bounded thread-safe LRU cache keyed by `(code, normalizedLanguage, isDark)`. */
+internal object CodeHighlightCache {
+    internal data class Key(val code: String, val language: String, val isDark: Boolean)
+
+    private val lock = Any()
+    private val map = object : LinkedHashMap<Key, AnnotatedString>(CODE_HIGHLIGHT_CACHE_CAPACITY, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, AnnotatedString>?): Boolean =
+            size > CODE_HIGHLIGHT_CACHE_CAPACITY
+    }
+
+    fun get(code: String, language: String, isDark: Boolean): AnnotatedString? =
+        synchronized(lock) { map[Key(code, language.lowercase(), isDark)] }
+
+    fun put(code: String, language: String, isDark: Boolean, value: AnnotatedString) {
+        synchronized(lock) { map[Key(code, language.lowercase(), isDark)] = value }
+    }
+
+    fun getOrCompute(code: String, language: String, colors: TrefoilColors): AnnotatedString {
+        get(code, language, colors.isDark)?.let { return it }
+        val computed = highlightCodeBlock(code, language, colors)
+        put(code, language, colors.isDark, computed)
+        return computed
+    }
+
+    fun clearForTest() {
+        synchronized(lock) { map.clear() }
+    }
+}
+
+/**
+ * Highlights [code] following the performance budget:
+ * - Unclosed streaming fence -> plain [AnnotatedString] immediately.
+ * - Cached `(code, language, isDark)` -> immediate hit.
+ * - `<= 2000` chars -> synchronous highlight + cache.
+ * - `> 2000` chars -> immediate plain monospace text, then highlighted on [Dispatchers.Default] + cached.
+ */
+@Composable
+internal fun rememberHighlightedCode(
+    code: String,
+    language: String,
+    colors: TrefoilColors,
+    highlightEnabled: Boolean,
+): AnnotatedString {
+    if (!highlightEnabled) {
+        return remember(code) { AnnotatedString(code) }
+    }
+    val cached = remember(code, language, colors.isDark) {
+        CodeHighlightCache.get(code, language, colors.isDark)
+    }
+    if (cached != null) return cached
+
+    if (code.length <= CODE_HIGHLIGHT_ASYNC_THRESHOLD) {
+        return remember(code, language, colors) {
+            CodeHighlightCache.getOrCompute(code, language, colors)
+        }
+    }
+
+    var highlighted by remember(code, language, colors.isDark) {
+        mutableStateOf(AnnotatedString(code))
+    }
+    LaunchedEffect(code, language, colors.isDark) {
+        val result = withContext(Dispatchers.Default) {
+            CodeHighlightCache.getOrCompute(code, language, colors)
+        }
+        highlighted = result
+    }
+    return highlighted
+}
+
+@Composable
+internal fun CodeBlockCard(
+    code: String,
+    rawLanguage: String,
+    closed: Boolean,
+    streaming: Boolean,
+    trackTail: Boolean,
+    tailFadeActive: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    val clipboard = LocalClipboardManager.current
+    val meta = remember(rawLanguage, code) { parseCodeFenceMeta(rawLanguage, code) }
+    val plan = remember(code) { computeCodeCollapsePlan(code) }
+    var expanded by rememberSaveable(code.hashCode(), plan.totalLines) { mutableStateOf(false) }
+    var wrapLines by rememberSaveable { mutableStateOf(false) }
+    var copied by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_800L)
+            copied = false
+        }
+    }
+
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = c.s1,
+        contentColor = c.text,
+        border = BorderStroke(1.dp, c.line),
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            // Header bar: language badge + inferred filename + line count | Copy + Wrap buttons
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(c.s2.copy(alpha = 0.55f))
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val langLabel = meta.language.ifBlank { tr("Code", "代码") }
+                    Text(
+                        text = langLabel,
+                        style = TrefoilType.mono.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                        color = c.blue,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .background(c.s2, RoundedCornerShape(6.dp))
+                            .border(1.dp, c.line, RoundedCornerShape(6.dp))
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                    val metaSuffix = buildString {
+                        if (!meta.fileName.isNullOrBlank()) {
+                            append(meta.fileName)
+                            append(" · ")
+                        }
+                        append(
+                            if (plan.totalLines == 1) tr("1 line", "1 行")
+                            else tr("${plan.totalLines} lines", "${plan.totalLines} 行"),
+                        )
+                    }
+                    Text(
+                        text = metaSuffix,
+                        style = TrefoilType.mono.copy(fontSize = 11.sp),
+                        color = c.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                CodeHeaderActionButton(
+                    icon = if (copied) TfIcons.Check else Icons.Default.ContentCopy,
+                    label = if (copied) tr("Copied", "已复制") else tr("Copy", "复制"),
+                    selected = copied,
+                    onClick = {
+                        clipboard.setText(AnnotatedString(code))
+                        copied = true
+                    },
+                )
+                CodeHeaderActionButton(
+                    icon = CodeBlockIcons.WrapText,
+                    label = tr("Wrap", "换行"),
+                    selected = wrapLines,
+                    onClick = { wrapLines = !wrapLines },
+                )
+            }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
+            CodeBlockBody(
+                code = code,
+                language = meta.language,
+                plan = plan,
+                expanded = expanded,
+                onToggleExpanded = { expanded = !expanded },
+                wrapLines = wrapLines,
+                highlightEnabled = shouldHighlightCodeBlock(streaming = streaming, closed = closed),
+                trackTail = trackTail,
+                tailFadeActive = tailFadeActive,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun CodeHeaderActionButton(
+    icon: ImageVector,
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    val shape = RoundedCornerShape(7.dp)
+    val bg = if (selected) c.accentSoft else c.s2
+    val borderColor = if (selected) c.accent.copy(alpha = 0.55f) else c.line
+    val fg = if (selected) c.accent else c.muted
+    Row(
+        modifier = modifier
+            .clip(shape)
+            .background(bg)
+            .border(1.dp, borderColor, shape)
+            .handPointer()
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(13.dp), tint = fg)
+        Text(label, style = TrefoilType.meta.copy(fontSize = 11.sp), color = fg, maxLines = 1)
+    }
+}
+
+@Composable
+internal fun CodeBlockBody(
+    code: String,
+    language: String,
+    plan: CodeCollapsePlan,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    wrapLines: Boolean,
+    highlightEnabled: Boolean,
+    trackTail: Boolean = false,
+    tailFadeActive: Boolean = false,
+) {
+    val c = Tf.colors
+    val layout = LocalConversationLayout.current
+    val showCollapsed = plan.collapsible && !expanded
+    // Performance budget: in collapsed state only build AnnotatedString for the first 18 lines.
+    val visibleText = if (showCollapsed) plan.previewText else code
+    val highlighted = rememberHighlightedCode(
+        code = visibleText,
+        language = language,
+        colors = c,
+        highlightEnabled = highlightEnabled,
+    )
+    val displayText = if (trackTail && !showCollapsed) {
+        rememberStreamingAnnotatedString(highlighted, active = tailFadeActive, textColor = c.text)
+    } else {
+        highlighted
+    }
+
+    if (wrapLines) {
+        Text(
+            text = displayText,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            style = TrefoilType.code,
+            color = c.text,
+            softWrap = true,
+        )
+    } else {
+        val codeScroll = rememberScrollState()
+        Text(
+            text = displayText,
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (layout.wide) Modifier.scrollEdgeFades(codeScroll, c.s1, CodeBlockFadeWidth) else Modifier)
+                .horizontalScroll(codeScroll)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            style = TrefoilType.code,
+            color = c.text,
+            softWrap = false,
+        )
+    }
+
+    if (plan.collapsible) {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 36.dp)
+                .background(c.s2.copy(alpha = 0.4f))
+                .handPointer()
+                .clickable(role = Role.Button, onClick = onToggleExpanded)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val toggleText = if (expanded) {
+                tr("Collapse code", "收起代码")
+            } else {
+                tr("Expand remaining ${plan.hiddenLines} lines", "展开剩余 ${plan.hiddenLines} 行")
+            }
+            Text(toggleText, style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.accent)
+            Spacer(Modifier.width(4.dp))
+            Icon(
+                imageVector = if (expanded) CodeBlockIcons.ChevronUp else TfIcons.ChevronDown,
+                contentDescription = null,
+                modifier = Modifier.size(14.dp),
+                tint = c.accent,
+            )
+        }
+    }
+}

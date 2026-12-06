@@ -38,6 +38,7 @@ class ComposerSlashMenuTest {
             sideChatsSupported = true,
             threads = listOf(ThreadSummary("t1", "p1", "Main", latestUserMessageAt = "2026-12-01T00:00:00Z")),
             selectedThreadId = "t1",
+            messages = listOf(ConversationMessage("m1", "user", "hello")),
             selectedModel = model,
             models = listOf(model),
             providerCommands = mapOf(
@@ -53,7 +54,10 @@ class ComposerSlashMenuTest {
             ),
         )
         val allAtStart = buildSlashMenuItems(SlashTrigger(0, 1, ""), state, draft = null)
-        assertEquals(listOf("/model", "/side", "/btw", "/compact", "/plan", "/skill:run-workflow"), allAtStart.map { it.label })
+        assertEquals(listOf("/model", "/clear", "/side", "/btw", "/compact", "/plan", "/skill:run-workflow"), allAtStart.map { it.label })
+
+        val emptyAtStart = buildSlashMenuItems(SlashTrigger(0, 1, ""), state.copy(messages = emptyList()), draft = null)
+        assertEquals(listOf("/model", "/side", "/btw", "/plan", "/skill:run-workflow"), emptyAtStart.map { it.label })
 
         val midSentence = buildSlashMenuItems(SlashTrigger(6, 7, ""), state, draft = null)
         assertEquals(listOf("/model", "/skill:run-workflow"), midSentence.map { it.label })
@@ -83,6 +87,7 @@ class ComposerSlashMenuTest {
             environment = SavedEnvironment("env1", "Env", "https://e.test", "t"),
             threads = listOf(ThreadSummary("t1", "p1", "Main")),
             selectedThreadId = "t1",
+            messages = listOf(ConversationMessage("m1", "user", "hello")),
             selectedModel = model,
             models = listOf(model),
             providerCommands = mapOf(
@@ -100,8 +105,8 @@ class ComposerSlashMenuTest {
         compose.onNode(hasSetTextAction()).performTextInput("/")
         compose.onNodeWithTag("slash-command-menu").assertIsDisplayed()
         compose.onNodeWithText("/model").assertIsDisplayed()
+        compose.onNodeWithText("/clear").assertIsDisplayed()
         compose.onNodeWithText("/compact").assertIsDisplayed()
-        compose.onNodeWithText("/skill:run-workflow").assertIsDisplayed()
 
         compose.onNodeWithText("/compact").performClick()
         compose.onNode(hasSetTextAction()).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("/compact ")))

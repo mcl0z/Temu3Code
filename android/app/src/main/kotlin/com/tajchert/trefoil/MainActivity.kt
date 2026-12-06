@@ -45,8 +45,12 @@ import com.tajchert.trefoil.ui.settings.SettingsActions
 import com.tajchert.trefoil.ui.ConversationExtrasUi
 import com.tajchert.trefoil.ui.LocalConversationExtras
 import com.tajchert.trefoil.ui.LocalMcpSignIn
+import com.tajchert.trefoil.ui.LocalPromptTemplates
 import com.tajchert.trefoil.ui.LocalThreadIcons
+import com.tajchert.trefoil.ui.PromptTemplatesUi
 import com.tajchert.trefoil.ui.ThreadIconStoreUi
+import com.tajchert.trefoil.ui.inbox.InboxUi
+import com.tajchert.trefoil.ui.inbox.LocalInboxUi
 import androidx.compose.runtime.CompositionLocalProvider
 import com.tajchert.trefoil.ui.issues.IssuesUi
 import com.tajchert.trefoil.notifications.AgentAlertNotifier
@@ -319,6 +323,28 @@ class MainActivity : ComponentActivity() {
                 )
             }
             val appearance by model.appearance.collectAsStateWithLifecycle()
+            val promptTemplates by model.promptTemplates.collectAsStateWithLifecycle()
+            val promptTemplatesUi = remember(promptTemplates, model) {
+                PromptTemplatesUi(
+                    templates = promptTemplates,
+                    onSave = model::savePromptTemplate,
+                    onDelete = model::deletePromptTemplate,
+                    onMove = model::movePromptTemplate,
+                    onResetDefaults = model::resetPromptTemplates,
+                )
+            }
+            val inboxAggregation by model.inbox.collectAsStateWithLifecycle()
+            val inboxRefreshing by model.inboxRefreshing.collectAsStateWithLifecycle()
+            val inboxUi = remember(inboxAggregation, inboxRefreshing, model) {
+                InboxUi(
+                    aggregation = inboxAggregation,
+                    isRefreshing = inboxRefreshing,
+                    onSetVisible = model.inboxController::setVisible,
+                    onRefreshAll = model.inboxController::refreshAll,
+                    onRefreshMachine = model.inboxController::refreshMachine,
+                    onOpenEntry = model::openInboxThread,
+                )
+            }
             val threadIcons by model.threadIcons.collectAsStateWithLifecycle()
             val threadIconStore = remember(threadIcons, model) {
                 ThreadIconStoreUi(
@@ -352,7 +378,7 @@ class MainActivity : ComponentActivity() {
                     onRunStorageCleanup = model::runStorageCleanup,
                     providerActionBusy = providerActionBusy,
                     settingsNotice = settingsNotice,
-                    appVersionLabel = "v0.28.0-custom.37",
+                    appVersionLabel = "v0.29.0",
                 )
             }
             ProvideWindowFold {
@@ -360,6 +386,8 @@ class MainActivity : ComponentActivity() {
                     LocalMcpSignIn provides mcpSignInUi,
                     LocalConversationExtras provides conversationExtrasUi,
                     LocalThreadIcons provides threadIconStore,
+                    LocalPromptTemplates provides promptTemplatesUi,
+                    LocalInboxUi provides inboxUi,
                 ) { TrefoilApp(
                 onThreadShown = model::setThreadShown,
                 onHtmlPreviewTheme = model::setHtmlPreviewTheme,

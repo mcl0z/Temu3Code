@@ -67,6 +67,7 @@ internal object PaneOrder {
 internal fun detailPaneTitle(destination: ShellDestination, conversationTitle: String?): String =
     if (destination == ShellDestination.Threads && conversationTitle != null) "$conversationTitle, conversation" else when (destination) {
         ShellDestination.Threads -> "Threads"
+        ShellDestination.Inbox -> "Inbox"
         ShellDestination.Screens -> "Screens"
         ShellDestination.Servers -> "Servers"
         ShellDestination.Usage -> "Usage"

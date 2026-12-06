@@ -53,10 +53,12 @@ sourceSets {
         }
         resources {
             srcDir("../app/src/main/res")
+            srcDir("../app/src/main/assets")
             include("font/*.ttf")
             include("drawable/ic_provider_*.xml")
             include("drawable-nodpi/ic_provider_*.png")
             include("icons/temu3code.png")
+            include("mermaid/mermaid.min.js")
         }
     }
 }
@@ -81,7 +83,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Exe, TargetFormat.Deb)
             packageName = "Temu3Code"
-            packageVersion = "1.0.0"
+            packageVersion = "1.1.0"
             description = "Temu3Code Desktop Client for T3 Code"
             vendor = "Temu3Code"
             modules("java.desktop", "java.instrument", "java.logging", "java.naming", "java.net.http", "java.prefs", "java.sql", "java.xml", "jdk.crypto.ec", "jdk.unsupported")

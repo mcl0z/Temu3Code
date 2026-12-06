@@ -136,6 +136,8 @@ import com.tajchert.trefoil.ui.settings.ClientAppearanceSettings
 import com.tajchert.trefoil.ui.settings.SettingsActions
 import com.tajchert.trefoil.ui.settings.SettingsScreen
 import com.tajchert.trefoil.ui.settings.SideThreadOpenMode
+import com.tajchert.trefoil.ui.inbox.InboxRouteHost
+import com.tajchert.trefoil.ui.inbox.LocalInboxUi
 
 /** Detail-pane bottom insets: the composer rides above the navigation bar and the keyboard. */
 private val BottomBarsAndIme @Composable get() = WindowInsets.navigationBars.union(WindowInsets.ime).only(WindowInsetsSides.Bottom)
@@ -313,6 +315,7 @@ fun TrefoilApp(
             if (environmentId != null && destinationEnvironment != environmentId) { if (savedDestination.environmentScoped) savedDestination = ShellDestination.Threads; destinationEnvironment = environmentId }
         }
         val choosingEnvironment = destination == ShellDestination.Machines
+        val showInbox = destination == ShellDestination.Inbox
         val showUsage = destination == ShellDestination.Usage
         val showScreens = destination == ShellDestination.Screens
         val showPorts = destination == ShellDestination.Servers
@@ -448,9 +451,12 @@ fun TrefoilApp(
         val threadServers = remember(state.localServers.servers, state.selectedThreadId) {
             state.selectedThreadId?.let { id -> state.localServers.servers.filter { it.threadId == id } }.orEmpty()
         }
+        val inboxUi = LocalInboxUi.current
         val shell = ShellActions(
             onMachines = { navigate(ShellDestination.Machines); showThread = false },
             onConnectMachine = { adding = true },
+            onInbox = { navigate(ShellDestination.Inbox) },
+            inboxNeedsYou = inboxUi.aggregation.totalNeedsYou,
             onScreens = if (connected) ({ navigate(ShellDestination.Screens) }) else null,
             onDevServers = if (portsAvailable) ({ navigate(ShellDestination.Servers) }) else null,
             // Offline the screen shows cached limits; only a connection that can read usage fetches (the effect above covers a later connect).
@@ -497,15 +503,12 @@ fun TrefoilApp(
         // A tap on an agent notification: the view model switched machines and selected the thread (checked against the machine it
         // names); this only brings that thread on screen, once. A request of another machine or thread than the current one is just consumed.
         val latestState by rememberUpdatedState(state)
-        LaunchedEffect(openedThread) {
-            val opened = openedThread ?: return@LaunchedEffect
-            // The selection is in the client state already; this composition may just not have seen it yet.
-            val selected = withTimeoutOrNull(OPENED_THREAD_WAIT_MS) {
-                snapshotFlow { latestState.environment?.id == opened.environmentId && latestState.selectedThreadId == opened.threadId }.first { it }
-            } != null
-            if (selected) { navigate(ShellDestination.Threads); onClosePortBrowser(); showThread = true }
-            onOpenedThreadShown()
-        }
+        OpenedThreadEffect(
+            openedThread = openedThread,
+            latestState = { latestState },
+            onReady = { navigate(ShellDestination.Threads); onClosePortBrowser(); showThread = true },
+            onConsumed = onOpenedThreadShown,
+        )
         val attentionRelevant by rememberUpdatedState<(AttentionMessage) -> Boolean> {
             state.connection == ConnectionStatus.Connected && attentionStillRelevant(it, needsYouThreads, openThreadId)
         }
@@ -631,9 +634,7 @@ fun TrefoilApp(
                 }
                 // A subagent or side chat of the selected thread opens in the Thread tab of a dockable window; anywhere else it opens as the thread.
                 val openSideThread: (String) -> Unit = { id ->
-                    val child = state.threads.firstOrNull { it.id == id }
-                    val isSideThread = (child?.sideThreadKind() != null && child.parentThreadId == state.selectedThreadId) ||
-                        state.subagents.any { it.childThreadId == id && (it.threadId == state.selectedThreadId || it.threadId.isBlank()) }
+                    val isSideThread = isChildSideThreadOfSelected(state, id)
                     val preferPanel = appearance.sideThreadOpenMode != SideThreadOpenMode.Main
                     if (preferPanel && canDock && connected && hasConversation && draft == null && isSideThread) {
                         showAgents = false
@@ -706,8 +707,8 @@ fun TrefoilApp(
                 }
                 val detailTitle = if (draft != null) tr("New thread", "新建对话") else selectedThread?.title
                 // Destinations that are not the thread list and conversation; the full-window screen viewer stays full-window even beside a hinge.
-                val secondaryHosted = showUsage || machines || browserHosted || (showPorts && portsAvailable) || showScreens || showIssues
-                val fullscreenViewer = showScreens && screenFullscreen && !showUsage && !machines && !browserHosted && !(showPorts && portsAvailable)
+                val secondaryHosted = isSecondaryHosted(showInbox, showUsage, machines, browserHosted, showPorts, portsAvailable, showScreens, showIssues)
+                val fullscreenViewer = isFullscreenScreenViewer(showScreens, screenFullscreen, showInbox, showUsage, machines, browserHosted, showPorts, portsAvailable)
                 // Keyboard shortcuts (ui/shell/Shortcuts.kt): each calls the function its button calls, under the button's enabled rule; a shortcut whose
                 // target is absent or disabled has no binding and does nothing. Allow and Deny of an approval are deliberately not reachable from here.
                 val live = state.connection == ConnectionStatus.Connected
@@ -749,6 +750,7 @@ fun TrefoilApp(
                     // Refresh follows the screen in front and the same enabled rule as its refresh button.
                     when {
                         machines || browserHosted || (showPorts && portsAvailable) -> Unit
+                        showInbox -> if (!inboxUi.isRefreshing) bindings[ShortcutId.Refresh] = { inboxUi.onRefreshAll(); true }
                         showUsage -> if (usageOfflineNotice(state.connection, state.canReadUsage) == null) bindings[ShortcutId.Refresh] = { onRefreshUsage(); true }
                         showIssues -> if (live && !issues.list.refreshing && !issues.list.loading) bindings[ShortcutId.Refresh] = { issues.onRefreshList(); true }
                         showScreens -> if (!screenFullscreen && live && (state.canRead || state.canWrite) && !state.screens.loading) bindings[ShortcutId.Refresh] = { onRefreshScreens(); true }
@@ -918,6 +920,7 @@ fun TrefoilApp(
                     showIssues = showIssues,
                     showScreens = showScreens,
                     showSettings = destination == ShellDestination.Settings,
+                    showInbox = showInbox,
                 )
                 val shellRoute = resolveShellRoute(
                     issuesTwoPane = issuesTwoPane,
@@ -930,53 +933,43 @@ fun TrefoilApp(
                 )
                 // Every destination but the thread list and the conversation; each fills the modifier it is given.
                 val secondary: @Composable (Modifier, SecondaryRoute) -> Unit = { m, route ->
-                    when (route) {
-                        SecondaryRoute.Usage -> key(usageOpenRequest?.first) {
-                            UsageScreen(state, usage, if (besideRail) null else ({ navigate(ShellDestination.Threads) }), onRefreshUsage, onUsageRange, onRetryUsage,
-                                m.windowInsetsPadding(WindowInsets.systemBars), initialTab = usageTab, onAnswerAccess = onAnswerUsageAccess)
-                        }
-                        SecondaryRoute.Machines -> Column(m.statusBarsPadding()) {
-                            ConnectionBanner(state, onReconnect)
-                            MachinesScreen(state, savedEnvironments, { navigate(ShellDestination.Threads); onConnect(it) }, onForget, { pairing = true }, { sshConnecting = true },
-                                { onDisconnect(); navigate(ShellDestination.Machines); showThread = false },
-                                onBack = if (connected && !besideRail) ({ navigate(ShellDestination.Threads) }) else null,
-                                modifier = Modifier.weight(1f).windowInsetsPadding(BottomBarsAndIme), probes = machineProbes,
-                                onAllowLocalHttp = { environment, allowed -> onAllowLocalNetworkHttp(environment.id, allowed) }, onOpenUsage = shell.onUsage)
-                        }
-                        // The browser page, or the server list: one surface shared with the side panel's Preview tab.
-                        SecondaryRoute.DevServers -> Column(m.windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical))) {
-                            ConnectionBanner(state, onReconnect)
-                            devServersSurface(Modifier.weight(1f))
-                        }
-                        // One pane: the list, or on a phone the opened detail in its place.
-                        SecondaryRoute.Issues -> Column(m.windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical))) {
-                            ConnectionBanner(state, onReconnect)
-                            AnimatedContent(
-                                targetState = issueOpen,
-                                modifier = Modifier.weight(1f).fillMaxWidth(),
-                                transitionSpec = {
-                                    contentTransformFor(if (targetState) TransitionMotion.Push else TransitionMotion.Pop, animationsOff)
-                                },
-                                label = "issueDetailTransition",
-                            ) { open ->
-                                Box(Modifier.fillMaxSize().background(c.bg)) {
-                                    if (open) issueDetail(Modifier.fillMaxSize()) else issueList(Modifier.fillMaxSize())
-                                }
-                            }
-                        }
-                        SecondaryRoute.Screens -> Column(m.then(if (screenFullscreen) Modifier else Modifier.windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical)))) {
-                            if (!screenFullscreen) ConnectionBanner(state, onReconnect)
-                            screensSurface(Modifier.weight(1f))
-                        }
-                        SecondaryRoute.Settings -> SettingsScreen(
-                            state = state,
-                            appearance = appearance,
-                            actions = settingsActions,
-                            onBack = { navigate(if (connected) ShellDestination.Threads else ShellDestination.Machines) },
-                            showBack = !besideRail,
-                            modifier = m.windowInsetsPadding(WindowInsets.systemBars),
-                        )
-                    }
+                    TrefoilSecondaryRoute(
+                        route = route,
+                        modifier = m,
+                        state = state,
+                        inboxUi = inboxUi,
+                        usage = usage,
+                        usageTab = usageTab,
+                        usageOpenRequest = usageOpenRequest,
+                        savedEnvironments = savedEnvironments,
+                        machineProbes = machineProbes,
+                        shell = shell,
+                        besideRail = besideRail,
+                        connected = connected,
+                        issueOpen = issueOpen,
+                        animationsOff = animationsOff,
+                        screenFullscreen = screenFullscreen,
+                        appearance = appearance,
+                        settingsActions = settingsActions,
+                        navigate = navigate,
+                        select = select,
+                        onClosePortBrowser = onClosePortBrowser,
+                        onRefreshUsage = onRefreshUsage,
+                        onUsageRange = onUsageRange,
+                        onRetryUsage = onRetryUsage,
+                        onAnswerUsageAccess = onAnswerUsageAccess,
+                        onReconnect = onReconnect,
+                        onConnect = onConnect,
+                        onForget = onForget,
+                        onStartPairing = { pairing = true },
+                        onStartSsh = { sshConnecting = true },
+                        onDisconnectMachine = { onDisconnect(); navigate(ShellDestination.Machines); showThread = false },
+                        onAllowLocalNetworkHttp = onAllowLocalNetworkHttp,
+                        devServersSurface = devServersSurface,
+                        issueDetail = issueDetail,
+                        issueList = issueList,
+                        screensSurface = screensSurface,
+                    )
                 }
                 // A destination beside the rail is the detail pane of the TalkBack order, named after the destination.
                 val secondaryModifier = Modifier.fillMaxSize().then(if (twoPane) Modifier.paneGroup(detailPaneTitle(destination, null), PaneOrder.Detail) else Modifier)
@@ -1127,7 +1120,128 @@ fun TrefoilApp(
     }
 }
 
+@Composable
+private fun TrefoilSecondaryRoute(
+    route: SecondaryRoute,
+    modifier: Modifier,
+    state: ClientState,
+    inboxUi: com.tajchert.trefoil.ui.inbox.InboxUi,
+    usage: UsageUiState,
+    usageTab: Int,
+    usageOpenRequest: Pair<Long, com.tajchert.trefoil.widget.UsageWidgetTab>?,
+    savedEnvironments: List<SavedEnvironment>,
+    machineProbes: Map<String, MachineProbe>,
+    shell: ShellActions,
+    besideRail: Boolean,
+    connected: Boolean,
+    issueOpen: Boolean,
+    animationsOff: Boolean,
+    screenFullscreen: Boolean,
+    appearance: ClientAppearanceSettings,
+    settingsActions: SettingsActions,
+    navigate: (ShellDestination) -> Unit,
+    select: (String) -> Unit,
+    onClosePortBrowser: () -> Unit,
+    onRefreshUsage: () -> Unit,
+    onUsageRange: (UsageRange) -> Unit,
+    onRetryUsage: () -> Unit,
+    onAnswerUsageAccess: (List<UsageAccessAnswer>) -> Unit,
+    onReconnect: () -> Unit,
+    onConnect: (SavedEnvironment) -> Unit,
+    onForget: (SavedEnvironment) -> Unit,
+    onStartPairing: () -> Unit,
+    onStartSsh: () -> Unit,
+    onDisconnectMachine: () -> Unit,
+    onAllowLocalNetworkHttp: (String, Boolean) -> Unit,
+    devServersSurface: @Composable (Modifier) -> Unit,
+    issueDetail: @Composable (Modifier) -> Unit,
+    issueList: @Composable (Modifier) -> Unit,
+    screensSurface: @Composable (Modifier) -> Unit,
+) {
+    val c = Tf.colors
+    when (route) {
+        SecondaryRoute.Inbox -> InboxRouteHost(
+            inbox = inboxUi,
+            state = state,
+            besideRail = besideRail,
+            connected = connected,
+            onOpenLocalThread = { id -> navigate(ShellDestination.Threads); onClosePortBrowser(); select(id) },
+            onLeave = { navigate(if (connected) ShellDestination.Threads else ShellDestination.Machines) },
+            modifier = modifier.windowInsetsPadding(WindowInsets.systemBars),
+        )
+        SecondaryRoute.Usage -> key(usageOpenRequest?.first) {
+            UsageScreen(state, usage, if (besideRail) null else ({ navigate(ShellDestination.Threads) }), onRefreshUsage, onUsageRange, onRetryUsage,
+                modifier.windowInsetsPadding(WindowInsets.systemBars), initialTab = usageTab, onAnswerAccess = onAnswerUsageAccess)
+        }
+        SecondaryRoute.Machines -> Column(modifier.statusBarsPadding()) {
+            ConnectionBanner(state, onReconnect)
+            MachinesScreen(state, savedEnvironments, { navigate(ShellDestination.Threads); onConnect(it) }, onForget, onStartPairing, onStartSsh,
+                onDisconnectMachine,
+                onBack = if (connected && !besideRail) ({ navigate(ShellDestination.Threads) }) else null,
+                modifier = Modifier.weight(1f).windowInsetsPadding(BottomBarsAndIme), probes = machineProbes,
+                onAllowLocalHttp = { environment, allowed -> onAllowLocalNetworkHttp(environment.id, allowed) }, onOpenUsage = shell.onUsage)
+        }
+        SecondaryRoute.DevServers -> Column(modifier.windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical))) {
+            ConnectionBanner(state, onReconnect)
+            devServersSurface(Modifier.weight(1f))
+        }
+        SecondaryRoute.Issues -> Column(modifier.windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical))) {
+            ConnectionBanner(state, onReconnect)
+            AnimatedContent(
+                targetState = issueOpen,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                transitionSpec = {
+                    contentTransformFor(if (targetState) TransitionMotion.Push else TransitionMotion.Pop, animationsOff)
+                },
+                label = "issueDetailTransition",
+            ) { open ->
+                Box(Modifier.fillMaxSize().background(c.bg)) {
+                    if (open) issueDetail(Modifier.fillMaxSize()) else issueList(Modifier.fillMaxSize())
+                }
+            }
+        }
+        SecondaryRoute.Screens -> Column(modifier.then(if (screenFullscreen) Modifier else Modifier.windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical)))) {
+            if (!screenFullscreen) ConnectionBanner(state, onReconnect)
+            screensSurface(Modifier.weight(1f))
+        }
+        SecondaryRoute.Settings -> SettingsScreen(
+            state = state,
+            appearance = appearance,
+            actions = settingsActions,
+            onBack = { navigate(if (connected) ShellDestination.Threads else ShellDestination.Machines) },
+            showBack = !besideRail,
+            modifier = modifier.windowInsetsPadding(WindowInsets.systemBars),
+        )
+    }
+}
+
 /** Header entry point for the Agents sheet: people icon plus the pill label, for example "2/5". */
+@Composable
+private fun OpenedThreadEffect(
+    openedThread: OpenThreadRequest?,
+    latestState: () -> ClientState,
+    onReady: () -> Unit,
+    onConsumed: () -> Unit,
+) {
+    LaunchedEffect(openedThread) {
+        val opened = openedThread ?: return@LaunchedEffect
+        val selected = withTimeoutOrNull(OPENED_THREAD_WAIT_MS) {
+            snapshotFlow {
+                val cur = latestState()
+                cur.environment?.id == opened.environmentId && cur.selectedThreadId == opened.threadId
+            }.first { it }
+        } != null
+        if (selected) onReady()
+        onConsumed()
+    }
+}
+
+private fun isChildSideThreadOfSelected(state: ClientState, id: String): Boolean {
+    val child = state.threads.firstOrNull { it.id == id }
+    return (child?.sideThreadKind() != null && child.parentThreadId == state.selectedThreadId) ||
+        state.subagents.any { it.childThreadId == id && (it.threadId == state.selectedThreadId || it.threadId.isBlank()) }
+}
+
 @Composable
 internal fun AgentsChip(pill: SubagentPill, onClick: () -> Unit) {
     val c = Tf.colors

@@ -8,10 +8,20 @@ import android.view.ViewGroup
 import android.webkit.*
 import android.widget.FrameLayout
 import androidx.annotation.VisibleForTesting
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.viewinterop.AndroidView
+import com.tajchert.trefoil.ui.Tf
+import com.tajchert.trefoil.ui.TrefoilColors
+import com.tajchert.trefoil.ui.TrefoilType
+import com.tajchert.trefoil.ui.buildMermaidHtml
+import com.tajchert.trefoil.ui.tr
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -317,6 +327,8 @@ internal class HtmlRenderPage(
     val fullScreen: Boolean,
     /** False forces a static render, as on a WebView without document-start injection. */
     allowScript: Boolean = true,
+    /** Same-origin read-only local assets served from APK assets (e.g. bundled mermaid.min.js). */
+    private val localAssets: Map<String, () -> WebResourceResponse?> = emptyMap(),
 ) {
     val webView = WebView(context)
     val root: View
@@ -397,6 +409,10 @@ internal class HtmlRenderPage(
                             "Content-Security-Policy" to HTML_RENDER_CSP, "Referrer-Policy" to "no-referrer",
                         ), ByteArrayInputStream(documentBytes))
                     } else deniedResource()
+                }
+                if (localAssets.isNotEmpty() && request.method.equals("GET", ignoreCase = true) && url.startsWith("${policy.origin}/")) {
+                    val assetPath = request.url.path.orEmpty()
+                    localAssets[assetPath]?.invoke()?.let { return it }
                 }
                 if (!policy.allowsSubresource(url, request.method)) return deniedResource()
                 if (request.url.scheme?.lowercase() in setOf("data", "blob")) return null
@@ -521,6 +537,105 @@ internal fun HtmlRenderWebView(
                     page.onHeight = { heightCallback(it) }
                     page.onFailure = { failureCallback() }
                     page.onOpenLink = { url -> runCatching { uriHandler.openUri(url) } }
+                    holder[0] = page
+                }.root
+            },
+            update = { view -> (view.tag as? HtmlRenderPage)?.applyTheme(theme) },
+            onRelease = { view ->
+                (view.tag as? HtmlRenderPage)?.release()
+                if (holder[0]?.root === view) holder[0] = null
+            },
+        )
+    }
+}
+
+internal const val MERMAID_PLATFORM_IS_DESKTOP = false
+
+internal fun platformOpenMermaidExternal(
+    source: String,
+    dark: Boolean,
+    colors: TrefoilColors,
+): Boolean = false
+
+/**
+ * Android Mermaid surface: reuses the hardened [HtmlRenderPage] WebView sandbox completely offline,
+ * serving `assets/mermaid/mermaid.min.js` on the synthetic session origin with zero network access.
+ */
+@Composable
+internal fun MermaidPlatformSurface(
+    source: String,
+    dark: Boolean,
+    colors: TrefoilColors,
+    fullScreen: Boolean,
+    onContentHeight: (Float) -> Unit,
+    onFailure: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (LocalInspectionMode.current) {
+        Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text(tr("Mermaid diagram preview", "Mermaid 图表预览"), style = TrefoilType.meta, color = Tf.colors.muted)
+        }
+        return
+    }
+    val initialColors = remember(source, fullScreen) { colors }
+    val html = remember(source, fullScreen, initialColors) {
+        buildMermaidHtml(
+            source = source,
+            dark = initialColors.isDark,
+            colors = initialColors,
+            scriptSrc = "/mermaid.min.js",
+        )
+    }
+    val theme = remember(colors) { htmlRenderTheme(colors) }
+    val heightCallback by rememberUpdatedState(onContentHeight)
+    val failureCallback by rememberUpdatedState(onFailure)
+    val holder = remember { arrayOfNulls<HtmlRenderPage>(1) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> holder[0]?.pause()
+                Lifecycle.Event.ON_RESUME -> holder[0]?.resume()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    key(html, fullScreen) {
+        AndroidView(
+            modifier = modifier,
+            factory = { context ->
+                val appContext = context.applicationContext
+                val assetsMap: Map<String, () -> WebResourceResponse?> = mapOf(
+                    "/mermaid.min.js" to {
+                        runCatching {
+                            val stream = appContext.assets.open("mermaid/mermaid.min.js")
+                            WebResourceResponse(
+                                "application/javascript",
+                                "UTF-8",
+                                200,
+                                "OK",
+                                mapOf(
+                                    "Cache-Control" to "no-store",
+                                    "X-Content-Type-Options" to "nosniff",
+                                    "Access-Control-Allow-Origin" to "*",
+                                ),
+                                stream,
+                            )
+                        }.getOrNull()
+                    },
+                )
+                HtmlRenderPage(
+                    context = context,
+                    html = html,
+                    initialTheme = theme,
+                    network = HtmlRenderNetworkAccess.Offline,
+                    fullScreen = fullScreen,
+                    localAssets = assetsMap,
+                ).also { page ->
+                    page.onHeight = { heightCallback(it) }
+                    page.onFailure = { failureCallback() }
                     holder[0] = page
                 }.root
             },

@@ -135,18 +135,21 @@ internal sealed interface SlashMenuAction {
     data object OpenModelPicker : SlashMenuAction
     data object ArmFreshSession : SlashMenuAction
     data class InsertText(val replacement: String) : SlashMenuAction
+    data class ApplyTemplate(val template: PromptTemplate, val renderedText: String) : SlashMenuAction
 }
 
 internal enum class SlashMenuCategory(val order: Int) {
     BuiltIn(0),
     Provider(1),
-    Skill(2);
+    Skill(2),
+    Template(3);
 
     val badge: String
         get() = when (this) {
             BuiltIn -> l10n("Built-in", "内置")
             Provider -> l10n("Command", "命令")
             Skill -> l10n("Skill", "技能")
+            Template -> l10n("Template", "模板")
         }
 }
 
@@ -188,6 +191,54 @@ internal fun applySlashMenuSelection(value: TextFieldValue, trigger: SlashTrigge
     return TextFieldValue(nextText, TextRange(nextCursor))
 }
 
+/** Isolated helper so `ConversationComposer` doesn't widen its remember/DFA graph for prompt templates. */
+@Composable
+internal fun rememberComposerSlashItems(
+    slashTrigger: SlashTrigger?,
+    state: ClientState,
+    draft: ThreadDraft?,
+    hasAttachments: Boolean,
+    cwd: String,
+): List<SlashMenuItem> {
+    val templates = LocalPromptTemplates.current.templates
+    return remember(
+        slashTrigger,
+        state.providerCommands,
+        state.providers,
+        state.selectedModel,
+        state.defaultModelSelection,
+        state.models,
+        state.sideChatsSupported,
+        state.threads,
+        state.selectedThreadId,
+        state.messages,
+        state.canWrite,
+        draft,
+        hasAttachments,
+        cwd,
+        templates,
+    ) {
+        if (slashTrigger == null) emptyList()
+        else buildSlashMenuItems(slashTrigger, state, draft, hasAttachments = hasAttachments, cwd = cwd, templates = templates)
+    }
+}
+
+/** Handles selecting a [SlashMenuAction.ApplyTemplate] item outside `ConversationComposer`. */
+internal fun handleSlashTemplateAction(
+    value: TextFieldValue,
+    trigger: SlashTrigger,
+    action: SlashMenuAction.ApplyTemplate,
+    onEdited: (TextFieldValue) -> Unit,
+    onSendDirect: (String) -> Unit,
+) {
+    if (action.template.sendImmediately && trigger.rangeStart == 0 && action.renderedText.isNotBlank()) {
+        onEdited(applySlashMenuSelection(value, trigger, ""))
+        onSendDirect(action.renderedText)
+    } else {
+        onEdited(applySlashMenuSelection(value, trigger, action.renderedText))
+    }
+}
+
 /**
  * Builds and ranks slash command candidates for [trigger], matching T3 Code's built-in commands,
  * active provider `slashCommands`, and enabled user-invocable `skills`.
@@ -198,6 +249,7 @@ internal fun buildSlashMenuItems(
     draft: ThreadDraft?,
     hasAttachments: Boolean = false,
     cwd: String? = null,
+    templates: List<PromptTemplate> = emptyList(),
 ): List<SlashMenuItem> {
     val atStart = trigger.rangeStart == 0
     val isDraft = draft != null
@@ -281,6 +333,22 @@ internal fun buildSlashMenuItems(
             description = skill.shortDescription ?: skill.description ?: skill.scope?.let { l10n("$it skill", "$it 技能") } ?: l10n("Run provider skill", "运行提供方技能"),
             action = SlashMenuAction.InsertText("$${skill.name} "),
         )
+    }
+    if (templates.isNotEmpty()) {
+        val (projectName, branchName) = resolveTemplateContext(state, draft)
+        templates.filter { it.showInSlash }.forEach { tpl ->
+            val rendered = renderPromptTemplate(tpl.body, projectName, branchName)
+            val preview = rendered.replace('\n', ' ').trim().take(72)
+            items += SlashMenuItem(
+                id = "template:${tpl.id}",
+                category = SlashMenuCategory.Template,
+                matchName = tpl.title,
+                label = "/${tpl.title}",
+                description = preview,
+                action = SlashMenuAction.ApplyTemplate(tpl, rendered),
+                badgeLabel = if (tpl.sendImmediately) l10n("Template · Send", "模板 · 直发") else null,
+            )
+        }
     }
 
     val query = trigger.query.trim().trimStart('/').lowercase()
@@ -446,6 +514,7 @@ internal fun SlashCommandMenu(
                                 tint = when {
                                     selected -> c.accent
                                     item.category == SlashMenuCategory.Skill -> c.accent
+                                    item.category == SlashMenuCategory.Template -> c.green
                                     else -> c.muted
                                 },
                             )
@@ -506,5 +575,6 @@ private fun slashItemIcon(item: SlashMenuItem): ImageVector = when {
     item.id == "slash:clear" -> TfIcons.Refresh
     item.id == "slash:side" || item.id == "slash:btw" -> TfIcons.Agents
     item.category == SlashMenuCategory.Skill -> TfIcons.Bolt
+    item.category == SlashMenuCategory.Template -> TfIcons.Quote
     else -> TfIcons.Terminal
 }

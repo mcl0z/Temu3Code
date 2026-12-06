@@ -11,7 +11,7 @@ import com.tajchert.trefoil.ui.canLaunchThreads
  * [Screens] and [Servers] belong to one environment and fall back to [Threads] when the environment changes.
  * [Machines] is only a destination while connected; without an environment Machines owns the window anyway.
  */
-internal enum class ShellDestination { Threads, Screens, Servers, Usage, Machines, Issues, Settings;
+internal enum class ShellDestination { Threads, Inbox, Screens, Servers, Usage, Machines, Issues, Settings;
     /** Destinations scoped to the environment they were opened for. */
     val environmentScoped: Boolean get() = this == Screens || this == Servers || this == Issues
 }
@@ -39,6 +39,7 @@ internal fun shellBack(
     destination: ShellDestination, connected: Boolean, portBrowserOpen: Boolean, twoPane: Boolean, showThread: Boolean, hasBackParent: Boolean,
     panelDocked: Boolean = false, besideRail: Boolean = false, inspectorOpen: Boolean = false, issueDetailOpen: Boolean = false,
 ): ShellBack? = when {
+    destination == ShellDestination.Inbox -> ShellBack.ToThreads
     destination == ShellDestination.Usage -> ShellBack.ToThreads
     destination == ShellDestination.Settings -> ShellBack.ToThreads
     destination == ShellDestination.Machines -> if (connected) ShellBack.ToThreads else null
@@ -69,6 +70,7 @@ internal data class NavEntries(
     val servers: Boolean, val serversEnabled: Boolean,
     val usage: Boolean, val newThreadEnabled: Boolean, val connectEnabled: Boolean,
     val issues: Boolean = false, val issuesEnabled: Boolean = false,
+    val inbox: Boolean = false,
 )
 
 internal fun navEntries(state: ClientState, actions: ShellActions): NavEntries {
@@ -78,6 +80,7 @@ internal fun navEntries(state: ClientState, actions: ShellActions): NavEntries {
         servers = actions.onDevServers != null, serversEnabled = actions.onDevServers != null && live,
         usage = actions.onUsage != null,
         issues = actions.onIssues != null, issuesEnabled = actions.onIssues != null && live,
+        inbox = actions.onInbox != null,
         newThreadEnabled = live && canCreateThread(state),
         connectEnabled = !state.busy,
     )

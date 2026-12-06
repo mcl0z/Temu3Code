@@ -15,6 +15,7 @@ import com.tajchert.trefoil.ui.SendOutcome
 import com.tajchert.trefoil.ui.ThreadIconSpec
 import com.tajchert.trefoil.ui.decodeThreadIconSpec
 import com.tajchert.trefoil.ui.encodeThreadIconSpec
+import com.tajchert.trefoil.ui.isChineseLocale
 import com.tajchert.trefoil.ui.l10n
 import com.tajchert.trefoil.ui.readDocumentAttachment
 import com.tajchert.trefoil.ui.threadIconKey
@@ -28,6 +29,8 @@ import com.tajchert.trefoil.ui.queueSignature
 import com.tajchert.trefoil.ui.stopKey
 import com.tajchert.trefoil.core.session.EnvironmentProbe
 import com.tajchert.trefoil.core.session.EnvironmentTokenRenewer
+import com.tajchert.trefoil.core.session.InboxSshEndpoint
+import com.tajchert.trefoil.core.session.MultiMachineInboxController
 import com.tajchert.trefoil.core.session.T3Client
 import com.tajchert.trefoil.core.session.CachedShell
 import com.tajchert.trefoil.core.session.ShellCacheStore
@@ -306,6 +309,22 @@ class TrefoilViewModel internal constructor(
     val agentNotifications: StateFlow<Boolean> = _agentNotifications.asStateFlow()
     private val _appearance = MutableStateFlow(loadAppearanceSettings())
     val appearance: StateFlow<ClientAppearanceSettings> = _appearance.asStateFlow()
+    private val _promptTemplates = MutableStateFlow(loadPromptTemplates())
+    val promptTemplates: StateFlow<List<PromptTemplate>> = _promptTemplates.asStateFlow()
+    val inboxController = MultiMachineInboxController(
+        scope = viewModelScope,
+        shellCache = shellCache,
+        createShortClient = { scope -> T3Client(scope, tokens = tokens, http = http) },
+        readHostKeys = { withContext(Dispatchers.IO) { vault.readHostKeys() } },
+        openSshTunnel = ::openInboxSshEndpoint,
+        onRefreshCurrent = { refresh() },
+    )
+    val inbox = inboxController.result
+    val inboxRefreshing = inboxController.isRefreshingAny
+    init {
+        viewModelScope.launch { client.state.collect(inboxController::onClientState) }
+        viewModelScope.launch { _environments.collect(inboxController::onEnvironmentsChanged) }
+    }
     private val _threadIcons = MutableStateFlow(loadThreadIcons())
     val threadIcons: StateFlow<Map<String, ThreadIconSpec>> = _threadIcons.asStateFlow()
     private val _providerActionBusy = MutableStateFlow<Set<String>>(emptySet())
@@ -330,6 +349,48 @@ class TrefoilViewModel internal constructor(
     }
 
     fun resetAppearance() = updateAppearance(ClientAppearanceSettings())
+
+    private fun loadPromptTemplates(): List<PromptTemplate> =
+        PromptTemplateCodec.decode(prefs.getString(PROMPT_TEMPLATES_KEY, null))
+            ?: defaultPromptTemplates(chinese = isChineseLocale())
+
+    private fun persistPromptTemplates(next: List<PromptTemplate>) {
+        _promptTemplates.value = next
+        prefs.edit().putString(PROMPT_TEMPLATES_KEY, PromptTemplateCodec.encode(next)).apply()
+    }
+
+    fun savePromptTemplate(template: PromptTemplate) =
+        persistPromptTemplates(upsertPromptTemplate(_promptTemplates.value, template))
+
+    fun deletePromptTemplate(id: String) =
+        persistPromptTemplates(deletePromptTemplate(_promptTemplates.value, id))
+
+    fun movePromptTemplate(fromIndex: Int, toIndex: Int) =
+        persistPromptTemplates(movePromptTemplate(_promptTemplates.value, fromIndex, toIndex))
+
+    fun resetPromptTemplates() =
+        persistPromptTemplates(defaultPromptTemplates(chinese = isChineseLocale()))
+
+    fun openInboxThread(environmentId: String, threadId: String) {
+        openThreadFromNotification(OpenThreadRequest(environmentId, threadId))
+    }
+
+    private suspend fun openInboxSshEndpoint(env: SavedEnvironment, keys: List<SshHostKey>): InboxSshEndpoint {
+        val profile = env.ssh ?: error("Not an SSH environment")
+        val pinned = keys.firstOrNull { it.host.equals(profile.host, true) && it.port == profile.port }?.fingerprint?.takeIf { it.isNotBlank() }
+            ?: profile.fingerprint.takeIf { it.isNotBlank() }
+            ?: error(l10n("Connect to this SSH machine once to trust its host key.", "请先连接一次该 SSH 机器以信任主机指纹。"))
+        val input = env.sshInput()
+        val err = sshInputValidationError(input)
+        if (err != null) error(err)
+        val hasCred = when (input.authMethod) {
+            SshAuthMethod.Password -> input.password.isNotEmpty()
+            SshAuthMethod.PrivateKey -> input.privateKey.isNotEmpty()
+        }
+        if (!hasCred) error(l10n("Open this SSH machine to sign in first.", "请先打开该 SSH 机器完成登录。"))
+        val opened = SshTunnelConnector().open(input, pinned)
+        return InboxSshEndpoint(opened.baseUrl) { runCatching { opened.close() } }
+    }
 
     fun setTodoBarTucked(tucked: Boolean) {
         if (_appearance.value.todoBarTucked != tucked) {
@@ -2196,6 +2257,7 @@ class TrefoilViewModel internal constructor(
         agentAlerts.cancelAll()
         if (keepAlive) { _keepAliveActive.value = false; try { keepAliveControl.stop(getApplication()) } catch (_: Exception) {} }
         widgetSync.close()
+        inboxController.close()
         probeJob?.cancel()
         screenSessions.close()
         tunnelMonitor?.cancel()
@@ -2210,6 +2272,7 @@ class TrefoilViewModel internal constructor(
         const val LAST_ENVIRONMENT = "lastEnvironmentId"
         const val LAST_THREAD_PREFIX = "lastThreadId_"
         const val APPEARANCE_PREFIX = "appearance_"
+        const val PROMPT_TEMPLATES_KEY = "prompt_templates_json"
         const val THREAD_ICON_PREFIX = "thread_icon_"
         const val THREAD_SNAPSHOT_SAVE_DEBOUNCE_MS = 1_500L
         const val KEEP_CONNECTED = "keepConnectedInBackground"

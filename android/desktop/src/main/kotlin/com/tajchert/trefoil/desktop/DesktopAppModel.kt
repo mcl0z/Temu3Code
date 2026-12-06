@@ -8,6 +8,8 @@ import com.tajchert.trefoil.downloads.CompletedDownload
 import com.tajchert.trefoil.downloads.DesktopDownloadStore
 import com.tajchert.trefoil.downloads.DownloadFileActions
 import com.tajchert.trefoil.downloads.FileDownloadCoordinator
+import com.tajchert.trefoil.notifications.OpenThreadRequest
+import com.tajchert.trefoil.notifications.shellFresh
 import com.tajchert.trefoil.security.EnvironmentStore
 import com.tajchert.trefoil.security.EnvironmentWrites
 import com.tajchert.trefoil.ui.*
@@ -89,6 +91,21 @@ internal class DesktopAppModel(
     val hideTestFiles: StateFlow<Boolean> = _hideTestFiles.asStateFlow()
     private val _appearance = MutableStateFlow(loadAppearanceSettings())
     val appearance: StateFlow<ClientAppearanceSettings> = _appearance.asStateFlow()
+    private val _promptTemplates = MutableStateFlow(loadPromptTemplates())
+    val promptTemplates: StateFlow<List<PromptTemplate>> = _promptTemplates.asStateFlow()
+    private val _openedThread = MutableStateFlow<OpenThreadRequest?>(null)
+    val openedThread: StateFlow<OpenThreadRequest?> = _openedThread.asStateFlow()
+    private var pendingOpenJob: Job? = null
+    val inboxController = MultiMachineInboxController(
+        scope = scope,
+        shellCache = shellCache,
+        createShortClient = { s -> T3Client(s, tokens = tokens, http = http) },
+        readHostKeys = { withContext(Dispatchers.IO) { vault.readHostKeys() } },
+        openSshTunnel = ::openInboxSshEndpoint,
+        onRefreshCurrent = { refresh() },
+    )
+    val inbox = inboxController.result
+    val inboxRefreshing = inboxController.isRefreshingAny
     private val threadIconsFile = File(dataDir, "thread-icons.properties")
     private val threadIconsDir = File(dataDir, "thread_icons")
     private val threadIconsLock = Any()
@@ -113,6 +130,73 @@ internal class DesktopAppModel(
     }
 
     fun resetAppearance() = updateAppearance(ClientAppearanceSettings())
+
+    private fun loadPromptTemplates(): List<PromptTemplate> =
+        PromptTemplateCodec.decode(prefs.getString("prompt_templates_json"))
+            ?: defaultPromptTemplates(chinese = isChineseLocale())
+
+    private fun persistPromptTemplates(next: List<PromptTemplate>) {
+        _promptTemplates.value = next
+        prefs.setString("prompt_templates_json", PromptTemplateCodec.encode(next))
+    }
+
+    fun savePromptTemplate(template: PromptTemplate) =
+        persistPromptTemplates(upsertPromptTemplate(_promptTemplates.value, template))
+
+    fun deletePromptTemplate(id: String) =
+        persistPromptTemplates(deletePromptTemplate(_promptTemplates.value, id))
+
+    fun movePromptTemplate(fromIndex: Int, toIndex: Int) =
+        persistPromptTemplates(movePromptTemplate(_promptTemplates.value, fromIndex, toIndex))
+
+    fun resetPromptTemplates() =
+        persistPromptTemplates(defaultPromptTemplates(chinese = isChineseLocale()))
+
+    fun consumeOpenedThread() {
+        _openedThread.value = null
+    }
+
+    private suspend fun openInboxSshEndpoint(env: SavedEnvironment, keys: List<SshHostKey>): InboxSshEndpoint {
+        val profile = env.ssh ?: error("Not an SSH environment")
+        val pinned = keys.firstOrNull { it.host.equals(profile.host, true) && it.port == profile.port }?.fingerprint?.takeIf { it.isNotBlank() }
+            ?: profile.fingerprint.takeIf { it.isNotBlank() }
+            ?: error(l10n("Connect to this SSH machine once to trust its host key.", "请先连接一次该 SSH 机器以信任主机指纹。"))
+        val input = env.sshInput()
+        val err = sshInputValidationError(input)
+        if (err != null) error(err)
+        val hasCred = when (input.authMethod) {
+            SshAuthMethod.Password -> input.password.isNotEmpty()
+            SshAuthMethod.PrivateKey -> input.privateKey.isNotEmpty()
+        }
+        if (!hasCred) error(l10n("Open this SSH machine to sign in first.", "请先打开该 SSH 机器完成登录。"))
+        val opened = SshTunnelConnector().open(input, pinned)
+        return InboxSshEndpoint(opened.baseUrl) { runCatching { opened.close() } }
+    }
+
+    fun openInboxThread(environmentId: String, threadId: String) {
+        val request = OpenThreadRequest(environmentId, threadId)
+        pendingOpenJob?.cancel()
+        pendingOpenJob = scope.launch {
+            val machine = _environments.value.firstOrNull { it.id == environmentId } ?: return@launch
+            val current = state.value
+            if (current.environment?.id != machine.id || current.connection == ConnectionStatus.Disconnected || current.connection == ConnectionStatus.Error) {
+                selectMachine(machine)
+            }
+            var seen = state.value.environment?.id
+            client.state.map { Triple(it.environment?.id, shellFresh(it), it.threads.any { thread -> thread.id == threadId }) }
+                .distinctUntilChanged()
+                .first { (envId, fresh, listed) ->
+                    if (envId != null && envId != seen && envId != environmentId) return@first true
+                    seen = envId
+                    if (envId != environmentId || !fresh) return@first false
+                    if (!listed) return@first true
+                    drafts.clear()
+                    val opened = runCatching { client.selectThreadIn(environmentId, threadId) }.getOrDefault(false)
+                    if (opened) _openedThread.value = request
+                    opened
+                }
+        }
+    }
 
     fun setTodoBarTucked(tucked: Boolean) {
         if (_appearance.value.todoBarTucked != tucked) {
@@ -470,6 +554,8 @@ internal class DesktopAppModel(
 
     init {
         client.setAppForeground(true)
+        scope.launch { client.state.collect(inboxController::onClientState) }
+        scope.launch { _environments.collect(inboxController::onEnvironmentsChanged) }
         prefs.lastEnvironmentId?.let { envId ->
             restoreShellCacheInBackground(envId)
             prefs.getLastThreadId(envId)?.let { tid -> restoreThreadSnapshotInBackground(envId, tid) }
@@ -1269,6 +1355,8 @@ internal class DesktopAppModel(
     fun close() {
         runCatching { runBlocking { withTimeoutOrNull(1_500L) { composerDraftStore.flush() } } }
         probeJob?.cancel()
+        pendingOpenJob?.cancel()
+        inboxController.close()
         autoReconnectJob?.cancel()
         screenSessions.close()
         tunnelMonitor?.cancel()

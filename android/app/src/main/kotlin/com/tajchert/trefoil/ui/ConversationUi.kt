@@ -938,13 +938,7 @@ internal fun Conversation(
                     val pillExit = if (reducedMotion) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) +
                         scaleOut(tween(130, easing = ComposerEmphasizedAccelerate), targetScale = 0.9f) +
                         slideOutVertically(tween(140, easing = ComposerEmphasizedAccelerate)) { it / 2 }
-                    val pendingCardCount = remember(state.activities) {
-                        state.activities.count {
-                            it.secretRequest?.actionable == true ||
-                                it.linkRequest?.actionable == true ||
-                                it.feedbackRequest?.actionable == true
-                        }
-                    }
+                    val pendingCardCount = remember(state.activities) { countActionablePendingCards(state.activities) }
                     Row(
                         Modifier.align(Alignment.BottomCenter).padding(12.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -989,24 +983,7 @@ internal fun Conversation(
                 } }
                 // The composer owns its bottom insets: it rides above the keyboard, or above the navigation bar when closed.
                 Column(Modifier.windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))) {
-                    mcpSignIn.sheet?.let { McpSignInSheet(it, mcpSignIn) }
-                    if (readOnlyNotice != null) { ReadOnlyInspectorBar(readOnlyNotice); return@Column }
-                    handoff.sheetThreadId?.takeIf { !readOnly && draft == null && it == state.selectedThreadId }?.let { ContinueElsewhereSheet(it, handoff) }
-                    if (selectedHandoff != null && state.selectedThreadId != null) { ThreadHandoffBar(selectedHandoff, state.selectedThreadId!!, handoff); if (selectedHandoff.closesComposer) return@Column }
-                    else if (draft == null) handoff.adoption?.takeIf { it.threadId == state.selectedThreadId }?.let { AdoptThreadBar(it, handoff) }
-                    if (!readOnly && draft == null) {
-                        workspace.sheet?.takeIf { it.environmentId == state.environment?.id && it.threadId == state.selectedThreadId }?.let { ThreadWorkspaceSheet(state, it, workspace) }
-                        workspace.missing?.takeIf { it.environmentId == state.environment?.id && it.threadId == state.selectedThreadId }?.let { ReadingDock(phoneHorizontal = 12.dp, top = 4.dp) { MissingWorkspaceCard(it, workspace) } }
-                    }
-                    if (!readOnly && draft == null && state.childApprovals.isNotEmpty()) {
-                        ReadingDock(phoneHorizontal = 12.dp, top = 6.dp) {
-                            ChildThreadApprovalsDock(
-                                approvals = state.childApprovals,
-                                enabled = rawState.canWriteThreads && !state.busy,
-                                onOpenThread = onOpenThread,
-                            )
-                        }
-                    }
+                    if (ConversationHandoffAndWorkspaceBars(state, readOnly, readOnlyNotice, draft, mcpSignIn, handoff, selectedHandoff, workspace, rawState.canWriteThreads, onOpenThread)) return@Column
                     val dockedTodoList = dockedTodo?.todoList
                     val appearance = com.tajchert.trefoil.ui.settings.LocalClientAppearance.current
                     val onSetTodoTucked = LocalConversationExtras.current.onSetTodoBarTucked
@@ -1034,39 +1011,19 @@ internal fun Conversation(
                             val showTodoWorkTimer = !providerSubagent && activeWorkStartedAt != null
                             val showTodoAgents = !providerSubagent && composerAgentsPill != null && onOpenAgents != null
                             if (draft == null && dockedTodoList != null) {
-                                AnimatedVisibility(
+                                ConversationDockedTodoBar(
+                                    dockedTodoList = dockedTodoList,
                                     visible = !todoTucked || providerSubagent,
-                                    modifier = Modifier.zIndex(-1f),
-                                    enter = if (reducedMotion) EnterTransition.None else expandVertically(tween(220, easing = ComposerEmphasizedDecelerate), expandFrom = Alignment.Top) +
-                                        slideInVertically(tween(220, easing = ComposerEmphasizedDecelerate)) { it } +
-                                        fadeIn(tween(160)),
-                                    exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(180, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Top) +
-                                        slideOutVertically(tween(180, easing = ComposerEmphasizedAccelerate)) { it } +
-                                        fadeOut(tween(120)),
-                                ) {
-                                    ReadingDock(phoneHorizontal = 12.dp, top = 4.dp) {
-                                        DockedTodoProgressBar(
-                                            todoList = dockedTodoList,
-                                            onTuck = if (!providerSubagent) ({ setTodoTucked(true) }) else null,
-                                            hasBorderPills = showTodoWorkTimer || showTodoAgents,
-                                            borderPills = if (showTodoWorkTimer || showTodoAgents) {
-                                                {
-                                                    if (showTodoWorkTimer && activeWorkStartedAt != null) {
-                                                        ComposerWorkTimerPill(startedAt = activeWorkStartedAt)
-                                                    }
-                                                    if (showTodoAgents && composerAgentsPill != null && onOpenAgents != null) {
-                                                        ComposerAgentsPill(
-                                                            pill = composerAgentsPill,
-                                                            running = composerAgentsRunning,
-                                                            onClick = onOpenAgents,
-                                                            modifier = Modifier.padding(start = if (showTodoWorkTimer) 6.dp else 0.dp),
-                                                        )
-                                                    }
-                                                }
-                                            } else null,
-                                        )
-                                    }
-                                }
+                                    reducedMotion = reducedMotion,
+                                    providerSubagent = providerSubagent,
+                                    onTuck = { setTodoTucked(true) },
+                                    showTodoWorkTimer = showTodoWorkTimer,
+                                    activeWorkStartedAt = activeWorkStartedAt,
+                                    showTodoAgents = showTodoAgents,
+                                    composerAgentsPill = composerAgentsPill,
+                                    composerAgentsRunning = composerAgentsRunning,
+                                    onOpenAgents = onOpenAgents,
+                                )
                             }
                             if (!providerSubagent && onOpenThread != null && sideChats.isNotEmpty()) ReadingDock(phoneHorizontal = 12.dp, top = 4.dp) { SideChatsRow(sideChats, onOpenThread, onDelete = deleteSideChat) }
                             if (providerSubagent) ReadOnlySubagentBar(thread!!, onOpenParent)
@@ -1089,7 +1046,8 @@ internal fun Conversation(
                                         agentsRunning = composerAgentsRunning,
                                         onOpenAgents = onOpenAgents,
                                         tuckedTodo = if (draft == null && todoTucked) dockedTodoList else null,
-                                        onUntuckTodo = { setTodoTucked(false) })
+                                        onUntuckTodo = { setTodoTucked(false) },
+                                        onSendDirect = { direct -> submit(direct, null) })
                                 }
                             }
                         }
@@ -1101,6 +1059,114 @@ internal fun Conversation(
 }
 
 /** Standalone timeline row for an agent HTML render; the wrapper owns the row's test tag. */
+@Composable
+private fun ConversationHandoffAndWorkspaceBars(
+    state: ClientState,
+    readOnly: Boolean,
+    readOnlyNotice: String?,
+    draft: ThreadDraft?,
+    mcpSignIn: McpSignInUi,
+    handoff: HandoffUi,
+    selectedHandoff: ThreadHandoff?,
+    workspace: ThreadWorkspaceUi,
+    canWriteThreads: Boolean,
+    onOpenThread: ((String) -> Unit)?,
+): Boolean {
+    mcpSignIn.sheet?.let { McpSignInSheet(it, mcpSignIn) }
+    if (readOnlyNotice != null) {
+        ReadOnlyInspectorBar(readOnlyNotice)
+        return true
+    }
+    val selectedId = state.selectedThreadId
+    val envId = state.environment?.id
+    val handoffSheetId = handoff.sheetThreadId
+    if (handoffSheetId != null && !readOnly && draft == null && handoffSheetId == selectedId) {
+        ContinueElsewhereSheet(handoffSheetId, handoff)
+    }
+    if (selectedHandoff != null && selectedId != null) {
+        ThreadHandoffBar(selectedHandoff, selectedId, handoff)
+        if (selectedHandoff.closesComposer) return true
+    } else if (draft == null) {
+        val adoption = handoff.adoption
+        if (adoption != null && adoption.threadId == selectedId) AdoptThreadBar(adoption, handoff)
+    }
+    if (!readOnly && draft == null) {
+        val wsSheet = workspace.sheet
+        if (wsSheet != null && wsSheet.environmentId == envId && wsSheet.threadId == selectedId) {
+            ThreadWorkspaceSheet(state, wsSheet, workspace)
+        }
+        val wsMissing = workspace.missing
+        if (wsMissing != null && wsMissing.environmentId == envId && wsMissing.threadId == selectedId) {
+            ReadingDock(phoneHorizontal = 12.dp, top = 4.dp) { MissingWorkspaceCard(wsMissing, workspace) }
+        }
+    }
+    if (!readOnly && draft == null && state.childApprovals.isNotEmpty()) {
+        ReadingDock(phoneHorizontal = 12.dp, top = 6.dp) {
+            ChildThreadApprovalsDock(
+                approvals = state.childApprovals,
+                enabled = canWriteThreads && !state.busy,
+                onOpenThread = onOpenThread,
+            )
+        }
+    }
+    return false
+}
+
+@Composable
+private fun ConversationDockedTodoBar(
+    dockedTodoList: TodoListItem,
+    visible: Boolean,
+    reducedMotion: Boolean,
+    providerSubagent: Boolean,
+    onTuck: () -> Unit,
+    showTodoWorkTimer: Boolean,
+    activeWorkStartedAt: Long?,
+    showTodoAgents: Boolean,
+    composerAgentsPill: SubagentPill?,
+    composerAgentsRunning: Boolean,
+    onOpenAgents: (() -> Unit)?,
+) {
+    AnimatedVisibility(
+        visible = visible,
+        modifier = Modifier.zIndex(-1f),
+        enter = if (reducedMotion) EnterTransition.None else expandVertically(tween(220, easing = ComposerEmphasizedDecelerate), expandFrom = Alignment.Top) +
+            slideInVertically(tween(220, easing = ComposerEmphasizedDecelerate)) { it } +
+            fadeIn(tween(160)),
+        exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(180, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Top) +
+            slideOutVertically(tween(180, easing = ComposerEmphasizedAccelerate)) { it } +
+            fadeOut(tween(120)),
+    ) {
+        ReadingDock(phoneHorizontal = 12.dp, top = 4.dp) {
+            DockedTodoProgressBar(
+                todoList = dockedTodoList,
+                onTuck = if (!providerSubagent) onTuck else null,
+                hasBorderPills = showTodoWorkTimer || showTodoAgents,
+                borderPills = if (showTodoWorkTimer || showTodoAgents) {
+                    {
+                        if (showTodoWorkTimer && activeWorkStartedAt != null) {
+                            ComposerWorkTimerPill(startedAt = activeWorkStartedAt)
+                        }
+                        if (showTodoAgents && composerAgentsPill != null && onOpenAgents != null) {
+                            ComposerAgentsPill(
+                                pill = composerAgentsPill,
+                                running = composerAgentsRunning,
+                                onClick = onOpenAgents,
+                                modifier = Modifier.padding(start = if (showTodoWorkTimer) 6.dp else 0.dp),
+                            )
+                        }
+                    }
+                } else null,
+            )
+        }
+    }
+}
+
+private fun countActionablePendingCards(activities: List<ToolActivity>): Int = activities.count {
+    it.secretRequest?.actionable == true ||
+        it.linkRequest?.actionable == true ||
+        it.feedbackRequest?.actionable == true
+}
+
 @Composable
 internal fun HtmlRenderRow(activity: ToolActivity) {
     val reference = activity.htmlRender ?: return
@@ -1270,6 +1336,7 @@ internal fun ConversationComposer(
     onOpenAgents: (() -> Unit)? = null,
     tuckedTodo: TodoListItem? = null,
     onUntuckTodo: (() -> Unit)? = null,
+    onSendDirect: (String) -> Unit = { direct -> onFullText(direct); onSend(null) },
 ) {
     val c = Tf.colors
     val compactHeight = LocalCompactHeight.current
@@ -1310,9 +1377,7 @@ internal fun ConversationComposer(
     }
     val activeSlashProviderId = activeSlashProviderInstanceId(state, draft)
     val slashCommandsScanning = rememberProviderWorkspaceCommands(state, activeSlashProviderId, activeProjectPath, slashMenuVisible)
-    val slashItems = remember(slashTrigger, state.providerCommands, state.providers, state.selectedModel, state.defaultModelSelection, state.models, state.sideChatsSupported, state.threads, state.selectedThreadId, state.messages, state.canWrite, draft, hasAttachments, activeProjectPath) {
-        if (slashTrigger == null) emptyList() else buildSlashMenuItems(slashTrigger, state, draft, hasAttachments = hasAttachments, cwd = activeProjectPath)
-    }
+    val slashItems = rememberComposerSlashItems(slashTrigger, state, draft, hasAttachments, activeProjectPath)
     val mentionTrigger = if (!slashMenuVisible && state.canWrite && !waiting && value.selection.collapsed) detectMentionTrigger(value.text, value.selection.end) else null
     val activeMentionTrigger = mentionTrigger?.takeIf { it != dismissedMention }
     val menuSelection = remember { ComposerMenuSelectionState() }
@@ -1335,6 +1400,7 @@ internal fun ConversationComposer(
                 onArmFreshSession()
             }
             is SlashMenuAction.InsertText -> edited(applySlashMenuSelection(value, trigger, action.replacement))
+            is SlashMenuAction.ApplyTemplate -> handleSlashTemplateAction(value, trigger, action, ::edited, onSendDirect)
         }
     }
     val pasteAttachmentKeys = Modifier.onPreviewKeyEvent { event ->
@@ -1493,6 +1559,19 @@ internal fun ConversationComposer(
             selectedIndex = menuSelection.mentionIndex,
             onHoverIndex = { menuSelection.mentionIndex = it },
             onItemsChanged = { menuSelection.updateMentionItems(it) },
+            projects = state.projects,
+            currentProjectId = activeComposerProjectId(state, draft),
+        )
+        PromptTemplateChipsSlot(
+            state = state,
+            draft = draft,
+            fullText = fullText,
+            hasAttachments = hasAttachments,
+            waiting = waiting,
+            slashMenuVisible = slashMenuVisible,
+            activeMentionTrigger = activeMentionTrigger,
+            onInsertText = { rendered -> edited(TextFieldValue(rendered, TextRange(rendered.length))) },
+            onSendImmediately = onSendDirect,
         )
         val showWorkTimerPill = activeWorkStartedAt != null
         val showAgentsPill = agentsPill != null && onOpenAgents != null
@@ -1570,56 +1649,81 @@ internal fun ConversationComposer(
                     }
                 }
             }
-            Row(
+            ComposerBorderPillsOverlay(
                 modifier = Modifier.align(Alignment.TopStart).padding(start = 18.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = showWorkTimerPill,
-                    enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)) +
-                        scaleIn(spring(dampingRatio = 0.78f, stiffness = 480f), initialScale = 0.86f),
-                    exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) +
-                        scaleOut(tween(130, easing = ComposerEmphasizedAccelerate), targetScale = 0.88f),
-                ) {
-                    lastWorkStartedAt?.let { startedAt ->
-                        ComposerWorkTimerPill(startedAt = startedAt)
-                    }
-                }
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = showAgentsPill,
-                    enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)) +
-                        scaleIn(spring(dampingRatio = 0.78f, stiffness = 480f), initialScale = 0.86f),
-                    exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) +
-                        scaleOut(tween(130, easing = ComposerEmphasizedAccelerate), targetScale = 0.88f),
-                ) {
-                    val activePill = lastAgentsPill
-                    val openAction = onOpenAgents
-                    if (activePill != null && openAction != null) {
-                        ComposerAgentsPill(
-                            pill = activePill,
-                            running = lastAgentsRunning,
-                            onClick = openAction,
-                            modifier = Modifier.padding(start = if (showWorkTimerPill) 6.dp else 0.dp),
-                        )
-                    }
-                }
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = showTodoPill,
-                    enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)) +
-                        scaleIn(spring(dampingRatio = 0.78f, stiffness = 480f), initialScale = 0.86f),
-                    exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) +
-                        scaleOut(tween(130, easing = ComposerEmphasizedAccelerate), targetScale = 0.88f),
-                ) {
-                    val activeTodo = lastTuckedTodo
-                    val untuckAction = onUntuckTodo
-                    if (activeTodo != null && untuckAction != null) {
-                        ComposerTodoPill(
-                            todoList = activeTodo,
-                            onClick = untuckAction,
-                            modifier = Modifier.padding(start = if (showWorkTimerPill || showAgentsPill) 6.dp else 0.dp),
-                        )
-                    }
-                }
+                reducedMotion = reducedMotion,
+                showWorkTimerPill = showWorkTimerPill,
+                lastWorkStartedAt = lastWorkStartedAt,
+                showAgentsPill = showAgentsPill,
+                lastAgentsPill = lastAgentsPill,
+                lastAgentsRunning = lastAgentsRunning,
+                onOpenAgents = onOpenAgents,
+                showTodoPill = showTodoPill,
+                lastTuckedTodo = lastTuckedTodo,
+                onUntuckTodo = onUntuckTodo,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ComposerBorderPillsOverlay(
+    modifier: Modifier,
+    reducedMotion: Boolean,
+    showWorkTimerPill: Boolean,
+    lastWorkStartedAt: Long?,
+    showAgentsPill: Boolean,
+    lastAgentsPill: SubagentPill?,
+    lastAgentsRunning: Boolean,
+    onOpenAgents: (() -> Unit)?,
+    showTodoPill: Boolean,
+    lastTuckedTodo: TodoListItem?,
+    onUntuckTodo: (() -> Unit)?,
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        androidx.compose.animation.AnimatedVisibility(
+            visible = showWorkTimerPill,
+            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)) +
+                scaleIn(spring(dampingRatio = 0.78f, stiffness = 480f), initialScale = 0.86f),
+            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) +
+                scaleOut(tween(130, easing = ComposerEmphasizedAccelerate), targetScale = 0.88f),
+        ) {
+            lastWorkStartedAt?.let { startedAt ->
+                ComposerWorkTimerPill(startedAt = startedAt)
+            }
+        }
+        androidx.compose.animation.AnimatedVisibility(
+            visible = showAgentsPill,
+            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)) +
+                scaleIn(spring(dampingRatio = 0.78f, stiffness = 480f), initialScale = 0.86f),
+            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) +
+                scaleOut(tween(130, easing = ComposerEmphasizedAccelerate), targetScale = 0.88f),
+        ) {
+            if (lastAgentsPill != null && onOpenAgents != null) {
+                ComposerAgentsPill(
+                    pill = lastAgentsPill,
+                    running = lastAgentsRunning,
+                    onClick = onOpenAgents,
+                    modifier = Modifier.padding(start = if (showWorkTimerPill) 6.dp else 0.dp),
+                )
+            }
+        }
+        androidx.compose.animation.AnimatedVisibility(
+            visible = showTodoPill,
+            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)) +
+                scaleIn(spring(dampingRatio = 0.78f, stiffness = 480f), initialScale = 0.86f),
+            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) +
+                scaleOut(tween(130, easing = ComposerEmphasizedAccelerate), targetScale = 0.88f),
+        ) {
+            if (lastTuckedTodo != null && onUntuckTodo != null) {
+                ComposerTodoPill(
+                    todoList = lastTuckedTodo,
+                    onClick = onUntuckTodo,
+                    modifier = Modifier.padding(start = if (showWorkTimerPill || showAgentsPill) 6.dp else 0.dp),
+                )
             }
         }
     }

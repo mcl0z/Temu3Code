@@ -49,6 +49,9 @@ internal data class ShellActions(
      * the Preview tab as the Servers destination, so the call is harmless there; callers offer it only where the panel docks (840dp+).
      */
     val onDockBrowserBesideThread: (() -> Unit)? = null,
+    /** Multi-machine inbox destination; null hides the entry. */
+    val onInbox: (() -> Unit)? = null,
+    val inboxNeedsYou: Int = 0,
 )
 
 /** Live states (Online … Failed) describe the active connection; the rest come from background probes. */
@@ -112,6 +115,10 @@ internal fun ShellMenuButton(state: ClientState, actions: ShellActions, tint: Co
 /** Items of the overflow menu; split out so previews can render them without a popup window. */
 @Composable
 internal fun ColumnScope.ShellMenuItems(state: ClientState, actions: ShellActions, close: () -> Unit) {
+    if (actions.onInbox != null) DropdownMenuItem(text = { Text(tr("Inbox", "收件箱")) },
+        leadingIcon = { Icon(TfIcons.Inbox, null, Modifier.size(20.dp)) },
+        trailingIcon = if (actions.inboxNeedsYou > 0) ({ Text(actions.inboxNeedsYou.toString(), style = TrefoilType.meta, color = Tf.colors.amber) }) else null,
+        onClick = { close(); actions.onInbox.invoke() })
     if (actions.onScreens != null) DropdownMenuItem(text = { Text(tr("Screen sessions", "屏幕会话")) }, enabled = !state.busy,
         leadingIcon = { Icon(TfIcons.Screens, null, Modifier.size(20.dp)) }, onClick = { close(); actions.onScreens.invoke() })
     if (actions.onDevServers != null) DropdownMenuItem(text = { Text(tr("Dev servers", "开发服务")) }, enabled = !state.busy,

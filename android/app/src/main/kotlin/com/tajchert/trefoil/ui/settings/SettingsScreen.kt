@@ -89,6 +89,7 @@ import com.tajchert.trefoil.core.model.ProviderInstance
 import com.tajchert.trefoil.core.model.RouteKind
 import com.tajchert.trefoil.core.model.RuntimeMode
 import com.tajchert.trefoil.ui.ProviderMark
+import com.tajchert.trefoil.ui.PromptTemplatesSettingsContent
 import com.tajchert.trefoil.ui.SectionLabel
 import com.tajchert.trefoil.ui.StatusDot
 import com.tajchert.trefoil.ui.Tf
@@ -136,6 +137,7 @@ data class SettingsActions(
 private enum class SettingsSection {
     General,
     Appearance,
+    Templates,
     Providers,
     Server,
     About,
@@ -145,6 +147,7 @@ private enum class SettingsSection {
 private fun SettingsSection.title(): String = when (this) {
     SettingsSection.General -> tr("General", "通用")
     SettingsSection.Appearance -> tr("Appearance", "外观与排版")
+    SettingsSection.Templates -> tr("Quick templates", "快捷模板")
     SettingsSection.Providers -> tr("Providers & models", "供应商与模型")
     SettingsSection.Server -> tr("Threads & server", "对话与服务端")
     SettingsSection.About -> tr("Maintenance & about", "维护与关于")
@@ -154,6 +157,7 @@ private fun SettingsSection.title(): String = when (this) {
 private fun SettingsSection.subtitle(): String = when (this) {
     SettingsSection.General -> tr("Language, timestamps, notifications & diff defaults", "语言、时间格式、通知与变更默认项")
     SettingsSection.Appearance -> tr("Theme, fonts, scale, reading width & side threads", "主题、字体、缩放、阅读宽度与子线程")
+    SettingsSection.Templates -> tr("Composer chips, / template commands & variables", "输入框胶囊、/ 模板命令与动态变量")
     SettingsSection.Providers -> tr("Runtime status, upgrades, aliases & model visibility", "运行状态、升级、别名与模型显示")
     SettingsSection.Server -> tr("Default runtime mode, suggestions & server policies", "默认权限、提示词建议与服务端策略")
     SettingsSection.About -> tr("Storage cleanup, connection diagnostics & version", "存储清理、连接诊断与版本信息")
@@ -162,6 +166,7 @@ private fun SettingsSection.subtitle(): String = when (this) {
 private fun SettingsSection.icon(): ImageVector = when (this) {
     SettingsSection.General -> Icons.Default.Tune
     SettingsSection.Appearance -> Icons.Default.Palette
+    SettingsSection.Templates -> TfIcons.Bolt
     SettingsSection.Providers -> TfIcons.Sparkle
     SettingsSection.Server -> TfIcons.Server
     SettingsSection.About -> Icons.Default.Info
@@ -185,6 +190,11 @@ private fun SettingsSection.matches(query: String, state: ClientState): Boolean 
             "font", "字体", "inter", "serif", "monospace", "jetbrains",
             "scale", "字号", "缩放", "chat width", "阅读宽度",
             "side thread", "子线程", "分屏",
+        )
+        SettingsSection.Templates -> listOf(
+            title(), subtitle(),
+            "template", "prompt", "quick", "chip", "slash",
+            "模板", "快捷", "提示词", "胶囊", "斜杠",
         )
         SettingsSection.Providers -> listOf(
             title(), subtitle(),
@@ -598,6 +608,7 @@ private fun SettingsDetailPane(
                 when (section) {
                     SettingsSection.General -> GeneralSettingsSection(appearance, actions, onRequestReset)
                     SettingsSection.Appearance -> AppearanceSettingsSection(appearance, actions)
+                    SettingsSection.Templates -> PromptTemplatesSettingsContent()
                     SettingsSection.Providers -> ProvidersSettingsSection(state, actions, searchQuery)
                     SettingsSection.Server -> ServerSettingsSection(state, actions)
                     SettingsSection.About -> AboutSettingsSection(state, actions)

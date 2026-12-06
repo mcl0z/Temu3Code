@@ -20,7 +20,7 @@ import androidx.compose.ui.Alignment
 import kotlin.math.roundToInt
 
 /** Destinations hosted outside the thread list and conversation. */
-internal enum class SecondaryRoute { Usage, Machines, DevServers, Issues, Screens, Settings }
+internal enum class SecondaryRoute { Inbox, Usage, Machines, DevServers, Issues, Screens, Settings }
 
 /** Top-level shell layout states switched inside [TrefoilApp]'s main content area. */
 internal sealed interface ShellRoute {
@@ -81,6 +81,28 @@ internal fun threadTransitionMotion(
     }
 }
 
+internal fun isSecondaryHosted(
+    showInbox: Boolean,
+    showUsage: Boolean,
+    machines: Boolean,
+    browserHosted: Boolean,
+    showPorts: Boolean,
+    portsAvailable: Boolean,
+    showScreens: Boolean,
+    showIssues: Boolean,
+): Boolean = showInbox || showUsage || machines || browserHosted || (showPorts && portsAvailable) || showScreens || showIssues
+
+internal fun isFullscreenScreenViewer(
+    showScreens: Boolean,
+    screenFullscreen: Boolean,
+    showInbox: Boolean,
+    showUsage: Boolean,
+    machines: Boolean,
+    browserHosted: Boolean,
+    showPorts: Boolean,
+    portsAvailable: Boolean,
+): Boolean = showScreens && screenFullscreen && !showInbox && !showUsage && !machines && !browserHosted && !(showPorts && portsAvailable)
+
 /** Resolves which secondary destination is active, matching the priority order in [TrefoilApp]. */
 internal fun resolveSecondaryRoute(
     showUsage: Boolean,
@@ -89,8 +111,10 @@ internal fun resolveSecondaryRoute(
     showIssues: Boolean,
     showScreens: Boolean,
     showSettings: Boolean = false,
+    showInbox: Boolean = false,
 ): SecondaryRoute? = when {
     showSettings -> SecondaryRoute.Settings
+    showInbox -> SecondaryRoute.Inbox
     showUsage -> SecondaryRoute.Usage
     machines -> SecondaryRoute.Machines
     showDevServers -> SecondaryRoute.DevServers

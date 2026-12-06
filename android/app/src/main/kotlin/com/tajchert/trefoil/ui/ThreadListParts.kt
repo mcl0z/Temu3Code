@@ -112,6 +112,7 @@ internal fun ThreadListHeader(
             else -> Row(Modifier.fillMaxWidth().height(minHeight).padding(start = 14.dp, end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 Box(Modifier.weight(1f)) { MachinePill(state, onClick = { shell?.onMachines?.invoke() }) }
+                shell?.onInbox?.let { openInbox -> InboxHeaderButton(shell.inboxNeedsYou, openInbox) }
                 shell?.onUsage?.let { openUsage -> LimitChip(remember(state.providers) { tightestLimitPercent(state.providers) }, limitNumber, openUsage) }
                 TfIconButton(TfIcons.Search, tr("Search", "搜索"), onSearch, iconSize = 22.dp, tint = c.text, tooltip = tooltipWithShortcut(tr("Search threads", "搜索对话"), ShortcutId.SearchThreads))
                 if (shell != null) ShellMenuButton(state, shell, c.text)
@@ -129,6 +130,25 @@ private fun limitChipTooltip(percent: Int?) =
     if (percent == null) l10n("Limits & usage", "额度与用量") else l10n("Limits & usage · $percent% left", "额度与用量 · 剩余 $percent%")
 
 /** Current machine: status dot + environment name + chevron. Opens Machines. */
+@Composable
+private fun InboxHeaderButton(needsYou: Int, onClick: () -> Unit) {
+    val c = Tf.colors
+    val label = if (needsYou > 0) tr("Inbox, $needsYou need you", "收件箱，$needsYou 个需要处理") else tr("Inbox", "收件箱")
+    TfTooltip(tr("Inbox", "收件箱")) {
+        IconButton(onClick = onClick, modifier = Modifier.size(44.dp)) {
+            BadgedBox(badge = {
+                if (needsYou > 0) {
+                    Badge(containerColor = c.amber, contentColor = c.onAccent) {
+                        Text(if (needsYou > 99) "99+" else needsYou.toString(), fontSize = 10.sp, maxLines = 1)
+                    }
+                }
+            }) {
+                Icon(TfIcons.Inbox, label, Modifier.size(21.dp), tint = c.text)
+            }
+        }
+    }
+}
+
 @Composable
 internal fun MachinePill(state: ClientState, onClick: () -> Unit, showRoute: Boolean = true) {
     val c = Tf.colors
