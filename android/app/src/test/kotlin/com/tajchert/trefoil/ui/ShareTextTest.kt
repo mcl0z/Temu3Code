@@ -31,12 +31,13 @@ class ShareTextTest {
     private fun reply(text: String) = ConversationMessage(id = "m", role = "assistant", text = text, ordinal = 1)
 
     @Test fun chooserCarriesThePlainTextOfTheReply() {
-        val chooser = shareTextIntent("Hello **there**")
+        val chooser = shareTextIntent("Hello **there**", subject = "Build summary")
         assertEquals(Intent.ACTION_CHOOSER, chooser.action)
         val send = chooser.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)!!
         assertEquals(Intent.ACTION_SEND, send.action)
         assertEquals("text/plain", send.type)
         assertEquals("Hello **there**", send.getStringExtra(Intent.EXTRA_TEXT))
+        assertEquals("Build summary", send.getStringExtra(Intent.EXTRA_SUBJECT))
     }
 
     @Test fun veryLongRepliesAreCappedBelowTheBinderLimit() {

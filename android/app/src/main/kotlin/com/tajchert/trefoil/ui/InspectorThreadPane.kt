@@ -100,6 +100,8 @@ internal fun inspectorConversationState(state: ClientState, inspector: Inspector
 internal fun InspectorThreadPane(
     state: ClientState, threadId: String, kind: SideThreadKind, onRetry: () -> Unit, onMaximize: () -> Unit, onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    onLoadActivity: (String) -> Unit = {},
+    onOpenThread: ((String) -> Unit)? = null,
 ) {
     val inspector = state.inspector?.takeIf { it.threadId == threadId }
     val subject = if (kind == SideThreadKind.SideChat) tr("side chat", "旁支对话") else tr("subagent", "子代理")
@@ -107,7 +109,15 @@ internal fun InspectorThreadPane(
         InspectorPaneMode.Rows -> Column(modifier.fillMaxSize().testTag("inspector-pane")) {
             if (inspector?.error == InspectorError.RefreshFailed) InspectorRefreshBanner(onRetry)
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                Conversation(inspectorConversationState(state, inspector, threadId), send = {}, interrupt = {}, respond = { _, _, _ -> }, readOnlyNotice = inspectorNotice(kind))
+                Conversation(
+                    inspectorConversationState(state, inspector, threadId),
+                    send = {},
+                    interrupt = {},
+                    respond = { _, _, _ -> },
+                    onLoadActivity = onLoadActivity,
+                    onOpenThread = onOpenThread,
+                    readOnlyNotice = inspectorNotice(kind),
+                )
             }
         }
         InspectorPaneMode.Loading -> InspectorStatus("inspector-loading", modifier) {

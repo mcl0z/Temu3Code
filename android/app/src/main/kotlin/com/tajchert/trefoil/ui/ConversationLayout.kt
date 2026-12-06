@@ -104,6 +104,8 @@ internal enum class ComposerEnterDecision {
     Ignore,
     /** Send like the primary button would. */
     Send,
+    /** Send like the primary button would, and once accepted jump to the next thread that needs you. */
+    SendAndMoveOn,
     /** Insert a line break at the selection. */
     Newline,
     /** Handled by doing nothing (Enter while sending is not possible), so no stray newline reaches the field. */
@@ -136,17 +138,20 @@ internal fun isHardwareKeyboardEvent(deviceId: Int, flags: Int): Boolean =
     deviceId != VIRTUAL_KEYBOARD_DEVICE_ID && (flags and SOFT_KEYBOARD_FLAG) == 0
 
 /**
- * Hardware keyboard Enter in the composer: Enter, Ctrl+Enter and Meta+Enter send; Shift+Enter and Alt+Enter insert a newline. The
- * on-screen keyboard keeps its newline, and nothing is decided while an IME composition is in progress. Ctrl/Meta win over Shift/Alt.
+ * Hardware keyboard Enter in the composer: plain Enter sends; Ctrl+Enter / Meta+Enter (without Shift or Alt) sends and moves on
+ * to the next thread needing attention; Ctrl+Shift+Enter sends with the alternate follow-up mode; Shift+Enter and Alt+Enter insert
+ * a newline. The on-screen keyboard keeps its newline, and nothing is decided while an IME composition is in progress.
  * [canSend] is whether the primary button would send right now (not Stop, not disabled): without it a send key is swallowed, never
  * turned into a newline, so a second Enter during a send in flight cannot edit the text that is about to be cleared.
  */
 internal fun composerEnterDecision(key: ComposerEnterKey, canSend: Boolean): ComposerEnterDecision {
     if (!key.isEnter || !key.hardware || key.composing) return ComposerEnterDecision.Ignore
-    val sends = key.ctrl || key.meta || !(key.shift || key.alt)
+    val sendAndMoveOn = (key.ctrl || key.meta) && !key.shift && !key.alt
+    val sends = sendAndMoveOn || key.ctrl || key.meta || !(key.shift || key.alt)
     return when {
         !sends -> ComposerEnterDecision.Newline
         !key.isDown || key.repeatCount > 0 || !canSend -> ComposerEnterDecision.Swallow
+        sendAndMoveOn -> ComposerEnterDecision.SendAndMoveOn
         else -> ComposerEnterDecision.Send
     }
 }

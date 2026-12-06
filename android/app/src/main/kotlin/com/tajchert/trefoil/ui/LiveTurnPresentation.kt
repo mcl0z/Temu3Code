@@ -5,8 +5,11 @@
  */
 package com.tajchert.trefoil.ui
 
+import com.tajchert.trefoil.core.model.ConversationMessage
 import com.tajchert.trefoil.core.model.Subagent
 import com.tajchert.trefoil.core.model.ToolActivity
+import com.tajchert.trefoil.core.model.isSubagentTerminalStatus
+import java.util.Locale
 
 /**
  * Where the rows of an active turn go. [headerIndex] is the entry index the "Working for" header is inserted before
@@ -20,7 +23,7 @@ internal fun liveTurnLayout(
     streaming: Boolean, hasRequests: Boolean, turnEnded: Boolean = false,
 ): LiveTurnLayout = LiveTurnLayout(
     activeTurnHeaderIndex(entries, activeRunId),
-    orphanSubagents(entries, roster, activeRunId != null),
+    orphanSubagents(entries, roster, activeRunId),
     thinkingRowLabel(entries, activeRunId, subagents, streaming, hasRequests, turnEnded),
 )
 
@@ -45,28 +48,78 @@ internal val ConversationEntry.Activities.isSubagentGroup: Boolean get() = activ
  * The live record a `subagent` item reports on (by `subagentId`), else a stand-in built from the item itself so the row
  * still renders before the roster catches up.
  */
-internal fun subagentForActivity(activity: ToolActivity, subagents: List<Subagent>): Subagent =
-    activity.subagentId?.let { id -> subagents.firstOrNull { it.id == id } } ?: Subagent(
-        id = activity.subagentId ?: activity.id, threadId = activity.sourceThreadId.orEmpty(), runId = activity.runId,
+internal fun subagentForActivity(activity: ToolActivity, subagents: List<Subagent>): Subagent {
+    activity.subagentId?.let { id -> subagents.firstOrNull { it.id == id } }?.let { return it }
+    val normalizedStatus = activity.status.lowercase(Locale.ROOT)
+    val terminal = isSubagentTerminalStatus(normalizedStatus) || normalizedStatus == "stopped"
+    val body = activity.output?.takeIf { it.isNotBlank() } ?: activity.failure?.takeIf { it.isNotBlank() }
+    return Subagent(
+        id = activity.subagentId ?: activity.id,
+        threadId = activity.sourceThreadId.orEmpty(),
+        runId = activity.runId,
+        driver = activity.subagentDriver.orEmpty(),
+        childThreadId = activity.subagentChildThreadId,
         title = activity.title.takeUnless { it.isBlank() || it.equals("subagent", ignoreCase = true) },
-        prompt = activity.input.orEmpty(), status = activity.status, progress = activity.output,
-        startedAt = activity.startedAt, completedAt = activity.completedAt,
+        prompt = activity.input.orEmpty(),
+        status = activity.status,
+        progress = if (terminal) null else body,
+        result = if (terminal) body else null,
+        startedAt = activity.startedAt,
+        completedAt = activity.completedAt,
+        updatedAt = activity.updatedAt,
     )
+}
 
 /** One row per agent, in item order; follow-up items for the same agent collapse onto its first row. */
 internal fun subagentsForGroup(activities: List<ToolActivity>, subagents: List<Subagent>): List<Subagent> =
     activities.map { subagentForActivity(it, subagents) }.distinctBy { it.id }
 
-/**
- * Roster agents the visible timeline does not show inline (no item yet, or only roster data), rendered as the same rows at
- * the end of the active turn. Without an active run only still-running agents stay.
- */
-internal fun orphanSubagents(entries: List<ConversationEntry>, roster: SubagentRoster?, turnActive: Boolean): List<Subagent> {
-    if (roster == null) return emptyList()
-    val inline = entries.filterIsInstance<ConversationEntry.Activities>().filter { it.isSubagentGroup }
-        .flatMap { group -> group.activities.map { it.subagentId ?: it.id } }.toSet()
-    return roster.subagents.filter { it.id !in inline && (turnActive || it.isActive) }
+private fun collectInlineSubagentIds(entries: List<ConversationEntry>, out: MutableSet<String>) {
+    for (entry in entries) {
+        when (entry) {
+            is ConversationEntry.Activities -> if (entry.isSubagentGroup) {
+                entry.activities.forEach { out += (it.subagentId ?: it.id) }
+            }
+            is ConversationEntry.Work -> collectInlineSubagentIds(entry.entries, out)
+            is ConversationEntry.Message, is ConversationEntry.HtmlRender -> Unit
+        }
+    }
 }
+
+/**
+ * Roster agents of the active turn that have no inline item anywhere in the timeline (including folded [ConversationEntry.Work] groups).
+ * Never drags agents from earlier turns or when [activeRunId] is null below newer replies, and stops appending once the
+ * active turn has already emitted an assistant reply after the turn header.
+ */
+internal fun orphanSubagents(
+    entries: List<ConversationEntry>,
+    roster: SubagentRoster?,
+    activeRunId: String?,
+): List<Subagent> {
+    if (roster == null || activeRunId == null) return emptyList()
+    val headerIndex = activeTurnHeaderIndex(entries, activeRunId) ?: return emptyList()
+    val shownAfter = entries.subList(headerIndex.coerceIn(0, entries.size), entries.size)
+    if (shownAfter.any { entry ->
+            entry is ConversationEntry.Message &&
+                entry.message.role == "assistant" &&
+                (entry.message.text.isNotBlank() || entry.message.attachments.isNotEmpty() || entry.message.streaming)
+        }
+    ) {
+        return emptyList()
+    }
+    val inline = HashSet<String>()
+    collectInlineSubagentIds(entries, inline)
+    return roster.subagents.filter { it.id !in inline && it.runId == activeRunId && it.isActive }
+}
+
+/**
+ * Provider-native subagent threads often stream tool activities without populating `activeRunId`:
+ * detect live work from running activities or streaming messages so their conversation chrome reflects liveness.
+ */
+internal fun hasActiveProviderSubagentWork(
+    activities: List<ToolActivity>,
+    messages: List<ConversationMessage>,
+): Boolean = activities.any { it.isRunning } || messages.any { it.streaming }
 
 /** T3 `waitingOnSubagentsLabel`. */
 internal fun waitingOnSubagentsLabel(count: Int): String = if (count == 1) {
@@ -129,8 +182,8 @@ internal data class SubagentTimelineRowUi(
     val id: String, val title: String, val detail: String?, val statusLabel: String, val elapsed: String?,
     val tone: SubagentTone, val driver: String, val openThreadId: String?, val runsOn: String?,
 ) {
-    /** The trailing status label; when there is no detail the status already fills the second line. */
-    val showStatus: Boolean get() = detail != null
+    /** The trailing status label; hidden when no detail exists (status fills line 2) or when completed with detail. */
+    val showStatus: Boolean get() = detail != null && tone != SubagentTone.Completed
     val failed: Boolean get() = tone == SubagentTone.Failed
     val accessibilityLabel: String get() = listOfNotNull(title, statusLabel, elapsed, detail).joinToString(l10n(", ", "，"))
 }

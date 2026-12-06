@@ -38,6 +38,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.tajchert.trefoil.core.model.RemoteFileReference
 import com.tajchert.trefoil.downloads.DownloadKey
 import com.tajchert.trefoil.downloads.DownloadStatus
+import com.tajchert.trefoil.downloads.InlineImageFetch
 import com.tajchert.trefoil.downloads.isInlineImage
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.focusRing
@@ -55,6 +56,7 @@ import kotlinx.coroutines.withContext
 private sealed interface ImageLoad {
     data object Loading : ImageLoad
     data object Failed : ImageLoad
+    data class TooLarge(val bytes: Long, val allowForce: Boolean) : ImageLoad
     data class Ready(val bitmap: ImageBitmap) : ImageLoad
 }
 
@@ -128,14 +130,50 @@ internal fun InlineOrCard(reference: RemoteFileReference, modifier: Modifier = M
     var load by remember(reference.identity, environment, thread) {
         mutableStateOf<ImageLoad>(loader.cached(reference, environment, thread)?.let { ImageLoad.Ready(it) } ?: ImageLoad.Loading)
     }
+    var allowOversized by remember(reference.identity, environment, thread) { mutableStateOf(false) }
+    var attempt by remember(reference.identity, environment, thread) { mutableIntStateOf(0) }
     // Fetches only while connected; leaving the thread disposes the effect, which cancels the transfer.
-    LaunchedEffect(reference.identity, environment, thread, ui.canDownload) {
+    LaunchedEffect(reference.identity, environment, thread, ui.canDownload, attempt, allowOversized) {
         if (load is ImageLoad.Ready || !ui.canDownload) return@LaunchedEffect
-        val bitmap = loader.load(reference, environment, thread)
-        load = if (bitmap != null) ImageLoad.Ready(bitmap) else ImageLoad.Failed
+        val currentLoad = load
+        if (currentLoad is ImageLoad.TooLarge && (!allowOversized || !currentLoad.allowForce)) return@LaunchedEffect
+        load = ImageLoad.Loading
+        load = when (val result = loader.loadResult(reference, environment, thread, allowOversized = allowOversized)) {
+            is InlineImageFetch.Ready -> ImageLoad.Ready(result.bitmap)
+            is InlineImageFetch.TooLarge -> ImageLoad.TooLarge(result.bytes, result.allowForce)
+            InlineImageFetch.Failed -> ImageLoad.Failed
+        }
     }
     when (val current = load) {
         ImageLoad.Failed -> DownloadFileCard(reference, modifier)
+        is ImageLoad.TooLarge -> Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            DownloadFileCard(reference, Modifier.fillMaxWidth())
+            if (current.allowForce && ui.canDownload) {
+                val c = Tf.colors
+                val buttonShape = RoundedCornerShape(10.dp)
+                Surface(
+                    onClick = {
+                        allowOversized = true
+                        load = ImageLoad.Loading
+                        attempt++
+                    },
+                    modifier = Modifier.focusRing(buttonShape).handPointer(),
+                    shape = buttonShape,
+                    color = c.s1,
+                    contentColor = c.accent,
+                    border = BorderStroke(1.dp, c.line),
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(TfIcons.Eye, null, Modifier.size(15.dp), tint = c.accent)
+                        Text(tr("Load preview anyway", "仍然加载预览"), style = TrefoilType.meta, color = c.accent, maxLines = 1)
+                    }
+                }
+            }
+        }
         ImageLoad.Loading -> InlineImageLoading(ui.canDownload, modifier)
         is ImageLoad.Ready -> LoadedImageContent(reference, current.bitmap, modifier)
     }
@@ -153,7 +191,7 @@ private fun RemoteUrlImage(url: String, alt: String, modifier: Modifier = Modifi
     }
     when (val current = load) {
         ImageLoad.Loading -> InlineImageLoading(canDownload = true, modifier = modifier)
-        ImageLoad.Failed -> RemoteImageFallback(url, alt, modifier)
+        ImageLoad.Failed, is ImageLoad.TooLarge -> RemoteImageFallback(url, alt, modifier)
         is ImageLoad.Ready -> RemoteLoadedImageContent(alt.ifBlank { url.substringAfterLast('/').ifBlank { tr("Image", "图片") } }, current.bitmap, modifier)
     }
 }

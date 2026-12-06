@@ -320,12 +320,33 @@ class TrefoilViewModel internal constructor(
         readHostKeys = { withContext(Dispatchers.IO) { vault.readHostKeys() } },
         openSshTunnel = ::openInboxSshEndpoint,
         onRefreshCurrent = { refresh() },
+        resolveRoutes = { usableRoutes(it.candidateRoutes(), cellularOnly) },
     )
     val inbox = inboxController.result
     val inboxRefreshing = inboxController.isRefreshingAny
+    private val _inboxOpening = MutableStateFlow<OpenThreadRequest?>(null)
+    val inboxOpening: StateFlow<OpenThreadRequest?> = _inboxOpening.asStateFlow()
+    private val _inboxOpenError = MutableStateFlow<String?>(null)
+    val inboxOpenError: StateFlow<String?> = _inboxOpenError.asStateFlow()
+    private val _hostResources = MutableStateFlow<HostResourcesSnapshot?>(null)
+    val hostResources: StateFlow<HostResourcesSnapshot?> = _hostResources.asStateFlow()
+    private var hostResourcesJob: Job? = null
     init {
         viewModelScope.launch { client.state.collect(inboxController::onClientState) }
         viewModelScope.launch { _environments.collect(inboxController::onEnvironmentsChanged) }
+        viewModelScope.launch {
+            client.state
+                .map { it.environment?.id to it.connection }
+                .distinctUntilChanged()
+                .collect { (envId, conn) ->
+                    if (envId != null && conn == ConnectionStatus.Connected) {
+                        refreshHostResources()
+                    } else {
+                        hostResourcesJob?.cancel()
+                        _hostResources.value = null
+                    }
+                }
+        }
     }
     private val _threadIcons = MutableStateFlow(loadThreadIcons())
     val threadIcons: StateFlow<Map<String, ThreadIconSpec>> = _threadIcons.asStateFlow()
@@ -378,8 +399,27 @@ class TrefoilViewModel internal constructor(
         prefs.edit().putBoolean(PROMPT_TEMPLATE_CHIPS_VISIBLE_KEY, visible).apply()
     }
 
+    fun dismissInboxOpenError() {
+        _inboxOpenError.value = null
+    }
+
     fun openInboxThread(environmentId: String, threadId: String) {
-        openThreadFromNotification(OpenThreadRequest(environmentId, threadId))
+        openThreadFromNotification(OpenThreadRequest(environmentId, threadId), trackInboxStatus = true)
+    }
+
+    fun refreshHostResources() {
+        val envId = state.value.environment?.id ?: run { _hostResources.value = null; return }
+        if (state.value.connection != ConnectionStatus.Connected) {
+            _hostResources.value = null
+            return
+        }
+        hostResourcesJob?.cancel()
+        hostResourcesJob = viewModelScope.launch {
+            val snap = client.getHostResources()
+            if (state.value.environment?.id == envId && state.value.connection == ConnectionStatus.Connected) {
+                _hostResources.value = snap
+            }
+        }
     }
 
     private suspend fun openInboxSshEndpoint(env: SavedEnvironment, keys: List<SshHostKey>): InboxSshEndpoint {
@@ -1328,6 +1368,41 @@ class TrefoilViewModel internal constructor(
             if (next.isEmpty()) map - key else map + (key to next)
         }
     }
+    internal fun replaceComposerAttachment(key: String, localId: String, newPath: String) {
+        viewModelScope.launch {
+            _attachmentError.value = null
+            val existing = _composerAttachments.value[key].orEmpty()
+            val target = existing.firstOrNull { it.localId == localId } ?: return@launch
+            val replaced = withContext(Dispatchers.IO) {
+                val file = File(newPath)
+                if (!file.isFile) {
+                    return@withContext Result.failure<PendingComposerAttachment>(
+                        IllegalStateException(l10n("Annotated image file not found.", "未找到标注后的图片文件。")),
+                    )
+                }
+                val stem = target.spec.name.substringBeforeLast('.', target.spec.name).ifBlank { "image" }
+                val newName = "$stem.png"
+                validateAttachmentUploadSpec(newName, "image/png", file.length()).map { spec ->
+                    PendingComposerAttachment(localId = localId, uriString = file.absolutePath, spec = spec)
+                }
+            }
+            replaced.onSuccess { updated ->
+                val candidateList = existing.map { if (it.localId == localId) updated else it }
+                val limitErr = validateOutgoingAttachments(candidateList.map { it.spec })
+                if (limitErr != null) {
+                    _attachmentError.value = limitErr
+                } else {
+                    _composerAttachments.update { map ->
+                        val cur = map[key].orEmpty()
+                        if (cur.none { it.localId == localId }) map
+                        else map + (key to cur.map { if (it.localId == localId) updated else it })
+                    }
+                }
+            }.onFailure { err ->
+                _attachmentError.value = err.message ?: l10n("Could not replace image.", "无法替换标注后的图片。")
+            }
+        }
+    }
     private fun clearComposerAttachments(key: String?) {
         if (key == null) return
         _composerAttachments.update { it - key }
@@ -1359,8 +1434,12 @@ class TrefoilViewModel internal constructor(
                 val result = client.uploadAttachment(
                     spec = item.spec,
                     openInput = {
-                        resolver.openInputStream(android.net.Uri.parse(item.uriString))
-                            ?: throw IllegalStateException(l10n("Could not open ${item.spec.name}.", "无法读取 ${item.spec.name}。"))
+                        if (item.uriString.startsWith("/")) {
+                            FileInputStream(File(item.uriString))
+                        } else {
+                            resolver.openInputStream(android.net.Uri.parse(item.uriString))
+                                ?: throw IllegalStateException(l10n("Could not open ${item.spec.name}.", "无法读取 ${item.spec.name}。"))
+                        }
                     },
                     environmentId = environmentId,
                     threadId = threadId,
@@ -1728,33 +1807,92 @@ class TrefoilViewModel internal constructor(
      * While held it takes precedence over resuming the previous machine ([resume]). Consumed once; dropped when the user picks
      * another machine or thread, starts a new thread, disconnects, forgets the machine, or the connection moves to another machine.
      */
-    fun openThreadFromNotification(request: OpenThreadRequest) {
+    fun openThreadFromNotification(request: OpenThreadRequest, trackInboxStatus: Boolean = false) {
         dropPendingOpen()
         pendingOpen = request
+        if (trackInboxStatus) {
+            _inboxOpening.value = request
+            _inboxOpenError.value = null
+        }
         pendingOpenJob = viewModelScope.launch {
             initialized.await()
             val machine = _environments.value.firstOrNull { it.id == request.environmentId }
-            if (machine == null) { if (pendingOpen === request) pendingOpen = null; return@launch }
+            if (machine == null) {
+                if (pendingOpen === request) pendingOpen = null
+                if (trackInboxStatus) {
+                    _inboxOpening.value = null
+                    _inboxOpenError.value = l10n("This machine is no longer saved.", "该机器已不存在。")
+                }
+                return@launch
+            }
             foregroundState.first { it }
             val current = state.value
-            if (current.environment?.id != machine.id || current.connection == ConnectionStatus.Disconnected || current.connection == ConnectionStatus.Error) chooseMachine(machine)
+            val needsSwitch = current.environment?.id != machine.id ||
+                current.connection == ConnectionStatus.Disconnected ||
+                current.connection == ConnectionStatus.Error
+            if (needsSwitch) chooseMachine(machine)
             var seen = state.value.environment?.id
-            client.state.map { Triple(it.environment?.id, shellFresh(it), it.threads.any { thread -> thread.id == request.threadId }) }
-                .distinctUntilChanged()
-                .first { (environmentId, fresh, listed) ->
-                    // The connection moved to a third machine (or the switch was replaced): the request no longer applies.
-                    if (environmentId != null && environmentId != seen && environmentId != request.environmentId) return@first true
-                    seen = environmentId
-                    if (environmentId != request.environmentId || !fresh) return@first false
-                    // The server's own list does not have it (deleted, archived away): nothing to open.
-                    if (!listed) return@first true
+            var sawWorking = !needsSwitch
+            var finished = false
+            combine(client.state, _working, _connectionAttempt, _sshLogin, _sshHostKey) { st, busy, attempt, login, hostKey ->
+                InboxSwitchSnapshot(
+                    envId = st.environment?.id,
+                    connection = st.connection,
+                    fresh = shellFresh(st),
+                    listed = st.threads.any { thread -> thread.id == request.threadId },
+                    working = busy,
+                    attemptPhase = attempt.phase,
+                    attemptMessage = attempt.message,
+                    awaitingSshPrompt = login != null || hostKey != null,
+                )
+            }.distinctUntilChanged().first { snap ->
+                if (snap.working) sawWorking = true
+                if (snap.awaitingSshPrompt) {
+                    if (trackInboxStatus && _inboxOpening.value == request) _inboxOpening.value = null
+                    return@first false
+                }
+                if (snap.envId != null && snap.envId != seen && snap.envId != request.environmentId) return@first true
+                seen = snap.envId
+                if (snap.envId == request.environmentId && snap.fresh) {
+                    if (!snap.listed) {
+                        if (trackInboxStatus) {
+                            _inboxOpenError.value = l10n(
+                                "This thread is no longer available on ${machine.name}.",
+                                "该对话在 ${machine.name} 上已不存在或已归档。",
+                            )
+                        }
+                        finished = true
+                        return@first true
+                    }
                     clearDraft()
                     val opened = try { client.selectThreadIn(request.environmentId, request.threadId) }
                         catch (e: CancellationException) { throw e } catch (_: Exception) { false }
-                    if (opened) _openedThread.value = request
-                    opened
+                    if (opened) {
+                        _openedThread.value = request
+                    } else if (trackInboxStatus) {
+                        _inboxOpenError.value = l10n("Could not open thread on ${machine.name}.", "无法在 ${machine.name} 上打开该对话。")
+                    }
+                    finished = true
+                    return@first true
                 }
+                val failed = !snap.working && (
+                    snap.attemptPhase == ConnectionPhase.Failed ||
+                        (sawWorking && (snap.connection == ConnectionStatus.Disconnected || snap.connection == ConnectionStatus.Error))
+                    )
+                if (failed) {
+                    if (trackInboxStatus) {
+                        _inboxOpenError.value = snap.attemptMessage.ifBlank {
+                            l10n("Could not connect to ${machine.name}.", "无法连接到 ${machine.name}。")
+                        }
+                    }
+                    finished = true
+                    return@first true
+                }
+                false
+            }
             if (pendingOpen === request) pendingOpen = null
+            if (trackInboxStatus && _inboxOpening.value == request) _inboxOpening.value = null
+            if (!finished && trackInboxStatus && _inboxOpening.value == request) _inboxOpening.value = null
         }
     }
 
@@ -1762,7 +1900,7 @@ class TrefoilViewModel internal constructor(
     fun consumeOpenedThread() { _openedThread.value = null }
 
     private fun dropPendingOpen() {
-        pendingOpenJob?.cancel(); pendingOpenJob = null; pendingOpen = null
+        pendingOpenJob?.cancel(); pendingOpenJob = null; pendingOpen = null; _inboxOpening.value = null
     }
 
     fun disconnect() {
@@ -1829,6 +1967,17 @@ class TrefoilViewModel internal constructor(
             if (current.allowInsecureHttp == allowed) return@withLock
             save { saved -> saved.map { if (it.id == environmentId) it.copy(allowInsecureHttp = allowed) else it } }
             selectedEnvironment?.takeIf { it.id == environmentId }?.let { selectedEnvironment = it.copy(allowInsecureHttp = allowed) }
+        }
+    }
+    fun renameEnvironment(environment: SavedEnvironment, newName: String) = action(l10n("Could not rename machine.", "无法重命名机器。")) {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty() || trimmed == environment.name) return@action
+        initialized.await()
+        vaultMutex.withLock {
+            if (_environments.value.none { it.id == environment.id }) return@withLock
+            save { saved -> saved.map { if (it.id == environment.id) it.copy(name = trimmed) else it } }
+            selectedEnvironment?.takeIf { it.id == environment.id }?.let { selectedEnvironment = it.copy(name = trimmed) }
+            client.updateEnvironmentName(environment.id, trimmed)
         }
     }
     fun forget(environment: SavedEnvironment) = action("Could not remove saved credentials.") {
@@ -2503,3 +2652,14 @@ internal inline fun <T> AtomicInteger.tracked(block: () -> T): T {
     incrementAndGet()
     try { return block() } finally { decrementAndGet() }
 }
+
+private data class InboxSwitchSnapshot(
+    val envId: String?,
+    val connection: ConnectionStatus,
+    val fresh: Boolean,
+    val listed: Boolean,
+    val working: Boolean,
+    val attemptPhase: ConnectionPhase,
+    val attemptMessage: String,
+    val awaitingSshPrompt: Boolean,
+)

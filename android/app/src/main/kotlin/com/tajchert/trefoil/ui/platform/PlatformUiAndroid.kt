@@ -2,8 +2,12 @@ package com.tajchert.trefoil.ui.platform
 
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Paint as AndroidPaint
+import android.graphics.Path as AndroidPath
 import android.net.Uri
 import android.os.SystemClock
 import android.provider.Settings
@@ -40,11 +44,16 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.tajchert.trefoil.R
+import com.tajchert.trefoil.ui.ImageAnnotationStroke
+import com.tajchert.trefoil.ui.ImageAnnotationTool
+import com.tajchert.trefoil.ui.computeArrowHeadPoints
 import com.tajchert.trefoil.ui.shareText
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.util.Calendar
 import java.util.Locale
+import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
@@ -106,6 +115,15 @@ internal fun rememberPlatformShareText(): (String) -> Boolean {
 }
 
 @Composable
+internal fun rememberPlatformSaveMarkdown(): ((text: String, suggestedTitle: String?) -> Boolean)? = null
+
+@Composable
+internal fun rememberPlatformShareTextWithTitle(): (text: String, suggestedTitle: String?) -> Boolean {
+    val context = LocalContext.current
+    return remember(context) { { text, suggestedTitle -> shareText(context, text, subject = suggestedTitle) } }
+}
+
+@Composable
 internal fun <T> StateFlow<T>.collectAsPlatformState(): State<T> = collectAsStateWithLifecycle()
 
 @Composable
@@ -146,30 +164,164 @@ internal fun platformDecodeImageBitmap(bytes: ByteArray, maxEdgePx: Int): ImageB
     return scaled.asImageBitmap()
 }
 
+@Volatile
+private var cachedAndroidAppContext: Context? = null
+
+private fun openAndroidImageStream(context: Context?, uriString: String): java.io.InputStream? =
+    if (uriString.startsWith("/")) {
+        File(uriString).takeIf { it.isFile }?.let(::FileInputStream)
+    } else if (uriString.startsWith("file://")) {
+        runCatching { File(java.net.URI(uriString)) }.getOrNull()?.takeIf { it.isFile }?.let(::FileInputStream)
+    } else {
+        context?.contentResolver?.openInputStream(Uri.parse(uriString))
+    }
+
+private fun decodeScaledAndroidBitmap(context: Context?, uriString: String, maxEdgePx: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    openAndroidImageStream(context, uriString)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxEdgePx) sample *= 2
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    val decoded = openAndroidImageStream(context, uriString)?.use { BitmapFactory.decodeStream(it, null, opts) } ?: return null
+    val edge = maxOf(decoded.width, decoded.height)
+    if (edge <= maxEdgePx) return decoded
+    val scale = maxEdgePx.toFloat() / edge.toFloat()
+    val targetW = (decoded.width * scale).toInt().coerceAtLeast(1)
+    val targetH = (decoded.height * scale).toInt().coerceAtLeast(1)
+    return Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also {
+        if (it !== decoded) decoded.recycle()
+    }
+}
+
 @Composable
 internal fun rememberPlatformLocalImageThumbnail(uriString: String, isImage: Boolean, maxEdgePx: Int = 96): ImageBitmap? {
     if (!isImage) return null
     val context = LocalContext.current
-    var bitmap by remember(uriString) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(uriString) {
+    cachedAndroidAppContext = context.applicationContext
+    var bitmap by remember(uriString, maxEdgePx) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(uriString, maxEdgePx) {
         bitmap = withContext(Dispatchers.IO) {
             runCatching {
-                val openStream: () -> java.io.InputStream? = if (uriString.startsWith("/")) {
-                    { File(uriString).takeIf { it.isFile }?.let(::FileInputStream) }
-                } else {
-                    { context.contentResolver.openInputStream(Uri.parse(uriString)) }
-                }
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                openStream()?.use { BitmapFactory.decodeStream(it, null, bounds) }
-                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
-                var sample = 1
-                while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxEdgePx) sample *= 2
-                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                openStream()?.use { BitmapFactory.decodeStream(it, null, opts) }?.asImageBitmap()
+                decodeScaledAndroidBitmap(context, uriString, maxEdgePx)?.asImageBitmap()
             }.getOrNull()
         }
     }
     return bitmap
+}
+
+@Composable
+internal fun rememberPlatformLocalImageBitmap(uriString: String, maxEdgePx: Int): ImageBitmap? {
+    val context = LocalContext.current
+    cachedAndroidAppContext = context.applicationContext
+    var bitmap by remember(uriString, maxEdgePx) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(uriString, maxEdgePx) {
+        bitmap = withContext(Dispatchers.IO) {
+            runCatching {
+                decodeScaledAndroidBitmap(context, uriString, maxEdgePx)?.asImageBitmap()
+            }.getOrNull()
+        }
+    }
+    return bitmap
+}
+
+internal suspend fun platformRenderAnnotatedImage(
+    sourceUri: String,
+    strokes: List<ImageAnnotationStroke>,
+): Result<String> = withContext(Dispatchers.IO) {
+    runCatching {
+        val context = cachedAndroidAppContext
+        val decoded = decodeScaledAndroidBitmap(context, sourceUri, maxEdgePx = 2048)
+            ?: error("Could not decode source image")
+        val mutable = if (decoded.isMutable && decoded.config == Bitmap.Config.ARGB_8888) {
+            decoded
+        } else {
+            val copy = decoded.copy(Bitmap.Config.ARGB_8888, true)
+                ?: error("Could not allocate editable bitmap")
+            decoded.recycle()
+            copy
+        }
+        try {
+            val width = mutable.width.toFloat()
+            val height = mutable.height.toFloat()
+            val minEdge = minOf(width, height)
+            val canvas = AndroidCanvas(mutable)
+            val strokePaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                style = AndroidPaint.Style.STROKE
+                strokeCap = AndroidPaint.Cap.ROUND
+                strokeJoin = AndroidPaint.Join.ROUND
+            }
+            val fillPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                style = AndroidPaint.Style.FILL
+            }
+            strokes.forEach { stroke ->
+                if (stroke.points.isEmpty()) return@forEach
+                val argb = stroke.colorArgb.toInt()
+                val strokeWidth = (stroke.widthFraction * minEdge).coerceAtLeast(2f)
+                strokePaint.color = argb
+                strokePaint.strokeWidth = strokeWidth
+                fillPaint.color = argb
+                when (stroke.tool) {
+                    ImageAnnotationTool.Brush -> {
+                        if (stroke.points.size == 1) {
+                            val p = stroke.points.first()
+                            canvas.drawCircle(p.x * width, p.y * height, strokeWidth / 2f, fillPaint)
+                        } else {
+                            val path = AndroidPath()
+                            val first = stroke.points.first()
+                            path.moveTo(first.x * width, first.y * height)
+                            for (i in 1 until stroke.points.size) {
+                                val p = stroke.points[i]
+                                path.lineTo(p.x * width, p.y * height)
+                            }
+                            canvas.drawPath(path, strokePaint)
+                        }
+                    }
+                    ImageAnnotationTool.Arrow -> {
+                        if (stroke.points.size < 2) return@forEach
+                        val start = stroke.points.first()
+                        val end = stroke.points.last()
+                        val sx = start.x * width
+                        val sy = start.y * height
+                        val ex = end.x * width
+                        val ey = end.y * height
+                        val head = computeArrowHeadPoints(sx, sy, ex, ey, strokeWidth) ?: return@forEach
+                        canvas.drawLine(sx, sy, head.shaftEndX, head.shaftEndY, strokePaint)
+                        val tri = AndroidPath().apply {
+                            moveTo(ex, ey)
+                            lineTo(head.leftX, head.leftY)
+                            lineTo(head.rightX, head.rightY)
+                            close()
+                        }
+                        canvas.drawPath(tri, fillPaint)
+                    }
+                    ImageAnnotationTool.Rect -> {
+                        if (stroke.points.size < 2) return@forEach
+                        val a = stroke.points.first()
+                        val b = stroke.points.last()
+                        val left = minOf(a.x, b.x) * width
+                        val top = minOf(a.y, b.y) * height
+                        val right = maxOf(a.x, b.x) * width
+                        val bottom = maxOf(a.y, b.y) * height
+                        if (right - left >= 1f || bottom - top >= 1f) {
+                            canvas.drawRect(left, top, right, bottom, strokePaint)
+                        }
+                    }
+                }
+            }
+            val baseCacheDir = context?.cacheDir ?: File(System.getProperty("java.io.tmpdir").orEmpty())
+            val outDir = File(baseCacheDir, "annotated_attachments").apply { mkdirs() }
+            val outFile = File(outDir, "${UUID.randomUUID()}.png")
+            FileOutputStream(outFile).use { fos ->
+                if (!mutable.compress(Bitmap.CompressFormat.PNG, 100, fos)) {
+                    error("Failed to encode PNG")
+                }
+            }
+            outFile.absolutePath
+        } finally {
+            mutable.recycle()
+        }
+    }
 }
 
 @Composable

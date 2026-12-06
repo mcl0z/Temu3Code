@@ -90,10 +90,10 @@ class ConversationLayoutTest {
     ) = ComposerEnterKey(enter, down, repeat, shift, alt, ctrl, meta, hardware, composing)
 
     @Test
-    fun plainEnterSendsAndCtrlOrMetaEnterSendToo() {
+    fun plainEnterSendsAndCtrlOrMetaEnterSendAndMoveOn() {
         assertEquals(ComposerEnterDecision.Send, composerEnterDecision(key(), canSend = true))
-        assertEquals(ComposerEnterDecision.Send, composerEnterDecision(key(ctrl = true), canSend = true))
-        assertEquals(ComposerEnterDecision.Send, composerEnterDecision(key(meta = true), canSend = true))
+        assertEquals(ComposerEnterDecision.SendAndMoveOn, composerEnterDecision(key(ctrl = true), canSend = true))
+        assertEquals(ComposerEnterDecision.SendAndMoveOn, composerEnterDecision(key(meta = true), canSend = true))
         assertEquals(ComposerEnterDecision.Send, composerEnterDecision(key(ctrl = true, shift = true), canSend = true))
         assertEquals(ComposerEnterDecision.Send, composerEnterDecision(key(meta = true, alt = true), canSend = true))
     }

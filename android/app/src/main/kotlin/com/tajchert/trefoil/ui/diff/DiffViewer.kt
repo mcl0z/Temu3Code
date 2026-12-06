@@ -30,6 +30,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -101,8 +102,18 @@ private val GutterStyle get() = TrefoilType.mono.copy(fontWeight = FontWeight.No
 class DiffCollapseState internal constructor(private val defaults: Map<Int, Boolean>) {
     private val overrides = mutableStateMapOf<Int, Boolean>()
 
+    internal var collapseVersion: Int = 0
+        private set
+    internal var activeSideBySideRows: SideBySideDiffRows? = null
+    internal var activeSideBySideMode: Boolean = false
+    internal var activeSideBySideCollapseVersion: Int = -1
+
     fun isCollapsed(fileIndex: Int): Boolean = overrides[fileIndex] ?: defaults[fileIndex] ?: false
-    fun setCollapsed(fileIndex: Int, collapsed: Boolean) { overrides[fileIndex] = collapsed }
+    fun setCollapsed(fileIndex: Int, collapsed: Boolean) {
+        val prev = isCollapsed(fileIndex)
+        overrides[fileIndex] = collapsed
+        if (prev != collapsed) collapseVersion++
+    }
     fun toggle(fileIndex: Int) = setCollapsed(fileIndex, !isCollapsed(fileIndex))
 }
 
@@ -117,7 +128,18 @@ fun rememberDiffCollapseState(document: DiffDocument): DiffCollapseState =
  * `collapsedByDefault` is assumed. Does nothing for an unknown file.
  */
 suspend fun LazyListState.scrollToFile(document: DiffDocument, fileIndex: Int, collapseState: DiffCollapseState? = null) {
-    val index = diffItemIndexOfFile(document, fileIndex, collapseState?.let { it::isCollapsed }) ?: return
+    val index = when {
+        collapseState == null -> diffItemIndexOfFile(document, fileIndex)
+        collapseState.activeSideBySideMode -> {
+            val cached = collapseState.activeSideBySideRows?.takeIf {
+                it.document === document &&
+                    collapseState.activeSideBySideCollapseVersion == collapseState.collapseVersion
+            }
+            val sideRows = cached ?: buildSideBySideDiffRows(document, collapseState::isCollapsed)
+            diffItemIndexOfFile(document, fileIndex, sideRows)
+        }
+        else -> diffItemIndexOfFile(document, fileIndex, collapseState::isCollapsed)
+    } ?: return
     scrollToItem(index)
 }
 
@@ -196,18 +218,22 @@ fun DiffViewer(
     var viewportPx by remember { mutableIntStateOf(0) }
     var preferredMode by rememberSaveable { mutableStateOf(DiffViewMode.Unified) }
     var sideBySideRows by remember(document) { mutableStateOf<SideBySideDiffRows?>(null) }
+    var sideBySideCollapseVersion by remember(document) { mutableIntStateOf(-1) }
 
     // Code is left-to-right whatever the UI language; this also keeps the shared offset's sign simple.
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         BoxWithConstraints(modifier.background(c.bg)) {
             val canSideBySide = maxWidth >= DIFF_SIDE_BY_SIDE_MIN_WIDTH_DP.dp
             val effectiveMode = if (canSideBySide) preferredMode else DiffViewMode.Unified
+            val currentCollapseVersion = collapseState.collapseVersion
 
-            LaunchedEffect(document, visible, effectiveMode) {
+            LaunchedEffect(document, visible, effectiveMode, currentCollapseVersion) {
                 if (effectiveMode == DiffViewMode.SideBySide) {
-                    sideBySideRows = withContext(Dispatchers.Default) {
+                    val built = withContext(Dispatchers.Default) {
                         buildSideBySideDiffRows(document, visible)
                     }
+                    sideBySideRows = built
+                    sideBySideCollapseVersion = currentCollapseVersion
                 }
             }
 
@@ -247,6 +273,18 @@ fun DiffViewer(
                 }
 
                 val activeSideRows = if (effectiveMode == DiffViewMode.SideBySide) sideBySideRows else null
+                val renderedSideBySide = activeSideRows != null
+                SideEffect {
+                    if (renderedSideBySide) {
+                        collapseState.activeSideBySideRows = activeSideRows
+                        collapseState.activeSideBySideMode = true
+                        collapseState.activeSideBySideCollapseVersion = sideBySideCollapseVersion
+                    } else {
+                        collapseState.activeSideBySideRows = null
+                        collapseState.activeSideBySideMode = false
+                        collapseState.activeSideBySideCollapseVersion = -1
+                    }
+                }
                 LazyColumn(
                     state = state,
                     modifier = Modifier.weight(1f).fillMaxWidth().onSizeChanged { viewportPx = it.width }

@@ -16,6 +16,10 @@ data class InboxUi(
     val onRefreshAll: () -> Unit = {},
     val onRefreshMachine: (environmentId: String) -> Unit = {},
     val onOpenEntry: (environmentId: String, threadId: String) -> Unit = { _, _ -> },
+    val openingEnvironmentId: String? = null,
+    val openingThreadId: String? = null,
+    val openError: String? = null,
+    val onDismissOpenError: () -> Unit = {},
 )
 
 val LocalInboxUi = staticCompositionLocalOf { InboxUi() }

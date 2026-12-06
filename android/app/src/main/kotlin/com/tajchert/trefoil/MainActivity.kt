@@ -275,6 +275,7 @@ class MainActivity : ComponentActivity() {
                     onAddUris = model::addComposerAttachments,
                     onRemove = model::removeComposerAttachment,
                     onClearError = model::clearAttachmentError,
+                    onReplace = model::replaceComposerAttachment,
                 )
             }
             val dismissedSuggestions by model.dismissedPromptSuggestions.collectAsStateWithLifecycle()
@@ -338,7 +339,17 @@ class MainActivity : ComponentActivity() {
             }
             val inboxAggregation by model.inbox.collectAsStateWithLifecycle()
             val inboxRefreshing by model.inboxRefreshing.collectAsStateWithLifecycle()
-            val inboxUi = remember(inboxAggregation, inboxRefreshing, model) {
+            val inboxOpening by model.inboxOpening.collectAsStateWithLifecycle()
+            val inboxOpenError by model.inboxOpenError.collectAsStateWithLifecycle()
+            val hostResources by model.hostResources.collectAsStateWithLifecycle()
+            val machineExtrasUi = remember(hostResources, model) {
+                com.tajchert.trefoil.ui.MachineExtrasUi(
+                    onRename = model::renameEnvironment,
+                    hostResources = hostResources,
+                    onRefreshHostResources = model::refreshHostResources,
+                )
+            }
+            val inboxUi = remember(inboxAggregation, inboxRefreshing, inboxOpening, inboxOpenError, model) {
                 InboxUi(
                     aggregation = inboxAggregation,
                     isRefreshing = inboxRefreshing,
@@ -346,6 +357,10 @@ class MainActivity : ComponentActivity() {
                     onRefreshAll = model.inboxController::refreshAll,
                     onRefreshMachine = model.inboxController::refreshMachine,
                     onOpenEntry = model::openInboxThread,
+                    openingEnvironmentId = inboxOpening?.environmentId,
+                    openingThreadId = inboxOpening?.threadId,
+                    openError = inboxOpenError,
+                    onDismissOpenError = model::dismissInboxOpenError,
                 )
             }
             val threadIcons by model.threadIcons.collectAsStateWithLifecycle()
@@ -381,7 +396,7 @@ class MainActivity : ComponentActivity() {
                     onRunStorageCleanup = model::runStorageCleanup,
                     providerActionBusy = providerActionBusy,
                     settingsNotice = settingsNotice,
-                    appVersionLabel = "v0.29.1",
+                    appVersionLabel = "v0.30.0",
                 )
             }
             ProvideWindowFold {
@@ -391,6 +406,7 @@ class MainActivity : ComponentActivity() {
                     LocalThreadIcons provides threadIconStore,
                     LocalPromptTemplates provides promptTemplatesUi,
                     LocalInboxUi provides inboxUi,
+                    com.tajchert.trefoil.ui.LocalMachineExtras provides machineExtrasUi,
                 ) { TrefoilApp(
                 onThreadShown = model::setThreadShown,
                 onHtmlPreviewTheme = model::setHtmlPreviewTheme,

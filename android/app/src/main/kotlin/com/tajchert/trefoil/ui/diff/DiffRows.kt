@@ -91,6 +91,20 @@ internal fun diffItemIndexOfFile(
     return if (at < 0) null else at + diffBannerCount(document)
 }
 
+/**
+ * Index of file [fileIndex]'s header in the side-by-side viewer's LazyColumn (banner included),
+ * or null when the file is unknown or absent from [sideBySideRows].
+ */
+internal fun diffItemIndexOfFile(
+    document: DiffDocument,
+    fileIndex: Int,
+    sideBySideRows: SideBySideDiffRows,
+): Int? {
+    val file = document.fileByIndex(fileIndex) ?: return null
+    val at = sideBySideRows.indexOfRow(file.firstRowIndex)
+    return if (at < 0) null else at + diffBannerCount(document)
+}
+
 /** Sizes the viewer needs for its gutters and its horizontal scroll range; one pass over the lines. */
 internal class DiffMetrics(val numberDigits: Int, val maxChars: Int) {
     companion object {

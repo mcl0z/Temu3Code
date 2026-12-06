@@ -414,4 +414,34 @@ class ConversationTimelineTest {
         assertEquals("Previewing HTML", activityHeadline(tool("html_preview", "in_progress")))
         assertEquals("other_tool", activityHeadline(tool("other_tool")))
     }
+
+    @Test fun foldExemptsSubagentGroupBackedByActiveEffectiveSubagent() {
+        val entries = conversationTimeline(
+            listOf(
+                ConversationMessage("u", "user", "Delegate", runId = "r", ordinal = 0),
+                ConversationMessage("a", "assistant", "Started worker", runId = "r", ordinal = 3),
+            ),
+            listOf(
+                ToolActivity("read", "Read", kind = "file_read", status = "completed", runId = "r", ordinal = 1),
+                ToolActivity("sub", "Worker", kind = "subagent", status = "completed", runId = "r", ordinal = 2, subagentId = "s1"),
+            ),
+        )
+        val run = listOf(ConversationRun("r", "completed", startedAt = "2026-01-01T12:00:00Z", completedAt = "2026-01-01T12:00:10Z"))
+        val activeAgent = listOf(Subagent(id = "s1", threadId = "t", runId = "r", status = "running", title = "Worker"))
+        val folded = foldConversationTimeline(entries, runs = run, subagents = activeAgent)
+        assertEquals(listOf("message:u", "run:r", "activity:sub", "message:a"), folded.map { it.key })
+    }
+
+    @Test fun failedDelegationToolCallIsNotSuppressedWhenSubagentExistsInSameRun() {
+        val entries = conversationTimeline(
+            emptyList(),
+            listOf(
+                ToolActivity("ok-sub", "Worker", kind = "subagent", status = "running", runId = "r", ordinal = 0, subagentId = "s1"),
+                ToolActivity("ok-wrap", "invoke_subagent", kind = "dynamic_tool", status = "completed", runId = "r", ordinal = 1),
+                ToolActivity("fail-wrap", "delegate_task", kind = "dynamic_tool", status = "failed", failure = "Permission denied", runId = "r", ordinal = 2),
+            ),
+        )
+        val ids = entries.filterIsInstance<ConversationEntry.Activities>().flatMap { it.activities }.map { it.id }
+        assertEquals(listOf("ok-sub", "fail-wrap"), ids)
+    }
 }

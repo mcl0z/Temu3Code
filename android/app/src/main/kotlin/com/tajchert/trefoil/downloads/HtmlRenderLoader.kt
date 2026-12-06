@@ -26,7 +26,10 @@ sealed interface HtmlRenderFetch {
     }
     /** Not connected, or the environment/thread is no longer the selected one; nothing was cached. */
     data object NotCurrent : HtmlRenderFetch
+    /** Exceeded the default preview limit, but can be explicitly force-loaded up to [HtmlRenderLoader.MAX_OVERSIZED_HTML_BYTES]. */
     data object TooLarge : HtmlRenderFetch
+    /** Exceeded the absolute force-load cap ([HtmlRenderLoader.MAX_OVERSIZED_HTML_BYTES]) and cannot be previewed. */
+    data object TooLargeUnforceable : HtmlRenderFetch
     data object Failed : HtmlRenderFetch
 }
 
@@ -42,9 +45,14 @@ class HtmlRenderLoader internal constructor(
     private val cacheBytes: Int,
     private val subresources: HtmlRenderSubresourceFetcher?,
     private val decodeDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val maxOversizedBytes: Long = MAX_OVERSIZED_HTML_BYTES,
 ) {
-    constructor(client: TrefoilClient, maxSourceBytes: Long = MAX_SOURCE_BYTES, cacheBytes: Int = CACHE_BYTES) :
-        this(client, maxSourceBytes, cacheBytes, null)
+    constructor(
+        client: TrefoilClient,
+        maxSourceBytes: Long = MAX_SOURCE_BYTES,
+        cacheBytes: Int = CACHE_BYTES,
+        maxOversizedBytes: Long = MAX_OVERSIZED_HTML_BYTES,
+    ) : this(client, maxSourceBytes, cacheBytes, null, Dispatchers.Default, maxOversizedBytes)
 
     private data class Key(val environmentId: String, val threadId: String, val referenceId: String)
     /** [bytes] is the in-memory size of the decoded string (UTF-16), not the download size. */
@@ -103,15 +111,27 @@ class HtmlRenderLoader internal constructor(
         cache.evictEnvironment(environmentId)
     }
 
-    suspend fun load(reference: HtmlRenderReference, environmentId: String, threadId: String): HtmlRenderFetch {
+    suspend fun load(
+        reference: HtmlRenderReference,
+        environmentId: String,
+        threadId: String,
+        allowOversized: Boolean = false,
+    ): HtmlRenderFetch {
         cached(reference, environmentId, threadId)?.let { return HtmlRenderFetch.Ready(it) }
         if (!isCurrent(environmentId, threadId)) return HtmlRenderFetch.NotCurrent
-        val sink = LimitedSink(maxSourceBytes) { isCurrent(environmentId, threadId) }
+        val effectiveOversizedCap = maxOversizedBytes.coerceAtLeast(maxSourceBytes)
+        val knownSize = reference.file.sizeBytes
+        if (knownSize != null) {
+            if (knownSize > effectiveOversizedCap) return HtmlRenderFetch.TooLargeUnforceable
+            if (!allowOversized && knownSize > maxSourceBytes) return HtmlRenderFetch.TooLarge
+        }
+        val limit = if (allowOversized) effectiveOversizedCap else maxSourceBytes
+        val sink = LimitedSink(limit) { isCurrent(environmentId, threadId) }
         try {
             client.downloadFile(reference.file, sink, environmentId, threadId)
             currentCoroutineContext().ensureActive()
             if (!isCurrent(environmentId, threadId)) return HtmlRenderFetch.NotCurrent
-            // Copying up to 10 MiB and decoding it must not run on the main thread this is usually collected on.
+            // Copying up to 10-50 MiB and decoding it must not run on the main thread this is usually collected on.
             val html = withContext(decodeDispatcher) { sink.bytes().toString(Charsets.UTF_8) }
             if (!isCurrent(environmentId, threadId)) return HtmlRenderFetch.NotCurrent
             val cost = html.length.toLong() * 2
@@ -123,7 +143,7 @@ class HtmlRenderLoader internal constructor(
             throw cancelled
         } catch (_: Exception) {
             return when {
-                sink.overflowed -> HtmlRenderFetch.TooLarge
+                sink.overflowed -> if (allowOversized) HtmlRenderFetch.TooLargeUnforceable else HtmlRenderFetch.TooLarge
                 sink.contextChanged || !isCurrent(environmentId, threadId) -> HtmlRenderFetch.NotCurrent
                 else -> HtmlRenderFetch.Failed
             }
@@ -166,6 +186,7 @@ class HtmlRenderLoader internal constructor(
 
     companion object {
         const val MAX_SOURCE_BYTES = 10L * 1024 * 1024
+        const val MAX_OVERSIZED_HTML_BYTES = 50L * 1024 * 1024
         const val CACHE_BYTES = 8 * 1024 * 1024
     }
 }

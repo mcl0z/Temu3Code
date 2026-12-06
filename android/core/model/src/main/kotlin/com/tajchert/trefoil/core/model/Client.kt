@@ -96,6 +96,10 @@ data class ConversationMessage(
     val linkedSenderEnvironmentId: String? = null,
     /** User messages only: T3 `freshContext` (`/clear`), starting a fresh provider context window on this message. */
     val freshContext: Boolean = false,
+    /** T3 `createdBy` (`user`, `agent`, `system`), when present. */
+    val createdBy: String? = null,
+    /** T3 `workflowScript`: whether this user message is a provider-native workflow script. */
+    val workflowScript: Boolean? = null,
 )
 data class ToolActivity(
     val id: String, val title: String, val detail: String = "",
@@ -116,6 +120,10 @@ data class ToolActivity(
     val htmlRender: HtmlRenderReference? = null,
     /** `subagent` items only: the projection's `subagents[].id` this item reports on. */
     val subagentId: String? = null,
+    /** `subagent` items only: provider driver kind reported on the turn item. */
+    val subagentDriver: String? = null,
+    /** `subagent` items only: local child thread id reported on the turn item. */
+    val subagentChildThreadId: String? = null,
     /** The turn item's last update; T3 times a work entry from `startedAt ?? updatedAt`. */
     val updatedAt: String? = null,
     /** `system_notice` items only: T3 `level` (`info`, or absent/other for a warning). */

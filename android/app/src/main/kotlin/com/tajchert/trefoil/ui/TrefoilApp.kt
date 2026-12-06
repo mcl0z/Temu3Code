@@ -431,7 +431,8 @@ fun TrefoilApp(
                 else snackbar.showSnackbar(openThreadErrorMsg)
             }
         }
-        val roster = remember(state.runs, state.subagents) { if (state.subagents.isEmpty()) null else subagentRoster(state.runs, state.subagents) }
+        val effectiveAgents = remember(state.subagents, state.threads) { effectiveSubagents(state.subagents, state.threads) }
+        val roster = remember(state.runs, effectiveAgents) { if (effectiveAgents.isEmpty()) null else subagentRoster(state.runs, effectiveAgents) }
         val pill = remember(roster) { roster?.let { subagentPill(it) } }
         // A subagent child or side chat goes back to its parent when that parent is loaded, otherwise to the list.
         val parentThread = if (draft != null || selectedThread == null || (selectedThread.relationshipToParent != "subagent" && !selectedThread.sideChat)) null
@@ -801,7 +802,17 @@ fun TrefoilApp(
                                 exitSnapshot = previous
                             }
                             latestSnapshot[0] = routeKey to state
-                            CompositionLocalProvider(LocalTimelineFoldMemo provides timelineFolds, LocalChangesEntry provides changesEntry) {
+                            val sendMoveOnUi = rememberSendMoveOnUi(
+                                needsYouThreads = needsYouThreads,
+                                openThreadId = openThreadId,
+                                aggregation = inboxUi.aggregation,
+                                currentEnvironmentId = state.environment?.id,
+                                openAttention = openAttention,
+                                openRemoteEntry = inboxUi.onOpenEntry,
+                                uiScope = uiScope,
+                                snackbar = snackbar,
+                            )
+                            CompositionLocalProvider(LocalTimelineFoldMemo provides timelineFolds, LocalChangesEntry provides changesEntry, LocalSendMoveOn provides sendMoveOnUi) {
                                 AnimatedContent(
                                     targetState = routeKey,
                                     modifier = Modifier.fillMaxSize(),
@@ -1012,7 +1023,15 @@ fun TrefoilApp(
                                                 val targetKind = state.threads.firstOrNull { it.id == targetId }?.sideThreadKind()
                                                     ?: state.inspector?.takeIf { it.threadId == targetId }?.kind
                                                     ?: inspectorKind
-                                                InspectorThreadPane(state, targetId, targetKind, onRetry = { onOpenInspector(targetId) }, onMaximize = { maximizeInspector(targetId) }, onClose = leaveInspector, modifier = Modifier.fillMaxSize())
+                                                InspectorThreadPane(
+                                                    state, targetId, targetKind,
+                                                    onRetry = { onOpenInspector(targetId) },
+                                                    onMaximize = { maximizeInspector(targetId) },
+                                                    onClose = leaveInspector,
+                                                    modifier = Modifier.fillMaxSize(),
+                                                    onLoadActivity = onLoadActivity,
+                                                    onOpenThread = openSideThread,
+                                                )
                                             }
                                         }
                                         SidePanelTab.Changes -> changesSurface(Modifier.fillMaxSize(), null)
@@ -1250,6 +1269,82 @@ internal fun AgentsChip(pill: SubagentPill, onClick: () -> Unit) {
         Row(Modifier.height(32.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Icon(TfIcons.Agents, null, Modifier.size(16.dp))
             Text(localizedSubagentPillLabel(pill.label), style = TrefoilType.meta.copy(color = c.text), maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun rememberSendMoveOnUi(
+    needsYouThreads: List<ThreadSummary>,
+    openThreadId: String?,
+    aggregation: InboxAggregationResult,
+    currentEnvironmentId: String?,
+    openAttention: (String) -> Unit,
+    openRemoteEntry: (String, String) -> Unit,
+    uiScope: kotlinx.coroutines.CoroutineScope,
+    snackbar: SnackbarHostState,
+): SendMoveOnUi = remember(needsYouThreads, openThreadId, aggregation, currentEnvironmentId) {
+    SendMoveOnUi(
+        hasNext = hasNextNeedsYouTarget(needsYouThreads, openThreadId, aggregation, currentEnvironmentId),
+        onMoveNext = {
+            handleMoveToNextNeedsYou(
+                needsYouThreads = needsYouThreads,
+                openThreadId = openThreadId,
+                aggregation = aggregation,
+                currentEnvironmentId = currentEnvironmentId,
+                openAttention = openAttention,
+                openRemoteEntry = openRemoteEntry,
+                uiScope = uiScope,
+                snackbar = snackbar,
+            )
+        },
+    )
+}
+
+private fun hasNextNeedsYouTarget(
+    needsYouThreads: List<ThreadSummary>,
+    openThreadId: String?,
+    aggregation: InboxAggregationResult,
+    currentEnvironmentId: String?,
+): Boolean {
+    if (nextNeedsYouId(needsYouThreads.map { it.id }, openThreadId) != null) return true
+    return aggregation.entriesFor(InboxFilter.NeedsYou).any { it.environmentId != currentEnvironmentId }
+}
+
+private fun handleMoveToNextNeedsYou(
+    needsYouThreads: List<ThreadSummary>,
+    openThreadId: String?,
+    aggregation: InboxAggregationResult,
+    currentEnvironmentId: String?,
+    openAttention: (String) -> Unit,
+    openRemoteEntry: (String, String) -> Unit,
+    uiScope: kotlinx.coroutines.CoroutineScope,
+    snackbar: SnackbarHostState,
+) {
+    val localNext = nextNeedsYouId(needsYouThreads.map { it.id }, openThreadId)
+    if (localNext != null) {
+        openAttention(localNext)
+        return
+    }
+    val remoteNext = aggregation.entriesFor(InboxFilter.NeedsYou).firstOrNull { it.environmentId != currentEnvironmentId }
+    uiScope.launch {
+        if (remoteNext != null) {
+            val res = snackbar.showSnackbar(
+                message = l10n(
+                    "Sent. ${remoteNext.environmentName} needs you: ${remoteNext.title}",
+                    "已发送。${remoteNext.environmentName} 有待处理：${remoteNext.title}",
+                ),
+                actionLabel = l10n("Open", "打开"),
+                duration = SnackbarDuration.Short,
+            )
+            if (res == SnackbarResult.ActionPerformed) {
+                openRemoteEntry(remoteNext.environmentId, remoteNext.threadId)
+            }
+        } else {
+            snackbar.showSnackbar(
+                message = l10n("Sent. No other threads need you.", "已发送，暂无其他待处理对话。"),
+                duration = SnackbarDuration.Short,
+            )
         }
     }
 }

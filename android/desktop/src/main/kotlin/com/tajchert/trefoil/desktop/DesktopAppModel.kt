@@ -97,6 +97,14 @@ internal class DesktopAppModel(
     val promptTemplateChipsVisible: StateFlow<Boolean> = _promptTemplateChipsVisible.asStateFlow()
     private val _openedThread = MutableStateFlow<OpenThreadRequest?>(null)
     val openedThread: StateFlow<OpenThreadRequest?> = _openedThread.asStateFlow()
+    private val _inboxOpening = MutableStateFlow<OpenThreadRequest?>(null)
+    val inboxOpening: StateFlow<OpenThreadRequest?> = _inboxOpening.asStateFlow()
+    private val _inboxOpenError = MutableStateFlow<String?>(null)
+    val inboxOpenError: StateFlow<String?> = _inboxOpenError.asStateFlow()
+    private val _hostResources = MutableStateFlow<HostResourcesSnapshot?>(null)
+    val hostResources: StateFlow<HostResourcesSnapshot?> = _hostResources.asStateFlow()
+    private var hostResourcesJob: Job? = null
+    private var pendingOpen: OpenThreadRequest? = null
     private var pendingOpenJob: Job? = null
     val inboxController = MultiMachineInboxController(
         scope = scope,
@@ -163,6 +171,32 @@ internal class DesktopAppModel(
         _openedThread.value = null
     }
 
+    fun dismissInboxOpenError() {
+        _inboxOpenError.value = null
+    }
+
+    private fun dropPendingOpen() {
+        pendingOpenJob?.cancel()
+        pendingOpenJob = null
+        pendingOpen = null
+        _inboxOpening.value = null
+    }
+
+    fun refreshHostResources() {
+        val envId = state.value.environment?.id ?: run { _hostResources.value = null; return }
+        if (state.value.connection != ConnectionStatus.Connected) {
+            _hostResources.value = null
+            return
+        }
+        hostResourcesJob?.cancel()
+        hostResourcesJob = scope.launch {
+            val snap = client.getHostResources()
+            if (state.value.environment?.id == envId && state.value.connection == ConnectionStatus.Connected) {
+                _hostResources.value = snap
+            }
+        }
+    }
+
     private suspend fun openInboxSshEndpoint(env: SavedEnvironment, keys: List<SshHostKey>): InboxSshEndpoint {
         val profile = env.ssh ?: error("Not an SSH environment")
         val pinned = keys.firstOrNull { it.host.equals(profile.host, true) && it.port == profile.port }?.fingerprint?.takeIf { it.isNotBlank() }
@@ -182,26 +216,78 @@ internal class DesktopAppModel(
 
     fun openInboxThread(environmentId: String, threadId: String) {
         val request = OpenThreadRequest(environmentId, threadId)
-        pendingOpenJob?.cancel()
+        dropPendingOpen()
+        pendingOpen = request
+        _inboxOpening.value = request
+        _inboxOpenError.value = null
         pendingOpenJob = scope.launch {
-            val machine = _environments.value.firstOrNull { it.id == environmentId } ?: return@launch
+            initialized.await()
+            val machine = _environments.value.firstOrNull { it.id == environmentId }
+            if (machine == null) {
+                if (pendingOpen === request) pendingOpen = null
+                _inboxOpening.value = null
+                _inboxOpenError.value = l10n("This machine is no longer saved.", "该机器已不存在。")
+                return@launch
+            }
             val current = state.value
-            if (current.environment?.id != machine.id || current.connection == ConnectionStatus.Disconnected || current.connection == ConnectionStatus.Error) {
-                selectMachine(machine)
+            val needsSwitch = current.environment?.id != machine.id ||
+                current.connection == ConnectionStatus.Disconnected ||
+                current.connection == ConnectionStatus.Error
+            if (needsSwitch) {
+                connectMachineInternal(machine)
             }
             var seen = state.value.environment?.id
-            client.state.map { Triple(it.environment?.id, shellFresh(it), it.threads.any { thread -> thread.id == threadId }) }
-                .distinctUntilChanged()
-                .first { (envId, fresh, listed) ->
-                    if (envId != null && envId != seen && envId != environmentId) return@first true
-                    seen = envId
-                    if (envId != environmentId || !fresh) return@first false
-                    if (!listed) return@first true
+            var sawWorking = !needsSwitch
+            combine(client.state, _working, _connectionAttempt, _sshLogin, _sshHostKey) { st, busy, attempt, login, hostKey ->
+                DesktopInboxSwitchSnapshot(
+                    envId = st.environment?.id,
+                    connection = st.connection,
+                    fresh = shellFresh(st),
+                    listed = st.threads.any { thread -> thread.id == threadId },
+                    working = busy,
+                    attemptPhase = attempt.phase,
+                    attemptMessage = attempt.message,
+                    awaitingSshPrompt = login != null || hostKey != null,
+                )
+            }.distinctUntilChanged().first { snap ->
+                if (snap.working) sawWorking = true
+                if (snap.awaitingSshPrompt) {
+                    if (_inboxOpening.value == request) _inboxOpening.value = null
+                    return@first false
+                }
+                if (snap.envId != null && snap.envId != seen && snap.envId != environmentId) return@first true
+                seen = snap.envId
+                if (snap.envId == environmentId && snap.fresh) {
+                    if (!snap.listed) {
+                        _inboxOpenError.value = l10n(
+                            "This thread is no longer available on ${machine.name}.",
+                            "该对话在 ${machine.name} 上已不存在或已归档。",
+                        )
+                        return@first true
+                    }
                     drafts.clear()
                     val opened = runCatching { client.selectThreadIn(environmentId, threadId) }.getOrDefault(false)
-                    if (opened) _openedThread.value = request
-                    opened
+                    if (opened) {
+                        _openedThread.value = request
+                    } else {
+                        _inboxOpenError.value = l10n("Could not open thread on ${machine.name}.", "无法在 ${machine.name} 上打开该对话。")
+                    }
+                    return@first true
                 }
+                val failed = !snap.working && (
+                    snap.attemptPhase == ConnectionPhase.Failed ||
+                        (sawWorking && (snap.connection == ConnectionStatus.Disconnected || snap.connection == ConnectionStatus.Error))
+                    )
+                if (failed) {
+                    _inboxOpenError.value = snap.attemptMessage.ifBlank {
+                        l10n("Could not connect to ${machine.name}.", "无法连接到 ${machine.name}。")
+                    }
+                    return@first true
+                }
+                false
+            }
+            if (pendingOpen === request) pendingOpen = null
+            if (_inboxOpening.value == request) _inboxOpening.value = null
         }
     }
 
@@ -563,6 +649,19 @@ internal class DesktopAppModel(
         client.setAppForeground(true)
         scope.launch { client.state.collect(inboxController::onClientState) }
         scope.launch { _environments.collect(inboxController::onEnvironmentsChanged) }
+        scope.launch {
+            client.state
+                .map { it.environment?.id to it.connection }
+                .distinctUntilChanged()
+                .collect { (envId, conn) ->
+                    if (envId != null && conn == ConnectionStatus.Connected) {
+                        refreshHostResources()
+                    } else {
+                        hostResourcesJob?.cancel()
+                        _hostResources.value = null
+                    }
+                }
+        }
         prefs.lastEnvironmentId?.let { envId ->
             restoreShellCacheInBackground(envId)
             prefs.getLastThreadId(envId)?.let { tid -> restoreThreadSnapshotInBackground(envId, tid) }
@@ -918,6 +1017,7 @@ internal class DesktopAppModel(
     }
 
     fun pair(url: String, name: String, allowInsecureHttp: Boolean) {
+        dropPendingOpen()
         connectionAction(l10n("Pairing failed.", "配对失败，请检查链接和网络。"), ConnectionKind.Pairing) {
             portForwards.releaseAll()
             disconnectCurrent()
@@ -936,6 +1036,11 @@ internal class DesktopAppModel(
     }
 
     fun selectMachine(environment: SavedEnvironment) {
+        if (pendingOpen?.environmentId != environment.id) dropPendingOpen()
+        connectMachineInternal(environment)
+    }
+
+    private fun connectMachineInternal(environment: SavedEnvironment) {
         connectionAction(l10n("Could not connect to ${environment.name}.", "无法连接到 ${environment.name}。")) {
             val latest = _environments.value.firstOrNull { it.id == environment.id } ?: environment
             connectThroughPlan(latest, interactive = true)
@@ -943,6 +1048,7 @@ internal class DesktopAppModel(
     }
 
     fun connectSsh(input: SshConnectionInput) {
+        if (pendingOpen?.environmentId != input.savedEnvironmentId) dropPendingOpen()
         connectionAction(l10n("SSH connection failed.", "SSH 连接失败。"), ConnectionKind.Ssh) { openSsh(input) }
     }
 
@@ -962,12 +1068,14 @@ internal class DesktopAppModel(
     }
 
     fun cancelSsh() {
+        dropPendingOpen()
         connectionEpoch++; connectionJob?.cancel()
         pendingInput = null; _sshHostKey.value = null; _sshLogin.value = null
         _working.value = false; _connectionAttempt.value = ConnectionAttempt()
     }
 
     fun selectThread(id: String) {
+        dropPendingOpen()
         drafts.clear()
         state.value.environment?.id?.let { envId ->
             prefs.setLastThreadId(envId, id)
@@ -977,11 +1085,13 @@ internal class DesktopAppModel(
     }
 
     suspend fun openIssueThread(environmentId: String, threadId: String): Boolean {
+        dropPendingOpen()
         drafts.clear()
         return runCatching { client.selectThreadIn(environmentId, threadId) }.getOrDefault(false)
     }
 
     fun openHandoffThread(environmentId: String, threadId: String) {
+        dropPendingOpen()
         drafts.clear()
         action(l10n("Could not open thread.", "无法打开会话。")) { client.selectThreadIn(environmentId, threadId) }
     }
@@ -1026,6 +1136,42 @@ internal class DesktopAppModel(
         _composerAttachments.update { map ->
             val next = map[key].orEmpty().filterNot { it.localId == localId }
             if (next.isEmpty()) map - key else map + (key to next)
+        }
+    }
+
+    fun replaceComposerAttachment(key: String, localId: String, newPath: String) {
+        scope.launch {
+            _attachmentError.value = null
+            val existing = _composerAttachments.value[key].orEmpty()
+            val target = existing.firstOrNull { it.localId == localId } ?: return@launch
+            val replaced = withContext(Dispatchers.IO) {
+                val file = File(newPath)
+                if (!file.isFile) {
+                    return@withContext Result.failure<PendingComposerAttachment>(
+                        IllegalStateException(l10n("Annotated image file not found.", "未找到标注后的图片文件。")),
+                    )
+                }
+                val stem = target.spec.name.substringBeforeLast('.', target.spec.name).ifBlank { "image" }
+                val newName = "$stem.png"
+                validateAttachmentUploadSpec(newName, "image/png", file.length()).map { spec ->
+                    PendingComposerAttachment(localId = localId, uriString = file.absolutePath, spec = spec)
+                }
+            }
+            replaced.onSuccess { updated ->
+                val candidateList = existing.map { if (it.localId == localId) updated else it }
+                val limitErr = validateOutgoingAttachments(candidateList.map { it.spec })
+                if (limitErr != null) {
+                    _attachmentError.value = limitErr
+                } else {
+                    _composerAttachments.update { map ->
+                        val cur = map[key].orEmpty()
+                        if (cur.none { it.localId == localId }) map
+                        else map + (key to cur.map { if (it.localId == localId) updated else it })
+                    }
+                }
+            }.onFailure { err ->
+                _attachmentError.value = err.message ?: l10n("Could not replace image.", "无法替换标注后的图片。")
+            }
         }
     }
 
@@ -1279,7 +1425,10 @@ internal class DesktopAppModel(
     fun threadAction(target: ThreadTarget, operation: ThreadAction, value: String?) = mutation(l10n("Could not update thread.", "无法更新会话。")) { client.threadAction(target, operation, value) }
     fun undoSettlement(undo: SettlementUndo) = mutation(l10n("Could not undo settlement.", "无法撤销归档。")) { client.undoSettlement(undo) }
     fun respond(id: String, decision: String, answers: Map<String, List<String>>) = mutation(l10n("Could not submit response.", "提交回复失败。")) { client.respond(id, decision, answers) }
-    fun startDraft(draft: ThreadDraft) = drafts.start(draft)
+    fun startDraft(draft: ThreadDraft) {
+        dropPendingOpen()
+        drafts.start(draft)
+    }
     fun cancelDraft() = drafts.clear()
     fun composerDraft(key: ComposerDraftKey): ComposerDraft? = composerDraftStore.get(key)
     fun updateComposerDraft(key: ComposerDraftKey, text: String, modelInstanceId: String? = null, model: String? = null, runtimeMode: String? = null, effort: String? = null, fastMode: Boolean? = null) =
@@ -1331,6 +1480,7 @@ internal class DesktopAppModel(
     }
 
     fun disconnect() {
+        dropPendingOpen()
         connectionEpoch++; autoReconnectJob?.cancel(); connectionJob?.cancel()
         scope.launch { connectionMutex.withLock { portForwards.releaseAll(); disconnectCurrent() } }
     }
@@ -1342,8 +1492,21 @@ internal class DesktopAppModel(
         }
     }
 
+    fun renameEnvironment(environment: SavedEnvironment, newName: String) = action(l10n("Could not rename machine.", "无法重命名机器。")) {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty() || trimmed == environment.name) return@action
+        initialized.await()
+        vaultMutex.withLock {
+            if (_environments.value.none { it.id == environment.id }) return@withLock
+            save { saved -> saved.map { if (it.id == environment.id) it.copy(name = trimmed) else it } }
+            selectedEnvironment?.takeIf { it.id == environment.id }?.let { selectedEnvironment = it.copy(name = trimmed) }
+            client.updateEnvironmentName(environment.id, trimmed)
+        }
+    }
+
     fun forget(environment: SavedEnvironment) = action(l10n("Could not remove machine.", "无法移除机器。")) {
         initialized.await()
+        if (pendingOpen?.environmentId == environment.id) dropPendingOpen()
         if (state.value.environment?.id == environment.id) disconnect()
         vaultMutex.withLock { save { saved -> saved.filterNot { it.id == environment.id } } }
         if (prefs.lastEnvironmentId == environment.id) prefs.lastEnvironmentId = null
@@ -1379,3 +1542,14 @@ private suspend inline fun <T> AtomicInteger.tracked(block: suspend () -> T): T 
     incrementAndGet()
     return try { block() } finally { decrementAndGet() }
 }
+
+private data class DesktopInboxSwitchSnapshot(
+    val envId: String?,
+    val connection: ConnectionStatus,
+    val fresh: Boolean,
+    val listed: Boolean,
+    val working: Boolean,
+    val attemptPhase: ConnectionPhase,
+    val attemptMessage: String,
+    val awaitingSshPrompt: Boolean,
+)

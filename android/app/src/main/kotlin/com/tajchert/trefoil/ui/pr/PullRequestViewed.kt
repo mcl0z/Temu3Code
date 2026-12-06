@@ -32,6 +32,7 @@ import com.tajchert.trefoil.core.model.PrFilesViewed
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfChip
 import com.tajchert.trefoil.ui.TrefoilType
+import com.tajchert.trefoil.ui.tr
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -172,22 +173,36 @@ internal fun ViewedFilesBar(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            val viewedSuffix = if (viewed.truncated) "+" else ""
+            val totalSuffix = if (moreFiles) "+" else ""
             Text(
                 // A truncated host list may omit viewed files, so the count is a lower bound.
-                "$count${if (viewed.truncated) "+" else ""} of ${paths.size}${if (moreFiles) "+" else ""} viewed", style = TrefoilType.meta, color = c.muted,
+                tr(
+                    "$count$viewedSuffix of ${paths.size}$totalSuffix viewed",
+                    "已查看 $count$viewedSuffix / ${paths.size}$totalSuffix 个文件",
+                ),
+                style = TrefoilType.meta, color = c.muted,
                 modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
-            TfChip("Hide viewed", onClick = { onHideViewedChange(!hideViewed) }, selected = hideViewed, dense = true)
-            TfChip("Mark files", onClick = { listOpen = !listOpen }, selected = listOpen, dense = true)
+            TfChip(tr("Hide viewed", "隐藏已查看"), onClick = { onHideViewedChange(!hideViewed) }, selected = hideViewed, dense = true)
+            TfChip(tr("Mark files", "标记文件"), onClick = { listOpen = !listOpen }, selected = listOpen, dense = true)
         }
-        if (viewed.error != null) Text(viewed.error, style = TrefoilType.meta, color = c.red, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
+        if (viewed.error != null) {
+            val errorText = when (viewed.error) {
+                PR_VIEWED_FALLBACK_ERROR -> tr(PR_VIEWED_FALLBACK_ERROR, "无法更新已查看标记。")
+                PR_VIEWED_READ_ERROR -> tr(PR_VIEWED_READ_ERROR, "无法加载已查看的文件状态。")
+                else -> viewed.error
+            }
+            Text(errorText, style = TrefoilType.meta, color = c.red, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
+        }
         if (listOpen) Column(Modifier.fillMaxWidth().heightIn(max = 240.dp).verticalScroll(rememberScrollState())) {
             for (path in paths) {
                 val checked = viewed.isViewed(path)
+                val stateDesc = if (checked) tr("Viewed", "已查看") else tr("Not viewed", "未查看")
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 48.dp)
                         .toggleable(value = checked, enabled = live && path !in viewed.pending, role = Role.Checkbox) { onToggle(path) }
-                        .semantics { stateDescription = if (checked) "Viewed" else "Not viewed" }
+                        .semantics { stateDescription = stateDesc }
                         .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {

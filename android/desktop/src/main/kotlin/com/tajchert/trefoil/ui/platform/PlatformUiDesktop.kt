@@ -21,16 +21,28 @@ import androidx.compose.ui.text.platform.Font
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
+import com.tajchert.trefoil.ui.ImageAnnotationStroke
+import com.tajchert.trefoil.ui.ImageAnnotationTool
+import com.tajchert.trefoil.ui.computeArrowHeadPoints
+import com.tajchert.trefoil.ui.l10n
 import com.tajchert.trefoil.ui.tr
+import java.awt.BasicStroke
+import java.awt.Color as AwtColor
 import java.awt.Cursor
 import java.awt.Desktop
 import java.awt.FileDialog
 import java.awt.Frame
 import java.awt.Image
+import java.awt.RenderingHints
 import java.awt.Toolkit
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
+import java.awt.geom.Ellipse2D
+import java.awt.geom.Line2D
+import java.awt.geom.Path2D
+import java.awt.geom.Rectangle2D
 import java.awt.image.BufferedImage
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FilenameFilter
 import java.net.URI
@@ -43,6 +55,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
+import org.jetbrains.skia.EncodedImageFormat
 import org.jetbrains.skia.Image as SkiaImage
 import org.xml.sax.InputSource
 
@@ -100,6 +113,53 @@ internal fun rememberPlatformShareText(): (String) -> Boolean = remember {
     }
 }
 
+private fun sanitizeMarkdownFileName(suggestedTitle: String?): String {
+    val cleaned = suggestedTitle.orEmpty()
+        .replace(Regex("[<>:\"/\\\\|?*\\p{Cntrl}]"), "_")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+        .trim('.')
+        .take(60)
+        .ifBlank { "response" }
+    return if (cleaned.endsWith(".md", ignoreCase = true)) cleaned else "$cleaned.md"
+}
+
+@Composable
+internal fun rememberPlatformSaveMarkdown(): ((text: String, suggestedTitle: String?) -> Boolean)? = remember {
+    { text, suggestedTitle ->
+        if (text.isBlank()) false else runCatching {
+            val defaultName = sanitizeMarkdownFileName(suggestedTitle)
+            val dialog = FileDialog(null as Frame?, l10n("Save Markdown", "保存 Markdown"), FileDialog.SAVE).apply {
+                file = defaultName
+                isVisible = true
+            }
+            val dir = dialog.directory
+            val chosen = dialog.file
+            dialog.dispose()
+            if (dir.isNullOrBlank() || chosen.isNullOrBlank()) {
+                false
+            } else {
+                val finalName = if (chosen.endsWith(".md", ignoreCase = true)) chosen else "$chosen.md"
+                val outFile = File(dir, finalName)
+                outFile.writeText(text, Charsets.UTF_8)
+                true
+            }
+        }.getOrDefault(false)
+    }
+}
+
+@Composable
+internal fun rememberPlatformShareTextWithTitle(): (text: String, suggestedTitle: String?) -> Boolean {
+    val saveMarkdown = rememberPlatformSaveMarkdown()
+    val copyText = rememberPlatformShareText()
+    return remember(saveMarkdown, copyText) {
+        { text, suggestedTitle ->
+            if (text.isBlank()) false
+            else saveMarkdown?.invoke(text, suggestedTitle) ?: copyText(text)
+        }
+    }
+}
+
 @Composable
 internal fun <T> StateFlow<T>.collectAsPlatformState(): State<T> = collectAsState()
 
@@ -124,20 +184,165 @@ internal fun platformDecodeImageBitmap(bytes: ByteArray, maxEdgePx: Int): ImageB
     skia.toComposeImageBitmap()
 }.getOrNull()
 
+private fun resolveDesktopFile(uriString: String): File =
+    if (uriString.startsWith("file://")) File(URI(uriString)) else File(uriString)
+
+private fun readDesktopBufferedImage(file: File): BufferedImage? {
+    ImageIO.read(file)?.let { return it }
+    val bytes = file.readBytes()
+    val pngBytes = SkiaImage.makeFromEncoded(bytes).use { skia ->
+        skia.encodeToData(EncodedImageFormat.PNG)?.use { it.bytes }
+    } ?: return null
+    return ImageIO.read(ByteArrayInputStream(pngBytes))
+}
+
+private fun scaleBufferedImage(src: BufferedImage, maxEdgePx: Int): BufferedImage {
+    val edge = maxOf(src.width, src.height)
+    val targetW: Int
+    val targetH: Int
+    if (edge > maxEdgePx) {
+        val scale = maxEdgePx.toDouble() / edge.toDouble()
+        targetW = (src.width * scale).toInt().coerceAtLeast(1)
+        targetH = (src.height * scale).toInt().coerceAtLeast(1)
+    } else {
+        targetW = src.width
+        targetH = src.height
+    }
+    val out = BufferedImage(targetW, targetH, BufferedImage.TYPE_INT_ARGB)
+    val g = out.createGraphics()
+    try {
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC)
+        g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY)
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+        g.drawImage(src, 0, 0, targetW, targetH, null)
+    } finally {
+        g.dispose()
+    }
+    return out
+}
+
 @Composable
 internal fun rememberPlatformLocalImageThumbnail(uriString: String, isImage: Boolean, maxEdgePx: Int = 96): ImageBitmap? {
     if (!isImage) return null
-    var bitmap by remember(uriString) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(uriString) {
+    var bitmap by remember(uriString, maxEdgePx) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(uriString, maxEdgePx) {
         bitmap = withContext(Dispatchers.IO) {
             runCatching {
-                val file = if (uriString.startsWith("file://")) File(URI(uriString)) else File(uriString)
+                val file = resolveDesktopFile(uriString)
                 if (!file.isFile || file.length() > 20L * 1024L * 1024L) return@runCatching null
                 platformDecodeImageBitmap(file.readBytes(), maxEdgePx)
             }.getOrNull()
         }
     }
     return bitmap
+}
+
+@Composable
+internal fun rememberPlatformLocalImageBitmap(uriString: String, maxEdgePx: Int): ImageBitmap? {
+    var bitmap by remember(uriString, maxEdgePx) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(uriString, maxEdgePx) {
+        bitmap = withContext(Dispatchers.IO) {
+            runCatching {
+                val file = resolveDesktopFile(uriString)
+                if (!file.isFile || file.length() > 40L * 1024L * 1024L) return@runCatching null
+                val buffered = ImageIO.read(file)
+                if (buffered != null) {
+                    val scaled = if (maxOf(buffered.width, buffered.height) > maxEdgePx) {
+                        scaleBufferedImage(buffered, maxEdgePx)
+                    } else {
+                        buffered
+                    }
+                    scaled.toComposeImageBitmap()
+                } else {
+                    SkiaImage.makeFromEncoded(file.readBytes()).toComposeImageBitmap()
+                }
+            }.getOrNull()
+        }
+    }
+    return bitmap
+}
+
+internal suspend fun platformRenderAnnotatedImage(
+    sourceUri: String,
+    strokes: List<ImageAnnotationStroke>,
+): Result<String> = withContext(Dispatchers.IO) {
+    runCatching {
+        val file = resolveDesktopFile(sourceUri)
+        require(file.isFile && file.canRead()) { "Source image file is not readable" }
+        val src = readDesktopBufferedImage(file) ?: error("Could not decode source image")
+        val canvasImg = scaleBufferedImage(src, maxEdgePx = 2048)
+        val width = canvasImg.width.toFloat()
+        val height = canvasImg.height.toFloat()
+        val minEdge = minOf(width, height)
+        val g = canvasImg.createGraphics()
+        try {
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY)
+            g.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE)
+            strokes.forEach { stroke ->
+                if (stroke.points.isEmpty()) return@forEach
+                val awtColor = AwtColor(stroke.colorArgb.toInt(), true)
+                val strokeWidth = (stroke.widthFraction * minEdge).coerceAtLeast(2f)
+                g.color = awtColor
+                g.stroke = BasicStroke(strokeWidth, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+                when (stroke.tool) {
+                    ImageAnnotationTool.Brush -> {
+                        if (stroke.points.size == 1) {
+                            val p = stroke.points.first()
+                            val r = strokeWidth / 2f
+                            g.fill(Ellipse2D.Float(p.x * width - r, p.y * height - r, strokeWidth, strokeWidth))
+                        } else {
+                            val path = Path2D.Float()
+                            val first = stroke.points.first()
+                            path.moveTo(first.x * width, first.y * height)
+                            for (i in 1 until stroke.points.size) {
+                                val p = stroke.points[i]
+                                path.lineTo(p.x * width, p.y * height)
+                            }
+                            g.draw(path)
+                        }
+                    }
+                    ImageAnnotationTool.Arrow -> {
+                        if (stroke.points.size < 2) return@forEach
+                        val start = stroke.points.first()
+                        val end = stroke.points.last()
+                        val sx = start.x * width
+                        val sy = start.y * height
+                        val ex = end.x * width
+                        val ey = end.y * height
+                        val head = computeArrowHeadPoints(sx, sy, ex, ey, strokeWidth) ?: return@forEach
+                        g.draw(Line2D.Float(sx, sy, head.shaftEndX, head.shaftEndY))
+                        val tri = Path2D.Float().apply {
+                            moveTo(ex, ey)
+                            lineTo(head.leftX, head.leftY)
+                            lineTo(head.rightX, head.rightY)
+                            closePath()
+                        }
+                        g.fill(tri)
+                    }
+                    ImageAnnotationTool.Rect -> {
+                        if (stroke.points.size < 2) return@forEach
+                        val a = stroke.points.first()
+                        val b = stroke.points.last()
+                        val left = minOf(a.x, b.x) * width
+                        val top = minOf(a.y, b.y) * height
+                        val rectW = kotlin.math.abs(b.x - a.x) * width
+                        val rectH = kotlin.math.abs(b.y - a.y) * height
+                        if (rectW >= 1f || rectH >= 1f) {
+                            g.draw(Rectangle2D.Float(left, top, rectW, rectH))
+                        }
+                    }
+                }
+            }
+        } finally {
+            g.dispose()
+        }
+        val outFile = File.createTempFile("trefoil-annotated-", ".png").apply { deleteOnExit() }
+        if (!ImageIO.write(canvasImg, "png", outFile) || !outFile.isFile || outFile.length() == 0L) {
+            error("Failed to write annotated PNG")
+        }
+        outFile.absolutePath
+    }
 }
 
 @Composable

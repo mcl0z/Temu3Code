@@ -70,7 +70,7 @@ internal enum class ShortcutId {
     NewThread, SearchThreads, NextThread, PreviousThread, NextNeedsYou,
     GoThreads, GoScreens, GoServers, GoUsage, MachineSwitcher,
     ToggleThreadList, ToggleSidePanel, OpenAgents, ModelPicker,
-    ComposerSend, ComposerNewline, ComposerSendOther, StartThread,
+    ComposerSend, ComposerSendAndMoveOn, ComposerNewline, ComposerSendOther, StartThread,
 }
 
 internal enum class ShortcutScope { Global, Composer, NewThread }
@@ -150,7 +150,8 @@ internal val ShortcutTable: List<ShortcutEntry>
         ShortcutEntry(ShortcutId.OpenAgents, l10n("Agents", "代理"), GroupPanels, listOf(ctrl(Key.A, "A", shift = true))),
 
         ShortcutEntry(ShortcutId.ModelPicker, l10n("Choose the model", "选择模型"), GroupMessage, listOf(ctrl(Key.L, "L", shift = true))),
-        ShortcutEntry(ShortcutId.ComposerSend, l10n("Send (or steer, or queue)", "发送（或引导、加入队列）"), GroupMessage, listOf(Chord(Key.Enter, "Enter"), ctrl(Key.Enter, "Enter")), ShortcutScope.Composer),
+        ShortcutEntry(ShortcutId.ComposerSend, l10n("Send (or steer, or queue)", "发送（或引导、加入队列）"), GroupMessage, listOf(Chord(Key.Enter, "Enter")), ShortcutScope.Composer),
+        ShortcutEntry(ShortcutId.ComposerSendAndMoveOn, l10n("Send and open next", "发送并打开下一个"), GroupMessage, listOf(ctrl(Key.Enter, "Enter")), ShortcutScope.Composer),
         ShortcutEntry(ShortcutId.ComposerNewline, l10n("New line", "换行"), GroupMessage, listOf(Chord(Key.Enter, "Enter", shift = true), Chord(Key.Enter, "Enter", alt = true)), ShortcutScope.Composer),
         ShortcutEntry(ShortcutId.ComposerSendOther, l10n("Send the other way (steer or queue)", "以另一种方式发送（引导或加入队列）"), GroupMessage, listOf(ctrl(Key.Enter, "Enter", shift = true)), ShortcutScope.Composer),
         ShortcutEntry(ShortcutId.StartThread, l10n("Start the thread (New thread)", "开始对话（新建对话）"), GroupMessage, listOf(ctrl(Key.Enter, "Enter")), ShortcutScope.NewThread),

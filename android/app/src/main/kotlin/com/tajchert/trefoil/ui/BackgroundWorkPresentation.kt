@@ -5,6 +5,7 @@
 package com.tajchert.trefoil.ui
 
 import com.tajchert.trefoil.core.model.PendingBackgroundTask
+import com.tajchert.trefoil.core.model.Subagent
 import com.tajchert.trefoil.core.model.backgroundWorkHoldsCompletion
 import com.tajchert.trefoil.core.model.backgroundWorkKind
 
@@ -85,9 +86,48 @@ internal fun presentPendingBackgroundWork(tasks: List<PendingBackgroundTask>): B
     return BackgroundWorkUi(l10n(enTitle, zhTitle), items, waiting)
 }
 
+private fun visibleTimelineSubagentIdentifiers(
+    entries: List<ConversationEntry>,
+    subagents: List<Subagent>,
+): Set<String> {
+    if (entries.isEmpty()) return emptySet()
+    val ids = HashSet<String>()
+    for (entry in entries) {
+        if (entry is ConversationEntry.Activities && entry.isSubagentGroup) {
+            for (activity in entry.activities) {
+                ids += activity.id
+                activity.subagentId?.let { ids += it }
+                activity.subagentChildThreadId?.let { ids += it }
+                val matched = subagentForActivity(activity, subagents)
+                ids += matched.id
+                matched.childThreadId?.let { ids += it }
+            }
+        }
+    }
+    return ids
+}
+
 /**
- * T3 mobile shows background work only when no active-work status does: here, when the live turn has no trailing
- * thinking row and no request waits on the user.
+ * Shows background work only when the main turn is truly idle (no active run, no streaming reply, no trailing thinking
+ * indicator, no pending user request) and suppresses subagent tasks already visible inline in the timeline.
  */
-internal fun backgroundWorkStatus(tasks: List<PendingBackgroundTask>, thinkingLabel: String?, hasRequests: Boolean): BackgroundWorkUi? =
-    if (thinkingLabel != null || hasRequests) null else presentPendingBackgroundWork(tasks)
+internal fun backgroundWorkStatus(
+    tasks: List<PendingBackgroundTask>,
+    thinkingLabel: String?,
+    hasRequests: Boolean,
+    streaming: Boolean = false,
+    activeRunId: String? = null,
+    visibleEntries: List<ConversationEntry> = emptyList(),
+    subagents: List<Subagent> = emptyList(),
+): BackgroundWorkUi? {
+    if (thinkingLabel != null || hasRequests || streaming || activeRunId != null) return null
+    if (tasks.isEmpty()) return null
+    val remaining = if (visibleEntries.isEmpty()) tasks else {
+        val visibleIds = visibleTimelineSubagentIdentifiers(visibleEntries, subagents)
+        if (visibleIds.isEmpty()) tasks else tasks.filterNot { task ->
+            backgroundWorkKind(task.kind) == "subagent" &&
+                (task.taskId in visibleIds || (task.childThreadId != null && task.childThreadId in visibleIds))
+        }
+    }
+    return presentPendingBackgroundWork(remaining)
+}

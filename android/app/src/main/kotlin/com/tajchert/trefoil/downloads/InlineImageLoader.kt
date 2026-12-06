@@ -27,15 +27,23 @@ fun RemoteFileReference.isInlineImage(): Boolean {
     return false
 }
 
+/** Detailed result of fetching an inline image; distinguishes oversized files that can be force-loaded. */
+sealed interface InlineImageFetch {
+    class Ready(val bitmap: ImageBitmap) : InlineImageFetch
+    data class TooLarge(val bytes: Long, val allowForce: Boolean) : InlineImageFetch
+    data object Failed : InlineImageFetch
+}
+
 /**
  * Fetches image bytes through the authenticated client into memory only (never MediaStore) and decodes a
- * downsampled bitmap. A null result means "use the normal download card". Nothing here logs paths or content.
+ * downsampled bitmap. A null result from [load] means "use the normal download card". Nothing here logs paths or content.
  */
 class InlineImageLoader(
     private val client: TrefoilClient,
     private val maxSourceBytes: Long = MAX_SOURCE_BYTES,
     private val maxEdgePx: Int = MAX_EDGE_PX,
     cacheBytes: Int = 32 * 1024 * 1024,
+    private val maxOversizedBytes: Long = MAX_OVERSIZED_IMAGE_BYTES,
 ) {
     private data class Key(val environmentId: String, val threadId: String, val referenceId: String)
     private val cache = PlatformLruCache<Key, ImageBitmap>(cacheBytes) { _, value ->
@@ -51,32 +59,61 @@ class InlineImageLoader(
     fun cached(reference: RemoteFileReference, environmentId: String, threadId: String): ImageBitmap? =
         cache.get(Key(environmentId, threadId, reference.identity))
 
-    suspend fun load(reference: RemoteFileReference, environmentId: String, threadId: String): ImageBitmap? {
-        cached(reference, environmentId, threadId)?.let { return it }
-        if (!reference.isInlineImage() || (reference.sizeBytes ?: 0) > maxSourceBytes) return null
-        if (!isCurrent(environmentId, threadId)) return null
-        val sink = LimitedSink(maxSourceBytes) { isCurrent(environmentId, threadId) }
+    suspend fun load(
+        reference: RemoteFileReference,
+        environmentId: String,
+        threadId: String,
+        allowOversized: Boolean = false,
+    ): ImageBitmap? = (loadResult(reference, environmentId, threadId, allowOversized) as? InlineImageFetch.Ready)?.bitmap
+
+    suspend fun loadResult(
+        reference: RemoteFileReference,
+        environmentId: String,
+        threadId: String,
+        allowOversized: Boolean = false,
+    ): InlineImageFetch {
+        cached(reference, environmentId, threadId)?.let { return InlineImageFetch.Ready(it) }
+        if (!reference.isInlineImage()) return InlineImageFetch.Failed
+        val effectiveOversizedCap = maxOversizedBytes.coerceAtLeast(maxSourceBytes)
+        val knownSize = reference.sizeBytes
+        if (knownSize != null) {
+            if (knownSize > effectiveOversizedCap) return InlineImageFetch.TooLarge(knownSize, allowForce = false)
+            if (!allowOversized && knownSize > maxSourceBytes) return InlineImageFetch.TooLarge(knownSize, allowForce = true)
+        }
+        if (!isCurrent(environmentId, threadId)) return InlineImageFetch.Failed
+        val limit = if (allowOversized) effectiveOversizedCap else maxSourceBytes
+        val sink = LimitedSink(limit) { isCurrent(environmentId, threadId) }
         try {
             client.downloadFile(reference, sink, environmentId, threadId)
             currentCoroutineContext().ensureActive()
-            if (!isCurrent(environmentId, threadId)) return null
+            if (!isCurrent(environmentId, threadId)) return InlineImageFetch.Failed
             val bytes = sink.bytes()
-            val bitmap = withContext(Dispatchers.Default) { platformDecodeImageBitmap(bytes, maxEdgePx) } ?: return null
+            val bitmap = withContext(Dispatchers.Default) { platformDecodeImageBitmap(bytes, maxEdgePx) } ?: return InlineImageFetch.Failed
             cache.put(Key(environmentId, threadId, reference.identity), bitmap)
-            return bitmap
+            return InlineImageFetch.Ready(bitmap)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            return null
+            return if (sink.overflowed) {
+                InlineImageFetch.TooLarge(bytes = knownSize ?: sink.bytesWritten, allowForce = !allowOversized)
+            } else {
+                InlineImageFetch.Failed
+            }
         }
     }
 
     private class LimitedSink(private val limit: Long, private val stillCurrent: () -> Boolean) : OutputStream() {
         private val buffer = ByteArrayOutputStream()
-        override fun write(b: Int) { guard(1); buffer.write(b) }
-        override fun write(b: ByteArray, off: Int, len: Int) { guard(len); buffer.write(b, off, len) }
+        @Volatile var overflowed = false
+        @Volatile var bytesWritten = 0L
+        override fun write(b: Int) { guard(1); buffer.write(b); bytesWritten++ }
+        override fun write(b: ByteArray, off: Int, len: Int) { guard(len); buffer.write(b, off, len); bytesWritten += len }
         private fun guard(extra: Int) {
-            if (buffer.size() + extra.toLong() > limit) throw IOException("Image too large")
+            if (buffer.size() + extra.toLong() > limit) {
+                bytesWritten = buffer.size() + extra.toLong()
+                overflowed = true
+                throw IOException("Image too large")
+            }
             if (!stillCurrent()) throw CancellationException("Context changed")
         }
         fun bytes(): ByteArray = buffer.toByteArray()
@@ -84,6 +121,7 @@ class InlineImageLoader(
 
     companion object {
         const val MAX_SOURCE_BYTES = 20L * 1024 * 1024
+        const val MAX_OVERSIZED_IMAGE_BYTES = 60L * 1024 * 1024
         const val MAX_EDGE_PX = 1600
     }
 }

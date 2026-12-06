@@ -105,15 +105,15 @@ class SubagentPresentationTest {
     @Test fun idleCountsInNeitherBucket() {
         val r = subagentRoster(listOf(active), listOf(agent("a", "completed"), agent("b", "idle"), agent("c", "failed")))!!
         assertEquals(0, r.liveCount); assertEquals(2, r.settledCount); assertEquals(3, r.subagents.size)
-        assertEquals("2 done", subagentPill(r)?.label)
-        assertEquals("1 done", pill(listOf(finished), agent("a", "completed"), agent("b", "idle")))
+        assertEquals("1 idle \u00B7 2 done", subagentPill(r)?.label)
+        assertEquals("1 idle \u00B7 1 done", pill(listOf(finished), agent("a", "completed"), agent("b", "idle")))
     }
 
-    @Test fun settledWorkflowStaysReachableWithoutCountingIdle() {
+    @Test fun settledWorkflowStaysReachableWithoutSwallowingIdle() {
         val r = subagentRoster(listOf(finished, run("run-2", "completed")), listOf(
             agent("workflow", "completed", workflow = wf), agent("idle", "idle", "run-2", updatedAt = at(9))))
         assertEquals(listOf("idle", "workflow"), ids(r))
-        assertEquals(SubagentPill("1 done", "1 agent done"), subagentPill(r))
+        assertEquals(SubagentPill("1 idle \u00B7 1 done", "1 agent idle, 1 done"), subagentPill(r))
     }
 
     @Test fun rowTitleRules() {
@@ -210,5 +210,82 @@ class SubagentPresentationTest {
         assertEquals(0, r.liveCount)
         assertEquals(0, r.settledCount)
         assertEquals(SubagentPill("4 idle", "4 agents idle"), subagentPill(r))
+    }
+
+    @Test fun localizedSubagentPillLabelHandlesCombinedIdleAndDone() {
+        val original = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.US)
+            assertEquals("2 idle \u00B7 3 done", localizedSubagentPillLabel("2 idle \u00B7 3 done"))
+            java.util.Locale.setDefault(java.util.Locale.SIMPLIFIED_CHINESE)
+            assertEquals("2 空闲 \u00B7 3 已完成", localizedSubagentPillLabel("2 idle \u00B7 3 done"))
+            assertEquals("4 空闲", localizedSubagentPillLabel("4 idle"))
+            assertEquals("5 已完成", localizedSubagentPillLabel("5 done"))
+        } finally {
+            java.util.Locale.setDefault(original)
+        }
+    }
+
+    @Test fun activeRunUsesHighestOrdinalNotListOrder() {
+        val runs = listOf(
+            run("run-2", "running", ordinal = 5),
+            run("run-1", "running", ordinal = 2),
+        )
+        val agents = listOf(
+            agent("older-done", "completed", runId = "run-1"),
+            agent("newer-done", "completed", runId = "run-2"),
+        )
+        val r = subagentRoster(runs, agents)!!
+        assertEquals("run-2", r.runId)
+        assertEquals(listOf("newer-done"), ids(r))
+    }
+
+    @Test fun childThreadIsActivelyRunningNeverTreatsIdleAsRunning() {
+        fun thread(status: String, activityRunStatus: String? = null) =
+            ThreadSummary("c", "p", "Child", status = status, activityRunStatus = activityRunStatus, latestRunId = "r1")
+        assertFalse(childThreadIsActivelyRunning(thread("idle")))
+        assertFalse(childThreadIsActivelyRunning(thread("completed")))
+        assertFalse(childThreadIsActivelyRunning(thread("running", activityRunStatus = "idle")))
+        assertTrue(childThreadIsActivelyRunning(thread("running")))
+        assertTrue(childThreadIsActivelyRunning(thread("preparing")))
+        assertTrue(childThreadIsActivelyRunning(thread("starting")))
+        assertTrue(childThreadIsActivelyRunning(thread("waiting")))
+        assertTrue(childThreadIsActivelyRunning(thread("idle", activityRunStatus = "running")))
+    }
+
+    @Test fun effectiveSubagentsReconcilesWithLiveChildThreadsSafely() {
+        val runningChild = ThreadSummary("child-run", "p", "Run", status = "running", activeRunId = "r1")
+        val settledIdleChild = ThreadSummary("child-idle", "p", "Idle", status = "idle", latestRunId = "r1", activeRunId = null)
+        val freshPendingChild = ThreadSummary("child-fresh", "p", "Fresh", status = "idle", latestRunId = null, activeRunId = null)
+        val failedChild = ThreadSummary("child-fail", "p", "Fail", status = "failed", latestRunId = "r1", activeRunId = null)
+        val threads = listOf(runningChild, settledIdleChild, freshPendingChild, failedChild)
+
+        val agents = listOf(
+            agent("upgrade", "idle").copy(childThreadId = "child-run"),
+            agent("settle-idle", "running").copy(childThreadId = "child-idle"),
+            agent("keep-pending", "pending").copy(childThreadId = "child-fresh"),
+            agent("settle-failed", "running").copy(childThreadId = "child-fail"),
+            agent("native-no-child", "running").copy(childThreadId = null),
+        )
+        val reconciled = effectiveSubagents(agents, threads).associateBy { it.id }
+        assertEquals("running", reconciled.getValue("upgrade").status)
+        assertEquals("idle", reconciled.getValue("settle-idle").status)
+        assertEquals("pending", reconciled.getValue("keep-pending").status)
+        assertEquals("failed", reconciled.getValue("settle-failed").status)
+        assertEquals("running", reconciled.getValue("native-no-child").status)
+    }
+
+    @Test fun detailStripsSystemEnvelopeMarkupAndMetadataHeaders() {
+        val a = agent("a", "completed")
+        val wrapped = """
+            The following is a <SYSTEM_MESSAGE> not actually sent by the user.
+            <SYSTEM_MESSAGE>
+            [Message] timestamp=2026-12-06T08:19:26Z sender=parent priority=HIGH content=Audit complete: 0 issues found
+            </SYSTEM_MESSAGE>
+        """.trimIndent()
+        assertEquals("Audit complete: 0 issues found", subagentDetail(a.copy(result = wrapped)))
+        val taskNotif = "<task-notification><summary>Tests passed</summary><result>All 12 green</result></task-notification>"
+        assertEquals("Tests passed All 12 green", subagentDetail(a.copy(result = taskNotif)))
+        assertEquals("Check build", subagentDetail(a.copy(result = "<USER_REQUEST>Check build</USER_REQUEST>")))
     }
 }

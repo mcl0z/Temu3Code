@@ -6,27 +6,35 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
+import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.platform.rememberPlatformLocalImageThumbnail
+import java.util.Locale
 
 /** A locally picked document waiting to be uploaded and attached when the user sends. `toString()` is redacted. */
 data class PendingComposerAttachment(
@@ -66,12 +74,17 @@ data class ComposerAttachmentUi(
     val onAddUris: (String, List<String>) -> Unit = { _, _ -> },
     val onRemove: (String, String) -> Unit = { _, _ -> },
     val onClearError: () -> Unit = {},
+    val onReplace: ((key: String, localId: String, newPath: String) -> Unit)? = null,
 )
 
-internal fun formatAttachmentSize(bytes: Long): String = when {
-    bytes >= 1024L * 1024L -> "%.1f MB".format(bytes / (1024.0 * 1024.0))
-    bytes >= 1024L -> "${(bytes + 512L) / 1024L} KB"
-    else -> "$bytes B"
+internal fun formatAttachmentSize(bytes: Long): String {
+    val safe = bytes.coerceAtLeast(0L)
+    val roundedKb = (safe + 512L) / 1024L
+    return when {
+        safe >= 1024L * 1024L || roundedKb >= 1024L -> String.format(Locale.ROOT, "%.1f MB", safe / (1024.0 * 1024.0))
+        safe >= 1024L -> "$roundedKb KB"
+        else -> "$safe B"
+    }
 }
 
 /** Compact single-line upload progress bar perched cleanly above the composer. */
@@ -160,9 +173,27 @@ internal fun PendingAttachmentChips(
     enabled: Boolean,
     onRemove: (String) -> Unit,
     uploadProgress: AttachmentUploadProgress? = null,
+    onReplace: ((localId: String, newPath: String) -> Unit)? = null,
 ) {
     val c = Tf.colors
     val shape = RoundedCornerShape(12.dp)
+    var annotating by remember { mutableStateOf<PendingComposerAttachment?>(null) }
+    annotating?.let { target ->
+        if (enabled && onReplace != null) {
+            ImageAnnotationDialog(
+                uriString = target.uriString,
+                fileName = target.spec.name,
+                onDismiss = { annotating = null },
+                onSaved = { newPath ->
+                    val localId = target.localId
+                    annotating = null
+                    onReplace(localId, newPath)
+                },
+            )
+        } else {
+            annotating = null
+        }
+    }
     Row(
         Modifier
             .fillMaxWidth()
@@ -176,6 +207,7 @@ internal fun PendingAttachmentChips(
             val isCompleted = uploadProgress != null && item.localId in uploadProgress.completedIds
             val isQueued = uploadProgress != null && !isActive && !isCompleted
             val isImage = item.spec.kind == OutgoingAttachmentKind.Image
+            val canAnnotate = isImage && enabled && onReplace != null && !isActive && !isCompleted
             val thumb = rememberPlatformLocalImageThumbnail(item.uriString, isImage)
             val activeFraction by animateFloatAsState(
                 targetValue = if (isActive) uploadProgress!!.fraction.coerceIn(0.03f, 1f) else 0f,
@@ -199,6 +231,7 @@ internal fun PendingAttachmentChips(
                 isCompleted -> c.green
                 else -> c.muted
             }
+            val annotateLabel = tr("Annotate image", "标注图片")
             Column(
                 Modifier
                     .width(IntrinsicSize.Max)
@@ -206,6 +239,13 @@ internal fun PendingAttachmentChips(
                     .clip(shape)
                     .background(c.s2)
                     .border(BorderStroke(1.dp, borderColor), shape)
+                    .then(
+                        if (canAnnotate) {
+                            Modifier
+                                .handPointer()
+                                .clickable(role = Role.Button, onClickLabel = annotateLabel) { annotating = item }
+                        } else Modifier,
+                    )
                     .testTag("pending-attachment-chip"),
             ) {
                 Row(
@@ -217,17 +257,58 @@ internal fun PendingAttachmentChips(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (thumb != null) {
-                        Image(
-                            bitmap = thumb,
-                            contentDescription = item.spec.name,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .size(30.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .border(BorderStroke(0.5.dp, c.line), RoundedCornerShape(8.dp)),
-                        )
+                        Box(Modifier.size(30.dp)) {
+                            Image(
+                                bitmap = thumb,
+                                contentDescription = item.spec.name,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .border(BorderStroke(0.5.dp, c.line), RoundedCornerShape(8.dp)),
+                            )
+                            if (canAnnotate) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .size(14.dp)
+                                        .clip(CircleShape)
+                                        .background(c.accent)
+                                        .border(BorderStroke(1.dp, c.s2), CircleShape)
+                                        .testTag("attachment-annotate-badge"),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        TfIcons.Edit,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(8.dp),
+                                        tint = c.onAccent,
+                                    )
+                                }
+                            }
+                        }
                     } else {
-                        Icon(TfIcons.File, null, Modifier.size(16.dp), tint = c.muted)
+                        Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+                            Icon(TfIcons.File, null, Modifier.size(16.dp), tint = c.muted)
+                            if (canAnnotate) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .size(11.dp)
+                                        .clip(CircleShape)
+                                        .background(c.accent)
+                                        .testTag("attachment-annotate-badge"),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        TfIcons.Edit,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(7.dp),
+                                        tint = c.onAccent,
+                                    )
+                                }
+                            }
+                        }
                     }
                     Column(Modifier.weight(1f, fill = false)) {
                         Text(item.spec.name, style = TrefoilType.meta, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)

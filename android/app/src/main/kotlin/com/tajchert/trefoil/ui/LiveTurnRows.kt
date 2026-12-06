@@ -393,7 +393,7 @@ internal fun BackgroundWorkRow(
                         id = item.taskId,
                         threadId = "",
                         driver = "",
-                        status = if (work.waiting) "running" else "completed",
+                        status = "running",
                         title = item.label,
                         childThreadId = item.childThreadId,
                     )
@@ -401,11 +401,11 @@ internal fun BackgroundWorkRow(
         }
         val groupKey = remember(work.items) { "bg:" + work.items.joinToString(",") { it.taskId } }
         var expanded by rememberSaveable(groupKey) { mutableStateOf(false) }
-        val anyActive = spinning && matchedAgents.any { it.isActive }
+        val anyActive = live && matchedAgents.any { it.isActive }
         val now = rememberThreadWorkClock(anyActive)
         val countLabel = tr("${matchedAgents.size} subagents", "${matchedAgents.size} 个子代理")
-        val statusSummary = remember(matchedAgents, spinning, isChineseLocale()) {
-            val activeCount = if (spinning) matchedAgents.count { it.isActive }.coerceAtLeast(1) else 0
+        val statusSummary = remember(matchedAgents, isChineseLocale()) {
+            val activeCount = matchedAgents.count { it.isActive }
             val idleCount = matchedAgents.count { it.status == "idle" }
             val completedCount = matchedAgents.count { subagentTone(it.status) == SubagentTone.Completed }
             val failedCount = matchedAgents.count { subagentTone(it.status) == SubagentTone.Failed }
@@ -453,7 +453,7 @@ internal fun BackgroundWorkRow(
                     Text(
                         text = statusSummary,
                         style = TrefoilType.meta.copy(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Normal),
-                        color = if (spinning) c.blue else c.muted,
+                        color = if (anyActive) c.blue else c.muted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )

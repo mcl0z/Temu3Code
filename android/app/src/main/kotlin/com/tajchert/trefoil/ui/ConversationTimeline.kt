@@ -4,6 +4,7 @@ package com.tajchert.trefoil.ui
 import com.tajchert.trefoil.core.model.remoteFiles
 import com.tajchert.trefoil.core.model.ConversationRun
 import com.tajchert.trefoil.core.model.ConversationMessage
+import com.tajchert.trefoil.core.model.Subagent
 import com.tajchert.trefoil.core.model.ToolActivity
 import java.time.Instant
 import java.time.Duration
@@ -104,7 +105,7 @@ internal fun timelineInstant(value: String?): Instant? = value?.let { runCatchin
 private val delegationToolPattern = Regex("""(?i)(?:^|[._:/-])(?:delegate_task|invoke_subagent|spawn_agent|subagent_launch)$""")
 
 private fun isSubagentDelegationTool(activity: ToolActivity): Boolean {
-    if (activity.kind == "subagent" || activity.standalone) return false
+    if (activity.kind == "subagent" || activity.standalone || activity.needsAttention) return false
     val title = activity.title.trim()
     return delegationToolPattern.containsMatchIn(title) ||
         title.contains("delegate_task", ignoreCase = true) ||
@@ -136,7 +137,9 @@ internal fun foldConversationTimeline(
     entries: List<ConversationEntry>,
     activeRunId: String? = null,
     runs: List<ConversationRun> = emptyList(),
+    subagents: List<Subagent> = emptyList(),
 ): List<ConversationEntry> {
+    val activeSubagentIds = subagents.asSequence().filter { it.isActive }.map { it.id }.toSet()
     val runById = runs.associateBy { it.id }
     val finalByRun = entries.filterIsInstance<ConversationEntry.Message>()
         .filter { it.message.role == "assistant" && it.message.runId != null }.associateBy { it.message.runId }
@@ -153,9 +156,11 @@ internal fun foldConversationTimeline(
              else work.isNotEmpty() && work.all { it.status in successStatuses || it.status in failedToolStatuses } &&
                 work.none { it.kind == "error" && it.parentItemId == null })
     }.keys
+    fun ConversationEntry.Activities.containsActiveSubagent(): Boolean =
+        isSubagentGroup && activities.any { it.isRunning || (it.subagentId != null && it.subagentId in activeSubagentIds) }
     fun hidden(entry: ConversationEntry): Boolean = entry.runId in foldable && when (entry) {
         is ConversationEntry.Message -> entry.message.role == "assistant" && entry.message.remoteFiles().isEmpty() && entry.key != finalByRun[entry.runId]?.key
-        is ConversationEntry.Activities -> entry.activities.none { it.standalone }
+        is ConversationEntry.Activities -> entry.activities.none { it.standalone } && !entry.containsActiveSubagent()
         is ConversationEntry.HtmlRender, is ConversationEntry.Work -> false
     }
     fun firstStart(items: List<ConversationEntry>): Instant? = items.firstNotNullOfOrNull {

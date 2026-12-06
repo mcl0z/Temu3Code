@@ -70,22 +70,79 @@ class LiveTurnPresentationTest {
     @Test fun subagentItemsLinkToTheirRecordOrFallBackToTheItem() {
         val record = agent("s1", "running")
         assertSame(record, subagentForActivity(agentItem("i", 1, "r2", "s1"), listOf(record)))
-        val fallback = subagentForActivity(agentItem("i", 1, "r2", "missing", status = "completed").copy(title = "Explore code", startedAt = "2026-01-01T10:00:00Z"), emptyList())
+        val fallback = subagentForActivity(
+            agentItem("i", 1, "r2", "missing", status = "completed").copy(
+                title = "Explore code",
+                output = "Found 3 bugs",
+                subagentDriver = "claudeAgent",
+                subagentChildThreadId = "child-9",
+                startedAt = "2026-01-01T10:00:00Z",
+                updatedAt = "2026-01-01T10:00:15Z",
+            ),
+            emptyList(),
+        )
         assertEquals("missing", fallback.id)
         assertEquals("Explore code", subagentRowTitle(fallback))
         assertEquals("completed", fallback.status)
+        assertEquals("Found 3 bugs", fallback.result)
+        assertNull(fallback.progress)
+        assertEquals("claudeAgent", fallback.driver)
+        assertEquals("child-9", fallback.childThreadId)
+        assertEquals("2026-01-01T10:00:15Z", fallback.updatedAt)
+        val runningFallback = subagentForActivity(
+            agentItem("i", 1, "r2", "live", status = "running").copy(output = "Scanning files"),
+            emptyList(),
+        )
+        assertEquals("Scanning files", runningFallback.progress)
+        assertNull(runningFallback.result)
         assertEquals("Subagent", subagentRowTitle(subagentForActivity(agentItem("i", 1, "r2", null).copy(title = "subagent"), emptyList())))
         // Follow-up items for the same agent render one row.
         assertEquals(listOf("s1"), subagentsForGroup(listOf(agentItem("a", 1, "r2", "s1"), agentItem("b", 2, "r2", "s1")), listOf(record)).map { it.id })
     }
 
-    @Test fun rosterAgentsWithoutInlineItemsBecomeOrphanRows() {
-        val agents = listOf(agent("inline", "running"), agent("roster", "running"), agent("done", "completed"))
-        val roster = subagentRoster(listOf(ConversationRun("r2", "running", startedAt = "2026-01-01T10:00:00Z")), agents)
+    @Test fun rosterAgentsWithoutInlineItemsBecomeOrphanRowsOnlyDuringActiveTurnBeforeReply() {
+        val agents = listOf(
+            agent("inline", "running", runId = "r2"),
+            agent("roster", "running", runId = "r2"),
+            agent("done", "completed", runId = "r2"),
+            agent("earlier-running", "running", runId = "r1"),
+        )
+        val roster = subagentRoster(
+            listOf(
+                ConversationRun("r1", "completed", ordinal = 1, startedAt = "2026-01-01T09:59:00Z"),
+                ConversationRun("r2", "running", ordinal = 2, startedAt = "2026-01-01T10:00:00Z"),
+            ),
+            agents,
+        )
         val entries = timeline(listOf(user("u", 1, "r2")), listOf(agentItem("i", 2, "r2", "inline")), activeRunId = "r2")
-        assertEquals(setOf("roster", "done"), orphanSubagents(entries, roster, turnActive = true).map { it.id }.toSet())
-        assertEquals(listOf("roster"), orphanSubagents(entries, roster, turnActive = false).map { it.id })
-        assertTrue(orphanSubagents(entries, null, turnActive = true).isEmpty())
+        // Only active agents of the current active run that are missing from the timeline become orphans.
+        assertEquals(listOf("roster"), orphanSubagents(entries, roster, activeRunId = "r2").map { it.id })
+        // When there is no active run, never drag subagents below the timeline.
+        assertTrue(orphanSubagents(entries, roster, activeRunId = null).isEmpty())
+        assertTrue(orphanSubagents(entries, null, activeRunId = "r2").isEmpty())
+
+        // Once the active turn already has an assistant reply after the turn header, stop appending orphan rows at the bottom.
+        val replied = timeline(listOf(user("u", 1, "r2"), assistant("a", 3, "r2")), listOf(agentItem("i", 2, "r2", "inline")), activeRunId = "r2")
+        assertTrue(orphanSubagents(replied, roster, activeRunId = "r2").isEmpty())
+
+        // Folded ConversationEntry.Work groups are scanned recursively so folded inline subagents are never duplicated as orphans.
+        val foldedEntries = listOf(
+            ConversationEntry.Message(user("u0", 0, "r1")),
+            ConversationEntry.Work(
+                "r1",
+                listOf(
+                    ConversationEntry.Activities(
+                        listOf(
+                            agentItem("i-folded-1", 1, "r1", "inline", status = "completed"),
+                            agentItem("i-folded-2", 2, "r1", "roster", status = "completed"),
+                        ),
+                    ),
+                ),
+                "Worked",
+            ),
+            ConversationEntry.Message(user("u2", 3, "r2")),
+        )
+        assertTrue(orphanSubagents(foldedEntries, roster, activeRunId = "r2").isEmpty())
     }
 
     @Test fun subagentRowShowsActivityStatusAndElapsedLikeT3() {
@@ -105,8 +162,12 @@ class LiveTurnPresentationTest {
         assertNull(quiet.openThreadId)
         val failed = subagentTimelineRow(agent("s", "failed").copy(result = "Build failed", startedAt = "2026-01-01T10:00:00Z", completedAt = "2026-01-01T10:02:05Z"), now)
         assertTrue(failed.failed)
+        assertTrue(failed.showStatus)
         assertEquals("Build failed", failed.detail)
         assertEquals("2m 05s", failed.elapsed)
+        val completedWithDetail = subagentTimelineRow(agent("s", "completed").copy(result = "All checks passed"), now)
+        assertEquals("All checks passed", completedWithDetail.detail)
+        assertFalse(completedWithDetail.showStatus)
         assertEquals("Stopped", subagentTimelineStatusLabel("interrupted"))
         assertEquals("Idle · resumable", subagentTimelineStatusLabel("idle"))
     }
@@ -131,5 +192,41 @@ class LiveTurnPresentationTest {
         assertEquals("Thinking", layout.thinkingLabel)
         val idle = liveTurnLayout(entries, null, null, emptyList(), streaming = false, hasRequests = false)
         assertEquals(LiveTurnLayout(null, emptyList(), null), idle)
+    }
+
+    @Test fun providerNativeSubagentWorkDetectsRunningActivityWithoutActiveRun() {
+        assertFalse(hasActiveProviderSubagentWork(listOf(command("c1", 1, "r1", "completed")), emptyList()))
+        assertTrue(hasActiveProviderSubagentWork(listOf(command("c1", 1, "r1", "running")), emptyList()))
+        assertTrue(hasActiveProviderSubagentWork(emptyList(), listOf(assistant("a1", 1, "r1", streaming = true))))
+    }
+
+    @Test fun userMessageFormattingCleansSystemEnvelopesWithoutTouchingNormalOrCodeMessages() {
+        val sysMsg = ConversationMessage(
+            id = "m1",
+            role = "user",
+            text = "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-06T08:19:26Z sender=parent content=Fix subagent status\n</SYSTEM_MESSAGE>",
+        )
+        val formattedSys = formatUserMessageForDisplay(sysMsg)
+        assertTrue(formattedSys.isSystemEnvelope)
+        assertEquals("Fix subagent status", formattedSys.text)
+
+        val taskNotif = ConversationMessage(
+            id = "m2",
+            role = "user",
+            text = "<task-notification><summary>Build finished</summary><result>APK ready</result></task-notification>",
+        )
+        val formattedNotif = formatUserMessageForDisplay(taskNotif)
+        assertTrue(formattedNotif.isSystemEnvelope)
+        assertEquals("Build finished\n\nAPK ready", formattedNotif.text)
+
+        val workflow = ConversationMessage(id = "m3", role = "user", text = "export const meta = {}", workflowScript = true)
+        val formattedWorkflow = formatUserMessageForDisplay(workflow)
+        assertTrue(formattedWorkflow.isWorkflowScript)
+        assertFalse(formattedWorkflow.isSystemEnvelope)
+
+        val codeBlock = ConversationMessage(id = "m4", role = "user", text = "```xml\n<SYSTEM_MESSAGE>example</SYSTEM_MESSAGE>\n```")
+        val formattedCode = formatUserMessageForDisplay(codeBlock)
+        assertFalse(formattedCode.isSystemEnvelope)
+        assertEquals(codeBlock.text, formattedCode.text)
     }
 }

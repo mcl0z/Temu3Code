@@ -326,7 +326,11 @@ class T3Client(
     private val inspector = InspectorStream(scope, lifecycleLock, object : InspectorStream.Host {
         override val epoch: Long get() = generation
         override fun subscribe(threadId: String, handler: (JsonObject) -> Unit): String =
-            subscribe("orchestration.subscribeThread", buildJsonObject { put("threadId", threadId); put("requestCompletionMarker", true) }, handler)
+            subscribe("orchestration.subscribeThread", buildJsonObject {
+                put("threadId", threadId)
+                put("requestCompletionMarker", true)
+                put("acceptBoundedSnapshot", true)
+            }, handler)
         override fun interrupt(requestId: String) { streams.remove(requestId); runCatching { send(EffectRpc.signal("Interrupt", requestId)) } }
         override suspend fun projection(threadId: String, epoch: Long): JsonObject =
             rpc("orchestration.getThreadProjection", buildJsonObject { put("threadId", threadId) }, epoch).jsonObject
@@ -2158,11 +2162,26 @@ class T3Client(
     }
     override suspend fun loadActivity(itemId: String) {
         val (captured, shared, owner) = synchronized(lifecycleLock) {
-            check(state.value.connection == ConnectionStatus.Connected && threadReady) { "Wait for a fresh thread connection" }
-            val threadId = state.value.selectedThreadId ?: error("Select a thread")
-            val item = presentationItems(projection).firstOrNull { it.string("id") == itemId } ?: error("Activity is unavailable")
-            check(activityDetailsOmitted(item)) { "Activity details are already loaded" }
-            val read = ActivityRead(generation, threadGeneration, projectionRevision, threadId, item)
+            check(state.value.connection == ConnectionStatus.Connected) { "Wait for a fresh thread connection" }
+            val selectedId = state.value.selectedThreadId
+            val primaryItem = if (threadReady && selectedId != null) {
+                presentationItems(projection).firstOrNull { it.string("id") == itemId }
+            } else null
+            val read = if (primaryItem != null && selectedId != null) {
+                check(activityDetailsOmitted(primaryItem)) { "Activity details are already loaded" }
+                ActivityRead(generation, threadGeneration, projectionRevision, selectedId, primaryItem, forInspector = false)
+            } else {
+                val inspected = inspector.findActivity(itemId)
+                if (inspected != null) {
+                    val (inspectorThreadId, inspectorRevision, inspectorItem) = inspected
+                    check(activityDetailsOmitted(inspectorItem)) { "Activity details are already loaded" }
+                    ActivityRead(generation, threadGeneration, inspectorRevision, inspectorThreadId, inspectorItem, forInspector = true)
+                } else {
+                    check(threadReady) { "Wait for a fresh thread connection" }
+                    if (selectedId == null) error("Select a thread")
+                    error("Activity is unavailable")
+                }
+            }
             // A second tap on the same item revision joins the read in flight instead of sending another.
             val joined = activityReads[read.key]
             if (joined != null) Triple(read, joined, false)
@@ -2182,9 +2201,16 @@ class T3Client(
     private suspend fun readActivity(itemId: String, captured: ActivityRead) {
         val sourceThreadId = captured.item.string("sourceThreadId").ifBlank { captured.threadId }
         val sourceItemId = captured.item.string("sourceItemId").ifBlank { captured.item.string("id") }
-        fun current() = captured.generation == generation && captured.selection == threadGeneration &&
-            captured.revision == projectionRevision && state.value.selectedThreadId == captured.threadId &&
-            state.value.connection == ConnectionStatus.Connected && threadReady
+        fun current() = captured.generation == generation &&
+            state.value.connection == ConnectionStatus.Connected &&
+            if (captured.forInspector) {
+                inspector.isCurrentRevision(captured.threadId, captured.revision)
+            } else {
+                captured.selection == threadGeneration &&
+                    captured.revision == projectionRevision &&
+                    state.value.selectedThreadId == captured.threadId &&
+                    threadReady
+            }
         val full = rpc("orchestration.getTurnItem", buildJsonObject {
             put("threadId", sourceThreadId); put("itemId", sourceItemId)
         }, captured.generation, guard = ::current).jsonObject["item"] as? JsonObject ?: error("Activity details are unavailable")
@@ -2196,15 +2222,25 @@ class T3Client(
             check(listOf("status", "startedAt", "completedAt", "updatedAt").all { full[it] == captured.item[it] }) {
                 "Activity changed; refresh its details"
             }
-            applyProjection(hydrateActivityProjection(projection, itemId, full), captured.threadId, authoritative = false)
+            if (captured.forInspector) {
+                check(inspector.hydrateActivity(captured.threadId, captured.revision, itemId, full)) {
+                    "Activity changed; load its details again"
+                }
+            } else {
+                applyProjection(hydrateActivityProjection(projection, itemId, full), captured.threadId, authoritative = false)
+            }
         }
     }
     private data class ActivityRead(
         val generation: Long, val selection: Long, val revision: Long, val threadId: String, val item: JsonObject,
+        val forInspector: Boolean = false,
     ) {
-        val key get() = ActivityReadKey(generation, selection, revision, threadId, item.string("id"))
+        val key get() = ActivityReadKey(generation, selection, revision, threadId, item.string("id"), forInspector)
     }
-    private data class ActivityReadKey(val generation: Long, val selection: Long, val revision: Long, val threadId: String, val itemId: String)
+    private data class ActivityReadKey(
+        val generation: Long, val selection: Long, val revision: Long, val threadId: String, val itemId: String,
+        val forInspector: Boolean = false,
+    )
     /** `orchestration.getTurnItem` reads in flight by connection, selection, projection revision and item (under [lifecycleLock]). */
     private val activityReads = HashMap<ActivityReadKey, CompletableDeferred<Unit>>()
     /**
@@ -4426,6 +4462,38 @@ class T3Client(
         }
     }
 
+    /**
+     * Fetches a point-in-time host CPU and memory snapshot via `server.getHostResources`.
+     * Returns null when disconnected, unsupported by an older server, or if the RPC fails.
+     */
+    suspend fun getHostResources(): HostResourcesSnapshot? {
+        val epoch = synchronized(lifecycleLock) {
+            if (socket == null || state.value.connection != ConnectionStatus.Connected) return null
+            generation
+        }
+        return try {
+            val reply = rpc("server.getHostResources", buildJsonObject {}, epoch).jsonObject
+            parseHostResourcesSnapshot(reply)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Updates the cached display name of [environmentId] in [state] and saved per-environment snapshots after a local rename. */
+    fun updateEnvironmentName(environmentId: String, name: String) = synchronized(lifecycleLock) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return@synchronized
+        environmentStates[environmentId]?.let { saved ->
+            saved.environment?.let { env -> environmentStates[environmentId] = saved.copy(environment = env.copy(name = trimmed)) }
+        }
+        mutable.update { current ->
+            val env = current.environment
+            if (env != null && env.id == environmentId) current.copy(environment = env.copy(name = trimmed)) else current
+        }
+    }
+
     override fun close() {
         disconnectNow(); forgetPullRequests { true }; environmentStates.clear(); shellCheckpoints.clear(); shellResume.forget(null); threadProjections.clear()
         // Only this client's own calls and socket end above; a pool shared with the probe, the renewer and sibling clients keeps its warm connections.
@@ -4568,4 +4636,39 @@ internal fun validatedEnvironmentUrl(value: String, allowInsecureHttp: Boolean =
         throw PairingException("This link uses unencrypted HTTP. Enable private LAN HTTP for this environment or use SSH/HTTPS.")
     }
     throw PairingException("Use HTTPS or SSH for remote environments. HTTP is only allowed for private LAN IP addresses with explicit consent.")
+}
+
+/** Parses `server.getHostResources` reply; accepts numeric epoch ms or ISO string for `sampledAt`. */
+internal fun parseHostResourcesSnapshot(reply: JsonObject): HostResourcesSnapshot? {
+    val sampledAt = (reply["sampledAt"] as? JsonPrimitive)
+        ?.takeIf { it !is JsonNull }
+        ?.content
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+    val cpuUtilization = (reply["cpuUtilization"] as? JsonPrimitive)
+        ?.takeUnless { it.isString }
+        ?.doubleOrNull
+        ?.takeIf { it.isFinite() && it >= 0.0 }
+    val cpuCount = (reply["cpuCount"] as? JsonPrimitive)
+        ?.takeUnless { it.isString }
+        ?.intOrNull
+        ?.takeIf { it > 0 }
+    val availableMemoryBytes = (reply["availableMemoryBytes"] as? JsonPrimitive)
+        ?.takeUnless { it.isString }
+        ?.longOrNull
+        ?.takeIf { it >= 0L }
+    val totalMemoryBytes = (reply["totalMemoryBytes"] as? JsonPrimitive)
+        ?.takeUnless { it.isString }
+        ?.longOrNull
+        ?.takeIf { it > 0L }
+    if (cpuUtilization == null && cpuCount == null && availableMemoryBytes == null && totalMemoryBytes == null) {
+        return null
+    }
+    return HostResourcesSnapshot(
+        sampledAt = sampledAt,
+        cpuUtilization = cpuUtilization,
+        cpuCount = cpuCount,
+        availableMemoryBytes = availableMemoryBytes,
+        totalMemoryBytes = totalMemoryBytes,
+    )
 }

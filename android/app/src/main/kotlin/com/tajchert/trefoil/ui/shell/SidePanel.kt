@@ -43,7 +43,7 @@ import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.core.model.ModelOption
 import com.tajchert.trefoil.core.model.ProviderInstance
 import com.tajchert.trefoil.core.model.ThreadSummary
-import com.tajchert.trefoil.ui.threadIsWorking
+import com.tajchert.trefoil.ui.effectiveSubagents
 import com.tajchert.trefoil.core.model.SideThreadKind
 import com.tajchert.trefoil.ui.LocalFixedClock
 import com.tajchert.trefoil.ui.SubagentRoster
@@ -233,10 +233,7 @@ internal fun SidePanelAgents(
 ) {
     val fixedClock = LocalFixedClock.current
     val anyActive = remember(roster, threads) {
-        roster.liveCount > 0 || (threads.isNotEmpty() && roster.subagents.any { s ->
-            val cid = s.childThreadId ?: return@any false
-            threads.firstOrNull { it.id == cid }?.let(::threadIsWorking) == true
-        })
+        effectiveSubagents(roster.subagents, threads).any { it.isActive }
     }
     var now by remember { mutableLongStateOf(fixedClock ?: System.currentTimeMillis()) }
     LaunchedEffect(anyActive) {

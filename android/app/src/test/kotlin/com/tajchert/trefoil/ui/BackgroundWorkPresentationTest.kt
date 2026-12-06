@@ -65,4 +65,27 @@ class BackgroundWorkPresentationTest {
     @Test fun detailsNeedsASubagent() {
         assertFalse(presentPendingBackgroundWork(listOf(PendingBackgroundTask("c", "command"), PendingBackgroundTask("m", "monitor")))!!.hasSubagents)
     }
+
+    @Test fun suppressesBackgroundWorkDuringStreamingActiveRunOrWhenSubagentsAreAlreadyVisibleInline() {
+        val tasks = listOf(subagent("s1", "Worker 1", "child-1"), subagent("s2", "Worker 2", "child-2"))
+        // Streaming reply or active run suppresses the bottom background-work card.
+        assertNull(backgroundWorkStatus(tasks, thinkingLabel = null, hasRequests = false, streaming = true))
+        assertNull(backgroundWorkStatus(tasks, thinkingLabel = null, hasRequests = false, activeRunId = "run-2"))
+
+        // When all background subagents are already visible inline in the timeline, suppress the duplicate bottom card.
+        val visibleEntries = listOf(
+            ConversationEntry.Activities(
+                listOf(
+                    ToolActivity("a1", "Worker 1", kind = "subagent", status = "running", runId = "r1", ordinal = 1, subagentId = "s1"),
+                    ToolActivity("a2", "Worker 2", kind = "subagent", status = "running", runId = "r1", ordinal = 2, subagentId = "s2"),
+                ),
+            ),
+        )
+        assertNull(backgroundWorkStatus(tasks, thinkingLabel = null, hasRequests = false, visibleEntries = visibleEntries))
+
+        // Mixed tasks keep non-subagent commands while dropping already-visible subagents.
+        val mixed = tasks + PendingBackgroundTask("cmd-1", "command", "npm test")
+        val remaining = backgroundWorkStatus(mixed, thinkingLabel = null, hasRequests = false, visibleEntries = visibleEntries)!!
+        assertEquals(listOf("cmd-1"), remaining.items.map { it.taskId })
+    }
 }

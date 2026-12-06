@@ -65,7 +65,7 @@ private fun decodeSideCollapsed(code: Int): Int = if (code <= -SIDE_COLLAPSED_OF
  * - Code rows store a document row index (`>= 0`) or [SIDE_ROW_EMPTY] (`-1`) in each side.
  */
 internal class SideBySideDiffRows(
-    private val document: DiffDocument,
+    internal val document: DiffDocument,
     internal val leftCodes: IntArray,
     internal val rightCodes: IntArray,
 ) {
@@ -122,6 +122,7 @@ internal class SideBySideDiffRows(
     }
 
     fun indexOfRow(rowIndex: Int): Int {
+        if (rowIndex < 0) return -1
         for (i in 0 until size) {
             if (leftCodes[i] == rowIndex || rightCodes[i] == rowIndex) return i
         }

@@ -31,6 +31,7 @@ import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.platform.platformScreenWidthDp
+import com.tajchert.trefoil.ui.tr
 
 /** What the inline card shows. [Ready] carries the page; its `toString` never prints content. */
 internal sealed interface HtmlRenderState {
@@ -38,6 +39,7 @@ internal sealed interface HtmlRenderState {
     data object Offline : HtmlRenderState
     data object Failed : HtmlRenderState
     data object TooLarge : HtmlRenderState
+    data object TooLargeUnforceable : HtmlRenderState
     class Ready(val html: String) : HtmlRenderState {
         override fun toString() = "Ready(content=***)"
     }
@@ -65,18 +67,20 @@ internal fun HtmlRenderCard(reference: HtmlRenderReference, modifier: Modifier =
     }
     var attempt by remember(reference, environment, thread, loader) { mutableIntStateOf(0) }
     var failedAttempt by remember(reference, environment, thread, loader) { mutableIntStateOf(-1) }
+    var allowOversized by remember(reference, environment, thread, loader) { mutableStateOf(false) }
     // A connection blink shorter than a recomposition can make load() answer NotCurrent while canDownload never changed.
     val canDownloadNow by rememberUpdatedState(ui.canDownload)
     var notCurrentRetries by remember(reference, environment, thread, loader) { mutableIntStateOf(0) }
     // Leaving the thread disposes this effect, which cancels the transfer. Failures wait for an explicit Retry.
-    LaunchedEffect(reference, environment, thread, loader, ui.canDownload, attempt) {
+    LaunchedEffect(reference, environment, thread, loader, ui.canDownload, attempt, allowOversized) {
         if (loader == null || environment == null || thread == null) return@LaunchedEffect
         val current = state
-        if (current is HtmlRenderState.Ready || current is HtmlRenderState.TooLarge) return@LaunchedEffect
+        if (current is HtmlRenderState.Ready || current is HtmlRenderState.TooLargeUnforceable) return@LaunchedEffect
+        if (current is HtmlRenderState.TooLarge && !allowOversized) return@LaunchedEffect
         if (current is HtmlRenderState.Failed && failedAttempt == attempt) return@LaunchedEffect
         if (!ui.canDownload) { state = cachedState() ?: HtmlRenderState.Offline; return@LaunchedEffect }
         state = HtmlRenderState.Loading
-        state = when (val result = loader.load(reference, environment, thread)) {
+        state = when (val result = loader.load(reference, environment, thread, allowOversized = allowOversized)) {
             is HtmlRenderFetch.Ready -> HtmlRenderState.Ready(result.html)
             HtmlRenderFetch.NotCurrent -> {
                 // Rerun once or twice (bounded) if the connection is back; otherwise Offline offers Retry.
@@ -84,6 +88,7 @@ internal fun HtmlRenderCard(reference: HtmlRenderReference, modifier: Modifier =
                 HtmlRenderState.Offline
             }
             HtmlRenderFetch.TooLarge -> HtmlRenderState.TooLarge
+            HtmlRenderFetch.TooLargeUnforceable -> HtmlRenderState.TooLargeUnforceable
             HtmlRenderFetch.Failed -> HtmlRenderState.Failed.also { failedAttempt = attempt }
         }
     }
@@ -105,6 +110,11 @@ internal fun HtmlRenderCard(reference: HtmlRenderReference, modifier: Modifier =
         onPageFailure = {
             failedAttempt = attempt
             state = HtmlRenderState.Failed
+        },
+        onForceLoad = {
+            allowOversized = true
+            state = HtmlRenderState.Loading
+            attempt++
         },
     )
 }
@@ -142,6 +152,7 @@ internal fun HtmlRenderCardContent(
     onRetry: () -> Unit = {},
     network: HtmlRenderNetworkAccess = HtmlRenderNetworkAccess.Offline,
     onPageFailure: () -> Unit = {},
+    onForceLoad: (() -> Unit)? = null,
 ) {
     val c = Tf.colors
     val shape = RoundedCornerShape(14.dp)
@@ -200,7 +211,12 @@ internal fun HtmlRenderCardContent(
                     HtmlRenderState.Offline -> StateMessage("Reconnect to load “${reference.title}”") {
                         if (canRetry) TextButton(onClick = onRetry) { Text("Retry", style = TrefoilType.meta) }
                     }
-                    HtmlRenderState.TooLarge -> StateMessage("“${reference.title}” is too large to preview")
+                    HtmlRenderState.TooLarge -> StateMessage(tr("“${reference.title}” is too large to preview", "“${reference.title}” 体积过大，默认未预览")) {
+                        if (canRetry && onForceLoad != null) {
+                            TextButton(onClick = onForceLoad) { Text(tr("Load preview anyway", "仍然加载预览"), style = TrefoilType.meta) }
+                        }
+                    }
+                    HtmlRenderState.TooLargeUnforceable -> StateMessage(tr("“${reference.title}” exceeds the 50 MB preview limit", "“${reference.title}” 超过 50 MB 预览上限，无法加载"))
                     HtmlRenderState.Failed -> StateMessage("Unable to load “${reference.title}”") {
                         if (canRetry) TextButton(onClick = onRetry) { Text("Retry", style = TrefoilType.meta) }
                     }

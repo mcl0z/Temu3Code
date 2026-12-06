@@ -53,7 +53,9 @@ import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.focusRing
-import com.tajchert.trefoil.ui.platform.rememberPlatformShareText
+import com.tajchert.trefoil.ui.platform.rememberPlatformSaveMarkdown
+import com.tajchert.trefoil.ui.platform.rememberPlatformShareTextWithTitle
+import kotlinx.coroutines.delay
 
 /* ---------- Messages ---------- */
 
@@ -170,6 +172,7 @@ internal fun MessageRow(
     showMetadata: Boolean,
     showStreamingIndicator: Boolean = true,
     deliveryStatus: UserMessageDeliveryStatus? = null,
+    shareTitle: String? = null,
 ) {
     val c = Tf.colors
     val user = message.role == "user"
@@ -183,14 +186,37 @@ internal fun MessageRow(
             FreshSessionDividerRow(Modifier.padding(bottom = 10.dp))
         }
         if (user) {
-            if (message.text.isNotBlank()) Surface(shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp), color = c.s2, contentColor = c.text,
+            val displayUser = remember(message.text, message.workflowScript) { formatUserMessageForDisplay(message) }
+            if (displayUser.isWorkflowScript) {
+                WorkflowScriptMessageBubble(
+                    messageId = message.id,
+                    script = displayUser.text,
+                    modifier = if (layout.wide) Modifier.widthIn(max = layout.bubbleMax.dp) else Modifier.maxWidthFraction(.86f),
+                )
+            } else if (displayUser.text.isNotBlank()) Surface(shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp), color = c.s2, contentColor = c.text,
                 modifier = (if (layout.wide) Modifier.widthIn(max = layout.bubbleMax.dp) else Modifier.maxWidthFraction(.86f)).testTag("user-message-bubble")) {
                 // A message that quotes an assistant response shows the quote as a block, never the raw `t3-citation://` link.
-                val citations = remember(message.text) { collectAssistantCitations(message.text) }
-                SelectionContainer {
-                    // A thread reference shows as a chip with its label, never the `t3-context:` link (see UserWords).
-                    if (citations.isEmpty()) UserWords(message.text, Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
-                    else CitedUserText(message.text, citations, Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+                val citations = remember(displayUser.text) { collectAssistantCitations(displayUser.text) }
+                Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (displayUser.isSystemEnvelope) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(TfIcons.Agents, contentDescription = null, modifier = Modifier.size(13.dp), tint = c.muted)
+                            Text(
+                                text = tr("System message", "系统消息"),
+                                style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                                color = c.muted,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    SelectionContainer {
+                        // A thread reference shows as a chip with its label, never the `t3-context:` link (see UserWords).
+                        if (citations.isEmpty()) UserWords(displayUser.text, Modifier)
+                        else CitedUserText(displayUser.text, citations, Modifier)
+                    }
                 }
             }
         } else {
@@ -232,17 +258,117 @@ internal fun MessageRow(
                     )
                 }
                 // Wide column: with no timestamp in front, pull the 48dp button left so its glyph lines up with the prose edge (the hit area keeps its size).
-                if (!user && showMetadata) Box(if (layout.wide && time == null) Modifier.offset(x = (-16).dp) else Modifier) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        TfIconButton(Icons.Default.ContentCopy, tr("Copy response", "复制回复"), { clipboard.setText(AnnotatedString(message.text)) }, iconSize = 15.dp, tint = c.muted)
-                        if (message.text.isNotBlank()) {
-                            val share = rememberPlatformShareText()
-                            TfIconButton(Icons.Default.Share, tr("Share response", "分享回复"), { share(message.text) }, iconSize = 15.dp, tint = c.muted)
+                if (!user && showMetadata) {
+                    AssistantMessageActionBar(
+                        message = message,
+                        suggestedTitle = shareTitle?.takeIf { it.isNotBlank() } ?: deriveShareTitle(message.text),
+                        offsetForWide = layout.wide && time == null,
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun deriveShareTitle(markdown: String): String? =
+    markdown.lineSequence()
+        .map { it.trim().trimStart('#', '-', '*', '>', ' ') }
+        .firstOrNull { it.isNotBlank() }
+        ?.take(48)
+
+@Composable
+private fun AssistantMessageActionBar(
+    message: ConversationMessage,
+    suggestedTitle: String?,
+    offsetForWide: Boolean,
+) {
+    val c = Tf.colors
+    val clipboard = LocalClipboardManager.current
+    val saveMarkdown = rememberPlatformSaveMarkdown()
+    val shareWithTitle = rememberPlatformShareTextWithTitle()
+    var copied by remember(message.id) { mutableStateOf(false) }
+    var shared by remember(message.id) { mutableStateOf(false) }
+    var shareMenuOpen by remember(message.id) { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1500L)
+            copied = false
+        }
+    }
+    LaunchedEffect(shared) {
+        if (shared) {
+            delay(1500L)
+            shared = false
+        }
+    }
+
+    Box(if (offsetForWide) Modifier.offset(x = (-16).dp) else Modifier) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TfIconButton(
+                icon = if (copied) TfIcons.Check else Icons.Default.ContentCopy,
+                label = tr("Copy response", "复制回复"),
+                onClick = {
+                    clipboard.setText(AnnotatedString(message.text))
+                    copied = true
+                },
+                iconSize = 15.dp,
+                tint = if (copied) c.green else c.muted,
+                tooltip = if (copied) tr("Copied", "已复制") else tr("Copy response", "复制回复"),
+            )
+            if (message.text.isNotBlank()) {
+                Box {
+                    TfIconButton(
+                        icon = if (shared) TfIcons.Check else Icons.Default.Share,
+                        label = tr("Share response", "分享回复"),
+                        onClick = {
+                            if (saveMarkdown == null) {
+                                shareWithTitle(message.text, suggestedTitle)
+                            } else {
+                                shareMenuOpen = true
+                            }
+                        },
+                        iconSize = 15.dp,
+                        tint = if (shared) c.green else c.muted,
+                        tooltip = tr("Share response", "分享回复"),
+                    )
+                    if (saveMarkdown != null) {
+                        DropdownMenu(
+                            expanded = shareMenuOpen,
+                            onDismissRequest = { shareMenuOpen = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text(tr("Save as .md file", "保存为 .md 文件")) },
+                                leadingIcon = { Icon(TfIcons.File, null, Modifier.size(16.dp), tint = c.muted) },
+                                onClick = {
+                                    shareMenuOpen = false
+                                    if (saveMarkdown(message.text, suggestedTitle)) {
+                                        shared = true
+                                    }
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(tr("Copy Markdown", "复制 Markdown")) },
+                                leadingIcon = { Icon(Icons.Default.ContentCopy, null, Modifier.size(16.dp), tint = c.muted) },
+                                onClick = {
+                                    shareMenuOpen = false
+                                    clipboard.setText(AnnotatedString(message.text))
+                                    shared = true
+                                },
+                            )
                         }
-                        val onCite = LocalAssistantCiting.current.onCite
-                        if (onCite != null && message.text.isNotBlank()) TfIconButton(TfIcons.Quote, tr("Cite part of this response", "引用此回复片段"), { onCite(message) }, iconSize = 15.dp, tint = c.muted)
                     }
                 }
+            }
+            val onCite = LocalAssistantCiting.current.onCite
+            if (onCite != null && message.text.isNotBlank()) {
+                TfIconButton(
+                    icon = TfIcons.Quote,
+                    label = tr("Cite part of this response", "引用此回复片段"),
+                    onClick = { onCite(message) },
+                    iconSize = 15.dp,
+                    tint = c.muted,
+                )
             }
         }
     }
@@ -621,6 +747,126 @@ internal fun QuickReplies(requests: List<RuntimeRequest>, enabled: Boolean, resp
     ReadingDock {
         Row(Modifier.fillMaxWidth().horizontalScroll(scroll).padding(horizontal = if (LocalConversationLayout.current.wide) 0.dp else 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             question.options.forEach { option -> TfChip(option, onClick = { respond(request.id, "accept", mapOf(question.id to listOf(option))) }, enabled = enabled) }
+        }
+    }
+}
+
+internal data class DisplayUserMessage(
+    val text: String,
+    val isSystemEnvelope: Boolean = false,
+    val isWorkflowScript: Boolean = false,
+)
+
+private val SYSTEM_MESSAGE_ENVELOPE = Regex(
+    "^(?:The following is a <SYSTEM_MESSAGE>[^\\n]*(?:\\n+It is provided by the system[^\\n]*)?\\s*)?<SYSTEM_MESSAGE>\\s*([\\s\\S]*?)\\s*</SYSTEM_MESSAGE>\\s*$",
+    RegexOption.IGNORE_CASE,
+)
+private val TASK_NOTIFICATION_ENVELOPE = Regex(
+    "^<task-notification>\\s*([\\s\\S]*?)\\s*</task-notification>\\s*$",
+    RegexOption.IGNORE_CASE,
+)
+private val USER_REQUEST_ENVELOPE = Regex(
+    "^<USER_REQUEST>\\s*([\\s\\S]*?)\\s*</USER_REQUEST>\\s*$",
+    RegexOption.IGNORE_CASE,
+)
+private val SYSTEM_MESSAGE_HEADER = Regex(
+    "^\\[Message\\]\\s+(?:(?:timestamp|sender|priority|from|to|id)=\\S+\\s+)*content=",
+    RegexOption.IGNORE_CASE,
+)
+private val TASK_SUMMARY_TAG = Regex("<summary>\\s*([\\s\\S]*?)\\s*</summary>", RegexOption.IGNORE_CASE)
+private val TASK_RESULT_TAG = Regex("<result>\\s*([\\s\\S]*?)\\s*</result>", RegexOption.IGNORE_CASE)
+private val TASK_INNER_TAG = Regex("</?(?:task-id|status|summary|result|output-file|subagent|message)(?:\\s[^>]*)?>", RegexOption.IGNORE_CASE)
+
+/**
+ * Formats user-role messages that carry explicit system/subagent wrappers (`<SYSTEM_MESSAGE>`, `<task-notification>`,
+ * `<USER_REQUEST>`, `[Message] timestamp=... content=`) or `workflowScript` metadata into clean display text without
+ * disturbing normal user prompts or fenced code blocks.
+ */
+internal fun formatUserMessageForDisplay(message: ConversationMessage): DisplayUserMessage {
+    if (message.workflowScript == true) {
+        return DisplayUserMessage(text = message.text, isSystemEnvelope = false, isWorkflowScript = true)
+    }
+    val trimmed = message.text.trim()
+    if (trimmed.isEmpty() || trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+        return DisplayUserMessage(text = message.text)
+    }
+    SYSTEM_MESSAGE_ENVELOPE.matchEntire(trimmed)?.let { match ->
+        val body = match.groupValues[1].trim().replace(SYSTEM_MESSAGE_HEADER, "").trim()
+        if (body.isNotEmpty()) return DisplayUserMessage(text = body, isSystemEnvelope = true)
+    }
+    TASK_NOTIFICATION_ENVELOPE.matchEntire(trimmed)?.let { match ->
+        val inner = match.groupValues[1]
+        val summary = TASK_SUMMARY_TAG.find(inner)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+        val result = TASK_RESULT_TAG.find(inner)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+        val formatted = listOfNotNull(summary, result).distinct().joinToString("\n\n")
+            .ifBlank { inner.replace(TASK_INNER_TAG, " ").trim() }
+        if (formatted.isNotEmpty()) return DisplayUserMessage(text = formatted, isSystemEnvelope = true)
+    }
+    USER_REQUEST_ENVELOPE.matchEntire(trimmed)?.let { match ->
+        val body = match.groupValues[1].trim()
+        if (body.isNotEmpty()) return DisplayUserMessage(text = body, isSystemEnvelope = false)
+    }
+    if (SYSTEM_MESSAGE_HEADER.containsMatchIn(trimmed)) {
+        val body = trimmed.replace(SYSTEM_MESSAGE_HEADER, "").trim()
+        if (body.isNotEmpty()) return DisplayUserMessage(text = body, isSystemEnvelope = true)
+    }
+    return DisplayUserMessage(text = message.text)
+}
+
+@Composable
+private fun WorkflowScriptMessageBubble(
+    messageId: String,
+    script: String,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    var expanded by rememberSaveable("workflow-script:$messageId") { mutableStateOf(false) }
+    val toggleLabel = if (expanded) tr("Hide workflow script", "收起工作流脚本") else tr("Show workflow script", "展开工作流脚本")
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = c.s2,
+        contentColor = c.text,
+        border = BorderStroke(1.dp, c.line),
+        modifier = modifier.testTag("workflow-script-bubble"),
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                Modifier.fillMaxWidth()
+                    .heightIn(min = 40.dp)
+                    .focusRing(RoundedCornerShape(16.dp))
+                    .handPointer()
+                    .clickable(role = Role.Button, onClickLabel = toggleLabel) { expanded = !expanded }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(TfIcons.Terminal, contentDescription = null, modifier = Modifier.size(15.dp), tint = c.muted)
+                Text(
+                    text = tr("Workflow script", "工作流脚本"),
+                    modifier = Modifier.weight(1f),
+                    style = TrefoilType.meta.copy(fontWeight = FontWeight.Medium),
+                    color = c.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Icon(
+                    if (expanded) TfIcons.ChevronDown else TfIcons.ChevronRight,
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp),
+                    tint = c.muted,
+                )
+            }
+            if (expanded && script.isNotBlank()) {
+                HorizontalDivider(color = c.line)
+                SelectionContainer {
+                    Text(
+                        text = script,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        style = TrefoilType.mono,
+                        color = c.text,
+                    )
+                }
+            }
         }
     }
 }

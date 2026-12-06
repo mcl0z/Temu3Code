@@ -17,6 +17,8 @@ import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -33,6 +35,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -50,6 +53,17 @@ import com.tajchert.trefoil.ui.adaptive.windowSizeDp
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.onSecondaryPress
 import com.tajchert.trefoil.ui.adaptive.focusRing
+import java.util.Locale
+import kotlin.math.round
+import kotlin.math.roundToInt
+
+internal data class MachineExtrasUi(
+    val onRename: ((SavedEnvironment, String) -> Unit)? = null,
+    val hostResources: HostResourcesSnapshot? = null,
+    val onRefreshHostResources: (() -> Unit)? = null,
+)
+
+internal val LocalMachineExtras = staticCompositionLocalOf { MachineExtrasUi() }
 
 /** Text-field styling shared by the connect flows: accent focus, line border, s1 container. */
 @Composable
@@ -119,11 +133,22 @@ internal fun MachinesScreen(
     onAllowLocalHttp: (SavedEnvironment, Boolean) -> Unit = { _, _ -> },
     expandedRoutes: Set<String> = emptySet(),
     onOpenUsage: (() -> Unit)? = null,
+    onRename: ((SavedEnvironment, String) -> Unit)? = null,
+    hostResources: HostResourcesSnapshot? = null,
 ) {
     val c = Tf.colors
+    val extras = LocalMachineExtras.current
+    val effectiveRename = onRename ?: extras.onRename
+    val effectiveResources = hostResources ?: extras.hostResources
+    LaunchedEffect(state.environment?.id, state.connection) {
+        if (state.connection == ConnectionStatus.Connected) extras.onRefreshHostResources?.invoke()
+    }
     // Saved by id: a restored dialog needs the machine to still exist, else it stays closed.
     var forgettingId by rememberSaveable { mutableStateOf<String?>(null) }
     val forgetting = saved.firstOrNull { it.id == forgettingId }
+    var renamingId by rememberSaveable { mutableStateOf<String?>(null) }
+    val renaming = saved.firstOrNull { it.id == renamingId }
+    val requestRename: ((SavedEnvironment) -> Unit)? = effectiveRename?.let { { env -> renamingId = env.id } }
     // The list-detail selection lives here, above the layout switch, so it survives the container crossing 840dp and back.
     // Machine ids are not secrets; a forgotten or unknown id falls back to the connected (else first) machine.
     var chosenId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -133,15 +158,18 @@ internal fun MachinesScreen(
             MachinesLayout.FirstRunCard -> MachinesFirstRun(containerWidth, state, onBack, onPair, onSsh)
             MachinesLayout.ListDetail -> MachinesListDetail(
                 state, saved, probes, chosenId, onChoose = { chosenId = it }, onConnect = onConnect, onForget = { forgettingId = it.id }, onPair = onPair, onSsh = onSsh,
-                onDisconnect = onDisconnect, onBack = onBack, onAllowLocalHttp = onAllowLocalHttp, onOpenUsage = onOpenUsage)
+                onDisconnect = onDisconnect, onBack = onBack, onAllowLocalHttp = onAllowLocalHttp, onOpenUsage = onOpenUsage,
+                onRename = requestRename, hostResources = effectiveResources)
             MachinesLayout.Column -> MachinesWideColumn(
                 state = state, saved = saved, probes = probes, onConnect = onConnect,
                 onForget = { forgettingId = it.id }, onPair = onPair, onSsh = onSsh, onDisconnect = onDisconnect, onBack = onBack,
-                onAllowLocalHttp = onAllowLocalHttp, expandedRoutes = expandedRoutes)
+                onAllowLocalHttp = onAllowLocalHttp, expandedRoutes = expandedRoutes,
+                onRename = requestRename, hostResources = effectiveResources)
             else -> MachinesColumn(
                 state = state, saved = saved, probes = probes, onConnect = onConnect,
                 onForget = { forgettingId = it.id }, onPair = onPair, onSsh = onSsh, onDisconnect = onDisconnect, onBack = onBack,
-                onAllowLocalHttp = onAllowLocalHttp, expandedRoutes = expandedRoutes)
+                onAllowLocalHttp = onAllowLocalHttp, expandedRoutes = expandedRoutes,
+                onRename = requestRename, hostResources = effectiveResources)
         }
     }
     forgetting?.let { environment ->
@@ -151,6 +179,59 @@ internal fun MachinesScreen(
             confirmButton = { TextButton(onClick = { forgettingId = null; onForget(environment) }) { Text(tr("Forget", "移除"), color = c.red) } },
             dismissButton = { TextButton(onClick = { forgettingId = null }) { Text(tr("Cancel", "取消")) } })
     }
+    if (renaming != null && effectiveRename != null) {
+        RenameMachineDialog(
+            environment = renaming,
+            onDismiss = { renamingId = null },
+            onConfirm = { newName ->
+                renamingId = null
+                effectiveRename(renaming, newName)
+            },
+        )
+    }
+}
+
+@Composable
+private fun RenameMachineDialog(
+    environment: SavedEnvironment,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    val c = Tf.colors
+    var draft by rememberSaveable(environment.id) { mutableStateOf(environment.name) }
+    val trimmed = draft.trim()
+    val canSave = trimmed.isNotEmpty()
+    val submit = { if (canSave) onConfirm(trimmed) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = c.sheet,
+        shape = RoundedCornerShape(28.dp),
+        icon = { Icon(TfIcons.Edit, null, tint = c.accent) },
+        title = { Text(tr("Rename machine", "重命名设备")) },
+        text = {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                label = { Text(tr("Display name", "显示名称")) },
+                singleLine = true,
+                shape = TfFieldShape,
+                colors = tfFieldColors(),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { submit() }),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = submit, enabled = canSave) {
+                Text(tr("Save", "保存"))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(tr("Cancel", "取消"), color = c.muted)
+            }
+        },
+    )
 }
 
 /** Today's Machines list on a phone-width container. */
@@ -159,6 +240,7 @@ private fun MachinesColumn(
     state: ClientState, saved: List<SavedEnvironment>, probes: Map<String, MachineProbe>,
     onConnect: (SavedEnvironment) -> Unit, onForget: (SavedEnvironment) -> Unit, onPair: () -> Unit, onSsh: () -> Unit, onDisconnect: () -> Unit,
     onBack: (() -> Unit)?, onAllowLocalHttp: (SavedEnvironment, Boolean) -> Unit, expandedRoutes: Set<String>,
+    onRename: ((SavedEnvironment) -> Unit)? = null, hostResources: HostResourcesSnapshot? = null,
 ) {
     val c = Tf.colors
     Column(Modifier.fillMaxSize()) {
@@ -178,9 +260,12 @@ private fun MachinesColumn(
             if (saved.isNotEmpty()) {
                 item { Text(tr("SAVED", "已保存"), style = TrefoilType.section, color = c.muted, modifier = Modifier.padding(start = 4.dp, top = 20.dp, bottom = 10.dp)) }
                 items(saved, key = { it.id }) { environment ->
-                    MachineCard(environment, state.environment?.id == environment.id, state, machineStatus(environment, state, probes), onConnect = { onConnect(environment) },
+                    val current = state.environment?.id == environment.id
+                    MachineCard(environment, current, state, machineStatus(environment, state, probes), onConnect = { onConnect(environment) },
                         onForget = { onForget(environment) }, onDisconnect = onDisconnect, modifier = Modifier.padding(bottom = 10.dp),
-                        onAllowLocalHttp = { onAllowLocalHttp(environment, it) }, routesExpanded = environment.id in expandedRoutes)
+                        onAllowLocalHttp = { onAllowLocalHttp(environment, it) }, routesExpanded = environment.id in expandedRoutes,
+                        onRename = onRename?.let { { it(environment) } },
+                        hostResources = if (current) hostResources else null)
                 }
             }
             item {
@@ -200,6 +285,7 @@ private fun MachinesWideColumn(
     state: ClientState, saved: List<SavedEnvironment>, probes: Map<String, MachineProbe>,
     onConnect: (SavedEnvironment) -> Unit, onForget: (SavedEnvironment) -> Unit, onPair: () -> Unit, onSsh: () -> Unit, onDisconnect: () -> Unit,
     onBack: (() -> Unit)?, onAllowLocalHttp: (SavedEnvironment, Boolean) -> Unit, expandedRoutes: Set<String>,
+    onRename: ((SavedEnvironment) -> Unit)? = null, hostResources: HostResourcesSnapshot? = null,
 ) {
     val c = Tf.colors
     val brandTop = if (state.environment == null && onBack == null) 24.dp else 0.dp
@@ -217,11 +303,16 @@ private fun MachinesWideColumn(
         }
         if (saved.isNotEmpty()) {
             item { Text(tr("SAVED", "已保存"), style = TrefoilType.section, color = c.muted, modifier = Modifier.padding(start = 4.dp, top = 8.dp)) }
-            @Composable fun Card(environment: SavedEnvironment, modifier: Modifier, fillHeight: Boolean) = MachineCard(
-                environment, state.environment?.id == environment.id, state, machineStatus(environment, state, probes), onConnect = { onConnect(environment) },
-                onForget = { onForget(environment) }, onDisconnect = onDisconnect, modifier = modifier.testTag("machine-card-${environment.id}"),
-                onAllowLocalHttp = { onAllowLocalHttp(environment, it) }, routesExpanded = environment.id in expandedRoutes, roomy = true, fillHeight = fillHeight,
-            )
+            @Composable fun Card(environment: SavedEnvironment, modifier: Modifier, fillHeight: Boolean) {
+                val current = state.environment?.id == environment.id
+                MachineCard(
+                    environment, current, state, machineStatus(environment, state, probes), onConnect = { onConnect(environment) },
+                    onForget = { onForget(environment) }, onDisconnect = onDisconnect, modifier = modifier.testTag("machine-card-${environment.id}"),
+                    onAllowLocalHttp = { onAllowLocalHttp(environment, it) }, routesExpanded = environment.id in expandedRoutes, roomy = true, fillHeight = fillHeight,
+                    onRename = onRename?.let { { it(environment) } },
+                    hostResources = if (current) hostResources else null,
+                )
+            }
             if (saved.size == 1) {
                 items(saved, key = { it.id }) { environment -> Card(environment, Modifier.wrapContentWidth(Alignment.Start).widthIn(max = MachinesLayoutSpec.SingleCardMax.dp), fillHeight = false) }
             } else {
@@ -315,6 +406,7 @@ private fun MachinesListDetail(
     state: ClientState, saved: List<SavedEnvironment>, probes: Map<String, MachineProbe>, chosenId: String?, onChoose: (String) -> Unit,
     onConnect: (SavedEnvironment) -> Unit, onForget: (SavedEnvironment) -> Unit, onPair: () -> Unit, onSsh: () -> Unit, onDisconnect: () -> Unit,
     onBack: (() -> Unit)?, onAllowLocalHttp: (SavedEnvironment, Boolean) -> Unit, onOpenUsage: (() -> Unit)?,
+    onRename: ((SavedEnvironment) -> Unit)? = null, hostResources: HostResourcesSnapshot? = null,
 ) {
     val c = Tf.colors
     val selected = selectedMachine(saved, chosenId, state.environment?.id)
@@ -346,7 +438,9 @@ private fun MachinesListDetail(
                 MachineInspector(
                     selected, state, machineStatus(selected, state, probes), onConnect = { onConnect(selected) }, onDisconnect = onDisconnect,
                     onForget = { onForget(selected) }, onAllowLocalHttp = { onAllowLocalHttp(selected, it) }, onOpenUsage = onOpenUsage,
-                    modifier = Modifier.fillMaxSize())
+                    modifier = Modifier.fillMaxSize(),
+                    onRename = onRename?.let { { it(selected) } },
+                    hostResources = if (state.environment?.id == selected.id) hostResources else null)
             }
         },
     )
@@ -429,6 +523,7 @@ private fun MachineAvatar(environment: SavedEnvironment, status: MachineStatus, 
 private fun MachineInspector(
     environment: SavedEnvironment, state: ClientState, status: MachineStatus, onConnect: () -> Unit, onDisconnect: () -> Unit, onForget: () -> Unit,
     onAllowLocalHttp: (Boolean) -> Unit, onOpenUsage: (() -> Unit)?, modifier: Modifier = Modifier,
+    onRename: (() -> Unit)? = null, hostResources: HostResourcesSnapshot? = null,
 ) {
     val c = Tf.colors
     val current = state.environment?.id == environment.id
@@ -465,6 +560,11 @@ private fun MachineInspector(
                 } else {
                     Button(onClick = onConnect, enabled = !state.busy, colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)) { Text(tr("Connect", "连接")) }
                 }
+                if (onRename != null) {
+                    OutlinedButton(onClick = onRename, enabled = !state.busy, border = BorderStroke(1.dp, c.line), colors = ButtonDefaults.outlinedButtonColors(contentColor = c.text)) {
+                        Icon(TfIcons.Edit, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(tr("Rename", "重命名"))
+                    }
+                }
                 OutlinedButton(onClick = onForget, enabled = !state.busy, border = BorderStroke(1.dp, c.line), colors = ButtonDefaults.outlinedButtonColors(contentColor = c.red)) {
                     Icon(TfIcons.Trash, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(tr("Forget", "移除"))
                 }
@@ -479,6 +579,8 @@ private fun MachineInspector(
                     // The tightest limit reads in its severity colour and is the widest tile: its chevron must not squeeze "NN% left".
                     if (tightest != null) SummaryTile(tr("Tightest limit", "剩余最少额度"), tr("$tightest% left", "剩余 $tightest%"), limitSeverity(tightest).color(c), Modifier.weight(1.3f).fillMaxHeight(), onClick = onOpenUsage)
                 }
+                val resourcesLine = hostResources?.let { formatHostResourcesSummary(it, state.hostPressure?.diskFreeBytes) }
+                if (resourcesLine != null) HostResourcesStrip(resourcesLine, Modifier.fillMaxWidth())
             }
             val card = RoundedCornerShape(16.dp)
             RoutesSection(environment, activeRoute, onAllowLocalHttp, Modifier.fillMaxWidth().clip(card).background(c.s1).border(1.dp, c.line, card).padding(horizontal = 20.dp, vertical = 18.dp), enabled = !state.busy)
@@ -528,6 +630,8 @@ private fun MachineCard(
     roomy: Boolean = false,
     /** The card sits in a row of equal-height cards: free space goes above the footer so the footers line up. */
     fillHeight: Boolean = false,
+    onRename: (() -> Unit)? = null,
+    hostResources: HostResourcesSnapshot? = null,
 ) {
     val c = Tf.colors
     var menu by remember { mutableStateOf(false) }
@@ -583,9 +687,13 @@ private fun MachineCard(
         Box {
             TfIconButton(TfIcons.More, tr("Options for ${environment.name}", "${environment.name} 的选项"), { menu = true }, Modifier.size(if (roomy) 48.dp else 40.dp), iconSize = 20.dp, tint = c.muted)
             DropdownMenu(menu, { menu = false }, containerColor = c.sheet, shape = RoundedCornerShape(16.dp)) {
-                MachineMenuItems(current, state, onDisconnect, onForget) { menu = false }
+                MachineMenuItems(current, state, onDisconnect, onForget, close = { menu = false }, onRename = onRename)
             }
         }
+    }
+    val resourcesLine = if (live && hostResources != null) formatHostResourcesSummary(hostResources, state.hostPressure?.diskFreeBytes) else null
+    if (resourcesLine != null) {
+        HostResourcesStrip(resourcesLine, Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 10.dp))
     }
     if (fillHeight) Spacer(Modifier.weight(1f))
     if (roomy) HorizontalDivider(color = c.line)
@@ -603,14 +711,98 @@ private fun MachineCard(
 internal fun ColumnScope.MachineMenuItems(
     current: Boolean, state: ClientState,
     onDisconnect: () -> Unit, onForget: () -> Unit, close: () -> Unit,
+    onRename: (() -> Unit)? = null,
 ) {
     val c = Tf.colors
     if (current) DropdownMenuItem(
         text = { Text(tr("Disconnect", "断开")) }, leadingIcon = { Icon(TfIcons.Disconnect, null, Modifier.size(20.dp)) },
         onClick = { close(); onDisconnect() })
+    if (onRename != null) DropdownMenuItem(
+        text = { Text(tr("Rename", "重命名")) }, enabled = !state.busy, leadingIcon = { Icon(TfIcons.Edit, null, Modifier.size(20.dp)) },
+        onClick = { close(); onRename() })
     DropdownMenuItem(
         text = { Text(tr("Forget", "移除"), color = c.red) }, enabled = !state.busy, leadingIcon = { Icon(TfIcons.Trash, null, Modifier.size(20.dp), tint = c.red) },
         onClick = { close(); onForget() })
+}
+
+/** Formats binary byte quantities using [Locale.ROOT] and promotes values that round up to 1024.0 into the next unit. */
+internal fun formatHostResourceBytes(bytes: Long): Pair<String, String> {
+    val units = arrayOf("B", "KB", "MB", "GB", "TB")
+    var value = bytes.coerceAtLeast(0L).toDouble()
+    var unit = 0
+    while (value >= 1024.0 && unit < units.lastIndex) {
+        value /= 1024.0
+        unit++
+    }
+    if (unit == 0) return value.toLong().toString() to units[0]
+    val roundedTenths = round(value * 10.0)
+    if (roundedTenths >= 10240.0 && unit < units.lastIndex) {
+        value = roundedTenths / 10.0 / 1024.0
+        unit++
+    }
+    val number = String.format(Locale.ROOT, "%.1f", value).removeSuffix(".0")
+    return number to units[unit]
+}
+
+/** Builds a compact bilingual summary line for ambient host CPU/memory (and optional free disk space). */
+internal fun formatHostResourcesSummary(resources: HostResourcesSnapshot, diskFreeBytes: Long? = null): String? {
+    val parts = ArrayList<String>(3)
+    val cpuUtil = resources.cpuUtilization?.takeIf { it.isFinite() && it >= 0.0 }
+    val cpuCount = resources.cpuCount?.takeIf { it > 0 }
+    when {
+        cpuUtil != null && cpuCount != null -> {
+            val pct = (cpuUtil * 100.0).roundToInt().coerceIn(0, 100)
+            parts += l10n("CPU $pct% ($cpuCount cores)", "CPU $pct% ($cpuCount 核)")
+        }
+        cpuUtil != null -> {
+            val pct = (cpuUtil * 100.0).roundToInt().coerceIn(0, 100)
+            parts += "CPU $pct%"
+        }
+        cpuCount != null -> {
+            parts += l10n("$cpuCount cores", "$cpuCount 核")
+        }
+    }
+    val avail = resources.availableMemoryBytes?.takeIf { it >= 0L }
+    val total = resources.totalMemoryBytes?.takeIf { it > 0L }
+    when {
+        avail != null && total != null -> {
+            val (availNum, availUnit) = formatHostResourceBytes(avail)
+            val (totalNum, totalUnit) = formatHostResourceBytes(total)
+            val memText = if (availUnit == totalUnit) "$availNum / $totalNum $totalUnit" else "$availNum $availUnit / $totalNum $totalUnit"
+            parts += l10n("Free RAM $memText", "可用内存 $memText")
+        }
+        avail != null -> {
+            val (availNum, availUnit) = formatHostResourceBytes(avail)
+            parts += l10n("Free RAM $availNum $availUnit", "可用内存 $availNum $availUnit")
+        }
+        total != null -> {
+            val (totalNum, totalUnit) = formatHostResourceBytes(total)
+            parts += l10n("RAM $totalNum $totalUnit", "内存 $totalNum $totalUnit")
+        }
+    }
+    if (diskFreeBytes != null && diskFreeBytes >= 0L) {
+        val (diskNum, diskUnit) = formatHostResourceBytes(diskFreeBytes)
+        parts += l10n("Disk $diskNum $diskUnit free", "可用磁盘 $diskNum $diskUnit")
+    }
+    return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+}
+
+@Composable
+private fun HostResourcesStrip(summary: String, modifier: Modifier = Modifier) {
+    val c = Tf.colors
+    val shape = RoundedCornerShape(10.dp)
+    Row(
+        modifier = modifier
+            .clip(shape)
+            .background(c.s2.copy(alpha = 0.7f))
+            .border(1.dp, c.line, shape)
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(TfIcons.Gauge, null, Modifier.size(14.dp), tint = c.muted)
+        Text(summary, style = TrefoilType.mono.copy(fontSize = 11.5.sp), color = c.muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
 }
 
 @Composable

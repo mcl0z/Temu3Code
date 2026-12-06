@@ -1,7 +1,9 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.ScrollState
@@ -10,9 +12,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -24,7 +28,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -35,12 +41,15 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.tajchert.trefoil.ui.adaptive.handPointer
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 private val fenceRegex = Regex("^(`{3,}|~{3,})(.*)$")
@@ -521,12 +530,22 @@ private fun rememberInline(text: String, codeSize: TextUnit = LocalCodeFontSizeS
     return remember(text, c, codeSize, codeBg, codeFont) { buildAnnotatedString { appendInline(text, c, codeSize, codeBg, codeFont) { runCatching { uri.openUri(it) } } } }
 }
 
+private const val MAX_MARKDOWN_CODE_RENDER_DEPTH = 2
+private val markdownCodeLanguages = setOf("md", "markdown", "gfm")
+
+/** Matches fenced code blocks declaring Markdown content (`md`, `markdown`, `gfm`, case-insensitive). */
+internal fun isMarkdownCodeLanguage(lang: String?): Boolean {
+    val token = lang?.trim()?.substringBefore(' ')?.substringBefore(':')?.lowercase().orEmpty()
+    return token in markdownCodeLanguages
+}
+
 @Composable
 internal fun MarkdownContent(
     text: String,
     modifier: Modifier = Modifier,
     streaming: Boolean = false,
     streamingId: String? = null,
+    renderDepth: Int = 0,
 ) {
     val reducedMotion = rememberAnimationsOff()
     val textAtMount = remember(streamingId) { text }
@@ -557,6 +576,7 @@ internal fun MarkdownContent(
                             streaming = streaming,
                             trackTail = streaming && isLastBlock,
                             tailFadeActive = streamingAnimActive && isLastBlock,
+                            renderDepth = renderDepth,
                         )
                     }
                 }
@@ -580,20 +600,29 @@ private fun MdNodeView(
     streaming: Boolean = false,
     trackTail: Boolean = false,
     tailFadeActive: Boolean = false,
+    renderDepth: Int = 0,
 ) {
     val c = Tf.colors
     // Wide column: prose-like nodes read at prose width, start-aligned; code and tables keep the whole column (same start edge).
     val layout = LocalConversationLayout.current
     val prose = Modifier.proseWidth(layout)
     when (node) {
-        is MdNode.Code -> if (isMermaidLanguage(node.language)) {
-            MermaidBlockCard(
+        is MdNode.Code -> when {
+            isMermaidLanguage(node.language) -> MermaidBlockCard(
                 code = node.text,
                 closed = node.closed,
                 streaming = streaming,
             )
-        } else {
-            CodeBlockCard(
+            isMarkdownCodeLanguage(node.language) && renderDepth < MAX_MARKDOWN_CODE_RENDER_DEPTH && node.text.isNotBlank() ->
+                MarkdownCodeBlockCard(
+                    code = node.text,
+                    closed = node.closed,
+                    streaming = streaming,
+                    renderDepth = renderDepth,
+                    trackTail = trackTail,
+                    tailFadeActive = tailFadeActive,
+                )
+            else -> CodeBlockCard(
                 code = node.text,
                 rawLanguage = node.language,
                 closed = node.closed,
@@ -668,56 +697,286 @@ internal fun Modifier.scrollEdgeFades(state: ScrollState, color: Color, width: D
 }
 
 @Composable
+private fun MarkdownCodeBlockCard(
+    code: String,
+    closed: Boolean,
+    streaming: Boolean,
+    renderDepth: Int,
+    trackTail: Boolean,
+    tailFadeActive: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    val clipboard = LocalClipboardManager.current
+    val plan = remember(code) { computeCodeCollapsePlan(code) }
+    val canPreview = !streaming || closed
+    var previewMode by rememberSaveable { mutableStateOf(false) }
+    var sourceExpanded by rememberSaveable { mutableStateOf(false) }
+    var copied by remember { mutableStateOf(false) }
+
+    val showPreview = canPreview && previewMode
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_500L)
+            copied = false
+        }
+    }
+
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = c.s1,
+        contentColor = c.text,
+        border = BorderStroke(1.dp, c.line),
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(c.s2.copy(alpha = 0.55f))
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "MARKDOWN",
+                        style = TrefoilType.mono.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                        color = c.blue,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .background(c.s2, RoundedCornerShape(6.dp))
+                            .border(1.dp, c.line, RoundedCornerShape(6.dp))
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                    val lineLabel = if (plan.totalLines == 1) tr("1 line", "1 行") else tr("${plan.totalLines} lines", "${plan.totalLines} 行")
+                    Text(
+                        text = lineLabel,
+                        style = TrefoilType.mono.copy(fontSize = 11.sp),
+                        color = c.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                MarkdownCodeModeToggle(
+                    showPreview = showPreview,
+                    previewEnabled = canPreview,
+                    onSelectSource = { previewMode = false },
+                    onSelectPreview = { if (canPreview) previewMode = true },
+                )
+
+                CodeHeaderActionButton(
+                    icon = if (copied) TfIcons.Check else Icons.Default.ContentCopy,
+                    label = if (copied) tr("Copied", "已复制") else tr("Copy", "复制"),
+                    selected = copied,
+                    onClick = {
+                        clipboard.setText(AnnotatedString(code))
+                        copied = true
+                    },
+                )
+            }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
+            if (showPreview) {
+                Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
+                    MarkdownContent(
+                        text = code,
+                        streaming = false,
+                        renderDepth = renderDepth + 1,
+                    )
+                }
+            } else {
+                CodeBlockBody(
+                    code = code,
+                    language = "markdown",
+                    plan = plan,
+                    expanded = sourceExpanded,
+                    onToggleExpanded = { sourceExpanded = !sourceExpanded },
+                    wrapLines = false,
+                    highlightEnabled = shouldHighlightCodeBlock(streaming = streaming, closed = closed),
+                    trackTail = trackTail,
+                    tailFadeActive = tailFadeActive,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MarkdownCodeModeToggle(
+    showPreview: Boolean,
+    previewEnabled: Boolean,
+    onSelectSource: () -> Unit,
+    onSelectPreview: () -> Unit,
+) {
+    val c = Tf.colors
+    val outerShape = RoundedCornerShape(7.dp)
+    Row(
+        modifier = Modifier
+            .clip(outerShape)
+            .background(c.s2)
+            .border(1.dp, c.line, outerShape)
+            .padding(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        MarkdownSegmentItem(
+            label = tr("Source", "源码"),
+            selected = !showPreview,
+            enabled = true,
+            onClick = onSelectSource,
+        )
+        MarkdownSegmentItem(
+            label = tr("Preview", "预览"),
+            selected = showPreview,
+            enabled = previewEnabled,
+            onClick = onSelectPreview,
+        )
+    }
+}
+
+@Composable
+private fun MarkdownSegmentItem(
+    label: String,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val c = Tf.colors
+    val shape = RoundedCornerShape(5.dp)
+    val bg = if (selected) c.s3 else Color.Transparent
+    val fg = when {
+        !enabled -> c.muted.copy(alpha = 0.45f)
+        selected -> c.text
+        else -> c.muted
+    }
+    Text(
+        text = label,
+        style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal),
+        color = fg,
+        maxLines = 1,
+        modifier = Modifier
+            .clip(shape)
+            .background(bg)
+            .then(if (enabled) Modifier.handPointer().clickable(role = Role.Tab, onClick = onClick) else Modifier)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+    )
+}
+
+@Composable
 private fun MdTable(table: MdNode.Table) {
     val c = Tf.colors
+    val clipboard = LocalClipboardManager.current
     val cols = table.header.size
     val shape = RoundedCornerShape(10.dp)
     val cellStyle = TrefoilType.message.copy(fontSize = 13.5.sp, lineHeight = 19.sp)
     val rowCount = table.rows.size + 1
     val wide = LocalConversationLayout.current.wide
-    BoxWithConstraints {
-    val available = constraints.maxWidth
-    Box(Modifier.clip(shape).border(1.dp, c.line, shape).horizontalScroll(rememberScrollState())) {
-        Layout(content = {
-            for (r in 0 until rowCount) for (col in 0 until cols) {
-                val header = r == 0
-                val raw = if (header) table.header[col] else table.rows[r - 1][col]
-                val align = table.align.getOrElse(col) { MdAlign.Start }
-                val lastCol = col == cols - 1
-                val lastRow = r == rowCount - 1
-                Box(Modifier.fillMaxSize().background(if (header) c.s2 else Color.Transparent).drawBehind {
-                    val t = 1.dp.toPx()
-                    if (!lastCol) drawRect(c.line, Offset(size.width - t, 0f), Size(t, size.height))
-                    if (!lastRow) drawRect(c.line, Offset(0f, size.height - t), Size(size.width, t))
-                }.padding(horizontal = 10.dp, vertical = 8.dp)) {
-                    Text(rememberInline(raw, 12.5.sp, if (header) c.s3 else c.s2), Modifier.fillMaxWidth(),
-                        style = cellStyle.copy(fontWeight = if (header) FontWeight.SemiBold else cellStyle.fontWeight,
-                            textAlign = when (align) { MdAlign.Start -> TextAlign.Start; MdAlign.Center -> TextAlign.Center; MdAlign.End -> TextAlign.End }),
-                        color = c.text)
-                }
+    var copiedKind by remember(table) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(copiedKind) {
+        if (copiedKind != null) {
+            delay(1_500L)
+            copiedKind = null
+        }
+    }
+
+    Column(Modifier.clip(shape).border(1.dp, c.line, shape)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(c.s2.copy(alpha = 0.55f))
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = tr("Table", "表格"),
+                    style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                    color = c.text,
+                    maxLines = 1,
+                )
+                Text(
+                    text = tr("${table.rows.size}×$cols", "${table.rows.size}行×${cols}列"),
+                    style = TrefoilType.mono.copy(fontSize = 11.sp),
+                    color = c.muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
-        }) { measurables, _ ->
-            val minW = TableMinColumn.roundToPx(); val maxW = tableMaxColumnPx(wide, available, density).coerceAtLeast(minW)
-            val natural = IntArray(cols) { col ->
-                (0 until rowCount).maxOf { r -> measurables[r * cols + col].maxIntrinsicWidth(Int.MAX_VALUE) }.coerceIn(minW, maxW)
-            }
-            // Longest unbreakable word per column: below this a cell can't wrap any narrower.
-            val tightest = IntArray(cols) { col ->
-                (0 until rowCount).maxOf { r -> measurables[r * cols + col].minIntrinsicWidth(Int.MAX_VALUE) }.coerceIn(minW, natural[col])
-            }
-            val widths = tableColumnWidths(natural, tightest, available)
-            val heights = IntArray(rowCount) { r -> (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(widths[col]) } }
-            val placeables = measurables.mapIndexed { index, m -> m.measure(Constraints.fixed(widths[index % cols], heights[index / cols])) }
-            layout(widths.sum(), heights.sum()) {
-                var y = 0
-                for (r in 0 until rowCount) {
-                    var x = 0
-                    for (col in 0 until cols) { placeables[r * cols + col].placeRelative(x, y); x += widths[col] }
-                    y += heights[r]
+            CodeHeaderActionButton(
+                icon = if (copiedKind == "aligned") TfIcons.Check else Icons.Default.ContentCopy,
+                label = tr("Aligned", "对齐文本"),
+                selected = copiedKind == "aligned",
+                onClick = {
+                    clipboard.setText(AnnotatedString(formatMarkdownTableAsAlignedText(table)))
+                    copiedKind = "aligned"
+                },
+            )
+            CodeHeaderActionButton(
+                icon = if (copiedKind == "gfm") TfIcons.Check else Icons.Default.ContentCopy,
+                label = "Markdown",
+                selected = copiedKind == "gfm",
+                onClick = {
+                    clipboard.setText(AnnotatedString(formatMarkdownTableAsGfm(table)))
+                    copiedKind = "gfm"
+                },
+            )
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
+        BoxWithConstraints {
+            val available = constraints.maxWidth
+            Box(Modifier.horizontalScroll(rememberScrollState())) {
+                Layout(content = {
+                    for (r in 0 until rowCount) for (col in 0 until cols) {
+                        val header = r == 0
+                        val raw = if (header) table.header[col] else table.rows[r - 1][col]
+                        val align = table.align.getOrElse(col) { MdAlign.Start }
+                        val lastCol = col == cols - 1
+                        val lastRow = r == rowCount - 1
+                        Box(Modifier.fillMaxSize().background(if (header) c.s2 else Color.Transparent).drawBehind {
+                            val t = 1.dp.toPx()
+                            if (!lastCol) drawRect(c.line, Offset(size.width - t, 0f), Size(t, size.height))
+                            if (!lastRow) drawRect(c.line, Offset(0f, size.height - t), Size(size.width, t))
+                        }.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                            Text(rememberInline(raw, 12.5.sp, if (header) c.s3 else c.s2), Modifier.fillMaxWidth(),
+                                style = cellStyle.copy(fontWeight = if (header) FontWeight.SemiBold else cellStyle.fontWeight,
+                                    textAlign = when (align) { MdAlign.Start -> TextAlign.Start; MdAlign.Center -> TextAlign.Center; MdAlign.End -> TextAlign.End }),
+                                color = c.text)
+                        }
+                    }
+                }) { measurables, _ ->
+                    val minW = TableMinColumn.roundToPx(); val maxW = tableMaxColumnPx(wide, available, density).coerceAtLeast(minW)
+                    val natural = IntArray(cols) { col ->
+                        (0 until rowCount).maxOf { r -> measurables[r * cols + col].maxIntrinsicWidth(Int.MAX_VALUE) }.coerceIn(minW, maxW)
+                    }
+                    // Longest unbreakable word per column: below this a cell can't wrap any narrower.
+                    val tightest = IntArray(cols) { col ->
+                        (0 until rowCount).maxOf { r -> measurables[r * cols + col].minIntrinsicWidth(Int.MAX_VALUE) }.coerceIn(minW, natural[col])
+                    }
+                    val widths = tableColumnWidths(natural, tightest, available)
+                    val heights = IntArray(rowCount) { r -> (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(widths[col]) } }
+                    val placeables = measurables.mapIndexed { index, m -> m.measure(Constraints.fixed(widths[index % cols], heights[index / cols])) }
+                    layout(widths.sum(), heights.sum()) {
+                        var y = 0
+                        for (r in 0 until rowCount) {
+                            var x = 0
+                            for (col in 0 until cols) { placeables[r * cols + col].placeRelative(x, y); x += widths[col] }
+                            y += heights[r]
+                        }
+                    }
                 }
             }
         }
-    }
     }
 }
 

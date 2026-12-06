@@ -21,7 +21,6 @@ import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.core.model.ModelOption
 import com.tajchert.trefoil.core.model.ProviderInstance
 import com.tajchert.trefoil.core.model.ThreadSummary
-import com.tajchert.trefoil.core.model.isSubagentActiveStatus
 import com.tajchert.trefoil.ui.adaptive.LocalCompactHeight
 import com.tajchert.trefoil.ui.adaptive.TfAdaptiveSheet
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
@@ -50,27 +49,26 @@ internal fun agentRows(
     threads: List<ThreadSummary> = emptyList(),
 ): List<AgentRowUi> {
     val threadById = if (threads.isEmpty()) emptyMap() else threads.associateBy { it.id }
-    return roster.subagents.map { s ->
-        val provider = listOfNotNull(s.providerInstanceId, s.selectionInstanceId)
+    val reconciled = effectiveSubagents(roster.subagents, threads)
+    return reconciled.map { effectiveSubagent ->
+        val provider = listOfNotNull(effectiveSubagent.providerInstanceId, effectiveSubagent.selectionInstanceId)
             .firstNotNullOfOrNull { id -> providers.firstOrNull { it.instanceId == id } }
-        val childThread = s.childThreadId?.let(threadById::get)
-        val childWorking = childThread != null && threadIsWorking(childThread)
-        val effectiveStatus = if (childWorking && !isSubagentActiveStatus(s.status)) "running" else s.status
-        val effectiveSubagent = if (effectiveStatus == s.status) s else s.copy(status = effectiveStatus)
+        val childThread = effectiveSubagent.childThreadId?.let(threadById::get)
+        val childWorking = childThread != null && childThreadIsActivelyRunning(childThread)
         val elapsedMs = subagentElapsedMs(effectiveSubagent, now)
             ?: childThread?.takeIf { childWorking }?.let(::threadWorkStartedAt)?.let(::validThreadInstant)?.let { (now - it).coerceAtLeast(0L).takeIf { ms -> ms > 0L } }
         AgentRowUi(
-            id = s.id,
-            title = subagentRowTitle(s),
-            statusLabel = subagentStatusLabel(effectiveStatus),
-            tone = subagentTone(effectiveStatus),
+            id = effectiveSubagent.id,
+            title = subagentRowTitle(effectiveSubagent),
+            statusLabel = subagentStatusLabel(effectiveSubagent.status),
+            tone = subagentTone(effectiveSubagent.status),
             elapsed = elapsedMs?.let(::formatSubagentDuration),
-            modelLine = subagentModelLine(s, providers, models),
-            detail = subagentWorkflowSummary(s) ?: subagentDetail(effectiveSubagent),
-            runsOn = s.remoteChild?.let { it.label.ifBlank { it.environmentId } },
-            openThreadId = subagentOpenThreadId(s),
+            modelLine = subagentModelLine(effectiveSubagent, providers, models),
+            detail = subagentWorkflowSummary(effectiveSubagent) ?: subagentDetail(effectiveSubagent),
+            runsOn = effectiveSubagent.remoteChild?.let { it.label.ifBlank { it.environmentId } },
+            openThreadId = subagentOpenThreadId(effectiveSubagent),
             canStop = effectiveSubagent.canStop && canWrite,
-            driver = provider?.driver?.takeIf { it.isNotBlank() } ?: s.driver,
+            driver = provider?.driver?.takeIf { it.isNotBlank() } ?: effectiveSubagent.driver,
             provider = provider,
         )
     }
@@ -86,10 +84,7 @@ internal fun ThreadAgentsSheet(
     val c = Tf.colors
     val fixedClock = LocalFixedClock.current
     val anyActive = remember(roster, threads) {
-        roster.liveCount > 0 || (threads.isNotEmpty() && roster.subagents.any { s ->
-            val cid = s.childThreadId ?: return@any false
-            threads.firstOrNull { it.id == cid }?.let(::threadIsWorking) == true
-        })
+        effectiveSubagents(roster.subagents, threads).any { it.isActive }
     }
     var now by remember { mutableLongStateOf(fixedClock ?: System.currentTimeMillis()) }
     LaunchedEffect(anyActive) {

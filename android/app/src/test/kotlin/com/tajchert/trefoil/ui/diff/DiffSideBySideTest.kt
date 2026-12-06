@@ -183,4 +183,67 @@ class DiffSideBySideTest {
         assertEquals(2 + (totalLines / 4) * 3, sbs.size)
         assertFalse("expected fast pairing, took ${elapsedMs}ms", elapsedMs > 2_000)
     }
+
+    @Test fun indexOfRowRejectsNegativeSentinelValues() {
+        val doc = docOf(
+            DiffLineKind.Del to "old 1",
+            DiffLineKind.Del to "old 2",
+            DiffLineKind.Add to "new 1",
+        )
+        val sbs = buildSideBySideDiffRows(doc)
+        assertEquals(-1, sbs.indexOfRow(SIDE_ROW_EMPTY))
+        assertEquals(-1, sbs.indexOfRow(SIDE_ROW_FULL_SPAN))
+        assertEquals(-1, sbs.indexOfRow(-10))
+        assertEquals(0, sbs.indexOfRow(0))
+    }
+
+    @Test fun diffItemIndexOfFileHandlesMultiFileCollapseAndBannerInSideBySideMode() {
+        val rows = mutableListOf<DiffRow>()
+        var id = 0L
+
+        // File 0: Header + Hunk + 2 Del + 2 Add (Unified: 6 rows; SideBySide: 4 rows)
+        val f0Start = rows.size
+        rows += DiffRow.FileHeader(id++, 0)
+        rows += DiffRow.Hunk(id++, 0, "@@ -1,2 +1,2 @@")
+        rows += DiffRow.Line(id++, 0, DiffLineKind.Del, 1, null, "a1")
+        rows += DiffRow.Line(id++, 0, DiffLineKind.Del, 2, null, "a2")
+        rows += DiffRow.Line(id++, 0, DiffLineKind.Add, null, 1, "b1")
+        rows += DiffRow.Line(id++, 0, DiffLineKind.Add, null, 2, "b2")
+        val f0 = DiffFile(0, "Alpha.kt", change = DiffChange.Modified, additions = 2, deletions = 2, firstRowIndex = f0Start, endRowIndex = rows.size, lineCount = 4)
+
+        // File 1: Header + Hunk + 3 Del + 1 Add (Unified: 6 rows; SideBySide: 5 rows)
+        val f1Start = rows.size
+        rows += DiffRow.FileHeader(id++, 1)
+        rows += DiffRow.Hunk(id++, 1, "@@ -1,3 +1,1 @@")
+        rows += DiffRow.Line(id++, 1, DiffLineKind.Del, 1, null, "c1")
+        rows += DiffRow.Line(id++, 1, DiffLineKind.Del, 2, null, "c2")
+        rows += DiffRow.Line(id++, 1, DiffLineKind.Del, 3, null, "c3")
+        rows += DiffRow.Line(id++, 1, DiffLineKind.Add, null, 1, "d1")
+        val f1 = DiffFile(1, "Beta.kt", change = DiffChange.Modified, additions = 1, deletions = 3, firstRowIndex = f1Start, endRowIndex = rows.size, lineCount = 4)
+
+        // File 2: Header + Hunk + 1 Context (Unified: 3 rows; SideBySide: 3 rows)
+        val f2Start = rows.size
+        rows += DiffRow.FileHeader(id++, 2)
+        rows += DiffRow.Hunk(id++, 2, "@@ -1 +1 @@")
+        rows += DiffRow.Line(id++, 2, DiffLineKind.Context, 1, 1, "e1")
+        val f2 = DiffFile(2, "Gamma.kt", change = DiffChange.Modified, additions = 0, deletions = 0, firstRowIndex = f2Start, endRowIndex = rows.size, lineCount = 1)
+
+        // Without banner, all expanded:
+        val plainDoc = DiffDocument(listOf(f0, f1, f2), rows)
+        val expandedSbs = buildSideBySideDiffRows(plainDoc) { false }
+        assertEquals(0, diffItemIndexOfFile(plainDoc, 0, expandedSbs))
+        assertEquals(4, diffItemIndexOfFile(plainDoc, 1, expandedSbs))
+        assertEquals(9, diffItemIndexOfFile(plainDoc, 2, expandedSbs))
+        // Unified would put file 1 at 6 and file 2 at 12; side-by-side is tighter because paired runs share rows.
+        assertEquals(6, diffItemIndexOfFile(plainDoc, 1) { false })
+        assertEquals(12, diffItemIndexOfFile(plainDoc, 2) { false })
+        assertNull(diffItemIndexOfFile(plainDoc, 99, expandedSbs))
+
+        // With banner (truncated = true) and File 0 collapsed (FileHeader + Collapsed = 2 rows):
+        val bannerDoc = plainDoc.copy(truncated = true)
+        val collapsedSbs = buildSideBySideDiffRows(bannerDoc) { it == 0 }
+        assertEquals(1, diffItemIndexOfFile(bannerDoc, 0, collapsedSbs)) // banner at 0
+        assertEquals(3, diffItemIndexOfFile(bannerDoc, 1, collapsedSbs)) // 1 banner + 2 rows for collapsed f0
+        assertEquals(8, diffItemIndexOfFile(bannerDoc, 2, collapsedSbs)) // 3 + 5 rows for expanded f1
+    }
 }

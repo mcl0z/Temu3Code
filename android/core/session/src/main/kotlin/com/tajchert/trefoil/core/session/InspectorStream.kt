@@ -37,6 +37,7 @@ internal class InspectorStream(private val scope: CoroutineScope, private val lo
     }
 
     private var generation = 0L
+    private var revision = 0L
     /** Request id of the live stream; null when none is running. */
     var subscription: String? = null
         private set
@@ -53,6 +54,26 @@ internal class InspectorStream(private val scope: CoroutineScope, private val lo
 
     /** [threadId] is shown with a running stream. */
     fun isLive(threadId: String): Boolean = this.threadId == threadId && subscription != null
+
+    /** Looks up a turn item in the live inspector projection; caller holds [lock]. */
+    fun findActivity(itemId: String): Triple<String, Long, JsonObject>? {
+        val id = threadId ?: return null
+        if (subscription == null || error != null) return null
+        val item = presentationItems(projection).firstOrNull { it.string("id") == itemId } ?: return null
+        return Triple(id, revision, item)
+    }
+
+    /** Whether the inspector still holds the same live revision for [threadId]; caller holds [lock]. */
+    fun isCurrentRevision(threadId: String, expectedRevision: Long): Boolean =
+        this.threadId == threadId && subscription != null && error == null && revision == expectedRevision
+
+    /** Applies a fetched full turn item to the inspector projection; caller holds [lock]. */
+    fun hydrateActivity(threadId: String, expectedRevision: Long, itemId: String, fullItem: JsonObject): Boolean {
+        if (!isCurrentRevision(threadId, expectedRevision)) return false
+        val hydrated = hydrateActivityProjection(projection, itemId, fullItem)
+        applyPrepared(hydrated, threadPresentation(hydrated), snapshot = false)
+        return true
+    }
 
     /** Replaces any inspector with [threadId]: cached rows at once (not ready), then the stream's own. */
     fun open(threadId: String, kind: SideThreadKind) {
@@ -144,6 +165,7 @@ internal class InspectorStream(private val scope: CoroutineScope, private val lo
 
     private fun applyPrepared(value: JsonObject, derived: ThreadPresentation, snapshot: Boolean) {
         val id = threadId ?: return
+        revision++
         projection = value
         host.publish { previous -> inspectorOf(id, kind, derived, previous?.takeIf { it.threadId == id }).copy(ready = true) }
         if (snapshot && !saved) { host.remember(id, CachedThread(value, derived)); saved = true; unsaved = false } else unsaved = true

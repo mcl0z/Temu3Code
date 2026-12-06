@@ -197,6 +197,7 @@ internal fun Conversation(
     sendWithAttachments: (String, List<PendingComposerAttachment>, String?) -> Unit = { value, _, _ -> send(value) },
 ) {
     val c = Tf.colors
+    val sendMoveOn = LocalSendMoveOn.current
     val readOnly = readOnlyNotice != null
     // Links in the timeline open as the issue screen when they name a known issue, and in the platform handler otherwise.
     val platformUriHandler = LocalUriHandler.current
@@ -244,6 +245,7 @@ internal fun Conversation(
     // Set for sends on the correlated path: only their own outcome settles them. Restored with the composer, so a send that
     // settled while the conversation was closed is reconciled from the view model's outcomes when it is shown again.
     var submissionId by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
+    val moveOnState = remember(state.environment?.id, composerKey) { MoveOnSubmissionHolder() }
     var revisionAtSend by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(0) }
     // The text of the submission in flight: restored into an emptied, unedited composer if the send turns out to have failed.
     var sentText by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf("") }
@@ -260,6 +262,7 @@ internal fun Conversation(
     }
     /** The send failed (or its outcome was lost): the composer frees up, and its text comes back unless it was edited since. */
     fun failSubmission() {
+        moveOnState.submissionId = null
         val restore = editRevision == revisionAtSend && text.isEmpty() && sentText.isNotEmpty()
         settle(clear = false)
         if (restore) editText(sentText)
@@ -277,7 +280,7 @@ internal fun Conversation(
      * The one send path: the Send button and the seeded first prompt both go through here. [requested] is the delivery the
      * user chose (the button's label or the menu entry); it is revalidated against the live state, never downgraded to a plain send.
      */
-    fun submit(value: String, requested: FollowUpMode? = null): Boolean {
+    fun submit(value: String, requested: FollowUpMode? = null, moveOn: Boolean = false): Boolean {
         val attachments = pendingAttachments
         if ((value.isBlank() && attachments.isEmpty()) || submitted != null || composerAttachments.uploading || !canSend || workspaceHold) return false
         if (isCompactCommand(value, draft, attachments, state.messages)) {
@@ -297,11 +300,14 @@ internal fun Conversation(
         submitted = value
         sentText = value
         if (useFreshContext) commandUi.freshSessionArmed = false
-        if (draft != null) sendWithAttachments(value, attachments, attachmentKey)
-        else {
+        if (draft != null) {
+            moveOnState.submissionId = null
+            sendWithAttachments(value, attachments, attachmentKey)
+        } else {
             submissionId?.let(onConsumeSendOutcome) // an earlier send the timeline already showed is superseded
             val submission = newSubmission(state, value, attachments = attachments, attachmentKey = attachmentKey, freshContext = useFreshContext)
             submissionId = submission.id
+            moveOnState.submissionId = if (moveOn) submission.id else null
             submitMessage(submission, (route as? SendRoute.FollowUp)?.mode)
         }
         return true
@@ -377,12 +383,9 @@ internal fun Conversation(
         }
     }
     // The view model's answer for this submission: accepted (done, whether or not the message shows up yet) or failed (text stays).
+    val latestMoveToNextNeedsYou = rememberUpdatedState(sendMoveOn.onMoveNext)
     LaunchedEffect(submissionId, sendOutcomes) {
-        when (submissionId?.let { sendOutcomes[it] }) {
-            SendOutcome.Accepted -> settle(clear = true)
-            SendOutcome.Failed -> failSubmission()
-            null -> {}
-        }
+        applySendOutcome(submissionId, sendOutcomes, moveOnState, { settle(clear = true) }, { failSubmission() }, latestMoveToNextNeedsYou.value)
     }
     // A submission id restored from saved state that this process knows nothing about (process death) will never be answered:
     // settle it as failed, keeping the text so it can be sent again. Checked once when the composer is (re)created.
@@ -404,9 +407,9 @@ internal fun Conversation(
     val timelineActivities = remember(state.activities, suppressedTodoIds) {
         if (suppressedTodoIds.isEmpty()) state.activities else state.activities.filterNot { it.id in suppressedTodoIds }
     }
-    val entries = remember(state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs) {
-        foldMemo?.fold(state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs)
-            ?: foldConversationTimeline(conversationTimeline(state.messages, timelineActivities), state.activeRunId, state.runs)
+    val effectiveAgents = remember(state.subagents, state.threads) { effectiveSubagents(state.subagents, state.threads) }
+    val entries = remember(state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents) {
+        foldConversationWithMemo(foldMemo, state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents)
     }
     val seenEntryKeys = remember(state.environment?.id, composerKey) { entries.mapTo(mutableSetOf()) { it.key } }
     val hadInitialSnapshot = remember(state.environment?.id, composerKey) { booleanArrayOf(entries.isNotEmpty()) }
@@ -422,13 +425,13 @@ internal fun Conversation(
         if (entries.isNotEmpty()) hadInitialSnapshot[0] = true
         entries.forEach { seenEntryKeys.add(it.key) }
     }
-    val roster = remember(state.runs, state.subagents, draft) { if (draft == null) subagentRoster(state.runs, state.subagents) else null }
+    val roster = remember(state.runs, effectiveAgents, draft) { if (draft == null) subagentRoster(state.runs, effectiveAgents) else null }
     val streaming = state.messages.any { it.streaming }
-    val liveTurn = remember(entries, state.activeRunId, roster, state.subagents, streaming, state.requests.isNotEmpty(), turnEnded) {
-        liveTurnLayout(entries, state.activeRunId, roster, state.subagents, streaming, state.requests.isNotEmpty(), turnEnded)
+    val liveTurn = remember(entries, state.activeRunId, roster, effectiveAgents, streaming, state.requests.isNotEmpty(), turnEnded) {
+        liveTurnLayout(entries, state.activeRunId, roster, effectiveAgents, streaming, state.requests.isNotEmpty(), turnEnded)
     }
-    val backgroundWork = remember(state.backgroundWork, liveTurn.thinkingLabel, state.requests.isNotEmpty(), draft) {
-        if (draft == null) backgroundWorkStatus(state.backgroundWork, liveTurn.thinkingLabel, state.requests.isNotEmpty()) else null
+    val backgroundWork = remember(draft, state.backgroundWork, liveTurn.thinkingLabel, state.requests.isNotEmpty(), streaming, state.activeRunId, entries, effectiveAgents) {
+        resolveConversationBackgroundWork(draft, state.backgroundWork, liveTurn.thinkingLabel, state.requests.isNotEmpty(), streaming, state.activeRunId, entries, effectiveAgents)
     }
     // Client-side window over the fully loaded timeline. Deliberately not saveable (like T3, expanded history is not
     // persisted): the shell's per-thread SaveableStateProvider would otherwise reopen a thread with old pages showing, so
@@ -566,6 +569,9 @@ internal fun Conversation(
     val conversationKeyboard = LocalSoftwareKeyboardController.current
     val density = LocalDensity.current
     val providerSubagent = thread != null && thread.isProviderNativeSubagentThread()
+    val providerSubagentLive = remember(providerSubagent, state.activities, state.messages) {
+        providerSubagent && hasActiveProviderSubagentWork(state.activities, state.messages)
+    }
     val canAutoHide = canAutoHideComposer(
         isDraft = draft != null,
         hasEntries = entries.isNotEmpty(),
@@ -669,7 +675,7 @@ internal fun Conversation(
                 ConversationHeader(
                     title = if (draft != null) tr("New thread", "新建对话") else thread?.title?.ifBlank { tr("Untitled conversation", "无标题对话") } ?: tr("Conversation", "对话"),
                     projectTitle = project?.title, branch = thread?.branch?.takeIf { it.isNotBlank() },
-                    working = conversationIsWorking(state.activeRunId, providerStartingUi, compactionUi.isCompacting), workStartedAt = workStartedAt,
+                    working = conversationIsWorking(state.activeRunId, providerStartingUi, compactionUi.isCompacting, providerSubagentLive), workStartedAt = workStartedAt,
                     startingLabel = if (compactionUi.isCompacting) tr("Compacting", "压缩中") else providerStartingUi?.label, onBack = onBack,
                     actions = {
                         ThreadArtifactsAction(draft == null, state.environment?.id, activeThreadId, state.messages)
@@ -731,45 +737,17 @@ internal fun Conversation(
                                 )
                             }
                         }
-                        val activeTailTool = state.activeRunId?.let { runId ->
-                            val last = entries.lastOrNull() as? ConversationEntry.Activities
-                            if (last == null || last.isSubagentGroup || last.activities.firstOrNull()?.runId != runId) null
-                            else last.activities.lastOrNull { it.visibleInGroup() && it.isRunning }
-                        }
-                        val unifiedLiveStatus = when {
-                            compactionUi.isCompacting -> null // Compaction divider row renders shimmer status and suppresses Thinking.
-                            turnEnded || state.requests.isNotEmpty() -> null
-                            state.activeRunId == null -> providerStartingUi?.let {
-                                LiveStatusSnapshot(label = it.label, icon = TfIcons.Reasoning, providerDriver = it.driver)
-                            }
-                            streaming -> LiveStatusSnapshot(label = l10n("Writing…", "正在回复…"), icon = TfIcons.Edit)
-                            activeTailTool != null -> {
-                                val toolIconKind = workEntryIcon(activeTailTool)
-                                LiveStatusSnapshot(
-                                    label = conciseLiveToolStatusLabel(activeTailTool),
-                                    icon = when (toolIconKind) {
-                                        WorkIcon.Read -> TfIcons.File
-                                        WorkIcon.Edit -> TfIcons.Edit
-                                        WorkIcon.Command -> TfIcons.Terminal
-                                        WorkIcon.CodeSearch -> TfIcons.Search
-                                        WorkIcon.WebSearch, WorkIcon.Browser -> TfIcons.Globe
-                                        WorkIcon.Device -> TfIcons.Screens
-                                        WorkIcon.Agent -> TfIcons.Agents
-                                        WorkIcon.Html -> TfIcons.Scan
-                                        WorkIcon.Other -> TfIcons.Wrench
-                                        WorkIcon.Mixed -> TfIcons.Hammer
-                                        WorkIcon.Reasoning -> TfIcons.Reasoning
-                                        WorkIcon.Error -> TfIcons.Alert
-                                    },
-                                )
-                            }
-                            providerStartingUi != null -> LiveStatusSnapshot(
-                                label = providerStartingUi.label,
-                                icon = TfIcons.Reasoning,
-                                providerDriver = providerStartingUi.driver,
-                            )
-                            else -> liveTurn.thinkingLabel?.let { LiveStatusSnapshot(label = it, icon = TfIcons.Reasoning) }
-                        }
+                        val unifiedLiveStatus = resolveConversationLiveStatus(
+                            compacting = compactionUi.isCompacting,
+                            turnEnded = turnEnded,
+                            hasRequests = state.requests.isNotEmpty(),
+                            activeRunId = state.activeRunId,
+                            streaming = streaming,
+                            providerStartingUi = providerStartingUi,
+                            entries = entries,
+                            thinkingLabel = liveTurn.thinkingLabel,
+                            providerSubagent = providerSubagent,
+                        )
                         val entryRow: @Composable (ConversationEntry, Dp) -> Unit = { entry, topSpacing ->
                             val spacingModifier = if (topSpacing > 0.dp && !entry.isInvisibleEmptyWorkGroup()) Modifier.padding(top = topSpacing) else Modifier
                             Box(spacingModifier) {
@@ -790,6 +768,7 @@ internal fun Conversation(
                                                         activities = state.activities,
                                                     )
                                                 } else null,
+                                                shareTitle = threadTitleOf(thread),
                                             )
                                         }
                                     is ConversationEntry.Activities -> {
@@ -837,13 +816,13 @@ internal fun Conversation(
                                                     )
                                                 }
                                             else -> ProseBlock {
-                                                if (entry.isSubagentGroup) SubagentActivityRows(entry.activities, state.subagents, onOpenThread, onOpenAgents)
-                                                else WorkGroup(entry.activities, live = state.activeRunId != null && entry.activities.first().runId == state.activeRunId, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity)
+                                                if (entry.isSubagentGroup) SubagentActivityRows(entry.activities, effectiveAgents, onOpenThread, onOpenAgents)
+                                                else WorkGroup(entry.activities, live = isWorkGroupLive(state.activeRunId, entry.activities, providerSubagent), canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity)
                                             }
                                         }
                                     }
                                     is ConversationEntry.HtmlRender -> HtmlRenderRow(entry.activity)
-                                    is ConversationEntry.Work -> ProseBlock { CompletedWork(entry, canLoadActivity, onLoadActivity, subagents = state.subagents, onOpenThread = onOpenThread, onOpenAgents = onOpenAgents) }
+                                    is ConversationEntry.Work -> ProseBlock { CompletedWork(entry, canLoadActivity, onLoadActivity, subagents = effectiveAgents, onOpenThread = onOpenThread, onOpenAgents = onOpenAgents) }
                                 }
                             }
                         }
@@ -915,7 +894,7 @@ internal fun Conversation(
                             }
                             item(key = "background-work") {
                                 Box(if (bgTop > 0.dp) Modifier.padding(top = bgTop) else Modifier) {
-                                    ProseBlock { BackgroundWorkRow(work, onOpenThread, onOpenAgents, live = state.canRead && state.connection == ConnectionStatus.Connected, subagents = state.subagents) }
+                                    ProseBlock { BackgroundWorkRow(work, onOpenThread, onOpenAgents, live = state.canRead && state.connection == ConnectionStatus.Connected, subagents = effectiveAgents) }
                                 }
                             }
                         }
@@ -1004,7 +983,7 @@ internal fun Conversation(
                     ) {
                         Column {
                             val activeWorkStartedAt = if (state.activeRunId != null && !turnEnded && draft == null) turnStartedAt else null
-                            val composerRoster = remember(state.runs, state.subagents) { subagentRoster(state.runs, state.subagents) }
+                            val composerRoster = remember(state.runs, effectiveAgents) { subagentRoster(state.runs, effectiveAgents) }
                             val composerAgentsPill = remember(composerRoster) { subagentPill(composerRoster) }
                             val composerAgentsRunning = (composerRoster?.liveCount ?: 0) > 0
                             val todoBarShown = draft == null && dockedTodoList != null && (!todoTucked || providerSubagent)
@@ -1047,7 +1026,11 @@ internal fun Conversation(
                                         onOpenAgents = onOpenAgents,
                                         tuckedTodo = if (draft == null && todoTucked) dockedTodoList else null,
                                         onUntuckTodo = { setTodoTucked(false) },
-                                        onSendDirect = { direct -> submit(direct, null) })
+                                        onSendDirect = { direct -> submit(direct, null) },
+                                        onReplaceAttachment = bindAttachmentReplacer(composerAttachments.onReplace, attachmentKey),
+                                        onSendAndMoveOn = bindMoveOnSender(draft == null && sendMoveOn.hasNext && sendMoveOn.onMoveNext != null) { mode ->
+                                            submit(text, mode, moveOn = true)
+                                        })
                                 }
                             }
                         }
@@ -1337,6 +1320,8 @@ internal fun ConversationComposer(
     tuckedTodo: TodoListItem? = null,
     onUntuckTodo: (() -> Unit)? = null,
     onSendDirect: (String) -> Unit = { direct -> onFullText(direct); onSend(null) },
+    onReplaceAttachment: ((localId: String, newPath: String) -> Unit)? = null,
+    onSendAndMoveOn: ((FollowUpMode?) -> Unit)? = null,
 ) {
     val c = Tf.colors
     val compactHeight = LocalCompactHeight.current
@@ -1450,6 +1435,16 @@ internal fun ConversationComposer(
             ComposerEnterDecision.Swallow -> true
             // Ctrl+Shift+Enter while a turn runs sends the way the primary button does not (Steer <-> Queue); with no alternate it is the primary send.
             ComposerEnterDecision.Send -> { send((if (key.ctrl && key.shift) alternateFollowUp(button, state.canSteer && !compacting) else null) ?: button.action.followUp); true }
+            ComposerEnterDecision.SendAndMoveOn -> {
+                if (sideQuestion != null && !hasAttachments) {
+                    onStartSideChat(sideQuestion)
+                } else if (onSendAndMoveOn != null) {
+                    onSendAndMoveOn(button.action.followUp)
+                } else {
+                    send(button.action.followUp)
+                }
+                true
+            }
             ComposerEnterDecision.Newline -> {
                 if (key.isDown) edited(value.withLineBreak())
                 true
@@ -1610,7 +1605,13 @@ internal fun ConversationComposer(
                 Column {
                     if (split.citations.isNotEmpty()) CitationChips(split.citations, { openCitation = it }, { onFullText(removeCitation(fullText, it)) })
                     if (split.references.isNotEmpty()) ThreadReferenceChips(split.references, { onFullText(removeThreadReference(fullText, it.contextId)) })
-                    if (pendingAttachments.isNotEmpty()) PendingAttachmentChips(pendingAttachments, enabled = !waiting, onRemove = onRemoveAttachment, uploadProgress = uploadProgress)
+                    if (pendingAttachments.isNotEmpty()) PendingAttachmentChips(
+                        pendingAttachments,
+                        enabled = !waiting,
+                        onRemove = onRemoveAttachment,
+                        uploadProgress = uploadProgress,
+                        onReplace = onReplaceAttachment,
+                    )
                     BasicTextField(
                         value = value, onValueChange = ::edited, maxLines = if (compactHeight) 2 else 6,
                         textStyle = MaterialTheme.typography.bodyLarge.copy(color = fieldColor), cursorBrush = SolidColor(c.accent),
@@ -1645,7 +1646,13 @@ internal fun ConversationComposer(
                         ComposerPickers(state, draft, onSetRuntimeMode, onSetModel, onSetModelOption, onSetModelFavorite, modelOpen = modelOpen, onModelOpenChange = { modelOpen = it }, modifier = Modifier.weight(1f))
                         // Wide: the two follow-up deliveries are visible next to the button instead of behind its long press.
                         if (layout.wide && button.offersAlternate && (fullText.isNotBlank() || hasAttachments)) FollowUpChoice(button.action, state.canSteer && !compacting, button.enabled, send)
-                        PrimaryComposerButton(button, state.canSteer, stop, send)
+                        PrimaryComposerButton(
+                            button = button,
+                            canSteer = state.canSteer,
+                            stop = stop,
+                            onSend = send,
+                            onSendAndMoveOn = if (sideQuestion == null || hasAttachments) onSendAndMoveOn else null,
+                        )
                     }
                 }
             }
@@ -1755,10 +1762,16 @@ private fun FollowUpSegment(label: String, icon: ImageVector, selected: Boolean,
     }
 }
 
-/** Stop, Send, Steer or Queue. While a follow-up can be sent, a long press offers both delivery modes. */
+/** Stop, Send, Steer or Queue. Long press offers alternate follow-up delivery and/or Send-and-move-on when available. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun PrimaryComposerButton(button: ComposerButton, canSteer: Boolean, stop: () -> Unit, onSend: (FollowUpMode?) -> Unit) {
+private fun PrimaryComposerButton(
+    button: ComposerButton,
+    canSteer: Boolean,
+    stop: () -> Unit,
+    onSend: (FollowUpMode?) -> Unit,
+    onSendAndMoveOn: ((FollowUpMode?) -> Unit)? = null,
+) {
     val c = Tf.colors
     val reducedMotion = rememberAnimationsOff()
     val scope = rememberCoroutineScope()
@@ -1773,13 +1786,21 @@ private fun PrimaryComposerButton(button: ComposerButton, canSteer: Boolean, sto
     }
     val animatedContainer by animateColorAsState(container, tween(if (reducedMotion) 0 else 200, easing = ComposerEmphasizedDecelerate), label = "composer-btn-bg")
     val animatedContent by animateColorAsState(content, tween(if (reducedMotion) 0 else 200, easing = ComposerEmphasizedDecelerate), label = "composer-btn-fg")
-    // The menu only makes sense while a follow-up can be sent: close it when the run ends or writes stop.
-    LaunchedEffect(button.offersAlternate, button.enabled) { if (!button.offersAlternate || !button.enabled) menu = false }
+    val canMoveOn = onSendAndMoveOn != null && button.enabled && button.action != ComposerPrimary.Stop
+    val hasLongPressMenu = (button.offersAlternate || canMoveOn) && button.enabled
+    // The menu only makes sense while at least one long-press option is available.
+    LaunchedEffect(hasLongPressMenu) { if (!hasLongPressMenu) menu = false }
     val actionDescription = when (button.action) {
         ComposerPrimary.Send -> tr("Send message", "发送消息")
         ComposerPrimary.Steer -> tr("Steer message", "转向引导消息")
         ComposerPrimary.Queue -> tr("Queue message", "排队发送消息")
         ComposerPrimary.Stop -> tr("Stop", "停止")
+    }
+    val longClickLabel = when {
+        button.offersAlternate && canMoveOn -> tr("More send options", "更多发送选项")
+        button.offersAlternate -> tr("Choose steer or queue", "选择转向引导或排队发送")
+        canMoveOn -> tr("Send and open next", "发送并处理下一个")
+        else -> null
     }
     Box {
         Surface(shape = CircleShape, color = animatedContainer, contentColor = animatedContent,
@@ -1789,8 +1810,8 @@ private fun PrimaryComposerButton(button: ComposerButton, canSteer: Boolean, sto
                 .semantics { contentDescription = actionDescription; role = Role.Button }
                 .focusRing().handPointer().combinedClickable(
                     enabled = button.enabled,
-                    onLongClickLabel = if (button.offersAlternate) tr("Choose steer or queue", "选择转向引导或排队发送") else null,
-                    onLongClick = if (button.offersAlternate) ({ menu = true }) else null,
+                    onLongClickLabel = longClickLabel,
+                    onLongClick = if (hasLongPressMenu) ({ menu = true }) else null,
                     onClick = {
                         if (!reducedMotion && button.action != ComposerPrimary.Stop) {
                             scope.launch {
@@ -1830,13 +1851,30 @@ private fun PrimaryComposerButton(button: ComposerButton, canSteer: Boolean, sto
                 }
             }
         }
-        DropdownMenu(menu && button.offersAlternate && button.enabled, { menu = false }) {
-            DropdownMenuItem(text = { Column { Text(tr("Steer message", "转向引导消息")); Text(if (canSteer) tr("Redirect the running turn now", "立即引导当前运行轮次") else tr("Not supported by this agent right now", "当前代理暂不支持此操作"), style = MaterialTheme.typography.labelSmall, color = c.muted) } },
-                leadingIcon = { Icon(TfIcons.Steer, null, Modifier.size(18.dp), tint = c.muted) }, enabled = canSteer,
-                onClick = { menu = false; onSend(FollowUpMode.Steer) })
-            DropdownMenuItem(text = { Column { Text(tr("Queue message", "排队发送消息")); Text(tr("Send after the current turn finishes", "当前轮次结束后发送"), style = MaterialTheme.typography.labelSmall, color = c.muted) } },
-                leadingIcon = { Icon(TfIcons.Queue, null, Modifier.size(18.dp), tint = c.muted) },
-                onClick = { menu = false; onSend(FollowUpMode.Queue) })
+        DropdownMenu(menu && hasLongPressMenu, { menu = false }) {
+            if (button.offersAlternate) {
+                DropdownMenuItem(text = { Column { Text(tr("Steer message", "转向引导消息")); Text(if (canSteer) tr("Redirect the running turn now", "立即引导当前运行轮次") else tr("Not supported by this agent right now", "当前代理暂不支持此操作"), style = MaterialTheme.typography.labelSmall, color = c.muted) } },
+                    leadingIcon = { Icon(TfIcons.Steer, null, Modifier.size(18.dp), tint = c.muted) }, enabled = canSteer,
+                    onClick = { menu = false; onSend(FollowUpMode.Steer) })
+                DropdownMenuItem(text = { Column { Text(tr("Queue message", "排队发送消息")); Text(tr("Send after the current turn finishes", "当前轮次结束后发送"), style = MaterialTheme.typography.labelSmall, color = c.muted) } },
+                    leadingIcon = { Icon(TfIcons.Queue, null, Modifier.size(18.dp), tint = c.muted) },
+                    onClick = { menu = false; onSend(FollowUpMode.Queue) })
+            }
+            if (button.offersAlternate && canMoveOn) {
+                HorizontalDivider(color = c.line)
+            }
+            if (canMoveOn) {
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(tr("Send and open next", "发送并处理下一个"))
+                            Text(tr("Jump to the next thread needing you", "发送后切换到下一个待处理对话"), style = MaterialTheme.typography.labelSmall, color = c.muted)
+                        }
+                    },
+                    leadingIcon = { Icon(TfIcons.ChevronRight, null, Modifier.size(18.dp), tint = c.accent) },
+                    onClick = { menu = false; onSendAndMoveOn?.invoke(button.action.followUp) },
+                )
+            }
         }
     }
 }
@@ -2168,9 +2206,108 @@ private fun isCompactCommand(
     return value.trim().equals("/compact", ignoreCase = true)
 }
 
-/** The header shows a working turn for an active run, a starting provider, or a running compaction. */
-private fun conversationIsWorking(activeRunId: String?, providerStarting: Any?, compacting: Boolean): Boolean =
-    activeRunId != null || providerStarting != null || compacting
+private fun foldConversationWithMemo(
+    foldMemo: TimelineFoldMemo?,
+    threadId: String?,
+    messages: List<ConversationMessage>,
+    activities: List<ToolActivity>,
+    activeRunId: String?,
+    runs: List<ConversationRun>,
+    subagents: List<Subagent>,
+): List<ConversationEntry> =
+    foldMemo?.fold(threadId, messages, activities, activeRunId, runs, subagents)
+        ?: foldConversationTimeline(conversationTimeline(messages, activities), activeRunId, runs, subagents)
+
+private fun resolveConversationBackgroundWork(
+    draft: ThreadDraft?,
+    tasks: List<PendingBackgroundTask>,
+    thinkingLabel: String?,
+    hasRequests: Boolean,
+    streaming: Boolean,
+    activeRunId: String?,
+    entries: List<ConversationEntry>,
+    subagents: List<Subagent>,
+): BackgroundWorkUi? =
+    if (draft == null) {
+        backgroundWorkStatus(
+            tasks = tasks,
+            thinkingLabel = thinkingLabel,
+            hasRequests = hasRequests,
+            streaming = streaming,
+            activeRunId = activeRunId,
+            visibleEntries = entries,
+            subagents = subagents,
+        )
+    } else null
+
+private fun isWorkGroupLive(
+    activeRunId: String?,
+    activities: List<ToolActivity>,
+    providerSubagent: Boolean,
+): Boolean =
+    (activeRunId != null && activities.firstOrNull()?.runId == activeRunId) ||
+        (providerSubagent && activities.any { it.isRunning })
+
+private fun workIconVector(kind: WorkIcon): ImageVector = when (kind) {
+    WorkIcon.Read -> TfIcons.File
+    WorkIcon.Edit -> TfIcons.Edit
+    WorkIcon.Command -> TfIcons.Terminal
+    WorkIcon.CodeSearch -> TfIcons.Search
+    WorkIcon.WebSearch, WorkIcon.Browser -> TfIcons.Globe
+    WorkIcon.Device -> TfIcons.Screens
+    WorkIcon.Agent -> TfIcons.Agents
+    WorkIcon.Html -> TfIcons.Scan
+    WorkIcon.Other -> TfIcons.Wrench
+    WorkIcon.Mixed -> TfIcons.Hammer
+    WorkIcon.Reasoning -> TfIcons.Reasoning
+    WorkIcon.Error -> TfIcons.Alert
+}
+
+private fun resolveConversationLiveStatus(
+    compacting: Boolean,
+    turnEnded: Boolean,
+    hasRequests: Boolean,
+    activeRunId: String?,
+    streaming: Boolean,
+    providerStartingUi: ProviderStartingUi?,
+    entries: List<ConversationEntry>,
+    thinkingLabel: String?,
+    providerSubagent: Boolean,
+): LiveStatusSnapshot? {
+    if (compacting || turnEnded || hasRequests) return null
+    val lastActivities = entries.lastOrNull() as? ConversationEntry.Activities
+    val activeTailTool = if (lastActivities == null || lastActivities.isSubagentGroup) null
+    else if (activeRunId != null && lastActivities.activities.firstOrNull()?.runId == activeRunId) {
+        lastActivities.activities.lastOrNull { it.visibleInGroup() && it.isRunning }
+    } else if (activeRunId == null && providerSubagent) {
+        lastActivities.activities.lastOrNull { it.visibleInGroup() && it.isRunning }
+    } else null
+    return when {
+        streaming -> LiveStatusSnapshot(label = l10n("Writing…", "正在回复…"), icon = TfIcons.Edit)
+        activeTailTool != null -> LiveStatusSnapshot(
+            label = conciseLiveToolStatusLabel(activeTailTool),
+            icon = workIconVector(workEntryIcon(activeTailTool)),
+        )
+        activeRunId == null -> providerStartingUi?.let {
+            LiveStatusSnapshot(label = it.label, icon = TfIcons.Reasoning, providerDriver = it.driver)
+        }
+        providerStartingUi != null -> LiveStatusSnapshot(
+            label = providerStartingUi.label,
+            icon = TfIcons.Reasoning,
+            providerDriver = providerStartingUi.driver,
+        )
+        else -> thinkingLabel?.let { LiveStatusSnapshot(label = it, icon = TfIcons.Reasoning) }
+    }
+}
+
+/** The header shows a working turn for an active run, a starting provider, a running compaction, or live native subagent work. */
+private fun conversationIsWorking(
+    activeRunId: String?,
+    providerStarting: Any?,
+    compacting: Boolean,
+    providerSubagentLive: Boolean = false,
+): Boolean =
+    activeRunId != null || providerStarting != null || compacting || providerSubagentLive
 
 @Composable
 private fun SyntheticCompactionDivider(hasVisibleEntries: Boolean, hasVisibleAfter: Boolean, headerVisible: Boolean) {
@@ -2323,3 +2460,52 @@ private fun FreshSessionBanner(onCancel: () -> Unit) {
         }
     }
 }
+
+internal data class SendMoveOnUi(
+    val hasNext: Boolean = false,
+    val onMoveNext: (() -> Unit)? = null,
+)
+
+internal val LocalSendMoveOn = staticCompositionLocalOf { SendMoveOnUi() }
+
+private class MoveOnSubmissionHolder {
+    var submissionId: String? = null
+}
+
+private fun threadTitleOf(thread: ThreadSummary?): String? = thread?.title
+
+private fun applySendOutcome(
+    submissionId: String?,
+    sendOutcomes: Map<String, SendOutcome>,
+    moveOnState: MoveOnSubmissionHolder,
+    onAccepted: () -> Unit,
+    onFailed: () -> Unit,
+    onMoveToNextNeedsYou: (() -> Unit)?,
+) {
+    val outcome = submissionId?.let { sendOutcomes[it] }
+    when (outcome) {
+        SendOutcome.Accepted -> {
+            val shouldMoveOn = submissionId != null && moveOnState.submissionId == submissionId
+            moveOnState.submissionId = null
+            onAccepted()
+            if (shouldMoveOn) onMoveToNextNeedsYou?.invoke()
+        }
+        SendOutcome.Failed -> {
+            moveOnState.submissionId = null
+            onFailed()
+        }
+        null -> Unit
+    }
+}
+
+private fun bindAttachmentReplacer(
+    onReplace: ((String, String, String) -> Unit)?,
+    key: String,
+): ((String, String) -> Unit)? = onReplace?.let { replace ->
+    { localId, newPath -> replace(key, localId, newPath) }
+}
+
+private fun bindMoveOnSender(
+    enabled: Boolean,
+    submit: (FollowUpMode?) -> Unit,
+): ((FollowUpMode?) -> Unit)? = if (enabled) submit else null

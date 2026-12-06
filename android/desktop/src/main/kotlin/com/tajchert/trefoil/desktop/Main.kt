@@ -227,7 +227,17 @@ private fun DesktopAppContent(model: DesktopAppModel) {
     }
     val inboxAggregation by model.inbox.collectAsState()
     val inboxRefreshing by model.inboxRefreshing.collectAsState()
-    val inboxUi = remember(inboxAggregation, inboxRefreshing, model) {
+    val inboxOpening by model.inboxOpening.collectAsState()
+    val inboxOpenError by model.inboxOpenError.collectAsState()
+    val hostResources by model.hostResources.collectAsState()
+    val machineExtrasUi = remember(hostResources, model) {
+        MachineExtrasUi(
+            onRename = model::renameEnvironment,
+            hostResources = hostResources,
+            onRefreshHostResources = model::refreshHostResources,
+        )
+    }
+    val inboxUi = remember(inboxAggregation, inboxRefreshing, inboxOpening, inboxOpenError, model) {
         com.tajchert.trefoil.ui.inbox.InboxUi(
             aggregation = inboxAggregation,
             isRefreshing = inboxRefreshing,
@@ -235,6 +245,10 @@ private fun DesktopAppContent(model: DesktopAppModel) {
             onRefreshAll = model.inboxController::refreshAll,
             onRefreshMachine = model.inboxController::refreshMachine,
             onOpenEntry = model::openInboxThread,
+            openingEnvironmentId = inboxOpening?.environmentId,
+            openingThreadId = inboxOpening?.threadId,
+            openError = inboxOpenError,
+            onDismissOpenError = model::dismissInboxOpenError,
         )
     }
     val openedThread by model.openedThread.collectAsState()
@@ -263,7 +277,7 @@ private fun DesktopAppContent(model: DesktopAppModel) {
             onRunStorageCleanup = model::runStorageCleanup,
             providerActionBusy = providerActionBusy,
             settingsNotice = settingsNotice,
-            appVersionLabel = "v0.29.1",
+            appVersionLabel = "v0.30.0",
         )
     }
 
@@ -300,6 +314,7 @@ private fun DesktopAppContent(model: DesktopAppModel) {
             onAddUris = model::addComposerAttachments,
             onRemove = model::removeComposerAttachment,
             onClearError = model::clearAttachmentError,
+            onReplace = model::replaceComposerAttachment,
         )
     }
     val sideChatUi = remember(sideChatState) {
@@ -361,6 +376,7 @@ private fun DesktopAppContent(model: DesktopAppModel) {
             LocalThreadIcons provides threadIconStore,
             LocalPromptTemplates provides promptTemplatesUi,
             com.tajchert.trefoil.ui.inbox.LocalInboxUi provides inboxUi,
+            LocalMachineExtras provides machineExtrasUi,
         ) {
             TrefoilApp(
                 onThreadShown = model::setThreadShown,

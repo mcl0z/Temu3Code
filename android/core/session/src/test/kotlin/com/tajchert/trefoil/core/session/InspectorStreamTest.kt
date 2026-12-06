@@ -21,12 +21,14 @@ class InspectorStreamTest {
         /** Latest `subscribeThread` request per thread id. */
         val threadStreams = ConcurrentHashMap<String, Pair<WebSocket, String>>()
         val subscribed = CopyOnWriteArrayList<String>()
+        val subscribedBounded = ConcurrentHashMap<String, Boolean>()
         val interrupts = CopyOnWriteArrayList<String>()
         @Volatile var shellStream: Pair<WebSocket, String>? = null
         @Volatile var bigSide = false
         @Volatile var rejectRefresh = false
         @Volatile var holdSide = false
         @Volatile var sideText = "Side hello"
+        @Volatile var sideHasOmittedTool = false
         init {
             val capabilities = if (sideChats == null) "{}" else """{"sideChats":$sideChats}"""
             val config = """{"providers":[],"environment":{"capabilities":$capabilities},"settings":{}}"""
@@ -47,12 +49,23 @@ class InspectorStreamTest {
                                 "subscribeServerConfig" -> chunk(webSocket, id, """{"version":1,"type":"snapshot","config":$config}""")
                                 "orchestration.subscribeShell" -> { shellStream = webSocket to id; chunk(webSocket, id, """{"kind":"snapshot","snapshot":{"snapshotSequence":10,"projects":[{"id":"p","title":"P","workspaceRoot":"/w"}],"threads":[$THREADS]}},{"kind":"synchronized"}""") }
                                 "orchestration.subscribeThread" -> {
-                                    val threadId = frame.obj("payload").string("threadId")
+                                    val payload = frame.obj("payload")
+                                    val threadId = payload.string("threadId")
                                     threadStreams[threadId] = webSocket to id
                                     subscribed += threadId
+                                    subscribedBounded[threadId] = (payload["acceptBoundedSnapshot"] as? JsonPrimitive)?.booleanOrNull == true
                                     if (threadId == "side" && holdSide) return
                                     val pad = if (threadId == "side" && bigSide) ""","pad":"$PAD"""" else ""
                                     chunk(webSocket, id, """{"kind":"snapshot","projection":${projection(threadId, pad)}},{"kind":"synchronized"}""")
+                                }
+                                "orchestration.getTurnItem" -> {
+                                    val payload = frame.obj("payload")
+                                    val itemId = payload.string("itemId")
+                                    complete(
+                                        webSocket,
+                                        id,
+                                        """{"item":{"id":"$itemId","type":"command_execution","status":"completed","title":"Run tests","input":"./gradlew test","output":"FULL INSPECTOR OUTPUT","outputOmitted":false,"startedAt":"2026-11-06T10:00:01Z","completedAt":"2026-11-06T10:00:02Z"}}""",
+                                    )
                                 }
                                 "orchestration.getThreadProjection" -> {
                                     val threadId = frame.obj("payload").string("threadId")
@@ -69,7 +82,10 @@ class InspectorStreamTest {
         fun projection(threadId: String, pad: String): String {
             val text = when (threadId) { "parent" -> "Parent hello"; "side" -> sideText; else -> "Child hello" }
             val run = if (threadId == "parent") ""","runs":[{"id":"run","status":"running","requestedAt":"2026-11-06T10:00:00Z"}]""" else ""","runs":[]"""
-            return """{"thread":{"id":"$threadId"$pad},"messages":[{"id":"m-$threadId","role":"assistant","text":"$text"}]$run,"turnItems":[],"runtimeRequests":[]}"""
+            val turnItems = if (threadId == "side" && sideHasOmittedTool) {
+                """[{"id":"side-cmd-1","type":"command_execution","status":"completed","title":"Run tests","input":"./gradlew test","outputOmitted":true,"startedAt":"2026-11-06T10:00:01Z","completedAt":"2026-11-06T10:00:02Z"}]"""
+            } else "[]"
+            return """{"thread":{"id":"$threadId"$pad},"messages":[{"id":"m-$threadId","role":"assistant","text":"$text"}]$run,"turnItems":$turnItems,"runtimeRequests":[]}"""
         }
         suspend fun connect() {
             client.connect(SavedEnvironment("env", "Fixture", server.url("/").toString(), "bearer-secret"))
@@ -311,5 +327,20 @@ class InspectorStreamTest {
         val plain = ThreadProjectionCache(maxThreads = 3, maxRows = 10)
         plain.put(parent, entry(4)); plain.put("env" to "child", entry(7))
         assertFalse(parent in plain.keys)
+    }
+
+    @Test fun inspectorSubscribesWithBoundedSnapshotAndLoadsOmittedActivities() = runBlocking<Unit> {
+        Fixture().use { f ->
+            f.sideHasOmittedTool = true
+            f.connect()
+            f.selectParent()
+            f.client.openInspector("side")
+            val loaded = f.inspector { it.ready && it.activities.any { a -> a.id == "side-cmd-1" && a.outputOmitted } }
+            assertEquals(true, f.subscribedBounded["side"])
+            assertTrue(loaded.activities.single().outputOmitted)
+            f.client.loadActivity("side-cmd-1")
+            val hydrated = f.inspector { it.activities.singleOrNull()?.output == "FULL INSPECTOR OUTPUT" }
+            assertFalse(hydrated.activities.single().outputOmitted)
+        }
     }
 }

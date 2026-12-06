@@ -169,6 +169,14 @@ internal fun InboxScreen(
                 wide = wide,
             )
 
+            inbox.openError?.takeIf { it.isNotBlank() }?.let { errorMessage ->
+                InboxOpenErrorBanner(
+                    message = errorMessage,
+                    onDismiss = inbox.onDismissOpenError,
+                    modifier = Modifier.padding(horizontal = horizontalPad, vertical = 4.dp),
+                )
+            }
+
             LazyColumn(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(start = horizontalPad, end = horizontalPad, top = 8.dp, bottom = 28.dp),
@@ -232,6 +240,8 @@ internal fun InboxScreen(
                                 entries = needsYou,
                                 nowMillis = clockNow,
                                 wide = wide,
+                                openingEnvironmentId = inbox.openingEnvironmentId,
+                                openingThreadId = inbox.openingThreadId,
                                 onOpenEntry = inbox.onOpenEntry,
                             )
                         }
@@ -250,6 +260,8 @@ internal fun InboxScreen(
                                 entries = working,
                                 nowMillis = clockNow,
                                 wide = wide,
+                                openingEnvironmentId = inbox.openingEnvironmentId,
+                                openingThreadId = inbox.openingThreadId,
                                 onOpenEntry = inbox.onOpenEntry,
                             )
                         }
@@ -269,6 +281,8 @@ internal fun InboxScreen(
                                 entries = recent,
                                 nowMillis = clockNow,
                                 wide = wide,
+                                openingEnvironmentId = inbox.openingEnvironmentId,
+                                openingThreadId = inbox.openingThreadId,
                                 onOpenEntry = inbox.onOpenEntry,
                             )
                         }
@@ -571,10 +585,60 @@ private fun InboxGroupHeader(
 }
 
 @Composable
+private fun InboxOpenErrorBanner(
+    message: String,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    Surface(
+        modifier = modifier.fillMaxWidth().testTag("inbox-open-error"),
+        shape = RoundedCornerShape(12.dp),
+        color = c.red.copy(alpha = 0.12f),
+        contentColor = c.red,
+        border = BorderStroke(1.dp, c.red.copy(alpha = 0.35f)),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(TfIcons.Alert, null, Modifier.size(16.dp), tint = c.red)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    tr("Could not open thread", "无法打开对话"),
+                    style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                    color = c.red,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    message,
+                    style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                    color = c.text,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            TfIconButton(
+                TfIcons.Close,
+                tr("Dismiss error", "关闭错误提示"),
+                onDismiss,
+                modifier = Modifier.size(32.dp),
+                iconSize = 15.dp,
+                tint = c.red,
+            )
+        }
+    }
+}
+
+@Composable
 private fun InboxGroupCard(
     entries: List<InboxEntry>,
     nowMillis: Long,
     wide: Boolean,
+    openingEnvironmentId: String?,
+    openingThreadId: String?,
     onOpenEntry: (environmentId: String, threadId: String) -> Unit,
 ) {
     val c = Tf.colors
@@ -590,10 +654,12 @@ private fun InboxGroupCard(
                 if (index > 0) {
                     HorizontalDivider(color = c.line.copy(alpha = 0.7f))
                 }
+                val isOpening = openingEnvironmentId == entry.environmentId && openingThreadId == entry.threadId
                 InboxEntryRow(
                     entry = entry,
                     nowMillis = nowMillis,
                     wide = wide,
+                    isOpening = isOpening,
                     onClick = { onOpenEntry(entry.environmentId, entry.threadId) },
                 )
             }
@@ -606,6 +672,7 @@ private fun InboxEntryRow(
     entry: InboxEntry,
     nowMillis: Long,
     wide: Boolean,
+    isOpening: Boolean,
     onClick: () -> Unit,
 ) {
     val c = Tf.colors
@@ -636,8 +703,8 @@ private fun InboxEntryRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(role = Role.Button, onClick = onClick)
-            .handPointer()
+            .clickable(enabled = !isOpening, role = Role.Button, onClick = onClick)
+            .handPointer(!isOpening)
             .padding(horizontal = if (wide) 16.dp else 12.dp, vertical = 13.dp)
             .testTag("inbox-entry:${entry.stableKey}"),
         verticalAlignment = Alignment.CenterVertically,
@@ -690,7 +757,20 @@ private fun InboxEntryRow(
             }
         }
 
-        if (entry.bucket == InboxBucket.Working) {
+        if (isOpening) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                WorkingSpinner(size = 14.dp, color = c.accent)
+                Text(
+                    tr("Opening…", "正在打开…"),
+                    style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                    color = c.accent,
+                    maxLines = 1,
+                )
+            }
+        } else if (entry.bucket == InboxBucket.Working) {
             Box(
                 Modifier
                     .width(if (wide) 76.dp else 44.dp)

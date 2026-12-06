@@ -418,6 +418,9 @@ internal fun conversationMessages(projection: JsonObject, items: List<JsonObject
                 item["attachments"]?.let { put("attachments", it) }
                 item["linkedSender"]?.let { put("linkedSender", it) }
                 item["freshContext"]?.let { put("freshContext", it) }
+                item["createdBy"]?.let { put("createdBy", it) }
+                item["workflowScript"]?.let { put("workflowScript", it) }
+                item["notification"]?.let { put("notification", it) }
             }
         }
     } else messages
@@ -433,8 +436,15 @@ internal fun conversationMessages(projection: JsonObject, items: List<JsonObject
                 (item?.get("freshContext") as? JsonPrimitive)?.booleanOrNull == true ||
                 (matchedRun?.get("freshContext") as? JsonPrimitive)?.booleanOrNull == true
             )
+        val notification = (message["notification"] as? JsonObject) ?: (item?.get("notification") as? JsonObject)
+        val resolvedText = message.string("text")
+            .ifBlank { item?.string("text").orEmpty() }
+            .ifBlank {
+                listOfNotNull(notification?.optionalText("summary"), notification?.optionalText("detail"))
+                    .joinToString("\n\n")
+            }
         ConversationMessage(
-            id = messageId, role = role, text = message.string("text"),
+            id = messageId, role = role, text = resolvedText,
             streaming = (message["streaming"] as? JsonPrimitive)?.booleanOrNull == true,
             createdAt = message.optionalText("createdAt"), updatedAt = message.optionalText("updatedAt"),
             runId = runId, ordinal = item?.ordinal(),
@@ -445,6 +455,9 @@ internal fun conversationMessages(projection: JsonObject, items: List<JsonObject
             linkedSender = message["linkedSender"] is JsonObject || item?.get("linkedSender") is JsonObject,
             linkedSenderEnvironmentId = ((message["linkedSender"] ?: item?.get("linkedSender")) as? JsonObject)?.optionalText("environmentId"),
             freshContext = freshContext,
+            createdBy = message.optionalText("createdBy") ?: item?.optionalText("createdBy"),
+            workflowScript = (message["workflowScript"] as? JsonPrimitive)?.booleanOrNull
+                ?: (item?.get("workflowScript") as? JsonPrimitive)?.booleanOrNull,
             attachments = ((message["attachments"] as? JsonArray) ?: (item?.get("attachments") as? JsonArray)).orEmpty().mapNotNull { element ->
                 val attachment = element as? JsonObject ?: return@mapNotNull null
                 val id = attachment.optionalText("id") ?: return@mapNotNull null
@@ -523,7 +536,11 @@ internal fun toolActivities(projection: JsonObject, items: List<JsonObject> = pr
         val primary = if (htmlRender != null) "" else (listOf("input", "text", "markdown", "fileName", "pattern", "patterns", "message", "reason") +
             if (kind == "notification") listOf("detail") else emptyList())
             .firstNotNullOfOrNull { item.detailText(it) }.orEmpty()
-        val output = if (htmlRender != null) null else item.detailText("output")
+        val output = when {
+            htmlRender != null -> null
+            kind == "subagent" -> item.detailText("output") ?: item.detailText("result") ?: item.detailText("progress")
+            else -> item.detailText("output")
+        }
         val sourceThreadId = item.optionalText("sourceThreadId") ?: projection.obj("thread").optionalText("id")
         val sourceItemId = item.optionalText("sourceItemId") ?: item.optionalText("id")
         val imageMimes = if (kind == "dynamic_tool") toolImageMimes(item["output"]) else emptyList()
@@ -553,7 +570,11 @@ internal fun toolActivities(projection: JsonObject, items: List<JsonObject> = pr
             completedAt = item.optionalText("completedAt"), runId = item.optionalText("runId"), ordinal = item.ordinal(),
             runAttemptId = resolveAttempt(item), nodeId = item.optionalText("nodeId"), providerTurnId = item.optionalText("providerTurnId"),
             parentItemId = item.optionalText("parentItemId"),
-            input = if (htmlRender != null) null else item.detailText("input") ?: item.detailText("pattern") ?: item.detailText("patterns"),
+            input = when {
+                htmlRender != null -> null
+                kind == "subagent" -> item.detailText("input") ?: item.detailText("prompt")
+                else -> item.detailText("input") ?: item.detailText("pattern") ?: item.detailText("patterns")
+            },
             output = output, exitCode = (item["exitCode"] as? JsonPrimitive)?.intOrNull,
             outputIndicatesFailure = (item["outputIndicatesFailure"] as? JsonPrimitive)?.booleanOrNull,
             outputOmitted = (item["outputOmitted"] as? JsonPrimitive)?.booleanOrNull == true,
@@ -564,6 +585,8 @@ internal fun toolActivities(projection: JsonObject, items: List<JsonObject> = pr
             sourceThreadId = item.optionalText("sourceThreadId"), sourceItemId = item.optionalText("sourceItemId"),
             images = images, htmlRender = htmlRender,
             subagentId = if (kind == "subagent") item.optionalText("subagentId") else null,
+            subagentDriver = if (kind == "subagent") item.optionalText("driver") else null,
+            subagentChildThreadId = if (kind == "subagent") item.optionalText("childThreadId") else null,
             updatedAt = item.optionalText("updatedAt"),
             noticeLevel = if (kind == "system_notice") item.optionalText("level") else null,
             detailTruncated = notificationDetailTruncated(item),

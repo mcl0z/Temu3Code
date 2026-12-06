@@ -2,10 +2,13 @@ package com.tajchert.trefoil.core.session
 
 import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.ConnectionStatus
+import com.tajchert.trefoil.core.model.EnvironmentRoute
 import com.tajchert.trefoil.core.model.InboxAggregationResult
 import com.tajchert.trefoil.core.model.InboxMachineSnapshot
+import com.tajchert.trefoil.core.model.RouteKind
 import com.tajchert.trefoil.core.model.SavedEnvironment
 import com.tajchert.trefoil.core.model.SshHostKey
+import com.tajchert.trefoil.core.model.candidateRoutes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,6 +51,7 @@ class MultiMachineInboxController(
     private val openSshTunnel: (suspend (SavedEnvironment, List<SshHostKey>) -> InboxSshEndpoint)? = null,
     private val onRefreshCurrent: () -> Unit = {},
     private val clockMillis: () -> Long = System::currentTimeMillis,
+    private val resolveRoutes: (SavedEnvironment) -> List<EnvironmentRoute> = { it.candidateRoutes() },
 ) {
     private val lock = Any()
     private val refreshSemaphore = Semaphore(INBOX_MAX_CONCURRENT_REFRESHES)
@@ -251,23 +255,94 @@ class MultiMachineInboxController(
     }
 
     private suspend fun fetchOneMachineShell(environment: SavedEnvironment) {
+        val plan = resolveRoutes(environment)
+        val cached = if (environment.ssh == null) {
+            val directRoutes = plan.filter { it.kind != RouteKind.Ssh }
+            fetchShellOverDirectRoutes(environment, directRoutes)
+        } else {
+            val sshIndex = plan.indexOfFirst { it.kind == RouteKind.Ssh }
+            val beforeSsh = if (sshIndex >= 0) {
+                plan.subList(0, sshIndex).filter { it.kind != RouteKind.Ssh }
+            } else {
+                plan.filter { it.kind != RouteKind.Ssh }
+            }
+            val afterSsh = if (sshIndex >= 0 && sshIndex + 1 < plan.size) {
+                plan.subList(sshIndex + 1, plan.size).filter { it.kind != RouteKind.Ssh }
+            } else {
+                emptyList()
+            }
+            val attempts = buildList<suspend () -> CachedShell> {
+                if (beforeSsh.isNotEmpty()) {
+                    add { fetchShellOverDirectRoutes(environment, beforeSsh) }
+                }
+                add { fetchShellOverSsh(environment) }
+                if (afterSsh.isNotEmpty()) {
+                    add { fetchShellOverDirectRoutes(environment, afterSsh) }
+                }
+            }
+            var result: CachedShell? = null
+            var lastError: Exception? = null
+            for (attempt in attempts) {
+                try {
+                    result = attempt()
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastError = e
+                }
+            }
+            result ?: throw (lastError ?: IllegalStateException("Could not connect"))
+        }
+
+        // Persist updated shell snapshot back to local encrypted cache.
+        val ticket = shellCache.ticket(environment.id)
+        runCatching { shellCache.write(cached, ticket) }
+
+        synchronized(lock) {
+            cachedShells[environment.id] = cached
+            machineErrors.remove(environment.id)
+            lastAttemptAt[environment.id] = cached.savedAtMillis
+        }
+    }
+
+    private suspend fun fetchShellOverDirectRoutes(
+        environment: SavedEnvironment,
+        routes: List<EnvironmentRoute>,
+    ): CachedShell = runShortClientAttempt(environment) { client ->
+        if (routes.isNotEmpty()) {
+            client.connect(environment, routes)
+        } else {
+            client.connect(environment)
+        }
+    }
+
+    private suspend fun fetchShellOverSsh(environment: SavedEnvironment): CachedShell {
+        val opener = openSshTunnel
+            ?: throw IllegalStateException("SSH manual refresh is unavailable on this platform.")
+        val keys = readHostKeys()
+        val opened = withTimeout(SSH_CONNECT_TIMEOUT_MS) { opener(environment, keys) }
+        try {
+            val endpointEnv = environment.copy(baseUrl = opened.baseUrl)
+            return runShortClientAttempt(environment) { client ->
+                client.connect(endpointEnv)
+            }
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching { opened.close() }
+            }
+        }
+    }
+
+    private suspend fun runShortClientAttempt(
+        environment: SavedEnvironment,
+        connectAction: suspend (T3Client) -> Unit,
+    ): CachedShell {
         val connectionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val client = createShortClient(connectionScope)
-        var sshEndpoint: InboxSshEndpoint? = null
         try {
-            val endpointEnv = if (environment.ssh == null) {
-                environment
-            } else {
-                val opener = openSshTunnel
-                    ?: throw IllegalStateException("SSH manual refresh is unavailable on this platform.")
-                val keys = readHostKeys()
-                val opened = withTimeout(SSH_CONNECT_TIMEOUT_MS) { opener(environment, keys) }
-                sshEndpoint = opened
-                environment.copy(baseUrl = opened.baseUrl)
-            }
-
             withTimeout(CONNECT_TIMEOUT_MS) {
-                client.connect(endpointEnv)
+                connectAction(client)
                 val finalState = client.state.first {
                     it.connection == ConnectionStatus.Connected ||
                         it.connection == ConnectionStatus.Disconnected ||
@@ -284,23 +359,13 @@ class MultiMachineInboxController(
 
             val now = clockMillis()
             val snapshotState = client.state.value
-            val cached = client.shellCacheEntry(environment.id, now) ?: CachedShell(
+            return client.shellCacheEntry(environment.id, now) ?: CachedShell(
                 environmentId = environment.id,
                 projects = snapshotState.projects,
                 threads = snapshotState.threads,
                 cursor = null,
                 savedAtMillis = now,
             )
-
-            // Persist updated shell snapshot back to local encrypted cache.
-            val ticket = shellCache.ticket(environment.id)
-            runCatching { shellCache.write(cached, ticket) }
-
-            synchronized(lock) {
-                cachedShells[environment.id] = cached
-                machineErrors.remove(environment.id)
-                lastAttemptAt[environment.id] = now
-            }
         } finally {
             withContext(NonCancellable + Dispatchers.IO) {
                 try {
@@ -308,7 +373,6 @@ class MultiMachineInboxController(
                 } catch (_: Exception) {
                 } finally {
                     runCatching { client.close() }
-                    runCatching { sshEndpoint?.close?.invoke() }
                     connectionScope.cancel()
                 }
             }
@@ -370,7 +434,7 @@ class MultiMachineInboxController(
 
     companion object {
         private const val SSH_CONNECT_TIMEOUT_MS = 20_000L
-        private const val CONNECT_TIMEOUT_MS = 15_000L
+        private const val CONNECT_TIMEOUT_MS = 18_000L
         private const val REFRESH_TIMEOUT_MS = 12_000L
     }
 }
