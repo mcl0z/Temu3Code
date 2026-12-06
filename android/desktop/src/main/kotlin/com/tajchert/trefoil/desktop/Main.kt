@@ -213,9 +213,12 @@ private fun DesktopAppContent(model: DesktopAppModel) {
     val mcpSignInState by model.mcpSignIn.state.collectAsState()
     val appearance by model.appearance.collectAsState()
     val promptTemplates by model.promptTemplates.collectAsState()
-    val promptTemplatesUi = remember(promptTemplates, model) {
+    val promptTemplateChipsVisible by model.promptTemplateChipsVisible.collectAsState()
+    val promptTemplatesUi = remember(promptTemplates, promptTemplateChipsVisible, model) {
         PromptTemplatesUi(
             templates = promptTemplates,
+            chipsVisible = promptTemplateChipsVisible,
+            onSetChipsVisible = model::setPromptTemplateChipsVisible,
             onSave = model::savePromptTemplate,
             onDelete = model::deletePromptTemplate,
             onMove = model::movePromptTemplate,
@@ -260,7 +263,7 @@ private fun DesktopAppContent(model: DesktopAppModel) {
             onRunStorageCleanup = model::runStorageCleanup,
             providerActionBusy = providerActionBusy,
             settingsNotice = settingsNotice,
-            appVersionLabel = "v0.29.0",
+            appVersionLabel = "v0.29.1",
         )
     }
 

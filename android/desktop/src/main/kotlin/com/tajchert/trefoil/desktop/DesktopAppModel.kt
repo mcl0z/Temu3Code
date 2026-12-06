@@ -93,6 +93,8 @@ internal class DesktopAppModel(
     val appearance: StateFlow<ClientAppearanceSettings> = _appearance.asStateFlow()
     private val _promptTemplates = MutableStateFlow(loadPromptTemplates())
     val promptTemplates: StateFlow<List<PromptTemplate>> = _promptTemplates.asStateFlow()
+    private val _promptTemplateChipsVisible = MutableStateFlow(prefs.getBoolean("prompt_template_chips_visible", true))
+    val promptTemplateChipsVisible: StateFlow<Boolean> = _promptTemplateChipsVisible.asStateFlow()
     private val _openedThread = MutableStateFlow<OpenThreadRequest?>(null)
     val openedThread: StateFlow<OpenThreadRequest?> = _openedThread.asStateFlow()
     private var pendingOpenJob: Job? = null
@@ -151,6 +153,11 @@ internal class DesktopAppModel(
 
     fun resetPromptTemplates() =
         persistPromptTemplates(defaultPromptTemplates(chinese = isChineseLocale()))
+
+    fun setPromptTemplateChipsVisible(visible: Boolean) {
+        _promptTemplateChipsVisible.value = visible
+        prefs.setBoolean("prompt_template_chips_visible", visible)
+    }
 
     fun consumeOpenedThread() {
         _openedThread.value = null

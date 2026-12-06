@@ -311,6 +311,8 @@ class TrefoilViewModel internal constructor(
     val appearance: StateFlow<ClientAppearanceSettings> = _appearance.asStateFlow()
     private val _promptTemplates = MutableStateFlow(loadPromptTemplates())
     val promptTemplates: StateFlow<List<PromptTemplate>> = _promptTemplates.asStateFlow()
+    private val _promptTemplateChipsVisible = MutableStateFlow(prefs.getBoolean(PROMPT_TEMPLATE_CHIPS_VISIBLE_KEY, true))
+    val promptTemplateChipsVisible: StateFlow<Boolean> = _promptTemplateChipsVisible.asStateFlow()
     val inboxController = MultiMachineInboxController(
         scope = viewModelScope,
         shellCache = shellCache,
@@ -370,6 +372,11 @@ class TrefoilViewModel internal constructor(
 
     fun resetPromptTemplates() =
         persistPromptTemplates(defaultPromptTemplates(chinese = isChineseLocale()))
+
+    fun setPromptTemplateChipsVisible(visible: Boolean) {
+        _promptTemplateChipsVisible.value = visible
+        prefs.edit().putBoolean(PROMPT_TEMPLATE_CHIPS_VISIBLE_KEY, visible).apply()
+    }
 
     fun openInboxThread(environmentId: String, threadId: String) {
         openThreadFromNotification(OpenThreadRequest(environmentId, threadId))
@@ -2273,6 +2280,7 @@ class TrefoilViewModel internal constructor(
         const val LAST_THREAD_PREFIX = "lastThreadId_"
         const val APPEARANCE_PREFIX = "appearance_"
         const val PROMPT_TEMPLATES_KEY = "prompt_templates_json"
+        const val PROMPT_TEMPLATE_CHIPS_VISIBLE_KEY = "prompt_template_chips_visible"
         const val THREAD_ICON_PREFIX = "thread_icon_"
         const val THREAD_SNAPSHOT_SAVE_DEBOUNCE_MS = 1_500L
         const val KEEP_CONNECTED = "keepConnectedInBackground"

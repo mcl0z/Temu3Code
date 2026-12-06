@@ -29,8 +29,8 @@ fun renderPromptTemplate(body: String, project: String?, branch: String?): Strin
     val safeProject = project?.trim().orEmpty()
     val safeBranch = branch?.trim().orEmpty()
     return body
-        .replace(ProjectVarRegex, safeProject)
-        .replace(BranchVarRegex, safeBranch)
+        .replace(ProjectVarRegex) { safeProject }
+        .replace(BranchVarRegex) { safeBranch }
 }
 
 /** Built-in starter templates matching the v0.29 composer quick-template design. */

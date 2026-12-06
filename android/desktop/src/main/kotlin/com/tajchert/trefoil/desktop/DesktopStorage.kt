@@ -608,7 +608,7 @@ class DesktopPrefs(
     init {
         synchronized(lock) {
             if (file.isFile) {
-                runCatching { file.inputStream().buffered().use { props.load(it) } }
+                runCatching { file.bufferedReader(Charsets.UTF_8).use { props.load(it) } }
             }
         }
     }

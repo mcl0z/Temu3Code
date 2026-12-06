@@ -324,9 +324,12 @@ class MainActivity : ComponentActivity() {
             }
             val appearance by model.appearance.collectAsStateWithLifecycle()
             val promptTemplates by model.promptTemplates.collectAsStateWithLifecycle()
-            val promptTemplatesUi = remember(promptTemplates, model) {
+            val promptTemplateChipsVisible by model.promptTemplateChipsVisible.collectAsStateWithLifecycle()
+            val promptTemplatesUi = remember(promptTemplates, promptTemplateChipsVisible, model) {
                 PromptTemplatesUi(
                     templates = promptTemplates,
+                    chipsVisible = promptTemplateChipsVisible,
+                    onSetChipsVisible = model::setPromptTemplateChipsVisible,
                     onSave = model::savePromptTemplate,
                     onDelete = model::deletePromptTemplate,
                     onMove = model::movePromptTemplate,
@@ -378,7 +381,7 @@ class MainActivity : ComponentActivity() {
                     onRunStorageCleanup = model::runStorageCleanup,
                     providerActionBusy = providerActionBusy,
                     settingsNotice = settingsNotice,
-                    appVersionLabel = "v0.29.0",
+                    appVersionLabel = "v0.29.1",
                 )
             }
             ProvideWindowFold {

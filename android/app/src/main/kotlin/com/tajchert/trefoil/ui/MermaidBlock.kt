@@ -332,12 +332,12 @@ internal fun MermaidBlockCard(
 ) {
     val c = Tf.colors
     val clipboard = LocalClipboardManager.current
-    val slotId = remember { UUID.randomUUID().toString() }
+    val slotId = rememberSaveable { UUID.randomUUID().toString() }
     val summary = remember(code) { summarizeMermaid(code) }
     val plan = remember(code) { computeCodeCollapsePlan(code) }
-    var sourceExpanded by rememberSaveable(code.hashCode(), plan.totalLines) { mutableStateOf(false) }
+    var sourceExpanded by rememberSaveable { mutableStateOf(false) }
     var copied by remember { mutableStateOf(false) }
-    var fullScreen by rememberSaveable(code.hashCode()) { mutableStateOf(false) }
+    var fullScreen by rememberSaveable { mutableStateOf(false) }
     var inlineHeightDp by remember(code) { mutableFloatStateOf(240f) }
     var failed by remember(code) { mutableStateOf(false) }
 

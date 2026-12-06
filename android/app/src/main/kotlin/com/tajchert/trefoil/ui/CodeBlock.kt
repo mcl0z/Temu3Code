@@ -285,7 +285,7 @@ internal fun CodeBlockCard(
     val clipboard = LocalClipboardManager.current
     val meta = remember(rawLanguage, code) { parseCodeFenceMeta(rawLanguage, code) }
     val plan = remember(code) { computeCodeCollapsePlan(code) }
-    var expanded by rememberSaveable(code.hashCode(), plan.totalLines) { mutableStateOf(false) }
+    var expanded by rememberSaveable { mutableStateOf(false) }
     var wrapLines by rememberSaveable { mutableStateOf(false) }
     var copied by remember { mutableStateOf(false) }
 

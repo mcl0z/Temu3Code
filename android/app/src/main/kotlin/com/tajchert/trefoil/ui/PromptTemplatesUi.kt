@@ -20,8 +20,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -31,6 +33,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -73,6 +77,8 @@ import java.util.UUID
 @Immutable
 data class PromptTemplatesUi(
     val templates: List<PromptTemplate> = defaultPromptTemplates(chinese = true),
+    val chipsVisible: Boolean = true,
+    val onSetChipsVisible: (Boolean) -> Unit = {},
     val onSave: (PromptTemplate) -> Unit = {},
     val onDelete: (String) -> Unit = {},
     val onMove: (fromIndex: Int, toIndex: Int) -> Unit = { _, _ -> },
@@ -113,18 +119,38 @@ internal fun PromptTemplateChipsSlot(
     onInsertText: (String) -> Unit,
     onSendImmediately: (String) -> Unit,
 ) {
+    val templatesUi = LocalPromptTemplates.current
+    var editorTarget by remember { mutableStateOf<PromptTemplate?>(null) }
+    var editorOpen by remember { mutableStateOf(false) }
+
+    // Keep the editor dialog mounted even when the software keyboard opens inside it.
+    if (editorOpen) {
+        PromptTemplateEditorDialog(
+            initial = editorTarget,
+            onDismiss = { editorOpen = false },
+            onSave = { updated ->
+                templatesUi.onSave(updated)
+                editorOpen = false
+            },
+            onDelete = editorTarget?.let { existing ->
+                {
+                    templatesUi.onDelete(existing.id)
+                    editorOpen = false
+                }
+            },
+        )
+    }
+
+    if (!templatesUi.chipsVisible) return
     if (fullText.isNotEmpty() || hasAttachments || !state.canWrite || waiting || slashMenuVisible || activeMentionTrigger != null) return
 
     val density = LocalDensity.current
     val imeDp = LocalImeHeightOverride.current ?: (WindowInsets.ime.getBottom(density) / density.density)
     if (imeDp > 0f) return
 
-    val templatesUi = LocalPromptTemplates.current
     val chipTemplates = remember(templatesUi.templates) {
         templatesUi.templates.filter { it.showInChips }
     }
-    var editorTarget by remember { mutableStateOf<PromptTemplate?>(null) }
-    var editorOpen by remember { mutableStateOf(false) }
 
     val c = Tf.colors
     LazyRow(
@@ -178,23 +204,37 @@ internal fun PromptTemplateChipsSlot(
                 },
             )
         }
-    }
 
-    if (editorOpen) {
-        PromptTemplateEditorDialog(
-            initial = editorTarget,
-            onDismiss = { editorOpen = false },
-            onSave = { updated ->
-                templatesUi.onSave(updated)
-                editorOpen = false
-            },
-            onDelete = editorTarget?.let { existing ->
-                {
-                    templatesUi.onDelete(existing.id)
-                    editorOpen = false
+        item(key = "prompt-template-hide") {
+            val hideLabel = tr("Hide quick commands", "隐藏快捷命令")
+            Surface(
+                onClick = { templatesUi.onSetChipsVisible(false) },
+                shape = RoundedCornerShape(17.dp),
+                color = Color.Transparent,
+                contentColor = c.muted,
+                border = BorderStroke(1.dp, c.line),
+                modifier = Modifier
+                    .height(34.dp)
+                    .focusRing(RoundedCornerShape(17.dp))
+                    .handPointer()
+                    .semantics { contentDescription = hideLabel }
+                    .testTag("prompt-template-hide-chip"),
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(TfIcons.EyeOff, null, Modifier.size(14.dp), tint = c.muted)
+                    Text(
+                        tr("Hide", "隐藏"),
+                        style = TrefoilType.meta.copy(fontSize = 12.sp),
+                        color = c.muted,
+                        maxLines = 1,
+                    )
                 }
-            },
-        )
+            }
+        }
     }
 }
 
@@ -280,7 +320,7 @@ internal fun PromptTemplateEditorDialog(
             modifier = Modifier.fillMaxWidth().testTag("prompt-template-editor-dialog"),
         ) {
             Column(
-                Modifier.fillMaxWidth().padding(20.dp),
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 Row(
@@ -447,6 +487,44 @@ internal fun PromptTemplatesSettingsContent() {
     var editorOpen by remember { mutableStateOf(false) }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = c.s1,
+            border = BorderStroke(1.dp, c.line),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        tr("Show quick command bar", "显示输入框快捷命令栏"),
+                        style = TrefoilType.rowTitle.copy(fontSize = 14.sp),
+                        color = c.text,
+                    )
+                    Text(
+                        tr(
+                            "Display template chips above the empty composer. Templates stay available via / even when hidden.",
+                            "输入框为空时在上方显示快捷模板胶囊；隐藏后仍可在 / 斜杠菜单中使用。",
+                        ),
+                        style = TrefoilType.meta.copy(fontSize = 12.sp),
+                        color = c.muted,
+                    )
+                }
+                Switch(
+                    checked = templatesUi.chipsVisible,
+                    onCheckedChange = templatesUi.onSetChipsVisible,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = c.onAccent,
+                        checkedTrackColor = c.accent,
+                    ),
+                    modifier = Modifier.testTag("prompt-template-chips-visible-switch"),
+                )
+            }
+        }
+
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -520,6 +598,7 @@ internal fun PromptTemplatesSettingsContent() {
                                         color = c.text,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
                                     )
                                     if (tpl.sendImmediately) {
                                         TemplateMiniBadge(tr("Send", "直发"), c.green.copy(alpha = 0.16f), c.green)
