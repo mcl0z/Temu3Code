@@ -120,14 +120,46 @@ internal fun ThreadListHeader(
                     } else if (navigation == null && shell != null) ShellMenuButton(state, shell, c.text)
                 }
             }
-            else -> Row(Modifier.fillMaxWidth().height(minHeight).padding(start = 14.dp, end = 6.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                Box(Modifier.weight(1f)) { MachinePill(state, onClick = { shell?.onMachines?.invoke() }) }
-                shell?.onInbox?.let { openInbox -> InboxHeaderButton(shell.inboxNeedsYou, openInbox) }
-                shell?.onUsage?.let { openUsage -> LimitChip(remember(state.providers) { tightestLimitPercent(state.providers) }, limitNumber, openUsage) }
-                TfIconButton(TfIcons.Search, tr("Search", "搜索"), onSearch, iconSize = 22.dp, tint = c.text, tooltip = tooltipWithShortcut(tr("Search threads", "搜索对话"), ShortcutId.SearchThreads))
-                if (onStartSelection != null) TfIconButton(TfIcons.Checklist, selectLabel, onStartSelection, iconSize = 20.dp, tint = c.text, tooltip = selectLabel)
-                if (shell != null) ShellMenuButton(state, shell, c.text)
+            else -> {
+                val compactBar = listWidth < 430.dp
+                val iconButtonSize = if (compactBar) 40.dp else 44.dp
+                Row(
+                    Modifier.fillMaxWidth().height(minHeight).padding(start = if (compactBar) 12.dp else 14.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(if (compactBar) 0.dp else 2.dp),
+                ) {
+                    Box(Modifier.weight(1f)) {
+                        MachinePill(
+                            state,
+                            onClick = { shell?.onMachines?.invoke() },
+                            showRoute = listWidth >= RouteIconMinWidth && !compactBar,
+                            compact = compactBar,
+                        )
+                    }
+                    shell?.onInbox?.let { openInbox -> InboxHeaderButton(shell.inboxNeedsYou, openInbox, size = if (compactBar) 38.dp else 44.dp) }
+                    shell?.onUsage?.let { openUsage -> LimitChip(remember(state.providers) { tightestLimitPercent(state.providers) }, limitNumber && roomyText, openUsage) }
+                    TfIconButton(
+                        TfIcons.Search,
+                        tr("Search", "搜索"),
+                        onSearch,
+                        Modifier.size(iconButtonSize),
+                        iconSize = 21.dp,
+                        tint = c.text,
+                        tooltip = tooltipWithShortcut(tr("Search threads", "搜索对话"), ShortcutId.SearchThreads),
+                    )
+                    if (shell != null) {
+                        ShellMenuButton(
+                            state,
+                            shell,
+                            c.text,
+                            buttonSize = iconButtonSize,
+                            onSelectThreads = onStartSelection,
+                            selectLabel = selectLabel,
+                        )
+                    } else if (onStartSelection != null) {
+                        TfIconButton(TfIcons.Checklist, selectLabel, onStartSelection, Modifier.size(iconButtonSize), iconSize = 20.dp, tint = c.text, tooltip = selectLabel)
+                    }
+                }
             }
         }
     }
@@ -337,11 +369,11 @@ private fun limitChipTooltip(percent: Int?) =
 
 /** Current machine: status dot + environment name + chevron. Opens Machines. */
 @Composable
-private fun InboxHeaderButton(needsYou: Int, onClick: () -> Unit) {
+private fun InboxHeaderButton(needsYou: Int, onClick: () -> Unit, size: Dp = 44.dp) {
     val c = Tf.colors
     val label = if (needsYou > 0) tr("Inbox, $needsYou need you", "收件箱，$needsYou 个需要处理") else tr("Inbox", "收件箱")
     TfTooltip(tr("Inbox", "收件箱")) {
-        IconButton(onClick = onClick, modifier = Modifier.size(44.dp)) {
+        IconButton(onClick = onClick, modifier = Modifier.size(size)) {
             BadgedBox(badge = {
                 if (needsYou > 0) {
                     Badge(containerColor = c.amber, contentColor = c.onAccent) {
@@ -349,14 +381,14 @@ private fun InboxHeaderButton(needsYou: Int, onClick: () -> Unit) {
                     }
                 }
             }) {
-                Icon(TfIcons.Inbox, label, Modifier.size(21.dp), tint = c.text)
+                Icon(TfIcons.Inbox, label, Modifier.size(20.dp), tint = c.text)
             }
         }
     }
 }
 
 @Composable
-internal fun MachinePill(state: ClientState, onClick: () -> Unit, showRoute: Boolean = true) {
+internal fun MachinePill(state: ClientState, onClick: () -> Unit, showRoute: Boolean = true, compact: Boolean = false) {
     val c = Tf.colors
     val status = machineStatus(state)
     val route = state.activeRoute?.takeIf { state.connection == ConnectionStatus.Connected }
@@ -371,12 +403,16 @@ internal fun MachinePill(state: ClientState, onClick: () -> Unit, showRoute: Boo
             contentDescription = switchLabel
             stateDescription = pillState
         }) {
-        Row(Modifier.height(40.dp).padding(start = 14.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            Modifier.height(if (compact) 36.dp else 40.dp).padding(start = if (compact) 10.dp else 14.dp, end = if (compact) 8.dp else 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
+        ) {
             StatusDot(status.color(c))
-            Text(state.environment?.name ?: tr("Machines", "设备"), Modifier.weight(1f, fill = false), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
+            Text(state.environment?.name ?: tr("Machines", "设备"), Modifier.weight(1f, fill = false), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = if (compact) 14.sp else 15.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (route != null && showRoute) Icon(routeKindIcon(route.kind), null, Modifier.size(14.dp), tint = c.muted)
-            Icon(TfIcons.ChevronDown, null, Modifier.size(18.dp))
+            Icon(TfIcons.ChevronDown, null, Modifier.size(16.dp))
         }
     }
 }

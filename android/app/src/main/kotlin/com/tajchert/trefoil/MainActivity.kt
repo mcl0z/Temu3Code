@@ -410,7 +410,7 @@ class MainActivity : ComponentActivity() {
                     onRunStorageCleanup = model::runStorageCleanup,
                     providerActionBusy = providerActionBusy,
                     settingsNotice = settingsNotice,
-                    appVersionLabel = "v0.31.0",
+                    appVersionLabel = "v0.31.1",
                 )
             }
             ProvideWindowFold {

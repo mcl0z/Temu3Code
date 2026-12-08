@@ -19,6 +19,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
@@ -104,11 +105,28 @@ internal fun MachineStatusIndicator(status: MachineStatus, modifier: Modifier = 
 
 /** Overflow (⋮) button with the app menu (screen sessions, limits & usage, machines, connect, disconnect). */
 @Composable
-internal fun ShellMenuButton(state: ClientState, actions: ShellActions, tint: Color) {
+internal fun ShellMenuButton(
+    state: ClientState,
+    actions: ShellActions,
+    tint: Color,
+    buttonSize: Dp = 48.dp,
+    onSelectThreads: (() -> Unit)? = null,
+    selectLabel: String = tr("Select threads", "批量选择"),
+) {
     var open by remember { mutableStateOf(false) }
     Box {
-        TfIconButton(TfIcons.More, "More", { open = true }, iconSize = 22.dp, tint = tint, tooltip = "App menu")
-        DropdownMenu(open, { open = false }) { ShellMenuItems(state, actions) { open = false } }
+        TfIconButton(TfIcons.More, tr("More", "更多"), { open = true }, Modifier.size(buttonSize), iconSize = 22.dp, tint = tint, tooltip = tr("App menu", "应用菜单"))
+        DropdownMenu(open, { open = false }) {
+            if (onSelectThreads != null) {
+                DropdownMenuItem(
+                    text = { Text(selectLabel) },
+                    leadingIcon = { Icon(TfIcons.Checklist, null, Modifier.size(20.dp)) },
+                    onClick = { open = false; onSelectThreads() },
+                )
+                HorizontalDivider(Modifier.padding(vertical = 4.dp))
+            }
+            ShellMenuItems(state, actions) { open = false }
+        }
     }
 }
 
