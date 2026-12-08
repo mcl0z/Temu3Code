@@ -2,6 +2,7 @@ package com.tajchert.trefoil.ui.platform
 
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -26,6 +27,8 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -39,6 +42,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -338,6 +342,55 @@ internal fun rememberPlatformSingleImagePicker(onPicked: (String) -> Unit): () -
         if (uri != null) onPicked(uri.toString())
     }
     return remember(launcher) { { launcher.launch(arrayOf("image/*")) } }
+}
+
+@Composable
+internal fun rememberPlatformCameraCapture(onCaptured: (String) -> Unit): (() -> Unit)? {
+    val context = LocalContext.current
+    val currentOnCaptured by rememberUpdatedState(onCaptured)
+    var pendingUriString by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingFilePath by rememberSaveable { mutableStateOf<String?>(null) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
+        val uriString = pendingUriString
+        val file = pendingFilePath?.let(::File)
+        pendingUriString = null
+        pendingFilePath = null
+        val hasContent = success && uriString != null && when {
+            file != null -> file.isFile && file.length() > 0L
+            else -> runCatching {
+                context.contentResolver.openAssetFileDescriptor(Uri.parse(uriString), "r")?.use { it.length != 0L } ?: true
+            }.getOrDefault(false)
+        }
+        if (hasContent && uriString != null) {
+            currentOnCaptured(uriString)
+        } else {
+            runCatching { file?.delete() }
+        }
+    }
+    return remember(context, launcher) {
+        {
+            var createdFile: File? = null
+            try {
+                val captureDir = File(context.cacheDir, "camera_captures").apply { mkdirs() }
+                val shortUuid = UUID.randomUUID().toString().substring(0, 8)
+                val photoFile = File(captureDir, "photo-${System.currentTimeMillis()}-$shortUuid.jpg")
+                createdFile = photoFile
+                val authority = "${context.packageName}.fileprovider"
+                val contentUri = FileProvider.getUriForFile(context, authority, photoFile)
+                pendingUriString = contentUri.toString()
+                pendingFilePath = photoFile.absolutePath
+                launcher.launch(contentUri)
+            } catch (_: ActivityNotFoundException) {
+                pendingUriString = null
+                pendingFilePath = null
+                runCatching { createdFile?.delete() }
+            } catch (_: Exception) {
+                pendingUriString = null
+                pendingFilePath = null
+                runCatching { createdFile?.delete() }
+            }
+        }
+    }
 }
 
 /** Reads file paths or an image from the system clipboard on Desktop; Android leaves paste to the IME. */

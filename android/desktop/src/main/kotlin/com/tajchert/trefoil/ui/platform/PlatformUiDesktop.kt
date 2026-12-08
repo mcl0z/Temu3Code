@@ -386,6 +386,9 @@ internal fun rememberPlatformSingleImagePicker(onPicked: (String) -> Unit): () -
     }
 }
 
+@Composable
+internal fun rememberPlatformCameraCapture(onCaptured: (String) -> Unit): (() -> Unit)? = null
+
 /**
  * Reads copied files (`javaFileListFlavor`) or a copied bitmap (`imageFlavor`) from the desktop system clipboard.
  * Returns empty when the clipboard holds only plain text so standard text paste keeps working untouched.

@@ -6,6 +6,7 @@ import com.tajchert.trefoil.core.model.collapseWhitespace
 import com.tajchert.trefoil.core.model.collectAssistantCitations
 import com.tajchert.trefoil.core.model.createAssistantTextSelector
 import com.tajchert.trefoil.core.model.serializeAssistantCitation
+import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -14,6 +15,25 @@ class AssistantCitationTextTest {
     @Test fun renderedTextDropsMarkupButKeepsWhatIsShown() {
         val markdown = "# Title\n\nSome **bold** and `code` with a [link](https://example.com) and \\*escaped\\*.\n\n- one\n- two\n\n> quoted *text*\n\n---\n\n```kotlin\nval x = 1\n```"
         assertEquals("Title\n\nSome bold and code with a link and *escaped*.\n\none\ntwo\n\nquoted text\n\nval x = 1", renderedAssistantText(markdown))
+    }
+
+    @Test fun renderedTextOfAnImageIsItsAltCaption() {
+        assertEquals("Before\n\nClipping\n\nAfter", renderedAssistantText("Before\n\n![Clipping](/tmp/a.png)\n\n![](/tmp/b.png) After"))
+    }
+
+    @Test fun renderedTextOfAnUndrawnImageIsItsLabelLine() {
+        val previous = Locale.getDefault()
+        val markdown = "Before\n\n![Clipping](/tmp/a.png)\n\n![](https://example.test/b.png)"
+        try {
+            Locale.setDefault(Locale.US)
+            assertEquals("Before\n\nClipping\n\nImage: b.png", renderedAssistantText(markdown))
+            assertEquals("Before\n\nImage: Clipping\n\nImage: b.png", renderedAssistantText(markdown, drawsImages = false))
+            Locale.setDefault(Locale.SIMPLIFIED_CHINESE)
+            assertEquals("Before\n\nClipping\n\n图片：b.png", renderedAssistantText(markdown))
+            assertEquals("Before\n\n图片：Clipping\n\n图片：b.png", renderedAssistantText(markdown, drawsImages = false))
+        } finally {
+            Locale.setDefault(previous)
+        }
     }
 
     @Test fun renderedTextOfATableIsItsCells() {

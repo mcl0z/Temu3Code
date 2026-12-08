@@ -68,6 +68,7 @@ internal fun pendingRuntimeRequests(value: JsonObject, items: List<JsonObject> =
                     allowCustomAnswer = q["allowCustomAnswer"]?.jsonPrimitive?.booleanOrNull != false,
                     initialAnswer = (q["initialAnswer"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() },
                     optionDetails = details,
+                    minSelections = q["minSelections"]?.jsonPrimitive?.intOrNull,
                 )
             }
             val approvalOptions = parseApprovalOptions(item).filter { it.decision in VALID_APPROVAL_DECISIONS }

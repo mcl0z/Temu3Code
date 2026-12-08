@@ -716,10 +716,31 @@ internal fun TfButton(label: String, onClick: () -> Unit, enabled: Boolean, prim
     }
 }
 
+/**
+ * A pending request. Approvals use [EnhancedApprovalCard]. Questions show their options as chips; typed answers come from
+ * the composer (see [AnswerComposerMode]), so the card shows them under their question. [draft] is hoisted to the
+ * conversation, which shares it with the composer and the quick replies; [answering] marks the request the composer
+ * answers, whose active question gets the amber dot and whose other questions become active when tapped.
+ */
 @Composable
-internal fun RequestCard(request: RuntimeRequest, enabled: Boolean, respond: (String, String, Map<String, List<String>>) -> Unit) {
+internal fun RequestCard(
+    request: RuntimeRequest,
+    enabled: Boolean,
+    draft: PendingAnswerDraft = PendingAnswerDraft(),
+    onDraft: ((PendingAnswerDraft) -> PendingAnswerDraft) -> Unit = {},
+    onSubmit: () -> Unit = {},
+    answering: Boolean = false,
+    respond: (String, String, Map<String, List<String>>) -> Unit,
+) {
     if (request.questions.isNotEmpty() && request.canApprove) {
-        AskQuestionCard(request = request, enabled = enabled, respond = respond)
+        PendingAnswerRequestCard(
+            request = request,
+            enabled = enabled,
+            draft = draft,
+            onDraft = onDraft,
+            onSubmit = onSubmit,
+            answering = answering,
+        )
         return
     }
     val extras = LocalConversationExtras.current
@@ -737,19 +758,169 @@ internal fun RequestCard(request: RuntimeRequest, enabled: Boolean, respond: (St
     )
 }
 
-/** Quick replies for the first pending single-choice question, shown above the composer. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun QuickReplies(requests: List<RuntimeRequest>, enabled: Boolean, respond: (String, String, Map<String, List<String>>) -> Unit) {
+private fun PendingAnswerRequestCard(
+    request: RuntimeRequest,
+    enabled: Boolean,
+    draft: PendingAnswerDraft,
+    onDraft: ((PendingAnswerDraft) -> PendingAnswerDraft) -> Unit,
+    onSubmit: () -> Unit,
+    answering: Boolean,
+) {
+    val c = Tf.colors
+    val extras = LocalConversationExtras.current
+    val quickReply = request.quickReplyQuestion()
+    val activeIndex = draft.activeIndex(request)
+    val border = if (LocalConversationLayout.current.wide && request.canApprove) {
+        BorderStroke(1.5.dp, c.amber.copy(alpha = .45f))
+    } else {
+        BorderStroke(1.dp, c.line)
+    }
+    val answerQuestionLabel = tr("Answer this question", "回答此问题")
+    val answeringDesc = tr("Answering", "正在回答")
+    val answeredDesc = tr("Answered", "已回答")
+    val notAnsweredDesc = tr("Not answered", "未回答")
+    Surface(
+        Modifier.fillMaxWidth().testTag("ask-question-card"),
+        shape = RoundedCornerShape(16.dp),
+        color = c.s1,
+        contentColor = c.text,
+        border = border,
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(tr("NEEDS YOU", "需要处理"), style = TrefoilType.section, color = c.amber)
+                    if (request.title.isNotBlank()) {
+                        Text(request.title, style = MaterialTheme.typography.titleMedium, color = c.text)
+                    }
+                    if (request.detail.isNotBlank()) {
+                        Text(request.detail, style = MaterialTheme.typography.bodySmall, color = c.muted)
+                    }
+                }
+                if (request.dismissible && extras.onDismissUserInput != null) {
+                    TextButton(
+                        onClick = { extras.onDismissUserInput.invoke(request.id) },
+                        enabled = enabled,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text(tr("Dismiss", "忽略"), style = TrefoilType.meta, color = c.muted)
+                    }
+                }
+            }
+            request.questions.forEachIndexed { index, question ->
+                val active = answering && index == activeIndex
+                val selectable = answering && request.questions.size > 1 && !active
+                Row(
+                    Modifier.fillMaxWidth()
+                        .then(
+                            if (selectable) Modifier.focusRing().handPointer().clickable(
+                                enabled = enabled,
+                                role = Role.Button,
+                                onClickLabel = answerQuestionLabel,
+                            ) { onDraft { it.withActive(request, index) } }
+                            else Modifier
+                        )
+                        .semantics(mergeDescendants = true) {
+                            if (answering && request.questions.size > 1) {
+                                stateDescription = if (active) answeringDesc else if (draft.isAnswered(question)) answeredDesc else notAnsweredDesc
+                            }
+                        },
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    StatusDot(if (!answering || active) c.amber else c.muted.copy(alpha = .5f), Modifier.padding(top = 8.dp))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        question.header?.takeIf { it.isNotBlank() && it != question.title }?.let { header ->
+                            Text(header, style = TrefoilType.meta, color = c.muted)
+                        }
+                        Text(question.title, style = TrefoilType.message, color = if (!answering || active) c.text else c.muted)
+                        draft.usableCustom(question)?.let { typed ->
+                            Text(
+                                tr("Your answer: $typed", "你的回答：$typed"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = c.muted,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+                if (question.id != quickReply?.id && question.options.isNotEmpty()) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        question.options.forEach { option ->
+                            // Choosing an option makes its question the active one, so the composer's Next/Answer follows the tap.
+                            TfChip(
+                                label = option,
+                                onClick = {
+                                    onDraft {
+                                        it.toggled(question, option).let { next ->
+                                            if (answering) next.withActive(request, index) else next
+                                        }
+                                    }
+                                },
+                                selected = draft.isChosen(question, option),
+                                enabled = enabled,
+                            )
+                        }
+                    }
+                    val chosenDetails = question.optionDetails.filter { opt ->
+                        opt.description != null && draft.isChosen(question, opt.label)
+                    }
+                    if (chosenDetails.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            chosenDetails.forEach { opt ->
+                                Text(
+                                    "${opt.label}: ${opt.description}",
+                                    style = TrefoilType.meta,
+                                    color = c.muted,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            // The request the composer answers sends from the composer's Next/Answer; the card keeps Submit only for the others.
+            if (quickReply == null && !answering) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TfButton(tr("Submit answers", "提交回答"), onSubmit, enabled && draft.canSubmit(request), primary = true)
+                }
+            }
+        }
+    }
+}
+
+/** Quick replies for the first pending single-choice question, shown above the composer; [onChoose] sends the choice through the shared answer path. */
+@Composable
+internal fun QuickReplies(
+    requests: List<RuntimeRequest>,
+    enabled: (RuntimeRequest) -> Boolean,
+    onChoose: (RuntimeRequest, Question, String) -> Unit,
+) {
     val request = requests.firstOrNull { it.quickReplyQuestion() != null } ?: return
     val question = request.quickReplyQuestion() ?: return
     val scroll = rememberScrollState()
     // Wide: the dock lines the chips up with the reading column (its own side padding replaces the phone's 16dp).
     ReadingDock {
         Row(Modifier.fillMaxWidth().horizontalScroll(scroll).padding(horizontal = if (LocalConversationLayout.current.wide) 0.dp else 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            question.options.forEach { option -> TfChip(option, onClick = { respond(request.id, "accept", mapOf(question.id to listOf(option))) }, enabled = enabled) }
+            question.options.forEach { option -> TfChip(option, onClick = { onChoose(request, question, option) }, enabled = enabled(request)) }
         }
     }
 }
+
+/** Legacy overload kept for screenshot fixtures and standalone callers. */
+@Composable
+internal fun QuickReplies(requests: List<RuntimeRequest>, enabled: Boolean, respond: (String, String, Map<String, List<String>>) -> Unit) =
+    QuickReplies(requests, enabled = { enabled }) { request, question, option ->
+        respond(request.id, "accept", mapOf(question.id to listOf(option)))
+    }
 
 internal data class DisplayUserMessage(
     val text: String,

@@ -444,4 +444,69 @@ class ConversationTimelineTest {
         val ids = entries.filterIsInstance<ConversationEntry.Activities>().flatMap { it.activities }.map { it.id }
         assertEquals(listOf("ok-sub", "fail-wrap"), ids)
     }
+
+    @Test fun failedTurnFoldsCompletedToolCallsWhileKeepingFailureAndMessagesVisible() {
+        val entries = conversationTimeline(
+            listOf(
+                ConversationMessage("u", "user", "Fix build", runId = "r-fail", ordinal = 0),
+                ConversationMessage("note", "assistant", "Inspecting files first", runId = "r-fail", ordinal = 3),
+                ConversationMessage("explain", "assistant", "Command failed due to compile error.", runId = "r-fail", ordinal = 6),
+            ),
+            listOf(
+                ToolActivity("read1", "Read Main.kt", kind = "file_read", status = "completed", runId = "r-fail", ordinal = 1, startedAt = "2026-01-01T12:00:01Z", completedAt = "2026-01-01T12:00:03Z"),
+                ToolActivity("search1", "Search usages", kind = "dynamic_tool", status = "completed", runId = "r-fail", ordinal = 2, startedAt = "2026-01-01T12:00:03Z", completedAt = "2026-01-01T12:00:05Z"),
+                ToolActivity("cmdFail", "Run gradle", kind = "command_execution", status = "failed", exitCode = 1, runId = "r-fail", ordinal = 4),
+                ToolActivity("err", "Rate limited", kind = "error", status = "failed", failure = "429 Too Many Requests", runId = "r-fail", ordinal = 5),
+            ),
+        )
+        for (status in listOf("failed", "interrupted", "cancelled")) {
+            val folded = foldConversationTimeline(
+                entries,
+                runs = listOf(ConversationRun("r-fail", status, startedAt = "2026-01-01T12:00:00Z", completedAt = "2026-01-01T12:00:10Z")),
+            )
+            assertEquals(
+                "status=$status",
+                listOf("message:u", "run-failed-work:r-fail:activity:read1", "message:note", "activity:cmdFail", "activity:err", "message:explain"),
+                folded.map { it.key },
+            )
+            val work = folded[1] as ConversationEntry.Work
+            assertEquals("Worked for 4s", work.label)
+            assertEquals(
+                listOf("read1", "search1"),
+                work.entries.filterIsInstance<ConversationEntry.Activities>().flatMap { it.activities }.map { it.id },
+            )
+        }
+        // Active run must never collapse even if its status is failed/interrupted.
+        val activeFolded = foldConversationTimeline(
+            entries,
+            activeRunId = "r-fail",
+            runs = listOf(ConversationRun("r-fail", "failed")),
+        )
+        assertEquals(entries, activeFolded)
+    }
+
+    @Test fun failedTurnSplitsMixedActivityGroupAndPreservesActiveSubagentAndStandalone() {
+        val entries = conversationTimeline(
+            listOf(ConversationMessage("a", "assistant", "Stopped mid-way", runId = "r", ordinal = 5)),
+            listOf(
+                ToolActivity("read1", "Read A", kind = "file_read", status = "completed", runId = "r", ordinal = 0),
+                ToolActivity("read2", "Read B", kind = "file_read", status = "completed", runId = "r", ordinal = 1),
+                ToolActivity("cmdBad", "Bad cmd", kind = "command_execution", status = "completed", exitCode = 2, runId = "r", ordinal = 2),
+                ToolActivity("notice", "Warning", kind = "system_notice", status = "completed", runId = "r", ordinal = 3),
+                ToolActivity("sub", "Worker", kind = "subagent", status = "completed", runId = "r", ordinal = 4, subagentId = "s-live"),
+            ),
+        )
+        val folded = foldConversationTimeline(
+            entries,
+            runs = listOf(ConversationRun("r", "interrupted", completedAt = "2026-01-01T12:00:05Z")),
+            subagents = listOf(Subagent(id = "s-live", threadId = "t", runId = "r", status = "running", title = "Worker")),
+        )
+        assertEquals(
+            listOf("run-failed-work:r:activity:read1", "activity:cmdBad", "activity:notice", "activity:sub", "message:a"),
+            folded.map { it.key },
+        )
+        val work = folded.first() as ConversationEntry.Work
+        assertEquals(listOf("read1", "read2"), work.entries.filterIsInstance<ConversationEntry.Activities>().flatMap { it.activities }.map { it.id })
+        assertTrue(work.label.contains("2"))
+    }
 }

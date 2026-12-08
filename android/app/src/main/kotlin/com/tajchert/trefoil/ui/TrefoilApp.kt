@@ -650,7 +650,7 @@ fun TrefoilApp(
                 val issueFromPanel = panelTab == SidePanelTab.Issue && presentation.destination == ShellDestination.Issues
                 val issueOpen = (issueDetailOpen || issuesTwoPane || issueFromPanel) && issues.detail.ref != null && issues.detail.environmentId == environmentId
                 val back = shellBack(destination, connected, browserHosted, twoPane, showThread, backParent != null, panelDocked = docked, besideRail = besideRail, inspectorOpen = inspectorShown,
-                    issueDetailOpen = showIssues && issueOpen && !issuesTwoPane)
+                    issueDetailOpen = showIssues && issueOpen && !issuesTwoPane, listHidden = twoPane && panes.list == 0f)
                 PlatformBackHandler(back != null) {
                     when (back) {
                         ShellBack.ToThreads -> navigate(ShellDestination.Threads)
@@ -658,6 +658,9 @@ fun TrefoilApp(
                         ShellBack.ClosePanel -> closePanelToToggle()
                         ShellBack.ToParent -> backParent?.let { select(it.id) }
                         ShellBack.ToList -> { cancelDraft(); showThread = false }
+                        ShellBack.ShowList -> {
+                            if (docked && (panelMode == SidePanelMode.ReplacesList || !listState.collapsed)) closePanelToToggle() else listState.collapsed = false
+                        }
                         ShellBack.ToIssueList -> { issueDetailOpen = false; if (issueFromPanel) closePanel() }
                         null -> Unit
                     }

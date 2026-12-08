@@ -59,6 +59,11 @@ class InlineImageLoader(
     fun cached(reference: RemoteFileReference, environmentId: String, threadId: String): ImageBitmap? =
         cache.get(Key(environmentId, threadId, reference.identity))
 
+    /** Seeds the cache with an already decoded bitmap; previews and tests use it to render without a transfer. */
+    internal fun prime(reference: RemoteFileReference, environmentId: String, threadId: String, bitmap: ImageBitmap) {
+        cache.put(Key(environmentId, threadId, reference.identity), bitmap)
+    }
+
     suspend fun load(
         reference: RemoteFileReference,
         environmentId: String,

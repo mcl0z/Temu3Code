@@ -1,8 +1,10 @@
 package com.tajchert.trefoil.ui
 
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.LocalIndication
@@ -20,12 +22,17 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerInputScope
@@ -72,6 +79,7 @@ import com.tajchert.trefoil.ui.adaptive.focusRing
 internal fun ThreadListHeader(
     state: ClientState, shell: ShellActions?, onSearch: () -> Unit,
     chrome: ThreadListChrome = ThreadListChrome(), compactHeight: Boolean = false,
+    onStartSelection: (() -> Unit)? = null,
 ) {
     val c = Tf.colors
     BoxWithConstraints {
@@ -80,12 +88,14 @@ internal fun ThreadListHeader(
         val listWidth = maxWidth
         val limitNumber = listWidth >= LimitNumberMinWidth
         val roomyText = LocalDensity.current.fontScale < 1.3f
+        val selectLabel = tr("Select threads", "批量选择")
         when {
             chrome.railPresent -> Row(Modifier.fillMaxWidth().heightIn(min = minHeight).padding(start = 12.dp, end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(state.environment?.name ?: tr("Threads", "对话"), Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.headlineSmall,
                     color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 TfIconButton(TfIcons.Search, tr("Search", "搜索"), onSearch, iconSize = 22.dp, tint = c.text, tooltip = tooltipWithShortcut(tr("Search threads", "搜索对话"), ShortcutId.SearchThreads))
+                if (onStartSelection != null) TfIconButton(TfIcons.Checklist, selectLabel, onStartSelection, iconSize = 20.dp, tint = c.text, tooltip = selectLabel)
                 chrome.onCollapse?.let { collapse ->
                     val hideLabel = tr("Hide thread list", "隐藏对话列表")
                     TfIconButton(TfIcons.PanelLeft, hideLabel, collapse, iconSize = 22.dp, tint = c.text, tooltip = tooltipWithShortcut(hideLabel, ShortcutId.ToggleThreadList))
@@ -102,6 +112,7 @@ internal fun ThreadListHeader(
                         TfTooltip(limitChipTooltip(percent)) { LimitChip(percent, limitNumber && roomyText, openUsage) }
                     }
                     TfIconButton(TfIcons.Search, tr("Search", "搜索"), onSearch, iconSize = 22.dp, tint = c.text, tooltip = tooltipWithShortcut(tr("Search threads", "搜索对话"), ShortcutId.SearchThreads))
+                    if (onStartSelection != null) TfIconButton(TfIcons.Checklist, selectLabel, onStartSelection, iconSize = 20.dp, tint = c.text, tooltip = selectLabel)
                     val collapse = chrome.onCollapse
                     if (collapse != null && listWidth >= CollapseMinWidth) {
                         val hideLabel = tr("Hide thread list", "隐藏对话列表")
@@ -115,9 +126,204 @@ internal fun ThreadListHeader(
                 shell?.onInbox?.let { openInbox -> InboxHeaderButton(shell.inboxNeedsYou, openInbox) }
                 shell?.onUsage?.let { openUsage -> LimitChip(remember(state.providers) { tightestLimitPercent(state.providers) }, limitNumber, openUsage) }
                 TfIconButton(TfIcons.Search, tr("Search", "搜索"), onSearch, iconSize = 22.dp, tint = c.text, tooltip = tooltipWithShortcut(tr("Search threads", "搜索对话"), ShortcutId.SearchThreads))
+                if (onStartSelection != null) TfIconButton(TfIcons.Checklist, selectLabel, onStartSelection, iconSize = 20.dp, tint = c.text, tooltip = selectLabel)
                 if (shell != null) ShellMenuButton(state, shell, c.text)
             }
         }
+    }
+}
+
+/** Compact top bar replacing [ThreadListHeader] while bulk thread selection is active. */
+@Composable
+internal fun ThreadBulkSelectionHeader(
+    selectedCount: Int,
+    allSelected: Boolean,
+    onClose: () -> Unit,
+    onToggleSelectAll: () -> Unit,
+    compactHeight: Boolean = false,
+) {
+    val c = Tf.colors
+    val minHeight = if (compactHeight) 48.dp else 64.dp
+    Column(Modifier.fillMaxWidth().background(c.bg)) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = minHeight).padding(start = 6.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            val exitLabel = tr("Exit selection", "退出批量选择")
+            TfIconButton(TfIcons.Close, exitLabel, onClose, iconSize = 22.dp, tint = c.text, tooltip = exitLabel)
+            Text(
+                tr("$selectedCount selected", "已选 $selectedCount 项"),
+                Modifier.weight(1f).semantics { heading() },
+                style = MaterialTheme.typography.titleMedium,
+                color = c.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            TextButton(
+                onClick = onToggleSelectAll,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    if (allSelected) tr("Clear all", "取消全选") else tr("Select all", "全选"),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = c.accent,
+                    maxLines = 1,
+                )
+            }
+        }
+        HorizontalDivider(color = c.line)
+    }
+}
+
+private val BulkSnoozeIcon: ImageVector by lazy {
+    ImageVector.Builder("bulkSnooze", 24.dp, 24.dp, 24f, 24f).apply {
+        listOf(
+            "M12 5a8 8 0 1 0 0 16a8 8 0 1 0 0 -16",
+            "M12 9v4l2.5 1.5",
+            "M5 3L2 6",
+            "M22 6L19 3",
+        ).forEach { d ->
+            addPath(
+                PathParser().parsePathString(d).toNodes(),
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+                fill = null,
+            )
+        }
+    }.build()
+}
+
+/** Floating bottom action bar shown while one or more threads are checked in bulk selection mode. */
+@Composable
+internal fun ThreadBulkActionBar(
+    pinAction: ThreadAction,
+    actionsConfigured: Boolean,
+    canSnooze: Boolean,
+    busy: Boolean,
+    onPinToggle: () -> Unit,
+    onSnooze: (SnoozePreset) -> Unit,
+    onSettle: () -> Unit,
+    onArchive: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    var snoozeMenuOpen by remember { mutableStateOf(false) }
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = c.s1,
+        tonalElevation = 2.dp,
+        border = BorderStroke(1.dp, c.line),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val isUnpin = pinAction == ThreadAction.Unpin
+            BulkActionButton(
+                icon = if (isUnpin) TfIcons.StarFilled else TfIcons.Star,
+                label = if (isUnpin) tr("Unpin", "取消置顶") else tr("Pin", "置顶"),
+                enabled = actionsConfigured && !busy,
+                tint = if (isUnpin) c.accent else c.text,
+                onClick = onPinToggle,
+                modifier = Modifier.weight(1f),
+            )
+            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                BulkActionButton(
+                    icon = BulkSnoozeIcon,
+                    label = tr("Snooze", "延后"),
+                    enabled = actionsConfigured && canSnooze && !busy,
+                    tint = c.text,
+                    onClick = { snoozeMenuOpen = true },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                DropdownMenu(expanded = snoozeMenuOpen, onDismissRequest = { snoozeMenuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text(tr("For one hour", "1 小时后")) },
+                        onClick = { snoozeMenuOpen = false; onSnooze(SnoozePreset.OneHour) },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(tr("Tomorrow at 9 AM", "明天上午 9 点")) },
+                        onClick = { snoozeMenuOpen = false; onSnooze(SnoozePreset.TomorrowMorning) },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(tr("Indefinitely", "无限期")) },
+                        onClick = { snoozeMenuOpen = false; onSnooze(SnoozePreset.Indefinite) },
+                    )
+                }
+            }
+            BulkActionButton(
+                icon = TfIcons.Check,
+                label = tr("Settle", "完成"),
+                enabled = !busy,
+                tint = c.text,
+                onClick = onSettle,
+                modifier = Modifier.weight(1f),
+            )
+            BulkActionButton(
+                icon = TfIcons.Settled,
+                label = tr("Archive", "归档"),
+                enabled = !busy,
+                tint = c.text,
+                onClick = onArchive,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun BulkActionButton(
+    icon: ImageVector,
+    label: String,
+    enabled: Boolean,
+    tint: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    val contentColor = if (enabled) tint else c.muted.copy(alpha = 0.45f)
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .focusRing(RoundedCornerShape(10.dp))
+            .handPointer(enabled)
+            .clickable(enabled = enabled, role = Role.Button, onClickLabel = label, onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Icon(icon, null, Modifier.size(18.dp), tint = contentColor)
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (enabled) c.text else c.muted.copy(alpha = 0.45f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun BulkSelectionCheckCircle(checked: Boolean, enabled: Boolean, modifier: Modifier = Modifier) {
+    val c = Tf.colors
+    Box(
+        modifier = modifier
+            .size(22.dp)
+            .then(
+                if (checked) Modifier.background(c.accent, CircleShape)
+                else Modifier.border(1.5.dp, if (enabled) c.muted else c.muted.copy(alpha = 0.35f), CircleShape),
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (checked) Icon(TfIcons.Check, null, Modifier.size(14.dp), tint = c.onAccent)
     }
 }
 
@@ -317,8 +523,12 @@ internal fun threadRowTime(thread: ThreadSummary, now: Long, connection: Connect
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun ThreadRow(state: ClientState, thread: ThreadSummary, project: Project?, now: Long, selected: Boolean,
-                       onAction: (ThreadTarget, ThreadAction, String?) -> Unit, replyDraft: ComposerDraft? = null, tabletChrome: Boolean = false, select: () -> Unit) {
+internal fun ThreadRow(
+    state: ClientState, thread: ThreadSummary, project: Project?, now: Long, selected: Boolean,
+    onAction: (ThreadTarget, ThreadAction, String?) -> Unit, replyDraft: ComposerDraft? = null, tabletChrome: Boolean = false,
+    selectionMode: Boolean = false, checked: Boolean = false, selectable: Boolean = true,
+    select: () -> Unit,
+) {
     val c = Tf.colors
     val indicator = threadIndicator(thread, state.connection)
     val mark = threadRowMark(thread, state.connection)
@@ -326,29 +536,56 @@ internal fun ThreadRow(state: ClientState, thread: ThreadSummary, project: Proje
     val compact = LocalCompactHeight.current
     var menu by remember { mutableStateOf(false) }
     var menuOffset by remember { mutableStateOf(RowMenuOffset) }
-    val hasMenu = state.environment != null
+    val hasMenu = state.environment != null && !selectionMode
     val hover = remember { MutableInteractionSource() }
     val hovered by hover.collectIsHoveredAsState()
     val density = LocalDensity.current
     fun openMenu(offset: DpOffset = RowMenuOffset) { menuOffset = offset; menu = true }
     Box {
         val actionLabel = tr("Thread actions for ${thread.title}", "${thread.title} 的对话操作")
-        val openLabel = tr("Open thread", "打开对话")
+        val openLabel = if (selectionMode) {
+            if (checked) tr("Deselect thread", "取消选择对话") else tr("Select thread", "选择对话")
+        } else {
+            tr("Open thread", "打开对话")
+        }
         val actionsLabel = tr("Thread actions", "对话操作")
+        val rowEnabled = !selectionMode || selectable
         // Selected and hovered rows are a 12dp container inset 8dp from the list edges; the content keeps its 20dp inset.
         Box(Modifier.fillMaxWidth()
             .semantics {
-                this.selected = selected
+                this.selected = if (selectionMode) checked else selected
                 if (hasMenu) customActions = listOf(CustomAccessibilityAction(actionLabel) { openMenu(); true })
             }
             .hoverable(hover)
             .then(if (hasMenu) Modifier.pointerInput(density) { openMenuOnSecondaryPress(density) { offset -> openMenu(offset) } } else Modifier)
-            .focusRing().handPointer().combinedClickable(interactionSource = hover, indication = LocalIndication.current, onClickLabel = openLabel, onLongClickLabel = if (hasMenu) actionsLabel else null,
-                onLongClick = if (hasMenu) ({ openMenu() }) else null, onClick = select)) {
+            .focusRing().handPointer(rowEnabled).combinedClickable(
+                enabled = rowEnabled,
+                interactionSource = hover,
+                indication = LocalIndication.current,
+                onClickLabel = openLabel,
+                onLongClickLabel = if (hasMenu) actionsLabel else null,
+                onLongClick = if (hasMenu) ({ openMenu() }) else null,
+                onClick = select,
+            )) {
             Row(Modifier.fillMaxWidth().padding(horizontal = if (tabletChrome) 4.dp else 8.dp)
-                .background(when { selected -> c.s2; hovered -> c.s2.copy(alpha = .55f); else -> Color.Transparent }, RoundedCornerShape(12.dp))
+                .background(
+                    when {
+                        selectionMode && checked -> c.accent.copy(alpha = 0.12f)
+                        !selectionMode && selected -> c.s2
+                        hovered && rowEnabled -> c.s2.copy(alpha = .55f)
+                        else -> Color.Transparent
+                    },
+                    RoundedCornerShape(12.dp),
+                )
                 .padding(horizontal = if (tabletChrome) 8.dp else 12.dp, vertical = if (compact) 8.dp else if (tabletChrome) 10.dp else 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(if (tabletChrome) 10.dp else 14.dp), verticalAlignment = Alignment.Top) {
+                if (selectionMode) {
+                    BulkSelectionCheckCircle(
+                        checked = checked,
+                        enabled = selectable,
+                        modifier = Modifier.padding(top = if (compact) 5.dp else 9.dp),
+                    )
+                }
                 ThreadAvatarTile(
                     environmentId = state.environment?.id,
                     threadId = thread.id,
@@ -404,7 +641,7 @@ internal fun ThreadRow(state: ClientState, thread: ThreadSummary, project: Proje
                 }
             }
             // Round-3a item 15: the bar sits beside the project tile (row padding 12dp + tile 40dp or 32dp), not at the row's vertical centre.
-            if (selected) {
+            if (selected && !selectionMode) {
                 val bar = tileBarTop(compact)
                 Box(Modifier.align(Alignment.TopStart).padding(start = if (tabletChrome) 4.dp else 8.dp, top = bar.top).size(width = 3.dp, height = bar.height)
                     .background(c.accent, RoundedCornerShape(topEnd = 2.dp, bottomEnd = 2.dp)))

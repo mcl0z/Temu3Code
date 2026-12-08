@@ -230,11 +230,24 @@ private fun DesktopAppContent(model: DesktopAppModel) {
     val inboxOpening by model.inboxOpening.collectAsState()
     val inboxOpenError by model.inboxOpenError.collectAsState()
     val hostResources by model.hostResources.collectAsState()
-    val machineExtrasUi = remember(hostResources, model) {
+    val pinnedEnvironmentIds by model.pinnedEnvironmentIds.collectAsState()
+    val answersPending by model.answersPending.collectAsState()
+    val pendingAnswerUi = remember(answersPending, model) {
+        PendingAnswerUi(
+            onAnswer = model::answer,
+            pendingIds = answersPending,
+        )
+    }
+    val threadEnvModeUi = remember(model) {
+        ThreadEnvModeUi(onSetEnvMode = model::setEnvMode)
+    }
+    val machineExtrasUi = remember(hostResources, pinnedEnvironmentIds, model) {
         MachineExtrasUi(
             onRename = model::renameEnvironment,
             hostResources = hostResources,
             onRefreshHostResources = model::refreshHostResources,
+            pinnedEnvironmentIds = pinnedEnvironmentIds,
+            onTogglePin = model::togglePinEnvironment,
         )
     }
     val inboxUi = remember(inboxAggregation, inboxRefreshing, inboxOpening, inboxOpenError, model) {
@@ -277,7 +290,7 @@ private fun DesktopAppContent(model: DesktopAppModel) {
             onRunStorageCleanup = model::runStorageCleanup,
             providerActionBusy = providerActionBusy,
             settingsNotice = settingsNotice,
-            appVersionLabel = "v0.30.0",
+            appVersionLabel = "v0.31.0",
         )
     }
 
@@ -303,6 +316,7 @@ private fun DesktopAppContent(model: DesktopAppModel) {
         ComposerDraftUi(
             newThreadDrafts + replyPreviews, model::composerDraft, model::updateComposerDraft, model::clearComposerDraft,
             model::discardComposerDraft, model::restoreComposerDraft, model::moveComposerDraft, model::updateComposerDraftText, draftsLoaded,
+            updateWithEnv = model::updateComposerDraftWithEnv,
         )
     }
     val composerAttachmentUi = remember(composerAttachmentsMap, Triple(attachmentUploading, attachmentUploadProgress, attachmentError)) {
@@ -377,6 +391,8 @@ private fun DesktopAppContent(model: DesktopAppModel) {
             LocalPromptTemplates provides promptTemplatesUi,
             com.tajchert.trefoil.ui.inbox.LocalInboxUi provides inboxUi,
             LocalMachineExtras provides machineExtrasUi,
+            LocalPendingAnswerUi provides pendingAnswerUi,
+            LocalThreadEnvModeUi provides threadEnvModeUi,
         ) {
             TrefoilApp(
                 onThreadShown = model::setThreadShown,

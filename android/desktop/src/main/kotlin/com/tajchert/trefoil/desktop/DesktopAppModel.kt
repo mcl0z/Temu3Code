@@ -95,6 +95,12 @@ internal class DesktopAppModel(
     val promptTemplates: StateFlow<List<PromptTemplate>> = _promptTemplates.asStateFlow()
     private val _promptTemplateChipsVisible = MutableStateFlow(prefs.getBoolean("prompt_template_chips_visible", true))
     val promptTemplateChipsVisible: StateFlow<Boolean> = _promptTemplateChipsVisible.asStateFlow()
+    private val _pinnedEnvironmentIds = MutableStateFlow(loadPinnedEnvironmentIds())
+    val pinnedEnvironmentIds: StateFlow<Set<String>> = _pinnedEnvironmentIds.asStateFlow()
+    private val answerSubmissions = AnswerSubmissions().also { guard ->
+        scope.launch { client.state.collect { st -> guard.reconcile(st.selectedThreadId, st.requests.mapTo(HashSet()) { it.id }) } }
+    }
+    val answersPending: StateFlow<Set<String>> = answerSubmissions.pending
     private val _openedThread = MutableStateFlow<OpenThreadRequest?>(null)
     val openedThread: StateFlow<OpenThreadRequest?> = _openedThread.asStateFlow()
     private val _inboxOpening = MutableStateFlow<OpenThreadRequest?>(null)
@@ -165,6 +171,20 @@ internal class DesktopAppModel(
     fun setPromptTemplateChipsVisible(visible: Boolean) {
         _promptTemplateChipsVisible.value = visible
         prefs.setBoolean("prompt_template_chips_visible", visible)
+    }
+
+    private fun loadPinnedEnvironmentIds(): Set<String> =
+        prefs.getString("pinned_environments")?.split(',')?.map { it.trim() }?.filterTo(LinkedHashSet()) { it.isNotEmpty() } ?: emptySet()
+
+    private fun persistPinnedEnvironmentIds(next: Set<String>) {
+        _pinnedEnvironmentIds.value = next
+        prefs.setString("pinned_environments", next.joinToString(","))
+    }
+
+    fun togglePinEnvironment(environment: SavedEnvironment) {
+        val current = _pinnedEnvironmentIds.value
+        val next = if (environment.id in current) current - environment.id else current + environment.id
+        persistPinnedEnvironmentIds(next)
     }
 
     fun consumeOpenedThread() {
@@ -1425,6 +1445,13 @@ internal class DesktopAppModel(
     fun threadAction(target: ThreadTarget, operation: ThreadAction, value: String?) = mutation(l10n("Could not update thread.", "无法更新会话。")) { client.threadAction(target, operation, value) }
     fun undoSettlement(undo: SettlementUndo) = mutation(l10n("Could not undo settlement.", "无法撤销归档。")) { client.undoSettlement(undo) }
     fun respond(id: String, decision: String, answers: Map<String, List<String>>) = mutation(l10n("Could not submit response.", "提交回复失败。")) { client.respond(id, decision, answers) }
+    fun answer(id: String, answers: Map<String, List<String>>, customAnswers: Map<String, String>) {
+        if (!answerSubmissions.tryStart(id, state.value.selectedThreadId)) return
+        mutation(l10n("Could not submit response.", "提交回复失败。")) {
+            var success = false
+            try { client.answer(id, answers, customAnswers); success = true } finally { answerSubmissions.settled(id, success) }
+        }
+    }
     fun startDraft(draft: ThreadDraft) {
         dropPendingOpen()
         drafts.start(draft)
@@ -1433,12 +1460,15 @@ internal class DesktopAppModel(
     fun composerDraft(key: ComposerDraftKey): ComposerDraft? = composerDraftStore.get(key)
     fun updateComposerDraft(key: ComposerDraftKey, text: String, modelInstanceId: String? = null, model: String? = null, runtimeMode: String? = null, effort: String? = null, fastMode: Boolean? = null) =
         composerDraftStore.update(key, text, modelInstanceId, model, runtimeMode, effort, fastMode)
+    fun updateComposerDraftWithEnv(key: ComposerDraftKey, text: String, modelInstanceId: String? = null, model: String? = null, runtimeMode: String? = null, effort: String? = null, fastMode: Boolean? = null, envMode: String? = null) =
+        composerDraftStore.update(key, text, modelInstanceId, model, runtimeMode, effort, fastMode, envMode)
     fun updateComposerDraftText(key: ComposerDraftKey, text: String) = composerDraftStore.updateText(key, text)
     fun clearComposerDraft(key: ComposerDraftKey) = composerDraftStore.clear(key)
     fun moveComposerDraft(from: ComposerDraftKey, to: ComposerDraftKey, keepSource: Boolean): Boolean = composerDraftStore.move(from, to, keepSource)
     fun discardComposerDraft(key: ComposerDraftKey): ComposerDraftDiscard? = composerDraftStore.discard(key)
     fun restoreComposerDraft(discard: ComposerDraftDiscard) { composerDraftStore.restore(discard) }
     fun setRuntimeMode(mode: RuntimeMode) = drafts.setRuntimeMode(mode)
+    fun setEnvMode(mode: ThreadEnvMode) = drafts.setEnvMode(mode)
     fun setModel(model: ModelOption) = drafts.setModel(model)
     fun setModelOption(id: String, value: Any) = drafts.setModelOption(id, value)
     fun setModelFavorite(key: ModelKey, favorite: Boolean) = mutation(l10n("Could not update favorite.", "无法更新收藏模型。")) { client.setModelFavorite(key, favorite) }
@@ -1510,6 +1540,7 @@ internal class DesktopAppModel(
         if (state.value.environment?.id == environment.id) disconnect()
         vaultMutex.withLock { save { saved -> saved.filterNot { it.id == environment.id } } }
         if (prefs.lastEnvironmentId == environment.id) prefs.lastEnvironmentId = null
+        if (environment.id in _pinnedEnvironmentIds.value) persistPinnedEnvironmentIds(_pinnedEnvironmentIds.value - environment.id)
     }
 
     fun openDownloaded(completed: CompletedDownload) {

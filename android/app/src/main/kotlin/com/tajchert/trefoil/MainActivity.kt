@@ -260,7 +260,8 @@ class MainActivity : ComponentActivity() {
             val draftsLoaded by model.composerDraftsLoaded.collectAsStateWithLifecycle()
             val composerDraftUi = remember(newThreadDrafts, replyPreviews, draftsLoaded) {
                 ComposerDraftUi(newThreadDrafts + replyPreviews, model::composerDraft, model::updateComposerDraft, model::clearComposerDraft,
-                    model::discardComposerDraft, model::restoreComposerDraft, model::moveComposerDraft, model::updateComposerDraftText, draftsLoaded)
+                    model::discardComposerDraft, model::restoreComposerDraft, model::moveComposerDraft, model::updateComposerDraftText, draftsLoaded,
+                    updateWithEnv = model::updateComposerDraftWithEnv)
             }
             val composerAttachmentsMap by model.composerAttachments.collectAsStateWithLifecycle()
             val attachmentUploading by model.attachmentUploading.collectAsStateWithLifecycle()
@@ -342,11 +343,24 @@ class MainActivity : ComponentActivity() {
             val inboxOpening by model.inboxOpening.collectAsStateWithLifecycle()
             val inboxOpenError by model.inboxOpenError.collectAsStateWithLifecycle()
             val hostResources by model.hostResources.collectAsStateWithLifecycle()
-            val machineExtrasUi = remember(hostResources, model) {
+            val pinnedEnvironmentIds by model.pinnedEnvironmentIds.collectAsStateWithLifecycle()
+            val answersPending by model.answersPending.collectAsStateWithLifecycle()
+            val pendingAnswerUi = remember(answersPending, model) {
+                com.tajchert.trefoil.ui.PendingAnswerUi(
+                    onAnswer = model::answer,
+                    pendingIds = answersPending,
+                )
+            }
+            val threadEnvModeUi = remember(model) {
+                com.tajchert.trefoil.ui.ThreadEnvModeUi(onSetEnvMode = model::setEnvMode)
+            }
+            val machineExtrasUi = remember(hostResources, pinnedEnvironmentIds, model) {
                 com.tajchert.trefoil.ui.MachineExtrasUi(
                     onRename = model::renameEnvironment,
                     hostResources = hostResources,
                     onRefreshHostResources = model::refreshHostResources,
+                    pinnedEnvironmentIds = pinnedEnvironmentIds,
+                    onTogglePin = model::togglePinEnvironment,
                 )
             }
             val inboxUi = remember(inboxAggregation, inboxRefreshing, inboxOpening, inboxOpenError, model) {
@@ -396,7 +410,7 @@ class MainActivity : ComponentActivity() {
                     onRunStorageCleanup = model::runStorageCleanup,
                     providerActionBusy = providerActionBusy,
                     settingsNotice = settingsNotice,
-                    appVersionLabel = "v0.30.0",
+                    appVersionLabel = "v0.31.0",
                 )
             }
             ProvideWindowFold {
@@ -407,6 +421,8 @@ class MainActivity : ComponentActivity() {
                     LocalPromptTemplates provides promptTemplatesUi,
                     LocalInboxUi provides inboxUi,
                     com.tajchert.trefoil.ui.LocalMachineExtras provides machineExtrasUi,
+                    com.tajchert.trefoil.ui.LocalPendingAnswerUi provides pendingAnswerUi,
+                    com.tajchert.trefoil.ui.LocalThreadEnvModeUi provides threadEnvModeUi,
                 ) { TrefoilApp(
                 onThreadShown = model::setThreadShown,
                 onHtmlPreviewTheme = model::setHtmlPreviewTheme,

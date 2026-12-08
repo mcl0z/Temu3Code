@@ -69,6 +69,32 @@ internal val RuntimeMode.icon: ImageVector get() = when (this) {
     RuntimeMode.FullAccess -> TfIcons.ShieldOff
 }
 
+/** Glyph for where a new thread runs. */
+internal val ThreadEnvMode.icon: ImageVector get() = when (this) {
+    ThreadEnvMode.Local -> TfIcons.Folder
+    ThreadEnvMode.Worktree -> TfIcons.Branch
+}
+
+internal fun ThreadEnvMode.localizedLabel(): String = when (this) {
+    ThreadEnvMode.Local -> l10n("Current checkout", "当前目录")
+    ThreadEnvMode.Worktree -> l10n("New worktree", "新建 Worktree")
+}
+
+internal fun ThreadEnvMode.localizedDescription(): String = when (this) {
+    ThreadEnvMode.Local -> l10n("Work directly in the project folder.", "直接在项目目录中工作。")
+    ThreadEnvMode.Worktree -> l10n("Start in a new Git worktree on its own branch.", "在独立分支的新 Git Worktree 中启动。")
+}
+
+/**
+ * Draft workspace mode hook (`Current checkout` / `New worktree`) provided by the shell via [LocalThreadEnvModeUi],
+ * keeping `Conversation(...)` and `ConversationComposer(...)` signatures compact.
+ */
+internal data class ThreadEnvModeUi(
+    val onSetEnvMode: (ThreadEnvMode) -> Unit = {},
+)
+
+internal val LocalThreadEnvModeUi = staticCompositionLocalOf { ThreadEnvModeUi() }
+
 internal fun effortBarCount(index: Int, count: Int): Int = if (count <= 1 || index < 0) 4 else 1 + Math.round(index * 3f / (count - 1))
 
 /** Keeps [preferred] when allowed, otherwise falls back to the first allowed mode. */
@@ -91,7 +117,24 @@ class ComposerDraftUi(
     val move: (from: ComposerDraftKey, to: ComposerDraftKey, keepSource: Boolean) -> Boolean = { _, _, _ -> false },
     val updateText: (ComposerDraftKey, String) -> Unit = { _, _ -> },
     val loaded: Boolean = true,
-)
+    /** Optional 8-arg update that also persists `envMode` (`ThreadEnvMode.wire`); falls back to [update] when unset. */
+    val updateWithEnv: ((key: ComposerDraftKey, text: String, modelInstanceId: String?, model: String?, runtimeMode: String?, effort: String?, fastMode: Boolean?, envMode: String?) -> Unit)? = null,
+) {
+    internal fun updateDraft(
+        key: ComposerDraftKey,
+        text: String,
+        modelInstanceId: String?,
+        model: String?,
+        runtimeMode: String?,
+        effort: String?,
+        fastMode: Boolean?,
+        envMode: String?,
+    ) {
+        val envWriter = updateWithEnv
+        if (envWriter != null) envWriter(key, text, modelInstanceId, model, runtimeMode, effort, fastMode, envMode)
+        else update(key, text, modelInstanceId, model, runtimeMode, effort, fastMode)
+    }
+}
 
 /** The most recently edited new-thread draft with text for [environmentId] whose project still exists. */
 internal fun recentNewThreadDraft(drafts: Map<ComposerDraftKey, ComposerDraft>, environmentId: String?, projects: List<Project>): ComposerDraft? =
@@ -194,6 +237,8 @@ internal fun NewThreadSheetContent(
     fun collapsePicker() { pickerCollapsed = true }
     var chosenEffort by rememberSaveable { mutableStateOf<String?>(null) }
     var chosenFast by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    var chosenEnv by rememberSaveable { mutableStateOf<String?>(null) }
+    var envMenu by rememberSaveable { mutableStateOf(false) }
     var modelMenu by rememberSaveable { mutableStateOf(false) }
     val defaults = state.newThreadSettings(effectiveProjectId.ifEmpty { null })
     val model = state.models.getOrNull(modelIndex) ?: defaults.model
@@ -218,20 +263,22 @@ internal fun NewThreadSheetContent(
         if (prompt.isBlank() && saved.text.isNotBlank()) prompt = saved.text
         state.models.indexOfFirst { it.instanceId == saved.modelInstanceId && it.model == saved.model }.takeIf { it >= 0 }?.let { modelIndex = it }
         saved.runtimeMode?.let { chosenMode = it }
+        saved.envMode?.let { chosenEnv = it }
         val restored = state.models.getOrNull(modelIndex) ?: state.newThreadSettings(effectiveProjectId).model
         restored.offeredEffort(saved.effort)?.let { chosenEffort = it }
         restored.offeredFast(saved.fastMode)?.let { chosenFast = it }
     }
     val allowedModes = allowedRuntimeModes(model)
     val mode = resolveRuntimeMode(RuntimeMode.fromWire(chosenMode) ?: defaults.runtimeMode, allowedModes)
+    val envMode = ThreadEnvMode.fromWire(chosenEnv) ?: defaults.envMode
     // Write-through: every user change goes to the store (it debounces); initial composition never writes, so it cannot
     // overwrite a draft that has not loaded yet.
-    fun persist(text: String = prompt, index: Int = modelIndex, modeWire: String = chosenMode ?: mode.wire, effort: String? = chosenEffort, fast: Boolean? = chosenFast, id: String = effectiveProjectId) {
+    fun persist(text: String = prompt, index: Int = modelIndex, modeWire: String = chosenMode ?: mode.wire, effort: String? = chosenEffort, fast: Boolean? = chosenFast, envWire: String = chosenEnv ?: envMode.wire, id: String = effectiveProjectId) {
         val env = environmentId ?: return
         if (id.isEmpty() || !loaded) return
         val chosen = state.models.getOrNull(index) ?: state.newThreadSettings(id).model
         if (composerDrafts.get(ComposerDraftKey.NewThread(env, id)) == null && id !in createdHere) createdHere = createdHere + id
-        composerDrafts.update(ComposerDraftKey.NewThread(env, id), text, chosen?.instanceId, chosen?.model, modeWire.takeIf { chosen != null }, chosen.offeredEffort(effort), chosen.offeredFast(fast))
+        composerDrafts.updateDraft(ComposerDraftKey.NewThread(env, id), text, chosen?.instanceId, chosen?.model, modeWire.takeIf { chosen != null }, chosen.offeredEffort(effort), chosen.offeredFast(fast), envWire)
     }
     /**
      * Picks a working directory (matching an existing project when one already owns that path).
@@ -260,6 +307,7 @@ internal fun NewThreadSheetContent(
             if (target.hasContent()) prompt = target.text
             state.models.indexOfFirst { it.instanceId == target.modelInstanceId && it.model == target.model }.takeIf { it >= 0 }?.let { modelIndex = it }
             target.runtimeMode?.let { chosenMode = it }
+            chosenEnv = target.envMode
             chosenEffort = target.effort
             chosenFast = target.fastMode
             if (!target.hasContent() && prompt.isNotBlank()) {
@@ -293,7 +341,7 @@ internal fun NewThreadSheetContent(
         if (!canStart) return
         val existing = matchedProject
         if (existing != null) {
-            start(ThreadDraft(existing.id, chosenModel, mode, modelOptions = chosenModel.validOptions(explicitOptions)), prompt)
+            start(ThreadDraft(existing.id, chosenModel, mode, modelOptions = chosenModel.validOptions(explicitOptions), envMode = envMode), prompt)
             return
         }
         val ensureProject = extras.onEnsureProjectForDirectory
@@ -307,13 +355,14 @@ internal fun NewThreadSheetContent(
         val targetDir = selectedDirectory.trim()
         val shouldCreateMissing = createIfMissing
         val options = chosenModel.validOptions(explicitOptions)
+        val chosenEnvMode = envMode
         scope.launch {
             val result = ensureProject(targetDir, shouldCreateMissing)
             launchingProject = false
             result.onSuccess { created ->
                 projectId = created.id
                 selectedDirectory = created.path
-                start(ThreadDraft(created.id, chosenModel, mode, modelOptions = options), prompt)
+                start(ThreadDraft(created.id, chosenModel, mode, modelOptions = options, envMode = chosenEnvMode), prompt)
             }.onFailure { err ->
                 startedByKey = false
                 launchError = err.message?.takeIf { it.isNotBlank() } ?: defaultCreateError
@@ -476,6 +525,19 @@ internal fun NewThreadSheetContent(
                             leadingIcon = { Icon(option.icon, null, Modifier.size(18.dp), tint = c.muted) },
                             trailingIcon = { if (option == mode) Icon(TfIcons.Check, null, Modifier.size(18.dp), tint = c.accent) },
                             onClick = { if (loaded) { chosenMode = option.wire; touched = true; persist(modeWire = option.wire) }; modeMenu = false })
+                    }
+                }
+            }
+            Box {
+                val envLabel = envMode.localizedLabel()
+                SheetPill(null, envMode.icon, tr("Workspace: $envLabel", "工作区：$envLabel")) { envMenu = true }
+                DropdownMenu(envMenu, { envMenu = false }, containerColor = c.sheet, shape = RoundedCornerShape(16.dp)) {
+                    ThreadEnvMode.entries.forEach { option ->
+                        DropdownMenuItem(
+                            text = { Column { Text(option.localizedLabel()); Text(option.localizedDescription(), style = TrefoilType.meta, color = c.muted) } },
+                            leadingIcon = { Icon(option.icon, null, Modifier.size(18.dp), tint = c.muted) },
+                            trailingIcon = { if (option == envMode) Icon(TfIcons.Check, null, Modifier.size(18.dp), tint = c.accent) },
+                            onClick = { if (loaded) { chosenEnv = option.wire; touched = true; persist(envWire = option.wire) }; envMenu = false })
                     }
                 }
             }

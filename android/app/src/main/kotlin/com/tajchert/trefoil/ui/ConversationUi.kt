@@ -109,6 +109,7 @@ import com.tajchert.trefoil.core.session.ComposerDraftKey
 import com.tajchert.trefoil.core.session.ComposerDraftStore
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 import com.tajchert.trefoil.ui.adaptive.focusRing
@@ -198,6 +199,9 @@ internal fun Conversation(
 ) {
     val c = Tf.colors
     val sendMoveOn = LocalSendMoveOn.current
+    val pendingAnswerUi = LocalPendingAnswerUi.current
+    val answerHandler: (String, Map<String, List<String>>, Map<String, String>) -> Unit =
+        pendingAnswerUi.onAnswer ?: { id, answers, _ -> respond(id, "accept", answers) }
     val readOnly = readOnlyNotice != null
     // Links in the timeline open as the issue screen when they name a known issue, and in the platform handler otherwise.
     val platformUriHandler = LocalUriHandler.current
@@ -246,6 +250,8 @@ internal fun Conversation(
     // settled while the conversation was closed is reconciled from the view model's outcomes when it is shown again.
     var submissionId by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
     val moveOnState = remember(state.environment?.id, composerKey) { MoveOnSubmissionHolder() }
+    val answerController = rememberPendingAnswerController(state.environment?.id, composerKey, state.requests, pendingAnswerUi.pendingIds)
+    val answerRequest = if (readOnly || draft != null) null else answerModeRequest(state.requests)
     var revisionAtSend by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(0) }
     // The text of the submission in flight: restored into an emptied, unedited composer if the send turns out to have failed.
     var sentText by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf("") }
@@ -519,15 +525,8 @@ internal fun Conversation(
     // Server history row: above the loaded rows once the client window shows all of them. Never in a new-thread draft.
     val historyRow = if (draft == null) historyRowState(window, history, state.selectedThreadId) else null
     val historyRowShown = historyRow != null
-    val firstVisibleIndex by remember { derivedStateOf { list.firstVisibleItemIndex.coerceAtMost(HISTORY_TRIGGER_ITEMS + 1) } }
-    var autoLoadedKey by remember(history.threadId) { mutableStateOf<Int?>(null) }
     val latestLoadHistory by rememberUpdatedState(onLoadEarlierHistory)
-    LaunchedEffect(historyRow, firstVisibleIndex, history.cursorKey) {
-        if (shouldAutoLoadHistory(historyRow, firstVisibleIndex, history.cursorKey, autoLoadedKey)) {
-            autoLoadedKey = history.cursorKey
-            latestLoadHistory()
-        }
-    }
+    PrefetchEarlierHistoryEffect(list, history, historyRow, latestLoadHistory)
     // A page arrived (the cursor advanced): the older rows land above the reader, so put the row they were looking at back
     // where it was. The list layout still describes the frame before this state, which is what identifies that row. The
     // history row is first, so key tracking alone would keep it in place and push the reader's row down.
@@ -654,7 +653,7 @@ internal fun Conversation(
             )
             val citedMessage = citingMessageId?.let { id -> state.messages.find { it.id == id && it.role == "assistant" && !it.streaming } }
             if (citedMessage != null && citeEnvironment != null && citeThread != null) {
-                CiteSheet(remember(citedMessage.text) { renderedAssistantText(citedMessage.text) }, { citingMessageId = null }) { selector, comment ->
+                CiteSheet(remember(citedMessage.text, fileDownloadUi.imageLoader != null) { renderedAssistantText(citedMessage.text, fileDownloadUi.imageLoader != null) }, { citingMessageId = null }) { selector, comment ->
                     val citation = AssistantCitation(citeEnvironment, citeThread, citedMessage.id, selector.text, selector.start.toLong(), selector.end.toLong(), selector.prefix, selector.suffix, comment)
                     when (val added = addCitation(text, citation, ComposerDraftStore.MAX_TEXT)) {
                         is CitationAdded.Text -> { if (!added.duplicate) editText(added.text); citingMessageId = null; null }
@@ -906,7 +905,10 @@ internal fun Conversation(
                                 else -> 0.dp
                             }
                             Box(if (reqTop > 0.dp) Modifier.padding(top = reqTop) else Modifier) {
-                                ProseBlock { if (readOnly) ReadOnlyRequestNotice(request) else RequestCard(request, canSend, respond) }
+                                ProseBlock {
+                                    if (readOnly) ReadOnlyRequestNotice(request)
+                                    else ConversationRequestRow(request, answerController, canSend, pendingAnswerUi.pendingIds, answerRequest, answerHandler, respond)
+                                }
                             }
                         }
                         item(key = "bottom") { Spacer(Modifier.height(14.dp)) }
@@ -961,81 +963,62 @@ internal fun Conversation(
                     }
                 } }
                 // The composer owns its bottom insets: it rides above the keyboard, or above the navigation bar when closed.
-                Column(Modifier.windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))) {
-                    if (ConversationHandoffAndWorkspaceBars(state, readOnly, readOnlyNotice, draft, mcpSignIn, handoff, selectedHandoff, workspace, rawState.canWriteThreads, onOpenThread)) return@Column
-                    val dockedTodoList = dockedTodo?.todoList
-                    val appearance = com.tajchert.trefoil.ui.settings.LocalClientAppearance.current
-                    val onSetTodoTucked = LocalConversationExtras.current.onSetTodoBarTucked
-                    var localTodoTucked by rememberSaveable { mutableStateOf(appearance.todoBarTucked) }
-                    val todoTucked = if (onSetTodoTucked != null) appearance.todoBarTucked else localTodoTucked
-                    fun setTodoTucked(tucked: Boolean) {
-                        localTodoTucked = tucked
-                        onSetTodoTucked?.invoke(tucked)
-                    }
-                    AnimatedVisibility(
-                        visible = !composerCollapsed,
-                        enter = if (reducedMotion) EnterTransition.None else expandVertically(tween(260, easing = ComposerEmphasizedDecelerate), expandFrom = Alignment.Top) +
-                            slideInVertically(tween(260, easing = ComposerEmphasizedDecelerate)) { it / 3 } +
-                            fadeIn(tween(190, easing = ComposerEmphasizedDecelerate)),
-                        exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(210, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Top) +
-                            slideOutVertically(tween(210, easing = ComposerEmphasizedAccelerate)) { it / 3 } +
-                            fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)),
-                    ) {
-                        Column {
-                            val activeWorkStartedAt = if (state.activeRunId != null && !turnEnded && draft == null) turnStartedAt else null
-                            val composerRoster = remember(state.runs, effectiveAgents) { subagentRoster(state.runs, effectiveAgents) }
-                            val composerAgentsPill = remember(composerRoster) { subagentPill(composerRoster) }
-                            val composerAgentsRunning = (composerRoster?.liveCount ?: 0) > 0
-                            val todoBarShown = draft == null && dockedTodoList != null && (!todoTucked || providerSubagent)
-                            val showTodoWorkTimer = !providerSubagent && activeWorkStartedAt != null
-                            val showTodoAgents = !providerSubagent && composerAgentsPill != null && onOpenAgents != null
-                            if (draft == null && dockedTodoList != null) {
-                                ConversationDockedTodoBar(
-                                    dockedTodoList = dockedTodoList,
-                                    visible = !todoTucked || providerSubagent,
-                                    reducedMotion = reducedMotion,
-                                    providerSubagent = providerSubagent,
-                                    onTuck = { setTodoTucked(true) },
-                                    showTodoWorkTimer = showTodoWorkTimer,
-                                    activeWorkStartedAt = activeWorkStartedAt,
-                                    showTodoAgents = showTodoAgents,
-                                    composerAgentsPill = composerAgentsPill,
-                                    composerAgentsRunning = composerAgentsRunning,
-                                    onOpenAgents = onOpenAgents,
-                                )
-                            }
-                            if (!providerSubagent && onOpenThread != null && sideChats.isNotEmpty()) ReadingDock(phoneHorizontal = 12.dp, top = 4.dp) { SideChatsRow(sideChats, onOpenThread, onDelete = deleteSideChat) }
-                            if (providerSubagent) ReadOnlySubagentBar(thread!!, onOpenParent)
-                            else {
-                                Box(Modifier.zIndex(1f)) {
-                                    ConversationComposer(state, draft, text, ::editText, submitted != null || composerAttachments.uploading, stopPending, onSetRuntimeMode, onSetModel, onSetModelOption, onSetModelFavorite,
-                                        stop = interrupt, onSend = { mode -> submit(text, mode) }, canWriteNow = rawState.canWrite, queueBusy = stopKey(state.environment?.id, state.selectedThreadId) in queueOperationKeys, onCancelQueued = onCancelQueued, onSteerQueued = onSteerQueued, onResumeQueue = onResumeQueue, promptSuggestions = promptSuggestions,
-                                        sideInFlight = sideChat.inFlight, sideNotice = sideNotice, onStartSideChat = ::startSideChat, sendHeldNotice = WORKSPACE_MISSING_SEND_NOTICE.takeIf { workspaceHold },
-                                        commandNotice = commandUi.commandNotice,
-                                        compacting = compactionUi.isCompacting,
-                                        freshSessionArmed = commandUi.freshSessionArmed,
-                                        onArmFreshSession = { commandUi.freshSessionArmed = true },
-                                        onCancelFreshSession = { commandUi.freshSessionArmed = false },
-                                        pendingAttachments = pendingAttachments, uploadProgress = composerAttachments.uploadProgress, attachmentError = composerAttachments.error,
-                                        onAddAttachmentUris = { uris -> composerAttachments.onAddUris(attachmentKey, uris) },
-                                        onRemoveAttachment = { id -> composerAttachments.onRemove(attachmentKey, id) },
-                                        requestFocusOnExpand = pendingComposerFocus, onFocusRequestConsumed = { pendingComposerFocus = false },
-                                        activeWorkStartedAt = if (todoBarShown) null else activeWorkStartedAt,
-                                        agentsPill = if (todoBarShown || draft != null || onOpenAgents == null) null else composerAgentsPill,
-                                        agentsRunning = composerAgentsRunning,
-                                        onOpenAgents = onOpenAgents,
-                                        tuckedTodo = if (draft == null && todoTucked) dockedTodoList else null,
-                                        onUntuckTodo = { setTodoTucked(false) },
-                                        onSendDirect = { direct -> submit(direct, null) },
-                                        onReplaceAttachment = bindAttachmentReplacer(composerAttachments.onReplace, attachmentKey),
-                                        onSendAndMoveOn = bindMoveOnSender(draft == null && sendMoveOn.hasNext && sendMoveOn.onMoveNext != null) { mode ->
-                                            submit(text, mode, moveOn = true)
-                                        })
-                                }
-                            }
-                        }
-                    }
-                }
+                ConversationBottomDock(
+                    state = state,
+                    rawState = rawState,
+                    readOnly = readOnly,
+                    readOnlyNotice = readOnlyNotice,
+                    draft = draft,
+                    thread = thread,
+                    mcpSignIn = mcpSignIn,
+                    handoff = handoff,
+                    selectedHandoff = selectedHandoff,
+                    workspace = workspace,
+                    dockedTodoList = dockedTodo?.todoList,
+                    composerCollapsed = composerCollapsed,
+                    reducedMotion = reducedMotion,
+                    providerSubagent = providerSubagent,
+                    turnEnded = turnEnded,
+                    turnStartedAt = turnStartedAt,
+                    effectiveAgents = effectiveAgents,
+                    onOpenAgents = onOpenAgents,
+                    onOpenThread = onOpenThread,
+                    onOpenParent = onOpenParent,
+                    sideChats = sideChats,
+                    deleteSideChat = deleteSideChat,
+                    answerRequest = answerRequest,
+                    answerController = answerController,
+                    canSend = canSend,
+                    answersPending = pendingAnswerUi.pendingIds,
+                    answerHandler = answerHandler,
+                    text = text,
+                    editText = ::editText,
+                    waiting = submitted != null || composerAttachments.uploading,
+                    stopPending = stopPending,
+                    onSetRuntimeMode = onSetRuntimeMode,
+                    onSetModel = onSetModel,
+                    onSetModelOption = onSetModelOption,
+                    onSetModelFavorite = onSetModelFavorite,
+                    interrupt = interrupt,
+                    submit = { v, m, mv -> submit(v, m, moveOn = mv) },
+                    queueOperationKeys = queueOperationKeys,
+                    onCancelQueued = onCancelQueued,
+                    onSteerQueued = onSteerQueued,
+                    onResumeQueue = onResumeQueue,
+                    promptSuggestions = promptSuggestions,
+                    sideChat = sideChat,
+                    sideNotice = sideNotice,
+                    onStartSideChat = ::startSideChat,
+                    workspaceHold = workspaceHold,
+                    commandUi = commandUi,
+                    compacting = compactionUi.isCompacting,
+                    pendingAttachments = pendingAttachments,
+                    composerAttachments = composerAttachments,
+                    attachmentKey = attachmentKey,
+                    pendingComposerFocus = pendingComposerFocus,
+                    onFocusRequestConsumed = { pendingComposerFocus = false },
+                    sendMoveOn = sendMoveOn,
+                )
             }
         }
     }
@@ -1633,15 +1616,11 @@ internal fun ConversationComposer(
                     )
                     // Wide pane: the 48dp button and pill targets are paid for out of this row's own top and bottom padding, so the composer keeps its height.
                     Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 6.dp, top = if (layout.wide) 2.dp else 4.dp, bottom = if (layout.wide) 4.dp else 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        TfIconButton(
-                            TfIcons.Attach,
-                            tr("Attach files", "添加附件"),
-                            { pickAttachments() },
-                            Modifier.size(if (layout.wide) 40.dp else 36.dp).testTag("composer-attach-button"),
+                        ComposerAttachButton(
+                            onAddUris = onAddAttachmentUris,
                             enabled = state.canWrite && !state.busy && !waiting,
-                            iconSize = 18.dp,
-                            tint = c.muted,
-                            tooltip = tr("Attach files", "添加附件"),
+                            modifier = Modifier.size(if (layout.wide) 40.dp else 36.dp),
+                            onPickFiles = pickAttachments,
                         )
                         ComposerPickers(state, draft, onSetRuntimeMode, onSetModel, onSetModelOption, onSetModelFavorite, modelOpen = modelOpen, onModelOpenChange = { modelOpen = it }, modifier = Modifier.weight(1f))
                         // Wide: the two follow-up deliveries are visible next to the button instead of behind its long press.
@@ -2020,6 +1999,8 @@ private fun ComposerPickers(
                 enabled = enabled && state.models.isNotEmpty(), contentDescription = "${reasoning.label.ifBlank { fallbackReasoning }}$effortSeparator${effort.label}")
         }
         if (draft != null) {
+            val onSetEnvMode = LocalThreadEnvModeUi.current.onSetEnvMode
+            var envOpen by remember { mutableStateOf(false) }
             Box {
                 TfIconPill(mode?.icon ?: TfIcons.Shield, { modeOpen = true }, enabled = enabled, contentDescription = tr("Runtime mode: ${mode?.label ?: "not set"}", "运行模式：${mode?.label ?: "未设置"}"))
                 DropdownMenu(modeOpen, { modeOpen = false }) {
@@ -2028,6 +2009,21 @@ private fun ComposerPickers(
                             leadingIcon = { Icon(option.icon, null, Modifier.size(18.dp), tint = c.muted) },
                             onClick = { modeOpen = false; onSetRuntimeMode(option) },
                             trailingIcon = { if (option == mode) Icon(TfIcons.Check, tr("Selected", "已选择"), Modifier.size(18.dp)) })
+                    }
+                }
+            }
+            // Only an unlaunched draft chooses where the thread runs; a launched thread keeps its workspace.
+            Box {
+                val envLabel = draft.envMode.localizedLabel()
+                TfIconPill(draft.envMode.icon, { envOpen = true }, enabled = enabled, contentDescription = tr("Workspace: $envLabel", "工作区：$envLabel"))
+                DropdownMenu(envOpen, { envOpen = false }) {
+                    ThreadEnvMode.entries.forEach { option ->
+                        DropdownMenuItem(
+                            text = { Column { Text(option.localizedLabel()); Text(option.localizedDescription(), style = MaterialTheme.typography.labelSmall, color = c.muted) } },
+                            leadingIcon = { Icon(option.icon, null, Modifier.size(18.dp), tint = c.muted) },
+                            onClick = { envOpen = false; onSetEnvMode(option) },
+                            trailingIcon = { if (option == draft.envMode) Icon(TfIcons.Check, tr("Selected", "已选择"), Modifier.size(18.dp)) },
+                        )
                     }
                 }
             }
@@ -2509,3 +2505,374 @@ private fun bindMoveOnSender(
     enabled: Boolean,
     submit: (FollowUpMode?) -> Unit,
 ): ((FollowUpMode?) -> Unit)? = if (enabled) submit else null
+
+private const val HISTORY_PREFETCH_THRESHOLD = 4
+
+/**
+ * Prefetches older server history smoothly before the reader hits the very top of the timeline
+ * (`firstVisibleItemIndex <= 4`), once per [ThreadHistoryState.cursorKey]. Errors stay manual-retry only.
+ */
+@Composable
+private fun PrefetchEarlierHistoryEffect(
+    listState: LazyListState,
+    history: ThreadHistoryState,
+    historyRow: HistoryRowState?,
+    onLoadEarlierHistory: () -> Unit,
+) {
+    val latestLoadHistory by rememberUpdatedState(onLoadEarlierHistory)
+    var autoLoadedKey by remember(history.threadId) { mutableStateOf<Int?>(null) }
+    LaunchedEffect(listState, historyRow, history.threadId, history.hasMore, history.load, history.supported, history.cursorKey) {
+        if (historyRow != HistoryRowState.Idle || !history.hasMore || !history.supported || history.load != HistoryLoadState.Idle) {
+            return@LaunchedEffect
+        }
+        snapshotFlow { listState.firstVisibleItemIndex }
+            .distinctUntilChanged()
+            .collect { firstVisibleIndex ->
+                if (firstVisibleIndex <= HISTORY_PREFETCH_THRESHOLD && autoLoadedKey != history.cursorKey) {
+                    autoLoadedKey = history.cursorKey
+                    latestLoadHistory()
+                }
+            }
+    }
+}
+
+/** Isolated request card wrapper so `Conversation(...)` stays flat for K2 DFA. */
+@Composable
+private fun ConversationRequestRow(
+    request: RuntimeRequest,
+    answerController: PendingAnswerController,
+    canSend: Boolean,
+    answersPending: Set<String>,
+    answerRequest: RuntimeRequest?,
+    answerHandler: (String, Map<String, List<String>>, Map<String, String>) -> Unit,
+    respond: (String, String, Map<String, List<String>>) -> Unit,
+) {
+    RequestCard(
+        request = request,
+        enabled = answerController.canAnswer(request.id, canSend, answersPending),
+        draft = answerController.draft(request.id),
+        onDraft = { change -> answerController.update(request.id, change) },
+        onSubmit = { answerController.submit(request, canSend, answersPending, answerHandler) },
+        answering = answerRequest != null && request.id == answerRequest.id,
+        respond = respond,
+    )
+}
+
+/** Isolated bottom dock (handoff/workspace bars, docked todo, quick replies, answer composer, main composer). */
+@Composable
+private fun ConversationBottomDock(
+    state: ClientState,
+    rawState: ClientState,
+    readOnly: Boolean,
+    readOnlyNotice: String?,
+    draft: ThreadDraft?,
+    thread: ThreadSummary?,
+    mcpSignIn: McpSignInUi,
+    handoff: HandoffUi,
+    selectedHandoff: ThreadHandoff?,
+    workspace: ThreadWorkspaceUi,
+    dockedTodoList: TodoListItem?,
+    composerCollapsed: Boolean,
+    reducedMotion: Boolean,
+    providerSubagent: Boolean,
+    turnEnded: Boolean,
+    turnStartedAt: Long?,
+    effectiveAgents: List<Subagent>,
+    onOpenAgents: (() -> Unit)?,
+    onOpenThread: ((String) -> Unit)?,
+    onOpenParent: (() -> Unit)?,
+    sideChats: List<ThreadSummary>,
+    deleteSideChat: ((ThreadSummary) -> Unit)?,
+    answerRequest: RuntimeRequest?,
+    answerController: PendingAnswerController,
+    canSend: Boolean,
+    answersPending: Set<String>,
+    answerHandler: (String, Map<String, List<String>>, Map<String, String>) -> Unit,
+    text: String,
+    editText: (String) -> Unit,
+    waiting: Boolean,
+    stopPending: Boolean,
+    onSetRuntimeMode: (RuntimeMode) -> Unit,
+    onSetModel: (ModelOption) -> Unit,
+    onSetModelOption: (String, Any) -> Unit,
+    onSetModelFavorite: (ModelKey, Boolean) -> Unit,
+    interrupt: () -> Unit,
+    submit: (String, FollowUpMode?, Boolean) -> Boolean,
+    queueOperationKeys: Set<String>,
+    onCancelQueued: (String) -> Unit,
+    onSteerQueued: (String) -> Unit,
+    onResumeQueue: () -> Unit,
+    promptSuggestions: PromptSuggestionUi,
+    sideChat: SideChatUi,
+    sideNotice: String?,
+    onStartSideChat: (String) -> Unit,
+    workspaceHold: Boolean,
+    commandUi: ConversationCommandUiState,
+    compacting: Boolean,
+    pendingAttachments: List<PendingComposerAttachment>,
+    composerAttachments: ComposerAttachmentUi,
+    attachmentKey: String,
+    pendingComposerFocus: Boolean,
+    onFocusRequestConsumed: () -> Unit,
+    sendMoveOn: SendMoveOnUi,
+) {
+    Column(Modifier.windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))) {
+        if (ConversationHandoffAndWorkspaceBars(state, readOnly, readOnlyNotice, draft, mcpSignIn, handoff, selectedHandoff, workspace, rawState.canWriteThreads, onOpenThread)) return@Column
+        val appearance = com.tajchert.trefoil.ui.settings.LocalClientAppearance.current
+        val onSetTodoTucked = LocalConversationExtras.current.onSetTodoBarTucked
+        var localTodoTucked by rememberSaveable { mutableStateOf(appearance.todoBarTucked) }
+        val todoTucked = if (onSetTodoTucked != null) appearance.todoBarTucked else localTodoTucked
+        fun setTodoTucked(tucked: Boolean) {
+            localTodoTucked = tucked
+            onSetTodoTucked?.invoke(tucked)
+        }
+        AnimatedVisibility(
+            visible = !composerCollapsed,
+            enter = if (reducedMotion) EnterTransition.None else expandVertically(tween(260, easing = ComposerEmphasizedDecelerate), expandFrom = Alignment.Top) +
+                slideInVertically(tween(260, easing = ComposerEmphasizedDecelerate)) { it / 3 } +
+                fadeIn(tween(190, easing = ComposerEmphasizedDecelerate)),
+            exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(210, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Top) +
+                slideOutVertically(tween(210, easing = ComposerEmphasizedAccelerate)) { it / 3 } +
+                fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)),
+        ) {
+            Column {
+                val activeWorkStartedAt = if (state.activeRunId != null && !turnEnded && draft == null) turnStartedAt else null
+                val composerRoster = remember(state.runs, effectiveAgents) { subagentRoster(state.runs, effectiveAgents) }
+                val composerAgentsPill = remember(composerRoster) { subagentPill(composerRoster) }
+                val composerAgentsRunning = (composerRoster?.liveCount ?: 0) > 0
+                val todoBarShown = draft == null && dockedTodoList != null && (!todoTucked || providerSubagent)
+                val showTodoWorkTimer = !providerSubagent && activeWorkStartedAt != null
+                val showTodoAgents = !providerSubagent && composerAgentsPill != null && onOpenAgents != null
+                if (draft == null && dockedTodoList != null) {
+                    ConversationDockedTodoBar(
+                        dockedTodoList = dockedTodoList,
+                        visible = !todoTucked || providerSubagent,
+                        reducedMotion = reducedMotion,
+                        providerSubagent = providerSubagent,
+                        onTuck = { setTodoTucked(true) },
+                        showTodoWorkTimer = showTodoWorkTimer,
+                        activeWorkStartedAt = activeWorkStartedAt,
+                        showTodoAgents = showTodoAgents,
+                        composerAgentsPill = composerAgentsPill,
+                        composerAgentsRunning = composerAgentsRunning,
+                        onOpenAgents = onOpenAgents,
+                    )
+                }
+                if (!readOnly && draft == null) {
+                    QuickReplies(
+                        requests = state.requests,
+                        enabled = { req -> answerController.canAnswer(req.id, canSend, answersPending) },
+                        onChoose = { req, q, opt -> answerController.chooseQuickReply(req, q, opt, canSend, answersPending, answerHandler) },
+                    )
+                }
+                if (!providerSubagent && onOpenThread != null && sideChats.isNotEmpty()) ReadingDock(phoneHorizontal = 12.dp, top = 4.dp) { SideChatsRow(sideChats, onOpenThread, onDelete = deleteSideChat) }
+                if (providerSubagent) ReadOnlySubagentBar(thread!!, onOpenParent)
+                else if (answerRequest != null) {
+                    Box(Modifier.zIndex(1f)) {
+                        AnswerModeComposerSlot(
+                            state = state,
+                            rawCanWrite = rawState.canWrite,
+                            request = answerRequest,
+                            controller = answerController,
+                            canSend = canSend,
+                            answersPending = answersPending,
+                            stopPending = stopPending,
+                            onAnswer = answerHandler,
+                            onSetRuntimeMode = onSetRuntimeMode,
+                            onSetModel = onSetModel,
+                            onSetModelOption = onSetModelOption,
+                            onSetModelFavorite = onSetModelFavorite,
+                            interrupt = interrupt,
+                            onCancelQueued = onCancelQueued,
+                            onSteerQueued = onSteerQueued,
+                            onResumeQueue = onResumeQueue,
+                        )
+                    }
+                } else {
+                    Box(Modifier.zIndex(1f)) {
+                        ConversationComposer(
+                            state, draft, text, editText, waiting, stopPending, onSetRuntimeMode, onSetModel, onSetModelOption, onSetModelFavorite,
+                            stop = interrupt, onSend = { mode -> submit(text, mode, false) }, canWriteNow = rawState.canWrite,
+                            queueBusy = stopKey(state.environment?.id, state.selectedThreadId) in queueOperationKeys,
+                            onCancelQueued = onCancelQueued, onSteerQueued = onSteerQueued, onResumeQueue = onResumeQueue,
+                            promptSuggestions = promptSuggestions, sideInFlight = sideChat.inFlight, sideNotice = sideNotice,
+                            onStartSideChat = onStartSideChat, sendHeldNotice = WORKSPACE_MISSING_SEND_NOTICE.takeIf { workspaceHold },
+                            commandNotice = commandUi.commandNotice, compacting = compacting,
+                            freshSessionArmed = commandUi.freshSessionArmed,
+                            onArmFreshSession = { commandUi.freshSessionArmed = true },
+                            onCancelFreshSession = { commandUi.freshSessionArmed = false },
+                            pendingAttachments = pendingAttachments, uploadProgress = composerAttachments.uploadProgress,
+                            attachmentError = composerAttachments.error,
+                            onAddAttachmentUris = { uris -> composerAttachments.onAddUris(attachmentKey, uris) },
+                            onRemoveAttachment = { id -> composerAttachments.onRemove(attachmentKey, id) },
+                            requestFocusOnExpand = pendingComposerFocus, onFocusRequestConsumed = onFocusRequestConsumed,
+                            activeWorkStartedAt = if (todoBarShown) null else activeWorkStartedAt,
+                            agentsPill = if (todoBarShown || draft != null || onOpenAgents == null) null else composerAgentsPill,
+                            agentsRunning = composerAgentsRunning, onOpenAgents = onOpenAgents,
+                            tuckedTodo = if (draft == null && todoTucked) dockedTodoList else null,
+                            onUntuckTodo = { setTodoTucked(false) },
+                            onSendDirect = { direct -> submit(direct, null, false) },
+                            onReplaceAttachment = bindAttachmentReplacer(composerAttachments.onReplace, attachmentKey),
+                            onSendAndMoveOn = bindMoveOnSender(draft == null && sendMoveOn.hasNext && sendMoveOn.onMoveNext != null) { mode ->
+                                submit(text, mode, true)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Isolated slot for answer-mode composer so `Conversation(...)` stays flat for K2. */
+@Composable
+private fun AnswerModeComposerSlot(
+    state: ClientState,
+    rawCanWrite: Boolean,
+    request: RuntimeRequest,
+    controller: PendingAnswerController,
+    canSend: Boolean,
+    answersPending: Set<String>,
+    stopPending: Boolean,
+    onAnswer: (String, Map<String, List<String>>, Map<String, String>) -> Unit,
+    onSetRuntimeMode: (RuntimeMode) -> Unit,
+    onSetModel: (ModelOption) -> Unit,
+    onSetModelOption: (String, Any) -> Unit,
+    onSetModelFavorite: (ModelKey, Boolean) -> Unit,
+    interrupt: () -> Unit,
+    onCancelQueued: (String) -> Unit,
+    onSteerQueued: (String) -> Unit,
+    onResumeQueue: () -> Unit,
+) {
+    val answerDraftNow = controller.draft(request.id)
+    val question = answerDraftNow.activeQuestion(request) ?: return
+    val mode = buildAnswerComposerMode(request, controller, canSend, answersPending, onAnswer) ?: return
+    val text = answerDraftNow.composerText(request)
+    val waiting = controller.isAnswering(request.id, answersPending)
+    AnswerComposerBar(
+        state = state,
+        text = text,
+        onText = { typed -> controller.update(request.id) { it.withCustom(question, typed) } },
+        waiting = waiting,
+        mode = mode,
+        onSetRuntimeMode = onSetRuntimeMode,
+        onSetModel = onSetModel,
+        onSetModelOption = onSetModelOption,
+        onSetModelFavorite = onSetModelFavorite,
+    )
+}
+
+@Composable
+private fun AnswerComposerBar(
+    state: ClientState,
+    text: String,
+    onText: (String) -> Unit,
+    waiting: Boolean,
+    mode: AnswerComposerMode,
+    onSetRuntimeMode: (RuntimeMode) -> Unit,
+    onSetModel: (ModelOption) -> Unit,
+    onSetModelOption: (String, Any) -> Unit,
+    onSetModelFavorite: (ModelKey, Boolean) -> Unit,
+) {
+    val c = Tf.colors
+    val compactHeight = LocalCompactHeight.current
+    val layout = LocalConversationLayout.current
+    var modelOpen by rememberSaveable(key = "answer-composer-model-open") { mutableStateOf(false) }
+    var edit by remember { mutableStateOf(TextFieldValue(text, TextRange(text.length))) }
+    val value = if (edit.text == text) edit else TextFieldValue(text, TextRange(text.length))
+    fun edited(next: TextFieldValue) {
+        edit = next
+        if (next.text != text) onText(next.text)
+    }
+    val enterKeys = Modifier.onPreviewKeyEvent { event ->
+        val native = event.nativeKeyEvent
+        val key = ComposerEnterKey(
+            isEnter = event.key == Key.Enter || event.key == Key.NumPadEnter,
+            isDown = event.type == KeyEventType.KeyDown,
+            repeatCount = platformKeyRepeatCount(native),
+            shift = event.isShiftPressed,
+            alt = event.isAltPressed,
+            ctrl = event.isCtrlPressed,
+            meta = event.isMetaPressed,
+            hardware = isHardwareKeyboardEvent(native),
+            composing = value.composition != null,
+        )
+        when (composerEnterDecision(key, canSend = mode.canAdvance)) {
+            ComposerEnterDecision.Ignore -> false
+            ComposerEnterDecision.Swallow -> true
+            ComposerEnterDecision.Send, ComposerEnterDecision.SendAndMoveOn -> {
+                mode.onAdvance()
+                true
+            }
+            ComposerEnterDecision.Newline -> {
+                if (key.isDown && mode.fieldEnabled) edited(value.withLineBreak())
+                true
+            }
+        }
+    }
+    val noticeStyle = TrefoilType.meta.copy(color = c.muted)
+    ReadingDock(phoneHorizontal = 12.dp, top = if (compactHeight) 2.dp else 4.dp, bottom = if (compactHeight) 8.dp else 16.dp) {
+        if (!state.canWrite) Text(tr("Read only · reconnect to continue", "只读 · 重新连接以继续"), Modifier.padding(start = 6.dp, bottom = 6.dp), style = noticeStyle)
+        if (waiting) Text(tr("Waiting for server confirmation…", "正在等待服务端确认…"), Modifier.padding(start = 6.dp, bottom = 6.dp), style = noticeStyle)
+        Surface(
+            Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(24.dp),
+            color = c.s1,
+            contentColor = c.text,
+            border = BorderStroke(1.dp, c.line),
+        ) {
+            Column {
+                BasicTextField(
+                    value = value,
+                    onValueChange = ::edited,
+                    maxLines = if (compactHeight) 2 else 6,
+                    enabled = mode.fieldEnabled,
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = c.text),
+                    cursorBrush = SolidColor(c.accent),
+                    modifier = enterKeys.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = if (compactHeight) 10.dp else 14.dp, bottom = 2.dp),
+                    decorationBox = { inner ->
+                        Box {
+                            if (text.isEmpty()) {
+                                Text(mode.placeholder, style = MaterialTheme.typography.bodyLarge, color = c.muted)
+                            }
+                            inner()
+                        }
+                    },
+                )
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 10.dp, end = 6.dp, top = if (layout.wide) 2.dp else 4.dp, bottom = if (layout.wide) 4.dp else 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    ComposerPickers(state, null, onSetRuntimeMode, onSetModel, onSetModelOption, onSetModelFavorite, modelOpen = modelOpen, onModelOpenChange = { modelOpen = it }, modifier = Modifier.weight(1f))
+                    AnswerComposerButton(mode)
+                }
+            }
+        }
+    }
+}
+
+/** "Next" or "Answer": a labelled pill in the primary button's place, so the step is readable without an icon. */
+@Composable
+private fun AnswerComposerButton(mode: AnswerComposerMode) {
+    val c = Tf.colors
+    val shape = RoundedCornerShape(22.dp)
+    Surface(
+        onClick = mode.onAdvance,
+        enabled = mode.canAdvance,
+        shape = shape,
+        color = c.accent,
+        contentColor = c.onAccent,
+        modifier = Modifier
+            .height(if (LocalConversationLayout.current.wide) 48.dp else 44.dp)
+            .alpha(if (mode.canAdvance) 1f else .4f)
+            .focusRing(shape)
+            .handPointer(mode.canAdvance)
+            .semantics { contentDescription = mode.label; role = Role.Button }
+            .testTag("answer-composer-button"),
+    ) {
+        Box(Modifier.fillMaxHeight().padding(horizontal = 18.dp), contentAlignment = Alignment.Center) {
+            Text(mode.label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+        }
+    }
+}

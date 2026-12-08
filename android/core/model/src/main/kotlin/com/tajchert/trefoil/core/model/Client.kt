@@ -219,6 +219,7 @@ data class ProviderInstance(
     val updateMessage: String? = null,
     val isDefault: Boolean = false,
 )
+/** [allowCustomAnswer] is T3 `allowCustomAnswer != false` (a typed answer is accepted); [minSelections] the fewest options a required multi-select needs. */
 data class Question(
     val id: String,
     val title: String,
@@ -229,7 +230,11 @@ data class Question(
     val allowCustomAnswer: Boolean = true,
     val initialAnswer: String? = null,
     val optionDetails: List<QuestionOption> = emptyList(),
-)
+    val minSelections: Int? = null,
+) {
+    /** Upstream alias for [allowCustomAnswer]. */
+    val allowCustom: Boolean get() = allowCustomAnswer
+}
 data class RuntimeRequest(
     val id: String,
     val title: String,
@@ -288,10 +293,16 @@ enum class RuntimeMode(val wire: String, val label: String, val description: Str
     FullAccess("full-access", "Full access", "Allow commands and edits without prompts.");
     companion object { fun fromWire(value: String?): RuntimeMode? = entries.firstOrNull { it.wire == value } }
 }
+/** T3 `ThreadEnvMode`: a new thread runs in the project's checkout ([Local]) or a new Git worktree ([Worktree]). */
+enum class ThreadEnvMode(val wire: String, val label: String, val description: String) {
+    Local("local", "Current checkout", "Work directly in the project folder."),
+    Worktree("worktree", "New worktree", "Start in a new Git worktree on its own branch.");
+    companion object { fun fromWire(value: String?): ThreadEnvMode? = entries.firstOrNull { it.wire == value } }
+}
 /** A configured T3 `ModelSelection` (settings `defaultModelSelection`): instance, model slug and explicit options. */
 data class ModelDefault(val instanceId: String, val model: String, val options: ModelOptionValues = emptyMap())
 /** New-thread defaults one scope sets; null means the scope does not set it (the wider scope applies). */
-data class NewThreadDefaults(val model: ModelDefault? = null, val runtimeMode: RuntimeMode? = null)
+data class NewThreadDefaults(val model: ModelDefault? = null, val runtimeMode: RuntimeMode? = null, val envMode: ThreadEnvMode? = null)
 
 /**
  * T3 `resolveProjectSettings` for new threads: a project override wins over the environment setting. A configured
@@ -302,10 +313,20 @@ fun ClientState.newThreadSettings(projectId: String?): NewThreadSettings {
     val project = projectId?.let { projectDefaults[it] }
     fun offered(selection: ModelDefault?) = selection?.let { s -> models.firstOrNull { it.instanceId == s.instanceId && it.model == s.model }?.let { it to s } }
     val (model, selection) = offered(project?.model) ?: offered(defaultModelSelection) ?: (models.firstOrNull() to null)
-    return NewThreadSettings(model, selection?.let { model?.validOptions(it.options) }.orEmpty(), project?.runtimeMode ?: defaultRuntimeMode ?: RuntimeMode.ApprovalRequired)
+    return NewThreadSettings(
+        model,
+        selection?.let { model?.validOptions(it.options) }.orEmpty(),
+        project?.runtimeMode ?: defaultRuntimeMode ?: RuntimeMode.ApprovalRequired,
+        project?.envMode ?: defaultThreadEnvMode ?: ThreadEnvMode.Local,
+    )
 }
 /** Resolved defaults a new thread starts with; see [newThreadSettings]. */
-data class NewThreadSettings(val model: ModelOption?, val options: ModelOptionValues, val runtimeMode: RuntimeMode)
+data class NewThreadSettings(
+    val model: ModelOption?,
+    val options: ModelOptionValues,
+    val runtimeMode: RuntimeMode,
+    val envMode: ThreadEnvMode = ThreadEnvMode.Local,
+)
 
 /** A local, unsent conversation. The server thread is created by the first message. */
 /**
@@ -321,6 +342,8 @@ data class ThreadDraft(
     val modelOptions: ModelOptionValues = emptyMap(),
     /** Issue to link once the launched thread exists (start thread from issue); in memory only. */
     val issueLink: ThreadIssueLink? = null,
+    /** Where the launched thread runs: `workspaceStrategy` `root` or a new `worktree`. */
+    val envMode: ThreadEnvMode = ThreadEnvMode.Local,
 )
 enum class ConnectionStatus { Disconnected, Connecting, Connected, Reconnecting, Error }
 /** Server-wide settings mirrored from `ServerConfig.settings` and `settingsUpdated`. */
@@ -370,6 +393,8 @@ data class ClientState(
     val selectedProviderLocked: Boolean = false,
     /** Server `settings.defaultRuntimeMode`; null when not reported. */
     val defaultRuntimeMode: RuntimeMode? = null,
+    /** Server `settings.defaultThreadEnvMode`; null when not reported (T3 built-in default is local). */
+    val defaultThreadEnvMode: ThreadEnvMode? = null,
     /** Server `settings.defaultModelSelection`; null when unset or not reported. */
     val defaultModelSelection: ModelDefault? = null,
     /** Server `settings.projectSettingsOverrides`, by project id: only the new-thread defaults a project overrides. */
@@ -632,6 +657,15 @@ interface TrefoilClient {
     /** Responds to a runtime request with optional approval refusal feedback (`runtime-request.respond`). */
     suspend fun respond(requestId: String, decision: String, answers: Map<String, List<String>> = emptyMap(), feedback: String? = null) {
         respond(requestId, decision, answers)
+    }
+    /**
+     * Answers a `user_input` request (`runtime-request.respond`): [answers] are chosen option labels per question id,
+     * [customAnswers] free text per question id typed in the composer. A non-blank custom answer is sent as that
+     * question's literal string answer and wins over its options (T3 `resolvePendingUserInputAnswer`). Sent once, never replayed.
+     */
+    suspend fun answer(requestId: String, answers: Map<String, List<String>>, customAnswers: Map<String, String> = emptyMap()) {
+        check(customAnswers.values.all(String::isBlank)) { "Typed answers are unavailable" }
+        respond(requestId, "accept", answers)
     }
     /** Dismisses a message-mode `user_input_request` without answering (`thread.user-input.dismiss`). */
     suspend fun dismissUserInput(requestId: String) { error("Dismissing user input is unavailable") }

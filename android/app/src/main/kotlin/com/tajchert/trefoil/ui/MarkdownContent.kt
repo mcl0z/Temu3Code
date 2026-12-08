@@ -48,6 +48,10 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.tajchert.trefoil.core.model.MARKDOWN_IMAGE
+import com.tajchert.trefoil.core.model.RemoteFileReference
+import com.tajchert.trefoil.core.model.markdownDestination
+import com.tajchert.trefoil.core.model.markdownImageHostPath
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
@@ -161,8 +165,9 @@ internal sealed interface MdNode {
     data class Heading(val level: Int, val text: String) : MdNode
     @Immutable
     data class Paragraph(val text: String) : MdNode
+    /** A paragraph image, drawn as its own block; [destination] is raw (host path, URL or relative). */
     @Immutable
-    data class Image(val alt: String, val src: String) : MdNode
+    data class Image(val alt: String, val destination: String) : MdNode
     @Immutable
     data class ListBlock(val items: List<MdListItem>) : MdNode
     @Immutable
@@ -179,8 +184,6 @@ private val listRegex = Regex("^(\\s*)([-*+]|\\d{1,9}[.)])\\s+(.*)$")
 private val quoteRegex = Regex("^\\s{0,3}>\\s?(.*)$")
 private val taskRegex = Regex("^\\[([ xX])]\\s+(.*)$")
 private val separatorCell = Regex("^:?-+:?$")
-private val mdImageRegex = Regex("!\\[((?:[^\\[\\]]|\\[[^\\]]*])*)\\]\\(\\s*(?:<([^>\\n]+)>|([^\\s)]+))(?:\\s+[\"'][^\\n]*?[\"'])?\\s*\\)")
-private val standaloneImageRegex = Regex("^\\s*" + mdImageRegex.pattern + "\\s*$")
 
 /** Splits a table row on unescaped pipes; `\|` becomes a literal pipe inside the cell. */
 internal fun splitTableRow(line: String): List<String> {
@@ -208,25 +211,7 @@ private fun isTableStart(lines: List<String>, i: Int): Boolean {
 
 private fun startsBlock(lines: List<String>, i: Int): Boolean {
     val line = lines[i]
-    return ruleRegex.matches(line) || headingRegex.matches(line) || listRegex.matches(line) || quoteRegex.matches(line) || standaloneImageRegex.matches(line) || isTableStart(lines, i)
-}
-
-/** Splits any paragraph containing inline `![alt](src)` images into ordered text and [MdNode.Image] nodes. */
-private fun splitParagraphWithImages(text: String): List<MdNode> {
-    if (!text.contains("![")) return listOf(MdNode.Paragraph(text))
-    val out = mutableListOf<MdNode>()
-    var cursor = 0
-    mdImageRegex.findAll(text).forEach { m ->
-        val before = text.substring(cursor, m.range.first).trim()
-        if (before.isNotEmpty()) out += MdNode.Paragraph(before)
-        val src = (m.groups[2]?.value ?: m.groups[3]?.value).orEmpty().trim()
-        out += MdNode.Image(m.groupValues[1], src)
-        cursor = m.range.last + 1
-    }
-    if (out.isEmpty()) return listOf(MdNode.Paragraph(text))
-    val tail = text.substring(cursor).trim()
-    if (tail.isNotEmpty()) out += MdNode.Paragraph(tail)
-    return out
+    return ruleRegex.matches(line) || headingRegex.matches(line) || listRegex.matches(line) || quoteRegex.matches(line) || isTableStart(lines, i)
 }
 
 internal fun parseProse(lines: List<String>): List<MdNode> {
@@ -236,15 +221,9 @@ internal fun parseProse(lines: List<String>): List<MdNode> {
         val line = lines[i]
         if (line.isBlank()) { i++; continue }
         val heading = headingRegex.matchEntire(line)
-        val standaloneImage = standaloneImageRegex.matchEntire(line)
         when {
             ruleRegex.matches(line) -> { out += MdNode.Rule; i++ }
             heading != null -> { out += MdNode.Heading(heading.groupValues[1].length, heading.groupValues[2]); i++ }
-            standaloneImage != null -> {
-                val src = (standaloneImage.groups[2]?.value ?: standaloneImage.groups[3]?.value).orEmpty().trim()
-                out += MdNode.Image(standaloneImage.groupValues[1], src)
-                i++
-            }
             isTableStart(lines, i) -> {
                 val header = splitTableRow(line)
                 val align = splitTableRow(lines[i + 1]).map { c ->
@@ -290,32 +269,67 @@ internal fun parseProse(lines: List<String>): List<MdNode> {
                 val para = mutableListOf(line.trimEnd())
                 i++
                 while (i < lines.size && lines[i].isNotBlank() && !startsBlock(lines, i)) { para += lines[i].trimEnd(); i++ }
-                out += splitParagraphWithImages(para.joinToString("\n"))
+                out += splitParagraphImages(para.joinToString("\n"))
             }
         }
     }
     return out
 }
 
-internal fun parseMarkdown(text: String): List<MdNode> = markdownBlocks(text).flatMap { it.toMdNodes() }
-
-/** Host image paths already rendered inline inside [MarkdownContent], so [MessageFileCards] does not duplicate them below. */
-internal fun inlineMarkdownImagePaths(text: String): Set<String> = buildSet {
-    if (!text.contains("![")) return@buildSet
-    parseMarkdown(text).forEach { node ->
-        if (node is MdNode.Image) resolveMarkdownImageReference(node.src)?.path?.let(::add)
+/**
+ * Every top-level image in a paragraph becomes its own block, as T3 draws them on their own line; blank leftovers are dropped.
+ * The scan uses the inline grammar, so an image inside code, an escape, a link or an emphasis span stays inline (as its label).
+ */
+internal fun splitParagraphImages(text: String): List<MdNode> {
+    if (!text.contains("![")) return listOf(MdNode.Paragraph(text))
+    val out = mutableListOf<MdNode>()
+    var cursor = 0
+    fun prose(end: Int) { text.substring(cursor, end).trim().takeIf { it.isNotEmpty() }?.let { out += MdNode.Paragraph(it) } }
+    inlineRegex.findAll(text).filter { it.groups[INLINE_IMAGE_ALT] != null }.forEach { m ->
+        prose(m.range.first)
+        out += MdNode.Image(m.groups[INLINE_IMAGE_ALT]!!.value, markdownDestination(m))
+        cursor = m.range.last + 1
     }
+    prose(text.length)
+    return out
 }
 
+/** What an image shows when it is not drawn: its alt text, else the file name, else the destination. */
+internal fun imageLabel(alt: String, destination: String): String = alt.trim().ifEmpty {
+    val path = markdownImageHostPath(destination) ?: destination.trim().removeSurrounding("<", ">").substringBefore('?').substringBefore('#')
+    path.trimEnd('/').substringAfterLast('/').ifEmpty { destination.trim() }
+}
+
+/** Whether [MdImage] draws this image: a host file and a loader to fetch it. Dedup and rendered text follow the same rule. */
+internal fun drawsImageInline(node: MdNode.Image, hasLoader: Boolean): Boolean = hasLoader && markdownImageHostPath(node.destination) != null
+
+/** The single line an image shows when it is not drawn. */
+internal fun imageLabelLine(node: MdNode.Image): String = l10n("Image: ", "图片：") + imageLabel(node.alt, node.destination)
+
+/** Host images the markdown draws in place, shaped exactly like [remoteFiles] references so identities match. */
+internal fun inlineImageReferences(markdown: String): List<RemoteFileReference> = parseMarkdown(markdown)
+    .filterIsInstance<MdNode.Image>()
+    .mapNotNull { markdownImageHostPath(it.destination) }
+    .map { RemoteFileReference(path = it, fileName = it.substringAfterLast('/')) }
+    .distinctBy { it.identity }
+
+internal fun parseMarkdown(text: String): List<MdNode> = markdownBlocks(text).flatMap { it.toMdNodes() }
+
+/** Host image paths already rendered inline inside [MarkdownContent]; kept for callers that pass path exclusions explicitly. */
+internal fun inlineMarkdownImagePaths(text: String): Set<String> =
+    inlineImageReferences(text).mapNotNull { it.path }.toSet()
+
+private const val INLINE_IMAGE_ALT = 14
 private val inlineRegex = Regex(
     "\\\\([\\\\`*_{}\\[\\]()#+\\-.!|~>])" +                      // 1 escape
         "|`([^`]+)`" +                                            // 2 code
-        "|!?\\[((?:[^\\[\\]]|\\[[^\\]]*])+)]\\(\\s*(?:<([^>\\n]+)>|([^)\\s]+))(?:\\s+\"[^\"]*\")?\\s*\\)" + // 3,4,5 image or link
+        "|\\[((?:[^\\[\\]]|\\[[^\\]]*])+)]\\(\\s*(?:<([^>\\n]+)>|([^)\\s]+))(?:\\s+\"[^\"]*\")?\\s*\\)" + // 3,4,5 link
         "|<(https?://[^\\s<>]+)>|((?<![\\w/])https?://[^\\s<>`]+)" + // 6,7 autolink, bare URL
         "|\\*\\*\\*(?=\\S)(.+?)(?<=\\S)\\*\\*\\*" +                // 8 bold italic
         "|\\*\\*(?=\\S)(.+?)(?<=\\S)\\*\\*|(?<!\\w)__(?=\\S)(.+?)(?<=\\S)__(?!\\w)" + // 9,10 bold
         "|~~(?=\\S)(.+?)(?<=\\S)~~" +                              // 11 strike
-        "|\\*(?=\\S)([^*]+?)(?<=\\S)\\*|(?<!\\w)_(?=\\S)([^_]+?)(?<=\\S)_(?!\\w)") // 12,13 italic
+        "|\\*(?=\\S)([^*]+?)(?<=\\S)\\*|(?<!\\w)_(?=\\S)([^_]+?)(?<=\\S)_(?!\\w)" + // 12,13 italic
+        "|$MARKDOWN_IMAGE")                                        // 14 alt, 15-17 destination
 
 private const val BARE_URL = "(?<![\\w/])https?://[^\\s<>`]+"
 private val bareUrlRegex = Regex(BARE_URL, RegexOption.IGNORE_CASE)
@@ -512,6 +526,8 @@ private fun AnnotatedString.Builder.appendInline(text: String, c: TrefoilColors,
             g[8] != null -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, fontStyle = FontStyle.Italic)) { inner(g[8]!!.value) }
             g[9] != null || g[10] != null -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { inner((g[9] ?: g[10])!!.value) }
             g[11] != null -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { inner(g[11]!!.value) }
+            // Lists, quotes, headings and cells name an image instead of drawing it.
+            g[INLINE_IMAGE_ALT] != null -> withStyle(SpanStyle(fontStyle = FontStyle.Italic, color = c.muted)) { append(imageLabel(g[INLINE_IMAGE_ALT]!!.value, markdownDestination(m))) }
             else -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { inner((g[12] ?: g[13])!!.value) }
         }
         cursor = m.range.last + 1
@@ -637,7 +653,7 @@ private fun MdNodeView(
             Text(headingText, prose, style = TrefoilType.message.copy(fontSize = size.sp, lineHeight = (size + 7).sp, fontWeight = FontWeight.SemiBold), color = c.text)
         }
         is MdNode.Paragraph -> Text(rememberOptionalTailText(rememberInline(node.text), trackTail, tailFadeActive, c.text), prose, style = TrefoilType.message, color = c.text)
-        is MdNode.Image -> MarkdownInlineImage(node.alt, node.src, streaming, prose)
+        is MdNode.Image -> MdImage(node, prose)
         MdNode.Rule -> Box(prose.fillMaxWidth().padding(vertical = 4.dp).height(1.dp).background(c.line))
         is MdNode.Quote -> Row(prose.height(IntrinsicSize.Min)) {
             Box(Modifier.width(3.dp).fillMaxHeight().background(c.line, RoundedCornerShape(2.dp)))
@@ -666,6 +682,35 @@ private fun MdNodeView(
             }
         }
         is MdNode.Table -> MdTable(node)
+    }
+}
+
+private val MaxInlineImage = 480.dp
+
+/** A host image loads inline through the authenticated loader; anything else (a URL, a relative path, no loader) is a label line. */
+@Composable
+private fun MdImage(node: MdNode.Image, modifier: Modifier) {
+    val c = Tf.colors
+    val ui = LocalFileDownloadUi.current
+    val path = remember(node.destination) { markdownImageHostPath(node.destination) }
+    if (path != null && drawsImageInline(node, ui.imageLoader != null)) {
+        Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            val reference = remember(path) { RemoteFileReference(path = path, fileName = path.substringAfterLast('/')) }
+            InlineOrCard(reference, Modifier.widthIn(max = MaxInlineImage))
+            if (node.alt.isNotBlank()) Text(node.alt, Modifier.widthIn(max = MaxInlineImage), style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.muted)
+        }
+    } else {
+        val uri = LocalUriHandler.current
+        val prefix = tr("Image: ", "图片：")
+        val label = remember(node, c, prefix) {
+            val url = node.destination.trim().removeSurrounding("<", ">")
+            buildAnnotatedString {
+                append(prefix)
+                val text = imageLabel(node.alt, node.destination)
+                if (isSafeLink(url)) appendLink(url, c, { runCatching { uri.openUri(it) } }) { append(text) } else append(text)
+            }
+        }
+        Text(label, modifier, style = TrefoilType.message.copy(fontStyle = FontStyle.Italic), color = c.muted)
     }
 }
 

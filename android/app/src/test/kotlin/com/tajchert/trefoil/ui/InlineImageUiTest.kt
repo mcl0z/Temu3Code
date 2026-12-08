@@ -14,6 +14,7 @@ import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.downloads.*
 import java.io.File
+import java.util.Locale
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -48,6 +49,52 @@ class InlineImageUiTest {
         val output = File("build/reports/ui/design-thread-image-dark.png").apply { parentFile?.mkdirs() }
         output.outputStream().use { compose.onRoot().captureToImage().asAndroidBitmap().compress(Bitmap.CompressFormat.PNG, 100, it) }
         assertTrue(output.length() > 0)
+    }
+
+    @Test fun markdownImageDrawsInPlaceAndLeavesTheTrailingListToOtherFiles() {
+        val client = ImageClient(fixturePng(200, 120))
+        val inline = ConversationMessage("a", "assistant", "Here is the result:\n\n![Fixture caption](/fixture/screenshot.png)\n\nAlso [notes](/fixture/notes.txt)")
+        compose.setContent { TrefoilTheme { CompositionLocalProvider(LocalFileDownloadUi provides ui(client)) {
+            Column { MarkdownContent(inline.text); MessageFileCards(inline) }
+        } } }
+        compose.waitUntil(5_000) { compose.onAllNodesWithContentDescription("screenshot.png").fetchSemanticsNodes().isNotEmpty() }
+        compose.onAllNodesWithContentDescription("screenshot.png").assertCountEquals(1)
+        compose.onNodeWithText("Fixture caption").assertExists()
+        compose.onNodeWithText("![", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("notes.txt").assertExists()
+        compose.onNodeWithText("screenshot.png").assertDoesNotExist()
+        assertEquals(1, client.requests)
+    }
+
+    @Test fun markdownImageWithoutALoaderIsALabelAndKeepsItsCard() {
+        val previous = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.US)
+            val inline = ConversationMessage("a", "assistant", "![](/fixture/screenshot.png)")
+            compose.setContent { TrefoilTheme { CompositionLocalProvider(LocalFileDownloadUi provides FileDownloadUi("fixture", "thread", true)) {
+                Column { MarkdownContent(inline.text); MessageFileCards(inline) }
+            } } }
+            compose.onNodeWithText("Image: screenshot.png").assertExists()
+            compose.onNodeWithText("screenshot.png").assertExists()
+        } finally {
+            Locale.setDefault(previous)
+        }
+    }
+
+    @Test fun remoteNetworkMarkdownImageShowsLabelAndNeverFetches() {
+        val previous = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.US)
+            val client = ImageClient(fixturePng(64, 64))
+            val inline = ConversationMessage("a", "assistant", "![Banner](https://example.test/banner.png)")
+            compose.setContent { TrefoilTheme { CompositionLocalProvider(LocalFileDownloadUi provides ui(client)) {
+                Column { MarkdownContent(inline.text); MessageFileCards(inline) }
+            } } }
+            compose.onNodeWithText("Image: Banner").assertExists()
+            assertEquals(0, client.requests)
+        } finally {
+            Locale.setDefault(previous)
+        }
     }
 
     @Test fun tappingOpensFullScreen() {

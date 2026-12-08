@@ -20,6 +20,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -61,7 +64,20 @@ internal data class MachineExtrasUi(
     val onRename: ((SavedEnvironment, String) -> Unit)? = null,
     val hostResources: HostResourcesSnapshot? = null,
     val onRefreshHostResources: (() -> Unit)? = null,
+    val pinnedEnvironmentIds: Set<String> = emptySet(),
+    val onTogglePin: ((SavedEnvironment) -> Unit)? = null,
 )
+
+/** Moves environments whose id is in [pinnedIds] to the front while preserving relative order in both groups. */
+internal fun sortMachinesByPinned(
+    saved: List<SavedEnvironment>,
+    pinnedIds: Set<String>,
+): List<SavedEnvironment> {
+    if (pinnedIds.isEmpty() || saved.size <= 1) return saved
+    val (pinned, unpinned) = saved.partition { it.id in pinnedIds }
+    if (pinned.isEmpty() || unpinned.isEmpty()) return saved
+    return pinned + unpinned
+}
 
 internal val LocalMachineExtras = staticCompositionLocalOf { MachineExtrasUi() }
 
@@ -140,6 +156,9 @@ internal fun MachinesScreen(
     val extras = LocalMachineExtras.current
     val effectiveRename = onRename ?: extras.onRename
     val effectiveResources = hostResources ?: extras.hostResources
+    val pinnedIds = extras.pinnedEnvironmentIds
+    val onTogglePin = extras.onTogglePin
+    val displaySaved = remember(saved, pinnedIds) { sortMachinesByPinned(saved, pinnedIds) }
     LaunchedEffect(state.environment?.id, state.connection) {
         if (state.connection == ConnectionStatus.Connected) extras.onRefreshHostResources?.invoke()
     }
@@ -157,19 +176,19 @@ internal fun MachinesScreen(
         when (machinesLayout(containerWidth, saved.isNotEmpty())) {
             MachinesLayout.FirstRunCard -> MachinesFirstRun(containerWidth, state, onBack, onPair, onSsh)
             MachinesLayout.ListDetail -> MachinesListDetail(
-                state, saved, probes, chosenId, onChoose = { chosenId = it }, onConnect = onConnect, onForget = { forgettingId = it.id }, onPair = onPair, onSsh = onSsh,
+                state, displaySaved, probes, chosenId, onChoose = { chosenId = it }, onConnect = onConnect, onForget = { forgettingId = it.id }, onPair = onPair, onSsh = onSsh,
                 onDisconnect = onDisconnect, onBack = onBack, onAllowLocalHttp = onAllowLocalHttp, onOpenUsage = onOpenUsage,
-                onRename = requestRename, hostResources = effectiveResources)
+                onRename = requestRename, hostResources = effectiveResources, pinnedIds = pinnedIds, onTogglePin = onTogglePin)
             MachinesLayout.Column -> MachinesWideColumn(
-                state = state, saved = saved, probes = probes, onConnect = onConnect,
+                state = state, saved = displaySaved, probes = probes, onConnect = onConnect,
                 onForget = { forgettingId = it.id }, onPair = onPair, onSsh = onSsh, onDisconnect = onDisconnect, onBack = onBack,
                 onAllowLocalHttp = onAllowLocalHttp, expandedRoutes = expandedRoutes,
-                onRename = requestRename, hostResources = effectiveResources)
+                onRename = requestRename, hostResources = effectiveResources, pinnedIds = pinnedIds, onTogglePin = onTogglePin)
             else -> MachinesColumn(
-                state = state, saved = saved, probes = probes, onConnect = onConnect,
+                state = state, saved = displaySaved, probes = probes, onConnect = onConnect,
                 onForget = { forgettingId = it.id }, onPair = onPair, onSsh = onSsh, onDisconnect = onDisconnect, onBack = onBack,
                 onAllowLocalHttp = onAllowLocalHttp, expandedRoutes = expandedRoutes,
-                onRename = requestRename, hostResources = effectiveResources)
+                onRename = requestRename, hostResources = effectiveResources, pinnedIds = pinnedIds, onTogglePin = onTogglePin)
         }
     }
     forgetting?.let { environment ->
@@ -241,6 +260,7 @@ private fun MachinesColumn(
     onConnect: (SavedEnvironment) -> Unit, onForget: (SavedEnvironment) -> Unit, onPair: () -> Unit, onSsh: () -> Unit, onDisconnect: () -> Unit,
     onBack: (() -> Unit)?, onAllowLocalHttp: (SavedEnvironment, Boolean) -> Unit, expandedRoutes: Set<String>,
     onRename: ((SavedEnvironment) -> Unit)? = null, hostResources: HostResourcesSnapshot? = null,
+    pinnedIds: Set<String> = emptySet(), onTogglePin: ((SavedEnvironment) -> Unit)? = null,
 ) {
     val c = Tf.colors
     Column(Modifier.fillMaxSize()) {
@@ -265,7 +285,9 @@ private fun MachinesColumn(
                         onForget = { onForget(environment) }, onDisconnect = onDisconnect, modifier = Modifier.padding(bottom = 10.dp),
                         onAllowLocalHttp = { onAllowLocalHttp(environment, it) }, routesExpanded = environment.id in expandedRoutes,
                         onRename = onRename?.let { { it(environment) } },
-                        hostResources = if (current) hostResources else null)
+                        hostResources = if (current) hostResources else null,
+                        pinned = environment.id in pinnedIds,
+                        onTogglePin = onTogglePin?.let { { it(environment) } })
                 }
             }
             item {
@@ -286,6 +308,7 @@ private fun MachinesWideColumn(
     onConnect: (SavedEnvironment) -> Unit, onForget: (SavedEnvironment) -> Unit, onPair: () -> Unit, onSsh: () -> Unit, onDisconnect: () -> Unit,
     onBack: (() -> Unit)?, onAllowLocalHttp: (SavedEnvironment, Boolean) -> Unit, expandedRoutes: Set<String>,
     onRename: ((SavedEnvironment) -> Unit)? = null, hostResources: HostResourcesSnapshot? = null,
+    pinnedIds: Set<String> = emptySet(), onTogglePin: ((SavedEnvironment) -> Unit)? = null,
 ) {
     val c = Tf.colors
     val brandTop = if (state.environment == null && onBack == null) 24.dp else 0.dp
@@ -311,6 +334,8 @@ private fun MachinesWideColumn(
                     onAllowLocalHttp = { onAllowLocalHttp(environment, it) }, routesExpanded = environment.id in expandedRoutes, roomy = true, fillHeight = fillHeight,
                     onRename = onRename?.let { { it(environment) } },
                     hostResources = if (current) hostResources else null,
+                    pinned = environment.id in pinnedIds,
+                    onTogglePin = onTogglePin?.let { { it(environment) } },
                 )
             }
             if (saved.size == 1) {
@@ -407,6 +432,7 @@ private fun MachinesListDetail(
     onConnect: (SavedEnvironment) -> Unit, onForget: (SavedEnvironment) -> Unit, onPair: () -> Unit, onSsh: () -> Unit, onDisconnect: () -> Unit,
     onBack: (() -> Unit)?, onAllowLocalHttp: (SavedEnvironment, Boolean) -> Unit, onOpenUsage: (() -> Unit)?,
     onRename: ((SavedEnvironment) -> Unit)? = null, hostResources: HostResourcesSnapshot? = null,
+    pinnedIds: Set<String> = emptySet(), onTogglePin: ((SavedEnvironment) -> Unit)? = null,
 ) {
     val c = Tf.colors
     val selected = selectedMachine(saved, chosenId, state.environment?.id)
@@ -425,7 +451,8 @@ private fun MachinesListDetail(
                 item { Text(tr("SAVED", "已保存"), style = TrefoilType.section, color = c.muted, modifier = Modifier.padding(start = 4.dp, top = 20.dp, bottom = 10.dp)) }
                 items(saved, key = { it.id }) { environment ->
                     MachineListCard(environment, selected?.id == environment.id, state, machineStatus(environment, state, probes),
-                        onSelect = { onChoose(environment.id) }, modifier = Modifier.padding(bottom = 10.dp))
+                        onSelect = { onChoose(environment.id) }, modifier = Modifier.padding(bottom = 10.dp),
+                        pinned = environment.id in pinnedIds)
                 }
                 item {
                     Text(tr("ADD", "添加"), style = TrefoilType.section, color = c.muted, modifier = Modifier.padding(start = 4.dp, top = 18.dp, bottom = 10.dp))
@@ -440,7 +467,9 @@ private fun MachinesListDetail(
                     onForget = { onForget(selected) }, onAllowLocalHttp = { onAllowLocalHttp(selected, it) }, onOpenUsage = onOpenUsage,
                     modifier = Modifier.fillMaxSize(),
                     onRename = onRename?.let { { it(selected) } },
-                    hostResources = if (state.environment?.id == selected.id) hostResources else null)
+                    hostResources = if (state.environment?.id == selected.id) hostResources else null,
+                    pinned = selected.id in pinnedIds,
+                    onTogglePin = onTogglePin?.let { { it(selected) } })
             }
         },
     )
@@ -449,7 +478,7 @@ private fun MachinesListDetail(
 /** A saved machine in the wide list: tap selects it for the inspector (no menu, no routes; the inspector owns both). */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun MachineListCard(environment: SavedEnvironment, selected: Boolean, state: ClientState, status: MachineStatus, onSelect: () -> Unit, modifier: Modifier = Modifier) {
+private fun MachineListCard(environment: SavedEnvironment, selected: Boolean, state: ClientState, status: MachineStatus, onSelect: () -> Unit, modifier: Modifier = Modifier, pinned: Boolean = false) {
     val c = Tf.colors
     val shape = RoundedCornerShape(20.dp)
     val current = state.environment?.id == environment.id
@@ -469,7 +498,17 @@ private fun MachineListCard(environment: SavedEnvironment, selected: Boolean, st
     ) {
         MachineAvatar(environment, status, size = 48.dp)
         Column(Modifier.weight(1f)) {
-            Text(environment.name, style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(environment.name, Modifier.weight(1f, fill = false), style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (pinned) {
+                    Icon(
+                        Icons.Filled.PushPin,
+                        contentDescription = tr("Pinned", "已置顶"),
+                        modifier = Modifier.size(14.dp).testTag("machine-pin-badge-${environment.id}"),
+                        tint = c.accent,
+                    )
+                }
+            }
             Text(machineSubtitle(environment), style = TrefoilType.mono, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
             if (!live && status != MachineStatus.Unknown && status != MachineStatus.Offline) {
                 Text(if (status.inProgress) "${status.label}…" else status.label, style = TrefoilType.meta,
@@ -524,6 +563,7 @@ private fun MachineInspector(
     environment: SavedEnvironment, state: ClientState, status: MachineStatus, onConnect: () -> Unit, onDisconnect: () -> Unit, onForget: () -> Unit,
     onAllowLocalHttp: (Boolean) -> Unit, onOpenUsage: (() -> Unit)?, modifier: Modifier = Modifier,
     onRename: (() -> Unit)? = null, hostResources: HostResourcesSnapshot? = null,
+    pinned: Boolean = false, onTogglePin: (() -> Unit)? = null,
 ) {
     val c = Tf.colors
     val current = state.environment?.id == environment.id
@@ -540,7 +580,17 @@ private fun MachineInspector(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 MachineAvatar(environment, status, size = 56.dp, cutoutColor = c.bg)
                 Column(Modifier.weight(1f)) {
-                    Text(environment.name, Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall, color = c.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(environment.name, Modifier.weight(1f, fill = false).semantics { heading() }, style = MaterialTheme.typography.headlineSmall, color = c.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        if (pinned) {
+                            Icon(
+                                Icons.Filled.PushPin,
+                                contentDescription = tr("Pinned", "已置顶"),
+                                modifier = Modifier.size(18.dp).testTag("machine-inspector-pin-badge"),
+                                tint = c.accent,
+                            )
+                        }
+                    }
                     Text(machineSubtitle(environment), style = TrefoilType.mono, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
                     if (status != MachineStatus.Unknown || activeRoute != null) Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (status != MachineStatus.Unknown) Text(if (status.inProgress) "${status.label}…" else status.label, style = TrefoilType.meta,
@@ -559,6 +609,19 @@ private fun MachineInspector(
                     }
                 } else {
                     Button(onClick = onConnect, enabled = !state.busy, colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)) { Text(tr("Connect", "连接")) }
+                }
+                if (onTogglePin != null) {
+                    OutlinedButton(
+                        onClick = onTogglePin,
+                        enabled = !state.busy,
+                        border = BorderStroke(1.dp, c.line),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = if (pinned) c.accent else c.text),
+                        modifier = Modifier.testTag("machine-inspector-pin-button"),
+                    ) {
+                        Icon(if (pinned) Icons.Filled.PushPin else Icons.Outlined.PushPin, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (pinned) tr("Unpin", "取消置顶") else tr("Pin to top", "置顶设备"))
+                    }
                 }
                 if (onRename != null) {
                     OutlinedButton(onClick = onRename, enabled = !state.busy, border = BorderStroke(1.dp, c.line), colors = ButtonDefaults.outlinedButtonColors(contentColor = c.text)) {
@@ -632,6 +695,8 @@ private fun MachineCard(
     fillHeight: Boolean = false,
     onRename: (() -> Unit)? = null,
     hostResources: HostResourcesSnapshot? = null,
+    pinned: Boolean = false,
+    onTogglePin: (() -> Unit)? = null,
 ) {
     val c = Tf.colors
     var menu by remember { mutableStateOf(false) }
@@ -665,7 +730,17 @@ private fun MachineCard(
             }
         }
         Column(Modifier.weight(1f)) {
-            Text(environment.name, style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(environment.name, Modifier.weight(1f, fill = false), style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (pinned) {
+                    Icon(
+                        Icons.Filled.PushPin,
+                        contentDescription = tr("Pinned", "已置顶"),
+                        modifier = Modifier.size(14.dp).testTag("machine-pin-badge-${environment.id}"),
+                        tint = c.accent,
+                    )
+                }
+            }
             Text(machineSubtitle(environment), style = TrefoilType.mono, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
             if (activeRoute != null) RouteBadge(activeRoute.kind, Modifier.padding(top = 6.dp))
             if (!live && status != MachineStatus.Unknown && status != MachineStatus.Offline) {
@@ -687,7 +762,7 @@ private fun MachineCard(
         Box {
             TfIconButton(TfIcons.More, tr("Options for ${environment.name}", "${environment.name} 的选项"), { menu = true }, Modifier.size(if (roomy) 48.dp else 40.dp), iconSize = 20.dp, tint = c.muted)
             DropdownMenu(menu, { menu = false }, containerColor = c.sheet, shape = RoundedCornerShape(16.dp)) {
-                MachineMenuItems(current, state, onDisconnect, onForget, close = { menu = false }, onRename = onRename)
+                MachineMenuItems(current, state, onDisconnect, onForget, close = { menu = false }, onRename = onRename, pinned = pinned, onTogglePin = onTogglePin)
             }
         }
     }
@@ -712,11 +787,25 @@ internal fun ColumnScope.MachineMenuItems(
     current: Boolean, state: ClientState,
     onDisconnect: () -> Unit, onForget: () -> Unit, close: () -> Unit,
     onRename: (() -> Unit)? = null,
+    pinned: Boolean = false,
+    onTogglePin: (() -> Unit)? = null,
 ) {
     val c = Tf.colors
     if (current) DropdownMenuItem(
         text = { Text(tr("Disconnect", "断开")) }, leadingIcon = { Icon(TfIcons.Disconnect, null, Modifier.size(20.dp)) },
         onClick = { close(); onDisconnect() })
+    if (onTogglePin != null) DropdownMenuItem(
+        text = { Text(if (pinned) tr("Unpin", "取消置顶") else tr("Pin to top", "置顶设备")) },
+        enabled = !state.busy,
+        leadingIcon = {
+            Icon(
+                if (pinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
+                null,
+                Modifier.size(20.dp),
+                tint = if (pinned) c.accent else LocalContentColor.current,
+            )
+        },
+        onClick = { close(); onTogglePin() })
     if (onRename != null) DropdownMenuItem(
         text = { Text(tr("Rename", "重命名")) }, enabled = !state.busy, leadingIcon = { Icon(TfIcons.Edit, null, Modifier.size(20.dp)) },
         onClick = { close(); onRename() })

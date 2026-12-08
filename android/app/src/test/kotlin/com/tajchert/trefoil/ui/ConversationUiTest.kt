@@ -7,8 +7,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.width
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import com.tajchert.trefoil.ui.settings.AppLanguageMode
 import androidx.compose.ui.test.*
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.getOrNull
@@ -196,6 +198,79 @@ class ConversationUiTest {
         compose.onNodeWithText("Allow").assertIsNotEnabled()
         compose.onNodeWithText("Deny").assertIsNotEnabled()
         compose.onNode(hasSetTextAction()).assertTextEquals("Draft")
+    }
+
+    @Test fun pendingQuestionsAreAnsweredFromTheComposerAndTheDraftComesBack() {
+        val prevLang = appLanguageOverride
+        appLanguageOverride = AppLanguageMode.English
+        try {
+            val request = RuntimeRequest("ask", "Before I tag", questions = listOf(Question("name", "Release name?"), Question("branch", "Which branch?", options = listOf("main", "dev"))))
+            val requests = mutableStateOf(listOf(request))
+            val sent = mutableListOf<String>()
+            val answers = mutableListOf<Triple<String, Map<String, List<String>>, Map<String, String>>>()
+            compose.setContent {
+                CompositionLocalProvider(LocalPendingAnswerUi provides PendingAnswerUi(onAnswer = { id, chosen, typed -> answers += Triple(id, chosen, typed) })) {
+                    MaterialTheme {
+                        Conversation(ClientState(selectedThreadId = "fixture", canWrite = true, connection = ConnectionStatus.Connected, requests = requests.value),
+                            { sent += it }, {}, { _, _, _ -> })
+                    }
+                }
+            }
+            compose.onNodeWithContentDescription("Next").assertIsNotEnabled()
+            compose.onNodeWithText("Type your answer").performTextInput(" Trefoil 1.0 ")
+            compose.onNodeWithContentDescription("Next").assertIsEnabled().performClick()
+            compose.onNodeWithText("Your answer: Trefoil 1.0").assertExists()
+            compose.onNodeWithContentDescription("Answer").assertIsNotEnabled()
+            compose.onNodeWithText("dev").performClick()
+            compose.onNodeWithContentDescription("Answer").assertIsEnabled().performClick()
+            assertEquals(listOf(Triple("ask", mapOf("branch" to listOf("dev")), mapOf("name" to "Trefoil 1.0"))), answers)
+            assertTrue(sent.isEmpty())
+            // Held: a second tap sends nothing more.
+            compose.onNodeWithContentDescription("Answer").assertIsNotEnabled()
+            requests.value = emptyList()
+            compose.onNodeWithText("Reply…").assertExists()
+            compose.onNodeWithContentDescription("Send message").assertExists()
+        } finally {
+            appLanguageOverride = prevLang
+        }
+    }
+
+    @Test fun quickRepliesSendOnceThroughTheAnswerPathAndLeaveOtherApprovalsAlone() {
+        val prevLang = appLanguageOverride
+        appLanguageOverride = AppLanguageMode.English
+        try {
+            val choice = RuntimeRequest("pick", "Which suite?", questions = listOf(Question("q", "Pick one", options = listOf("Unit", "All"))))
+            val approval = RuntimeRequest("approval", "Run fixture command")
+            val pending = mutableStateOf(emptySet<String>())
+            val answers = mutableListOf<Pair<String, Map<String, List<String>>>>()
+            val responds = mutableListOf<String>()
+            compose.setContent {
+                CompositionLocalProvider(LocalPendingAnswerUi provides PendingAnswerUi(
+                    onAnswer = { id, chosen, _ -> answers += id to chosen },
+                    pendingIds = pending.value,
+                )) {
+                    MaterialTheme {
+                        Conversation(ClientState(selectedThreadId = "fixture", canWrite = true, connection = ConnectionStatus.Connected, requests = listOf(choice, approval)),
+                            {}, {}, { id, _, _ -> responds += id })
+                    }
+                }
+            }
+            compose.onNodeWithText("Unit").performClick()
+            compose.onNodeWithText("All").performClick()
+            assertEquals(listOf("pick" to mapOf("q" to listOf("Unit"))), answers)
+            assertTrue(responds.isEmpty())
+            // The view model takes the hold over; the unrelated approval stays usable.
+            pending.value = setOf("pick")
+            compose.onNodeWithText("All").assertIsNotEnabled()
+            compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Allow"))
+            compose.onNodeWithText("Allow").assertIsEnabled()
+            // A failure frees it at once.
+            pending.value = emptySet()
+            compose.onNodeWithText("All").assertIsEnabled().performClick()
+            assertEquals("All", answers.last().second["q"]?.single())
+        } finally {
+            appLanguageOverride = prevLang
+        }
     }
 
     @Test fun completedResponseDisclosureKeepsFinalAnswerAndRevealsIntermediateWork() {

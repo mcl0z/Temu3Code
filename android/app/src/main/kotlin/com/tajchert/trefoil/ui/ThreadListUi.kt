@@ -24,6 +24,7 @@ import com.tajchert.trefoil.ui.adaptive.ThreadListChrome
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.core.session.ComposerDraft
 import com.tajchert.trefoil.core.session.ComposerDraftKey
+import com.tajchert.trefoil.core.session.canSnoozeThread
 import com.tajchert.trefoil.core.session.hasContent
 import com.tajchert.trefoil.core.session.isIndefiniteSnooze
 import java.time.Instant
@@ -290,6 +291,59 @@ internal fun threadListShowsEmpty(state: ClientState): Boolean = state.hasShellR
 /** Rows on screen came from a snapshot, also when a client does not report [ClientState.shellLoaded]. */
 private fun ClientState.hasShellRows() = shellLoaded || threads.isNotEmpty()
 
+/** Pure state for multi-selecting visible main threads in [ThreadList]. */
+internal data class BulkSelectionState(
+    val active: Boolean = false,
+    val selectedIds: Set<String> = emptySet(),
+)
+
+internal fun BulkSelectionState.enter(): BulkSelectionState = copy(active = true)
+
+internal fun BulkSelectionState.exit(): BulkSelectionState = BulkSelectionState(active = false, selectedIds = emptySet())
+
+internal fun BulkSelectionState.toggle(threadId: String, selectableIds: Set<String>): BulkSelectionState {
+    if (!active || threadId !in selectableIds) return this
+    val next = if (threadId in selectedIds) selectedIds - threadId else selectedIds + threadId
+    return copy(selectedIds = next)
+}
+
+internal fun BulkSelectionState.toggleSelectAll(selectableIds: Collection<String>): BulkSelectionState {
+    if (!active) return this
+    val eligible = selectableIds.toSet()
+    val allSelected = eligible.isNotEmpty() && eligible.all { it in selectedIds }
+    return copy(selectedIds = if (allSelected) emptySet() else eligible)
+}
+
+internal fun BulkSelectionState.reconcile(
+    selectableIds: Set<String>,
+    canBulkSelect: Boolean,
+): BulkSelectionState {
+    if (!active) return if (selectedIds.isEmpty()) this else exit()
+    if (!canBulkSelect) return exit()
+    val retained = selectedIds.filterTo(LinkedHashSet()) { it in selectableIds }
+    return if (retained == selectedIds) this else copy(selectedIds = retained)
+}
+
+/**
+ * Visible main threads eligible for bulk selection: excludes subagents, side chats, deleted, and archived threads.
+ */
+internal fun bulkSelectableThreadIds(threads: List<ThreadSummary>): List<String> =
+    threads.asSequence()
+        .filter {
+            it.deletedAt == null &&
+                !it.archived &&
+                it.archivedAt == null &&
+                it.relationshipToParent != "subagent" &&
+                !it.sideChat
+        }
+        .map { it.id }
+        .distinct()
+        .toList()
+
+/** Pin all if any selected thread is unpinned; unpin all only when every selected thread is already pinned. */
+internal fun bulkPinAction(selected: List<ThreadSummary>): ThreadAction =
+    if (selected.isNotEmpty() && selected.all { it.pinnedAt != null }) ThreadAction.Unpin else ThreadAction.Pin
+
 /**
  * Threads list: header (machine pill or machine title on the rail layout), inline search, filter chips,
  * grouped rows and the New action. [selectedId] highlights a row only where the detail pane is visible.
@@ -362,14 +416,58 @@ internal fun ThreadList(
         if (filter == ThreadFilter.All) threadDraftRows(newThreadDrafts, state.environment?.id, projects, projectId, query) else emptyList()
     }
     val counts = remember(shelves) { threadFilterCounts(shelves) }
+    val visibleThreads = remember(sections, expanded, query, filter) {
+        sections.flatMap { section ->
+            val open = query.isNotBlank() || filter != ThreadFilter.All || section.title in expanded
+            if (open) section.threads else emptyList()
+        }
+    }
+    val visibleSelectableIds = remember(visibleThreads) { bulkSelectableThreadIds(visibleThreads) }
+    val selectableIdSet = remember(visibleSelectableIds) { visibleSelectableIds.toSet() }
+    val canBulkSelect = state.connection == ConnectionStatus.Connected &&
+        state.canWriteThreads &&
+        state.environment != null &&
+        visibleSelectableIds.isNotEmpty()
+    var bulkSelection by remember(state.environment?.id) { mutableStateOf(BulkSelectionState()) }
+    LaunchedEffect(selectableIdSet, canBulkSelect) {
+        val reconciled = bulkSelection.reconcile(selectableIdSet, canBulkSelect)
+        if (reconciled != bulkSelection) bulkSelection = reconciled
+    }
+    val selectedThreads = remember(visibleThreads, bulkSelection.selectedIds) {
+        if (bulkSelection.selectedIds.isEmpty()) emptyList()
+        else visibleThreads.filter { it.id in bulkSelection.selectedIds }
+    }
+    val allSelected = visibleSelectableIds.isNotEmpty() && visibleSelectableIds.all { it in bulkSelection.selectedIds }
+    fun executeBulkAction(targets: List<ThreadSummary>, action: ThreadAction, value: String? = null) {
+        val envId = state.environment?.id ?: return
+        if (targets.isEmpty()) return
+        targets.forEach { thread -> onAction(ThreadTarget(envId, thread.id), action, value) }
+        bulkSelection = bulkSelection.exit()
+    }
     // Creating a thread depends on the shell; users can choose any working directory even before any project exists.
     val canCreate = state.canLaunchThreads && state.models.isNotEmpty()
     val c = Tf.colors
     // A rail beside the list already has the New action, so the list shows neither a FAB nor a button.
     val railBeside = chrome.railPresent
     Column(Modifier.fillMaxSize().background(c.bg)) {
-        ThreadListHeader(state, shell, onSearch = { if (searching || query.isNotEmpty()) { searching = false; query = "" } else searching = true },
-            chrome = chrome, compactHeight = LocalCompactHeight.current)
+        if (bulkSelection.active) {
+            ThreadBulkSelectionHeader(
+                selectedCount = selectedThreads.size,
+                allSelected = allSelected,
+                onClose = { bulkSelection = bulkSelection.exit() },
+                onToggleSelectAll = { bulkSelection = bulkSelection.toggleSelectAll(visibleSelectableIds) },
+                compactHeight = LocalCompactHeight.current,
+            )
+        } else {
+            ThreadListHeader(
+                state,
+                shell,
+                onSearch = { if (searching || query.isNotEmpty()) { searching = false; query = "" } else searching = true },
+                chrome = chrome,
+                compactHeight = LocalCompactHeight.current,
+                onStartSelection = if (canBulkSelect) ({ bulkSelection = bulkSelection.enter() }) else null,
+            )
+        }
         banner()
         if (searching || query.isNotEmpty()) Box(Modifier.focusRequester(searchFocus).focusGroup()) { ThreadSearchField(query, { query = it }) { query = ""; searching = false } }
         ThreadFilterChips(filter, counts, state.projects, projects[projectId], { filter = it }, { projectId = it },
@@ -378,7 +476,12 @@ internal fun ThreadList(
         if ((state.busy || loading) && state.threads.isEmpty() || threadListUpdating(state)) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp).height(2.dp), color = c.accent, trackColor = c.s2)
         PullToRefreshBox(isRefreshing, onRefresh, Modifier.weight(1f).fillMaxWidth()) {
             val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottomInset + if (railBeside) 24.dp else 96.dp)) {
+            val listBottomPadding = if (bulkSelection.active) {
+                if (selectedThreads.isNotEmpty()) 16.dp else bottomInset + 16.dp
+            } else {
+                bottomInset + if (railBeside) 24.dp else 96.dp
+            }
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = listBottomPadding)) {
                 if (sections.isEmpty() && draftRows.isEmpty()) {
                     if (loading) item(key = "loading") { ThreadListLoading() }
                     else if (threadListShowsEmpty(state)) item(key = "empty") {
@@ -402,16 +505,45 @@ internal fun ThreadList(
                         else ShelfLabel(section.title, section.threads.size, open, dot = if (section.title == "Needs you") c.amber else null, toggle = toggle)
                     }
                     if (open) items(section.threads, key = { "thread:${section.title}:${it.id}" }, contentType = { "thread" }) { thread ->
-                        ThreadRowItem(state, thread, projects[thread.projectId], selected = thread.id == selectedId, onAction = onAction,
+                        val rowSelectable = thread.id in selectableIdSet
+                        ThreadRowItem(
+                            state = state,
+                            thread = thread,
+                            project = projects[thread.projectId],
+                            selected = thread.id == selectedId,
+                            onAction = onAction,
                             replyDraft = composerDrafts.drafts[ComposerDraftKey.Reply(state.environment?.id.orEmpty(), thread.id)]?.takeIf { it.hasContent() },
-                            tabletChrome = chrome != ThreadListChrome()) { select(thread.id) }
+                            tabletChrome = chrome != ThreadListChrome(),
+                            selectionMode = bulkSelection.active,
+                            checked = thread.id in bulkSelection.selectedIds,
+                            selectable = rowSelectable,
+                        ) {
+                            if (bulkSelection.active) bulkSelection = bulkSelection.toggle(thread.id, selectableIdSet)
+                            else select(thread.id)
+                        }
                     }
                 }
             }
-            // The FAB sits at the end; the pill leaves room for it and for the system bars.
-            HostPressureHostItem(state, select, Modifier.align(Alignment.BottomStart).navigationBarsPadding()
-                .padding(start = 16.dp, end = if (railBeside) 16.dp else 88.dp, bottom = 16.dp).avoidSnackbar())
-            if (!railBeside) NewThreadFab(canCreate, create, Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 16.dp, bottom = 16.dp).avoidSnackbar())
+            if (!bulkSelection.active) {
+                // The FAB sits at the end; the pill leaves room for it and for the system bars.
+                HostPressureHostItem(state, select, Modifier.align(Alignment.BottomStart).navigationBarsPadding()
+                    .padding(start = 16.dp, end = if (railBeside) 16.dp else 88.dp, bottom = 16.dp).avoidSnackbar())
+                if (!railBeside) NewThreadFab(canCreate, create, Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 16.dp, bottom = 16.dp).avoidSnackbar())
+            }
+        }
+        if (bulkSelection.active && selectedThreads.isNotEmpty()) {
+            val pinAction = remember(selectedThreads) { bulkPinAction(selectedThreads) }
+            val snoozeableThreads = remember(selectedThreads) { selectedThreads.filter(::canSnoozeThread) }
+            ThreadBulkActionBar(
+                pinAction = pinAction,
+                actionsConfigured = state.threadActionsConfigured,
+                canSnooze = snoozeableThreads.isNotEmpty(),
+                busy = state.busy,
+                onPinToggle = { executeBulkAction(selectedThreads, pinAction) },
+                onSnooze = { preset -> executeBulkAction(snoozeableThreads, ThreadAction.Snooze, snoozePresetUntil(preset)) },
+                onSettle = { executeBulkAction(selectedThreads, ThreadAction.Settle) },
+                onArchive = { executeBulkAction(selectedThreads, ThreadAction.Archive) },
+            )
         }
     }
 }
@@ -482,6 +614,9 @@ private fun ThreadRowItem(
     onAction: (ThreadTarget, ThreadAction, String?) -> Unit,
     replyDraft: ComposerDraft?,
     tabletChrome: Boolean,
+    selectionMode: Boolean = false,
+    checked: Boolean = false,
+    selectable: Boolean = true,
     select: () -> Unit,
 ) {
     val fixedClock = LocalFixedClock.current
@@ -521,6 +656,9 @@ private fun ThreadRowItem(
         onAction = onAction,
         replyDraft = replyDraft,
         tabletChrome = tabletChrome,
+        selectionMode = selectionMode,
+        checked = checked,
+        selectable = selectable,
         select = select,
     )
 }

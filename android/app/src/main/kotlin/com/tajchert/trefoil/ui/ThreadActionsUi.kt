@@ -37,6 +37,19 @@ internal fun selectedThreadActionsVisible(wide: Boolean, showThread: Boolean, dr
 /** Settling the open thread from its header returns a single-pane layout to the thread list; two panes already show it. */
 internal fun settleLeavesConversation(action: ThreadAction, twoPane: Boolean): Boolean = action == ThreadAction.Settle && !twoPane
 
+/** Reusable snooze duration presets shared by single-thread and bulk actions. */
+internal enum class SnoozePreset { OneHour, TomorrowMorning, OneWeek, Indefinite }
+
+internal fun snoozePresetUntil(
+    preset: SnoozePreset,
+    now: ZonedDateTime = ZonedDateTime.now(),
+): String = when (preset) {
+    SnoozePreset.OneHour -> now.plusHours(1).toInstant().toString()
+    SnoozePreset.TomorrowMorning -> now.toLocalDate().plusDays(1).atTime(9, 0).atZone(now.zone).toInstant().toString()
+    SnoozePreset.OneWeek -> now.plusWeeks(1).toInstant().toString()
+    SnoozePreset.Indefinite -> INDEFINITE_SNOOZE_UNTIL
+}
+
 /** Overflow button for a thread (conversation header). List rows open [ThreadActionsDropdown] on long-press instead. */
 @Composable
 internal fun ThreadActionsMenu(
@@ -234,14 +247,15 @@ internal fun ThreadActionsDropdown(
             dismissButton = { TextButton(onClick = { rename = false }) { Text(tr("Cancel", "取消")) } })
         if (snooze) AlertDialog(onDismissRequest = { snooze = false }, title = { Text(tr("Snooze thread", "延后对话")) }, text = {
             Column {
+                val now = ZonedDateTime.now()
                 listOf(
-                    tr("For one hour", "1 小时后") to ZonedDateTime.now().plusHours(1),
-                    tr("Tomorrow at 9 AM", "明天上午 9 点") to LocalDate.now().plusDays(1).atTime(9, 0).atZone(ZoneId.systemDefault()),
-                    tr("In one week", "1 周后") to ZonedDateTime.now().plusWeeks(1),
-                ).forEach { (label, time) ->
-                    TextButton(enabled = configured, onClick = { snooze = false; act(ThreadAction.Snooze, time.toInstant().toString()) }) { Text(label) }
+                    tr("For one hour", "1 小时后") to SnoozePreset.OneHour,
+                    tr("Tomorrow at 9 AM", "明天上午 9 点") to SnoozePreset.TomorrowMorning,
+                    tr("In one week", "1 周后") to SnoozePreset.OneWeek,
+                    tr("Indefinitely", "无限期") to SnoozePreset.Indefinite,
+                ).forEach { (label, preset) ->
+                    TextButton(enabled = configured, onClick = { snooze = false; act(ThreadAction.Snooze, snoozePresetUntil(preset, now)) }) { Text(label) }
                 }
-                TextButton(enabled = configured, onClick = { snooze = false; act(ThreadAction.Snooze, INDEFINITE_SNOOZE_UNTIL) }) { Text(tr("Indefinitely", "无限期")) }
                 TextButton(enabled = configured, onClick = {
                     snooze = false
                     customSnooze = true

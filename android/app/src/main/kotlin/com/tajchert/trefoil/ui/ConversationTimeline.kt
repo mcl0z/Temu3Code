@@ -20,8 +20,14 @@ internal sealed interface ConversationEntry {
      * ([workingHeaderKey]), so a settling turn swaps rows in place instead of jumping. Later parts of a run that a visible
      * entry split apart carry their first entry's key.
      */
-    data class Work(val runId: String, val entries: List<ConversationEntry>, val label: String, val part: Int = 0) : ConversationEntry {
-        override val key = if (part == 0) "run:$runId" else "run:$runId:${entries.first().key}"
+    data class Work(
+        val runId: String,
+        val entries: List<ConversationEntry>,
+        val label: String,
+        val part: Int = 0,
+        val keyOverride: String? = null,
+    ) : ConversationEntry {
+        override val key = keyOverride ?: if (part == 0) "run:$runId" else "run:$runId:${entries.first().key}"
     }
     data class Activities(val activities: List<ToolActivity>) : ConversationEntry {
         override val key = "activity:${activities.first().id}"
@@ -128,10 +134,12 @@ private val ConversationEntry.runId: String? get() = when (this) {
 
 private val interruptKinds = setOf("run_interrupt_request", "run_interrupt_result")
 private val failedToolStatuses = setOf("error", "failed", "failure", "declined")
+private val failedTurnStatuses = setOf("failed", "interrupted", "cancelled", "canceled")
 
 /**
- * Fold settled successful responses only (T3 `deriveTurnFolds`); unknown, failed or interrupted runs remain inspectable.
- * Individual tool failures (non-zero exit, failed preview) do not block folding.
+ * Fold settled successful responses (T3 `deriveTurnFolds`), and for settled failed/interrupted/cancelled runs
+ * collapse only contiguous completed non-failing tool calls while keeping failures, errors, standalone items,
+ * active subagents, and all assistant messages visible.
  */
 internal fun foldConversationTimeline(
     entries: List<ConversationEntry>,
@@ -141,9 +149,10 @@ internal fun foldConversationTimeline(
 ): List<ConversationEntry> {
     val activeSubagentIds = subagents.asSequence().filter { it.isActive }.map { it.id }.toSet()
     val runById = runs.associateBy { it.id }
+    val entriesByRun = entries.filter { it.runId != null }.groupBy { it.runId!! }
     val finalByRun = entries.filterIsInstance<ConversationEntry.Message>()
         .filter { it.message.role == "assistant" && it.message.runId != null }.associateBy { it.message.runId }
-    val foldable = entries.filter { it.runId != null }.groupBy { it.runId!! }.filter { (runId, runEntries) ->
+    val foldable = entriesByRun.filter { (runId, runEntries) ->
         val run = runById[runId]
         val work = runEntries.filterIsInstance<ConversationEntry.Activities>().flatMap { it.activities }
         val final = finalByRun[runId]
@@ -156,8 +165,26 @@ internal fun foldConversationTimeline(
              else work.isNotEmpty() && work.all { it.status in successStatuses || it.status in failedToolStatuses } &&
                 work.none { it.kind == "error" && it.parentItemId == null })
     }.keys
+    val failedFoldable = entriesByRun.filter { (runId, runEntries) ->
+        val run = runById[runId] ?: return@filter false
+        runId != activeRunId &&
+            runId !in foldable &&
+            run.status in failedTurnStatuses &&
+            run.status !in liveRunStatuses &&
+            runEntries.filterIsInstance<ConversationEntry.Message>().none { it.message.streaming }
+    }.keys
     fun ConversationEntry.Activities.containsActiveSubagent(): Boolean =
         isSubagentGroup && activities.any { it.isRunning || (it.subagentId != null && it.subagentId in activeSubagentIds) }
+    fun ToolActivity.isCompletedToolInFailedRun(): Boolean =
+        status in successStatuses &&
+            !standalone &&
+            !needsAttention &&
+            !isRunning &&
+            kind != "error" &&
+            (exitCode == null || exitCode == 0) &&
+            outputIndicatesFailure != true &&
+            status !in failedToolStatuses &&
+            (kind != "subagent" || subagentId == null || subagentId !in activeSubagentIds)
     fun hidden(entry: ConversationEntry): Boolean = entry.runId in foldable && when (entry) {
         is ConversationEntry.Message -> entry.message.role == "assistant" && entry.message.remoteFiles().isEmpty() && entry.key != finalByRun[entry.runId]?.key
         is ConversationEntry.Activities -> entry.activities.none { it.standalone } && !entry.containsActiveSubagent()
@@ -181,6 +208,17 @@ internal fun foldConversationTimeline(
     }.maxOrNull()
     fun workLabel(start: Instant?, end: Instant?): String =
         if (start != null && end != null) "Worked for ${workDuration(Duration.between(start, end).toMillis().coerceAtLeast(0))}" else "Worked"
+    fun failedWorkLabel(items: List<ConversationEntry>): String {
+        val start = firstStart(items)
+        val end = lastEnd(items)
+        if (start != null && end != null && end > start) return workLabel(start, end)
+        val stepCount = items.filterIsInstance<ConversationEntry.Activities>().sumOf { it.activities.size }
+        return if (stepCount > 0) {
+            l10n(if (stepCount == 1) "1 completed step" else "$stepCount completed steps", "已完成 $stepCount 个步骤")
+        } else {
+            "Worked"
+        }
+    }
     // T3 `deriveTurnFolds` timing. A response starts at a non-steer user message or a notification; the run group created
     // next takes that prompt's time as its start boundary. Group entries are assistant messages and work, never renders.
     fun startsResponse(entry: ConversationEntry) =
@@ -250,6 +288,7 @@ internal fun foldConversationTimeline(
     fun trailing(index: Int, entry: ConversationEntry) = index > (terminalIndex[entry.runId] ?: Int.MAX_VALUE)
     val result = mutableListOf<ConversationEntry>()
     var pending = mutableListOf<ConversationEntry>()
+    var failedPending = mutableListOf<ConversationEntry>()
     val parts = mutableMapOf<String, Int>()
     val trailingByRun = linkedMapOf<String, MutableList<ConversationEntry>>()
     fun flush() {
@@ -260,8 +299,55 @@ internal fun foldConversationTimeline(
         result += ConversationEntry.Work(runId, pending.toList(), label(runId), part)
         pending = mutableListOf()
     }
+    fun flushFailed() {
+        if (failedPending.isEmpty()) return
+        val items = failedPending.toList()
+        val runId = items.first().runId!!
+        val firstKey = items.first().key
+        result += ConversationEntry.Work(
+            runId = runId,
+            entries = items,
+            label = failedWorkLabel(items),
+            keyOverride = "run-failed-work:$runId:$firstKey",
+        )
+        failedPending = mutableListOf()
+    }
+    fun appendFailedRunActivities(entry: ConversationEntry.Activities) {
+        val runId = entry.runId ?: return
+        if (entry.containsActiveSubagent()) {
+            flushFailed()
+            result += entry
+            return
+        }
+        val completedChunk = mutableListOf<ToolActivity>()
+        val visibleChunk = mutableListOf<ToolActivity>()
+        fun emitCompleted() {
+            if (completedChunk.isEmpty()) return
+            if (failedPending.isNotEmpty() && failedPending.first().runId != runId) flushFailed()
+            failedPending += ConversationEntry.Activities(completedChunk.toList())
+            completedChunk.clear()
+        }
+        fun emitVisible() {
+            if (visibleChunk.isEmpty()) return
+            flushFailed()
+            result += ConversationEntry.Activities(visibleChunk.toList())
+            visibleChunk.clear()
+        }
+        for (activity in entry.activities) {
+            if (activity.isCompletedToolInFailedRun()) {
+                emitVisible()
+                completedChunk += activity
+            } else {
+                emitCompleted()
+                visibleChunk += activity
+            }
+        }
+        emitCompleted()
+        emitVisible()
+    }
     for ((index, entry) in entries.withIndex()) {
         if (hidden(entry)) {
+            flushFailed()
             if (trailing(index, entry)) {
                 flush()
                 val (failed, settled) = (entry as? ConversationEntry.Activities)?.activities.orEmpty().partition { it.displayFailure }
@@ -272,12 +358,17 @@ internal fun foldConversationTimeline(
             }
             if (pending.isNotEmpty() && pending.first().runId != entry.runId) flush()
             pending += entry
+        } else if (entry is ConversationEntry.Activities && entry.runId in failedFoldable) {
+            flush()
+            appendFailedRunActivities(entry)
         } else {
             flush()
+            flushFailed()
             result += entry
         }
     }
     flush()
+    flushFailed()
     for ((runId, trailingEntries) in trailingByRun) {
         // The last fold of the turn sits right before its reply, so trailing work extends it and split rows stay apart.
         val last = result.indexOfLast { it is ConversationEntry.Work && it.runId == runId }
@@ -292,10 +383,12 @@ internal fun foldConversationTimeline(
         }
     }
     // A run split by a render or standalone entry labels each row from its own entries.
-    val splitRuns = result.filterIsInstance<ConversationEntry.Work>().groupingBy { it.runId }.eachCount().filterValues { it > 1 }.keys
+    val splitRuns = result.filterIsInstance<ConversationEntry.Work>()
+        .filter { it.keyOverride == null }
+        .groupingBy { it.runId }.eachCount().filterValues { it > 1 }.keys
     if (splitRuns.isEmpty()) return result
     return result.map { entry ->
-        if (entry is ConversationEntry.Work && entry.runId in splitRuns) {
+        if (entry is ConversationEntry.Work && entry.keyOverride == null && entry.runId in splitRuns) {
             // lastEnd falls back to a start time, so a row with no real end would read "Worked for 1ms": show no duration instead.
             val start = firstStart(entry.entries)
             val end = lastEnd(entry.entries)

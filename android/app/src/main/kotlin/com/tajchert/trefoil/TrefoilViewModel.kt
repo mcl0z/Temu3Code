@@ -313,6 +313,12 @@ class TrefoilViewModel internal constructor(
     val promptTemplates: StateFlow<List<PromptTemplate>> = _promptTemplates.asStateFlow()
     private val _promptTemplateChipsVisible = MutableStateFlow(prefs.getBoolean(PROMPT_TEMPLATE_CHIPS_VISIBLE_KEY, true))
     val promptTemplateChipsVisible: StateFlow<Boolean> = _promptTemplateChipsVisible.asStateFlow()
+    private val _pinnedEnvironmentIds = MutableStateFlow(loadPinnedEnvironmentIds())
+    val pinnedEnvironmentIds: StateFlow<Set<String>> = _pinnedEnvironmentIds.asStateFlow()
+    private val answerSubmissions = AnswerSubmissions().also { guard ->
+        viewModelScope.launch { client.state.collect { st -> guard.reconcile(st.selectedThreadId, st.requests.mapTo(HashSet()) { it.id }) } }
+    }
+    internal val answersPending: StateFlow<Set<String>> = answerSubmissions.pending
     val inboxController = MultiMachineInboxController(
         scope = viewModelScope,
         shellCache = shellCache,
@@ -397,6 +403,20 @@ class TrefoilViewModel internal constructor(
     fun setPromptTemplateChipsVisible(visible: Boolean) {
         _promptTemplateChipsVisible.value = visible
         prefs.edit().putBoolean(PROMPT_TEMPLATE_CHIPS_VISIBLE_KEY, visible).apply()
+    }
+
+    private fun loadPinnedEnvironmentIds(): Set<String> =
+        prefs.getStringSet(PINNED_ENVIRONMENTS_KEY, null)?.filterTo(LinkedHashSet()) { it.isNotBlank() } ?: emptySet()
+
+    private fun persistPinnedEnvironmentIds(next: Set<String>) {
+        _pinnedEnvironmentIds.value = next
+        prefs.edit().putStringSet(PINNED_ENVIRONMENTS_KEY, next).apply()
+    }
+
+    fun togglePinEnvironment(environment: SavedEnvironment) {
+        val current = _pinnedEnvironmentIds.value
+        val next = if (environment.id in current) current - environment.id else current + environment.id
+        persistPinnedEnvironmentIds(next)
     }
 
     fun dismissInboxOpenError() {
@@ -1704,6 +1724,13 @@ class TrefoilViewModel internal constructor(
     fun deleteSideChat(target: ThreadTarget) = mutation("Could not delete the side chat. Check the thread list before trying again.") { client.deleteSideChat(target) }
     fun undoSettlement(undo: SettlementUndo) = mutation("Could not undo settlement. Check the thread status.") { client.undoSettlement(undo) }
     fun respond(id: String, decision: String, answers: Map<String,List<String>>) = mutation("Response outcome is uncertain. Check the request status before responding again.") { client.respond(id, decision, answers) }
+    fun answer(id: String, answers: Map<String, List<String>>, customAnswers: Map<String, String>) {
+        if (!answerSubmissions.tryStart(id, state.value.selectedThreadId)) return
+        mutation("Response outcome is uncertain. Check the request status before responding again.") {
+            var success = false
+            try { client.answer(id, answers, customAnswers); success = true } finally { answerSubmissions.settled(id, success) }
+        }
+    }
     /** Opens a local draft; no server mutation until the first send. */
     fun startDraft(draft: ThreadDraft) {
         dropPendingOpen()
@@ -1718,6 +1745,8 @@ class TrefoilViewModel internal constructor(
     /** Writes through the composer state (debounced); blank text without settings removes it. Allowed while disconnected. */
     fun updateComposerDraft(key: ComposerDraftKey, text: String, modelInstanceId: String? = null, model: String? = null, runtimeMode: String? = null, effort: String? = null, fastMode: Boolean? = null) =
         composerDraftStore.update(key, text, modelInstanceId, model, runtimeMode, effort, fastMode)
+    fun updateComposerDraftWithEnv(key: ComposerDraftKey, text: String, modelInstanceId: String? = null, model: String? = null, runtimeMode: String? = null, effort: String? = null, fastMode: Boolean? = null, envMode: String? = null) =
+        composerDraftStore.update(key, text, modelInstanceId, model, runtimeMode, effort, fastMode, envMode)
     /** Writes text only, keeping a NewThread draft's settings (the conversation composer). */
     fun updateComposerDraftText(key: ComposerDraftKey, text: String) = composerDraftStore.updateText(key, text)
     fun clearComposerDraft(key: ComposerDraftKey) = composerDraftStore.clear(key)
@@ -1731,6 +1760,7 @@ class TrefoilViewModel internal constructor(
     private fun clearDraft() = drafts.clear()
     /** Draft: updates locally. Selected thread: dispatches `thread.runtime-mode.set`. */
     fun setRuntimeMode(mode: RuntimeMode) = drafts.setRuntimeMode(mode)
+    fun setEnvMode(mode: ThreadEnvMode) = drafts.setEnvMode(mode)
     /** Draft: updates locally. Selected thread: dispatches `thread.model-selection.set`. */
     fun setModel(model: ModelOption) = drafts.setModel(model)
     /** Provider option ([value] String or Boolean). Draft: updates locally. Selected thread: dispatches `thread.model-selection.set`. */
@@ -1990,6 +2020,7 @@ class TrefoilViewModel internal constructor(
         if (resumeEnvironment?.id == environment.id) resumeEnvironment = null
         _machineProbes.update { it - environment.id }
         if (prefs.getString(LAST_ENVIRONMENT, null) == environment.id) prefs.edit().remove(LAST_ENVIRONMENT).apply()
+        if (environment.id in _pinnedEnvironmentIds.value) persistPinnedEnvironmentIds(_pinnedEnvironmentIds.value - environment.id)
         connectionMutex.withLock {
             if (selectedEnvironment?.id == environment.id || state.value.environment?.id == environment.id) {
                 autoReconnectJob?.cancel(); autoReconnectJob = null; reconnectWhenOnline = null
@@ -2430,6 +2461,7 @@ class TrefoilViewModel internal constructor(
         const val APPEARANCE_PREFIX = "appearance_"
         const val PROMPT_TEMPLATES_KEY = "prompt_templates_json"
         const val PROMPT_TEMPLATE_CHIPS_VISIBLE_KEY = "prompt_template_chips_visible"
+        const val PINNED_ENVIRONMENTS_KEY = "pinned_environments"
         const val THREAD_ICON_PREFIX = "thread_icon_"
         const val THREAD_SNAPSHOT_SAVE_DEBOUNCE_MS = 1_500L
         const val KEEP_CONNECTED = "keepConnectedInBackground"
@@ -2643,6 +2675,8 @@ internal class MutationTrackingClient(private val inner: TrefoilClient, private 
     override suspend fun launchThread(draft: ThreadDraft, firstMessage: String) = inFlight.tracked { inner.launchThread(draft, firstMessage) }
     override suspend fun launchThread(draft: ThreadDraft, firstMessage: String, attachments: List<UploadedAttachment>) = inFlight.tracked { inner.launchThread(draft, firstMessage, attachments) }
     override suspend fun setRuntimeMode(mode: RuntimeMode) = inFlight.tracked { inner.setRuntimeMode(mode) }
+    override suspend fun answer(requestId: String, answers: Map<String, List<String>>, customAnswers: Map<String, String>) =
+        inFlight.tracked { inner.answer(requestId, answers, customAnswers) }
     override suspend fun setModel(model: ModelOption) = inFlight.tracked { inner.setModel(model) }
     override suspend fun setModelOption(id: String, value: Any) = inFlight.tracked { inner.setModelOption(id, value) }
     override suspend fun setModelFavorite(key: ModelKey, favorite: Boolean) = inFlight.tracked { inner.setModelFavorite(key, favorite) }

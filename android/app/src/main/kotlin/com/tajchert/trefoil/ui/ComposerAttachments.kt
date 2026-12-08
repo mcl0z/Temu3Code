@@ -12,6 +12,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -28,12 +32,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.handPointer
+import com.tajchert.trefoil.ui.platform.rememberPlatformCameraCapture
 import com.tajchert.trefoil.ui.platform.rememberPlatformLocalImageThumbnail
+import com.tajchert.trefoil.ui.platform.rememberPlatformMultiFilePicker
 import java.util.Locale
 
 /** A locally picked document waiting to be uploaded and attached when the user sends. `toString()` is redacted. */
@@ -76,6 +83,68 @@ data class ComposerAttachmentUi(
     val onClearError: () -> Unit = {},
     val onReplace: ((key: String, localId: String, newPath: String) -> Unit)? = null,
 )
+
+/**
+ * Composer attachment trigger button.
+ * On Desktop (`cameraCapture == null`), clicking directly launches the multi-file picker.
+ * On Android (`cameraCapture != null`), clicking opens a compact menu offering direct camera capture or file/photo picking.
+ */
+@Composable
+internal fun ComposerAttachButton(
+    onAddUris: (List<String>) -> Unit,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    iconSize: Dp = 18.dp,
+    onPickFiles: (() -> Unit)? = null,
+) {
+    val c = Tf.colors
+    val defaultPickFiles = rememberPlatformMultiFilePicker(onAddUris)
+    val pickFiles = onPickFiles ?: defaultPickFiles
+    val cameraCapture = rememberPlatformCameraCapture { uri -> onAddUris(listOf(uri)) }
+    var menuExpanded by remember { mutableStateOf(false) }
+    val attachLabel = tr("Attach files", "添加附件")
+    Box {
+        TfIconButton(
+            TfIcons.Attach,
+            attachLabel,
+            onClick = {
+                if (cameraCapture != null) menuExpanded = true else pickFiles()
+            },
+            modifier = modifier.testTag("composer-attach-button"),
+            enabled = enabled,
+            iconSize = iconSize,
+            tint = c.muted,
+            tooltip = attachLabel,
+        )
+        if (cameraCapture != null) {
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
+                containerColor = c.sheet,
+                shape = RoundedCornerShape(16.dp),
+            ) {
+                DropdownMenuItem(
+                    text = { Text(tr("Take photo", "拍照")) },
+                    leadingIcon = { Icon(Icons.Outlined.PhotoCamera, null, Modifier.size(18.dp)) },
+                    onClick = {
+                        menuExpanded = false
+                        cameraCapture()
+                    },
+                    modifier = Modifier.testTag("composer-attach-take-photo"),
+                )
+                DropdownMenuItem(
+                    text = { Text(tr("Choose file or photo", "选择图片或文件")) },
+                    leadingIcon = { Icon(TfIcons.Attach, null, Modifier.size(18.dp)) },
+                    onClick = {
+                        menuExpanded = false
+                        pickFiles()
+                    },
+                    modifier = Modifier.testTag("composer-attach-choose-file"),
+                )
+            }
+        }
+    }
+}
 
 internal fun formatAttachmentSize(bytes: Long): String {
     val safe = bytes.coerceAtLeast(0L)

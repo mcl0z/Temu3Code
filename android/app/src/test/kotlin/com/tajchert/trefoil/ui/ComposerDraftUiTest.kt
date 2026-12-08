@@ -6,6 +6,7 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.core.session.ComposerDraft
 import com.tajchert.trefoil.core.session.ComposerDraftKey
+import com.tajchert.trefoil.ui.settings.AppLanguageMode
 import org.junit.Assert.*
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.performClick
@@ -59,6 +60,23 @@ class ComposerDraftUiTest {
         compose.onNodeWithText("resume me").performTextInput("!")
         assertEquals(ComposerDraftKey.NewThread("e", "p2"), written.last().first)
         assertTrue(written.last().second.contains("resume me") && written.last().second.contains("!"))
+    }
+
+    @Test fun workspacePillStartsAtTheServerDefaultAndSavesTheChoice() {
+        val prevLang = appLanguageOverride
+        appLanguageOverride = AppLanguageMode.English
+        try {
+            val state = ClientState(environment = SavedEnvironment("e", "E", "https://e.test", "t"), projects = listOf(alpha, beta), models = listOf(ModelOption("codex", "gpt-5")), defaultThreadEnvMode = ThreadEnvMode.Worktree)
+            val written = mutableListOf<Pair<ComposerDraftKey, String?>>()
+            val ui = ComposerDraftUi(emptyMap(), updateWithEnv = { key, _, _, _, _, _, _, envMode -> written += key to envMode })
+            compose.setContent { TrefoilTheme { NewThreadSheetContent(state, {}, { _, _ -> }, composerDrafts = ui, openProjectId = "p1") } }
+            compose.onNodeWithContentDescription("Workspace: New worktree").performClick()
+            compose.onNodeWithText("Current checkout").performClick()
+            compose.onNodeWithContentDescription("Workspace: Current checkout").assertExists()
+            assertEquals(ComposerDraftKey.NewThread("e", "p1") to "local", written.last())
+        } finally {
+            appLanguageOverride = prevLang
+        }
     }
 
     @Test fun sheetWritesNothingBeforeTheDraftsLoad() {

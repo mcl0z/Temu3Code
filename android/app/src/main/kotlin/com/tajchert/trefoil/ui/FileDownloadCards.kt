@@ -105,10 +105,18 @@ internal fun FileDownloadUi.unsavedFiles(files: List<RemoteFileReference>): List
 
 @Composable
 internal fun MessageFileCards(message: ConversationMessage, modifier: Modifier = Modifier, excludePaths: Set<String> = emptySet()) {
-    val files = remember(message, excludePaths) {
+    // Images the markdown already draws in place (only with a loader, see MdImage) are not repeated in the trailing list.
+    val drawsInline = LocalFileDownloadUi.current.imageLoader != null
+    val files = remember(message, drawsInline, excludePaths) {
         if (message.streaming) emptyList()
-        else message.remoteFiles().filterNot { ref ->
-            ref.attachmentId == null && ref.toolOutputItemId == null && ref.path != null && ref.path in excludePaths && ref.isInlineImage()
+        else if (!drawsInline || message.role != "assistant") message.remoteFiles()
+        else {
+            // The same parse the screen draws from, so a dropped card is always an image shown above.
+            val inlineIds = inlineImageReferences(message.text).map { it.identity }.toSet()
+            message.remoteFiles().filterNot { ref ->
+                ref.identity in inlineIds ||
+                    (ref.attachmentId == null && ref.toolOutputItemId == null && ref.path != null && ref.path in excludePaths && ref.isInlineImage())
+            }
         }
     }
     if (files.isEmpty()) return

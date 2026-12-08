@@ -780,6 +780,7 @@ class T3Client(
             val tunnel = PreviewTunnelConfig().withConfig(config)
             val models = catalogModels(config.objects("providers"))
             val defaultMode = RuntimeMode.fromWire(config.obj("settings").string("defaultRuntimeMode"))
+            val defaultEnvMode = ThreadEnvMode.fromWire(config.obj("settings").string("defaultThreadEnvMode"))
             val (defaultModel, projectDefaults) = newThreadDefaults(config["settings"] as? JsonObject)
             val preferences = modelPreferences(config["settings"] as? JsonObject, ModelPreferences())
             val origin = shellOrigin(environment.id, config)
@@ -801,7 +802,7 @@ class T3Client(
                 update { it.copy(canManageProviders = mayManageProviders, usageAccessAnswers = settingsProviderInstances?.let(::usageAccessAnswers)) }
                 // An early shell synchronized before its origin was known has a checkpoint without its cursor.
                 if (shellSynced) checkpointShell(marker = false)
-                update { it.copy(connection = ConnectionStatus.Connected, threadActionsConfigured = true, activeRoute = route, canReadUsage = mayReadUsage, models = models, providers = providers, providerCommands = commands, defaultRuntimeMode = defaultMode, defaultModelSelection = defaultModel, projectDefaults = projectDefaults, modelPreferences = preferences, serverSettings = parsedServerSettings, threadStopSupported = threadStop, sideChatsSupported = sideChats, threadWorkspaceMovesSupported = workspaceMoves, issuesSupported = issues, issueLinkedThreadsSupported = issueLinkedThreads, pullRequestsSupported = pullRequestsCapable, pullRequestChecksSupported = pullRequestChecksCapable, threadHandoffSupported = handoffSupported, canWriteSourceControl = mayWriteSourceControl, canWriteAccess = mayWriteAccess, previewTunnelSetting = tunnel.capability, previewTunnelDisabled = tunnel.disabled,
+                update { it.copy(connection = ConnectionStatus.Connected, threadActionsConfigured = true, activeRoute = route, canReadUsage = mayReadUsage, models = models, providers = providers, providerCommands = commands, defaultRuntimeMode = defaultMode, defaultThreadEnvMode = defaultEnvMode, defaultModelSelection = defaultModel, projectDefaults = projectDefaults, modelPreferences = preferences, serverSettings = parsedServerSettings, threadStopSupported = threadStop, sideChatsSupported = sideChats, threadWorkspaceMovesSupported = workspaceMoves, issuesSupported = issues, issueLinkedThreadsSupported = issueLinkedThreads, pullRequestsSupported = pullRequestsCapable, pullRequestChecksSupported = pullRequestChecksCapable, threadHandoffSupported = handoffSupported, canWriteSourceControl = mayWriteSourceControl, canWriteAccess = mayWriteAccess, previewTunnelSetting = tunnel.capability, previewTunnelDisabled = tunnel.disabled,
                     selectedModel = it.selectedModel?.let { selected -> models.firstOrNull { m -> m.instanceId == selected.instanceId && m.model == selected.model } ?: selected }) }
                 // Route hints (a second config snapshot and the link-state read) would compete with the snapshot on a slow
                 // link; they wait for the shell's synchronized marker.
@@ -953,11 +954,13 @@ class T3Client(
         if (settings == null) return
         val next = parseServerSettings(settings, state.value.serverSettings)
         val defaultMode = RuntimeMode.fromWire(settings.string("defaultRuntimeMode"))
+        val defaultEnvMode = ThreadEnvMode.fromWire(settings.string("defaultThreadEnvMode"))
         val (defaultModel, projDefaults) = newThreadDefaults(settings)
         update {
             it.copy(
                 serverSettings = next,
                 defaultRuntimeMode = defaultMode ?: it.defaultRuntimeMode,
+                defaultThreadEnvMode = if ("defaultThreadEnvMode" in settings) defaultEnvMode else it.defaultThreadEnvMode,
                 defaultModelSelection = if ("defaultModelSelection" in settings) defaultModel else it.defaultModelSelection,
                 projectDefaults = if ("projectSettingsOverrides" in settings) projDefaults else it.projectDefaults,
             )
@@ -3092,7 +3095,7 @@ class T3Client(
                     if (options.isNotEmpty()) put("options", modelOptionsJson(options))
                 })
                 put("runtimeMode", draft.runtimeMode.wire); put("interactionMode", "default")
-                put("workspaceStrategy", buildJsonObject { put("type", "root") })
+                put("workspaceStrategy", workspaceStrategyJson(draft.envMode))
                 put("initialMessage", buildJsonObject {
                     put("messageId", initialMessageId(draft.commandId)); put("text", firstMessage); put("attachments", JsonArray(attachments.map(::uploadedAttachmentJson)))
                 })
@@ -4053,24 +4056,31 @@ class T3Client(
     }
 
     override suspend fun respond(requestId: String, decision: String, answers: Map<String, List<String>>) =
-        respond(requestId, decision, answers, feedback = null)
-    override suspend fun respond(requestId: String, decision: String, answers: Map<String, List<String>>, feedback: String?): Unit = mutating {
+        respondToRequest(requestId, decision, answers, emptyMap(), feedback = null)
+    override suspend fun respond(requestId: String, decision: String, answers: Map<String, List<String>>, feedback: String?): Unit =
+        respondToRequest(requestId, decision, answers, emptyMap(), feedback = feedback)
+    /** Typed answers to a `user_input` request; shares [respondToRequest] and per-question [userInputAnswers] with [respond]. */
+    override suspend fun answer(requestId: String, answers: Map<String, List<String>>, customAnswers: Map<String, String>): Unit =
+        respondToRequest(requestId, "accept", answers, customAnswers, feedback = null, requireUserInput = true)
+    private suspend fun respondToRequest(
+        requestId: String,
+        decision: String,
+        answers: Map<String, List<String>>,
+        customAnswers: Map<String, String>,
+        feedback: String? = null,
+        requireUserInput: Boolean = false,
+    ): Unit = mutating {
         awaitFreshThread()
         requireWrite()
         val request = state.value.requests.firstOrNull { it.id == requestId } ?: error("Request is no longer pending")
         check(request.canApprove) { "Use another T3 client to respond to this request" }
         val item = presentationItems(projection).firstOrNull { it.string("requestId") == requestId } ?: error("Missing request detail")
+        val isUserInput = item.string("type") == "user_input_request"
+        check(isUserInput || !requireUserInput) { "This request does not take typed answers" }
         dispatch("runtime-request.respond", "response") { buildJsonObject {
             put("requestId", requestId)
-            if (item.string("type") == "user_input_request") {
-                val questions = item.objects("questions")
-                questions.forEach { q -> if (q["required"]?.jsonPrimitive?.booleanOrNull != false) require(!answers[q.string("id")].isNullOrEmpty()) { "Answer each required question" } }
-                put("answers", buildJsonObject { questions.forEach { q ->
-                    val labels = answers[q.string("id")].orEmpty()
-                    val values = labels.map { label -> q.objects("options").firstOrNull { it.string("label") == label }?.let { it.string("value").ifBlank { label } } ?: label }
-                    put(q.string("id"), if (q["multiSelect"]?.jsonPrimitive?.booleanOrNull == true) JsonArray(values.map(::JsonPrimitive)) else JsonPrimitive(values.firstOrNull().orEmpty()))
-                } })
-            } else {
+            if (isUserInput) put("answers", userInputAnswers(item.objects("questions"), answers, customAnswers))
+            else {
                 val offered = item.objects("options").map { it.string("decision") }
                 require(offered.isEmpty() || decision in offered) { "This response is not offered by the provider" }
                 require(decision in setOf("accept", "acceptForSession", "acceptAlways", "decline", "cancel")) { "Invalid approval decision" }
@@ -4598,8 +4608,64 @@ internal fun promptSuggestion(item: JsonObject): PromptSuggestion? {
     return PromptSuggestion(runId, text)
 }
 
+/**
+ * The `answers` object of a `user_input` `runtime-request.respond`, mirroring T3 `buildPendingUserInputAnswers` /
+ * `resolvePendingUserInputAnswer`. A non-blank [customAnswers] entry is sent trimmed as the question's literal string (also for
+ * multi-select, never mapped to an option) unless the question has `allowCustomAnswer == false` or is a multi-select with
+ * wire `required == true` and `minSelections` (selections required). Otherwise the chosen option labels are normalised
+ * (offered options only, deduplicated by sent value, in order; an option's `value` is sent exactly, `""` included, and only an
+ * absent `value` falls back to the label). A multi-select needs at least `minSelections ?: 1` of them; none answers `[]`
+ * unless selections are required or `required == true`. An optional (`required == false`) free-text question with no options
+ * answers `""`. A question with no answer is omitted when `required == false`, else [IllegalArgumentException] before anything is sent.
+ */
+internal fun userInputAnswers(questions: List<JsonObject>, answers: Map<String, List<String>>, customAnswers: Map<String, String>): JsonObject = buildJsonObject {
+    questions.forEach { q ->
+        val id = q.string("id")
+        val options = q.objects("options")
+        val multiple = q["multiSelect"]?.jsonPrimitive?.booleanOrNull == true
+        val required = q["required"]?.jsonPrimitive?.booleanOrNull
+        val minSelections = q["minSelections"]?.jsonPrimitive?.intOrNull
+        val selectionsRequired = multiple && required == true && minSelections != null
+        val custom = customAnswers[id]?.trim().orEmpty()
+            .takeIf { it.isNotEmpty() && q["allowCustomAnswer"]?.jsonPrimitive?.booleanOrNull != false }
+        val selected = (answers[id].orEmpty()).mapNotNull { label ->
+            options.firstOrNull { it.string("label").trim() == label.trim() }?.let { option ->
+                val value = option["value"]?.jsonPrimitive?.takeIf { it.isString }?.content
+                value ?: label.trim()
+            }
+        }.distinct()
+        val answer: JsonElement? = when {
+            custom != null && !selectionsRequired -> JsonPrimitive(custom)
+            required == false && options.isEmpty() -> JsonPrimitive("")
+            multiple -> when {
+                selected.isEmpty() -> if (selectionsRequired || required == true) null else JsonArray(emptyList())
+                selected.size >= (minSelections ?: 1) -> JsonArray(selected.map(::JsonPrimitive))
+                else -> null
+            }
+            else -> selected.firstOrNull()?.let(::JsonPrimitive)
+        }
+        if (answer != null) put(id, answer) else require(required == false) { "Answer each required question" }
+    }
+}
+
 /** Stable per launch command, so an explicit resend of the same draft names the same first message. */
 internal fun initialMessageId(commandId: String): String = UUID.nameUUIDFromBytes("$commandId:initial-message".toByteArray()).toString()
+
+private val worktreeBranchRandom = java.security.SecureRandom()
+
+/** T3 shared `buildTemporaryWorktreeBranchName`: `t3/` plus 4 random bytes as lowercase hex. */
+internal fun temporaryWorktreeBranchName(): String =
+    "t3/" + ByteArray(4).also(worktreeBranchRandom::nextBytes).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+/**
+ * `launchThread` `workspaceStrategy`: [ThreadEnvMode.Local] runs in the project root; [ThreadEnvMode.Worktree] asks the
+ * server for a new worktree from `HEAD` on a temporary branch. `startFromOrigin` and `repositories` are omitted so the
+ * server decides (T3 web new-thread flow).
+ */
+internal fun workspaceStrategyJson(mode: ThreadEnvMode): JsonObject = when (mode) {
+    ThreadEnvMode.Local -> buildJsonObject { put("type", "root") }
+    ThreadEnvMode.Worktree -> buildJsonObject { put("type", "worktree"); put("baseRef", "HEAD"); put("branch", temporaryWorktreeBranchName()) }
+}
 
 private const val THREAD_REFRESH_DEBOUNCE_MS = 180L
 private const val PREFETCH_INITIAL_DELAY_MS = 350L
