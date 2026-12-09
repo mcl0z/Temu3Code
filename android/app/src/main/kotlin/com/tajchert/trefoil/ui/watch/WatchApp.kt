@@ -36,6 +36,12 @@ fun WatchApp(
     onThreadAction: (ThreadTarget, ThreadAction, String?) -> Unit,
     onThreadShown: (Boolean) -> Unit,
     onSwitchToStandardUi: () -> Unit,
+    onSshConnect: (SshConnectionInput) -> Unit = {},
+    sshHostKey: SshHostKey? = null,
+    onTrustSsh: () -> Unit = {},
+    onCancelSsh: () -> Unit = {},
+    sshLogin: SshConnectionInput? = null,
+    connectionAttempt: ConnectionAttempt = ConnectionAttempt(),
     sendFailed: Flow<Unit> = emptyFlow(),
     composerDrafts: ComposerDraftUi = ComposerDraftUi(),
     composerAttachments: ComposerAttachmentUi = ComposerAttachmentUi(),
@@ -65,8 +71,18 @@ fun WatchApp(
         stack = listOf(WatchRoute.Home)
     }
 
+    var submittedSsh by remember { mutableStateOf(false) }
+
+    // Automatically return to Home once an SSH connection initiated from the Watch succeeds.
+    LaunchedEffect(state.connection, state.environment?.id, connectionAttempt.kind, submittedSsh) {
+        if (submittedSsh && state.connection == ConnectionStatus.Connected && connectionAttempt.kind == ConnectionKind.Ssh) {
+            submittedSsh = false
+            popToHome()
+        }
+    }
+
     // Keep thread-visibility state accurate so unread tracking & notifications stay consistent.
-    val showingConversation = current is WatchRoute.Thread
+    val showingConversation = current is WatchRoute.Thread && sshHostKey == null && sshLogin == null
     LaunchedEffect(showingConversation) {
         onThreadShown(showingConversation)
     }
@@ -74,8 +90,32 @@ fun WatchApp(
         onDispose { onThreadShown(false) }
     }
 
-    PlatformBackHandler(enabled = stack.size > 1) {
-        pop()
+    PlatformBackHandler(enabled = stack.size > 1 || sshHostKey != null || sshLogin != null) {
+        when {
+            sshHostKey != null || sshLogin != null -> { submittedSsh = false; onCancelSsh() }
+            current is WatchRoute.Ssh -> { submittedSsh = false; onCancelSsh(); pop() }
+            else -> pop()
+        }
+    }
+
+    if (sshHostKey != null) {
+        WatchSshHostKeyScreen(
+            hostKey = sshHostKey,
+            onTrust = onTrustSsh,
+            onCancel = { submittedSsh = false; onCancelSsh() },
+        )
+        return
+    }
+
+    if (sshLogin != null && current !is WatchRoute.Ssh) {
+        WatchSshConnectScreen(
+            busy = state.busy,
+            initial = sshLogin,
+            attempt = connectionAttempt.takeIf { it.kind == ConnectionKind.Ssh } ?: ConnectionAttempt(),
+            onBack = { submittedSsh = false; onCancelSsh() },
+            onSubmit = { input -> submittedSsh = true; onSshConnect(input) },
+        )
+        return
     }
 
     val otherNeedsYou = remember(state.threads, state.selectedThreadId) {
@@ -95,6 +135,7 @@ fun WatchApp(
             },
             onOpenNewThread = { push(WatchRoute.NewThread) },
             onOpenMachines = { push(WatchRoute.Machines) },
+            onOpenSsh = { push(WatchRoute.Ssh) },
         )
 
         is WatchRoute.Thread -> WatchConversationScreen(
@@ -180,7 +221,16 @@ fun WatchApp(
             onBack = ::pop,
             onConnect = onConnect,
             onPair = onPair,
+            onOpenSsh = { push(WatchRoute.Ssh) },
             onSwitchToStandardUi = onSwitchToStandardUi,
+        )
+
+        WatchRoute.Ssh -> WatchSshConnectScreen(
+            busy = state.busy,
+            initial = sshLogin,
+            attempt = connectionAttempt.takeIf { it.kind == ConnectionKind.Ssh } ?: ConnectionAttempt(),
+            onBack = { submittedSsh = false; onCancelSsh(); pop() },
+            onSubmit = { input -> submittedSsh = true; onSshConnect(input) },
         )
 
         is WatchRoute.Request, is WatchRoute.Reply -> pop()

@@ -384,6 +384,7 @@ internal fun WatchMachinesScreen(
     onBack: () -> Unit,
     onConnect: (SavedEnvironment) -> Unit,
     onPair: (url: String, name: String, allowInsecureHttp: Boolean) -> Unit,
+    onOpenSsh: () -> Unit,
     onSwitchToStandardUi: () -> Unit,
 ) {
     val c = Tf.colors
@@ -456,10 +457,19 @@ internal fun WatchMachinesScreen(
                 }
             }
 
-            // Standalone watch pairing section
+            // Standalone watch SSH & pairing section
+            item(key = "watch-connect-header") { WatchSectionTitle(tr("Add machine", "添加设备")) }
+            item(key = "watch-ssh-connect") {
+                WatchActionPill(
+                    label = tr("Connect over SSH", "通过 SSH 连接"),
+                    subtitle = tr("Host, user & password/key", "主机、用户名与密码/私钥"),
+                    icon = TfIcons.Terminal,
+                    onClick = onOpenSsh,
+                )
+            }
             item(key = "watch-pair-toggle") {
                 WatchActionPill(
-                    label = if (showPairForm) tr("Hide pairing form", "收起配对表单") else tr("Pair new machine", "配对新设备"),
+                    label = if (showPairForm) tr("Hide pairing form", "收起配对表单") else tr("Pair with link", "配对链接连接"),
                     icon = TfIcons.Link,
                     onClick = { showPairForm = !showPairForm },
                 )

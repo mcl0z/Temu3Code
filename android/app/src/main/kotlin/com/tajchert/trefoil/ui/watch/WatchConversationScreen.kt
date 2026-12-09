@@ -59,68 +59,74 @@ internal fun WatchConversationScreen(
     val env = LocalWatchEnv.current
 
     CompositionLocalProvider(LocalCompactHeight provides true) {
-        Box(
+        BoxWithConstraints(
             Modifier
                 .fillMaxSize()
                 .background(c.bg)
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical))
-                .padding(
-                    horizontal = if (env.isRound) 10.dp else 0.dp,
-                    vertical = if (env.isRound) 6.dp else 0.dp,
-                ),
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical)),
         ) {
-            Conversation(
-                rawState = state,
-                send = onSend,
-                interrupt = onStop,
-                respond = onRespond,
-                onLoadActivity = onLoadActivity,
-                fileDownloadUi = fileDownloadUi,
-                history = history,
-                onLoadEarlierHistory = onLoadEarlierHistory,
-                onSetRuntimeMode = onSetRuntimeMode,
-                onSetModel = onSetModel,
-                onSetModelOption = onSetModelOption,
-                onSetModelFavorite = onSetModelFavorite,
-                sendFailed = sendFailed,
-                onBack = onBack,
-                onOpenThread = onOpenThread,
-                otherNeedsYou = otherNeedsYou,
-                composerDrafts = composerDrafts,
-                composerAttachments = composerAttachments,
-                submitMessage = submitMessage,
-                sendOutcomes = sendOutcomes,
-                sendsInFlight = sendsInFlight,
-                onConsumeSendOutcome = onConsumeSendOutcome,
-                stopPendingKeys = stopPendingKeys,
-                queueOperationKeys = queueOperationKeys,
-                onCancelQueued = onCancelQueued,
-                onSteerQueued = onSteerQueued,
-                onResumeQueue = onResumeQueue,
-                promptSuggestions = promptSuggestions,
-                actions = {
-                    Surface(
-                        onClick = onOpenModelPicker,
-                        shape = CircleShape,
-                        color = c.s2,
-                        modifier = Modifier.padding(end = 4.dp).size(34.dp),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(TfIcons.Sparkle, tr("Switch model", "切换模型"), Modifier.size(16.dp), tint = c.accent)
+            // Round watch bezel protection: keep top header buttons and bottom composer inside the visible inscribed chord.
+            val hPad = if (env.isRound) maxOf(18.dp, maxWidth * 0.09f) else 0.dp
+            val topPad = if (env.isRound) maxOf(20.dp, maxHeight * 0.09f) else 0.dp
+            val bottomPad = if (env.isRound) maxOf(22.dp, maxHeight * 0.10f) else 0.dp
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .padding(start = hPad, end = hPad, top = topPad, bottom = bottomPad),
+            ) {
+                Conversation(
+                    rawState = state,
+                    send = onSend,
+                    interrupt = onStop,
+                    respond = onRespond,
+                    onLoadActivity = onLoadActivity,
+                    fileDownloadUi = fileDownloadUi,
+                    history = history,
+                    onLoadEarlierHistory = onLoadEarlierHistory,
+                    onSetRuntimeMode = onSetRuntimeMode,
+                    onSetModel = onSetModel,
+                    onSetModelOption = onSetModelOption,
+                    onSetModelFavorite = onSetModelFavorite,
+                    sendFailed = sendFailed,
+                    onBack = onBack,
+                    onOpenThread = onOpenThread,
+                    otherNeedsYou = otherNeedsYou,
+                    composerDrafts = composerDrafts,
+                    composerAttachments = composerAttachments,
+                    submitMessage = submitMessage,
+                    sendOutcomes = sendOutcomes,
+                    sendsInFlight = sendsInFlight,
+                    onConsumeSendOutcome = onConsumeSendOutcome,
+                    stopPendingKeys = stopPendingKeys,
+                    queueOperationKeys = queueOperationKeys,
+                    onCancelQueued = onCancelQueued,
+                    onSteerQueued = onSteerQueued,
+                    onResumeQueue = onResumeQueue,
+                    promptSuggestions = promptSuggestions,
+                    actions = {
+                        Surface(
+                            onClick = onOpenModelPicker,
+                            shape = CircleShape,
+                            color = c.s2,
+                            modifier = Modifier.padding(end = 3.dp).size(30.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(TfIcons.Sparkle, tr("Switch model", "切换模型"), Modifier.size(15.dp), tint = c.accent)
+                            }
                         }
-                    }
-                    Surface(
-                        onClick = onOpenThreadInfo,
-                        shape = CircleShape,
-                        color = c.s2,
-                        modifier = Modifier.padding(end = 2.dp).size(34.dp),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(TfIcons.More, tr("Thread details", "对话详情"), Modifier.size(16.dp), tint = c.text)
+                        Surface(
+                            onClick = onOpenThreadInfo,
+                            shape = CircleShape,
+                            color = c.s2,
+                            modifier = Modifier.padding(end = 2.dp).size(30.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(TfIcons.More, tr("Thread details", "对话详情"), Modifier.size(15.dp), tint = c.text)
+                            }
                         }
-                    }
-                },
-            )
+                    },
+                )
+            }
         }
     }
 }

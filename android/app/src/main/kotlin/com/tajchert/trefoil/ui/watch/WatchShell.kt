@@ -52,13 +52,16 @@ internal sealed interface WatchRoute {
     data class RuntimeModePicker(val threadId: String) : WatchRoute
     data object NewThread : WatchRoute
     data object Machines : WatchRoute
+    data object Ssh : WatchRoute
 }
 
 @Composable
-internal fun watchHorizontalPadding(isRound: Boolean): Dp = if (isRound) 16.dp else 10.dp
+internal fun watchHorizontalPadding(isRound: Boolean, widthDp: Dp = 220.dp): Dp =
+    if (isRound) maxOf(22.dp, widthDp * 0.12f) else 10.dp
 
 @Composable
-internal fun watchBottomScrollPadding(isRound: Boolean): Dp = if (isRound) 44.dp else 24.dp
+internal fun watchBottomScrollPadding(isRound: Boolean, heightDp: Dp = 220.dp): Dp =
+    if (isRound) maxOf(60.dp, heightDp * 0.28f) else 24.dp
 
 /** Live HH:mm clock string updating every 15 seconds for watch top chrome. */
 @Composable
@@ -90,16 +93,19 @@ internal fun WatchPageScaffold(
     val c = Tf.colors
     val env = LocalWatchEnv.current
     val clock = rememberWatchClockText()
-    val horizontalPad = watchHorizontalPadding(env.isRound)
-    val topExtra = if (env.isRound) 10.dp else 4.dp
-
-    Box(
+    BoxWithConstraints(
         Modifier
             .fillMaxSize()
             .background(c.bg)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical)),
         contentAlignment = Alignment.TopCenter,
     ) {
+        val screenW = maxWidth
+        val screenH = maxHeight
+        // On round screens, the top cap narrows sharply: inset the header horizontally and push it slightly down into the wider chord.
+        val headerHorizontalPad = if (env.isRound) maxOf(28.dp, screenW * 0.17f) else 10.dp
+        val topExtra = if (env.isRound) maxOf(14.dp, screenH * 0.06f) else 4.dp
+
         Column(
             Modifier
                 .fillMaxSize()
@@ -107,24 +113,33 @@ internal fun WatchPageScaffold(
                 .padding(top = topExtra),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            // Compact top clock + navigation strip
+            if (env.isRound) {
+                // Round screen: centered micro-clock on top, then nav + title safely inside the wider chord.
+                Text(
+                    text = clock,
+                    style = TrefoilType.meta.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
+                    color = c.muted,
+                    maxLines = 1,
+                )
+                Spacer(Modifier.height(2.dp))
+            }
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = horizontalPad, vertical = 2.dp),
+                    .padding(horizontal = headerHorizontalPad, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (onBack != null) {
                     Box(
                         Modifier
-                            .size(32.dp)
+                            .size(30.dp)
                             .clip(CircleShape)
                             .background(c.s2)
                             .clickable(onClick = onBack),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(TfIcons.Back, tr("Back", "返回"), Modifier.size(16.dp), tint = c.text)
+                        Icon(TfIcons.Back, tr("Back", "返回"), Modifier.size(15.dp), tint = c.text)
                     }
                 }
                 Column(
@@ -140,24 +155,26 @@ internal fun WatchPageScaffold(
                         }
                         Text(
                             text = title,
-                            style = TrefoilType.rowTitle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                            style = TrefoilType.rowTitle.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
                             color = c.text,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    val sub = subtitle?.takeIf { it.isNotBlank() } ?: clock
-                    Text(
-                        text = sub,
-                        style = TrefoilType.meta.copy(fontSize = 11.sp),
-                        color = c.muted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    val sub = subtitle?.takeIf { it.isNotBlank() } ?: if (env.isRound) null else clock
+                    if (!sub.isNullOrBlank()) {
+                        Text(
+                            text = sub,
+                            style = TrefoilType.meta.copy(fontSize = 10.sp),
+                            color = c.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 if (trailing != null) {
                     trailing()
-                } else if (onBack != null) {
+                } else if (!env.isRound && onBack != null) {
                     Text(
                         text = clock,
                         style = TrefoilType.meta.copy(fontSize = 11.sp),
@@ -198,12 +215,12 @@ internal fun WatchActionPill(
         modifier = modifier.fillMaxWidth().heightIn(min = 44.dp),
     ) {
         Row(
-            Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (icon != null) {
-                Icon(icon, null, Modifier.size(18.dp), tint = if (enabled) fg else c.muted)
+                Icon(icon, null, Modifier.size(17.dp), tint = if (enabled) fg else c.muted)
             }
             Column(Modifier.weight(1f)) {
                 Text(
@@ -218,7 +235,7 @@ internal fun WatchActionPill(
                         text = subtitle,
                         style = TrefoilType.meta.copy(fontSize = 11.sp),
                         color = if (enabled) fg.copy(alpha = 0.72f) else c.muted,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -231,7 +248,7 @@ internal fun WatchActionPill(
 @Composable
 internal fun WatchMetricChip(
     label: String,
-    count: Int,
+    count: Int? = null,
     dotColor: Color,
     selected: Boolean,
     onClick: () -> Unit,
@@ -253,7 +270,7 @@ internal fun WatchMetricChip(
             Box(Modifier.size(6.dp).background(dotColor, CircleShape))
             Spacer(Modifier.width(4.dp))
             Text(
-                text = "$label $count",
+                text = if (count != null) "$label $count" else label,
                 style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium),
                 color = if (selected) dotColor else c.text,
                 maxLines = 1,

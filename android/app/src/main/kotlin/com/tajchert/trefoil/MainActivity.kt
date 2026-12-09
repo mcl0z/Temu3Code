@@ -440,7 +440,7 @@ class MainActivity : ComponentActivity() {
                     onRunStorageCleanup = model::runStorageCleanup,
                     providerActionBusy = providerActionBusy,
                     settingsNotice = settingsNotice,
-                    appVersionLabel = "v0.33.0",
+                    appVersionLabel = "v0.33.1",
                 )
             }
             val watchHardware = remember { com.tajchert.trefoil.watch.isWatchHardware(this@MainActivity) }
@@ -500,6 +500,12 @@ class MainActivity : ComponentActivity() {
                         onSwitchToStandardUi = {
                             model.updateAppearance(appearance.copy(watchUiMode = com.tajchert.trefoil.ui.settings.WatchUiMode.Standard))
                         },
+                        onSshConnect = model::connectSsh,
+                        sshHostKey = sshHostKey,
+                        onTrustSsh = model::trustSsh,
+                        onCancelSsh = model::cancelSsh,
+                        sshLogin = sshLogin,
+                        connectionAttempt = connectionAttempt,
                         sendFailed = model.sendFailed,
                         composerDrafts = composerDraftUi,
                         composerAttachments = composerAttachmentUi,

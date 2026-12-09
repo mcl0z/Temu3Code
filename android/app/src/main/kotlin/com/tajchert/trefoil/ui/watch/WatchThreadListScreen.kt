@@ -2,10 +2,12 @@ package com.tajchert.trefoil.ui.watch
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -31,6 +33,7 @@ internal fun WatchThreadListScreen(
     onOpenThread: (ThreadSummary) -> Unit,
     onOpenNewThread: () -> Unit,
     onOpenMachines: () -> Unit,
+    onOpenSsh: () -> Unit,
 ) {
     val c = Tf.colors
     val env = LocalWatchEnv.current
@@ -100,9 +103,16 @@ internal fun WatchThreadListScreen(
                 item {
                     WatchCenteredNotice(
                         title = tr("Connect T3 Code", "连接 T3 Code"),
-                        body = tr("Pair a machine directly on your watch to view and control agents.", "直接在手表上配对机器，即可抬腕查看与操控代理。"),
-                        actionLabel = tr("Pair machine", "配对设备"),
-                        onAction = onOpenMachines,
+                        body = tr("Connect over SSH or pair with a link directly on your watch.", "直接在手表上通过 SSH 或配对链接连接机器。"),
+                        actionLabel = tr("Connect over SSH", "通过 SSH 连接"),
+                        onAction = onOpenSsh,
+                    )
+                }
+                item {
+                    WatchActionPill(
+                        label = tr("Pair with link", "配对链接连接"),
+                        icon = TfIcons.Link,
+                        onClick = onOpenMachines,
                     )
                 }
             }
@@ -146,11 +156,11 @@ internal fun WatchThreadListScreen(
                 }
             }
 
-            // 3 compact interactive summary chips
+            // 3 compact interactive summary chips (horizontally scrollable on narrow round screens so labels never truncate)
             item(key = "watch-metrics") {
                 Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     WatchMetricChip(
                         label = tr("Need", "待办"),
@@ -158,7 +168,6 @@ internal fun WatchThreadListScreen(
                         dotColor = c.amber,
                         selected = filter == WatchListFilter.NeedsYou,
                         onClick = { filter = if (filter == WatchListFilter.NeedsYou) WatchListFilter.All else WatchListFilter.NeedsYou },
-                        modifier = Modifier.weight(1f),
                     )
                     WatchMetricChip(
                         label = tr("Run", "运行"),
@@ -166,7 +175,6 @@ internal fun WatchThreadListScreen(
                         dotColor = c.blue,
                         selected = filter == WatchListFilter.Working,
                         onClick = { filter = if (filter == WatchListFilter.Working) WatchListFilter.All else WatchListFilter.Working },
-                        modifier = Modifier.weight(1f),
                     )
                     WatchMetricChip(
                         label = tr("New", "未读"),
@@ -174,7 +182,6 @@ internal fun WatchThreadListScreen(
                         dotColor = c.accent,
                         selected = filter == WatchListFilter.Unread,
                         onClick = { filter = if (filter == WatchListFilter.Unread) WatchListFilter.All else WatchListFilter.Unread },
-                        modifier = Modifier.weight(1f),
                     )
                 }
             }
@@ -304,7 +311,7 @@ private fun WatchThreadCard(
                         fontWeight = if (unread || needsYou) FontWeight.SemiBold else FontWeight.Medium,
                     ),
                     color = c.text,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
