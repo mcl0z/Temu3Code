@@ -787,6 +787,26 @@ private fun GeneralSettingsSection(
                 onSelect = { actions.onUpdateAppearance(appearance.copy(timestampFormat = it)) },
             )
         }
+        if (!actions.isDesktop) {
+            HorizontalDivider(color = c.line)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(tr("Watch UI layout", "手表界面模式"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
+                Text(
+                    tr("Auto switches to round/compact Watch UI on Wear OS or small screens. You can also preview it manually.", "在 Wear OS 或手表小屏上自动切换手表界面，也可在手机上手动开启预览。"),
+                    style = TrefoilType.meta,
+                    color = c.muted,
+                )
+                SettingsSegmentedSelector(
+                    options = listOf(
+                        WatchUiMode.Auto to tr("Auto", "自动"),
+                        WatchUiMode.Watch to tr("Watch", "手表"),
+                        WatchUiMode.Standard to tr("Standard", "标准"),
+                    ),
+                    selected = appearance.watchUiMode,
+                    onSelect = { actions.onUpdateAppearance(appearance.copy(watchUiMode = it)) },
+                )
+            }
+        }
     }
 
     if (!actions.isDesktop) {

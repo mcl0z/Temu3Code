@@ -92,6 +92,17 @@ internal const val MAX_UI_FONT_SCALE = 1.30f
 internal const val MIN_CODE_FONT_SIZE_SP = 10
 internal const val MAX_CODE_FONT_SIZE_SP = 18
 
+enum class WatchUiMode(val wire: String) {
+    Auto("auto"),
+    Watch("watch"),
+    Standard("standard");
+
+    companion object {
+        fun fromWire(value: String?): WatchUiMode =
+            entries.firstOrNull { it.wire == value } ?: Auto
+    }
+}
+
 @Immutable
 data class ClientAppearanceSettings(
     val themeMode: AppThemeMode = AppThemeMode.System,
@@ -104,6 +115,7 @@ data class ClientAppearanceSettings(
     val timestampFormat: TimestampFormatMode = TimestampFormatMode.System,
     val sideThreadOpenMode: SideThreadOpenMode = SideThreadOpenMode.Auto,
     val todoBarTucked: Boolean = false,
+    val watchUiMode: WatchUiMode = WatchUiMode.Auto,
 ) {
     fun toWireMap(): Map<String, String> = mapOf(
         KEY_THEME_MODE to themeMode.wire,
@@ -116,6 +128,7 @@ data class ClientAppearanceSettings(
         KEY_TIMESTAMP_FORMAT to timestampFormat.wire,
         KEY_SIDE_THREAD_OPEN_MODE to sideThreadOpenMode.wire,
         KEY_TODO_BAR_TUCKED to todoBarTucked.toString(),
+        KEY_WATCH_UI_MODE to watchUiMode.wire,
     )
 
     companion object {
@@ -129,6 +142,7 @@ data class ClientAppearanceSettings(
         private const val KEY_TIMESTAMP_FORMAT = "timestampFormat"
         private const val KEY_SIDE_THREAD_OPEN_MODE = "sideThreadOpenMode"
         private const val KEY_TODO_BAR_TUCKED = "todoBarTucked"
+        private const val KEY_WATCH_UI_MODE = "watchUiMode"
 
         fun fromWireMap(map: Map<String, String>): ClientAppearanceSettings {
             val defaults = ClientAppearanceSettings()
@@ -148,6 +162,7 @@ data class ClientAppearanceSettings(
                 timestampFormat = TimestampFormatMode.fromWire(map[KEY_TIMESTAMP_FORMAT]),
                 sideThreadOpenMode = SideThreadOpenMode.fromWire(map[KEY_SIDE_THREAD_OPEN_MODE]),
                 todoBarTucked = map[KEY_TODO_BAR_TUCKED]?.toBooleanStrictOrNull() ?: defaults.todoBarTucked,
+                watchUiMode = WatchUiMode.fromWire(map[KEY_WATCH_UI_MODE]),
             )
         }
     }

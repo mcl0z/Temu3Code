@@ -440,9 +440,27 @@ class MainActivity : ComponentActivity() {
                     onRunStorageCleanup = model::runStorageCleanup,
                     providerActionBusy = providerActionBusy,
                     settingsNotice = settingsNotice,
-                    appVersionLabel = "v0.32.1",
+                    appVersionLabel = "v0.33.0",
                 )
             }
+            val watchHardware = remember { com.tajchert.trefoil.watch.isWatchHardware(this@MainActivity) }
+            val roundWatch = remember { com.tajchert.trefoil.watch.isRoundWatchScreen(this@MainActivity) }
+            val useWatchUi = com.tajchert.trefoil.watch.shouldUseWatchUi(this@MainActivity, appearance.watchUiMode)
+            val watchEnv = remember(roundWatch, watchHardware) {
+                com.tajchert.trefoil.ui.watch.WatchEnv(
+                    isRound = roundWatch,
+                    isWatchHardware = watchHardware,
+                    rotaryScroll = { scrollable ->
+                        with(com.tajchert.trefoil.watch.WatchRotaryBridge) { scrollable.rotaryModifier() }
+                    },
+                )
+            }
+            val fileDownloadUiObj = FileDownloadUi(state.environment?.id, state.selectedThreadId,
+                state.connection == com.tajchert.trefoil.core.model.ConnectionStatus.Connected && (state.canRead || state.canWrite), downloads,
+                { environmentId, threadId, reference -> model.fileDownloads.download(reference, environmentId, threadId) },
+                { environmentId, threadId, reference -> model.fileDownloads.cancel(reference, environmentId, threadId) },
+                { openDownloaded(it) }, { openDownloaded(it, share = true) }, { openDownloaded(it, install = true) },
+                imageLoader = model.fileDownloads.images, htmlLoader = model.fileDownloads.htmlRenders)
             ProvideWindowFold {
                 CompositionLocalProvider(
                     LocalMcpSignIn provides mcpSignInUi,
@@ -455,7 +473,48 @@ class MainActivity : ComponentActivity() {
                     com.tajchert.trefoil.ui.LocalThreadEnvModeUi provides threadEnvModeUi,
                     com.tajchert.trefoil.ui.screens.LocalThreadBrowserUi provides threadBrowserUi,
                     com.tajchert.trefoil.ui.LocalThreadReadUi provides threadReadUi,
-                ) { TrefoilApp(
+                    com.tajchert.trefoil.ui.watch.LocalWatchEnv provides watchEnv,
+                ) { if (useWatchUi) {
+                    com.tajchert.trefoil.ui.watch.WatchApp(
+                        state = state.copy(error = notice ?: state.error, busy = working || state.busy),
+                        savedEnvironments = environments,
+                        isRefreshing = refreshing,
+                        onRefresh = model::refresh,
+                        onPair = model::pair,
+                        onConnect = model::selectMachine,
+                        onSelectThread = model::selectThread,
+                        onSend = model::send,
+                        onStop = model::stopThread,
+                        onRespond = model::respond,
+                        onLoadActivity = model::loadActivity,
+                        fileDownloadUi = fileDownloadUiObj,
+                        history = state.threadHistory,
+                        onLoadEarlierHistory = model::loadEarlierHistory,
+                        onStartDraft = model::startDraft,
+                        onSetRuntimeMode = model::setRuntimeMode,
+                        onSetModel = model::setModel,
+                        onSetModelOption = model::setModelOption,
+                        onSetModelFavorite = model::setModelFavorite,
+                        onThreadAction = model::threadAction,
+                        onThreadShown = { shown -> threadVisibleOnScreen = shown; model.setThreadShown(shown) },
+                        onSwitchToStandardUi = {
+                            model.updateAppearance(appearance.copy(watchUiMode = com.tajchert.trefoil.ui.settings.WatchUiMode.Standard))
+                        },
+                        sendFailed = model.sendFailed,
+                        composerDrafts = composerDraftUi,
+                        composerAttachments = composerAttachmentUi,
+                        submitMessage = model::submitMessage,
+                        sendOutcomes = sendOutcomes,
+                        sendsInFlight = sendsInFlight,
+                        onConsumeSendOutcome = model::consumeSendOutcome,
+                        stopPendingKeys = stopPending,
+                        queueOperationKeys = queueOperations,
+                        onCancelQueued = model::cancelQueued,
+                        onSteerQueued = model::steerQueued,
+                        onResumeQueue = model::resumeQueue,
+                        promptSuggestions = promptSuggestionUi,
+                    )
+                } else TrefoilApp(
                 onThreadShown = { shown -> threadVisibleOnScreen = shown; model.setThreadShown(shown) },
                 onHtmlPreviewTheme = model::setHtmlPreviewTheme,
                 usageOpenRequest = usageRequest,

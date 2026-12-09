@@ -1,0 +1,304 @@
+package com.tajchert.trefoil.ui.watch
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.ScrollableState
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.tajchert.trefoil.ui.Tf
+import com.tajchert.trefoil.ui.TfIcons
+import com.tajchert.trefoil.ui.TrefoilType
+import com.tajchert.trefoil.ui.tr
+import kotlinx.coroutines.delay
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
+
+/**
+ * Platform environment hints injected for the Watch UI so shared composables stay 100%
+ * Compose Multiplatform compatible while supporting Wear OS round bezels & rotary crowns on Android.
+ */
+@Immutable
+data class WatchEnv(
+    val isRound: Boolean = false,
+    val isWatchHardware: Boolean = false,
+    val rotaryScroll: (ScrollableState) -> Modifier = { Modifier },
+)
+
+val LocalWatchEnv = staticCompositionLocalOf { WatchEnv() }
+
+/** Focused single-purpose pages tailored for small watch screens. */
+internal sealed interface WatchRoute {
+    data object Home : WatchRoute
+    data class Thread(val threadId: String) : WatchRoute
+    data class Request(val threadId: String, val requestId: String) : WatchRoute
+    data class Reply(val threadId: String) : WatchRoute
+    data class ThreadInfo(val threadId: String) : WatchRoute
+    data class ModelPicker(val threadId: String) : WatchRoute
+    data class RuntimeModePicker(val threadId: String) : WatchRoute
+    data object NewThread : WatchRoute
+    data object Machines : WatchRoute
+}
+
+@Composable
+internal fun watchHorizontalPadding(isRound: Boolean): Dp = if (isRound) 16.dp else 10.dp
+
+@Composable
+internal fun watchBottomScrollPadding(isRound: Boolean): Dp = if (isRound) 44.dp else 24.dp
+
+/** Live HH:mm clock string updating every 15 seconds for watch top chrome. */
+@Composable
+internal fun rememberWatchClockText(): String {
+    val formatter = remember { DateTimeFormatter.ofPattern("HH:mm") }
+    var text by remember { mutableStateOf(LocalTime.now().format(formatter)) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            text = LocalTime.now().format(formatter)
+            delay(15_000L)
+        }
+    }
+    return text
+}
+
+/**
+ * Root container for each watch page: OLED-friendly background, safe top clock & back bar,
+ * and automatic centering/insets for round vs rectangular watch screens.
+ */
+@Composable
+internal fun WatchPageScaffold(
+    title: String,
+    subtitle: String? = null,
+    statusDotColor: Color? = null,
+    onBack: (() -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val c = Tf.colors
+    val env = LocalWatchEnv.current
+    val clock = rememberWatchClockText()
+    val horizontalPad = watchHorizontalPadding(env.isRound)
+    val topExtra = if (env.isRound) 10.dp else 4.dp
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(c.bg)
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical)),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .widthIn(max = 360.dp)
+                .padding(top = topExtra),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            // Compact top clock + navigation strip
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = horizontalPad, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (onBack != null) {
+                    Box(
+                        Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(c.s2)
+                            .clickable(onClick = onBack),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(TfIcons.Back, tr("Back", "返回"), Modifier.size(16.dp), tint = c.text)
+                    }
+                }
+                Column(
+                    Modifier.weight(1f),
+                    horizontalAlignment = if (onBack == null && trailing == null) Alignment.CenterHorizontally else Alignment.Start,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        if (statusDotColor != null) {
+                            Box(Modifier.size(7.dp).background(statusDotColor, CircleShape))
+                        }
+                        Text(
+                            text = title,
+                            style = TrefoilType.rowTitle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                            color = c.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    val sub = subtitle?.takeIf { it.isNotBlank() } ?: clock
+                    Text(
+                        text = sub,
+                        style = TrefoilType.meta.copy(fontSize = 11.sp),
+                        color = c.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (trailing != null) {
+                    trailing()
+                } else if (onBack != null) {
+                    Text(
+                        text = clock,
+                        style = TrefoilType.meta.copy(fontSize = 11.sp),
+                        color = c.muted,
+                        maxLines = 1,
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            content()
+        }
+    }
+}
+
+/** Pill-shaped full-width watch button with generous 44dp touch target. */
+@Composable
+internal fun WatchActionPill(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+    subtitle: String? = null,
+    containerColor: Color? = null,
+    contentColor: Color? = null,
+    borderColor: Color? = null,
+    enabled: Boolean = true,
+) {
+    val c = Tf.colors
+    val bg = containerColor ?: c.s2
+    val fg = contentColor ?: c.text
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(22.dp),
+        color = if (enabled) bg else bg.copy(alpha = 0.5f),
+        contentColor = if (enabled) fg else c.muted,
+        border = borderColor?.let { BorderStroke(1.dp, it) },
+        modifier = modifier.fillMaxWidth().heightIn(min = 44.dp),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (icon != null) {
+                Icon(icon, null, Modifier.size(18.dp), tint = if (enabled) fg else c.muted)
+            }
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = label,
+                    style = TrefoilType.rowTitle.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                    color = if (enabled) fg else c.muted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = TrefoilType.meta.copy(fontSize = 11.sp),
+                        color = if (enabled) fg.copy(alpha = 0.72f) else c.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Compact metric chip for top filter/summary row on watch. */
+@Composable
+internal fun WatchMetricChip(
+    label: String,
+    count: Int,
+    dotColor: Color,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(16.dp),
+        color = if (selected) dotColor.copy(alpha = 0.22f) else c.s2,
+        border = if (selected) BorderStroke(1.dp, dotColor) else null,
+        modifier = modifier.heightIn(min = 32.dp),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            Box(Modifier.size(6.dp).background(dotColor, CircleShape))
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = "$label $count",
+                style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium),
+                color = if (selected) dotColor else c.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun WatchSectionTitle(text: String, modifier: Modifier = Modifier) {
+    val c = Tf.colors
+    Text(
+        text = text,
+        style = TrefoilType.section.copy(fontSize = 11.sp),
+        color = c.muted,
+        modifier = modifier.fillMaxWidth().padding(start = 6.dp, top = 8.dp, bottom = 2.dp),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+@Composable
+internal fun WatchCenteredNotice(
+    title: String,
+    body: String,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
+    val c = Tf.colors
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 18.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(title, style = TrefoilType.rowTitle.copy(fontSize = 14.sp), color = c.text, textAlign = TextAlign.Center)
+        Text(body, style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.muted, textAlign = TextAlign.Center)
+        if (actionLabel != null && onAction != null) {
+            WatchActionPill(
+                label = actionLabel,
+                onClick = onAction,
+                containerColor = c.accent,
+                contentColor = c.onAccent,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+    }
+}

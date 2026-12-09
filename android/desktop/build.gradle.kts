@@ -21,6 +21,7 @@ sourceSets {
             exclude("com/tajchert/trefoil/MainActivity.kt")
             exclude("com/tajchert/trefoil/TrefoilViewModel.kt")
             exclude("com/tajchert/trefoil/keepalive/**")
+            exclude("com/tajchert/trefoil/watch/**")
             exclude("com/tajchert/trefoil/notifications/AgentAlertDriver.kt")
             exclude("com/tajchert/trefoil/notifications/AgentAlertNotifier.kt")
             exclude("com/tajchert/trefoil/widget/UsageWidget*.kt")
@@ -83,7 +84,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Exe, TargetFormat.Deb)
             packageName = "Temu3Code"
-            packageVersion = "1.4.1"
+            packageVersion = "1.5.0"
             description = "Temu3Code Desktop Client for T3 Code"
             vendor = "Temu3Code"
             modules("java.desktop", "java.instrument", "java.logging", "java.naming", "java.net.http", "java.prefs", "java.sql", "java.xml", "jdk.crypto.ec", "jdk.unsupported")

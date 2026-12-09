@@ -1,0 +1,188 @@
+package com.tajchert.trefoil.ui.watch
+
+import androidx.compose.runtime.*
+import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.ui.*
+import com.tajchert.trefoil.ui.platform.PlatformBackHandler
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
+
+/**
+ * Top-level Watch UI root. Uses a clean single-page drill-down navigation stack tailored for small
+ * round/square watch screens, while reusing the full-featured [Conversation] (streaming, live work
+ * status, AskQuestionCard, approvals, composer) inside [WatchConversationScreen].
+ */
+@Composable
+fun WatchApp(
+    state: ClientState,
+    savedEnvironments: List<SavedEnvironment>,
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit,
+    onPair: (url: String, name: String, allowInsecureHttp: Boolean) -> Unit,
+    onConnect: (SavedEnvironment) -> Unit,
+    onSelectThread: (String) -> Unit,
+    onSend: (String) -> Unit,
+    onStop: () -> Unit,
+    onRespond: (String, String, Map<String, List<String>>) -> Unit,
+    onLoadActivity: (String) -> Unit,
+    fileDownloadUi: FileDownloadUi,
+    history: ThreadHistoryState,
+    onLoadEarlierHistory: () -> Unit,
+    onStartDraft: (ThreadDraft) -> Unit,
+    onSetRuntimeMode: (RuntimeMode) -> Unit,
+    onSetModel: (ModelOption) -> Unit,
+    onSetModelOption: (String, Any) -> Unit,
+    onSetModelFavorite: (ModelKey, Boolean) -> Unit,
+    onThreadAction: (ThreadTarget, ThreadAction, String?) -> Unit,
+    onThreadShown: (Boolean) -> Unit,
+    onSwitchToStandardUi: () -> Unit,
+    sendFailed: Flow<Unit> = emptyFlow(),
+    composerDrafts: ComposerDraftUi = ComposerDraftUi(),
+    composerAttachments: ComposerAttachmentUi = ComposerAttachmentUi(),
+    submitMessage: (ComposerSubmission, FollowUpMode?) -> Unit = { s, _ -> onSend(s.text) },
+    sendOutcomes: Map<String, SendOutcome> = emptyMap(),
+    sendsInFlight: Set<String> = emptySet(),
+    onConsumeSendOutcome: (String) -> Unit = {},
+    stopPendingKeys: Set<String> = emptySet(),
+    queueOperationKeys: Set<String> = emptySet(),
+    onCancelQueued: (String) -> Unit = {},
+    onSteerQueued: (String) -> Unit = {},
+    onResumeQueue: () -> Unit = {},
+    promptSuggestions: PromptSuggestionUi = PromptSuggestionUi(),
+) {
+    var stack by remember { mutableStateOf<List<WatchRoute>>(listOf(WatchRoute.Home)) }
+    val current = stack.lastOrNull() ?: WatchRoute.Home
+
+    fun push(route: WatchRoute) {
+        if (stack.lastOrNull() != route) stack = stack + route
+    }
+
+    fun pop() {
+        if (stack.size > 1) stack = stack.dropLast(1)
+    }
+
+    fun popToHome() {
+        stack = listOf(WatchRoute.Home)
+    }
+
+    // Keep thread-visibility state accurate so unread tracking & notifications stay consistent.
+    val showingConversation = current is WatchRoute.Thread
+    LaunchedEffect(showingConversation) {
+        onThreadShown(showingConversation)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onThreadShown(false) }
+    }
+
+    PlatformBackHandler(enabled = stack.size > 1) {
+        pop()
+    }
+
+    val otherNeedsYou = remember(state.threads, state.selectedThreadId) {
+        val currentId = state.selectedThreadId
+        threadListRows(state.threads, state.environment?.id).count { it.id != currentId && threadNeedsYou(it) }
+    }
+
+    when (val route = current) {
+        WatchRoute.Home -> WatchThreadListScreen(
+            state = state,
+            savedEnvironments = savedEnvironments,
+            isRefreshing = isRefreshing,
+            onRefresh = onRefresh,
+            onOpenThread = { thread ->
+                onSelectThread(thread.id)
+                push(WatchRoute.Thread(thread.id))
+            },
+            onOpenNewThread = { push(WatchRoute.NewThread) },
+            onOpenMachines = { push(WatchRoute.Machines) },
+        )
+
+        is WatchRoute.Thread -> WatchConversationScreen(
+            state = state,
+            onSend = onSend,
+            onStop = onStop,
+            onRespond = onRespond,
+            onLoadActivity = onLoadActivity,
+            fileDownloadUi = fileDownloadUi,
+            history = history,
+            onLoadEarlierHistory = onLoadEarlierHistory,
+            onSetRuntimeMode = onSetRuntimeMode,
+            onSetModel = onSetModel,
+            onSetModelOption = onSetModelOption,
+            onSetModelFavorite = onSetModelFavorite,
+            sendFailed = sendFailed,
+            composerDrafts = composerDrafts,
+            composerAttachments = composerAttachments,
+            submitMessage = submitMessage,
+            sendOutcomes = sendOutcomes,
+            sendsInFlight = sendsInFlight,
+            onConsumeSendOutcome = onConsumeSendOutcome,
+            stopPendingKeys = stopPendingKeys,
+            queueOperationKeys = queueOperationKeys,
+            onCancelQueued = onCancelQueued,
+            onSteerQueued = onSteerQueued,
+            onResumeQueue = onResumeQueue,
+            promptSuggestions = promptSuggestions,
+            otherNeedsYou = otherNeedsYou,
+            onBack = ::pop,
+            onOpenThread = { targetId ->
+                onSelectThread(targetId)
+                push(WatchRoute.Thread(targetId))
+            },
+            onOpenThreadInfo = { push(WatchRoute.ThreadInfo(route.threadId)) },
+            onOpenModelPicker = { push(WatchRoute.ModelPicker(route.threadId)) },
+        )
+
+        is WatchRoute.ThreadInfo -> WatchThreadInfoScreen(
+            state = state,
+            threadId = route.threadId,
+            onBack = ::pop,
+            onOpenModelPicker = { push(WatchRoute.ModelPicker(route.threadId)) },
+            onOpenRuntimeModePicker = { push(WatchRoute.RuntimeModePicker(route.threadId)) },
+            onThreadAction = onThreadAction,
+            onLeaveThread = ::popToHome,
+        )
+
+        is WatchRoute.ModelPicker -> WatchModelPickerScreen(
+            state = state,
+            onBack = ::pop,
+            onSelectModel = onSetModel,
+        )
+
+        is WatchRoute.RuntimeModePicker -> WatchRuntimeModePickerScreen(
+            state = state,
+            onBack = ::pop,
+            onSelectMode = onSetRuntimeMode,
+        )
+
+        WatchRoute.NewThread -> WatchNewThreadScreen(
+            state = state,
+            onBack = ::pop,
+            onStartThread = { projectId, prompt ->
+                val model = state.selectedModel ?: state.models.firstOrNull()
+                if (model != null) {
+                    val draft = ThreadDraft(
+                        projectId = projectId,
+                        model = model,
+                        runtimeMode = state.selectedRuntimeMode ?: state.defaultRuntimeMode ?: RuntimeMode.ApprovalRequired,
+                        envMode = state.defaultThreadEnvMode ?: ThreadEnvMode.Local,
+                    )
+                    onStartDraft(draft)
+                    onSend(prompt)
+                    stack = listOf(WatchRoute.Home, WatchRoute.Thread(draft.threadId))
+                }
+            },
+        )
+
+        WatchRoute.Machines -> WatchMachinesScreen(
+            state = state,
+            savedEnvironments = savedEnvironments,
+            onBack = ::pop,
+            onConnect = onConnect,
+            onPair = onPair,
+            onSwitchToStandardUi = onSwitchToStandardUi,
+        )
+
+        is WatchRoute.Request, is WatchRoute.Reply -> pop()
+    }
+}
