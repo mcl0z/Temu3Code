@@ -490,7 +490,7 @@ private fun WatchWorkTimerPill(
         shadowElevation = 1.dp,
     ) {
         Row(
-            Modifier.height(24.dp).padding(horizontal = if (maxUnitOnly) 6.dp else 8.dp),
+            Modifier.height(26.dp).padding(horizontal = if (maxUnitOnly) 7.dp else 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(if (maxUnitOnly) 4.dp else 5.dp),
         ) {
@@ -527,10 +527,10 @@ private fun WatchBottomLiveProgressPills(
     onOpenSubagents: () -> Unit = {},
 ) {
     val c = Tf.colors
-    val pillH = 24.dp
+    val pillH = 26.dp
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (crowded) 4.dp else 5.dp),
     ) {
         if (workStartedAt != null) {
             WatchWorkTimerPill(startedAt = workStartedAt, maxUnitOnly = crowded)
@@ -538,7 +538,7 @@ private fun WatchBottomLiveProgressPills(
         if (queuedCount > 0 || queueHeld) {
             val badgeColor = if (queueHeld) c.amber else c.accent
             Surface(
-                onClick = onOpenQueue,
+                modifier = Modifier.clip(CircleShape).clickable(onClick = onOpenQueue),
                 shape = CircleShape,
                 color = if (queueHeld) c.amber.copy(alpha = 0.16f) else c.s2,
                 contentColor = c.text,
@@ -546,7 +546,7 @@ private fun WatchBottomLiveProgressPills(
                 shadowElevation = 1.dp,
             ) {
                 Row(
-                    Modifier.height(pillH).padding(horizontal = if (crowded) 6.dp else 8.dp),
+                    Modifier.height(pillH).padding(horizontal = if (crowded) 7.dp else 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
@@ -578,7 +578,7 @@ private fun WatchBottomLiveProgressPills(
             val totalCount = todoList.steps.size
             val allDone = doneCount == totalCount
             Surface(
-                onClick = onOpenTodo,
+                modifier = Modifier.clip(CircleShape).clickable(onClick = onOpenTodo),
                 shape = CircleShape,
                 color = c.s2,
                 contentColor = c.text,
@@ -586,7 +586,7 @@ private fun WatchBottomLiveProgressPills(
                 shadowElevation = 1.dp,
             ) {
                 Row(
-                    Modifier.height(pillH).padding(horizontal = if (crowded) 6.dp else 8.dp),
+                    Modifier.height(pillH).padding(horizontal = if (crowded) 7.dp else 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
@@ -626,7 +626,7 @@ private fun WatchBottomLiveProgressPills(
                 else -> localizedSubagentPillLabel(subagentBadge.label)
             }
             Surface(
-                onClick = onOpenSubagents,
+                modifier = Modifier.clip(CircleShape).clickable(onClick = onOpenSubagents),
                 shape = CircleShape,
                 color = if (isLive) c.blue.copy(alpha = 0.14f) else c.s2,
                 contentColor = tint,
@@ -634,7 +634,7 @@ private fun WatchBottomLiveProgressPills(
                 shadowElevation = 1.dp,
             ) {
                 Row(
-                    Modifier.height(pillH).padding(horizontal = if (crowded) 6.dp else 7.dp),
+                    Modifier.height(pillH).padding(horizontal = if (crowded) 7.dp else 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
@@ -937,36 +937,36 @@ private fun WatchBottomActionPill(
     onOpenReply: () -> Unit,
 ) {
     val c = Tf.colors
+    val pillH = 26.dp
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (iconOnlyReply) 4.dp else 5.dp),
     ) {
         if (isWorking) {
             Surface(
-                onClick = onStop,
-                enabled = !stopPending,
+                modifier = Modifier.clip(CircleShape).clickable(enabled = !stopPending, onClick = onStop),
                 shape = CircleShape,
                 color = c.red.copy(alpha = 0.22f),
                 border = BorderStroke(1.dp, c.red.copy(alpha = 0.65f)),
             ) {
                 if (canWrite) {
-                    Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(pillH), contentAlignment = Alignment.Center) {
                         if (stopPending) {
                             CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.5.dp, color = c.red)
                         } else {
-                            Icon(TfIcons.Stop, tr("Stop", "停止"), Modifier.size(10.dp), tint = c.red)
+                            Icon(TfIcons.Stop, tr("Stop", "停止"), Modifier.size(11.dp), tint = c.red)
                         }
                     }
                 } else {
                     Row(
-                        Modifier.height(24.dp).padding(horizontal = 9.dp),
+                        Modifier.height(pillH).padding(horizontal = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         if (stopPending) {
                             CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.5.dp, color = c.red)
                         } else {
-                            Icon(TfIcons.Stop, tr("Stop", "停止"), Modifier.size(10.dp), tint = c.red)
+                            Icon(TfIcons.Stop, tr("Stop", "停止"), Modifier.size(11.dp), tint = c.red)
                         }
                         Text(
                             text = if (stopPending) tr("Stopping", "停止中") else tr("Stop", "停止"),
@@ -980,22 +980,22 @@ private fun WatchBottomActionPill(
         }
         if (canWrite) {
             Surface(
-                onClick = onOpenReply,
+                modifier = Modifier.clip(CircleShape).clickable(onClick = onOpenReply),
                 shape = CircleShape,
                 color = c.accent,
                 contentColor = c.onAccent,
             ) {
                 if (iconOnlyReply) {
-                    Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
-                        Icon(TfIcons.Edit, tr("Reply", "回复"), Modifier.size(11.dp), tint = c.onAccent)
+                    Box(Modifier.size(pillH), contentAlignment = Alignment.Center) {
+                        Icon(TfIcons.Edit, tr("Reply", "回复"), Modifier.size(12.dp), tint = c.onAccent)
                     }
                 } else {
                     Row(
-                        Modifier.height(24.dp).padding(horizontal = 9.dp),
+                        Modifier.height(pillH).padding(horizontal = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Icon(TfIcons.Edit, tr("Reply", "回复"), Modifier.size(10.dp), tint = c.onAccent)
+                        Icon(TfIcons.Edit, tr("Reply", "回复"), Modifier.size(11.dp), tint = c.onAccent)
                         Text(
                             text = tr("Reply", "回复"),
                             style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
@@ -1466,15 +1466,15 @@ internal fun WatchCompactChatHeader(
             .background(c.bg.copy(alpha = 0.96f))
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
     ) {
-        val sidePad = if (env.isRound) maxOf(26.dp, maxWidth * 0.16f) else 8.dp
-        val topPad = if (env.isRound) 10.dp else 4.dp
+        val sidePad = if (env.isRound) maxOf(38.dp, maxWidth * 0.19f) else 8.dp
+        val topPad = if (env.isRound) 22.dp else 4.dp
         Column(Modifier.fillMaxWidth()) {
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .padding(start = sidePad, end = sidePad, top = topPad, bottom = 5.dp),
+                    .padding(start = sidePad, end = sidePad, top = topPad, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Box(
                     Modifier

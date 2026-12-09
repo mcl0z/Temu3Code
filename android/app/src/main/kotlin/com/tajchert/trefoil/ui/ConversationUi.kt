@@ -729,8 +729,8 @@ internal fun Conversation(
                     // Wide: the list spans the pane (scrolling and the scrollbar work anywhere) and centres the reading column with its side padding.
                     val sidePadding = if (watchChrome != null) (if (watchEnv.isRound) 18.dp else 10.dp) else if (layout.wide) layout.contentPadding.dp else 16.dp
                     val listModifier = if (watchChrome != null) Modifier.fillMaxSize().then(watchEnv.rotaryScroll(list)) else Modifier.fillMaxSize().nestedScroll(autoHideConnection)
-                    val listTopPad = if (watchChrome != null) (if (watchEnv.isRound) 24.dp else 8.dp) else (if (compactHeight) 8.dp else 16.dp)
-                    val listBottomPad = if (watchChrome != null) (if (watchEnv.isRound) 36.dp else 12.dp) else 8.dp
+                    val listTopPad = if (watchChrome != null) (if (watchEnv.isRound) 34.dp else 26.dp) else (if (compactHeight) 8.dp else 16.dp)
+                    val listBottomPad = if (watchChrome != null) (if (watchEnv.isRound) 50.dp else 42.dp) else 8.dp
                     LazyColumn(listModifier, state = list, contentPadding = PaddingValues(start = sidePadding, end = sidePadding, top = listTopPad, bottom = listBottomPad)) {
                         if (state.busy && entries.isEmpty()) item { LinearProgressIndicator(Modifier.fillMaxWidth(), color = c.accent, trackColor = c.s2) }
                         if (!state.busy && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null) item {
@@ -939,31 +939,33 @@ internal fun Conversation(
                         scaleOut(tween(130, easing = ComposerEmphasizedAccelerate), targetScale = 0.9f) +
                         slideOutVertically(tween(140, easing = ComposerEmphasizedAccelerate)) { it / 2 }
                     val pendingCardCount = remember(state.activities) { countActionablePendingCards(state.activities) }
+                    val floatingBottomPad = if (watchChrome != null) (if (watchEnv.isRound) 46.dp else 40.dp) else 12.dp
+                    val floatingPillHeight = if (watchChrome != null) 28.dp else 32.dp
                     Row(
-                        Modifier.align(Alignment.BottomCenter).padding(12.dp),
+                        Modifier.align(Alignment.BottomCenter).padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = floatingBottomPad),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         AnimatedVisibility(visible = !nearBottom && pendingCardCount > 0, enter = pillEnter, exit = pillExit) {
+                            val jumpToLatest: () -> Unit = { following = true; pendingComposerFocus = false; autoHide = ComposerAutoHideState(); scope.launch { list.animateScrollToItem(list.layoutInfo.totalItemsCount - 1) } }
                             Surface(
-                                onClick = { following = true; pendingComposerFocus = false; autoHide = ComposerAutoHideState(); scope.launch { list.animateScrollToItem(list.layoutInfo.totalItemsCount - 1) } },
-                                modifier = Modifier.focusRing(RoundedCornerShape(16.dp)).handPointer(),
+                                modifier = Modifier.focusRing(RoundedCornerShape(16.dp)).handPointer().clip(RoundedCornerShape(16.dp)).clickable(onClick = jumpToLatest),
                                 shape = RoundedCornerShape(16.dp), color = c.amberSoft, contentColor = c.amber, border = BorderStroke(1.dp, c.amber.copy(alpha = 0.55f)), shadowElevation = 2.dp,
                             ) {
-                                Row(Modifier.height(32.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Icon(TfIcons.Lock, null, Modifier.size(14.dp), tint = c.amber)
+                                Row(Modifier.height(floatingPillHeight).padding(horizontal = if (watchChrome != null) 10.dp else 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    Icon(TfIcons.Lock, null, Modifier.size(13.dp), tint = c.amber)
                                     Text(tr("Action needed", "需要你处理"), style = TrefoilType.meta.copy(color = c.amber))
                                 }
                             }
                         }
                         AnimatedVisibility(visible = !nearBottom && pendingCardCount == 0, enter = pillEnter, exit = pillExit) {
+                            val jumpToLatest: () -> Unit = { following = true; pendingComposerFocus = false; autoHide = ComposerAutoHideState(); scope.launch { list.animateScrollToItem(list.layoutInfo.totalItemsCount - 1) } }
                             Surface(
-                                onClick = { following = true; pendingComposerFocus = false; autoHide = ComposerAutoHideState(); scope.launch { list.animateScrollToItem(list.layoutInfo.totalItemsCount - 1) } },
-                                modifier = Modifier.focusRing(RoundedCornerShape(16.dp)).handPointer(),
+                                modifier = Modifier.focusRing(RoundedCornerShape(16.dp)).handPointer().clip(RoundedCornerShape(16.dp)).clickable(onClick = jumpToLatest),
                                 shape = RoundedCornerShape(16.dp), color = c.s2, contentColor = c.text, border = BorderStroke(1.dp, c.line), shadowElevation = 2.dp,
                             ) {
-                                Row(Modifier.height(32.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Icon(TfIcons.ChevronDown, null, Modifier.size(16.dp)); Text(tr("Latest", "最新"), style = TrefoilType.meta.copy(color = c.text))
+                                Row(Modifier.height(floatingPillHeight).padding(horizontal = if (watchChrome != null) 10.dp else 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    Icon(TfIcons.ChevronDown, null, Modifier.size(15.dp)); Text(tr("Latest", "最新"), style = TrefoilType.meta.copy(color = c.text))
                                 }
                             }
                         }
