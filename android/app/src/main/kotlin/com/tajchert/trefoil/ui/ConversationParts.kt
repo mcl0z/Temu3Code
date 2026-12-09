@@ -733,13 +733,12 @@ internal fun RequestCard(
     respond: (String, String, Map<String, List<String>>) -> Unit,
 ) {
     if (request.questions.isNotEmpty() && request.canApprove) {
-        PendingAnswerRequestCard(
+        val pendingAnswerUi = LocalPendingAnswerUi.current
+        AskQuestionCard(
             request = request,
-            enabled = enabled,
-            draft = draft,
-            onDraft = onDraft,
-            onSubmit = onSubmit,
-            answering = answering,
+            enabled = enabled && request.id !in pendingAnswerUi.pendingIds,
+            respond = respond,
+            onAnswer = pendingAnswerUi.onAnswer,
         )
         return
     }
@@ -897,22 +896,14 @@ private fun PendingAnswerRequestCard(
     }
 }
 
-/** Quick replies for the first pending single-choice question, shown above the composer; [onChoose] sends the choice through the shared answer path. */
+/** Quick replies strip disabled in Temu3Code because AskQuestionCard already shows full vertical option cards. */
 @Composable
 internal fun QuickReplies(
     requests: List<RuntimeRequest>,
     enabled: (RuntimeRequest) -> Boolean,
     onChoose: (RuntimeRequest, Question, String) -> Unit,
 ) {
-    val request = requests.firstOrNull { it.quickReplyQuestion() != null } ?: return
-    val question = request.quickReplyQuestion() ?: return
-    val scroll = rememberScrollState()
-    // Wide: the dock lines the chips up with the reading column (its own side padding replaces the phone's 16dp).
-    ReadingDock {
-        Row(Modifier.fillMaxWidth().horizontalScroll(scroll).padding(horizontal = if (LocalConversationLayout.current.wide) 0.dp else 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            question.options.forEach { option -> TfChip(option, onClick = { onChoose(request, question, option) }, enabled = enabled(request)) }
-        }
-    }
+    return
 }
 
 /** Legacy overload kept for screenshot fixtures and standalone callers. */

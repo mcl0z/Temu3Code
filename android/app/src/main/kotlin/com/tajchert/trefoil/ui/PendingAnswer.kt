@@ -49,8 +49,8 @@ internal val PendingAnswerDraftsSaver: Saver<Map<String, PendingAnswerDraft>, An
 /** A request the composer can answer: it asks questions and this client can respond to it. */
 internal fun RuntimeRequest.isAnswerable(): Boolean = questions.isNotEmpty() && canApprove
 
-/** The request the composer answers while it is pending (the first answerable one), or null for normal messages. */
-internal fun answerModeRequest(requests: List<RuntimeRequest>): RuntimeRequest? = requests.firstOrNull { it.isAnswerable() }
+/** Temu3Code answers questions inside AskQuestionCard rather than hijacking the bottom composer. */
+internal fun answerModeRequest(requests: List<RuntimeRequest>): RuntimeRequest? = null
 
 /**
  * T3: a required multi-select with a minimum needs checked options; typed text cannot stand in for them. The UI's `required`
@@ -263,6 +263,20 @@ internal class PendingAnswerController(initialDrafts: Map<String, PendingAnswerD
         claimed = claimed + request.id
         submitted = submitted + request.id
         onAnswer(request.id, payload.answers, payload.customAnswers)
+    }
+
+    fun submitDirect(
+        requestId: String,
+        answers: Map<String, List<String>>,
+        customAnswers: Map<String, String>,
+        canSend: Boolean,
+        answersPending: Set<String>,
+        onAnswer: (String, Map<String, List<String>>, Map<String, String>) -> Unit,
+    ) {
+        if (!canAnswer(requestId, canSend, answersPending)) return
+        claimed = claimed + requestId
+        submitted = submitted + requestId
+        onAnswer(requestId, answers, customAnswers)
     }
 
     fun advance(

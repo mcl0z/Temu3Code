@@ -70,6 +70,7 @@ internal fun AskQuestionCard(
     request: RuntimeRequest,
     enabled: Boolean,
     respond: (String, String, Map<String, List<String>>) -> Unit,
+    onAnswer: ((String, Map<String, List<String>>, Map<String, String>) -> Unit)? = null,
 ) {
     val questions = request.questions
     if (questions.isEmpty()) return
@@ -120,8 +121,30 @@ internal fun AskQuestionCard(
         !question.required || resolvedAnswerFor(question).isNotEmpty()
 
     fun submitAll() {
-        val payload = questions.associate { q -> q.id to resolvedAnswerFor(q) }.filterValues { it.isNotEmpty() }
-        respond(request.id, "accept", payload)
+        if (onAnswer != null) {
+            val chosen = LinkedHashMap<String, List<String>>()
+            val customMap = LinkedHashMap<String, String>()
+            questions.forEach { q ->
+                val selected = selectedOptionsByQuestion[q.id].orEmpty()
+                val custom = customAnswersByQuestion[q.id].orEmpty().trim()
+                val customOpen = customExpandedByQuestion[q.id] == true
+                when {
+                    q.options.isEmpty() -> if (custom.isNotEmpty()) customMap[q.id] = custom
+                    !q.multiple -> {
+                        if ((customOpen || selected.isEmpty()) && custom.isNotEmpty()) customMap[q.id] = custom
+                        else if (selected.isNotEmpty()) chosen[q.id] = selected.take(1)
+                    }
+                    else -> {
+                        if (selected.isNotEmpty()) chosen[q.id] = selected
+                        if (custom.isNotEmpty()) customMap[q.id] = custom
+                    }
+                }
+            }
+            onAnswer(request.id, chosen, customMap)
+        } else {
+            val payload = questions.associate { q -> q.id to resolvedAnswerFor(q) }.filterValues { it.isNotEmpty() }
+            respond(request.id, "accept", payload)
+        }
     }
 
     fun advanceOrSubmit() {
@@ -151,7 +174,11 @@ internal fun AskQuestionCard(
             selectedOptionsByQuestion = selectedOptionsByQuestion + (question.id to listOf(option))
             customExpandedByQuestion = customExpandedByQuestion + (question.id to false)
             customAnswersByQuestion = customAnswersByQuestion - question.id
-            respond(request.id, "accept", mapOf(question.id to listOf(option)))
+            if (onAnswer != null) {
+                onAnswer(request.id, mapOf(question.id to listOf(option)), emptyMap())
+            } else {
+                respond(request.id, "accept", mapOf(question.id to listOf(option)))
+            }
             return
         }
         val current = selectedOptionsByQuestion[question.id].orEmpty()

@@ -200,7 +200,7 @@ class ConversationUiTest {
         compose.onNode(hasSetTextAction()).assertTextEquals("Draft")
     }
 
-    @Test fun pendingQuestionsAreAnsweredFromTheComposerAndTheDraftComesBack() {
+    @Test fun pendingQuestionsAreAnsweredInAskQuestionCardAndLeaveComposerIntact() {
         val prevLang = appLanguageOverride
         appLanguageOverride = AppLanguageMode.English
         try {
@@ -216,17 +216,18 @@ class ConversationUiTest {
                     }
                 }
             }
-            compose.onNodeWithContentDescription("Next").assertIsNotEnabled()
-            compose.onNodeWithText("Type your answer").performTextInput(" Trefoil 1.0 ")
-            compose.onNodeWithContentDescription("Next").assertIsEnabled().performClick()
-            compose.onNodeWithText("Your answer: Trefoil 1.0").assertExists()
-            compose.onNodeWithContentDescription("Answer").assertIsNotEnabled()
+            // Normal composer stays available without being hijacked.
+            compose.onNodeWithText("Reply…").assertExists()
+            compose.onNodeWithText("Next").assertIsNotEnabled()
+            compose.onNodeWithText("Your answer").performTextInput(" Trefoil 1.0 ")
+            compose.onNodeWithText("Next").assertIsEnabled().performClick()
+            compose.onNodeWithText("Submit").assertIsNotEnabled()
             compose.onNodeWithText("dev").performClick()
-            compose.onNodeWithContentDescription("Answer").assertIsEnabled().performClick()
+            compose.onNodeWithText("Submit").assertIsEnabled().performClick()
             assertEquals(listOf(Triple("ask", mapOf("branch" to listOf("dev")), mapOf("name" to "Trefoil 1.0"))), answers)
             assertTrue(sent.isEmpty())
             // Held: a second tap sends nothing more.
-            compose.onNodeWithContentDescription("Answer").assertIsNotEnabled()
+            compose.onNodeWithText("Submit").assertIsNotEnabled()
             requests.value = emptyList()
             compose.onNodeWithText("Reply…").assertExists()
             compose.onNodeWithContentDescription("Send message").assertExists()
