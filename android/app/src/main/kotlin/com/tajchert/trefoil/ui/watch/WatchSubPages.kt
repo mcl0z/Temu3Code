@@ -51,18 +51,9 @@ internal fun WatchThreadInfoScreen(
         title = tr("Thread details", "对话详情"),
         subtitle = project?.title,
         onBack = onBack,
+        listState = listState,
+        itemSpacing = 8.dp,
     ) {
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize().then(env.rotaryScroll(listState)),
-            contentPadding = PaddingValues(
-                start = watchHorizontalPadding(env.isRound),
-                end = watchHorizontalPadding(env.isRound),
-                top = 4.dp,
-                bottom = watchBottomScrollPadding(env.isRound),
-            ),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
             item(key = "info-summary") {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
@@ -147,7 +138,6 @@ internal fun WatchThreadInfoScreen(
                     )
                 }
             }
-        }
     }
 }
 
@@ -176,18 +166,9 @@ internal fun WatchModelPickerScreen(
         title = tr("Select model", "切换模型"),
         subtitle = tr("${sortedModels.size} available", "共 ${sortedModels.size} 个模型"),
         onBack = onBack,
+        listState = listState,
+        itemSpacing = 7.dp,
     ) {
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize().then(env.rotaryScroll(listState)),
-            contentPadding = PaddingValues(
-                start = watchHorizontalPadding(env.isRound),
-                end = watchHorizontalPadding(env.isRound),
-                top = 4.dp,
-                bottom = watchBottomScrollPadding(env.isRound),
-            ),
-            verticalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
             if (sortedModels.isEmpty()) {
                 item {
                     WatchCenteredNotice(
@@ -219,7 +200,6 @@ internal fun WatchModelPickerScreen(
                     )
                 }
             }
-        }
     }
 }
 
@@ -240,18 +220,9 @@ internal fun WatchRuntimeModePickerScreen(
     WatchPageScaffold(
         title = tr("Runtime mode", "运行模式"),
         onBack = onBack,
+        listState = listState,
+        itemSpacing = 7.dp,
     ) {
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize().then(env.rotaryScroll(listState)),
-            contentPadding = PaddingValues(
-                start = watchHorizontalPadding(env.isRound),
-                end = watchHorizontalPadding(env.isRound),
-                top = 4.dp,
-                bottom = watchBottomScrollPadding(env.isRound),
-            ),
-            verticalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
             items(supported, key = { it.wire }) { mode ->
                 val selected = (state.selectedRuntimeMode ?: state.defaultRuntimeMode ?: RuntimeMode.ApprovalRequired) == mode
                 WatchActionPill(
@@ -267,7 +238,6 @@ internal fun WatchRuntimeModePickerScreen(
                     },
                 )
             }
-        }
     }
 }
 
@@ -294,18 +264,9 @@ internal fun WatchNewThreadScreen(
         onBack = {
             if (chosenProjectId != null) chosenProjectId = null else onBack()
         },
+        listState = listState,
+        itemSpacing = 7.dp,
     ) {
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize().then(env.rotaryScroll(listState)),
-            contentPadding = PaddingValues(
-                start = watchHorizontalPadding(env.isRound),
-                end = watchHorizontalPadding(env.isRound),
-                top = 4.dp,
-                bottom = watchBottomScrollPadding(env.isRound),
-            ),
-            verticalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
             if (chosenProject == null) {
                 if (state.projects.isEmpty()) {
                     item {
@@ -373,7 +334,6 @@ internal fun WatchNewThreadScreen(
                     }
                 }
             }
-        }
     }
 }
 
@@ -420,18 +380,9 @@ internal fun WatchMachinesScreen(
         title = tr("Machines & status", "设备与状态"),
         subtitle = state.environment?.name,
         onBack = onBack,
+        listState = listState,
+        itemSpacing = 8.dp,
     ) {
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize().then(env.rotaryScroll(listState)),
-            contentPadding = PaddingValues(
-                start = watchHorizontalPadding(env.isRound),
-                end = watchHorizontalPadding(env.isRound),
-                top = 4.dp,
-                bottom = watchBottomScrollPadding(env.isRound),
-            ),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
             // Live quota + CPU / RAM card
             if (state.connection == ConnectionStatus.Connected && (limitPct != null || hostRes != null)) {
                 item(key = "watch-status-card") {
@@ -583,7 +534,6 @@ internal fun WatchMachinesScreen(
                     onClick = onSwitchToStandardUi,
                 )
             }
-        }
     }
 }
 

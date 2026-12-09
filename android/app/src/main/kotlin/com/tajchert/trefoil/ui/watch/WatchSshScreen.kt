@@ -59,18 +59,9 @@ internal fun WatchSshConnectScreen(
         subtitle = initial?.name?.takeIf { it.isNotBlank() },
         statusDotColor = if (busy) c.amber else c.accent,
         onBack = onBack,
+        listState = listState,
+        itemSpacing = 8.dp,
     ) {
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize().then(env.rotaryScroll(listState)),
-            contentPadding = PaddingValues(
-                start = watchHorizontalPadding(env.isRound),
-                end = watchHorizontalPadding(env.isRound),
-                top = 4.dp,
-                bottom = watchBottomScrollPadding(env.isRound),
-            ),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
             if (busy) {
                 item(key = "ssh-busy") {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -255,7 +246,6 @@ internal fun WatchSshConnectScreen(
                     },
                 )
             }
-        }
     }
 }
 
@@ -275,18 +265,9 @@ internal fun WatchSshHostKeyScreen(
         subtitle = "${hostKey.host}:${hostKey.port}",
         statusDotColor = c.amber,
         onBack = onCancel,
+        listState = listState,
+        itemSpacing = 8.dp,
     ) {
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize().then(env.rotaryScroll(listState)),
-            contentPadding = PaddingValues(
-                start = watchHorizontalPadding(env.isRound),
-                end = watchHorizontalPadding(env.isRound),
-                top = 4.dp,
-                bottom = watchBottomScrollPadding(env.isRound),
-            ),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
             item(key = "hostkey-detail") {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
@@ -323,7 +304,6 @@ internal fun WatchSshHostKeyScreen(
                     onClick = onCancel,
                 )
             }
-        }
     }
 }
 

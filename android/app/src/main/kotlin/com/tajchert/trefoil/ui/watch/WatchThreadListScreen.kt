@@ -72,10 +72,28 @@ internal fun WatchThreadListScreen(
         ConnectionStatus.Error -> tr("Connection error", "连接异常")
     }
 
+    val visibleItems: List<Pair<String, List<ThreadSummary>>> = remember(
+        filter, needsThreads, pinnedThreads, workingThreads, recentThreads, unreadIds,
+    ) {
+        when (filter) {
+            WatchListFilter.NeedsYou -> listOf(l10n("Needs you", "需要处理") to needsThreads)
+            WatchListFilter.Working -> listOf(l10n("Working", "处理中") to workingThreads)
+            WatchListFilter.Unread -> listOf(l10n("Unread", "未读") to recentThreads.filter { it.id in unreadIds })
+            WatchListFilter.All -> buildList {
+                if (needsThreads.isNotEmpty()) add(l10n("Needs you", "需要处理") to needsThreads)
+                if (workingThreads.isNotEmpty()) add(l10n("Working", "处理中") to workingThreads)
+                if (pinnedThreads.isNotEmpty()) add(l10n("Pinned", "已置顶") to pinnedThreads)
+                if (recentThreads.isNotEmpty()) add(l10n("Recent", "最近") to recentThreads.take(20))
+            }
+        }.filter { it.second.isNotEmpty() }
+    }
+
     WatchPageScaffold(
         title = machineTitle,
         subtitle = subtitleText,
         statusDotColor = statusColor,
+        listState = listState,
+        itemSpacing = 7.dp,
         trailing = {
             Surface(
                 onClick = onOpenMachines,
@@ -90,63 +108,25 @@ internal fun WatchThreadListScreen(
         },
     ) {
         if (state.environment == null && savedEnvironments.isEmpty()) {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize().then(env.rotaryScroll(listState)),
-                contentPadding = PaddingValues(
-                    start = watchHorizontalPadding(env.isRound),
-                    end = watchHorizontalPadding(env.isRound),
-                    bottom = watchBottomScrollPadding(env.isRound),
-                ),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                item {
-                    WatchCenteredNotice(
-                        title = tr("Connect T3 Code", "连接 T3 Code"),
-                        body = tr("Connect over SSH or pair with a link directly on your watch.", "直接在手表上通过 SSH 或配对链接连接机器。"),
-                        actionLabel = tr("Connect over SSH", "通过 SSH 连接"),
-                        onAction = onOpenSsh,
-                    )
-                }
-                item {
-                    WatchActionPill(
-                        label = tr("Pair with link", "配对链接连接"),
-                        icon = TfIcons.Link,
-                        onClick = onOpenMachines,
-                    )
-                }
+            item(key = "watch-connect-notice") {
+                WatchCenteredNotice(
+                    title = tr("Connect T3 Code", "连接 T3 Code"),
+                    body = tr("Connect over SSH or pair with a link directly on your watch.", "直接在手表上通过 SSH 或配对链接连接机器。"),
+                    actionLabel = tr("Connect over SSH", "通过 SSH 连接"),
+                    onAction = onOpenSsh,
+                )
+            }
+            item(key = "watch-pair-btn") {
+                WatchActionPill(
+                    label = tr("Pair with link", "配对链接连接"),
+                    icon = TfIcons.Link,
+                    onClick = onOpenMachines,
+                )
             }
             return@WatchPageScaffold
         }
 
-        val visibleItems: List<Pair<String, List<ThreadSummary>>> = remember(
-            filter, needsThreads, pinnedThreads, workingThreads, recentThreads, unreadIds,
-        ) {
-            when (filter) {
-                WatchListFilter.NeedsYou -> listOf(l10n("Needs you", "需要处理") to needsThreads)
-                WatchListFilter.Working -> listOf(l10n("Working", "处理中") to workingThreads)
-                WatchListFilter.Unread -> listOf(l10n("Unread", "未读") to recentThreads.filter { it.id in unreadIds })
-                WatchListFilter.All -> buildList {
-                    if (needsThreads.isNotEmpty()) add(l10n("Needs you", "需要处理") to needsThreads)
-                    if (workingThreads.isNotEmpty()) add(l10n("Working", "处理中") to workingThreads)
-                    if (pinnedThreads.isNotEmpty()) add(l10n("Pinned", "已置顶") to pinnedThreads)
-                    if (recentThreads.isNotEmpty()) add(l10n("Recent", "最近") to recentThreads.take(20))
-                }
-            }.filter { it.second.isNotEmpty() }
-        }
-
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize().then(env.rotaryScroll(listState)),
-            contentPadding = PaddingValues(
-                start = watchHorizontalPadding(env.isRound),
-                end = watchHorizontalPadding(env.isRound),
-                top = 2.dp,
-                bottom = watchBottomScrollPadding(env.isRound),
-            ),
-            verticalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
-            if (isRefreshing || state.busy) {
+        if (isRefreshing || state.busy) {
                 item(key = "watch-loading") {
                     LinearProgressIndicator(
                         Modifier.fillMaxWidth().padding(horizontal = 8.dp).height(2.dp),
@@ -254,7 +234,6 @@ internal fun WatchThreadListScreen(
                     onClick = onRefresh,
                 )
             }
-        }
     }
 }
 
