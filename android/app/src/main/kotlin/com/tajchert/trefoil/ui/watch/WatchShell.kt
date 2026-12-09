@@ -12,14 +12,21 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.TrefoilType
@@ -106,84 +113,130 @@ internal fun WatchPageScaffold(
         val headerHorizontalPad = if (env.isRound) maxOf(28.dp, screenW * 0.17f) else 10.dp
         val topExtra = if (env.isRound) maxOf(14.dp, screenH * 0.06f) else 4.dp
 
+        // Scroll-coupled collapsible header: scrolls 1:1 upward off-screen with the list instead of pinning at top.
+        var headerHeightPx by remember { mutableFloatStateOf(0f) }
+        var headerOffsetPx by remember { mutableFloatStateOf(0f) }
+        val headerScrollConnection = remember {
+            object : NestedScrollConnection {
+                override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                    val dy = available.y
+                    if (dy < 0f && headerHeightPx > 0f && headerOffsetPx > -headerHeightPx) {
+                        val next = (headerOffsetPx + dy).coerceIn(-headerHeightPx, 0f)
+                        val consumed = next - headerOffsetPx
+                        headerOffsetPx = next
+                        return Offset(0f, consumed)
+                    }
+                    return Offset.Zero
+                }
+
+                override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                    val dy = available.y
+                    if (dy > 0f && headerHeightPx > 0f && headerOffsetPx < 0f) {
+                        val next = (headerOffsetPx + dy).coerceIn(-headerHeightPx, 0f)
+                        val used = next - headerOffsetPx
+                        headerOffsetPx = next
+                        return Offset(0f, used)
+                    }
+                    return Offset.Zero
+                }
+            }
+        }
+
         Column(
             Modifier
                 .fillMaxSize()
                 .widthIn(max = 360.dp)
-                .padding(top = topExtra),
+                .nestedScroll(headerScrollConnection),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            if (env.isRound) {
-                // Round screen: centered micro-clock on top, then nav + title safely inside the wider chord.
-                Text(
-                    text = clock,
-                    style = TrefoilType.meta.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
-                    color = c.muted,
-                    maxLines = 1,
-                )
-                Spacer(Modifier.height(2.dp))
-            }
-            Row(
+            Column(
                 Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = headerHorizontalPad, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                if (onBack != null) {
-                    Box(
-                        Modifier
-                            .size(30.dp)
-                            .clip(CircleShape)
-                            .background(c.s2)
-                            .clickable(onClick = onBack),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(TfIcons.Back, tr("Back", "返回"), Modifier.size(15.dp), tint = c.text)
-                    }
-                }
-                Column(
-                    Modifier.weight(1f),
-                    horizontalAlignment = if (onBack == null && trailing == null) Alignment.CenterHorizontally else Alignment.Start,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        if (statusDotColor != null) {
-                            Box(Modifier.size(7.dp).background(statusDotColor, CircleShape))
+                    .clipToBounds()
+                    .layout { measurable, constraints ->
+                        val placeable = measurable.measure(constraints)
+                        headerHeightPx = placeable.height.toFloat()
+                        val offset = headerOffsetPx.coerceIn(-placeable.height.toFloat(), 0f)
+                        val visibleH = (placeable.height + offset.roundToInt()).coerceIn(0, placeable.height)
+                        layout(placeable.width, visibleH) {
+                            placeable.placeRelative(0, offset.roundToInt())
                         }
-                        Text(
-                            text = title,
-                            style = TrefoilType.rowTitle.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
-                            color = c.text,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
                     }
-                    val sub = subtitle?.takeIf { it.isNotBlank() } ?: if (env.isRound) null else clock
-                    if (!sub.isNullOrBlank()) {
-                        Text(
-                            text = sub,
-                            style = TrefoilType.meta.copy(fontSize = 10.sp),
-                            color = c.muted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                if (trailing != null) {
-                    trailing()
-                } else if (!env.isRound && onBack != null) {
+                    .padding(top = topExtra),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                if (env.isRound) {
+                    // Round screen: centered micro-clock on top, then nav + title safely inside the wider chord.
                     Text(
                         text = clock,
-                        style = TrefoilType.meta.copy(fontSize = 11.sp),
+                        style = TrefoilType.meta.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
                         color = c.muted,
                         maxLines = 1,
                     )
+                    Spacer(Modifier.height(2.dp))
                 }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = headerHorizontalPad, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (onBack != null) {
+                        Box(
+                            Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(c.s2)
+                                .clickable(onClick = onBack),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(TfIcons.Back, tr("Back", "返回"), Modifier.size(15.dp), tint = c.text)
+                        }
+                    }
+                    Column(
+                        Modifier.weight(1f),
+                        horizontalAlignment = if (onBack == null && trailing == null) Alignment.CenterHorizontally else Alignment.Start,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            if (statusDotColor != null) {
+                                Box(Modifier.size(7.dp).background(statusDotColor, CircleShape))
+                            }
+                            Text(
+                                text = title,
+                                style = TrefoilType.rowTitle.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+                                color = c.text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        val sub = subtitle?.takeIf { it.isNotBlank() } ?: if (env.isRound) null else clock
+                        if (!sub.isNullOrBlank()) {
+                            Text(
+                                text = sub,
+                                style = TrefoilType.meta.copy(fontSize = 10.sp),
+                                color = c.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (trailing != null) {
+                        trailing()
+                    } else if (!env.isRound && onBack != null) {
+                        Text(
+                            text = clock,
+                            style = TrefoilType.meta.copy(fontSize = 11.sp),
+                            color = c.muted,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
             }
-            Spacer(Modifier.height(4.dp))
             content()
         }
     }

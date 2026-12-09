@@ -4,6 +4,7 @@ import androidx.compose.runtime.*
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.*
 import com.tajchert.trefoil.ui.platform.PlatformBackHandler
+import com.tajchert.trefoil.ui.settings.AppThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 
@@ -36,6 +37,7 @@ fun WatchApp(
     onThreadAction: (ThreadTarget, ThreadAction, String?) -> Unit,
     onThreadShown: (Boolean) -> Unit,
     onSwitchToStandardUi: () -> Unit,
+    onSetThemeMode: (AppThemeMode) -> Unit = {},
     onSshConnect: (SshConnectionInput) -> Unit = {},
     sshHostKey: SshHostKey? = null,
     onTrustSsh: () -> Unit = {},
@@ -232,6 +234,7 @@ fun WatchApp(
             onPair = onPair,
             onOpenSsh = { push(WatchRoute.Ssh) },
             onSwitchToStandardUi = onSwitchToStandardUi,
+            onSetThemeMode = onSetThemeMode,
         )
 
         WatchRoute.Ssh -> WatchSshConnectScreen(

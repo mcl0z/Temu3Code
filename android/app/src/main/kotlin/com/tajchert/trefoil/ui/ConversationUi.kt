@@ -9,10 +9,9 @@ import com.tajchert.trefoil.ui.platform.rememberPlatformMultiFilePicker
 import com.tajchert.trefoil.ui.shell.RegisterShortcut
 import com.tajchert.trefoil.ui.shell.ShortcutId
 import com.tajchert.trefoil.ui.shell.alternateFollowUp
+import com.tajchert.trefoil.ui.watch.ConversationChromeScaffold
 import com.tajchert.trefoil.ui.watch.LocalWatchConversationChrome
 import com.tajchert.trefoil.ui.watch.LocalWatchEnv
-import com.tajchert.trefoil.ui.watch.WatchCompactChatBottomBar
-import com.tajchert.trefoil.ui.watch.WatchCompactChatHeader
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ContentTransform
@@ -679,15 +678,13 @@ internal fun Conversation(
             val conversationTitle = if (draft != null) tr("New thread", "新建对话") else thread?.title?.ifBlank { tr("Untitled conversation", "无标题对话") } ?: tr("Conversation", "对话")
             val conversationWorking = conversationIsWorking(state.activeRunId, providerStartingUi, compactionUi.isCompacting, providerSubagentLive)
             val conversationStartingLabel = if (compactionUi.isCompacting) tr("Compacting", "压缩中") else providerStartingUi?.label
-            Column(Modifier.fillMaxSize()) {
-                if (watchChrome != null) {
-                    WatchCompactChatHeader(
-                        title = conversationTitle,
-                        working = conversationWorking,
-                        startingLabel = conversationStartingLabel,
-                        onBack = watchChrome.onBack,
-                    )
-                } else {
+            ConversationChromeScaffold(
+                watchChrome = watchChrome,
+                title = conversationTitle,
+                working = conversationWorking,
+                startingLabel = conversationStartingLabel,
+                forceShowBottomDock = entries.isEmpty() && !state.busy,
+                phoneHeader = {
                     ConversationHeader(
                         title = conversationTitle,
                         projectTitle = project?.title, branch = thread?.branch?.takeIf { it.isNotBlank() },
@@ -726,20 +723,15 @@ internal fun Conversation(
                         },
                         onClose = { findOpen = false },
                     )
-                }
-                CompositionLocalProvider(LocalUriHandler provides timelineUriHandler) { Box(Modifier.weight(1f)) {
+                },
+                timeline = { frameModifier ->
+                CompositionLocalProvider(LocalUriHandler provides timelineUriHandler) { Box(frameModifier) {
                     // Wide: the list spans the pane (scrolling and the scrollbar work anywhere) and centres the reading column with its side padding.
-                    val sidePadding = when {
-                        watchChrome != null -> if (watchEnv.isRound) 18.dp else 10.dp
-                        layout.wide -> layout.contentPadding.dp
-                        else -> 16.dp
-                    }
-                    val listModifier = if (watchChrome != null) {
-                        Modifier.fillMaxSize().then(watchEnv.rotaryScroll(list))
-                    } else {
-                        Modifier.fillMaxSize().nestedScroll(autoHideConnection)
-                    }
-                    LazyColumn(listModifier, state = list, contentPadding = PaddingValues(start = sidePadding, end = sidePadding, top = if (compactHeight) 8.dp else 16.dp, bottom = 8.dp)) {
+                    val sidePadding = if (watchChrome != null) (if (watchEnv.isRound) 18.dp else 10.dp) else if (layout.wide) layout.contentPadding.dp else 16.dp
+                    val listModifier = if (watchChrome != null) Modifier.fillMaxSize().then(watchEnv.rotaryScroll(list)) else Modifier.fillMaxSize().nestedScroll(autoHideConnection)
+                    val listTopPad = if (watchChrome != null) (if (watchEnv.isRound) 24.dp else 8.dp) else (if (compactHeight) 8.dp else 16.dp)
+                    val listBottomPad = if (watchChrome != null) (if (watchEnv.isRound) 36.dp else 12.dp) else 8.dp
+                    LazyColumn(listModifier, state = list, contentPadding = PaddingValues(start = sidePadding, end = sidePadding, top = listTopPad, bottom = listBottomPad)) {
                         if (state.busy && entries.isEmpty()) item { LinearProgressIndicator(Modifier.fillMaxWidth(), color = c.accent, trackColor = c.s2) }
                         if (!state.busy && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null) item {
                             Column(Modifier.fillMaxWidth().padding(vertical = 56.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -989,20 +981,9 @@ internal fun Conversation(
                         }
                     }
                 } }
+                },
+                bottomDock = { dockVisible, onDoneAction ->
                 // The composer owns its bottom insets: it rides above the keyboard, or above the navigation bar when closed.
-                if (watchChrome != null) {
-                    WatchCompactChatBottomBar(
-                        draftText = text,
-                        canSend = canSend && !workspaceHold && !readOnly,
-                        working = conversationWorking,
-                        stopPending = stopPending,
-                        hasModels = state.models.isNotEmpty(),
-                        onStop = interrupt,
-                        onOpenReply = watchChrome.onOpenReply,
-                        onOpenModelPicker = watchChrome.onOpenModelPicker,
-                        onOpenThreadInfo = watchChrome.onOpenThreadInfo,
-                    )
-                } else {
                 ConversationBottomDock(
                     state = state,
                     rawState = rawState,
@@ -1014,8 +995,8 @@ internal fun Conversation(
                     handoff = handoff,
                     selectedHandoff = selectedHandoff,
                     workspace = workspace,
-                    dockedTodoList = dockedTodo?.todoList,
-                    composerCollapsed = composerCollapsed,
+                    dockedTodoList = if (watchChrome != null) null else dockedTodo?.todoList,
+                    composerCollapsed = if (watchChrome != null) !dockVisible else composerCollapsed,
                     reducedMotion = reducedMotion,
                     providerSubagent = providerSubagent,
                     turnEnded = turnEnded,
@@ -1039,8 +1020,8 @@ internal fun Conversation(
                     onSetModel = onSetModel,
                     onSetModelOption = onSetModelOption,
                     onSetModelFavorite = onSetModelFavorite,
-                    interrupt = interrupt,
-                    submit = { v, m, mv -> submit(v, m, moveOn = mv) },
+                    interrupt = { interrupt(); onDoneAction() },
+                    submit = { v, m, mv -> submit(v, m, moveOn = mv).also { if (it) onDoneAction() } },
                     queueOperationKeys = queueOperationKeys,
                     onCancelQueued = onCancelQueued,
                     onSteerQueued = onSteerQueued,
@@ -1048,7 +1029,7 @@ internal fun Conversation(
                     promptSuggestions = promptSuggestions,
                     sideChat = sideChat,
                     sideNotice = sideNotice,
-                    onStartSideChat = ::startSideChat,
+                    onStartSideChat = { q -> startSideChat(q); onDoneAction() },
                     workspaceHold = workspaceHold,
                     commandUi = commandUi,
                     compacting = compactionUi.isCompacting,
@@ -1059,8 +1040,8 @@ internal fun Conversation(
                     onFocusRequestConsumed = { pendingComposerFocus = false },
                     sendMoveOn = sendMoveOn,
                 )
-                }
-            }
+                },
+            )
         }
     }
 }

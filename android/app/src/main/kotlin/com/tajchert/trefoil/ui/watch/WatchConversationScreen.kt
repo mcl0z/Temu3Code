@@ -1,5 +1,10 @@
 package com.tajchert.trefoil.ui.watch
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,7 +21,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -28,26 +40,145 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 
 /**
- * Watch-specific chrome overrides injected into the untouched native [Conversation] screen via
- * [LocalWatchConversationChrome]. When non-null, [Conversation] keeps 100% of its phone timeline
- * rendering intact (streaming, live work/thinking/tools/subagents, folded turns, RequestCard,
- * HtmlRender, history paging, scroll-to-bottom) and swaps ONLY the top header and bottom dock
- * for round-watch-safe compact bars.
+ * Watch-specific chrome controller injected into the untouched native [Conversation] screen via
+ * [LocalWatchConversationChrome]. Keeping state & overlay layout in this small file prevents
+ * adding any control-flow branches or local vars inside the giant `Conversation()` composable.
  */
-@Immutable
-internal data class WatchConversationChrome(
+@Stable
+internal class WatchConversationChrome(
     val onOpenReply: () -> Unit,
     val onOpenModelPicker: () -> Unit,
     val onOpenThreadInfo: () -> Unit,
     val onBack: () -> Unit,
-)
+) {
+    var barsVisible by mutableStateOf(false)
+
+    fun hideBars() {
+        barsVisible = false
+    }
+}
 
 internal val LocalWatchConversationChrome = staticCompositionLocalOf<WatchConversationChrome?> { null }
 
 /**
+ * Scroll gesture detector for Watch conversation chrome:
+ * - Swiping top-to-bottom (finger drags down, positive totalY) reveals the header & native bottom composer.
+ * - Swiping bottom-to-top (finger drags up, negative totalY) hides them back to 100% full-screen timeline.
+ */
+internal class WatchChromeScrollConnection(
+    private val showThresholdPx: Float,
+    private val hideThresholdPx: Float,
+    private val chrome: WatchConversationChrome,
+) : NestedScrollConnection {
+    private var accumulatedY = 0f
+
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+        if (source != NestedScrollSource.UserInput) return Offset.Zero
+        val totalY = consumed.y + available.y
+        if (totalY == 0f) return Offset.Zero
+        accumulatedY = if ((accumulatedY > 0f) == (totalY > 0f)) accumulatedY + totalY else totalY
+        if (!chrome.barsVisible && accumulatedY >= showThresholdPx) {
+            accumulatedY = 0f
+            chrome.barsVisible = true
+        } else if (chrome.barsVisible && accumulatedY <= -hideThresholdPx) {
+            accumulatedY = 0f
+            chrome.barsVisible = false
+        }
+        return Offset.Zero
+    }
+}
+
+/**
+ * Small standalone layout frame used by `Conversation(...)` so Watch mode floats the compact
+ * header and native bottom composer over the 100% full-screen timeline without adding any
+ * extra branches or local mutable vars to `Conversation(...)` (keeps K2 DFA fast and lean).
+ */
+@Composable
+internal fun ConversationChromeScaffold(
+    watchChrome: WatchConversationChrome?,
+    title: String,
+    working: Boolean,
+    startingLabel: String?,
+    forceShowBottomDock: Boolean,
+    phoneHeader: @Composable () -> Unit,
+    timeline: @Composable (Modifier) -> Unit,
+    bottomDock: @Composable (dockVisible: Boolean, onDoneAction: () -> Unit) -> Unit,
+) {
+    if (watchChrome == null) {
+        Column(Modifier.fillMaxSize()) {
+            phoneHeader()
+            Box(Modifier.weight(1f)) {
+                timeline(Modifier.fillMaxSize())
+            }
+            bottomDock(true) {}
+        }
+        return
+    }
+
+    val c = Tf.colors
+    val watchEnv = LocalWatchEnv.current
+    val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val dockVisible = watchChrome.barsVisible || forceShowBottomDock
+
+    LaunchedEffect(watchChrome.barsVisible) {
+        if (!watchChrome.barsVisible) {
+            focusManager.clearFocus()
+            keyboard?.hide()
+        }
+    }
+
+    val scrollConnection = remember(density, watchChrome) {
+        WatchChromeScrollConnection(
+            showThresholdPx = with(density) { 16.dp.toPx() },
+            hideThresholdPx = with(density) { 14.dp.toPx() },
+            chrome = watchChrome,
+        )
+    }
+
+    val dismissAfterAction: () -> Unit = {
+        watchChrome.hideBars()
+        focusManager.clearFocus()
+        keyboard?.hide()
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        timeline(Modifier.fillMaxSize().nestedScroll(scrollConnection))
+
+        AnimatedVisibility(
+            visible = watchChrome.barsVisible,
+            modifier = Modifier.align(Alignment.TopCenter),
+            enter = slideInVertically { -it } + fadeIn(),
+            exit = slideOutVertically { -it } + fadeOut(),
+        ) {
+            WatchCompactChatHeader(
+                title = title,
+                working = working,
+                startingLabel = startingLabel,
+                onBack = watchChrome.onBack,
+                onOpenThreadInfo = {
+                    watchChrome.hideBars()
+                    watchChrome.onOpenThreadInfo()
+                },
+            )
+        }
+
+        Box(
+            Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .then(if (dockVisible) Modifier.background(c.bg.copy(alpha = 0.96f)) else Modifier)
+                .then(if (watchEnv.isRound && dockVisible) Modifier.padding(start = 6.dp, end = 6.dp, bottom = 8.dp) else Modifier),
+        ) {
+            bottomDock(dockVisible, dismissAfterAction)
+        }
+    }
+}
+
+/**
  * Watch conversation screen: directly delegates to the full native [Conversation] composable so
- * every bit of phone timeline rendering is preserved untouched, while replacing only the header
- * and bottom composer dock via [LocalWatchConversationChrome].
+ * every bit of phone timeline rendering and the native bottom composer are preserved intact.
  */
 @Composable
 internal fun WatchConversationScreen(
@@ -84,7 +215,7 @@ internal fun WatchConversationScreen(
     onOpenThreadInfo: () -> Unit,
     onOpenModelPicker: () -> Unit,
 ) {
-    val chrome = remember(onOpenReply, onOpenModelPicker, onOpenThreadInfo, onBack) {
+    val chrome = remember(threadId, onOpenReply, onOpenModelPicker, onOpenThreadInfo, onBack) {
         WatchConversationChrome(
             onOpenReply = onOpenReply,
             onOpenModelPicker = onOpenModelPicker,
@@ -131,8 +262,8 @@ internal fun WatchConversationScreen(
 }
 
 /**
- * Ultra-compact single-row conversation header tailored for round & square watch screens.
- * Keeps horizontal chord insets safe on circular dials so back arrow and title never clip.
+ * Compact floating single-row header for Watch conversations (shown on swipe-down, hidden on swipe-up).
+ * Keeps circular bezel insets safe and includes quick access to Thread Details (model/mode/actions).
  */
 @Composable
 internal fun WatchCompactChatHeader(
@@ -140,13 +271,14 @@ internal fun WatchCompactChatHeader(
     working: Boolean,
     startingLabel: String?,
     onBack: () -> Unit,
+    onOpenThreadInfo: () -> Unit,
 ) {
     val c = Tf.colors
     val env = LocalWatchEnv.current
     BoxWithConstraints(
         Modifier
             .fillMaxWidth()
-            .background(c.bg)
+            .background(c.bg.copy(alpha = 0.96f))
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
     ) {
         val sidePad = if (env.isRound) maxOf(28.dp, maxWidth * 0.17f) else 8.dp
@@ -180,6 +312,16 @@ internal fun WatchCompactChatHeader(
                 if (working) {
                     WorkingSpinner(size = 12.dp)
                 }
+                Box(
+                    Modifier
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .background(c.s2)
+                        .clickable(onClick = onOpenThreadInfo),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(TfIcons.More, tr("Details", "详情"), Modifier.size(14.dp), tint = c.text)
+                }
             }
             HorizontalDivider(color = c.line.copy(alpha = 0.65f))
         }
@@ -187,148 +329,7 @@ internal fun WatchCompactChatHeader(
 }
 
 /**
- * Ultra-compact single-row bottom input/action bar tailored for round & square watch screens.
- * Replaces the tall phone composer + todo + quick-phrase strips so the native timeline keeps
- * maximum height, while every button keeps a full 32dp+ hit target inside the bottom circular chord.
- */
-@Composable
-internal fun WatchCompactChatBottomBar(
-    draftText: String,
-    canSend: Boolean,
-    working: Boolean,
-    stopPending: Boolean,
-    hasModels: Boolean,
-    onStop: () -> Unit,
-    onOpenReply: () -> Unit,
-    onOpenModelPicker: () -> Unit,
-    onOpenThreadInfo: () -> Unit,
-) {
-    val c = Tf.colors
-    val env = LocalWatchEnv.current
-    BoxWithConstraints(
-        Modifier
-            .fillMaxWidth()
-            .background(c.bg)
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)),
-    ) {
-        val sidePad = if (env.isRound) maxOf(28.dp, maxWidth * 0.16f) else 8.dp
-        val bottomPad = if (env.isRound) 10.dp else 5.dp
-        Column(Modifier.fillMaxWidth()) {
-            HorizontalDivider(color = c.line.copy(alpha = 0.65f))
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(start = sidePad, end = sidePad, top = 5.dp, bottom = bottomPad),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                // Compact reply pill — taps open the spacious full-screen WatchReplyScreen.
-                Surface(
-                    onClick = onOpenReply,
-                    enabled = canSend,
-                    shape = RoundedCornerShape(16.dp),
-                    color = if (canSend) c.s2 else c.s1,
-                    border = BorderStroke(1.dp, if (draftText.isNotBlank()) c.accent.copy(alpha = 0.7f) else c.line),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(32.dp),
-                ) {
-                    Row(
-                        Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        Icon(
-                            TfIcons.Edit,
-                            contentDescription = tr("Reply", "回复"),
-                            modifier = Modifier.size(13.dp),
-                            tint = if (draftText.isNotBlank()) c.accent else c.muted,
-                        )
-                        Text(
-                            text = draftText.trim().ifBlank { tr("Reply…", "回复…") },
-                            style = TrefoilType.meta.copy(fontSize = 12.sp),
-                            color = if (draftText.isNotBlank()) c.text else c.muted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-
-                if (working) {
-                    // Prominent circular Stop button while generating.
-                    Surface(
-                        onClick = onStop,
-                        enabled = !stopPending,
-                        shape = CircleShape,
-                        color = c.red.copy(alpha = 0.18f),
-                        border = BorderStroke(1.dp, c.red.copy(alpha = 0.65f)),
-                        modifier = Modifier.size(32.dp),
-                    ) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            if (stopPending) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(14.dp),
-                                    strokeWidth = 1.8.dp,
-                                    color = c.red,
-                                )
-                            } else {
-                                Icon(
-                                    TfIcons.Stop,
-                                    contentDescription = tr("Stop", "停止"),
-                                    modifier = Modifier.size(14.dp),
-                                    tint = c.red,
-                                )
-                            }
-                        }
-                    }
-                } else if (hasModels) {
-                    // Quick model switcher when idle.
-                    Surface(
-                        onClick = onOpenModelPicker,
-                        shape = CircleShape,
-                        color = c.s2,
-                        border = BorderStroke(1.dp, c.line),
-                        modifier = Modifier.size(32.dp),
-                    ) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Icon(
-                                TfIcons.Sparkle,
-                                contentDescription = tr("Model", "模型"),
-                                modifier = Modifier.size(14.dp),
-                                tint = c.accent,
-                            )
-                        }
-                    }
-                }
-
-                // Thread details / runtime mode / actions page.
-                Surface(
-                    onClick = onOpenThreadInfo,
-                    shape = CircleShape,
-                    color = c.s2,
-                    border = BorderStroke(1.dp, c.line),
-                    modifier = Modifier.size(32.dp),
-                ) {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Icon(
-                            TfIcons.More,
-                            contentDescription = tr("Details", "详情"),
-                            modifier = Modifier.size(15.dp),
-                            tint = c.text,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-/**
- * Dedicated full-screen watch reply screen: spacious un-squished keyboard input + big Send button
- * + vertical full-width quick-phrase buttons (never truncated horizontally on round screens).
+ * Dedicated full-screen watch reply screen (optional quick-phrase view).
  */
 @Composable
 internal fun WatchReplyScreen(

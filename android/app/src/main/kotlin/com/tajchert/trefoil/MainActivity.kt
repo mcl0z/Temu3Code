@@ -440,7 +440,7 @@ class MainActivity : ComponentActivity() {
                     onRunStorageCleanup = model::runStorageCleanup,
                     providerActionBusy = providerActionBusy,
                     settingsNotice = settingsNotice,
-                    appVersionLabel = "v0.33.3",
+                    appVersionLabel = "v0.33.4",
                 )
             }
             val watchHardware = remember { com.tajchert.trefoil.watch.isWatchHardware(this@MainActivity) }
@@ -475,6 +475,10 @@ class MainActivity : ComponentActivity() {
                     com.tajchert.trefoil.ui.LocalThreadReadUi provides threadReadUi,
                     com.tajchert.trefoil.ui.watch.LocalWatchEnv provides watchEnv,
                 ) { if (useWatchUi) {
+                    com.tajchert.trefoil.ui.TrefoilTheme(
+                        darkTheme = if (watchHardware) true else androidx.compose.foundation.isSystemInDarkTheme(),
+                        appearance = appearance,
+                    ) {
                     com.tajchert.trefoil.ui.watch.WatchApp(
                         state = state.copy(error = notice ?: state.error, busy = working || state.busy),
                         savedEnvironments = environments,
@@ -500,6 +504,9 @@ class MainActivity : ComponentActivity() {
                         onSwitchToStandardUi = {
                             model.updateAppearance(appearance.copy(watchUiMode = com.tajchert.trefoil.ui.settings.WatchUiMode.Standard))
                         },
+                        onSetThemeMode = { mode ->
+                            model.updateAppearance(appearance.copy(themeMode = mode))
+                        },
                         onSshConnect = model::connectSsh,
                         sshHostKey = sshHostKey,
                         onTrustSsh = model::trustSsh,
@@ -520,6 +527,7 @@ class MainActivity : ComponentActivity() {
                         onResumeQueue = model::resumeQueue,
                         promptSuggestions = promptSuggestionUi,
                     )
+                    }
                 } else TrefoilApp(
                 onThreadShown = { shown -> threadVisibleOnScreen = shown; model.setThreadShown(shown) },
                 onHtmlPreviewTheme = model::setHtmlPreviewTheme,

@@ -20,6 +20,7 @@ import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.*
 import com.tajchert.trefoil.ui.settings.LocalClientAppearance
+import com.tajchert.trefoil.ui.settings.AppThemeMode
 import com.tajchert.trefoil.ui.settings.WatchUiMode
 import kotlin.math.roundToInt
 
@@ -386,6 +387,7 @@ internal fun WatchMachinesScreen(
     onPair: (url: String, name: String, allowInsecureHttp: Boolean) -> Unit,
     onOpenSsh: () -> Unit,
     onSwitchToStandardUi: () -> Unit,
+    onSetThemeMode: (AppThemeMode) -> Unit = {},
 ) {
     val c = Tf.colors
     val env = LocalWatchEnv.current
@@ -529,6 +531,45 @@ internal fun WatchMachinesScreen(
                         }
                     }
                 }
+            }
+
+            // Theme mode switcher so watch background color can be changed anytime (Dark / Light / System)
+            item(key = "watch-theme-header") { WatchSectionTitle(tr("Theme", "主题背景")) }
+            item(key = "watch-theme-dark") {
+                val selected = appearance.themeMode == AppThemeMode.Dark
+                WatchActionPill(
+                    label = tr("Dark", "深色背景"),
+                    subtitle = if (selected) tr("Active", "当前使用") else null,
+                    icon = if (selected) TfIcons.Check else TfIcons.Sparkle,
+                    containerColor = if (selected) c.accent.copy(alpha = 0.2f) else c.s2,
+                    contentColor = if (selected) c.accent else c.text,
+                    borderColor = if (selected) c.accent else null,
+                    onClick = { onSetThemeMode(AppThemeMode.Dark) },
+                )
+            }
+            item(key = "watch-theme-light") {
+                val selected = appearance.themeMode == AppThemeMode.Light
+                WatchActionPill(
+                    label = tr("Light", "浅色背景"),
+                    subtitle = if (selected) tr("Active", "当前使用") else null,
+                    icon = if (selected) TfIcons.Check else TfIcons.Settings,
+                    containerColor = if (selected) c.accent.copy(alpha = 0.2f) else c.s2,
+                    contentColor = if (selected) c.accent else c.text,
+                    borderColor = if (selected) c.accent else null,
+                    onClick = { onSetThemeMode(AppThemeMode.Light) },
+                )
+            }
+            item(key = "watch-theme-system") {
+                val selected = appearance.themeMode == AppThemeMode.System
+                WatchActionPill(
+                    label = tr("Auto / System", "自动（手表默认深色）"),
+                    subtitle = if (selected) tr("Active", "当前使用") else null,
+                    icon = if (selected) TfIcons.Check else TfIcons.Refresh,
+                    containerColor = if (selected) c.accent.copy(alpha = 0.2f) else c.s2,
+                    contentColor = if (selected) c.accent else c.text,
+                    borderColor = if (selected) c.accent else null,
+                    onClick = { onSetThemeMode(AppThemeMode.System) },
+                )
             }
 
             // Always allow switching back to Standard UI in one tap
