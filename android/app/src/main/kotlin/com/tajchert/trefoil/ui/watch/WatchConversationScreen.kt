@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.*
 import com.tajchert.trefoil.ui.adaptive.LocalCompactHeight
+import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import com.tajchert.trefoil.ui.platform.rememberPlatformMultiFilePicker
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
@@ -256,53 +257,70 @@ internal fun ConversationChromeScaffold(
                 )
             }
 
-            // Auto-hiding bottom action pill: reveals either on swipe-down OR when reaching the bottom edge
-            // of the conversation (via touch or rotary crown), and never duplicates the top status text.
+            // Unified bottom stack so Reply/Stop NEVER covers the live timer (`● 3m 58s`) or Todo pill (`☰ 1/5`).
             val showBottomAction = (watchChrome.barsVisible || bottomEdgeRevealed || forceShowBottomDock) &&
                 (effectiveKind == WatchChatStatusKind.Working || watchChrome.canWrite)
-            // Bottom curved-style live timer (`● 3m 58s`) + Todo progress (`☰ 1/5`) pills when action pill is hidden
             val activeWorkStart = if (effectiveKind == WatchChatStatusKind.Working) liveStatus.workStartedAt else null
             val todoList = liveStatus.todoList
-            val showLivePills = !showBottomAction && (activeWorkStart != null || (todoList != null && todoList.steps.isNotEmpty()))
-            AnimatedVisibility(
-                visible = showLivePills,
-                modifier = Modifier.align(Alignment.BottomCenter),
-                enter = fadeIn(),
-                exit = fadeOut(),
-            ) {
-                WatchBottomLiveProgressPills(
-                    workStartedAt = activeWorkStart,
-                    todoList = todoList,
-                    liveSubagentCount = liveStatus.liveSubagentCount,
-                    onOpenTodo = { if (todoList != null) todoSheetOpen = true },
-                )
-            }
+            val showLivePills = activeWorkStart != null || (todoList != null && todoList.steps.isNotEmpty())
+            val env = LocalWatchEnv.current
 
-            // Auto-hiding bottom action pill: reveals either on swipe-down OR when reaching the bottom edge
-            // of the conversation (via touch or rotary crown), and never duplicates the top status text.
-            AnimatedVisibility(
-                visible = showBottomAction,
-                modifier = Modifier.align(Alignment.BottomCenter),
-                enter = slideInVertically { it } + fadeIn(),
-                exit = slideOutVertically { it } + fadeOut(),
-            ) {
-                WatchBottomActionPill(
-                    isWorking = effectiveKind == WatchChatStatusKind.Working,
-                    stopPending = watchChrome.stopPending,
-                    onStop = {
-                        bottomEdgeRevealed = false
-                        watchChrome.onStop()
-                        watchChrome.hideBars()
-                    },
-                    onOpenReply = {
-                        bottomEdgeRevealed = false
-                        watchChrome.hideBars()
-                        watchChrome.onOpenReply()
-                    },
-                )
+            if (showLivePills || showBottomAction) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color.Transparent, c.bg.copy(alpha = 0.80f), c.bg.copy(alpha = 0.96f)),
+                            ),
+                        )
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+                        .padding(top = 8.dp, bottom = if (env.isRound) 9.dp else 5.dp),
+                    contentAlignment = Alignment.BottomCenter,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        AnimatedVisibility(
+                            visible = showLivePills,
+                            enter = fadeIn(),
+                            exit = fadeOut(),
+                        ) {
+                            WatchBottomLiveProgressPills(
+                                workStartedAt = activeWorkStart,
+                                todoList = todoList,
+                                liveSubagentCount = liveStatus.liveSubagentCount,
+                                onOpenTodo = { if (todoList != null) todoSheetOpen = true },
+                            )
+                        }
+                        AnimatedVisibility(
+                            visible = showBottomAction,
+                            enter = slideInVertically { it } + fadeIn(),
+                            exit = slideOutVertically { it } + fadeOut(),
+                        ) {
+                            WatchBottomActionPill(
+                                isWorking = effectiveKind == WatchChatStatusKind.Working,
+                                stopPending = watchChrome.stopPending,
+                                onStop = {
+                                    bottomEdgeRevealed = false
+                                    watchChrome.onStop()
+                                    watchChrome.hideBars()
+                                },
+                                onOpenReply = {
+                                    bottomEdgeRevealed = false
+                                    watchChrome.hideBars()
+                                    watchChrome.onOpenReply()
+                                },
+                            )
+                        }
+                    }
+                }
             }
 
             // Watch-friendly full-screen Todo checklist overlay when tapping the `1/5` pill
+            PlatformBackHandler(enabled = todoSheetOpen) { todoSheetOpen = false }
             if (todoSheetOpen && todoList != null) {
                 WatchTodoChecklistOverlay(
                     todoList = todoList,
@@ -325,23 +343,10 @@ private fun WatchBottomLiveProgressPills(
     onOpenTodo: () -> Unit,
 ) {
     val c = Tf.colors
-    val env = LocalWatchEnv.current
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(Color.Transparent, c.bg.copy(alpha = 0.78f), c.bg.copy(alpha = 0.96f)),
-                ),
-            )
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
-            .padding(top = 8.dp, bottom = if (env.isRound) 9.dp else 5.dp),
-        contentAlignment = Alignment.Center,
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
             if (workStartedAt != null) {
                 ComposerWorkTimerPill(startedAt = workStartedAt)
             }
@@ -402,7 +407,6 @@ private fun WatchBottomLiveProgressPills(
                     }
                 }
             }
-        }
     }
 }
 
@@ -535,65 +539,51 @@ private fun WatchBottomActionPill(
     onOpenReply: () -> Unit,
 ) {
     val c = Tf.colors
-    val env = LocalWatchEnv.current
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(Color.Transparent, c.bg.copy(alpha = 0.80f), c.bg.copy(alpha = 0.96f)),
-                ),
-            )
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
-            .padding(top = 10.dp, bottom = if (env.isRound) 10.dp else 6.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (isWorking) {
-            Surface(
-                onClick = onStop,
-                enabled = !stopPending,
-                shape = RoundedCornerShape(16.dp),
-                color = c.red.copy(alpha = 0.20f),
-                border = BorderStroke(1.dp, c.red.copy(alpha = 0.65f)),
+    if (isWorking) {
+        Surface(
+            onClick = onStop,
+            enabled = !stopPending,
+            shape = RoundedCornerShape(16.dp),
+            color = c.red.copy(alpha = 0.22f),
+            border = BorderStroke(1.dp, c.red.copy(alpha = 0.65f)),
+        ) {
+            Row(
+                Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                Row(
-                    Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    if (stopPending) {
-                        CircularProgressIndicator(Modifier.size(11.dp), strokeWidth = 1.5.dp, color = c.red)
-                    } else {
-                        Icon(TfIcons.Stop, tr("Stop", "停止"), Modifier.size(11.dp), tint = c.red)
-                    }
-                    Text(
-                        text = if (stopPending) tr("Stopping…", "正在停止…") else tr("Stop", "停止"),
-                        style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
-                        color = c.red,
-                        maxLines = 1,
-                    )
+                if (stopPending) {
+                    CircularProgressIndicator(Modifier.size(11.dp), strokeWidth = 1.5.dp, color = c.red)
+                } else {
+                    Icon(TfIcons.Stop, tr("Stop", "停止"), Modifier.size(11.dp), tint = c.red)
                 }
+                Text(
+                    text = if (stopPending) tr("Stopping…", "正在停止…") else tr("Stop", "停止"),
+                    style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                    color = c.red,
+                    maxLines = 1,
+                )
             }
-        } else {
-            Surface(
-                onClick = onOpenReply,
-                shape = RoundedCornerShape(16.dp),
-                color = c.accent,
-                contentColor = c.onAccent,
+        }
+    } else {
+        Surface(
+            onClick = onOpenReply,
+            shape = RoundedCornerShape(16.dp),
+            color = c.accent,
+            contentColor = c.onAccent,
+        ) {
+            Row(
+                Modifier.padding(horizontal = 14.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                Row(
-                    Modifier.padding(horizontal = 14.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Icon(TfIcons.Edit, tr("Reply", "回复"), Modifier.size(11.dp), tint = c.onAccent)
-                    Text(
-                        text = tr("Reply", "回复"),
-                        style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
-                        color = c.onAccent,
-                        maxLines = 1,
-                    )
-                }
+                Icon(TfIcons.Edit, tr("Reply", "回复"), Modifier.size(11.dp), tint = c.onAccent)
+                Text(
+                    text = tr("Reply", "回复"),
+                    style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                    color = c.onAccent,
+                    maxLines = 1,
+                )
             }
         }
     }
@@ -607,6 +597,7 @@ private fun WatchBottomActionPill(
 internal fun WatchConversationScreen(
     state: ClientState,
     threadId: String,
+    draft: ThreadDraft? = null,
     onSend: (String) -> Unit,
     onStop: () -> Unit,
     onRespond: (String, String, Map<String, List<String>>) -> Unit,
@@ -671,8 +662,11 @@ internal fun WatchConversationScreen(
         )
     }
 
+    val isArchived = thread != null && (thread.archived || thread.archivedAt != null)
+    val activeDraft = draft?.takeIf { it.threadId == threadId }
+
     SideEffect {
-        chrome.canWrite = state.connection == ConnectionStatus.Connected && state.canWrite
+        chrome.canWrite = !isArchived && state.connection == ConnectionStatus.Connected && (if (activeDraft != null) state.canLaunchThreads else state.canWrite)
         chrome.stopPending = isStopPending
         chrome.statusKind = when {
             state.connection != ConnectionStatus.Connected -> WatchChatStatusKind.Disconnected
@@ -697,6 +691,7 @@ internal fun WatchConversationScreen(
             fileDownloadUi = fileDownloadUi,
             history = history,
             onLoadEarlierHistory = onLoadEarlierHistory,
+            draft = activeDraft,
             onSetRuntimeMode = onSetRuntimeMode,
             onSetModel = onSetModel,
             onSetModelOption = onSetModelOption,

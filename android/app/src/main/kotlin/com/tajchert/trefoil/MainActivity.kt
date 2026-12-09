@@ -445,7 +445,7 @@ class MainActivity : ComponentActivity() {
                     onRunStorageCleanup = model::runStorageCleanup,
                     providerActionBusy = providerActionBusy,
                     settingsNotice = settingsNotice,
-                    appVersionLabel = "v0.34.2",
+                    appVersionLabel = "v0.34.3",
                 )
             }
             val watchHardware = remember { com.tajchert.trefoil.watch.isWatchHardware(this@MainActivity) }
@@ -511,6 +511,22 @@ class MainActivity : ComponentActivity() {
                     },
                 )
             }
+            val watchCacheStorage = remember {
+                val cacheFile = java.io.File(this@MainActivity.filesDir, "watch_home_cache_v1.json")
+                val writeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+                com.tajchert.trefoil.ui.watch.WatchCacheStorage(
+                    readJson = { runCatching { if (cacheFile.exists()) cacheFile.readText(Charsets.UTF_8) else null }.getOrNull() },
+                    writeJson = { payload ->
+                        writeExecutor.execute {
+                            runCatching {
+                                val tmp = java.io.File(this@MainActivity.filesDir, "watch_home_cache_v1.json.tmp")
+                                tmp.writeText(payload, Charsets.UTF_8)
+                                tmp.renameTo(cacheFile)
+                            }
+                        }
+                    },
+                )
+            }
             val fileDownloadUiObj = FileDownloadUi(state.environment?.id, state.selectedThreadId,
                 state.connection == com.tajchert.trefoil.core.model.ConnectionStatus.Connected && (state.canRead || state.canWrite), downloads,
                 { environmentId, threadId, reference -> model.fileDownloads.download(reference, environmentId, threadId) },
@@ -530,6 +546,7 @@ class MainActivity : ComponentActivity() {
                     com.tajchert.trefoil.ui.screens.LocalThreadBrowserUi provides threadBrowserUi,
                     com.tajchert.trefoil.ui.LocalThreadReadUi provides threadReadUi,
                     com.tajchert.trefoil.ui.watch.LocalWatchEnv provides watchEnv,
+                    com.tajchert.trefoil.ui.watch.LocalWatchCacheStorage provides watchCacheStorage,
                 ) { if (useWatchUi) {
                     val watchAppearance = remember(appearance) {
                         appearance.copy(fontScale = (appearance.fontScale * 0.84f).coerceIn(0.76f, 1.15f))
@@ -559,6 +576,8 @@ class MainActivity : ComponentActivity() {
                         history = state.threadHistory,
                         onLoadEarlierHistory = model::loadEarlierHistory,
                         onStartDraft = model::startDraft,
+                        draft = draft,
+                        onClearDraft = model::cancelDraft,
                         onSetRuntimeMode = model::setRuntimeMode,
                         onSetModel = model::setModel,
                         onSetModelOption = model::setModelOption,

@@ -113,7 +113,7 @@ internal fun WatchModelPickerScreen(
                     model = highlighted,
                     providers = state.providers,
                     values = values,
-                    enabled = applied || isDraft,
+                    enabled = true,
                     threadSelection = !isDraft,
                     onSetOption = onSetModelOption,
                     onDone = onBack,

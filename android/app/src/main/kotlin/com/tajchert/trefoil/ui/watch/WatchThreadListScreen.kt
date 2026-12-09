@@ -203,23 +203,32 @@ internal fun WatchThreadListScreen(
         }
 
         if (visibleSections.isEmpty()) {
-            item(key = "watch-empty") {
-                WatchCenteredNotice(
-                    title = when (filter) {
-                        WatchListFilter.All -> tr("No active threads", "暂无对话")
-                        WatchListFilter.Archived -> tr("No archived threads", "暂无已归档对话")
-                        WatchListFilter.Settled -> tr("No settled threads", "暂无已结束对话")
-                        WatchListFilter.Working -> tr("Nothing running", "暂无工作中任务")
-                        else -> tr("All clear", "全部清空")
-                    },
-                    body = if (filter == WatchListFilter.All) {
-                        tr("Start a new thread or switch machine below.", "可在下方新建对话或切换设备。")
-                    } else {
-                        tr("Tap the filter again to show all threads.", "再次点击筛选可查看全部对话。")
-                    },
-                    actionLabel = if (filter != WatchListFilter.All) tr("Show all", "查看全部") else null,
-                    onAction = if (filter != WatchListFilter.All) ({ filter = WatchListFilter.All }) else null,
-                )
+            if (filter == WatchListFilter.All && threadListLoading(state)) {
+                item(key = "watch-syncing") {
+                    WatchCenteredNotice(
+                        title = tr("Syncing threads…", "正在同步对话…"),
+                        body = tr("Connecting to ${state.environment?.name ?: "host"}…", "正在连接 ${state.environment?.name ?: "主机"}…"),
+                    )
+                }
+            } else {
+                item(key = "watch-empty") {
+                    WatchCenteredNotice(
+                        title = when (filter) {
+                            WatchListFilter.All -> tr("No active threads", "暂无对话")
+                            WatchListFilter.Archived -> tr("No archived threads", "暂无已归档对话")
+                            WatchListFilter.Settled -> tr("No settled threads", "暂无已结束对话")
+                            WatchListFilter.Working -> tr("Nothing running", "暂无工作中任务")
+                            else -> tr("All clear", "全部清空")
+                        },
+                        body = if (filter == WatchListFilter.All) {
+                            tr("Start a new thread or switch machine below.", "可在下方新建对话或切换设备。")
+                        } else {
+                            tr("Tap the filter again to show all threads.", "再次点击筛选可查看全部对话。")
+                        },
+                        actionLabel = if (filter != WatchListFilter.All) tr("Show all", "查看全部") else null,
+                        onAction = if (filter != WatchListFilter.All) ({ filter = WatchListFilter.All }) else null,
+                    )
+                }
             }
         } else {
             visibleSections.forEach { section ->

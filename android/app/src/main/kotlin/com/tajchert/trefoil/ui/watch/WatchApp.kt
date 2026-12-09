@@ -30,6 +30,8 @@ fun WatchApp(
     history: ThreadHistoryState,
     onLoadEarlierHistory: () -> Unit,
     onStartDraft: (ThreadDraft) -> Unit,
+    draft: ThreadDraft? = null,
+    onClearDraft: () -> Unit = {},
     onSetRuntimeMode: (RuntimeMode) -> Unit,
     onSetModel: (ModelOption) -> Unit,
     onSetModelOption: (String, Any) -> Unit,
@@ -66,8 +68,9 @@ fun WatchApp(
     var stack by remember { mutableStateOf<List<WatchRoute>>(listOf(WatchRoute.Home)) }
     val current = stack.lastOrNull() ?: WatchRoute.Home
 
-    // In-memory snapshot cache for instant home & conversation reopen across reconnects/navigation
-    val cache = remember { WatchStateCache() }
+    // Disk + memory snapshot cache for instant cold-start home list & seamless conversation switching
+    val cacheStorage = LocalWatchCacheStorage.current
+    val cache = remember(cacheStorage) { WatchStateCache(storage = cacheStorage) }
     val activeThreadRouteId = when (current) {
         is WatchRoute.Thread -> current.threadId
         is WatchRoute.Reply -> current.threadId
@@ -77,17 +80,36 @@ fun WatchApp(
         else -> null
     }
     cache.record(state)
-    val effectiveState = remember(state, activeThreadRouteId) { cache.merge(state, activeThreadRouteId) }
+    val effectiveState = remember(state, activeThreadRouteId, savedEnvironments) {
+        cache.merge(state, activeThreadRouteId, savedEnvironments)
+    }
+
+    // When a newly launched draft thread settles into a real server threadId, update the watch route stack
+    // so Thread Info / Model Picker / Reply all resolve the real thread instead of the temporary draft id.
+    LaunchedEffect(state.selectedThreadId, draft) {
+        val realId = state.selectedThreadId
+        val top = stack.lastOrNull()
+        if (draft == null && !realId.isNullOrBlank() && top is WatchRoute.Thread && top.threadId != realId) {
+            stack = stack.dropLast(1) + WatchRoute.Thread(realId)
+        }
+    }
 
     fun push(route: WatchRoute) {
         if (stack.lastOrNull() != route) stack = stack + route
     }
 
     fun pop() {
-        if (stack.size > 1) stack = stack.dropLast(1)
+        if (stack.size > 1) {
+            val leaving = stack.lastOrNull()
+            stack = stack.dropLast(1)
+            if (leaving is WatchRoute.Thread && stack.lastOrNull() == WatchRoute.Home && draft != null) {
+                onClearDraft()
+            }
+        }
     }
 
     fun popToHome() {
+        if (draft != null) onClearDraft()
         stack = listOf(WatchRoute.Home)
     }
 
@@ -166,6 +188,7 @@ fun WatchApp(
         is WatchRoute.Thread -> WatchConversationScreen(
             state = effectiveState,
             threadId = route.threadId,
+            draft = draft,
             onSend = onSend,
             onStop = onStop,
             onRespond = onRespond,

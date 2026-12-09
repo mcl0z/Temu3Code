@@ -1,20 +1,56 @@
 package com.tajchert.trefoil.ui.watch
 
+import androidx.compose.runtime.staticCompositionLocalOf
 import com.tajchert.trefoil.core.model.*
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 /**
- * Lightweight in-memory snapshot cache for the Watch UI so home lists and recently opened
- * conversations render immediately during watch wake-up, reconnects, or rapid back/forth jumps
- * without flashing empty screens while fresh server data arrives.
+ * Platform storage hook for persisting Watch home snapshots (threads & projects) across cold
+ * restarts and background kills while keeping `ui/watch` 100% Compose Multiplatform compatible.
+ */
+data class WatchCacheStorage(
+    val readJson: () -> String? = { null },
+    val writeJson: (String) -> Unit = {},
+)
+
+val LocalWatchCacheStorage = staticCompositionLocalOf { WatchCacheStorage() }
+
+@Serializable
+private data class WatchDiskEnvCache(
+    val threads: List<ThreadSummary> = emptyList(),
+    val projects: List<Project> = emptyList(),
+)
+
+@Serializable
+private data class WatchDiskCachePayload(
+    val version: Int = 1,
+    val lastEnvId: String? = null,
+    val envs: Map<String, WatchDiskEnvCache> = emptyMap(),
+)
+
+/**
+ * Two-tier Watch snapshot cache:
+ * 1. Disk-persisted home list (`threads` & `projects` per machine) loaded synchronously on cold
+ *    start so Watch home opens instantly with cached conversations even offline or after process kill.
+ * 2. In-memory LRU cache of the last 20 opened conversations (`messages`, `activities`, `runs`,
+ *    model & runtime selection) so jumping back and forth never flashes blank screens.
  */
 internal class WatchStateCache(
+    private val storage: WatchCacheStorage = WatchCacheStorage(),
     private val maxCachedThreads: Int = 20,
 ) {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = false
+    }
+
     private data class HomeSnapshot(
         val threads: List<ThreadSummary>,
         val projects: List<Project>,
-        val models: List<ModelOption>,
-        val providers: List<ProviderInstance>,
+        val models: List<ModelOption> = emptyList(),
+        val providers: List<ProviderInstance> = emptyList(),
     )
 
     private data class ThreadSnapshot(
@@ -28,9 +64,29 @@ internal class WatchStateCache(
 
     private val homeByEnv = LinkedHashMap<String, HomeSnapshot>()
     private val threadSnapshots = LinkedHashMap<String, ThreadSnapshot>(maxCachedThreads + 1, 0.75f, true)
+    private var lastEnvId: String? = null
+    private var lastDiskSignature: String = ""
+
+    init {
+        val raw = runCatching { storage.readJson() }.getOrNull()
+        if (!raw.isNullOrBlank()) {
+            runCatching { json.decodeFromString<WatchDiskCachePayload>(raw) }.getOrNull()?.let { payload ->
+                lastEnvId = payload.lastEnvId
+                payload.envs.forEach { (envId, envCache) ->
+                    if (envCache.threads.isNotEmpty() || envCache.projects.isNotEmpty()) {
+                        homeByEnv[envId] = HomeSnapshot(
+                            threads = envCache.threads,
+                            projects = envCache.projects,
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     fun record(state: ClientState) {
         val envId = state.environment?.id ?: return
+        lastEnvId = envId
         val prevHome = homeByEnv[envId]
         val nextThreads = if (state.threads.isNotEmpty()) state.threads else prevHome?.threads.orEmpty()
         val nextProjects = if (state.projects.isNotEmpty()) state.projects else prevHome?.projects.orEmpty()
@@ -43,6 +99,7 @@ internal class WatchStateCache(
                 models = nextModels,
                 providers = nextProviders,
             )
+            persistHomeIfChanged(envId, nextThreads, nextProjects)
         }
 
         val tid = state.selectedThreadId
@@ -63,11 +120,40 @@ internal class WatchStateCache(
         }
     }
 
+    private fun persistHomeIfChanged(envId: String, threads: List<ThreadSummary>, projects: List<Project>) {
+        if (threads.isEmpty() && projects.isEmpty()) return
+        val topThreads = threads.take(80)
+        val sig = "$envId:${topThreads.size}:${topThreads.firstOrNull()?.id}:${topThreads.firstOrNull()?.updatedAt}:${projects.size}"
+        if (sig == lastDiskSignature) return
+        lastDiskSignature = sig
+        val payload = WatchDiskCachePayload(
+            version = 1,
+            lastEnvId = lastEnvId,
+            envs = homeByEnv.entries.take(6).associate { (id, snap) ->
+                id to WatchDiskEnvCache(
+                    threads = snap.threads.take(80),
+                    projects = snap.projects.take(40),
+                )
+            },
+        )
+        runCatching { storage.writeJson(json.encodeToString(payload)) }
+    }
+
     /** Applies cached home list & active conversation timeline whenever live data is temporarily empty. */
-    fun merge(state: ClientState, activeThreadId: String?): ClientState {
-        val envId = state.environment?.id ?: return state
+    fun merge(
+        state: ClientState,
+        activeThreadId: String?,
+        savedEnvironments: List<SavedEnvironment> = emptyList(),
+    ): ClientState {
+        val envId = state.environment?.id
+            ?: lastEnvId?.takeIf { id -> savedEnvironments.any { it.id == id } }
+            ?: savedEnvironments.firstOrNull()?.id
+            ?: return state
         val home = homeByEnv[envId]
         var merged = state
+        if (merged.environment == null) {
+            savedEnvironments.firstOrNull { it.id == envId }?.let { merged = merged.copy(environment = it) }
+        }
         if (home != null) {
             if (merged.threads.isEmpty() && home.threads.isNotEmpty()) merged = merged.copy(threads = home.threads)
             if (merged.projects.isEmpty() && home.projects.isNotEmpty()) merged = merged.copy(projects = home.projects)
