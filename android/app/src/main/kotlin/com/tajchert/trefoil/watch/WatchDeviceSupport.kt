@@ -90,7 +90,7 @@ internal fun Modifier.androidWatchRotaryScroll(scrollableState: ScrollableState)
         if (windowFocused && !rotaryPaused) {
             withFrameNanos { }
             runCatching { focusRequester.requestFocus() }
-            delay(80L)
+            delay(240L)
             if (!hasFocus && windowFocused && !rotaryPaused) {
                 runCatching { focusRequester.requestFocus() }
             }

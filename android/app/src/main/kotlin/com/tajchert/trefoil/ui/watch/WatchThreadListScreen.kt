@@ -68,16 +68,24 @@ internal fun WatchThreadListScreen(
             }
         }
     }
+    val activeBrowserCount = remember(state.screens) {
+        state.screens.effectiveAllBrowsers.size + state.screens.effectiveAllDevices.size
+    }
     val now = remember(state.threads.size) { System.currentTimeMillis() }
 
-    // Directly reuse the exact phone-side shelf & section engine so sorting, snoozed, settled,
-    // archived, pinned order, and child-approval bubbling stay 100% consistent with phone UI.
-    val shelves = remember(state.threads, envId, now) { threadShelves(state.threads, now) }
-    val allSections = remember(shelves) { threadSections(shelves, ThreadFilter.All) }
-    val sectionMap = remember(allSections) { allSections.associateBy { it.title } }
+    // Directly reuse the exact phone-side shelf & section engine in a single memoized pass.
+    val derivedShelves = remember(state.threads, envId, now) {
+        val shelves = threadShelves(state.threads, now)
+        val allSections = threadSections(shelves, ThreadFilter.All)
+        val sectionMap = allSections.associateBy { it.title }
+        val workingThreads = threadSections(shelves, ThreadFilter.Working).flatMap { it.threads }
+        Triple(allSections, sectionMap, workingThreads)
+    }
+    val allSections = derivedShelves.first
+    val sectionMap = derivedShelves.second
+    val workingThreads = derivedShelves.third
 
     val needsThreads = sectionMap["Needs you"]?.threads.orEmpty()
-    val workingThreads = remember(shelves) { threadSections(shelves, ThreadFilter.Working).flatMap { it.threads } }
     val recentThreads = sectionMap["Recent"]?.threads.orEmpty()
     val settledThreads = sectionMap["Settled"]?.threads.orEmpty()
     val archivedThreads = sectionMap["Archived"]?.threads.orEmpty()
@@ -88,7 +96,6 @@ internal fun WatchThreadListScreen(
             isThreadUnreadInRecent(envId, t, readUi.readWatermarks, now)
         }.mapTo(HashSet()) { it.id }
     }
-    val activeBrowserCount = state.screens.effectiveAllBrowsers.size + state.screens.effectiveAllDevices.size
 
     val statusColor = when (state.connection) {
         ConnectionStatus.Connected -> c.accent
@@ -370,7 +377,7 @@ internal fun WatchThreadListScreen(
                 onClick = onOpenBrowser,
             )
         }
-        item(key = "watch-machines") {
+        item(key = "watch-machines", contentType = "watch-action") {
             val limitPct = remember(state.providers) { tightestLimitPercent(state.providers) }
             val sub = limitPct?.let { tr("Limit $it% left", "剩余额度 $it%") }
                 ?: tr("Switch machine & theme", "设备、主题与 SSH 连接")
@@ -381,7 +388,7 @@ internal fun WatchThreadListScreen(
                 onClick = onOpenMachines,
             )
         }
-        item(key = "watch-refresh") {
+        item(key = "watch-refresh", contentType = "watch-action") {
             WatchActionPill(
                 label = tr("Refresh", "刷新列表"),
                 icon = TfIcons.Refresh,
@@ -428,11 +435,28 @@ private fun WatchThreadCard(
         thread.latestMessage.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
     }
 
-    val border = when {
-        needsYou -> BorderStroke(1.2.dp, c.amber.copy(alpha = 0.72f))
-        working -> BorderStroke(1.1.dp, c.blue.copy(alpha = 0.62f))
-        unread -> BorderStroke(1.dp, c.accent.copy(alpha = 0.55f))
-        else -> BorderStroke(1.dp, c.line)
+    val border = remember(needsYou, working, unread, c.amber, c.blue, c.accent, c.line) {
+        when {
+            needsYou -> BorderStroke(1.2.dp, c.amber.copy(alpha = 0.72f))
+            working -> BorderStroke(1.1.dp, c.blue.copy(alpha = 0.62f))
+            unread -> BorderStroke(1.dp, c.accent.copy(alpha = 0.55f))
+            else -> BorderStroke(1.dp, c.line)
+        }
+    }
+    val titleStyle = remember(unread, needsYou, working, TrefoilType.rowTitle) {
+        TrefoilType.rowTitle.copy(
+            fontSize = 12.5.sp,
+            fontWeight = if (unread || needsYou || working) FontWeight.SemiBold else FontWeight.Medium,
+        )
+    }
+    val previewStyle = remember(needsYou, TrefoilType.meta) {
+        TrefoilType.meta.copy(
+            fontSize = 10.5.sp,
+            fontWeight = if (needsYou) FontWeight.SemiBold else FontWeight.Normal,
+        )
+    }
+    val metaStyle = remember(TrefoilType.meta) {
+        TrefoilType.meta.copy(fontSize = 10.sp)
     }
 
     Surface(
@@ -461,10 +485,7 @@ private fun WatchThreadCard(
                 )
                 Text(
                     text = title,
-                    style = TrefoilType.rowTitle.copy(
-                        fontSize = 12.5.sp,
-                        fontWeight = if (unread || needsYou || working) FontWeight.SemiBold else FontWeight.Medium,
-                    ),
+                    style = titleStyle,
                     color = c.text,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -481,14 +502,14 @@ private fun WatchThreadCard(
             if (needsYou) {
                 Text(
                     text = indicator.label,
-                    style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                    style = previewStyle,
                     color = c.amber,
                     maxLines = 1,
                 )
             } else if (working) {
                 Text(
                     text = preview ?: tr("Working…", "工作中…"),
-                    style = TrefoilType.meta.copy(fontSize = 10.5.sp),
+                    style = previewStyle,
                     color = c.blue,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -496,7 +517,7 @@ private fun WatchThreadCard(
             } else if (!preview.isNullOrBlank()) {
                 Text(
                     text = preview,
-                    style = TrefoilType.meta.copy(fontSize = 10.5.sp),
+                    style = previewStyle,
                     color = c.muted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -514,7 +535,7 @@ private fun WatchThreadCard(
                 if (!metaLabel.isNullOrBlank()) {
                     Text(
                         text = metaLabel,
-                        style = TrefoilType.meta.copy(fontSize = 10.sp),
+                        style = metaStyle,
                         color = c.muted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -528,14 +549,14 @@ private fun WatchThreadCard(
                 if (isArchived) {
                     Text(
                         text = tr("Archived", "已归档"),
-                        style = TrefoilType.meta.copy(fontSize = 10.sp),
+                        style = metaStyle,
                         color = c.muted,
                         maxLines = 1,
                     )
                 } else if (unread) {
                     Text(
                         text = tr("Unread", "未读"),
-                        style = TrefoilType.meta.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
+                        style = metaStyle.copy(fontWeight = FontWeight.SemiBold),
                         color = c.accent,
                         maxLines = 1,
                     )
@@ -543,7 +564,7 @@ private fun WatchThreadCard(
                 if (time.isNotEmpty()) {
                     Text(
                         text = time,
-                        style = TrefoilType.meta.copy(fontSize = 10.sp),
+                        style = metaStyle,
                         color = if (working) c.blue else c.muted,
                         maxLines = 1,
                     )

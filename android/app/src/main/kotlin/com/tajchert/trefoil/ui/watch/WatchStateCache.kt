@@ -78,22 +78,33 @@ internal class WatchStateCache(
     private var pendingPersistPayload: WatchDiskCachePayload? = null
     @Volatile
     private var pendingPersistSig: String = ""
+    @Volatile
+    private var diskLoaded: Boolean = false
 
-    init {
+    /**
+     * Loads persisted home snapshots off the main thread so cold-start first frame never blocks on
+     * disk I/O or JSON decoding. Returns true when cached data was populated.
+     */
+    fun loadFromDiskIfNeeded(): Boolean {
+        if (diskLoaded) return false
+        diskLoaded = true
         val raw = runCatching { storage.readJson() }.getOrNull()
-        if (!raw.isNullOrBlank()) {
-            runCatching { json.decodeFromString<WatchDiskCachePayload>(raw) }.getOrNull()?.let { payload ->
-                lastEnvId = payload.lastEnvId
-                payload.envs.forEach { (envId, envCache) ->
-                    if (envCache.threads.isNotEmpty() || envCache.projects.isNotEmpty()) {
-                        homeByEnv[envId] = HomeSnapshot(
-                            threads = envCache.threads,
-                            projects = envCache.projects,
-                        )
-                    }
+        if (raw.isNullOrBlank()) return false
+        val payload = runCatching { json.decodeFromString<WatchDiskCachePayload>(raw) }.getOrNull() ?: return false
+        var populated = false
+        synchronized(homeByEnv) {
+            if (lastEnvId == null) lastEnvId = payload.lastEnvId
+            payload.envs.forEach { (envId, envCache) ->
+                if (!homeByEnv.containsKey(envId) && (envCache.threads.isNotEmpty() || envCache.projects.isNotEmpty())) {
+                    homeByEnv[envId] = HomeSnapshot(
+                        threads = envCache.threads,
+                        projects = envCache.projects,
+                    )
+                    populated = true
                 }
             }
         }
+        return populated
     }
 
     /**
@@ -117,18 +128,20 @@ internal class WatchStateCache(
             lastRecordedModels = state.models
             lastRecordedProviders = state.providers
 
-            val prevHome = homeByEnv[envId]
+            val prevHome = synchronized(homeByEnv) { homeByEnv[envId] }
             val nextThreads = if (state.threads.isNotEmpty()) state.threads else prevHome?.threads.orEmpty()
             val nextProjects = if (state.projects.isNotEmpty()) state.projects else prevHome?.projects.orEmpty()
             val nextModels = if (state.models.isNotEmpty()) state.models else prevHome?.models.orEmpty()
             val nextProviders = if (state.providers.isNotEmpty()) state.providers else prevHome?.providers.orEmpty()
             if (nextThreads.isNotEmpty() || nextProjects.isNotEmpty() || nextModels.isNotEmpty()) {
-                homeByEnv[envId] = HomeSnapshot(
-                    threads = nextThreads,
-                    projects = nextProjects,
-                    models = nextModels,
-                    providers = nextProviders,
-                )
+                synchronized(homeByEnv) {
+                    homeByEnv[envId] = HomeSnapshot(
+                        threads = nextThreads,
+                        projects = nextProjects,
+                        models = nextModels,
+                        providers = nextProviders,
+                    )
+                }
                 stagePersistPayloadIfChanged(envId, nextThreads, nextProjects)
             }
         }
@@ -167,11 +180,13 @@ internal class WatchStateCache(
         pendingPersistPayload = WatchDiskCachePayload(
             version = 1,
             lastEnvId = lastEnvId,
-            envs = homeByEnv.entries.take(6).associate { (id, snap) ->
-                id to WatchDiskEnvCache(
-                    threads = snap.threads.take(80),
-                    projects = snap.projects.take(40),
-                )
+            envs = synchronized(homeByEnv) {
+                homeByEnv.entries.take(6).associate { (id, snap) ->
+                    id to WatchDiskEnvCache(
+                        threads = snap.threads.take(80),
+                        projects = snap.projects.take(40),
+                    )
+                }
             },
         )
     }
@@ -196,16 +211,24 @@ internal class WatchStateCache(
             ?: lastEnvId?.takeIf { id -> savedEnvironments.any { it.id == id } }
             ?: savedEnvironments.firstOrNull()?.id
             ?: return state
-        val home = homeByEnv[envId]
+        val home = synchronized(homeByEnv) { homeByEnv[envId] }
         var merged = state
         if (merged.environment == null) {
             savedEnvironments.firstOrNull { it.id == envId }?.let { merged = merged.copy(environment = it) }
         }
         if (home != null) {
-            if (merged.threads.isEmpty() && home.threads.isNotEmpty()) merged = merged.copy(threads = home.threads)
-            if (merged.projects.isEmpty() && home.projects.isNotEmpty()) merged = merged.copy(projects = home.projects)
-            if (merged.models.isEmpty() && home.models.isNotEmpty()) merged = merged.copy(models = home.models)
-            if (merged.providers.isEmpty() && home.providers.isNotEmpty()) merged = merged.copy(providers = home.providers)
+            val needThreads = merged.threads.isEmpty() && home.threads.isNotEmpty()
+            val needProjects = merged.projects.isEmpty() && home.projects.isNotEmpty()
+            val needModels = merged.models.isEmpty() && home.models.isNotEmpty()
+            val needProviders = merged.providers.isEmpty() && home.providers.isNotEmpty()
+            if (needThreads || needProjects || needModels || needProviders) {
+                merged = merged.copy(
+                    threads = if (needThreads) home.threads else merged.threads,
+                    projects = if (needProjects) home.projects else merged.projects,
+                    models = if (needModels) home.models else merged.models,
+                    providers = if (needProviders) home.providers else merged.providers,
+                )
+            }
         }
         val targetTid = activeThreadId ?: merged.selectedThreadId
         if (!targetTid.isNullOrBlank() && merged.messages.isEmpty() && merged.activities.isEmpty()) {

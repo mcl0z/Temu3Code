@@ -71,6 +71,18 @@ val LocalWatchRotaryFocusEpoch = compositionLocalOf { 0 }
 /** True while a full-screen watch overlay covers the underlying scrollable, pausing its rotary focus claims. */
 val LocalWatchRotaryPaused = compositionLocalOf { false }
 
+/**
+ * Cached watch viewport dimensions measured once at [WatchApp] root so child scaffolds and
+ * floating headers use lightweight [Box] layouts instead of expensive per-screen SubcomposeLayout.
+ */
+@Immutable
+internal data class WatchScreenMetrics(
+    val widthDp: Dp = 220.dp,
+    val heightDp: Dp = 220.dp,
+)
+
+internal val LocalWatchScreenMetrics = staticCompositionLocalOf { WatchScreenMetrics() }
+
 /** Resolves the provider driver string for rendering [com.tajchert.trefoil.ui.ProviderMark] on models. */
 internal fun resolveDriverForModel(model: ModelOption?, providers: List<ProviderInstance>): String {
     if (model == null) return ""
@@ -181,20 +193,21 @@ internal fun WatchPageScaffold(
 ) {
     val c = Tf.colors
     val env = LocalWatchEnv.current
-    BoxWithConstraints(
+    val metrics = LocalWatchScreenMetrics.current
+    val screenW = metrics.widthDp
+    val screenH = metrics.heightDp
+    val hPad = watchHorizontalPadding(env.isRound, screenW)
+    val headerExtraSidePad = if (env.isRound) 6.dp else 0.dp
+    val topPad = if (env.isRound) maxOf(14.dp, screenH * 0.06f) else 6.dp
+    val bottomPad = watchBottomScrollPadding(env.isRound, screenH)
+
+    Box(
         Modifier
             .fillMaxSize()
             .background(c.bg)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical)),
         contentAlignment = Alignment.TopCenter,
     ) {
-        val screenW = maxWidth
-        val screenH = maxHeight
-        val hPad = watchHorizontalPadding(env.isRound, screenW)
-        val headerExtraSidePad = if (env.isRound) 6.dp else 0.dp
-        val topPad = if (env.isRound) maxOf(14.dp, screenH * 0.06f) else 6.dp
-        val bottomPad = watchBottomScrollPadding(env.isRound, screenH)
-
         LazyColumn(
             state = listState,
             modifier = Modifier

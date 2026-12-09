@@ -1,6 +1,24 @@
 package com.tajchert.trefoil.ui.watch
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.Modifier
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.*
 import com.tajchert.trefoil.ui.platform.PlatformBackHandler
@@ -13,6 +31,60 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
+
+private enum class WatchTransitionMotion { Instant, Push, Pop, Replace }
+
+private fun watchRouteSlotKey(route: WatchRoute): String = when (route) {
+    WatchRoute.Home -> "watch:home"
+    is WatchRoute.Thread -> "watch:thread:${route.threadId}"
+    is WatchRoute.Request -> "watch:req:${route.threadId}:${route.requestId}"
+    is WatchRoute.Reply -> "watch:reply:${route.threadId}"
+    is WatchRoute.ThreadInfo -> "watch:info:${route.threadId}"
+    is WatchRoute.ModelPicker -> "watch:model:${route.threadId}"
+    is WatchRoute.RuntimeModePicker -> "watch:mode:${route.threadId}"
+    is WatchRoute.Browser -> "watch:browser:${route.threadId.orEmpty()}"
+    WatchRoute.NewThread -> "watch:new"
+    WatchRoute.Machines -> "watch:machines"
+    WatchRoute.FontSettings -> "watch:fonts"
+    WatchRoute.Ssh -> "watch:ssh"
+}
+
+private fun watchRouteTransform(motion: WatchTransitionMotion, animationsOff: Boolean): ContentTransform {
+    if (animationsOff || motion == WatchTransitionMotion.Instant) {
+        return ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
+    }
+    return when (motion) {
+        WatchTransitionMotion.Instant -> ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
+        WatchTransitionMotion.Push -> ContentTransform(
+            targetContentEnter = slideInHorizontally(tween(220, easing = EmphasizedDecelerate)) { (it * 0.28f).roundToInt() } +
+                scaleIn(tween(220, easing = EmphasizedDecelerate), initialScale = 0.94f) +
+                fadeIn(tween(170, easing = EmphasizedDecelerate)),
+            initialContentExit = slideOutHorizontally(tween(180, easing = EmphasizedAccelerate)) { -(it * 0.16f).roundToInt() } +
+                scaleOut(tween(180, easing = EmphasizedAccelerate), targetScale = 0.94f) +
+                fadeOut(tween(140, easing = EmphasizedAccelerate)),
+            targetContentZIndex = 1f,
+            sizeTransform = null,
+        )
+        WatchTransitionMotion.Pop -> ContentTransform(
+            targetContentEnter = slideInHorizontally(tween(200, easing = EmphasizedDecelerate)) { -(it * 0.16f).roundToInt() } +
+                scaleIn(tween(200, easing = EmphasizedDecelerate), initialScale = 0.94f) +
+                fadeIn(tween(160, easing = EmphasizedDecelerate)),
+            initialContentExit = slideOutHorizontally(tween(180, easing = EmphasizedAccelerate)) { (it * 0.28f).roundToInt() } +
+                scaleOut(tween(180, easing = EmphasizedAccelerate), targetScale = 0.94f) +
+                fadeOut(tween(140, easing = EmphasizedAccelerate)),
+            targetContentZIndex = -1f,
+            sizeTransform = null,
+        )
+        WatchTransitionMotion.Replace -> ContentTransform(
+            targetContentEnter = fadeIn(tween(170, easing = EmphasizedDecelerate)) +
+                scaleIn(tween(180, easing = EmphasizedDecelerate), initialScale = 0.96f),
+            initialContentExit = fadeOut(tween(120, easing = EmphasizedAccelerate)),
+            targetContentZIndex = 0f,
+            sizeTransform = null,
+        )
+    }
+}
 
 /**
  * Top-level Watch UI root: single-page drill-down navigation stack with instant home & conversation
@@ -72,16 +144,26 @@ fun WatchApp(
     onCloseScreen: () -> Unit = {},
     isScreenAccessCurrent: (ScreenAccess) -> Boolean = { false },
 ) {
+    val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
+    val stateHolder = rememberSaveableStateHolder()
     var stack by remember { mutableStateOf<List<WatchRoute>>(listOf(WatchRoute.Home)) }
     val current = stack.lastOrNull() ?: WatchRoute.Home
+    var transitionMotion by remember { mutableStateOf(WatchTransitionMotion.Instant) }
+    var exitSnapshot by remember { mutableStateOf<Pair<WatchRoute, ClientState>?>(null) }
     var rotaryFocusEpoch by remember { mutableIntStateOf(0) }
     LaunchedEffect(current, sshHostKey == null, sshLogin == null, screenViewer.target == null) {
         rotaryFocusEpoch++
     }
 
-    // Disk + memory snapshot cache for instant cold-start home list & seamless conversation switching
+    // Disk + memory snapshot cache loaded asynchronously off the UI thread so cold-start first frame never stutters
     val cacheStorage = LocalWatchCacheStorage.current
     val cache = remember(cacheStorage) { WatchStateCache(storage = cacheStorage) }
+    var diskCacheRevision by remember(cache) { mutableIntStateOf(0) }
+    LaunchedEffect(cache) {
+        val loaded = withContext(Dispatchers.IO) { cache.loadFromDiskIfNeeded() }
+        if (loaded) diskCacheRevision++
+    }
     val activeThreadRouteId = when (current) {
         is WatchRoute.Thread -> current.threadId
         is WatchRoute.Reply -> current.threadId
@@ -99,27 +181,36 @@ fun WatchApp(
             }
         }
     }
-    val effectiveState = remember(state, activeThreadRouteId, savedEnvironments) {
+    val effectiveState = remember(state, activeThreadRouteId, savedEnvironments, diskCacheRevision) {
         cache.merge(state, activeThreadRouteId, savedEnvironments)
     }
 
     // When a newly launched draft thread settles into a real server threadId, update the watch route stack
-    // so Thread Info / Model Picker / Reply all resolve the real thread instead of the temporary draft id.
+    // seamlessly with no transition flash so Thread Info / Model Picker / Reply resolve the real thread.
     LaunchedEffect(state.selectedThreadId, draft) {
         val realId = state.selectedThreadId
         val top = stack.lastOrNull()
         if (draft == null && !realId.isNullOrBlank() && top is WatchRoute.Thread && top.threadId != realId) {
+            transitionMotion = WatchTransitionMotion.Instant
+            exitSnapshot = top to effectiveState
             stack = stack.dropLast(1) + WatchRoute.Thread(realId)
         }
     }
 
     fun push(route: WatchRoute) {
-        if (stack.lastOrNull() != route) stack = stack + route
+        val leaving = stack.lastOrNull()
+        if (leaving != route) {
+            if (leaving != null) exitSnapshot = leaving to effectiveState
+            transitionMotion = WatchTransitionMotion.Push
+            stack = stack + route
+        }
     }
 
     fun pop() {
         if (stack.size > 1) {
             val leaving = stack.lastOrNull()
+            if (leaving != null) exitSnapshot = leaving to effectiveState
+            transitionMotion = WatchTransitionMotion.Pop
             stack = stack.dropLast(1)
             if (leaving is WatchRoute.Thread && stack.lastOrNull() == WatchRoute.Home && draft != null) {
                 onClearDraft()
@@ -129,7 +220,19 @@ fun WatchApp(
 
     fun popToHome() {
         if (draft != null) onClearDraft()
+        val leaving = stack.lastOrNull()
+        if (leaving != null && leaving != WatchRoute.Home) {
+            exitSnapshot = leaving to effectiveState
+            transitionMotion = WatchTransitionMotion.Pop
+        }
         stack = listOf(WatchRoute.Home)
+    }
+
+    fun replaceWithThread(threadId: String) {
+        val leaving = stack.lastOrNull()
+        if (leaving != null) exitSnapshot = leaving to effectiveState
+        transitionMotion = WatchTransitionMotion.Replace
+        stack = listOf(WatchRoute.Home, WatchRoute.Thread(threadId))
     }
 
     var submittedSsh by remember { mutableStateOf(false) }
@@ -160,189 +263,236 @@ fun WatchApp(
         }
     }
 
-    if (sshHostKey != null) {
-        WatchSshHostKeyScreen(
-            hostKey = sshHostKey,
-            onTrust = onTrustSsh,
-            onCancel = { submittedSsh = false; onCancelSsh() },
-        )
-        return
+    val otherNeedsYou = remember(current is WatchRoute.Thread, effectiveState.threads, effectiveState.selectedThreadId, effectiveState.environment?.id) {
+        if (current !is WatchRoute.Thread) 0
+        else {
+            val currentId = effectiveState.selectedThreadId
+            threadListRows(effectiveState.threads, effectiveState.environment?.id).count { it.id != currentId && threadNeedsYou(it) }
+        }
     }
 
-    if (sshLogin != null && current !is WatchRoute.Ssh) {
-        WatchSshConnectScreen(
-            busy = effectiveState.busy,
-            initial = sshLogin,
-            attempt = connectionAttempt.takeIf { it.kind == ConnectionKind.Ssh } ?: ConnectionAttempt(),
-            onBack = { submittedSsh = false; onCancelSsh() },
-            onSubmit = { input -> submittedSsh = true; onSshConnect(input) },
-        )
-        return
+    val sshOverlayVisible = sshHostKey != null || (sshLogin != null && current !is WatchRoute.Ssh)
+    val overlayEnter = remember(animationsOff) {
+        if (animationsOff) EnterTransition.None
+        else fadeIn(tween(180, easing = EmphasizedDecelerate)) + scaleIn(tween(180, easing = EmphasizedDecelerate), initialScale = 0.95f)
+    }
+    val overlayExit = remember(animationsOff) {
+        if (animationsOff) ExitTransition.None
+        else fadeOut(tween(140, easing = EmphasizedAccelerate)) + scaleOut(tween(140, easing = EmphasizedAccelerate), targetScale = 0.95f)
     }
 
-    val otherNeedsYou = remember(effectiveState.threads, effectiveState.selectedThreadId) {
-        val currentId = effectiveState.selectedThreadId
-        threadListRows(effectiveState.threads, effectiveState.environment?.id).count { it.id != currentId && threadNeedsYou(it) }
-    }
+    // Measure watch viewport once at root so every child scaffold and floating header avoids SubcomposeLayout overhead.
+    BoxWithConstraints(Modifier.fillMaxSize().background(c.bg)) {
+        val screenMetrics = remember(maxWidth, maxHeight) { WatchScreenMetrics(maxWidth, maxHeight) }
+        CompositionLocalProvider(
+            LocalWatchScreenMetrics provides screenMetrics,
+            LocalWatchRotaryFocusEpoch provides rotaryFocusEpoch,
+        ) {
+            AnimatedContent(
+                targetState = current,
+                modifier = Modifier.fillMaxSize(),
+                transitionSpec = { watchRouteTransform(transitionMotion, animationsOff) },
+                contentKey = { watchRouteSlotKey(it) },
+                label = "watchRouteTransition",
+            ) { route ->
+                val isCurrent = route == current
+                val routeState = if (isCurrent) effectiveState else exitSnapshot?.takeIf { it.first == route }?.second ?: effectiveState
+                val pauseRotary = !isCurrent || sshOverlayVisible
+                CompositionLocalProvider(LocalWatchRotaryPaused provides pauseRotary) {
+                    Box(Modifier.fillMaxSize().background(c.bg)) {
+                        stateHolder.SaveableStateProvider(watchRouteSlotKey(route)) {
+                            when (route) {
+                                WatchRoute.Home -> WatchThreadListScreen(
+                                    state = routeState,
+                                    savedEnvironments = savedEnvironments,
+                                    isRefreshing = isRefreshing,
+                                    onRefresh = onRefresh,
+                                    onOpenThread = { thread ->
+                                        onSelectThread(thread.id)
+                                        push(WatchRoute.Thread(thread.id))
+                                    },
+                                    onOpenNewThread = { push(WatchRoute.NewThread) },
+                                    onOpenMachines = { push(WatchRoute.Machines) },
+                                    onOpenSsh = { push(WatchRoute.Ssh) },
+                                    onOpenBrowser = {
+                                        onRefreshScreens()
+                                        push(WatchRoute.Browser(null))
+                                    },
+                                )
 
-    CompositionLocalProvider(LocalWatchRotaryFocusEpoch provides rotaryFocusEpoch) {
-    when (val route = current) {
-        WatchRoute.Home -> WatchThreadListScreen(
-            state = effectiveState,
-            savedEnvironments = savedEnvironments,
-            isRefreshing = isRefreshing,
-            onRefresh = onRefresh,
-            onOpenThread = { thread ->
-                onSelectThread(thread.id)
-                push(WatchRoute.Thread(thread.id))
-            },
-            onOpenNewThread = { push(WatchRoute.NewThread) },
-            onOpenMachines = { push(WatchRoute.Machines) },
-            onOpenSsh = { push(WatchRoute.Ssh) },
-            onOpenBrowser = {
-                onRefreshScreens()
-                push(WatchRoute.Browser(null))
-            },
-        )
+                                is WatchRoute.Thread -> WatchConversationScreen(
+                                    state = routeState,
+                                    threadId = route.threadId,
+                                    draft = if (isCurrent) draft else null,
+                                    onSend = onSend,
+                                    onStop = onStop,
+                                    onRespond = onRespond,
+                                    onLoadActivity = onLoadActivity,
+                                    fileDownloadUi = fileDownloadUi,
+                                    history = history,
+                                    onLoadEarlierHistory = onLoadEarlierHistory,
+                                    onSetRuntimeMode = onSetRuntimeMode,
+                                    onSetModel = onSetModel,
+                                    onSetModelOption = onSetModelOption,
+                                    onSetModelFavorite = onSetModelFavorite,
+                                    sendFailed = sendFailed,
+                                    otherNeedsYou = otherNeedsYou,
+                                    composerDrafts = composerDrafts,
+                                    composerAttachments = composerAttachments,
+                                    submitMessage = submitMessage,
+                                    sendOutcomes = sendOutcomes,
+                                    sendsInFlight = sendsInFlight,
+                                    onConsumeSendOutcome = onConsumeSendOutcome,
+                                    stopPendingKeys = stopPendingKeys,
+                                    queueOperationKeys = queueOperationKeys,
+                                    onCancelQueued = onCancelQueued,
+                                    onSteerQueued = onSteerQueued,
+                                    onResumeQueue = onResumeQueue,
+                                    promptSuggestions = promptSuggestions,
+                                    onOpenThread = { childId ->
+                                        onSelectThread(childId)
+                                        push(WatchRoute.Thread(childId))
+                                    },
+                                    onBack = ::pop,
+                                    onOpenReply = { push(WatchRoute.Reply(route.threadId)) },
+                                    onOpenThreadInfo = { push(WatchRoute.ThreadInfo(route.threadId)) },
+                                    onOpenModelPicker = { push(WatchRoute.ModelPicker(route.threadId)) },
+                                )
 
-        is WatchRoute.Thread -> WatchConversationScreen(
-            state = effectiveState,
-            threadId = route.threadId,
-            draft = draft,
-            onSend = onSend,
-            onStop = onStop,
-            onRespond = onRespond,
-            onLoadActivity = onLoadActivity,
-            fileDownloadUi = fileDownloadUi,
-            history = history,
-            onLoadEarlierHistory = onLoadEarlierHistory,
-            onSetRuntimeMode = onSetRuntimeMode,
-            onSetModel = onSetModel,
-            onSetModelOption = onSetModelOption,
-            onSetModelFavorite = onSetModelFavorite,
-            sendFailed = sendFailed,
-            otherNeedsYou = otherNeedsYou,
-            composerDrafts = composerDrafts,
-            composerAttachments = composerAttachments,
-            submitMessage = submitMessage,
-            sendOutcomes = sendOutcomes,
-            sendsInFlight = sendsInFlight,
-            onConsumeSendOutcome = onConsumeSendOutcome,
-            stopPendingKeys = stopPendingKeys,
-            queueOperationKeys = queueOperationKeys,
-            onCancelQueued = onCancelQueued,
-            onSteerQueued = onSteerQueued,
-            onResumeQueue = onResumeQueue,
-            promptSuggestions = promptSuggestions,
-            onOpenThread = { childId ->
-                onSelectThread(childId)
-                push(WatchRoute.Thread(childId))
-            },
-            onBack = ::pop,
-            onOpenReply = { push(WatchRoute.Reply(route.threadId)) },
-            onOpenThreadInfo = { push(WatchRoute.ThreadInfo(route.threadId)) },
-            onOpenModelPicker = { push(WatchRoute.ModelPicker(route.threadId)) },
-        )
+                                is WatchRoute.Reply -> WatchReplyScreen(
+                                    state = routeState,
+                                    threadId = route.threadId,
+                                    composerAttachments = composerAttachments,
+                                    submitMessage = submitMessage,
+                                    queueOperationKeys = queueOperationKeys,
+                                    onCancelQueued = onCancelQueued,
+                                    onSteerQueued = onSteerQueued,
+                                    onResumeQueue = onResumeQueue,
+                                    onBack = ::pop,
+                                    onSend = onSend,
+                                )
 
-        is WatchRoute.Reply -> WatchReplyScreen(
-            state = effectiveState,
-            threadId = route.threadId,
-            composerAttachments = composerAttachments,
-            submitMessage = submitMessage,
-            queueOperationKeys = queueOperationKeys,
-            onCancelQueued = onCancelQueued,
-            onSteerQueued = onSteerQueued,
-            onResumeQueue = onResumeQueue,
-            onBack = ::pop,
-            onSend = onSend,
-        )
+                                is WatchRoute.ThreadInfo -> WatchThreadInfoScreen(
+                                    state = routeState,
+                                    threadId = route.threadId,
+                                    onBack = ::pop,
+                                    onOpenModelPicker = { push(WatchRoute.ModelPicker(route.threadId)) },
+                                    onOpenRuntimeModePicker = { push(WatchRoute.RuntimeModePicker(route.threadId)) },
+                                    onOpenBrowser = {
+                                        onRefreshScreens()
+                                        push(WatchRoute.Browser(route.threadId))
+                                    },
+                                    onThreadAction = onThreadAction,
+                                    onLeaveThread = ::popToHome,
+                                )
 
-        is WatchRoute.ThreadInfo -> WatchThreadInfoScreen(
-            state = effectiveState,
-            threadId = route.threadId,
-            onBack = ::pop,
-            onOpenModelPicker = { push(WatchRoute.ModelPicker(route.threadId)) },
-            onOpenRuntimeModePicker = { push(WatchRoute.RuntimeModePicker(route.threadId)) },
-            onOpenBrowser = {
-                onRefreshScreens()
-                push(WatchRoute.Browser(route.threadId))
-            },
-            onThreadAction = onThreadAction,
-            onLeaveThread = ::popToHome,
-        )
+                                is WatchRoute.ModelPicker -> WatchModelPickerScreen(
+                                    state = routeState,
+                                    onBack = ::pop,
+                                    onSelectModel = onSetModel,
+                                    onSetModelOption = onSetModelOption,
+                                    onSetModelFavorite = onSetModelFavorite,
+                                )
 
-        is WatchRoute.ModelPicker -> WatchModelPickerScreen(
-            state = effectiveState,
-            onBack = ::pop,
-            onSelectModel = onSetModel,
-            onSetModelOption = onSetModelOption,
-            onSetModelFavorite = onSetModelFavorite,
-        )
+                                is WatchRoute.RuntimeModePicker -> WatchRuntimeModePickerScreen(
+                                    state = routeState,
+                                    onBack = ::pop,
+                                    onSelectMode = onSetRuntimeMode,
+                                )
 
-        is WatchRoute.RuntimeModePicker -> WatchRuntimeModePickerScreen(
-            state = effectiveState,
-            onBack = ::pop,
-            onSelectMode = onSetRuntimeMode,
-        )
+                                is WatchRoute.Browser -> WatchBrowserScreen(
+                                    state = routeState,
+                                    viewerState = screenViewer,
+                                    focusThreadId = route.threadId,
+                                    onRefreshScreens = onRefreshScreens,
+                                    onOpenScreen = onOpenScreen,
+                                    onCloseScreen = onCloseScreen,
+                                    isScreenAccessCurrent = isScreenAccessCurrent,
+                                    onOpenThread = { tid ->
+                                        onCloseScreen()
+                                        onSelectThread(tid)
+                                        replaceWithThread(tid)
+                                    },
+                                    onBack = {
+                                        onCloseScreen()
+                                        pop()
+                                    },
+                                )
 
-        is WatchRoute.Browser -> WatchBrowserScreen(
-            state = effectiveState,
-            viewerState = screenViewer,
-            focusThreadId = route.threadId,
-            onRefreshScreens = onRefreshScreens,
-            onOpenScreen = onOpenScreen,
-            onCloseScreen = onCloseScreen,
-            isScreenAccessCurrent = isScreenAccessCurrent,
-            onOpenThread = { tid ->
-                onCloseScreen()
-                onSelectThread(tid)
-                stack = listOf(WatchRoute.Home, WatchRoute.Thread(tid))
-            },
-            onBack = {
-                onCloseScreen()
-                pop()
-            },
-        )
+                                WatchRoute.NewThread -> WatchNewThreadScreen(
+                                    state = routeState,
+                                    onBack = ::pop,
+                                    onSetModelFavorite = onSetModelFavorite,
+                                    onStartThread = { newDraft, prompt ->
+                                        onStartDraft(newDraft)
+                                        if (prompt.isNotBlank()) onSend(prompt)
+                                        replaceWithThread(newDraft.threadId)
+                                    },
+                                )
 
-        WatchRoute.NewThread -> WatchNewThreadScreen(
-            state = effectiveState,
-            onBack = ::pop,
-            onSetModelFavorite = onSetModelFavorite,
-            onStartThread = { draft, prompt ->
-                onStartDraft(draft)
-                if (prompt.isNotBlank()) onSend(prompt)
-                stack = listOf(WatchRoute.Home, WatchRoute.Thread(draft.threadId))
-            },
-        )
+                                WatchRoute.Machines -> WatchMachinesScreen(
+                                    state = routeState,
+                                    savedEnvironments = savedEnvironments,
+                                    onBack = ::pop,
+                                    onConnect = onConnect,
+                                    onPair = onPair,
+                                    onOpenSsh = { push(WatchRoute.Ssh) },
+                                    onOpenFontSettings = { push(WatchRoute.FontSettings) },
+                                    onSwitchToStandardUi = onSwitchToStandardUi,
+                                    onSetThemeMode = onSetThemeMode,
+                                    rawAppearance = rawAppearance,
+                                )
 
-        WatchRoute.Machines -> WatchMachinesScreen(
-            state = effectiveState,
-            savedEnvironments = savedEnvironments,
-            onBack = ::pop,
-            onConnect = onConnect,
-            onPair = onPair,
-            onOpenSsh = { push(WatchRoute.Ssh) },
-            onOpenFontSettings = { push(WatchRoute.FontSettings) },
-            onSwitchToStandardUi = onSwitchToStandardUi,
-            onSetThemeMode = onSetThemeMode,
-            rawAppearance = rawAppearance,
-        )
+                                WatchRoute.FontSettings -> WatchFontSettingsScreen(
+                                    appearance = rawAppearance,
+                                    onUpdateAppearance = onUpdateAppearance,
+                                    onBack = ::pop,
+                                )
 
-        WatchRoute.FontSettings -> WatchFontSettingsScreen(
-            appearance = rawAppearance,
-            onUpdateAppearance = onUpdateAppearance,
-            onBack = ::pop,
-        )
+                                WatchRoute.Ssh -> WatchSshConnectScreen(
+                                    busy = routeState.busy,
+                                    initial = sshLogin,
+                                    attempt = connectionAttempt.takeIf { it.kind == ConnectionKind.Ssh } ?: ConnectionAttempt(),
+                                    onBack = { submittedSsh = false; onCancelSsh(); pop() },
+                                    onSubmit = { input -> submittedSsh = true; onSshConnect(input) },
+                                )
 
-        WatchRoute.Ssh -> WatchSshConnectScreen(
-            busy = effectiveState.busy,
-            initial = sshLogin,
-            attempt = connectionAttempt.takeIf { it.kind == ConnectionKind.Ssh } ?: ConnectionAttempt(),
-            onBack = { submittedSsh = false; onCancelSsh(); pop() },
-            onSubmit = { input -> submittedSsh = true; onSshConnect(input) },
-        )
+                                is WatchRoute.Request -> LaunchedEffect(route) { pop() }
+                            }
+                        }
+                    }
+                }
+            }
 
-        is WatchRoute.Request -> pop()
-    }
+            AnimatedVisibility(
+                visible = sshHostKey != null,
+                enter = overlayEnter,
+                exit = overlayExit,
+            ) {
+                sshHostKey?.let { key ->
+                    WatchSshHostKeyScreen(
+                        hostKey = key,
+                        onTrust = onTrustSsh,
+                        onCancel = { submittedSsh = false; onCancelSsh() },
+                    )
+                }
+            }
+
+            AnimatedVisibility(
+                visible = sshHostKey == null && sshLogin != null && current !is WatchRoute.Ssh,
+                enter = overlayEnter,
+                exit = overlayExit,
+            ) {
+                sshLogin?.let { login ->
+                    WatchSshConnectScreen(
+                        busy = effectiveState.busy,
+                        initial = login,
+                        attempt = connectionAttempt.takeIf { it.kind == ConnectionKind.Ssh } ?: ConnectionAttempt(),
+                        onBack = { submittedSsh = false; onCancelSsh() },
+                        onSubmit = { input -> submittedSsh = true; onSshConnect(input) },
+                    )
+                }
+            }
+        }
     }
 }

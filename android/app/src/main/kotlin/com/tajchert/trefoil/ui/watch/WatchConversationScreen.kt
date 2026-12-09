@@ -1,10 +1,14 @@
 package com.tajchert.trefoil.ui.watch
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
@@ -351,9 +355,7 @@ private fun BoxScope.WatchBottomBarHost(
             contentAlignment = Alignment.Center,
         ) {
             Row(
-                modifier = Modifier
-                    .animateContentSize()
-                    .horizontalScroll(rememberScrollState()),
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(if (crowded) 4.dp else 5.dp),
             ) {
@@ -397,35 +399,74 @@ private fun BoxScope.WatchBottomBarHost(
         }
     }
 
+    val animationsOff = rememberAnimationsOff()
+    val sheetEnter = remember(animationsOff) {
+        if (animationsOff) EnterTransition.None
+        else slideInVertically(tween(200, easing = EmphasizedDecelerate)) { it / 6 } +
+            scaleIn(tween(200, easing = EmphasizedDecelerate), initialScale = 0.95f) +
+            fadeIn(tween(170, easing = EmphasizedDecelerate))
+    }
+    val sheetExit = remember(animationsOff) {
+        if (animationsOff) ExitTransition.None
+        else slideOutVertically(tween(160, easing = EmphasizedAccelerate)) { it / 6 } +
+            scaleOut(tween(160, easing = EmphasizedAccelerate), targetScale = 0.95f) +
+            fadeOut(tween(140, easing = EmphasizedAccelerate))
+    }
+
+    // Keep last non-null snapshots so AnimatedVisibility exit transitions stay populated instead of flashing blank.
+    var lastTodo by remember(watchChrome) { mutableStateOf(todoList) }
+    if (todoList != null) lastTodo = todoList
+    var lastRoster by remember(watchChrome) { mutableStateOf(subagentRoster) }
+    if (subagentRoster != null) lastRoster = subagentRoster
+
     // Watch-friendly full-screen Todo checklist overlay when tapping the `1/5` pill
     PlatformBackHandler(enabled = todoSheetOpen) { todoSheetOpen = false }
-    if (todoSheetOpen && todoList != null) {
-        WatchTodoChecklistOverlay(
-            todoList = todoList,
-            onClose = { todoSheetOpen = false },
-        )
+    AnimatedVisibility(
+        visible = todoSheetOpen && todoList != null,
+        modifier = Modifier.fillMaxSize(),
+        enter = sheetEnter,
+        exit = sheetExit,
+    ) {
+        lastTodo?.let { list ->
+            WatchTodoChecklistOverlay(
+                todoList = list,
+                onClose = { todoSheetOpen = false },
+            )
+        }
     }
 
     // Watch-friendly full-screen Subagents status overlay when tapping the subagent pill
     PlatformBackHandler(enabled = subagentsSheetOpen) { subagentsSheetOpen = false }
-    if (subagentsSheetOpen && subagentRoster != null) {
-        WatchSubagentsOverlay(
-            roster = subagentRoster,
-            providers = liveStatus.providers,
-            models = liveStatus.models,
-            onOpenSubagentThread = liveStatus.onOpenSubagentThread?.let { openThread ->
-                { childId ->
-                    subagentsSheetOpen = false
-                    openThread(childId)
-                }
-            },
-            onClose = { subagentsSheetOpen = false },
-        )
+    AnimatedVisibility(
+        visible = subagentsSheetOpen && subagentRoster != null,
+        modifier = Modifier.fillMaxSize(),
+        enter = sheetEnter,
+        exit = sheetExit,
+    ) {
+        lastRoster?.let { roster ->
+            WatchSubagentsOverlay(
+                roster = roster,
+                providers = liveStatus.providers,
+                models = liveStatus.models,
+                onOpenSubagentThread = liveStatus.onOpenSubagentThread?.let { openThread ->
+                    { childId ->
+                        subagentsSheetOpen = false
+                        openThread(childId)
+                    }
+                },
+                onClose = { subagentsSheetOpen = false },
+            )
+        }
     }
 
     // Watch-friendly full-screen Queued messages manager when tapping the `待发 N` pill
     PlatformBackHandler(enabled = queueSheetOpen) { queueSheetOpen = false }
-    if (queueSheetOpen) {
+    AnimatedVisibility(
+        visible = queueSheetOpen,
+        modifier = Modifier.fillMaxSize(),
+        enter = sheetEnter,
+        exit = sheetExit,
+    ) {
         WatchQueuedMessagesOverlay(
             queuedMessages = queuedMessages,
             queueHeld = liveStatus.queueHeld,
@@ -1460,14 +1501,15 @@ internal fun WatchCompactChatHeader(
 ) {
     val c = Tf.colors
     val env = LocalWatchEnv.current
-    BoxWithConstraints(
+    val screenW = LocalWatchScreenMetrics.current.widthDp
+    val sidePad = if (env.isRound) maxOf(38.dp, screenW * 0.19f) else 8.dp
+    val topPad = if (env.isRound) 22.dp else 4.dp
+    Box(
         Modifier
             .fillMaxWidth()
             .background(c.bg.copy(alpha = 0.96f))
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
     ) {
-        val sidePad = if (env.isRound) maxOf(38.dp, maxWidth * 0.19f) else 8.dp
-        val topPad = if (env.isRound) 22.dp else 4.dp
         Column(Modifier.fillMaxWidth()) {
             Row(
                 Modifier
