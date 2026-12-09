@@ -97,44 +97,42 @@ internal class WatchConversationChrome(
 internal val LocalWatchConversationChrome = staticCompositionLocalOf<WatchConversationChrome?> { null }
 
 /**
- * Scroll gesture detector for Watch conversation top actions:
- * - Swiping top-to-bottom (finger drags down) reveals the compact top navigation/action bar.
- * - Swiping bottom-to-top (finger drags up) hides it back to pure full-screen reading.
+ * Scroll gesture detector for Watch conversation chrome:
+ * - Normal scrolling (scrolling up through history or down through new messages, touch or rotary)
+ *   NEVER pops up the top header bar, and auto-hides it if currently open so reading stays unobstructed.
+ * - Top header is opened deliberately by tapping the top status/clock bar (zero accidental triggers).
+ * - Reaching the very bottom and overscrolling upward reveals ONLY the compact bottom Reply/Stop pill.
  */
 internal class WatchChromeScrollConnection(
-    private val showThresholdPx: Float,
     private val hideThresholdPx: Float,
     private val bottomEdgeThresholdPx: Float,
     private val chrome: WatchConversationChrome,
     private val onBottomEdgeReveal: () -> Unit,
     private val onBottomEdgeHide: () -> Unit,
 ) : NestedScrollConnection {
-    private var accumulatedY = 0f
+    private var accumulatedHidePx = 0f
     private var bottomOverscrollPx = 0f
 
-    private fun handleDelta(totalY: Float) {
-        if (totalY == 0f) return
-        accumulatedY = if ((accumulatedY > 0f) == (totalY > 0f)) accumulatedY + totalY else totalY
-        if (!chrome.barsVisible && accumulatedY >= showThresholdPx) {
-            accumulatedY = 0f
-            bottomOverscrollPx = 0f
-            chrome.barsVisible = true
-        } else if (accumulatedY <= -hideThresholdPx) {
-            accumulatedY = 0f
+    private fun handleScrollDelta(deltaY: Float) {
+        if (deltaY == 0f) return
+        accumulatedHidePx += kotlin.math.abs(deltaY)
+        if (accumulatedHidePx >= hideThresholdPx) {
+            accumulatedHidePx = 0f
             if (chrome.barsVisible) chrome.barsVisible = false
             onBottomEdgeHide()
         }
     }
 
-    /** Rotary crown: positive pixels scroll content downward (same as dragging finger up -> hide). */
+    /** Rotary crown: never pops top bar; hides open bars/bottom edge when scrolling away. */
     fun onRotaryDelta(verticalScrollPixels: Float) {
-        handleDelta(-verticalScrollPixels)
+        handleScrollDelta(-verticalScrollPixels)
     }
 
     override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
         if (source != NestedScrollSource.UserInput) return Offset.Zero
-        // Reached the very bottom of the conversation and dragging upward further: pop up the bottom Reply/Stop button!
+        // Reached the very bottom of the conversation and dragging upward further: pop up ONLY the bottom Reply/Stop pill!
         if (consumed.y == 0f && available.y < -0.5f) {
+            accumulatedHidePx = 0f
             bottomOverscrollPx += -available.y
             if (bottomOverscrollPx >= bottomEdgeThresholdPx) {
                 bottomOverscrollPx = 0f
@@ -143,7 +141,10 @@ internal class WatchChromeScrollConnection(
             return Offset.Zero
         }
         bottomOverscrollPx = 0f
-        handleDelta(consumed.y + available.y)
+        // Scrolling through history (consumed.y > 0) or downward (consumed.y < 0): never pop top bar, only auto-hide.
+        if (consumed.y != 0f) {
+            handleScrollDelta(consumed.y)
+        }
         return Offset.Zero
     }
 }
@@ -183,7 +184,6 @@ internal fun ConversationChromeScaffold(
 
     val scrollConnection = remember(density, watchChrome) {
         WatchChromeScrollConnection(
-            showThresholdPx = with(density) { 18.dp.toPx() },
             hideThresholdPx = with(density) { 14.dp.toPx() },
             bottomEdgeThresholdPx = with(density) { 8.dp.toPx() },
             chrome = watchChrome,
@@ -255,6 +255,7 @@ internal fun ConversationChromeScaffold(
                     working = working,
                     startingLabel = startingLabel,
                     onBack = watchChrome.onBack,
+                    onDismiss = { watchChrome.hideBars() },
                     onOpenReply = {
                         watchChrome.hideBars()
                         watchChrome.onOpenReply()
@@ -602,8 +603,9 @@ private fun WatchTopStatusArcBar(
             .background(topGradient)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
             .clickable(onClick = onClick)
+            .heightIn(min = if (env.isRound) 34.dp else 28.dp)
             .padding(top = if (env.isRound) 6.dp else 3.dp, bottom = 10.dp),
-        contentAlignment = Alignment.Center,
+        contentAlignment = Alignment.TopCenter,
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1152,6 +1154,7 @@ internal fun WatchCompactChatHeader(
     working: Boolean,
     startingLabel: String?,
     onBack: () -> Unit,
+    onDismiss: () -> Unit = {},
     onOpenReply: () -> Unit,
     onOpenThreadInfo: () -> Unit,
 ) {
@@ -1189,7 +1192,7 @@ internal fun WatchCompactChatHeader(
                     color = c.text,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).clickable(onClick = onDismiss),
                 )
                 Box(
                     Modifier
