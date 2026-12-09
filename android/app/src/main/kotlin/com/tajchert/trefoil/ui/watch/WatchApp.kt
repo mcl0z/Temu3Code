@@ -46,6 +46,7 @@ private fun watchRouteSlotKey(route: WatchRoute): String = when (route) {
     is WatchRoute.Browser -> "watch:browser:${route.threadId.orEmpty()}"
     WatchRoute.NewThread -> "watch:new"
     WatchRoute.Machines -> "watch:machines"
+    WatchRoute.Usage -> "watch:usage"
     WatchRoute.FontSettings -> "watch:fonts"
     WatchRoute.Ssh -> "watch:ssh"
 }
@@ -143,6 +144,9 @@ fun WatchApp(
     onOpenScreen: (ScreenTarget) -> Unit = {},
     onCloseScreen: () -> Unit = {},
     isScreenAccessCurrent: (ScreenAccess) -> Boolean = { false },
+    usage: UsageUiState = UsageUiState(),
+    onOpenUsage: () -> Unit = {},
+    onRefreshUsage: () -> Unit = {},
 ) {
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
@@ -313,6 +317,10 @@ fun WatchApp(
                                     },
                                     onOpenNewThread = { push(WatchRoute.NewThread) },
                                     onOpenMachines = { push(WatchRoute.Machines) },
+                                    onOpenUsage = {
+                                        onOpenUsage()
+                                        push(WatchRoute.Usage)
+                                    },
                                     onOpenSsh = { push(WatchRoute.Ssh) },
                                     onOpenBrowser = {
                                         onRefreshScreens()
@@ -392,6 +400,10 @@ fun WatchApp(
                                     onSelectModel = onSetModel,
                                     onSetModelOption = onSetModelOption,
                                     onSetModelFavorite = onSetModelFavorite,
+                                    onOpenUsage = {
+                                        onOpenUsage()
+                                        push(WatchRoute.Usage)
+                                    },
                                 )
 
                                 is WatchRoute.RuntimeModePicker -> WatchRuntimeModePickerScreen(
@@ -437,10 +449,22 @@ fun WatchApp(
                                     onConnect = onConnect,
                                     onPair = onPair,
                                     onOpenSsh = { push(WatchRoute.Ssh) },
+                                    onOpenUsage = {
+                                        onOpenUsage()
+                                        push(WatchRoute.Usage)
+                                    },
                                     onOpenFontSettings = { push(WatchRoute.FontSettings) },
                                     onSwitchToStandardUi = onSwitchToStandardUi,
                                     onSetThemeMode = onSetThemeMode,
                                     rawAppearance = rawAppearance,
+                                )
+
+                                WatchRoute.Usage -> WatchUsageScreen(
+                                    state = routeState,
+                                    usage = usage,
+                                    onOpenUsage = onOpenUsage,
+                                    onRefreshUsage = onRefreshUsage,
+                                    onBack = ::pop,
                                 )
 
                                 WatchRoute.FontSettings -> WatchFontSettingsScreen(

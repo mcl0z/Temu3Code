@@ -43,6 +43,7 @@ internal fun WatchModelPickerScreen(
     onSelectModel: (ModelOption) -> Unit,
     onSetModelOption: (String, Any) -> Unit,
     onSetModelFavorite: (ModelKey, Boolean) -> Unit,
+    onOpenUsage: (() -> Unit)? = null,
     currentOverride: ModelOption? = null,
     explicitOptionsOverride: ModelOptionValues? = null,
     isDraft: Boolean = false,
@@ -89,6 +90,15 @@ internal fun WatchModelPickerScreen(
     }
 
     val activeTitle = highlighted?.let { it.shortName ?: it.label }
+    val quotaProvider = remember(multiProvider, activeTab, catalog.sections, highlighted, state.providers) {
+        val targetId = when {
+            !multiProvider -> catalog.sections.firstOrNull()?.instanceId
+            activeTab != FAVOURITES_TAB -> activeTab
+            else -> highlighted?.instanceId
+        }
+        targetId?.let { id -> state.providers.firstOrNull { it.instanceId == id } }
+            ?.takeIf { it.usageLimits?.windows?.isNotEmpty() == true }
+    }
     WatchPageScaffold(
         title = tr("Model", "模型选择"),
         subtitle = activeTitle ?: tr("${offered.size} models", "共 ${offered.size} 个模型"),
@@ -167,6 +177,8 @@ internal fun WatchModelPickerScreen(
                     }
                     catalog.sections.forEach { section ->
                         val tabSel = activeTab == section.instanceId
+                        val providerObj = state.providers.firstOrNull { it.instanceId == section.instanceId }
+                        val tabQuota = remember(providerObj) { providerObj?.let(::watchProviderTightestPercent) }
                         Surface(
                             onClick = { selectedTab = section.instanceId },
                             shape = RoundedCornerShape(15.dp),
@@ -186,6 +198,19 @@ internal fun WatchModelPickerScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                                if (tabQuota != null) {
+                                    val qColor = if (tabSel) c.onAccent.copy(alpha = 0.85f) else watchLimitTint(tabQuota, c)
+                                    Text(
+                                        text = "$tabQuota%",
+                                        style = TrefoilType.meta.copy(
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontFeatureSettings = "tnum",
+                                        ),
+                                        color = qColor,
+                                        maxLines = 1,
+                                    )
+                                }
                             }
                         }
                     }
@@ -206,6 +231,16 @@ internal fun WatchModelPickerScreen(
                         }
                     }
                 }
+            }
+        }
+
+        // 3b. Active provider remaining quota strip (directly shows model/account limits before picking)
+        if (!searching && quotaProvider != null) {
+            item(key = "wm-quota:${quotaProvider.instanceId}", contentType = "watch-quota") {
+                WatchProviderQuotaStrip(
+                    provider = quotaProvider,
+                    onOpenUsage = onOpenUsage,
+                )
             }
         }
 

@@ -282,6 +282,7 @@ internal fun WatchMachinesScreen(
     onConnect: (SavedEnvironment) -> Unit,
     onPair: (url: String, name: String, allowInsecureHttp: Boolean) -> Unit,
     onOpenSsh: () -> Unit,
+    onOpenUsage: () -> Unit = {},
     onOpenFontSettings: () -> Unit = {},
     onSwitchToStandardUi: () -> Unit,
     onSetThemeMode: (AppThemeMode) -> Unit = {},
@@ -311,7 +312,7 @@ internal fun WatchMachinesScreen(
     var pairName by rememberSaveable { mutableStateOf("") }
     var allowHttp by rememberSaveable { mutableStateOf(false) }
 
-    val limitPct = remember(state.providers) { tightestLimitPercent(state.providers) }
+    val limitPct = remember(state.providers) { watchOverallTightestPercent(state.providers) }
     val hostRes = machineExtras.hostResources
 
     WatchPageScaffold(
@@ -321,10 +322,28 @@ internal fun WatchMachinesScreen(
         listState = listState,
         itemSpacing = 8.dp,
     ) {
-            // Live quota + CPU / RAM card
+            // Live quota + CPU / RAM card (tappable to view detailed model quotas)
             if (state.connection == ConnectionStatus.Connected && (limitPct != null || hostRes != null)) {
                 item(key = "watch-status-card") {
-                    WatchHostStatusCard(limitPct = limitPct, resources = hostRes)
+                    WatchHostStatusCard(
+                        limitPct = limitPct,
+                        resources = hostRes,
+                        onOpenUsage = onOpenUsage,
+                    )
+                }
+            }
+            if (state.connection == ConnectionStatus.Connected) {
+                item(key = "watch-usage-entry") {
+                    val qTint = limitPct?.let { watchLimitTint(it, c) }
+                    WatchActionPill(
+                        label = tr("Model limits", "查看模型剩余额度"),
+                        subtitle = limitPct?.let { tr("Lowest $it% left · All providers", "最低剩余 $it% · 查看全部服务商") }
+                            ?: tr("Check all model & provider quotas", "查看所有模型与服务商额度"),
+                        icon = TfIcons.Gauge,
+                        contentColor = if (limitPct != null && limitPct <= 30) qTint else null,
+                        borderColor = if (limitPct != null && limitPct <= 30) qTint?.copy(alpha = 0.55f) else null,
+                        onClick = onOpenUsage,
+                    )
                 }
             }
 
@@ -491,6 +510,7 @@ internal fun WatchMachinesScreen(
 private fun WatchHostStatusCard(
     limitPct: Int?,
     resources: HostResourcesSnapshot?,
+    onOpenUsage: () -> Unit = {},
 ) {
     val c = Tf.colors
     val cpuPct = resources?.cpuUtilization?.let { (it * 100.0).roundToInt().coerceIn(0, 100) }
@@ -500,10 +520,13 @@ private fun WatchHostStatusCard(
     } else null
 
     Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onOpenUsage),
         shape = RoundedCornerShape(16.dp),
         color = c.s1,
         border = BorderStroke(1.dp, c.line),
-        modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (limitPct != null) {

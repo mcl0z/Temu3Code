@@ -41,6 +41,7 @@ internal fun WatchThreadListScreen(
     onOpenThread: (ThreadSummary) -> Unit,
     onOpenNewThread: () -> Unit,
     onOpenMachines: () -> Unit,
+    onOpenUsage: () -> Unit = {},
     onOpenSsh: () -> Unit,
     onOpenBrowser: () -> Unit,
 ) {
@@ -71,6 +72,7 @@ internal fun WatchThreadListScreen(
     val activeBrowserCount = remember(state.screens) {
         state.screens.effectiveAllBrowsers.size + state.screens.effectiveAllDevices.size
     }
+    val overallLimitPct = remember(state.providers) { watchOverallTightestPercent(state.providers) }
     val now = remember(state.threads.size) { System.currentTimeMillis() }
 
     // Directly reuse the exact phone-side shelf & section engine in a single memoized pass.
@@ -178,12 +180,39 @@ internal fun WatchThreadListScreen(
             }
         }
 
-        // Compact horizontal MD3 filter chips matching phone shelves
+        // Compact horizontal MD3 filter chips matching phone shelves + live model quota pill
         item(key = "watch-metrics", contentType = "watch-metrics") {
             Row(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
+                if (overallLimitPct != null) {
+                    val qTint = watchLimitTint(overallLimitPct, c)
+                    Surface(
+                        modifier = Modifier.clip(CircleShape).clickable(onClick = onOpenUsage),
+                        shape = CircleShape,
+                        color = if (overallLimitPct <= 30) qTint.copy(alpha = 0.16f) else c.s2,
+                        border = BorderStroke(1.dp, qTint.copy(alpha = if (overallLimitPct <= 30) 0.65f else 0.45f)),
+                    ) {
+                        Row(
+                            Modifier.height(28.dp).padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            WatchQuotaRingIcon(percent = overallLimitPct, color = qTint, size = 12.dp)
+                            Text(
+                                text = "$overallLimitPct%",
+                                style = TrefoilType.meta.copy(
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFeatureSettings = "tnum",
+                                ),
+                                color = qTint,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
                 WatchMetricChip(
                     label = tr("Need", "待办"),
                     count = needsThreads.size,
@@ -377,9 +406,22 @@ internal fun WatchThreadListScreen(
                 onClick = onOpenBrowser,
             )
         }
+        item(key = "watch-usage", contentType = "watch-action") {
+            val qTint = overallLimitPct?.let { watchLimitTint(it, c) }
+            val isWarn = overallLimitPct != null && overallLimitPct <= 30
+            WatchActionPill(
+                label = tr("Model limits", "模型剩余额度"),
+                subtitle = overallLimitPct?.let { tr("Lowest $it% left · Tap for details", "最低剩余 $it% · 点此查看各模型") }
+                    ?: tr("Check provider & model quotas", "查看各服务商与模型额度"),
+                icon = TfIcons.Gauge,
+                containerColor = if (isWarn && qTint != null) qTint.copy(alpha = 0.16f) else null,
+                contentColor = if (isWarn && qTint != null) qTint else null,
+                borderColor = if (isWarn && qTint != null) qTint.copy(alpha = 0.55f) else null,
+                onClick = onOpenUsage,
+            )
+        }
         item(key = "watch-machines", contentType = "watch-action") {
-            val limitPct = remember(state.providers) { tightestLimitPercent(state.providers) }
-            val sub = limitPct?.let { tr("Limit $it% left", "剩余额度 $it%") }
+            val sub = overallLimitPct?.let { tr("Limit $it% left · Machines & theme", "剩余额度 $it% · 设备与主题") }
                 ?: tr("Switch machine & theme", "设备、主题与 SSH 连接")
             WatchActionPill(
                 label = tr("Machines & settings", "设备与设置"),

@@ -445,7 +445,7 @@ class MainActivity : ComponentActivity() {
                     onRunStorageCleanup = model::runStorageCleanup,
                     providerActionBusy = providerActionBusy,
                     settingsNotice = settingsNotice,
-                    appVersionLabel = "v0.34.8",
+                    appVersionLabel = "v0.34.9",
                 )
             }
             val watchHardware = remember { com.tajchert.trefoil.watch.isWatchHardware(this@MainActivity) }
@@ -616,6 +616,9 @@ class MainActivity : ComponentActivity() {
                         onOpenScreen = model.screenSessions::open,
                         onCloseScreen = model.screenSessions::close,
                         isScreenAccessCurrent = model.screenSessions::isCurrent,
+                        usage = usage,
+                        onOpenUsage = model.usageController::open,
+                        onRefreshUsage = model.usageController::refresh,
                     )
                     }
                     }

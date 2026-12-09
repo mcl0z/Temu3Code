@@ -127,6 +127,7 @@ internal sealed interface WatchRoute {
     data class Browser(val threadId: String? = null) : WatchRoute
     data object NewThread : WatchRoute
     data object Machines : WatchRoute
+    data object Usage : WatchRoute
     data object FontSettings : WatchRoute
     data object Ssh : WatchRoute
 }
