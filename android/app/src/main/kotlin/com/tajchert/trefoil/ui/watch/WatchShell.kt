@@ -62,6 +62,9 @@ val LocalWatchEnv = staticCompositionLocalOf { WatchEnv() }
 /** Optional observer invoked with raw Wear OS rotary crown vertical scroll deltas (in pixels). */
 val LocalWatchRotaryDelta = compositionLocalOf<((Float) -> Unit)?> { null }
 
+/** Optional observer invoked when rotary crown scrolls forward while already at the bottom edge. */
+val LocalWatchRotaryBottomEdge = compositionLocalOf<(() -> Unit)?> { null }
+
 /** Resolves the provider driver string for rendering [com.tajchert.trefoil.ui.ProviderMark] on models. */
 internal fun resolveDriverForModel(model: ModelOption?, providers: List<ProviderInstance>): String {
     if (model == null) return ""

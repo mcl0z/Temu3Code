@@ -40,6 +40,15 @@ import com.tajchert.trefoil.ui.platform.rememberPlatformMultiFilePicker
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 
+@Immutable
+internal data class WatchLiveStatusOverlay(
+    val workStartedAt: Long? = null,
+    val todoList: TodoListItem? = null,
+    val liveSubagentCount: Int = 0,
+)
+
+private val LocalWatchLiveStatus = compositionLocalOf { WatchLiveStatusOverlay() }
+
 internal enum class WatchChatStatusKind {
     Idle,
     Working,
@@ -81,19 +90,25 @@ internal val LocalWatchConversationChrome = staticCompositionLocalOf<WatchConver
 internal class WatchChromeScrollConnection(
     private val showThresholdPx: Float,
     private val hideThresholdPx: Float,
+    private val bottomEdgeThresholdPx: Float,
     private val chrome: WatchConversationChrome,
+    private val onBottomEdgeReveal: () -> Unit,
+    private val onBottomEdgeHide: () -> Unit,
 ) : NestedScrollConnection {
     private var accumulatedY = 0f
+    private var bottomOverscrollPx = 0f
 
     private fun handleDelta(totalY: Float) {
         if (totalY == 0f) return
         accumulatedY = if ((accumulatedY > 0f) == (totalY > 0f)) accumulatedY + totalY else totalY
         if (!chrome.barsVisible && accumulatedY >= showThresholdPx) {
             accumulatedY = 0f
+            bottomOverscrollPx = 0f
             chrome.barsVisible = true
-        } else if (chrome.barsVisible && accumulatedY <= -hideThresholdPx) {
+        } else if (accumulatedY <= -hideThresholdPx) {
             accumulatedY = 0f
-            chrome.barsVisible = false
+            if (chrome.barsVisible) chrome.barsVisible = false
+            onBottomEdgeHide()
         }
     }
 
@@ -104,6 +119,16 @@ internal class WatchChromeScrollConnection(
 
     override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
         if (source != NestedScrollSource.UserInput) return Offset.Zero
+        // Reached the very bottom of the conversation and dragging upward further: pop up the bottom Reply/Stop button!
+        if (consumed.y == 0f && available.y < -0.5f) {
+            bottomOverscrollPx += -available.y
+            if (bottomOverscrollPx >= bottomEdgeThresholdPx) {
+                bottomOverscrollPx = 0f
+                onBottomEdgeReveal()
+            }
+            return Offset.Zero
+        }
+        bottomOverscrollPx = 0f
         handleDelta(consumed.y + available.y)
         return Offset.Zero
     }
@@ -141,12 +166,18 @@ internal fun ConversationChromeScaffold(
     val c = Tf.colors
     val density = LocalDensity.current
     val clock = rememberWatchClockText()
+    val liveStatus = LocalWatchLiveStatus.current
+    var bottomEdgeRevealed by remember(watchChrome) { mutableStateOf(false) }
+    var todoSheetOpen by remember(watchChrome) { mutableStateOf(false) }
 
     val scrollConnection = remember(density, watchChrome) {
         WatchChromeScrollConnection(
             showThresholdPx = with(density) { 18.dp.toPx() },
             hideThresholdPx = with(density) { 14.dp.toPx() },
+            bottomEdgeThresholdPx = with(density) { 8.dp.toPx() },
             chrome = watchChrome,
+            onBottomEdgeReveal = { bottomEdgeRevealed = true },
+            onBottomEdgeHide = { bottomEdgeRevealed = false },
         )
     }
 
@@ -178,8 +209,11 @@ internal fun ConversationChromeScaffold(
     ) {
         Box(Modifier.fillMaxSize()) {
             // 100% untouched native phone timeline rendering filling the full watch dial.
-            // Feed both touch nested-scroll and Wear OS rotary crown deltas to scrollConnection.
-            CompositionLocalProvider(LocalWatchRotaryDelta provides { dy -> scrollConnection.onRotaryDelta(dy) }) {
+            // Feed both touch nested-scroll and Wear OS rotary crown deltas (including bottom-edge reveal).
+            CompositionLocalProvider(
+                LocalWatchRotaryDelta provides { dy -> scrollConnection.onRotaryDelta(dy) },
+                LocalWatchRotaryBottomEdge provides { bottomEdgeRevealed = true },
+            ) {
                 timeline(Modifier.fillMaxSize().nestedScroll(scrollConnection))
             }
 
@@ -222,9 +256,30 @@ internal fun ConversationChromeScaffold(
                 )
             }
 
-            // Auto-hiding bottom action pill (hidden by default & on scroll-up / crown scroll-down;
-            // never duplicates the top status text).
-            val showBottomAction = watchChrome.barsVisible && (effectiveKind == WatchChatStatusKind.Working || watchChrome.canWrite)
+            // Auto-hiding bottom action pill: reveals either on swipe-down OR when reaching the bottom edge
+            // of the conversation (via touch or rotary crown), and never duplicates the top status text.
+            val showBottomAction = (watchChrome.barsVisible || bottomEdgeRevealed || forceShowBottomDock) &&
+                (effectiveKind == WatchChatStatusKind.Working || watchChrome.canWrite)
+            // Bottom curved-style live timer (`● 3m 58s`) + Todo progress (`☰ 1/5`) pills when action pill is hidden
+            val activeWorkStart = if (effectiveKind == WatchChatStatusKind.Working) liveStatus.workStartedAt else null
+            val todoList = liveStatus.todoList
+            val showLivePills = !showBottomAction && (activeWorkStart != null || (todoList != null && todoList.steps.isNotEmpty()))
+            AnimatedVisibility(
+                visible = showLivePills,
+                modifier = Modifier.align(Alignment.BottomCenter),
+                enter = fadeIn(),
+                exit = fadeOut(),
+            ) {
+                WatchBottomLiveProgressPills(
+                    workStartedAt = activeWorkStart,
+                    todoList = todoList,
+                    liveSubagentCount = liveStatus.liveSubagentCount,
+                    onOpenTodo = { if (todoList != null) todoSheetOpen = true },
+                )
+            }
+
+            // Auto-hiding bottom action pill: reveals either on swipe-down OR when reaching the bottom edge
+            // of the conversation (via touch or rotary crown), and never duplicates the top status text.
             AnimatedVisibility(
                 visible = showBottomAction,
                 modifier = Modifier.align(Alignment.BottomCenter),
@@ -235,14 +290,176 @@ internal fun ConversationChromeScaffold(
                     isWorking = effectiveKind == WatchChatStatusKind.Working,
                     stopPending = watchChrome.stopPending,
                     onStop = {
+                        bottomEdgeRevealed = false
                         watchChrome.onStop()
                         watchChrome.hideBars()
                     },
                     onOpenReply = {
+                        bottomEdgeRevealed = false
                         watchChrome.hideBars()
                         watchChrome.onOpenReply()
                     },
                 )
+            }
+
+            // Watch-friendly full-screen Todo checklist overlay when tapping the `1/5` pill
+            if (todoSheetOpen && todoList != null) {
+                WatchTodoChecklistOverlay(
+                    todoList = todoList,
+                    onClose = { todoSheetOpen = false },
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Curved-bottom-friendly live progress pills mirroring phone's composer border pills:
+ * `● 3m 58s` (live ticking work timer) + `☰ 1/5` (clickable Todo progress pill).
+ */
+@Composable
+private fun WatchBottomLiveProgressPills(
+    workStartedAt: Long?,
+    todoList: TodoListItem?,
+    liveSubagentCount: Int,
+    onOpenTodo: () -> Unit,
+) {
+    val c = Tf.colors
+    val env = LocalWatchEnv.current
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(Color.Transparent, c.bg.copy(alpha = 0.78f), c.bg.copy(alpha = 0.96f)),
+                ),
+            )
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+            .padding(top = 8.dp, bottom = if (env.isRound) 9.dp else 5.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            if (workStartedAt != null) {
+                ComposerWorkTimerPill(startedAt = workStartedAt)
+            }
+            if (todoList != null && todoList.steps.isNotEmpty()) {
+                val doneCount = todoList.steps.count { it.status == "completed" }
+                val totalCount = todoList.steps.size
+                val allDone = doneCount == totalCount
+                Surface(
+                    onClick = onOpenTodo,
+                    shape = CircleShape,
+                    color = c.s2,
+                    contentColor = c.text,
+                    border = BorderStroke(1.dp, if (allDone) c.accent.copy(alpha = 0.6f) else c.line),
+                    shadowElevation = 1.dp,
+                ) {
+                    Row(
+                        Modifier.height(20.dp).padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (allDone) TfIcons.Check else TfIcons.Checklist,
+                            contentDescription = tr("Todo progress", "任务进度"),
+                            modifier = Modifier.size(11.dp),
+                            tint = c.accent,
+                        )
+                        Text(
+                            text = "$doneCount/$totalCount",
+                            style = TrefoilType.meta.copy(
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                fontFeatureSettings = "tnum",
+                            ),
+                            color = c.text.copy(alpha = 0.9f),
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+            if (liveSubagentCount > 0) {
+                Surface(
+                    shape = CircleShape,
+                    color = c.s2,
+                    border = BorderStroke(1.dp, c.blue.copy(alpha = 0.55f)),
+                ) {
+                    Row(
+                        Modifier.height(20.dp).padding(horizontal = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Box(Modifier.size(5.dp).background(c.blue, CircleShape))
+                        Text(
+                            text = liveSubagentCount.toString(),
+                            style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                            color = c.blue,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WatchTodoChecklistOverlay(
+    todoList: TodoListItem,
+    onClose: () -> Unit,
+) {
+    val c = Tf.colors
+    val listState = rememberLazyListState()
+    val doneCount = todoList.steps.count { it.status == "completed" }
+    WatchPageScaffold(
+        title = tr("Tasks", "任务进度"),
+        subtitle = "$doneCount/${todoList.steps.size}",
+        statusDotColor = if (doneCount == todoList.steps.size) c.accent else c.blue,
+        onBack = onClose,
+        listState = listState,
+        itemSpacing = 6.dp,
+    ) {
+        items(todoList.steps, key = { it.id }) { step ->
+            val isDone = step.status == "completed"
+            val isRunning = step.status == "running"
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = c.s1,
+                border = BorderStroke(
+                    1.dp,
+                    when {
+                        isRunning -> c.blue.copy(alpha = 0.6f)
+                        isDone -> c.accent.copy(alpha = 0.4f)
+                        else -> c.line
+                    },
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    when {
+                        isRunning -> WorkingSpinner(size = 12.dp)
+                        isDone -> Icon(TfIcons.Check, null, Modifier.size(13.dp), tint = c.accent)
+                        else -> Box(Modifier.size(7.dp).background(c.muted.copy(alpha = 0.5f), CircleShape))
+                    }
+                    Text(
+                        text = step.text,
+                        style = TrefoilType.meta.copy(
+                            fontSize = 11.5.sp,
+                            fontWeight = if (isRunning) FontWeight.SemiBold else FontWeight.Normal,
+                        ),
+                        color = if (isDone) c.muted else c.text,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
         }
     }
@@ -435,6 +652,24 @@ internal fun WatchConversationScreen(
     val pendingRequest = remember(state.requests) { state.requests.firstOrNull { it.canApprove } }
     val isWorking = state.activeRunId != null || (thread != null && threadIsWorking(thread))
     val isStopPending = stopKey(state.environment?.id, threadId) in stopPendingKeys
+    val dockedTodoList = remember(state.activities, state.messages, state.activeRunId, state.runs) {
+        resolveDockedTodoActivity(state.activities, state.messages, state.activeRunId, state.runs)?.todoList
+    }
+    val workStartedAt = remember(thread, state.activeRunId, state.runs) {
+        val activeRunStart = state.runs.firstOrNull { it.id == state.activeRunId }?.startedAt?.let(::validThreadInstant)
+        activeRunStart ?: thread?.let { threadWorkStartedAt(it)?.let(::validThreadInstant) }
+    }
+    val liveSubagentCount = remember(state.subagents, state.threads, state.runs) {
+        val eff = effectiveSubagents(state.subagents, state.threads)
+        subagentRoster(state.runs, eff)?.liveCount ?: 0
+    }
+    val liveStatus = remember(workStartedAt, dockedTodoList, liveSubagentCount) {
+        WatchLiveStatusOverlay(
+            workStartedAt = workStartedAt,
+            todoList = dockedTodoList,
+            liveSubagentCount = liveSubagentCount,
+        )
+    }
 
     SideEffect {
         chrome.canWrite = state.connection == ConnectionStatus.Connected && state.canWrite
@@ -450,6 +685,7 @@ internal fun WatchConversationScreen(
 
     CompositionLocalProvider(
         LocalWatchConversationChrome provides chrome,
+        LocalWatchLiveStatus provides liveStatus,
         LocalCompactHeight provides true,
     ) {
         Conversation(

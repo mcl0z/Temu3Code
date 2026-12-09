@@ -17,6 +17,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.rotary.onRotaryScrollEvent
 import com.tajchert.trefoil.ui.settings.WatchUiMode
+import com.tajchert.trefoil.ui.watch.LocalWatchRotaryBottomEdge
 import com.tajchert.trefoil.ui.watch.LocalWatchRotaryDelta
 import kotlinx.coroutines.launch
 
@@ -48,16 +49,20 @@ internal fun Modifier.androidWatchRotaryScroll(scrollableState: ScrollableState)
     val focusRequester = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
     val onRotaryDelta by rememberUpdatedState(LocalWatchRotaryDelta.current)
+    val onRotaryBottomEdge by rememberUpdatedState(LocalWatchRotaryBottomEdge.current)
     LaunchedEffect(Unit) {
         runCatching { focusRequester.requestFocus() }
     }
     this
         .onRotaryScrollEvent { event ->
             val delta = event.verticalScrollPixels
+            val wasAtBottom = delta > 0f && !scrollableState.canScrollForward
             onRotaryDelta?.invoke(delta)
             // Synchronous dispatchRawDelta avoids per-tick coroutine scheduling jitter during heavy recompositions (e.g. file downloads).
             val consumed = scrollableState.dispatchRawDelta(delta)
-            if (consumed == 0f && delta != 0f) {
+            if (wasAtBottom || (delta > 0f && !scrollableState.canScrollForward && consumed <= 0.5f)) {
+                onRotaryBottomEdge?.invoke()
+            } else if (consumed == 0f && delta != 0f) {
                 scope.launch {
                     scrollableState.scrollBy(delta)
                 }

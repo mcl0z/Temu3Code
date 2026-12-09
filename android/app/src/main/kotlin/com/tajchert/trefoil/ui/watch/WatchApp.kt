@@ -260,19 +260,11 @@ fun WatchApp(
         WatchRoute.NewThread -> WatchNewThreadScreen(
             state = effectiveState,
             onBack = ::pop,
-            onStartThread = { projectId, prompt ->
-                val model = effectiveState.selectedModel ?: effectiveState.models.firstOrNull()
-                if (model != null) {
-                    val draft = ThreadDraft(
-                        projectId = projectId,
-                        model = model,
-                        runtimeMode = effectiveState.selectedRuntimeMode ?: effectiveState.defaultRuntimeMode ?: RuntimeMode.ApprovalRequired,
-                        envMode = effectiveState.defaultThreadEnvMode ?: ThreadEnvMode.Local,
-                    )
-                    onStartDraft(draft)
-                    onSend(prompt)
-                    stack = listOf(WatchRoute.Home, WatchRoute.Thread(draft.threadId))
-                }
+            onSetModelFavorite = onSetModelFavorite,
+            onStartThread = { draft, prompt ->
+                onStartDraft(draft)
+                if (prompt.isNotBlank()) onSend(prompt)
+                stack = listOf(WatchRoute.Home, WatchRoute.Thread(draft.threadId))
             },
         )
 
