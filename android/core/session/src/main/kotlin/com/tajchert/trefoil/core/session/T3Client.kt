@@ -192,10 +192,12 @@ class T3Client(
     private var deviceScreensFresh = false
     private var screenRead = 0L
     private var deviceScreenRevision = -1L
+    private var deviceScreenValue = JsonObject(emptyMap())
     private var previewScreenValue = JsonObject(emptyMap())
     private val previewScreenEvents = ArrayDeque<JsonObject>()
     private var previewScreenSubscription: String? = null
     private var deviceScreenSubscription: String? = null
+    private var screensLiveEpoch = -1L
     private val optionalScreenStreams = mutableSetOf<String>()
     /** Request id of the live `subscribeDiscoveredLocalServers` stream; optional, never fails the session. */
     private var discoverySubscription: String? = null
@@ -1532,7 +1534,7 @@ class T3Client(
      * marker only while the shell still lists it; otherwise the selection is cleared.
      */
     private fun selectThreadNow(threadId: String): Unit = synchronized(lifecycleLock) {
-        if (state.value.selectedThreadId != threadId) { fileDownloads.forEach { it.cancel() }; fileDownloads.clear(); fileUploads.forEach { it.cancel() }; fileUploads.clear(); resetScreens(interrupt = true); inspector.close(); resetHistory() }
+        if (state.value.selectedThreadId != threadId) { fileDownloads.forEach { it.cancel() }; fileDownloads.clear(); fileUploads.forEach { it.cancel() }; fileUploads.clear(); reprojectScreensForThread(threadId); inspector.close(); resetHistory() }
         if (state.value.connection != ConnectionStatus.Connected) {
             val cached = state.value.environment?.id?.let { threadProjections[it to threadId] }
             threadReady = false
@@ -2019,6 +2021,7 @@ class T3Client(
     private fun shellLive() {
         if (!shellReady || state.value.connection != ConnectionStatus.Connected) return
         startDiscovery()
+        startScreensLive()
         pullRequestSessionLive()
         pendingRouteHints?.let { pendingRouteHints = null; it() }
     }
@@ -2291,47 +2294,93 @@ class T3Client(
             if (interrupt) runCatching { send(EffectRpc.signal("Interrupt", id)) }
         }
         previewScreenSubscription = null; deviceScreenSubscription = null
+        screensLiveEpoch = -1L
         optionalScreenStreams.clear(); browserScreensFresh = false; deviceScreensFresh = false
-        deviceScreenRevision = -1L; previewScreenValue = JsonObject(emptyMap()); previewScreenEvents.clear(); screenRead++
+        deviceScreenRevision = -1L; deviceScreenValue = JsonObject(emptyMap()); previewScreenValue = JsonObject(emptyMap()); previewScreenEvents.clear(); screenRead++
         update { it.copy(screens = ScreenCatalog()) }
     }
-    private data class ScreenRead(val epoch: Long, val selection: Long, val read: Long, val threadId: String, val environment: SavedEnvironment)
-    private fun screenReadCurrent(read: ScreenRead) = read.epoch == generation && read.selection == threadGeneration &&
-        state.value.environment?.id == read.environment.id && state.value.selectedThreadId == read.threadId && state.value.connection == ConnectionStatus.Connected
+    private fun reprojectScreensForThread(threadId: String?) {
+        val allBrowsers = allBrowserScreens(previewScreenValue, previewAuthorized)
+        val allDevices = allDeviceScreens(deviceScreenValue)
+        val currentBrowsers = if (threadId != null) allBrowsers.filter { it.threadId == threadId } else emptyList()
+        val currentDevices = if (threadId != null) allDevices.filter { it.threadId == threadId } else emptyList()
+        update {
+            it.copy(
+                screens = it.screens.copy(
+                    browsers = currentBrowsers,
+                    devices = currentDevices,
+                    allBrowsers = allBrowsers,
+                    allDevices = allDevices,
+                ),
+            )
+        }
+        if (state.value.connection == ConnectionStatus.Connected && shellReady && serverBrowser && !browserScreensFresh) {
+            scope.launch { runCatching { refreshScreens() } }
+        }
+    }
+    /** Auto-subscribes global preview/device streams once per connection so header badges stay live across threads. */
+    private fun startScreensLive() {
+        if (screensLiveEpoch == generation || socket == null || state.value.connection != ConnectionStatus.Connected) return
+        val environment = state.value.environment ?: return
+        screensLiveEpoch = generation
+        val read = ScreenRead(generation, threadGeneration, ++screenRead, state.value.selectedThreadId, environment)
+        subscribeScreens(read)
+        scope.launch { runCatching { refreshScreens() } }
+    }
+    private data class ScreenRead(val epoch: Long, val selection: Long, val read: Long, val threadId: String?, val environment: SavedEnvironment)
+    private fun screenReadCurrent(read: ScreenRead) = read.epoch == generation &&
+        state.value.environment?.id == read.environment.id && state.value.connection == ConnectionStatus.Connected
     private fun subscribeScreens(read: ScreenRead) {
         if (serverBrowser && previewScreenSubscription == null) {
             previewScreenSubscription = subscribe("subscribePreviewEvents", buildJsonObject {}) { event ->
-                if (screenReadCurrent(read) && event.string("threadId") == read.threadId) {
+                if (screenReadCurrent(read)) {
                     previewScreenEvents.addLast(event)
                     while (previewScreenEvents.size > 200) previewScreenEvents.removeFirst()
                     val next = applyPreviewScreenEvent(previewScreenValue, event)
                     if (next == null) {
                         browserScreensFresh = false
-                        update { it.copy(screens = it.screens.copy(browsers = emptyList())) }
+                        update { it.copy(screens = it.screens.copy(browsers = emptyList(), allBrowsers = emptyList())) }
                         scope.launch { runCatching { refreshScreens() } }
                     } else {
                         previewScreenValue = next
-                        update { it.copy(screens = it.screens.copy(browsers = browserScreens(next, read.threadId, previewAuthorized))) }
+                        val allBrowsers = allBrowserScreens(next, previewAuthorized)
+                        val selected = state.value.selectedThreadId
+                        update {
+                            it.copy(
+                                screens = it.screens.copy(
+                                    browsers = if (selected != null) allBrowsers.filter { b -> b.threadId == selected } else emptyList(),
+                                    allBrowsers = allBrowsers,
+                                ),
+                            )
+                        }
                     }
                 }
             }.also { optionalScreenStreams.add(it) }
         }
         if (deviceScreenSubscription == null) {
             deviceScreenSubscription = subscribe("subscribeDeviceState", buildJsonObject {}) { value ->
-                if (screenReadCurrent(read)) applyDeviceScreens(value, read.threadId)
+                if (screenReadCurrent(read)) applyDeviceScreens(value, state.value.selectedThreadId)
             }.also { optionalScreenStreams.add(it) }
         }
     }
-    private fun applyDeviceScreens(value: JsonObject, threadId: String) {
+    private fun applyDeviceScreens(value: JsonObject, threadId: String?) {
         val revision = (value["revision"] as? JsonPrimitive)?.longOrNull ?: return
         if (revision < deviceScreenRevision) return
-        deviceScreenRevision = revision; deviceScreensFresh = true
-        update { it.copy(screens = it.screens.copy(devices = deviceScreens(value, threadId))) }
+        deviceScreenRevision = revision; deviceScreenValue = value; deviceScreensFresh = true
+        val allDevices = allDeviceScreens(value)
+        update {
+            it.copy(
+                screens = it.screens.copy(
+                    devices = if (threadId != null) allDevices.filter { d -> d.threadId == threadId } else emptyList(),
+                    allDevices = allDevices,
+                ),
+            )
+        }
     }
     override suspend fun refreshScreens() {
         val captured = synchronized(lifecycleLock) {
             check(state.value.connection == ConnectionStatus.Connected && shellReady) { "Connect before refreshing screens" }
-            val threadId = state.value.selectedThreadId ?: error("Select a thread")
+            val threadId = state.value.selectedThreadId
             val read = ScreenRead(generation, threadGeneration, ++screenRead, threadId, state.value.environment ?: error("Connect an environment"))
             update { it.copy(screens = it.screens.copy(loading = true, error = null)) }
             subscribeScreens(read)
@@ -2339,12 +2388,22 @@ class T3Client(
         }
         try {
             supervisorScope {
-                val browser = async { if (serverBrowser) runCatching { rpc("preview.list", buildJsonObject { put("threadId", captured.threadId) }, captured.epoch).jsonObject } else Result.success(buildJsonObject { put("sessions", JsonArray(emptyList())) }) }
+                val browser = async {
+                    if (!serverBrowser) {
+                        Result.success(buildJsonObject { put("sessions", JsonArray(emptyList())) })
+                    } else {
+                        // Prefer listing all threads' browser sessions; fall back to thread-scoped if an older server requires threadId.
+                        val allResult = runCatching { rpc("preview.list", buildJsonObject {}, captured.epoch).jsonObject }
+                        if (allResult.isSuccess || captured.threadId == null) allResult
+                        else runCatching { rpc("preview.list", buildJsonObject { put("threadId", captured.threadId) }, captured.epoch).jsonObject }
+                    }
+                }
                 val device = async { runCatching { rpc("device.list", buildJsonObject { put("inspectOnly", true) }, captured.epoch).jsonObject } }
                 val browsers = browser.await(); val devices = device.await()
                 currentCoroutineContext().ensureActive()
                 synchronized(lifecycleLock) {
                     if (!screenReadCurrent(captured) || captured.read != screenRead) return@synchronized
+                    val activeThreadId = state.value.selectedThreadId
                     browsers.getOrNull()?.let { listed ->
                         val listedEpoch = listed.string("serverEpoch")
                         val oldRevision = (previewScreenValue["revision"] as? JsonPrimitive)?.longOrNull ?: -1
@@ -2353,9 +2412,17 @@ class T3Client(
                             previewScreenValue = previewScreenEvents.filter { it.string("serverEpoch") == listedEpoch }.fold(listed) { value, event -> applyPreviewScreenEvent(value, event) ?: value }
                         }
                         browserScreensFresh = true
-                        update { it.copy(screens = it.screens.copy(browsers = browserScreens(previewScreenValue, captured.threadId, previewAuthorized))) }
+                        val allBrowsers = allBrowserScreens(previewScreenValue, previewAuthorized)
+                        update {
+                            it.copy(
+                                screens = it.screens.copy(
+                                    browsers = if (activeThreadId != null) allBrowsers.filter { b -> b.threadId == activeThreadId } else emptyList(),
+                                    allBrowsers = allBrowsers,
+                                ),
+                            )
+                        }
                     }
-                    devices.getOrNull()?.let { applyDeviceScreens(it, captured.threadId) }
+                    devices.getOrNull()?.let { applyDeviceScreens(it, activeThreadId) }
                     if (browsers.isFailure) browserScreensFresh = false
                     if (devices.isFailure) deviceScreensFresh = false
                     update { it.copy(screens = it.screens.copy(loaded = true, loading = false,
@@ -2367,11 +2434,11 @@ class T3Client(
             throw error
         }
     }
-    private fun currentScreenTarget(target: ScreenTarget): ScreenTarget? = state.value.screens.targets.firstOrNull { sameScreenTarget(it, target) }
+    private fun currentScreenTarget(target: ScreenTarget): ScreenTarget? = state.value.screens.allTargets.firstOrNull { sameScreenTarget(it, target) }
     override fun isScreenAccessCurrent(access: ScreenAccess): Boolean = synchronized(lifecycleLock) {
         val environment = state.value.environment ?: return@synchronized false
-        access.connectionGeneration == generation && access.selectionGeneration == threadGeneration && access.environmentId == environment.id &&
-            state.value.connection == ConnectionStatus.Connected && access.target.threadId == state.value.selectedThreadId &&
+        access.connectionGeneration == generation && access.environmentId == environment.id &&
+            state.value.connection == ConnectionStatus.Connected &&
             currentScreenTarget(access.target) != null && activeBase?.let { validateScreenAccess(access, environment.copy(baseUrl = it.toString(), routes = emptyList())) } == true &&
             (if (access.target is ScreenTarget.Browser) browserScreensFresh else deviceScreensFresh)
     }
@@ -2379,7 +2446,6 @@ class T3Client(
     override suspend fun screenAccess(target: ScreenTarget): ScreenAccess {
         val captured = synchronized(lifecycleLock) {
             check(state.value.connection == ConnectionStatus.Connected && shellReady) { "Connect before opening a remote screen" }
-            check(target.threadId == state.value.selectedThreadId) { "Select this screen's thread" }
             check(if (target is ScreenTarget.Browser) browserScreensFresh else deviceScreensFresh) { "Refresh remote screens before opening" }
             val current = currentScreenTarget(target) ?: error("This remote screen is no longer available")
             ScreenViewerRead(generation, threadGeneration, state.value.environment ?: error("Connect an environment"), current, activeBase ?: error("Connect an environment"))
@@ -2394,8 +2460,8 @@ class T3Client(
         currentCoroutineContext().ensureActive()
         check(ticket.isNotBlank()) { "Server returned no media ticket" }
         return synchronized(lifecycleLock) {
-            check(epoch == generation && selection == threadGeneration && environment.id == state.value.environment?.id && currentScreenTarget(currentTarget) != null &&
-                state.value.connection == ConnectionStatus.Connected && currentTarget.threadId == state.value.selectedThreadId &&
+            check(epoch == generation && environment.id == state.value.environment?.id && currentScreenTarget(currentTarget) != null &&
+                state.value.connection == ConnectionStatus.Connected &&
                 (if (currentTarget is ScreenTarget.Browser) browserScreensFresh else deviceScreensFresh)) { "Remote screen changed; open it again" }
             val httpBase = base.resolve(screenBasePath(currentTarget))!!.toString().removeSuffix("/")
             ScreenAccess(environment.id, epoch, currentTarget, httpBase, httpBase.replaceFirst("http", "ws"),

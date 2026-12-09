@@ -6,16 +6,29 @@ import kotlinx.serialization.json.*
 
 // Adapted from T3 Code threadDevicePreviews / mobile preview state (MIT).
 internal fun browserScreens(value: JsonObject, threadId: String, interactive: Boolean): List<ScreenTarget.Browser> =
-    value.objects("sessions").filter { it.string("threadId") == threadId && it.string("runtime") == "server" && it.string("tabId").isNotBlank() }.map {
+    allBrowserScreens(value, interactive).filter { it.threadId == threadId }
+
+internal fun allBrowserScreens(value: JsonObject, interactive: Boolean): List<ScreenTarget.Browser> =
+    value.objects("sessions").filter { it.string("threadId").isNotBlank() && it.string("runtime") == "server" && it.string("tabId").isNotBlank() }.map {
         val nav = it.obj("navStatus")
-        ScreenTarget.Browser(threadId, it.string("tabId"), nav.string("title").ifBlank { "Browser" }, nav.string("url"), interactive)
+        ScreenTarget.Browser(
+            threadId = it.string("threadId"),
+            tabId = it.string("tabId"),
+            title = nav.string("title").ifBlank { "Browser" },
+            url = nav.string("url"),
+            interactive = interactive,
+            navState = nav.string("_tag"),
+        )
     }
 
-internal fun deviceScreens(value: JsonObject, threadId: String): List<ScreenTarget.Device> {
+internal fun deviceScreens(value: JsonObject, threadId: String): List<ScreenTarget.Device> =
+    allDeviceScreens(value).filter { it.threadId == threadId }
+
+internal fun allDeviceScreens(value: JsonObject): List<ScreenTarget.Device> {
     val hosts = value.objects("hosts") + value.objects("easHosts") + value.objects("simlockHosts")
-    return value.objects("sessions").filter { it.string("threadId") == threadId && it.string("hostId").isNotBlank() && it.string("deviceId").isNotBlank() && it.string("platform") in setOf("android", "ios") }.map { session ->
+    return value.objects("sessions").filter { it.string("threadId").isNotBlank() && it.string("hostId").isNotBlank() && it.string("deviceId").isNotBlank() && it.string("platform") in setOf("android", "ios") }.map { session ->
         val device = value.objects("devices").firstOrNull { it.string("hostId") == session.string("hostId") && it.string("id") == session.string("deviceId") }
-        ScreenTarget.Device(threadId, session.string("hostId"), session.string("deviceId"), session.string("platform"),
+        ScreenTarget.Device(session.string("threadId"), session.string("hostId"), session.string("deviceId"), session.string("platform"),
             device?.string("name")?.ifBlank { null } ?: if (session.string("platform") == "ios") "iOS Simulator" else "Android Emulator",
             hosts.firstOrNull { it.string("id") == session.string("hostId") }?.string("kind") == "simlock")
     }
@@ -57,10 +70,14 @@ internal fun applyPreviewScreenEvent(value: JsonObject, event: JsonObject): Json
     val incoming = (event["revision"] as? JsonPrimitive)?.longOrNull ?: return value
     if (incoming <= revision) return value
     val sessions = value.objects("sessions").toMutableList()
-    val index = sessions.indexOfFirst { it.string("tabId") == event.string("tabId") }
+    val eventTabId = event.string("tabId")
+    val eventThreadId = event.string("threadId")
+    val index = sessions.indexOfFirst {
+        it.string("tabId") == eventTabId && (eventThreadId.isBlank() || it.string("threadId") == eventThreadId)
+    }
     when (event.string("type")) {
         "closed" -> if (index >= 0) sessions.removeAt(index)
-        "opened", "navigated", "resized" -> {
+        "opened", "navigated", "resized", "loading", "navigating", "updated" -> {
             val snapshot = event["snapshot"] as? JsonObject ?: return value
             if (index < 0) sessions.add(snapshot) else sessions[index] = snapshot
         }

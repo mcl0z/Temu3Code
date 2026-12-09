@@ -35,6 +35,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import com.tajchert.trefoil.ui.screens.ScreenViewerState
 import com.tajchert.trefoil.ui.screens.ScreenSessionsScreen
+import com.tajchert.trefoil.ui.screens.ThreadBrowserHeaderAction
+import com.tajchert.trefoil.ui.screens.ThreadBrowserHeaderMenuItem
 import com.tajchert.trefoil.notifications.OpenThreadRequest
 import com.tajchert.trefoil.notifications.shellFresh
 import com.tajchert.trefoil.ui.ports.PortBrowserState
@@ -689,6 +691,7 @@ fun TrefoilApp(
                 val budget = headerBudget(maxWidth.value, panes.conversation, density.fontScale, pill != null, portsAvailable && threadPorts.isNotEmpty(), dockable, panelOpen = docked, issues = issueLinks.isNotEmpty())
                 val openAgents: () -> Unit = if (canDock) ({ openPanelTab(SidePanelTab.Agents) }) else ({ showAgents = true })
                 val openServers: () -> Unit = if (canDock) ({ openPanelTab(SidePanelTab.Preview) }) else ({ navigate(ShellDestination.Servers) })
+                val openScreens: () -> Unit = if (canDock) ({ openPanelTab(SidePanelTab.Screens) }) else ({ navigate(ShellDestination.Screens) })
                 // Changes: docked beside the conversation where a panel fits, otherwise a full-screen route. A run opens its own turn when it has a checkpoint.
                 val openChanges: (String?) -> Unit = { runId ->
                     changesTurn = runId?.let { id -> latestState.runs.firstOrNull { it.id == id }?.ordinal }
@@ -863,6 +866,12 @@ fun TrefoilApp(
                                                 },
                                                 actions = {
                                                     if (isCurrent && selectedThreadActionsVisible(twoPane, showThread, draft, state.selectedThreadId)) {
+                                                        ThreadBrowserHeaderAction(
+                                                            state = state,
+                                                            threadId = state.selectedThreadId,
+                                                            onOpenBrowser = { browser -> onOpenScreen(browser); openScreens() },
+                                                            onOpenCatalog = openScreens,
+                                                        )
                                                         if (twoPane && pill != null && budget.agentsChip) AgentsChip(pill, openAgents)
                                                         if (portsAvailable && budget.serversChip) ThreadPortsChip(threadServers, onClick = openServers)
                                                         if (prChipInHeader) PullRequestChip(state.threadPullRequests, live, pullRequests, openPullRequest)
@@ -870,7 +879,8 @@ fun TrefoilApp(
                                                         if (budget.toggle) SidePanelToggle(docked, toggleOpen, toggleFocus)
                                                         // Chips that do not fit lead the thread menu and do exactly what the chip would do.
                                                         val prInMenu = hasPullRequests && !prChipInHeader
-                                                        val demoted: (@Composable ColumnScope.(() -> Unit) -> Unit)? = if (!budget.menuAgents && !budget.menuServers && !prInMenu && !budget.menuIssues) null else ({ close ->
+                                                        val demoted: (@Composable ColumnScope.(() -> Unit) -> Unit) = { close ->
+                                                            ThreadBrowserHeaderMenuItem(state, state.selectedThreadId, close)
                                                             if (prInMenu) DropdownMenuItem(text = { Text(tr("Pull request #${state.threadPullRequests.first().key.number}", "拉取请求 #${state.threadPullRequests.first().key.number}")) },
                                                                 leadingIcon = { Icon(TfIcons.Branch, null, Modifier.size(18.dp)) }, onClick = { close(); openPullRequest() })
                                                             if (budget.menuAgents && pill != null) DropdownMenuItem(text = { Text(tr("Agents (${pill.label})", "代理 (${pill.label})")) },
@@ -879,7 +889,7 @@ fun TrefoilApp(
                                                                 leadingIcon = { Icon(TfIcons.Globe, null, Modifier.size(18.dp)) }, onClick = { close(); openServers() })
                                                             if (budget.menuIssues) DropdownMenuItem(text = { Text(issuesMenuLabel(issueLinks.size)) },
                                                                 leadingIcon = { Icon(TfIcons.Link, null, Modifier.size(18.dp)) }, onClick = { close(); showIssueLinks = true })
-                                                        })
+                                                        }
                                                         state.threads.firstOrNull { it.id == state.selectedThreadId }?.let { ThreadActionsMenu(state, it, leadingItems = demoted,
                                                             onOpenAgents = if (roster != null && !budget.menuAgents) openAgents else null,
                                                             onOpenChanges = if (hasCheckpoints) ({ openChanges(null) }) else null,

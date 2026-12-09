@@ -54,6 +54,7 @@ import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -435,8 +436,15 @@ private fun SinglePaneLayout(
             HorizontalDivider(color = c.line)
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
+            val threadBrowserUi = LocalThreadBrowserUi.current
+            val jumpToThread: ((String) -> Unit)? = threadBrowserUi.onJumpToThread?.let { jump ->
+                { tid -> jump(tid); onLeave?.invoke() }
+            }
             if (target == null) {
-                ScreenCatalogList(state.screens, error, state.selectedThreadId != null, onOpen, Modifier.fillMaxSize(), readable = readable)
+                ScreenCatalogList(
+                    state.screens, error, state.selectedThreadId != null, onOpen, Modifier.fillMaxSize(), readable = readable,
+                    threads = state.threads, projects = state.projects, currentThreadId = state.selectedThreadId, onJumpToThread = jumpToThread,
+                )
             } else {
                 Box(Modifier.fillMaxSize()) {
                     stage(v)
@@ -493,7 +501,14 @@ private fun ListDetailLayout(
                     TfIconButton(TfIcons.Refresh, tr("Refresh screen sessions", "刷新屏幕会话"), onRefresh, enabled = connectedForCatalog(state) && !state.screens.loading, iconSize = 22.dp)
                 }
                 HorizontalDivider(color = c.line)
-                ScreenCatalogList(state.screens, error, state.selectedThreadId != null, onChoose, Modifier.weight(1f).fillMaxWidth(), selectedKey = target?.key)
+                val threadBrowserUi = LocalThreadBrowserUi.current
+                val jumpToThread: ((String) -> Unit)? = threadBrowserUi.onJumpToThread?.let { jump ->
+                    { tid -> jump(tid); onLeave?.invoke() }
+                }
+                ScreenCatalogList(
+                    state.screens, error, state.selectedThreadId != null, onChoose, Modifier.weight(1f).fillMaxWidth(), selectedKey = target?.key,
+                    threads = state.threads, projects = state.projects, currentThreadId = state.selectedThreadId, onJumpToThread = jumpToThread,
+                )
             }
         },
         end = {
@@ -593,6 +608,10 @@ internal fun ScreenCatalogList(
     modifier: Modifier,
     selectedKey: String? = null,
     readable: Boolean = false,
+    threads: List<com.tajchert.trefoil.core.model.ThreadSummary> = emptyList(),
+    projects: List<com.tajchert.trefoil.core.model.Project> = emptyList(),
+    currentThreadId: String? = null,
+    onJumpToThread: ((String) -> Unit)? = null,
 ) {
     BoxWithConstraints(modifier) {
         val columns = screenCatalogColumns(maxWidth.value)
@@ -601,7 +620,7 @@ internal fun ScreenCatalogList(
             readable -> Modifier.maxContentWidth(CatalogReadableWidth).fillMaxHeight()
             else -> Modifier.fillMaxSize()
         }
-        ScreenCatalogColumn(catalog, error, hasThread, open, inner, selectedKey, columns)
+        ScreenCatalogColumn(catalog, error, hasThread, open, inner, selectedKey, columns, threads, projects, currentThreadId, onJumpToThread)
     }
 }
 
@@ -614,8 +633,22 @@ private fun ScreenCatalogColumn(
     modifier: Modifier,
     selectedKey: String?,
     columns: Int,
+    threads: List<com.tajchert.trefoil.core.model.ThreadSummary>,
+    projects: List<com.tajchert.trefoil.core.model.Project>,
+    currentThreadId: String?,
+    onJumpToThread: ((String) -> Unit)?,
 ) {
     val grid = columns > 1
+    var currentOnly by rememberSaveable { mutableStateOf(false) }
+    val allGroups = remember(catalog, threads, projects, currentThreadId) {
+        groupScreensByThread(catalog, threads, projects, currentThreadId)
+    }
+    val visibleGroups = remember(allGroups, currentOnly) {
+        if (currentOnly) allGroups.filter { it.isCurrentThread } else allGroups
+    }
+    val allCount = remember(allGroups) { allGroups.sumOf { it.totalCount } }
+    val currentCount = remember(allGroups) { allGroups.firstOrNull { it.isCurrentThread }?.totalCount ?: 0 }
+
     LazyColumn(
         modifier,
         contentPadding = if (grid) PaddingValues(horizontal = 20.dp, vertical = 16.dp) else PaddingValues(16.dp),
@@ -625,60 +658,68 @@ private fun ScreenCatalogColumn(
         (catalog.error ?: error)?.let { message ->
             item { Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         }
-        if (!hasThread) {
+        if (currentThreadId != null && allCount > 0) {
+            item(key = "catalog-filter") {
+                ScreenCatalogFilterBar(
+                    currentOnly = currentOnly,
+                    onSelectCurrentOnly = { currentOnly = it },
+                    allCount = allCount,
+                    currentCount = currentCount,
+                )
+            }
+        }
+        if (!hasThread && allCount == 0 && !catalog.loading) {
             item {
                 Text(
-                    tr("Choose a conversation first to see its browser tabs and attached devices.", "请先选择一个对话，以查看其浏览器标签页和已连接设备。"),
+                    tr("Choose a conversation or open a browser in T3 Code to see live tabs here.", "选择一个对话或在 T3 Code 中打开浏览器，即可在此按会话查看实时页面。"),
                     Modifier.padding(vertical = 24.dp),
                 )
             }
         }
-        if (catalog.loaded && !catalog.loading && catalog.targets.isEmpty() && hasThread) {
+        if (catalog.loaded && !catalog.loading && visibleGroups.isEmpty() && (hasThread || allCount > 0)) {
             item {
                 Column(Modifier.fillMaxWidth().padding(vertical = 40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(Icons.Default.Devices, null, Modifier.size(40.dp), tint = MaterialTheme.colorScheme.primary)
-                    Text(tr("No screen sessions yet", "暂无屏幕会话"), Modifier.padding(top = 16.dp), style = MaterialTheme.typography.titleMedium)
                     Text(
-                        tr("Open a browser or attach a device in T3 Code, then refresh here.", "在 T3 Code 中打开浏览器或连接设备后，在此处刷新即可查看。"),
+                        if (currentOnly && allCount > 0) tr("No browser or device in this thread", "当前会话暂无浏览器或设备")
+                        else tr("No screen sessions yet", "暂无屏幕会话"),
+                        Modifier.padding(top = 16.dp),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                        if (currentOnly && allCount > 0) tr("Switch to By thread to view $allCount active session(s) in other threads.", "切换到「按会话分类」可查看其他会话中正在运行的 $allCount 个页面。")
+                        else tr("Open a browser or attach a device in T3 Code, then refresh here.", "在 T3 Code 中打开浏览器或连接设备后，在此处刷新即可查看。"),
                         Modifier.padding(top = 8.dp),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
                     )
                 }
             }
         }
-        if (catalog.browsers.isNotEmpty()) {
-            item { SectionLabel(tr("Browsers", "浏览器"), Modifier.padding(top = 12.dp, start = 4.dp)) }
-        }
-        if (!grid) {
-            items(catalog.browsers, key = { "browser:${it.threadId}:${it.tabId}" }) {
-                ScreenSessionRow(it, open, selectedKey?.let { selected -> selected == it.key })
+        visibleGroups.forEach { group ->
+            item(key = "group:${group.threadId}") {
+                ThreadScreenGroupHeader(group = group, onJumpToThread = onJumpToThread)
             }
-        } else {
-            items(catalog.browsers.chunked(columns), key = { row -> "browser:${row.first().threadId}:${row.first().tabId}" }) { row ->
-                ScreenSessionGridRow(row, columns, open, selectedKey)
-            }
-        }
-        if (catalog.devices.isNotEmpty()) {
-            item { SectionLabel(tr("Devices", "设备"), Modifier.padding(top = 18.dp, start = 4.dp)) }
-        }
-        if (!grid) {
-            items(catalog.devices, key = { "device:${it.hostId}:${it.deviceId}" }) {
-                ScreenSessionRow(it, open, selectedKey?.let { selected -> selected == it.key })
-            }
-        } else {
-            items(catalog.devices.chunked(columns), key = { row -> "device:${row.first().hostId}:${row.first().deviceId}" }) { row ->
-                ScreenSessionGridRow(row, columns, open, selectedKey)
+            val groupTargets: List<ScreenTarget> = group.browsers + group.devices
+            if (!grid) {
+                items(groupTargets, key = { "${group.threadId}:${it.key}" }) { target ->
+                    ScreenSessionRow(target, open, selectedKey?.let { selected -> selected == target.key }, threadLabel = group.threadTitle)
+                }
+            } else {
+                items(groupTargets.chunked(columns), key = { row -> "${group.threadId}:${row.first().key}" }) { row ->
+                    ScreenSessionGridRow(row, columns, open, selectedKey, threadLabel = group.threadTitle)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun ScreenSessionGridRow(row: List<ScreenTarget>, columns: Int, open: (ScreenTarget) -> Unit, selectedKey: String?) {
+private fun ScreenSessionGridRow(row: List<ScreenTarget>, columns: Int, open: (ScreenTarget) -> Unit, selectedKey: String?, threadLabel: String? = null) {
     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         row.forEach {
-            ScreenSessionRow(it, open, selectedKey?.let { selected -> selected == it.key }, Modifier.weight(1f).fillMaxHeight(), singleLineSubtitle = true)
+            ScreenSessionRow(it, open, selectedKey?.let { selected -> selected == it.key }, Modifier.weight(1f).fillMaxHeight(), singleLineSubtitle = true, threadLabel = threadLabel)
         }
         repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
     }
@@ -691,6 +732,7 @@ private fun ScreenSessionRow(
     isSelected: Boolean? = null,
     modifier: Modifier = Modifier,
     singleLineSubtitle: Boolean = false,
+    threadLabel: String? = null,
 ) {
     val c = Tf.colors
     val highlighted = isSelected == true
@@ -722,6 +764,7 @@ private fun ScreenSessionRow(
                         maxLines = if (singleLineSubtitle) 1 else 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (target is ScreenTarget.Browser) BrowserLiveMetaRow(target, threadLabel)
                 }
                 Icon(TfIcons.ChevronRight, tr("View screen", "查看屏幕"), Modifier.size(20.dp), tint = c.muted)
             }

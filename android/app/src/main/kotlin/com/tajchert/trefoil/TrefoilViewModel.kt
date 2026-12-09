@@ -315,6 +315,10 @@ class TrefoilViewModel internal constructor(
     val promptTemplateChipsVisible: StateFlow<Boolean> = _promptTemplateChipsVisible.asStateFlow()
     private val _pinnedEnvironmentIds = MutableStateFlow(loadPinnedEnvironmentIds())
     val pinnedEnvironmentIds: StateFlow<Set<String>> = _pinnedEnvironmentIds.asStateFlow()
+    private val _pinnedBrowserHeaderThreads = MutableStateFlow(loadStringSetPref(PINNED_BROWSER_HEADER_THREADS_KEY))
+    val pinnedBrowserHeaderThreads: StateFlow<Set<String>> = _pinnedBrowserHeaderThreads.asStateFlow()
+    private val _hiddenBrowserHeaderThreads = MutableStateFlow(loadStringSetPref(HIDDEN_BROWSER_HEADER_THREADS_KEY))
+    val hiddenBrowserHeaderThreads: StateFlow<Set<String>> = _hiddenBrowserHeaderThreads.asStateFlow()
     private val answerSubmissions = AnswerSubmissions().also { guard ->
         viewModelScope.launch { client.state.collect { st -> guard.reconcile(st.selectedThreadId, st.requests.mapTo(HashSet()) { it.id }) } }
     }
@@ -417,6 +421,21 @@ class TrefoilViewModel internal constructor(
         val current = _pinnedEnvironmentIds.value
         val next = if (environment.id in current) current - environment.id else current + environment.id
         persistPinnedEnvironmentIds(next)
+    }
+
+    private fun loadStringSetPref(key: String): Set<String> =
+        prefs.getStringSet(key, null)?.filterTo(LinkedHashSet()) { it.isNotBlank() } ?: emptySet()
+
+    fun setThreadBrowserHeaderVisible(threadId: String, visible: Boolean) {
+        if (threadId.isBlank()) return
+        val nextPinned = if (visible) _pinnedBrowserHeaderThreads.value + threadId else _pinnedBrowserHeaderThreads.value - threadId
+        val nextHidden = if (visible) _hiddenBrowserHeaderThreads.value - threadId else _hiddenBrowserHeaderThreads.value + threadId
+        _pinnedBrowserHeaderThreads.value = nextPinned
+        _hiddenBrowserHeaderThreads.value = nextHidden
+        prefs.edit()
+            .putStringSet(PINNED_BROWSER_HEADER_THREADS_KEY, nextPinned)
+            .putStringSet(HIDDEN_BROWSER_HEADER_THREADS_KEY, nextHidden)
+            .apply()
     }
 
     fun dismissInboxOpenError() {
@@ -2462,6 +2481,8 @@ class TrefoilViewModel internal constructor(
         const val PROMPT_TEMPLATES_KEY = "prompt_templates_json"
         const val PROMPT_TEMPLATE_CHIPS_VISIBLE_KEY = "prompt_template_chips_visible"
         const val PINNED_ENVIRONMENTS_KEY = "pinned_environments"
+        const val PINNED_BROWSER_HEADER_THREADS_KEY = "pinned_browser_header_threads"
+        const val HIDDEN_BROWSER_HEADER_THREADS_KEY = "hidden_browser_header_threads"
         const val THREAD_ICON_PREFIX = "thread_icon_"
         const val THREAD_SNAPSHOT_SAVE_DEBOUNCE_MS = 1_500L
         const val KEEP_CONNECTED = "keepConnectedInBackground"

@@ -29,7 +29,7 @@ class ScreenSessionCoordinator(private val scope: CoroutineScope, private val cl
             client.state.map { LifecycleKey(it.environment?.id, it.connection, it.selectedThreadId, it.canRead || it.canWrite) }.distinctUntilChanged().collect { (environmentId, connection, threadId, fresh) ->
                 val viewer = mutable.value
                 if (viewer.target != null) {
-                    if (viewer.environmentId != environmentId || viewer.target.threadId != threadId) close()
+                    if (viewer.environmentId != environmentId) close()
                     else if (connection != ConnectionStatus.Connected) suspendViewer()
                     else if (!paused && fresh && viewer.access == null && !viewer.loading && viewer.error == null) open(viewer.target)
                 }

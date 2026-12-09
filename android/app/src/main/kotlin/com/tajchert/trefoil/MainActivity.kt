@@ -344,7 +344,17 @@ class MainActivity : ComponentActivity() {
             val inboxOpenError by model.inboxOpenError.collectAsStateWithLifecycle()
             val hostResources by model.hostResources.collectAsStateWithLifecycle()
             val pinnedEnvironmentIds by model.pinnedEnvironmentIds.collectAsStateWithLifecycle()
+            val pinnedBrowserHeaderThreads by model.pinnedBrowserHeaderThreads.collectAsStateWithLifecycle()
+            val hiddenBrowserHeaderThreads by model.hiddenBrowserHeaderThreads.collectAsStateWithLifecycle()
             val answersPending by model.answersPending.collectAsStateWithLifecycle()
+            val threadBrowserUi = remember(pinnedBrowserHeaderThreads, hiddenBrowserHeaderThreads, model) {
+                com.tajchert.trefoil.ui.screens.ThreadBrowserUi(
+                    pinnedThreadIds = pinnedBrowserHeaderThreads,
+                    hiddenThreadIds = hiddenBrowserHeaderThreads,
+                    onSetHeaderVisible = model::setThreadBrowserHeaderVisible,
+                    onJumpToThread = model::selectThread,
+                )
+            }
             val pendingAnswerUi = remember(answersPending, model) {
                 com.tajchert.trefoil.ui.PendingAnswerUi(
                     onAnswer = model::answer,
@@ -410,7 +420,7 @@ class MainActivity : ComponentActivity() {
                     onRunStorageCleanup = model::runStorageCleanup,
                     providerActionBusy = providerActionBusy,
                     settingsNotice = settingsNotice,
-                    appVersionLabel = "v0.31.2",
+                    appVersionLabel = "v0.32.0",
                 )
             }
             ProvideWindowFold {
@@ -423,6 +433,7 @@ class MainActivity : ComponentActivity() {
                     com.tajchert.trefoil.ui.LocalMachineExtras provides machineExtrasUi,
                     com.tajchert.trefoil.ui.LocalPendingAnswerUi provides pendingAnswerUi,
                     com.tajchert.trefoil.ui.LocalThreadEnvModeUi provides threadEnvModeUi,
+                    com.tajchert.trefoil.ui.screens.LocalThreadBrowserUi provides threadBrowserUi,
                 ) { TrefoilApp(
                 onThreadShown = model::setThreadShown,
                 onHtmlPreviewTheme = model::setHtmlPreviewTheme,

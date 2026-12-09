@@ -97,6 +97,10 @@ internal class DesktopAppModel(
     val promptTemplateChipsVisible: StateFlow<Boolean> = _promptTemplateChipsVisible.asStateFlow()
     private val _pinnedEnvironmentIds = MutableStateFlow(loadPinnedEnvironmentIds())
     val pinnedEnvironmentIds: StateFlow<Set<String>> = _pinnedEnvironmentIds.asStateFlow()
+    private val _pinnedBrowserHeaderThreads = MutableStateFlow(loadCsvSetPref("pinned_browser_header_threads"))
+    val pinnedBrowserHeaderThreads: StateFlow<Set<String>> = _pinnedBrowserHeaderThreads.asStateFlow()
+    private val _hiddenBrowserHeaderThreads = MutableStateFlow(loadCsvSetPref("hidden_browser_header_threads"))
+    val hiddenBrowserHeaderThreads: StateFlow<Set<String>> = _hiddenBrowserHeaderThreads.asStateFlow()
     private val answerSubmissions = AnswerSubmissions().also { guard ->
         scope.launch { client.state.collect { st -> guard.reconcile(st.selectedThreadId, st.requests.mapTo(HashSet()) { it.id }) } }
     }
@@ -185,6 +189,19 @@ internal class DesktopAppModel(
         val current = _pinnedEnvironmentIds.value
         val next = if (environment.id in current) current - environment.id else current + environment.id
         persistPinnedEnvironmentIds(next)
+    }
+
+    private fun loadCsvSetPref(key: String): Set<String> =
+        prefs.getString(key)?.split(',')?.map { it.trim() }?.filterTo(LinkedHashSet()) { it.isNotEmpty() } ?: emptySet()
+
+    fun setThreadBrowserHeaderVisible(threadId: String, visible: Boolean) {
+        if (threadId.isBlank()) return
+        val nextPinned = if (visible) _pinnedBrowserHeaderThreads.value + threadId else _pinnedBrowserHeaderThreads.value - threadId
+        val nextHidden = if (visible) _hiddenBrowserHeaderThreads.value - threadId else _hiddenBrowserHeaderThreads.value + threadId
+        _pinnedBrowserHeaderThreads.value = nextPinned
+        _hiddenBrowserHeaderThreads.value = nextHidden
+        prefs.setString("pinned_browser_header_threads", nextPinned.joinToString(","))
+        prefs.setString("hidden_browser_header_threads", nextHidden.joinToString(","))
     }
 
     fun consumeOpenedThread() {

@@ -231,7 +231,17 @@ private fun DesktopAppContent(model: DesktopAppModel) {
     val inboxOpenError by model.inboxOpenError.collectAsState()
     val hostResources by model.hostResources.collectAsState()
     val pinnedEnvironmentIds by model.pinnedEnvironmentIds.collectAsState()
+    val pinnedBrowserHeaderThreads by model.pinnedBrowserHeaderThreads.collectAsState()
+    val hiddenBrowserHeaderThreads by model.hiddenBrowserHeaderThreads.collectAsState()
     val answersPending by model.answersPending.collectAsState()
+    val threadBrowserUi = remember(pinnedBrowserHeaderThreads, hiddenBrowserHeaderThreads, model) {
+        com.tajchert.trefoil.ui.screens.ThreadBrowserUi(
+            pinnedThreadIds = pinnedBrowserHeaderThreads,
+            hiddenThreadIds = hiddenBrowserHeaderThreads,
+            onSetHeaderVisible = model::setThreadBrowserHeaderVisible,
+            onJumpToThread = model::selectThread,
+        )
+    }
     val pendingAnswerUi = remember(answersPending, model) {
         PendingAnswerUi(
             onAnswer = model::answer,
@@ -290,7 +300,7 @@ private fun DesktopAppContent(model: DesktopAppModel) {
             onRunStorageCleanup = model::runStorageCleanup,
             providerActionBusy = providerActionBusy,
             settingsNotice = settingsNotice,
-            appVersionLabel = "v0.31.2",
+            appVersionLabel = "v0.32.0",
         )
     }
 
@@ -393,6 +403,7 @@ private fun DesktopAppContent(model: DesktopAppModel) {
             LocalMachineExtras provides machineExtrasUi,
             LocalPendingAnswerUi provides pendingAnswerUi,
             LocalThreadEnvModeUi provides threadEnvModeUi,
+            com.tajchert.trefoil.ui.screens.LocalThreadBrowserUi provides threadBrowserUi,
         ) {
             TrefoilApp(
                 onThreadShown = model::setThreadShown,
