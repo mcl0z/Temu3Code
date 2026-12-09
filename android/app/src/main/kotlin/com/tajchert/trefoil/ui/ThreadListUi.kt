@@ -447,6 +447,9 @@ internal fun ThreadList(
     // Creating a thread depends on the shell; users can choose any working directory even before any project exists.
     val canCreate = state.canLaunchThreads && state.models.isNotEmpty()
     val c = Tf.colors
+    val readUi = LocalThreadReadUi.current
+    val unreadNow = fixedClock ?: System.currentTimeMillis()
+    val envId = state.environment?.id
     // A rail beside the list already has the New action, so the list shows neither a FAB nor a button.
     val railBeside = chrome.railPresent
     Column(Modifier.fillMaxSize().background(c.bg)) {
@@ -500,12 +503,17 @@ internal fun ThreadList(
                 sections.forEach { section ->
                     val open = query.isNotBlank() || filter != ThreadFilter.All || section.title in expanded
                     val toggle = { expanded = if (section.title in expanded) expanded - section.title else expanded + section.title }
+                    val isRecentSection = section.title == "Recent"
+                    val recentUnreadCount = if (isRecentSection) {
+                        section.threads.count { isThreadUnreadInRecent(envId, it, readUi.readWatermarks, unreadNow) }
+                    } else 0
                     item(key = "shelf:${section.title}", contentType = "shelf") {
                         if (section.folded) FoldedShelfRow(section.title, section.threads.size, open, toggle)
-                        else ShelfLabel(section.title, section.threads.size, open, dot = if (section.title == "Needs you") c.amber else null, toggle = toggle)
+                        else ShelfLabel(section.title, section.threads.size, open, dot = if (section.title == "Needs you") c.amber else null, unreadCount = recentUnreadCount, toggle = toggle)
                     }
                     if (open) items(section.threads, key = { "thread:${section.title}:${it.id}" }, contentType = { "thread" }) { thread ->
                         val rowSelectable = thread.id in selectableIdSet
+                        val rowUnread = isRecentSection && isThreadUnreadInRecent(envId, thread, readUi.readWatermarks, unreadNow)
                         ThreadRowItem(
                             state = state,
                             thread = thread,
@@ -517,9 +525,15 @@ internal fun ThreadList(
                             selectionMode = bulkSelection.active,
                             checked = thread.id in bulkSelection.selectedIds,
                             selectable = rowSelectable,
+                            unread = rowUnread,
+                            inRecentShelf = isRecentSection,
+                            onMarkRead = if (rowUnread && envId != null) ({ readUi.onMarkRead(envId, thread.id, threadReadMarkTimestamp(thread)) }) else null,
                         ) {
                             if (bulkSelection.active) bulkSelection = bulkSelection.toggle(thread.id, selectableIdSet)
-                            else select(thread.id)
+                            else {
+                                if (envId != null) readUi.onMarkRead(envId, thread.id, threadReadMarkTimestamp(thread))
+                                select(thread.id)
+                            }
                         }
                     }
                 }
@@ -617,6 +631,9 @@ private fun ThreadRowItem(
     selectionMode: Boolean = false,
     checked: Boolean = false,
     selectable: Boolean = true,
+    unread: Boolean = false,
+    inRecentShelf: Boolean = false,
+    onMarkRead: (() -> Unit)? = null,
     select: () -> Unit,
 ) {
     val fixedClock = LocalFixedClock.current
@@ -659,6 +676,9 @@ private fun ThreadRowItem(
         selectionMode = selectionMode,
         checked = checked,
         selectable = selectable,
+        unread = unread,
+        inRecentShelf = inRecentShelf,
+        onMarkRead = onMarkRead,
         select = select,
     )
 }

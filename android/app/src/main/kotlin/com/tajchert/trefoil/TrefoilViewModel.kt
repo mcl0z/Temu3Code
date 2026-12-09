@@ -319,6 +319,8 @@ class TrefoilViewModel internal constructor(
     val pinnedBrowserHeaderThreads: StateFlow<Set<String>> = _pinnedBrowserHeaderThreads.asStateFlow()
     private val _hiddenBrowserHeaderThreads = MutableStateFlow(loadStringSetPref(HIDDEN_BROWSER_HEADER_THREADS_KEY))
     val hiddenBrowserHeaderThreads: StateFlow<Set<String>> = _hiddenBrowserHeaderThreads.asStateFlow()
+    private val _threadReadWatermarks = MutableStateFlow(loadThreadReadWatermarks())
+    val threadReadWatermarks: StateFlow<Map<String, Long>> = _threadReadWatermarks.asStateFlow()
     private val answerSubmissions = AnswerSubmissions().also { guard ->
         viewModelScope.launch { client.state.collect { st -> guard.reconcile(st.selectedThreadId, st.requests.mapTo(HashSet()) { it.id }) } }
     }
@@ -436,6 +438,46 @@ class TrefoilViewModel internal constructor(
             .putStringSet(PINNED_BROWSER_HEADER_THREADS_KEY, nextPinned)
             .putStringSet(HIDDEN_BROWSER_HEADER_THREADS_KEY, nextHidden)
             .apply()
+    }
+
+    private fun loadThreadReadWatermarks(): Map<String, Long> {
+        val raw = prefs.getString(THREAD_READ_WATERMARKS_KEY, null).orEmpty()
+        if (raw.isBlank()) return emptyMap()
+        val result = LinkedHashMap<String, Long>()
+        raw.lineSequence().forEach { line ->
+            val idx = line.lastIndexOf('=')
+            if (idx > 0) {
+                val key = line.substring(0, idx)
+                val ts = line.substring(idx + 1).toLongOrNull()
+                if (key.isNotBlank() && ts != null && ts > 0L) result[key] = ts
+            }
+        }
+        return result
+    }
+
+    fun markThreadRead(environmentId: String, threadId: String, atMillis: Long) {
+        if (environmentId.isBlank() || threadId.isBlank() || atMillis <= 0L) return
+        val key = com.tajchert.trefoil.ui.threadReadKey(environmentId, threadId)
+        val current = _threadReadWatermarks.value
+        val existing = current[key] ?: 0L
+        if (atMillis <= existing) return
+        val updated = LinkedHashMap(current)
+        updated[key] = atMillis
+        val bounded = if (updated.size > 500) {
+            updated.entries.sortedByDescending { it.value }.take(500).associate { it.key to it.value }
+        } else updated
+        _threadReadWatermarks.value = bounded
+        val serialized = bounded.entries.joinToString("\n") { "${it.key}=${it.value}" }
+        prefs.edit().putString(THREAD_READ_WATERMARKS_KEY, serialized).apply()
+    }
+
+    private fun markVisibleThreadReadIfNeeded() {
+        if (!foreground || !threadShown) return
+        val snapshot = state.value
+        val envId = snapshot.environment?.id ?: return
+        val threadId = snapshot.selectedThreadId ?: return
+        val thread = snapshot.threads.firstOrNull { it.id == threadId } ?: return
+        markThreadRead(envId, threadId, com.tajchert.trefoil.ui.threadReadMarkTimestamp(thread))
     }
 
     fun dismissInboxOpenError() {
@@ -2059,7 +2101,7 @@ class TrefoilViewModel internal constructor(
     }
     private var threadShown = false
     /** The conversation is on screen (reported by the UI); a visit is recorded only while it is shown in the foreground. */
-    fun setThreadShown(shown: Boolean) { threadShown = shown; updateThreadViewing(); agentAlerts.setThreadShown(shown) }
+    fun setThreadShown(shown: Boolean) { threadShown = shown; updateThreadViewing(); agentAlerts.setThreadShown(shown); if (shown) markVisibleThreadReadIfNeeded() }
     private fun updateThreadViewing() = client.setThreadViewing(foreground && threadShown)
     /** The device's `html_render` palette (null when the UI leaves); the client sends it only for servers that advertise `htmlPreviewTheme`. */
     fun setHtmlPreviewTheme(theme: HtmlPreviewTheme?) = client.setHtmlPreviewTheme(theme)
@@ -2483,6 +2525,7 @@ class TrefoilViewModel internal constructor(
         const val PINNED_ENVIRONMENTS_KEY = "pinned_environments"
         const val PINNED_BROWSER_HEADER_THREADS_KEY = "pinned_browser_header_threads"
         const val HIDDEN_BROWSER_HEADER_THREADS_KEY = "hidden_browser_header_threads"
+        const val THREAD_READ_WATERMARKS_KEY = "thread_read_watermarks"
         const val THREAD_ICON_PREFIX = "thread_icon_"
         const val THREAD_SNAPSHOT_SAVE_DEBOUNCE_MS = 1_500L
         const val KEEP_CONNECTED = "keepConnectedInBackground"

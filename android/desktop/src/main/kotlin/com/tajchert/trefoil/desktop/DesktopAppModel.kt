@@ -101,6 +101,8 @@ internal class DesktopAppModel(
     val pinnedBrowserHeaderThreads: StateFlow<Set<String>> = _pinnedBrowserHeaderThreads.asStateFlow()
     private val _hiddenBrowserHeaderThreads = MutableStateFlow(loadCsvSetPref("hidden_browser_header_threads"))
     val hiddenBrowserHeaderThreads: StateFlow<Set<String>> = _hiddenBrowserHeaderThreads.asStateFlow()
+    private val _threadReadWatermarks = MutableStateFlow(loadThreadReadWatermarks())
+    val threadReadWatermarks: StateFlow<Map<String, Long>> = _threadReadWatermarks.asStateFlow()
     private val answerSubmissions = AnswerSubmissions().also { guard ->
         scope.launch { client.state.collect { st -> guard.reconcile(st.selectedThreadId, st.requests.mapTo(HashSet()) { it.id }) } }
     }
@@ -202,6 +204,36 @@ internal class DesktopAppModel(
         _hiddenBrowserHeaderThreads.value = nextHidden
         prefs.setString("pinned_browser_header_threads", nextPinned.joinToString(","))
         prefs.setString("hidden_browser_header_threads", nextHidden.joinToString(","))
+    }
+
+    private fun loadThreadReadWatermarks(): Map<String, Long> {
+        val raw = prefs.getString("thread_read_watermarks").orEmpty()
+        if (raw.isBlank()) return emptyMap()
+        val result = LinkedHashMap<String, Long>()
+        raw.lineSequence().forEach { line ->
+            val idx = line.lastIndexOf('=')
+            if (idx > 0) {
+                val key = line.substring(0, idx)
+                val ts = line.substring(idx + 1).toLongOrNull()
+                if (key.isNotBlank() && ts != null && ts > 0L) result[key] = ts
+            }
+        }
+        return result
+    }
+
+    fun markThreadRead(environmentId: String, threadId: String, atMillis: Long) {
+        if (environmentId.isBlank() || threadId.isBlank() || atMillis <= 0L) return
+        val key = com.tajchert.trefoil.ui.threadReadKey(environmentId, threadId)
+        val current = _threadReadWatermarks.value
+        val existing = current[key] ?: 0L
+        if (atMillis <= existing) return
+        val updated = LinkedHashMap(current)
+        updated[key] = atMillis
+        val bounded = if (updated.size > 500) {
+            updated.entries.sortedByDescending { it.value }.take(500).associate { it.key to it.value }
+        } else updated
+        _threadReadWatermarks.value = bounded
+        prefs.setString("thread_read_watermarks", bounded.entries.joinToString("\n") { "${it.key}=${it.value}" })
     }
 
     fun consumeOpenedThread() {

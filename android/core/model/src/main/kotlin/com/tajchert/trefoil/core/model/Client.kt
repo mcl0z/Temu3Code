@@ -41,6 +41,7 @@ data class ThreadSummary(
     val blockedOnThreadWait: Boolean? = null, val activityRunStatus: String? = null,
     val snoozedUntil: String? = null, val unsettledAt: String? = null,
     val latestRunRequestedAt: String? = null, val latestRunCompletedAt: String? = null,
+    val lastVisitedAt: String? = null,
     val latestRunStartedAt: String? = null, val activityRunStartedAt: String? = null,
     val activityRunStartedAtPresent: Boolean = false,
     val latestRunId: String? = null, val activeRunId: String? = null,

@@ -223,6 +223,7 @@ internal fun threadSummary(value: JsonObject, archived: Boolean = false) = Threa
             value.optionalText("latestRunId") != null &&
                 value.string("status") in setOf("idle", "completed", "interrupted", "failed", "cancelled", "rolled_back")
         },
+    lastVisitedAt = value.optionalText("lastVisitedAt") ?: value.optionalText("visitedAt"),
     latestRunStartedAt = value.optionalText("latestRunStartedAt"),
     activityRunStartedAt = value.optionalText("activityRunStartedAt"),
     activityRunStartedAtPresent = "activityRunStartedAt" in value,

@@ -13,6 +13,7 @@ import android.content.Intent
 import android.view.KeyboardShortcutGroup
 import android.view.Menu
 import com.tajchert.trefoil.ui.shell.keyboardShortcutGroups
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.tajchert.trefoil.widget.*
@@ -346,7 +347,26 @@ class MainActivity : ComponentActivity() {
             val pinnedEnvironmentIds by model.pinnedEnvironmentIds.collectAsStateWithLifecycle()
             val pinnedBrowserHeaderThreads by model.pinnedBrowserHeaderThreads.collectAsStateWithLifecycle()
             val hiddenBrowserHeaderThreads by model.hiddenBrowserHeaderThreads.collectAsStateWithLifecycle()
+            val threadReadWatermarks by model.threadReadWatermarks.collectAsStateWithLifecycle()
             val answersPending by model.answersPending.collectAsStateWithLifecycle()
+            val threadReadUi = remember(threadReadWatermarks, model) {
+                com.tajchert.trefoil.ui.ThreadReadUi(
+                    readWatermarks = threadReadWatermarks,
+                    onMarkRead = model::markThreadRead,
+                )
+            }
+            var threadVisibleOnScreen by remember { mutableStateOf(false) }
+            val activeThreadReadAnchor = remember(state.environment?.id, state.selectedThreadId, state.threads) {
+                val envId = state.environment?.id
+                val tid = state.selectedThreadId
+                val thread = if (envId != null && tid != null) state.threads.firstOrNull { it.id == tid } else null
+                if (envId != null && thread != null) Triple(envId, thread.id, com.tajchert.trefoil.ui.threadReadMarkTimestamp(thread)) else null
+            }
+            LaunchedEffect(threadVisibleOnScreen, activeThreadReadAnchor) {
+                if (threadVisibleOnScreen && activeThreadReadAnchor != null) {
+                    model.markThreadRead(activeThreadReadAnchor.first, activeThreadReadAnchor.second, activeThreadReadAnchor.third)
+                }
+            }
             val threadBrowserUi = remember(pinnedBrowserHeaderThreads, hiddenBrowserHeaderThreads, model) {
                 com.tajchert.trefoil.ui.screens.ThreadBrowserUi(
                     pinnedThreadIds = pinnedBrowserHeaderThreads,
@@ -420,7 +440,7 @@ class MainActivity : ComponentActivity() {
                     onRunStorageCleanup = model::runStorageCleanup,
                     providerActionBusy = providerActionBusy,
                     settingsNotice = settingsNotice,
-                    appVersionLabel = "v0.32.0",
+                    appVersionLabel = "v0.32.1",
                 )
             }
             ProvideWindowFold {
@@ -434,8 +454,9 @@ class MainActivity : ComponentActivity() {
                     com.tajchert.trefoil.ui.LocalPendingAnswerUi provides pendingAnswerUi,
                     com.tajchert.trefoil.ui.LocalThreadEnvModeUi provides threadEnvModeUi,
                     com.tajchert.trefoil.ui.screens.LocalThreadBrowserUi provides threadBrowserUi,
+                    com.tajchert.trefoil.ui.LocalThreadReadUi provides threadReadUi,
                 ) { TrefoilApp(
-                onThreadShown = model::setThreadShown,
+                onThreadShown = { shown -> threadVisibleOnScreen = shown; model.setThreadShown(shown) },
                 onHtmlPreviewTheme = model::setHtmlPreviewTheme,
                 usageOpenRequest = usageRequest,
                 pairLinkRequest = pairLinkRequest,

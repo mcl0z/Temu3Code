@@ -233,7 +233,26 @@ private fun DesktopAppContent(model: DesktopAppModel) {
     val pinnedEnvironmentIds by model.pinnedEnvironmentIds.collectAsState()
     val pinnedBrowserHeaderThreads by model.pinnedBrowserHeaderThreads.collectAsState()
     val hiddenBrowserHeaderThreads by model.hiddenBrowserHeaderThreads.collectAsState()
+    val threadReadWatermarks by model.threadReadWatermarks.collectAsState()
     val answersPending by model.answersPending.collectAsState()
+    val threadReadUi = remember(threadReadWatermarks, model) {
+        com.tajchert.trefoil.ui.ThreadReadUi(
+            readWatermarks = threadReadWatermarks,
+            onMarkRead = model::markThreadRead,
+        )
+    }
+    var threadVisibleOnScreen by remember { mutableStateOf(false) }
+    val activeThreadReadAnchor = remember(state.environment?.id, state.selectedThreadId, state.threads) {
+        val envId = state.environment?.id
+        val tid = state.selectedThreadId
+        val thread = if (envId != null && tid != null) state.threads.firstOrNull { it.id == tid } else null
+        if (envId != null && thread != null) Triple(envId, thread.id, com.tajchert.trefoil.ui.threadReadMarkTimestamp(thread)) else null
+    }
+    LaunchedEffect(threadVisibleOnScreen, activeThreadReadAnchor) {
+        if (threadVisibleOnScreen && activeThreadReadAnchor != null) {
+            model.markThreadRead(activeThreadReadAnchor.first, activeThreadReadAnchor.second, activeThreadReadAnchor.third)
+        }
+    }
     val threadBrowserUi = remember(pinnedBrowserHeaderThreads, hiddenBrowserHeaderThreads, model) {
         com.tajchert.trefoil.ui.screens.ThreadBrowserUi(
             pinnedThreadIds = pinnedBrowserHeaderThreads,
@@ -300,7 +319,7 @@ private fun DesktopAppContent(model: DesktopAppModel) {
             onRunStorageCleanup = model::runStorageCleanup,
             providerActionBusy = providerActionBusy,
             settingsNotice = settingsNotice,
-            appVersionLabel = "v0.32.0",
+            appVersionLabel = "v0.32.1",
         )
     }
 
@@ -404,9 +423,10 @@ private fun DesktopAppContent(model: DesktopAppModel) {
             LocalPendingAnswerUi provides pendingAnswerUi,
             LocalThreadEnvModeUi provides threadEnvModeUi,
             com.tajchert.trefoil.ui.screens.LocalThreadBrowserUi provides threadBrowserUi,
+            com.tajchert.trefoil.ui.LocalThreadReadUi provides threadReadUi,
         ) {
             TrefoilApp(
-                onThreadShown = model::setThreadShown,
+                onThreadShown = { shown -> threadVisibleOnScreen = shown; model.setThreadShown(shown) },
                 onHtmlPreviewTheme = model::setHtmlPreviewTheme,
                 usageOpenRequest = null,
                 pairLinkRequest = null,

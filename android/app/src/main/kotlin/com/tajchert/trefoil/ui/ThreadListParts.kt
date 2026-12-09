@@ -491,14 +491,16 @@ private fun shelfDisplayTitle(title: String): String = when (title) {
 
 /** Uppercase section label; tapping folds the section. Count + chevron only appear while folded. */
 @Composable
-internal fun ShelfLabel(title: String, count: Int, open: Boolean, dot: Color?, toggle: () -> Unit) {
+internal fun ShelfLabel(title: String, count: Int, open: Boolean, dot: Color?, unreadCount: Int = 0, toggle: () -> Unit) {
     val c = Tf.colors
     val displayTitle = shelfDisplayTitle(title)
     val shelfDescription = tr("$title shelf", "${displayTitle}分组")
     val expandedState = if (open) tr("Expanded", "已展开") else tr("Collapsed", "已折叠")
     Row(Modifier.fillMaxWidth().focusRing().handPointer().clickable(onClick = toggle).semantics { contentDescription = shelfDescription; stateDescription = expandedState; heading() }
-        .padding(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        SectionLabel(displayTitle, Modifier.weight(1f), dot = dot)
+        .padding(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        SectionLabel(displayTitle, Modifier.weight(1f, fill = false), dot = dot)
+        if (unreadCount > 0) ShelfUnreadBadge(unreadCount)
+        Spacer(Modifier.weight(1f))
         if (!open) {
             Text(count.toString(), style = TrefoilType.section, color = c.muted)
             Icon(TfIcons.ChevronRight, null, Modifier.padding(start = 4.dp).size(16.dp), tint = c.muted)
@@ -563,6 +565,7 @@ internal fun ThreadRow(
     state: ClientState, thread: ThreadSummary, project: Project?, now: Long, selected: Boolean,
     onAction: (ThreadTarget, ThreadAction, String?) -> Unit, replyDraft: ComposerDraft? = null, tabletChrome: Boolean = false,
     selectionMode: Boolean = false, checked: Boolean = false, selectable: Boolean = true,
+    unread: Boolean = false, inRecentShelf: Boolean = false, onMarkRead: (() -> Unit)? = null,
     select: () -> Unit,
 ) {
     val c = Tf.colors
@@ -632,10 +635,17 @@ internal fun ThreadRow(
                 )
                 Column(Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(title, Modifier.weight(1f), style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            title,
+                            Modifier.weight(1f),
+                            style = if (unread) TrefoilType.rowTitle.copy(fontWeight = FontWeight.SemiBold) else TrefoilType.rowTitle,
+                            color = c.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                         SnoozeTimeBadge(thread.snoozedUntil, java.time.Instant.ofEpochMilli(now))
                         hostPressureThreadNote(state, thread)?.let { HostPressureRowIcon(it) }
-                        RowTime(thread, indicator, mark, now, state.connection)
+                        RowTime(thread, indicator, mark, now, state.connection, unread = unread, hideDoneDot = inRecentShelf && !unread)
                     }
                     val preview = thread.latestMessage.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
                     val needs = indicator.kind in setOf("attention", "input")
@@ -683,7 +693,18 @@ internal fun ThreadRow(
                     .background(c.accent, RoundedCornerShape(topEnd = 2.dp, bottomEnd = 2.dp)))
             }
         }
-        if (hasMenu) ThreadActionsDropdown(state, thread, onAction, menu, { menu = it }, offset = menuOffset)
+        if (hasMenu) {
+            val markReadLeading: (@Composable ColumnScope.(close: () -> Unit) -> Unit)? = onMarkRead?.let { markRead ->
+                { close ->
+                    DropdownMenuItem(
+                        text = { Text(tr("Mark as read", "标为已读")) },
+                        leadingIcon = { Icon(TfIcons.Check, null, Modifier.size(18.dp)) },
+                        onClick = { close(); markRead() },
+                    )
+                }
+            }
+            ThreadActionsDropdown(state, thread, onAction, menu, { menu = it }, offset = menuOffset, leadingItems = markReadLeading)
+        }
     }
 }
 
@@ -756,19 +777,32 @@ internal fun DraftRow(draft: ComposerDraft, project: Project, now: Long, onOpen:
 }
 
 @Composable
-private fun RowTime(thread: ThreadSummary, indicator: ThreadIndicator, mark: RowMark, now: Long, connection: ConnectionStatus) {
+private fun RowTime(
+    thread: ThreadSummary,
+    indicator: ThreadIndicator,
+    mark: RowMark,
+    now: Long,
+    connection: ConnectionStatus,
+    unread: Boolean = false,
+    hideDoneDot: Boolean = false,
+) {
     val c = Tf.colors
     val time = threadRowTime(thread, now, connection)
     val status = if (indicator.kind == "ready") "" else threadStatusLabel(thread, now, connection)
-    val description = when { status.isBlank() -> time; time.isBlank() || status.endsWith(time) -> status; else -> tr("$status, $time", "$status，$time") }
+    val unreadPrefix = if (unread) tr("Unread, ", "未读，") else ""
+    val description = unreadPrefix + when { status.isBlank() -> time; time.isBlank() || status.endsWith(time) -> status; else -> tr("$status, $time", "$status，$time") }
     Row(Modifier.semantics(mergeDescendants = true) { contentDescription = description },
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        when (mark) {
-            RowMark.Working -> WorkingSpinner(size = 16.dp)
-            RowMark.Waiting -> WorkingSpinner(size = 16.dp, color = c.muted)
-            RowMark.Done -> StatusDot(c.accent)
-            RowMark.Error -> StatusDot(c.red)
-            RowMark.None -> {}
+        if (unread) {
+            ThreadUnreadBadge()
+        } else {
+            when (mark) {
+                RowMark.Working -> WorkingSpinner(size = 16.dp)
+                RowMark.Waiting -> WorkingSpinner(size = 16.dp, color = c.muted)
+                RowMark.Done -> if (!hideDoneDot) StatusDot(c.accent)
+                RowMark.Error -> StatusDot(c.red)
+                RowMark.None -> {}
+            }
         }
         if (time.isNotEmpty()) Text(time, style = TrefoilType.meta, color = if (mark == RowMark.Working) c.blue else c.muted, maxLines = 1)
     }
