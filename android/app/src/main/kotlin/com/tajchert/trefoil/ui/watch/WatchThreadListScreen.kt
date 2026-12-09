@@ -53,6 +53,21 @@ internal fun WatchThreadListScreen(
 
     val envId = state.environment?.id
     val projectsById = remember(state.projects) { state.projects.associateBy { it.id } }
+    val providerDriverById = remember(state.providers) {
+        buildMap {
+            state.providers.forEach { p ->
+                if (p.driver.isNotBlank()) put(p.instanceId, p.driver)
+            }
+        }
+    }
+    val browserCountByThread = remember(state.screens) {
+        buildMap<String, Int> {
+            state.screens.effectiveAllBrowsers.forEach { b ->
+                val tid = b.threadId
+                if (!tid.isNullOrBlank()) put(tid, (get(tid) ?: 0) + 1)
+            }
+        }
+    }
     val now = remember(state.threads.size) { System.currentTimeMillis() }
 
     // Directly reuse the exact phone-side shelf & section engine so sorting, snoozed, settled,
@@ -157,7 +172,7 @@ internal fun WatchThreadListScreen(
         }
 
         // Compact horizontal MD3 filter chips matching phone shelves
-        item(key = "watch-metrics") {
+        item(key = "watch-metrics", contentType = "watch-metrics") {
             Row(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -241,7 +256,7 @@ internal fun WatchThreadListScreen(
                 val displayTitle = watchSectionDisplayTitle(section.title)
 
                 if (isFoldable) {
-                    item(key = "watch-fold:${section.title}") {
+                    item(key = "watch-fold:${section.title}", contentType = "watch-fold") {
                         Surface(
                             onClick = {
                                 if (section.title == "Settled") settledExpanded = !settledExpanded
@@ -273,7 +288,7 @@ internal fun WatchThreadListScreen(
                         }
                     }
                 } else {
-                    item(key = "watch-sec:${section.title}") {
+                    item(key = "watch-sec:${section.title}", contentType = "watch-section") {
                         Row(
                             Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 1.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -298,10 +313,17 @@ internal fun WatchThreadListScreen(
                 if (isExpanded) {
                     val limit = if (section.title in setOf("Recent", "Settled", "Archived")) 25 else section.threads.size
                     val shownThreads = section.threads.take(limit)
-                    items(shownThreads, key = { "watch-row:${section.title}:${it.id}" }) { thread ->
+                    items(
+                        items = shownThreads,
+                        key = { "watch-row:${section.title}:${it.id}" },
+                        contentType = { "watch-thread-card" },
+                    ) { thread ->
                         val isUnread = thread.id in unreadIds
-                        val driver = resolveDriverForThread(thread, state.providers)
-                        val threadBrowsers = state.screens.browsersFor(thread.id).size
+                        val driver = remember(thread.modelInstanceId, thread.providerInstanceId, thread.model, providerDriverById) {
+                            val instanceId = thread.modelInstanceId ?: thread.providerInstanceId
+                            instanceId?.let { providerDriverById[it] } ?: resolveDriverForThread(thread, state.providers)
+                        }
+                        val threadBrowsers = browserCountByThread[thread.id] ?: 0
                         WatchThreadCard(
                             environmentId = envId,
                             thread = thread,
@@ -323,11 +345,11 @@ internal fun WatchThreadListScreen(
         }
 
         // Bottom quick action buttons
-        item(key = "watch-actions-header") {
+        item(key = "watch-actions-header", contentType = "watch-section") {
             WatchSectionTitle(tr("Actions", "快捷操作"))
         }
         if (state.canLaunchThreads && state.models.isNotEmpty()) {
-            item(key = "watch-new-thread") {
+            item(key = "watch-new-thread", contentType = "watch-action") {
                 WatchActionPill(
                     label = tr("New thread", "新建对话"),
                     icon = TfIcons.Plus,
@@ -337,7 +359,7 @@ internal fun WatchThreadListScreen(
                 )
             }
         }
-        item(key = "watch-browser") {
+        item(key = "watch-browser", contentType = "watch-action") {
             WatchActionPill(
                 label = tr("Browser control", "浏览器控制"),
                 subtitle = if (activeBrowserCount > 0) tr("$activeBrowserCount active screens", "$activeBrowserCount 个活跃页面") else tr("View & control live tabs", "查看并操控远程浏览器"),
@@ -395,12 +417,16 @@ private fun WatchThreadCard(
     onClick: () -> Unit,
 ) {
     val c = Tf.colors
-    val indicator = threadIndicator(thread, connection)
-    val needsYou = indicator.kind in setOf("attention", "input")
+    val indicator = remember(thread, connection) { threadIndicator(thread, connection) }
+    val needsYou = indicator.kind == "attention" || indicator.kind == "input"
     val working = indicator.kind == "working"
-    val time = threadRowTime(thread, now, connection)
+    val time = remember(thread.updatedAt, thread.status, thread.activityRunStatus, now, connection) {
+        threadRowTime(thread, now, connection)
+    }
     val title = thread.title.ifBlank { tr("Untitled thread", "未命名对话") }
-    val preview = thread.latestMessage.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
+    val preview = remember(thread.latestMessage) {
+        thread.latestMessage.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
+    }
 
     val border = when {
         needsYou -> BorderStroke(1.2.dp, c.amber.copy(alpha = 0.72f))

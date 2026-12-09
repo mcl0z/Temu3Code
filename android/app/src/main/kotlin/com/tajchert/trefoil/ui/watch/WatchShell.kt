@@ -109,6 +109,7 @@ internal sealed interface WatchRoute {
     data class Browser(val threadId: String? = null) : WatchRoute
     data object NewThread : WatchRoute
     data object Machines : WatchRoute
+    data object FontSettings : WatchRoute
     data object Ssh : WatchRoute
 }
 
@@ -120,18 +121,40 @@ internal fun watchHorizontalPadding(isRound: Boolean, widthDp: Dp = 220.dp): Dp 
 internal fun watchBottomScrollPadding(isRound: Boolean, heightDp: Dp = 220.dp): Dp =
     if (isRound) maxOf(60.dp, heightDp * 0.28f) else 24.dp
 
-/** Live HH:mm clock string updating every 15 seconds for watch top chrome. */
+/** Live HH:mm clock string aligned precisely to minute boundaries to minimize wakeups and recompositions. */
 @Composable
 internal fun rememberWatchClockText(): String {
     val formatter = remember { DateTimeFormatter.ofPattern("HH:mm") }
     var text by remember { mutableStateOf(LocalTime.now().format(formatter)) }
     LaunchedEffect(Unit) {
         while (true) {
-            text = LocalTime.now().format(formatter)
-            delay(15_000L)
+            val now = LocalTime.now()
+            text = now.format(formatter)
+            val remainingMs = ((60 - now.second) * 1000L - (now.nano / 1_000_000L)).coerceIn(1_000L, 60_000L)
+            delay(remainingMs)
         }
     }
     return text
+}
+
+/**
+ * Isolated leaf clock composable so minute ticks recompose ONLY this tiny Text node instead of
+ * invalidating entire watch pages or conversation timelines.
+ */
+@Composable
+internal fun WatchClockText(
+    style: androidx.compose.ui.text.TextStyle,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    val clock = rememberWatchClockText()
+    Text(
+        text = clock,
+        style = style,
+        color = color,
+        maxLines = 1,
+        modifier = modifier,
+    )
 }
 
 /**
@@ -152,7 +175,6 @@ internal fun WatchPageScaffold(
 ) {
     val c = Tf.colors
     val env = LocalWatchEnv.current
-    val clock = rememberWatchClockText()
     BoxWithConstraints(
         Modifier
             .fillMaxSize()
@@ -181,7 +203,7 @@ internal fun WatchPageScaffold(
             ),
             verticalArrangement = Arrangement.spacedBy(itemSpacing),
         ) {
-            item(key = "watch-scaffold-header") {
+            item(key = "watch-scaffold-header", contentType = "watch-header") {
                 Column(
                     Modifier
                         .fillMaxWidth()
@@ -189,11 +211,9 @@ internal fun WatchPageScaffold(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     if (env.isRound) {
-                        Text(
-                            text = clock,
+                        WatchClockText(
                             style = TrefoilType.meta.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
                             color = c.muted,
-                            maxLines = 1,
                         )
                         Spacer(Modifier.height(3.dp))
                     }
@@ -235,7 +255,7 @@ internal fun WatchPageScaffold(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            val sub = subtitle?.takeIf { it.isNotBlank() } ?: if (env.isRound) null else clock
+                            val sub = subtitle?.takeIf { it.isNotBlank() }
                             if (!sub.isNullOrBlank()) {
                                 Text(
                                     text = sub,
@@ -244,16 +264,19 @@ internal fun WatchPageScaffold(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                            } else if (!env.isRound) {
+                                WatchClockText(
+                                    style = TrefoilType.meta.copy(fontSize = 10.sp),
+                                    color = c.muted,
+                                )
                             }
                         }
                         if (trailing != null) {
                             trailing()
                         } else if (!env.isRound && onBack != null) {
-                            Text(
-                                text = clock,
+                            WatchClockText(
                                 style = TrefoilType.meta.copy(fontSize = 11.sp),
                                 color = c.muted,
-                                maxLines = 1,
                             )
                         }
                     }

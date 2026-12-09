@@ -445,7 +445,7 @@ class MainActivity : ComponentActivity() {
                     onRunStorageCleanup = model::runStorageCleanup,
                     providerActionBusy = providerActionBusy,
                     settingsNotice = settingsNotice,
-                    appVersionLabel = "v0.34.3",
+                    appVersionLabel = "v0.34.4",
                 )
             }
             val watchHardware = remember { com.tajchert.trefoil.watch.isWatchHardware(this@MainActivity) }
@@ -549,7 +549,7 @@ class MainActivity : ComponentActivity() {
                     com.tajchert.trefoil.ui.watch.LocalWatchCacheStorage provides watchCacheStorage,
                 ) { if (useWatchUi) {
                     val watchAppearance = remember(appearance) {
-                        appearance.copy(fontScale = (appearance.fontScale * 0.84f).coerceIn(0.76f, 1.15f))
+                        appearance.copy(fontScale = (appearance.fontScale * 0.84f).coerceIn(0.68f, 1.25f))
                     }
                     com.tajchert.trefoil.ui.TrefoilTheme(
                         darkTheme = if (watchHardware) true else androidx.compose.foundation.isSystemInDarkTheme(),
@@ -590,6 +590,8 @@ class MainActivity : ComponentActivity() {
                         onSetThemeMode = { mode ->
                             model.updateAppearance(appearance.copy(themeMode = mode))
                         },
+                        rawAppearance = appearance,
+                        onUpdateAppearance = model::updateAppearance,
                         onSshConnect = model::connectSsh,
                         sshHostKey = sshHostKey,
                         onTrustSsh = model::trustSsh,

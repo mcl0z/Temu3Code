@@ -28,8 +28,15 @@ import com.tajchert.trefoil.ui.screens.aggregateBrowserPhase
 import com.tajchert.trefoil.ui.screens.color
 import com.tajchert.trefoil.ui.screens.label
 import com.tajchert.trefoil.ui.screens.shortBrowserHost
-import com.tajchert.trefoil.ui.settings.LocalClientAppearance
+import com.tajchert.trefoil.ui.settings.AppCodeFont
 import com.tajchert.trefoil.ui.settings.AppThemeMode
+import com.tajchert.trefoil.ui.settings.AppUiFont
+import com.tajchert.trefoil.ui.settings.ClientAppearanceSettings
+import com.tajchert.trefoil.ui.settings.LocalClientAppearance
+import com.tajchert.trefoil.ui.settings.MAX_CODE_FONT_SIZE_SP
+import com.tajchert.trefoil.ui.settings.MAX_UI_FONT_SCALE
+import com.tajchert.trefoil.ui.settings.MIN_CODE_FONT_SIZE_SP
+import com.tajchert.trefoil.ui.settings.MIN_UI_FONT_SCALE
 import com.tajchert.trefoil.ui.settings.WatchUiMode
 import kotlin.math.roundToInt
 
@@ -275,8 +282,10 @@ internal fun WatchMachinesScreen(
     onConnect: (SavedEnvironment) -> Unit,
     onPair: (url: String, name: String, allowInsecureHttp: Boolean) -> Unit,
     onOpenSsh: () -> Unit,
+    onOpenFontSettings: () -> Unit = {},
     onSwitchToStandardUi: () -> Unit,
     onSetThemeMode: (AppThemeMode) -> Unit = {},
+    rawAppearance: ClientAppearanceSettings = LocalClientAppearance.current,
 ) {
     val c = Tf.colors
     val env = LocalWatchEnv.current
@@ -411,6 +420,18 @@ internal fun WatchMachinesScreen(
                         }
                     }
                 }
+            }
+
+            // Font & text size settings entry
+            item(key = "watch-font-header") { WatchSectionTitle(tr("Typography", "字体与字号")) }
+            item(key = "watch-font-entry") {
+                val pct = (rawAppearance.fontScale * 100f).roundToInt()
+                WatchActionPill(
+                    label = tr("Font & size", "字体与字号设置"),
+                    subtitle = "${watchUiFontLabel(rawAppearance.uiFont)} · $pct% · ${rawAppearance.codeFontSizeSp}sp",
+                    icon = TfIcons.Edit,
+                    onClick = onOpenFontSettings,
+                )
             }
 
             // Theme mode switcher so watch background color can be changed anytime (Dark / Light / System)
@@ -549,4 +570,215 @@ internal fun watchRuntimeModeDesc(mode: RuntimeMode): String = when (mode) {
     RuntimeMode.AutoAcceptEdits -> tr("Auto-approve file edits", "自动允许文件修改")
     RuntimeMode.Auto -> tr("Approve routine actions", "常规操作自动执行")
     RuntimeMode.FullAccess -> tr("No approval prompts", "全自动无确认弹窗")
+}
+
+@Composable
+internal fun watchUiFontLabel(font: AppUiFont): String = when (font) {
+    AppUiFont.Inter -> "Inter"
+    AppUiFont.SystemSans -> tr("System Sans", "系统无衬线")
+    AppUiFont.Serif -> tr("Serif", "衬线体")
+    AppUiFont.Monospace -> tr("Monospace", "系统等宽")
+    AppUiFont.ComicSans -> "Comic Sans"
+    AppUiFont.ComicSansBold -> tr("Comic Sans Bold", "Comic Sans 粗体")
+    AppUiFont.Huninn -> tr("Huninn Rounded", "粉圆体 (Huninn)")
+}
+
+@Composable
+internal fun watchCodeFontLabel(font: AppCodeFont): String = when (font) {
+    AppCodeFont.JetBrainsMono -> "JetBrains Mono"
+    AppCodeFont.SystemMono -> tr("System Mono", "系统等宽")
+    AppCodeFont.ComicSans -> "Comic Sans"
+    AppCodeFont.ComicSansBold -> tr("Comic Sans Bold", "Comic Sans 粗体")
+    AppCodeFont.Huninn -> tr("Huninn Rounded", "粉圆体 (Huninn)")
+}
+
+/** Dedicated full-screen watch font family & font scale settings page. */
+@Composable
+internal fun WatchFontSettingsScreen(
+    appearance: ClientAppearanceSettings,
+    onUpdateAppearance: (ClientAppearanceSettings) -> Unit,
+    onBack: () -> Unit,
+) {
+    val c = Tf.colors
+    val listState = rememberLazyListState()
+    val scalePct = (appearance.fontScale * 100f).roundToInt()
+
+    fun setScale(next: Float) {
+        val stepped = ((next * 20f).roundToInt() / 20f).coerceIn(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
+        onUpdateAppearance(appearance.copy(fontScale = stepped))
+    }
+
+    fun setCodeSp(next: Int) {
+        onUpdateAppearance(appearance.copy(codeFontSizeSp = next.coerceIn(MIN_CODE_FONT_SIZE_SP, MAX_CODE_FONT_SIZE_SP)))
+    }
+
+    WatchPageScaffold(
+        title = tr("Font & size", "字体与字号"),
+        subtitle = "$scalePct% · ${appearance.codeFontSizeSp}sp",
+        onBack = onBack,
+        listState = listState,
+        itemSpacing = 8.dp,
+    ) {
+        item(key = "font-scale-header", contentType = "section") {
+            WatchSectionTitle(tr("UI text size", "界面字号缩放"))
+        }
+        item(key = "font-scale-card", contentType = "card") {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = c.s1,
+                border = BorderStroke(1.dp, c.line),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Surface(
+                            onClick = { setScale(appearance.fontScale - 0.05f) },
+                            enabled = appearance.fontScale > MIN_UI_FONT_SCALE + 0.005f,
+                            shape = CircleShape,
+                            color = c.s2,
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text("−", style = TrefoilType.rowTitle.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold), color = c.text)
+                            }
+                        }
+                        Text(
+                            text = "$scalePct%",
+                            style = TrefoilType.mono.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                            color = c.accent,
+                        )
+                        Surface(
+                            onClick = { setScale(appearance.fontScale + 0.05f) },
+                            enabled = appearance.fontScale < MAX_UI_FONT_SCALE - 0.005f,
+                            shape = CircleShape,
+                            color = c.s2,
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text("+", style = TrefoilType.rowTitle.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold), color = c.text)
+                            }
+                        }
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        listOf(0.85f to "85%", 1.00f to "100%", 1.15f to "115%", 1.30f to "130%").forEach { (preset, label) ->
+                            val selected = kotlin.math.abs(appearance.fontScale - preset) < 0.025f
+                            Surface(
+                                onClick = { setScale(preset) },
+                                shape = CircleShape,
+                                color = if (selected) c.accent.copy(alpha = 0.22f) else c.s2,
+                                border = BorderStroke(1.dp, if (selected) c.accent else c.line),
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium),
+                                    color = if (selected) c.accent else c.text,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = tr("Preview: Clear watch reading.", "预览：手表聊天清晰易读 123"),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = c.text,
+                        maxLines = 2,
+                    )
+                }
+            }
+        }
+
+        item(key = "code-size-header", contentType = "section") {
+            WatchSectionTitle(tr("Code size", "代码字号"))
+        }
+        item(key = "code-size-card", contentType = "card") {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = c.s1,
+                border = BorderStroke(1.dp, c.line),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Surface(
+                            onClick = { setCodeSp(appearance.codeFontSizeSp - 1) },
+                            enabled = appearance.codeFontSizeSp > MIN_CODE_FONT_SIZE_SP,
+                            shape = CircleShape,
+                            color = c.s2,
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text("−", style = TrefoilType.rowTitle.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold), color = c.text)
+                            }
+                        }
+                        Text(
+                            text = "${appearance.codeFontSizeSp}sp",
+                            style = TrefoilType.mono.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+                            color = c.accent,
+                        )
+                        Surface(
+                            onClick = { setCodeSp(appearance.codeFontSizeSp + 1) },
+                            enabled = appearance.codeFontSizeSp < MAX_CODE_FONT_SIZE_SP,
+                            shape = CircleShape,
+                            color = c.s2,
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text("+", style = TrefoilType.rowTitle.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold), color = c.text)
+                            }
+                        }
+                    }
+                    Text(
+                        text = "val ok = true // ${appearance.codeFontSizeSp}sp",
+                        style = TrefoilType.mono.copy(fontSize = appearance.codeFontSizeSp.sp),
+                        color = c.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        item(key = "ui-font-header", contentType = "section") {
+            WatchSectionTitle(tr("UI font", "界面字体"))
+        }
+        items(AppUiFont.entries, key = { "uifont:${it.wire}" }, contentType = { "font-option" }) { font ->
+            val selected = appearance.uiFont == font
+            WatchActionPill(
+                label = watchUiFontLabel(font),
+                subtitle = if (selected) tr("Active", "当前使用") else null,
+                icon = if (selected) TfIcons.Check else TfIcons.Edit,
+                containerColor = if (selected) c.accent.copy(alpha = 0.2f) else c.s2,
+                contentColor = if (selected) c.accent else c.text,
+                borderColor = if (selected) c.accent else null,
+                onClick = { onUpdateAppearance(appearance.copy(uiFont = font)) },
+            )
+        }
+
+        item(key = "code-font-header", contentType = "section") {
+            WatchSectionTitle(tr("Code font", "代码字体"))
+        }
+        items(AppCodeFont.entries, key = { "codefont:${it.wire}" }, contentType = { "font-option" }) { font ->
+            val selected = appearance.codeFont == font
+            WatchActionPill(
+                label = watchCodeFontLabel(font),
+                subtitle = if (selected) tr("Active", "当前使用") else null,
+                icon = if (selected) TfIcons.Check else TfIcons.Terminal,
+                containerColor = if (selected) c.accent.copy(alpha = 0.2f) else c.s2,
+                contentColor = if (selected) c.accent else c.text,
+                borderColor = if (selected) c.accent else null,
+                onClick = { onUpdateAppearance(appearance.copy(codeFont = font)) },
+            )
+        }
+    }
 }

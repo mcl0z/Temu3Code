@@ -6,8 +6,13 @@ import com.tajchert.trefoil.ui.*
 import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import com.tajchert.trefoil.ui.screens.ScreenViewerState
 import com.tajchert.trefoil.ui.settings.AppThemeMode
+import com.tajchert.trefoil.ui.settings.ClientAppearanceSettings
+import com.tajchert.trefoil.ui.settings.LocalClientAppearance
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.withContext
 
 /**
  * Top-level Watch UI root: single-page drill-down navigation stack with instant home & conversation
@@ -40,6 +45,8 @@ fun WatchApp(
     onThreadShown: (Boolean) -> Unit,
     onSwitchToStandardUi: () -> Unit,
     onSetThemeMode: (AppThemeMode) -> Unit = {},
+    rawAppearance: ClientAppearanceSettings = LocalClientAppearance.current,
+    onUpdateAppearance: (ClientAppearanceSettings) -> Unit = {},
     onSshConnect: (SshConnectionInput) -> Unit = {},
     sshHostKey: SshHostKey? = null,
     onTrustSsh: () -> Unit = {},
@@ -79,7 +86,15 @@ fun WatchApp(
         is WatchRoute.RuntimeModePicker -> current.threadId
         else -> null
     }
-    cache.record(state)
+    val persistSig = cache.record(state)
+    LaunchedEffect(persistSig) {
+        if (persistSig.isNotEmpty()) {
+            delay(1200L)
+            withContext(Dispatchers.Default) {
+                cache.flushPendingToDisk()
+            }
+        }
+    }
     val effectiveState = remember(state, activeThreadRouteId, savedEnvironments) {
         cache.merge(state, activeThreadRouteId, savedEnvironments)
     }
@@ -229,6 +244,10 @@ fun WatchApp(
             threadId = route.threadId,
             composerAttachments = composerAttachments,
             submitMessage = submitMessage,
+            queueOperationKeys = queueOperationKeys,
+            onCancelQueued = onCancelQueued,
+            onSteerQueued = onSteerQueued,
+            onResumeQueue = onResumeQueue,
             onBack = ::pop,
             onSend = onSend,
         )
@@ -298,8 +317,16 @@ fun WatchApp(
             onConnect = onConnect,
             onPair = onPair,
             onOpenSsh = { push(WatchRoute.Ssh) },
+            onOpenFontSettings = { push(WatchRoute.FontSettings) },
             onSwitchToStandardUi = onSwitchToStandardUi,
             onSetThemeMode = onSetThemeMode,
+            rawAppearance = rawAppearance,
+        )
+
+        WatchRoute.FontSettings -> WatchFontSettingsScreen(
+            appearance = rawAppearance,
+            onUpdateAppearance = onUpdateAppearance,
+            onBack = ::pop,
         )
 
         WatchRoute.Ssh -> WatchSshConnectScreen(

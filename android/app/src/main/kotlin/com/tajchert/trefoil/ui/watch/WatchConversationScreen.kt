@@ -1,17 +1,22 @@
 package com.tajchert.trefoil.ui.watch
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -46,6 +51,14 @@ internal data class WatchLiveStatusOverlay(
     val workStartedAt: Long? = null,
     val todoList: TodoListItem? = null,
     val liveSubagentCount: Int = 0,
+    val queuedMessages: List<QueuedMessage> = emptyList(),
+    val queueHeld: Boolean = false,
+    val queueBusy: Boolean = false,
+    val canWrite: Boolean = false,
+    val onCancelQueued: (String) -> Unit = {},
+    val onSteerQueued: (String) -> Unit = {},
+    val onResumeQueue: () -> Unit = {},
+    val onEditQueued: ((String, String) -> Unit)? = null,
 )
 
 private val LocalWatchLiveStatus = compositionLocalOf { WatchLiveStatusOverlay() }
@@ -166,10 +179,7 @@ internal fun ConversationChromeScaffold(
 
     val c = Tf.colors
     val density = LocalDensity.current
-    val clock = rememberWatchClockText()
-    val liveStatus = LocalWatchLiveStatus.current
     var bottomEdgeRevealed by remember(watchChrome) { mutableStateOf(false) }
-    var todoSheetOpen by remember(watchChrome) { mutableStateOf(false) }
 
     val scrollConnection = remember(density, watchChrome) {
         WatchChromeScrollConnection(
@@ -218,7 +228,7 @@ internal fun ConversationChromeScaffold(
                 timeline(Modifier.fillMaxSize().nestedScroll(scrollConnection))
             }
 
-            // Top arc-positioned status + clock bar (matches MD3 TimeText status indicator)
+            // Top arc-positioned status + clock bar (clock isolated in WatchClockText leaf composable)
             AnimatedVisibility(
                 visible = !watchChrome.barsVisible,
                 modifier = Modifier.align(Alignment.TopCenter),
@@ -227,7 +237,6 @@ internal fun ConversationChromeScaffold(
             ) {
                 WatchTopStatusArcBar(
                     statusText = topStatusText,
-                    clockText = clock,
                     dotColor = statusColor,
                     working = effectiveKind == WatchChatStatusKind.Working,
                     onClick = { watchChrome.barsVisible = true },
@@ -257,77 +266,133 @@ internal fun ConversationChromeScaffold(
                 )
             }
 
-            // Unified bottom stack so Reply/Stop NEVER covers the live timer (`● 3m 58s`) or Todo pill (`☰ 1/5`).
-            val showBottomAction = (watchChrome.barsVisible || bottomEdgeRevealed || forceShowBottomDock) &&
-                (effectiveKind == WatchChatStatusKind.Working || watchChrome.canWrite)
-            val activeWorkStart = if (effectiveKind == WatchChatStatusKind.Working) liveStatus.workStartedAt else null
-            val todoList = liveStatus.todoList
-            val showLivePills = activeWorkStart != null || (todoList != null && todoList.steps.isNotEmpty())
-            val env = LocalWatchEnv.current
+            // Isolated leaf host reading LocalWatchLiveStatus so live timer/todo/queue updates never recompose timeline.
+            WatchBottomBarHost(
+                watchChrome = watchChrome,
+                isWorking = effectiveKind == WatchChatStatusKind.Working,
+                bottomEdgeRevealed = bottomEdgeRevealed,
+                forceShowBottomDock = forceShowBottomDock,
+                onConsumeBottomEdge = { bottomEdgeRevealed = false },
+            )
+        }
+    }
+}
 
-            if (showLivePills || showBottomAction) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(Color.Transparent, c.bg.copy(alpha = 0.80f), c.bg.copy(alpha = 0.96f)),
-                            ),
-                        )
-                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
-                        .padding(top = 8.dp, bottom = if (env.isRound) 9.dp else 5.dp),
-                    contentAlignment = Alignment.BottomCenter,
+@Composable
+private fun BoxScope.WatchBottomBarHost(
+    watchChrome: WatchConversationChrome,
+    isWorking: Boolean,
+    bottomEdgeRevealed: Boolean,
+    forceShowBottomDock: Boolean,
+    onConsumeBottomEdge: () -> Unit,
+) {
+    val c = Tf.colors
+    val env = LocalWatchEnv.current
+    val liveStatus = LocalWatchLiveStatus.current
+    var todoSheetOpen by remember(watchChrome) { mutableStateOf(false) }
+    var queueSheetOpen by remember(watchChrome) { mutableStateOf(false) }
+
+    val bottomGradient = remember(c.bg) {
+        Brush.verticalGradient(
+            colors = listOf(Color.Transparent, c.bg.copy(alpha = 0.80f), c.bg.copy(alpha = 0.96f)),
+        )
+    }
+
+    val showBottomAction = (watchChrome.barsVisible || bottomEdgeRevealed || forceShowBottomDock) &&
+        (isWorking || watchChrome.canWrite)
+    val activeWorkStart = if (isWorking) liveStatus.workStartedAt else null
+    val todoList = liveStatus.todoList
+    val queuedMessages = liveStatus.queuedMessages
+    val hasQueued = queuedMessages.isNotEmpty() || liveStatus.queueHeld
+    val showLivePills = activeWorkStart != null || (todoList != null && todoList.steps.isNotEmpty()) || hasQueued
+
+    if (showLivePills || showBottomAction) {
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(bottomGradient)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+                .padding(
+                    start = if (env.isRound) 18.dp else 8.dp,
+                    end = if (env.isRound) 18.dp else 8.dp,
+                    top = 8.dp,
+                    bottom = if (env.isRound) 10.dp else 6.dp,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Row(
+                modifier = Modifier
+                    .animateContentSize()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                if (showLivePills) {
+                    WatchBottomLiveProgressPills(
+                        workStartedAt = activeWorkStart,
+                        todoList = todoList,
+                        liveSubagentCount = liveStatus.liveSubagentCount,
+                        queuedCount = queuedMessages.size,
+                        queueHeld = liveStatus.queueHeld,
+                        compact = showBottomAction,
+                        onOpenTodo = { if (todoList != null) todoSheetOpen = true },
+                        onOpenQueue = { queueSheetOpen = true },
+                    )
+                }
+                AnimatedVisibility(
+                    visible = showBottomAction,
+                    enter = expandHorizontally(expandFrom = Alignment.End) + fadeIn(),
+                    exit = shrinkHorizontally(shrinkTowards = Alignment.End) + fadeOut(),
                 ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        AnimatedVisibility(
-                            visible = showLivePills,
-                            enter = fadeIn(),
-                            exit = fadeOut(),
-                        ) {
-                            WatchBottomLiveProgressPills(
-                                workStartedAt = activeWorkStart,
-                                todoList = todoList,
-                                liveSubagentCount = liveStatus.liveSubagentCount,
-                                onOpenTodo = { if (todoList != null) todoSheetOpen = true },
-                            )
-                        }
-                        AnimatedVisibility(
-                            visible = showBottomAction,
-                            enter = slideInVertically { it } + fadeIn(),
-                            exit = slideOutVertically { it } + fadeOut(),
-                        ) {
-                            WatchBottomActionPill(
-                                isWorking = effectiveKind == WatchChatStatusKind.Working,
-                                stopPending = watchChrome.stopPending,
-                                onStop = {
-                                    bottomEdgeRevealed = false
-                                    watchChrome.onStop()
-                                    watchChrome.hideBars()
-                                },
-                                onOpenReply = {
-                                    bottomEdgeRevealed = false
-                                    watchChrome.hideBars()
-                                    watchChrome.onOpenReply()
-                                },
-                            )
-                        }
-                    }
+                    WatchBottomActionPill(
+                        isWorking = isWorking,
+                        canWrite = watchChrome.canWrite,
+                        stopPending = watchChrome.stopPending,
+                        onStop = {
+                            onConsumeBottomEdge()
+                            watchChrome.onStop()
+                            watchChrome.hideBars()
+                        },
+                        onOpenReply = {
+                            onConsumeBottomEdge()
+                            watchChrome.hideBars()
+                            watchChrome.onOpenReply()
+                        },
+                    )
                 }
             }
-
-            // Watch-friendly full-screen Todo checklist overlay when tapping the `1/5` pill
-            PlatformBackHandler(enabled = todoSheetOpen) { todoSheetOpen = false }
-            if (todoSheetOpen && todoList != null) {
-                WatchTodoChecklistOverlay(
-                    todoList = todoList,
-                    onClose = { todoSheetOpen = false },
-                )
-            }
         }
+    }
+
+    // Watch-friendly full-screen Todo checklist overlay when tapping the `1/5` pill
+    PlatformBackHandler(enabled = todoSheetOpen) { todoSheetOpen = false }
+    if (todoSheetOpen && todoList != null) {
+        WatchTodoChecklistOverlay(
+            todoList = todoList,
+            onClose = { todoSheetOpen = false },
+        )
+    }
+
+    // Watch-friendly full-screen Queued messages manager when tapping the `待发 N` pill
+    PlatformBackHandler(enabled = queueSheetOpen) { queueSheetOpen = false }
+    if (queueSheetOpen) {
+        WatchQueuedMessagesOverlay(
+            queuedMessages = queuedMessages,
+            queueHeld = liveStatus.queueHeld,
+            canWrite = liveStatus.canWrite,
+            queueBusy = liveStatus.queueBusy,
+            onCancelQueued = liveStatus.onCancelQueued,
+            onSteerQueued = liveStatus.onSteerQueued,
+            onResumeQueue = liveStatus.onResumeQueue,
+            onEditQueued = liveStatus.onEditQueued,
+            onOpenReply = {
+                queueSheetOpen = false
+                watchChrome.hideBars()
+                watchChrome.onOpenReply()
+            },
+            onClose = { queueSheetOpen = false },
+        )
     }
 }
 
@@ -340,73 +405,117 @@ private fun WatchBottomLiveProgressPills(
     workStartedAt: Long?,
     todoList: TodoListItem?,
     liveSubagentCount: Int,
+    queuedCount: Int = 0,
+    queueHeld: Boolean = false,
+    compact: Boolean = false,
     onOpenTodo: () -> Unit,
+    onOpenQueue: () -> Unit = {},
 ) {
     val c = Tf.colors
+    val pillH = 24.dp
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-            if (workStartedAt != null) {
-                ComposerWorkTimerPill(startedAt = workStartedAt)
-            }
-            if (todoList != null && todoList.steps.isNotEmpty()) {
-                val doneCount = todoList.steps.count { it.status == "completed" }
-                val totalCount = todoList.steps.size
-                val allDone = doneCount == totalCount
-                Surface(
-                    onClick = onOpenTodo,
-                    shape = CircleShape,
-                    color = c.s2,
-                    contentColor = c.text,
-                    border = BorderStroke(1.dp, if (allDone) c.accent.copy(alpha = 0.6f) else c.line),
-                    shadowElevation = 1.dp,
+        if (workStartedAt != null) {
+            ComposerWorkTimerPill(startedAt = workStartedAt)
+        }
+        if (queuedCount > 0 || queueHeld) {
+            val badgeColor = if (queueHeld) c.amber else c.accent
+            Surface(
+                onClick = onOpenQueue,
+                shape = CircleShape,
+                color = if (queueHeld) c.amber.copy(alpha = 0.16f) else c.s2,
+                contentColor = c.text,
+                border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.65f)),
+                shadowElevation = 1.dp,
+            ) {
+                Row(
+                    Modifier.height(pillH).padding(horizontal = if (compact) 6.dp else 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    Row(
-                        Modifier.height(20.dp).padding(horizontal = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Icon(
-                            imageVector = if (allDone) TfIcons.Check else TfIcons.Checklist,
-                            contentDescription = tr("Todo progress", "任务进度"),
-                            modifier = Modifier.size(11.dp),
-                            tint = c.accent,
-                        )
-                        Text(
-                            text = "$doneCount/$totalCount",
-                            style = TrefoilType.meta.copy(
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                fontFeatureSettings = "tnum",
-                            ),
-                            color = c.text.copy(alpha = 0.9f),
-                            maxLines = 1,
-                        )
-                    }
+                    Icon(
+                        imageVector = TfIcons.Queue,
+                        contentDescription = tr("Queued messages", "待发送消息"),
+                        modifier = Modifier.size(11.dp),
+                        tint = badgeColor,
+                    )
+                    Text(
+                        text = when {
+                            queueHeld && compact -> tr("P$queuedCount", "停$queuedCount")
+                            queueHeld -> tr("Paused $queuedCount", "暂停 $queuedCount")
+                            compact -> tr("Q$queuedCount", "待$queuedCount")
+                            else -> tr("Queued $queuedCount", "待发 $queuedCount")
+                        },
+                        style = TrefoilType.meta.copy(
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = badgeColor,
+                        maxLines = 1,
+                    )
                 }
             }
-            if (liveSubagentCount > 0) {
-                Surface(
-                    shape = CircleShape,
-                    color = c.s2,
-                    border = BorderStroke(1.dp, c.blue.copy(alpha = 0.55f)),
+        }
+        if (todoList != null && todoList.steps.isNotEmpty()) {
+            val doneCount = todoList.steps.count { it.status == "completed" }
+            val totalCount = todoList.steps.size
+            val allDone = doneCount == totalCount
+            Surface(
+                onClick = onOpenTodo,
+                shape = CircleShape,
+                color = c.s2,
+                contentColor = c.text,
+                border = BorderStroke(1.dp, if (allDone) c.accent.copy(alpha = 0.6f) else c.line),
+                shadowElevation = 1.dp,
+            ) {
+                Row(
+                    Modifier.height(pillH).padding(horizontal = if (compact) 6.dp else 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    Row(
-                        Modifier.height(20.dp).padding(horizontal = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Box(Modifier.size(5.dp).background(c.blue, CircleShape))
-                        Text(
-                            text = liveSubagentCount.toString(),
-                            style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
-                            color = c.blue,
-                            maxLines = 1,
-                        )
-                    }
+                    Icon(
+                        imageVector = if (allDone) TfIcons.Check else TfIcons.Checklist,
+                        contentDescription = tr("Todo progress", "任务进度"),
+                        modifier = Modifier.size(11.dp),
+                        tint = c.accent,
+                    )
+                    Text(
+                        text = "$doneCount/$totalCount",
+                        style = TrefoilType.meta.copy(
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = c.text.copy(alpha = 0.9f),
+                        maxLines = 1,
+                    )
                 }
             }
+        }
+        if (liveSubagentCount > 0 && !compact) {
+            Surface(
+                shape = CircleShape,
+                color = c.s2,
+                border = BorderStroke(1.dp, c.blue.copy(alpha = 0.55f)),
+            ) {
+                Row(
+                    Modifier.height(pillH).padding(horizontal = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Box(Modifier.size(5.dp).background(c.blue, CircleShape))
+                    Text(
+                        text = liveSubagentCount.toString(),
+                        style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                        color = c.blue,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -476,21 +585,21 @@ private fun WatchTodoChecklistOverlay(
 @Composable
 private fun WatchTopStatusArcBar(
     statusText: String,
-    clockText: String,
     dotColor: Color,
     working: Boolean,
     onClick: () -> Unit,
 ) {
     val c = Tf.colors
     val env = LocalWatchEnv.current
+    val topGradient = remember(c.bg) {
+        Brush.verticalGradient(
+            colors = listOf(c.bg.copy(alpha = 0.94f), c.bg.copy(alpha = 0.72f), Color.Transparent),
+        )
+    }
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(c.bg.copy(alpha = 0.94f), c.bg.copy(alpha = 0.72f), Color.Transparent),
-                ),
-            )
+            .background(topGradient)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
             .clickable(onClick = onClick)
             .padding(top = if (env.isRound) 6.dp else 3.dp, bottom = 10.dp),
@@ -516,11 +625,9 @@ private fun WatchTopStatusArcBar(
                 style = TrefoilType.meta.copy(fontSize = 11.sp),
                 color = c.muted,
             )
-            Text(
-                text = clockText,
+            WatchClockText(
                 style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
                 color = c.text.copy(alpha = 0.9f),
-                maxLines = 1,
             )
         }
     }
@@ -528,62 +635,358 @@ private fun WatchTopStatusArcBar(
 
 /**
  * Minimal auto-hiding bottom action pill for Watch conversations.
- * Appears only when revealed via swipe-down / crown-up and hides automatically on scroll-up / crown-down,
- * showing only the pure action (Reply or Stop) without duplicating the top status bar.
+ * Appears only when revealed via swipe-down / bottom-edge overscroll and hides automatically on scroll-up / crown-down.
+ * While working, offers both a compact red Stop circle AND a green Reply pill so users can steer or queue directly.
  */
 @Composable
 private fun WatchBottomActionPill(
     isWorking: Boolean,
+    canWrite: Boolean,
     stopPending: Boolean,
     onStop: () -> Unit,
     onOpenReply: () -> Unit,
 ) {
     val c = Tf.colors
-    if (isWorking) {
-        Surface(
-            onClick = onStop,
-            enabled = !stopPending,
-            shape = RoundedCornerShape(16.dp),
-            color = c.red.copy(alpha = 0.22f),
-            border = BorderStroke(1.dp, c.red.copy(alpha = 0.65f)),
-        ) {
-            Row(
-                Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        if (isWorking) {
+            Surface(
+                onClick = onStop,
+                enabled = !stopPending,
+                shape = CircleShape,
+                color = c.red.copy(alpha = 0.22f),
+                border = BorderStroke(1.dp, c.red.copy(alpha = 0.65f)),
             ) {
-                if (stopPending) {
-                    CircularProgressIndicator(Modifier.size(11.dp), strokeWidth = 1.5.dp, color = c.red)
+                if (canWrite) {
+                    Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+                        if (stopPending) {
+                            CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.5.dp, color = c.red)
+                        } else {
+                            Icon(TfIcons.Stop, tr("Stop", "停止"), Modifier.size(10.dp), tint = c.red)
+                        }
+                    }
                 } else {
-                    Icon(TfIcons.Stop, tr("Stop", "停止"), Modifier.size(11.dp), tint = c.red)
+                    Row(
+                        Modifier.height(24.dp).padding(horizontal = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (stopPending) {
+                            CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.5.dp, color = c.red)
+                        } else {
+                            Icon(TfIcons.Stop, tr("Stop", "停止"), Modifier.size(10.dp), tint = c.red)
+                        }
+                        Text(
+                            text = if (stopPending) tr("Stopping", "停止中") else tr("Stop", "停止"),
+                            style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                            color = c.red,
+                            maxLines = 1,
+                        )
+                    }
                 }
-                Text(
-                    text = if (stopPending) tr("Stopping…", "正在停止…") else tr("Stop", "停止"),
-                    style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
-                    color = c.red,
-                    maxLines = 1,
+            }
+        }
+        if (canWrite) {
+            Surface(
+                onClick = onOpenReply,
+                shape = CircleShape,
+                color = c.accent,
+                contentColor = c.onAccent,
+            ) {
+                Row(
+                    Modifier.height(24.dp).padding(horizontal = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(TfIcons.Edit, tr("Reply", "回复"), Modifier.size(10.dp), tint = c.onAccent)
+                    Text(
+                        text = tr("Reply", "回复"),
+                        style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                        color = c.onAccent,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Full-screen watch queued messages manager shown when tapping the bottom `待发 N` pill.
+ */
+@Composable
+private fun WatchQueuedMessagesOverlay(
+    queuedMessages: List<QueuedMessage>,
+    queueHeld: Boolean,
+    canWrite: Boolean,
+    queueBusy: Boolean,
+    onCancelQueued: (String) -> Unit,
+    onSteerQueued: (String) -> Unit,
+    onResumeQueue: () -> Unit,
+    onEditQueued: ((String, String) -> Unit)?,
+    onOpenReply: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val c = Tf.colors
+    val listState = rememberLazyListState()
+    WatchPageScaffold(
+        title = tr("Queued", "待发送消息"),
+        subtitle = if (queueHeld) tr("Paused · ${queuedMessages.size}", "已暂停 · ${queuedMessages.size} 条")
+        else tr("${queuedMessages.size} pending", "共 ${queuedMessages.size} 条"),
+        statusDotColor = if (queueHeld) c.amber else c.accent,
+        onBack = onClose,
+        listState = listState,
+        itemSpacing = 7.dp,
+    ) {
+        if (queueHeld) {
+            item(key = "queue-held-banner", contentType = "banner") {
+                WatchActionPill(
+                    label = tr("Resume queue", "恢复待发队列"),
+                    subtitle = tr("Paused after interruption", "队列已暂停，点此继续自动发送"),
+                    icon = TfIcons.Refresh,
+                    containerColor = c.amber.copy(alpha = 0.20f),
+                    contentColor = c.amber,
+                    borderColor = c.amber.copy(alpha = 0.65f),
+                    enabled = canWrite && !queueBusy,
+                    onClick = onResumeQueue,
                 )
             }
         }
-    } else {
-        Surface(
-            onClick = onOpenReply,
-            shape = RoundedCornerShape(16.dp),
-            color = c.accent,
-            contentColor = c.onAccent,
-        ) {
-            Row(
-                Modifier.padding(horizontal = 14.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Icon(TfIcons.Edit, tr("Reply", "回复"), Modifier.size(11.dp), tint = c.onAccent)
-                Text(
-                    text = tr("Reply", "回复"),
-                    style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
-                    color = c.onAccent,
-                    maxLines = 1,
+        if (queuedMessages.isEmpty()) {
+            item(key = "queue-empty", contentType = "empty") {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = c.s1,
+                    border = BorderStroke(1.dp, c.line),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = tr("No queued messages right now.", "当前没有待发送消息。"),
+                        style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                        color = c.muted,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+            }
+        } else {
+            items(queuedMessages, key = { it.runId }, contentType = { "queued-card" }) { queued ->
+                WatchQueuedMessageCard(
+                    queued = queued,
+                    canWrite = canWrite,
+                    queueBusy = queueBusy,
+                    onSteerQueued = onSteerQueued,
+                    onCancelQueued = onCancelQueued,
+                    onEditQueued = onEditQueued,
                 )
+            }
+        }
+        if (canWrite) {
+            item(key = "queue-add-more", contentType = "action") {
+                WatchActionPill(
+                    label = tr("Add message", "继续添加消息"),
+                    icon = TfIcons.Plus,
+                    containerColor = c.accent.copy(alpha = 0.18f),
+                    contentColor = c.accent,
+                    borderColor = c.accent.copy(alpha = 0.55f),
+                    onClick = onOpenReply,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Reusable watch card for a single queued follow-up message: displays text plus
+ * "Send now" (steer), inline "Edit", and "Remove" actions.
+ */
+@Composable
+private fun WatchQueuedMessageCard(
+    queued: QueuedMessage,
+    canWrite: Boolean,
+    queueBusy: Boolean,
+    onSteerQueued: (String) -> Unit,
+    onCancelQueued: (String) -> Unit,
+    onEditQueued: ((String, String) -> Unit)?,
+) {
+    val c = Tf.colors
+    val displayText = remember(queued.text) { assistantCitationsToPlainText(queued.text) }
+    var editing by remember(queued.runId) { mutableStateOf(false) }
+    var draftText by remember(queued.runId, queued.text) { mutableStateOf(queued.text) }
+    val enabled = canWrite && !queueBusy
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = c.s1,
+        border = BorderStroke(1.dp, if (editing) c.accent.copy(alpha = 0.7f) else c.line),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            if (editing) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = c.s2,
+                    border = BorderStroke(1.dp, c.accent.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp),
+                ) {
+                    Box(Modifier.padding(horizontal = 9.dp, vertical = 7.dp)) {
+                        BasicTextField(
+                            value = draftText,
+                            onValueChange = { draftText = it },
+                            enabled = enabled,
+                            maxLines = 4,
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp, color = c.text),
+                            cursorBrush = SolidColor(c.accent),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Surface(
+                        onClick = {
+                            val trimmed = draftText.trim()
+                            if (trimmed.isNotEmpty()) {
+                                onEditQueued?.invoke(queued.runId, trimmed)
+                                editing = false
+                            }
+                        },
+                        enabled = enabled && draftText.isNotBlank(),
+                        shape = CircleShape,
+                        color = c.accent,
+                        contentColor = c.onAccent,
+                    ) {
+                        Row(
+                            Modifier.height(26.dp).padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(TfIcons.Check, null, Modifier.size(11.dp), tint = c.onAccent)
+                            Text(
+                                text = tr("Save", "保存"),
+                                style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                                color = c.onAccent,
+                            )
+                        }
+                    }
+                    Surface(
+                        onClick = {
+                            draftText = queued.text
+                            editing = false
+                        },
+                        shape = CircleShape,
+                        color = c.s2,
+                        contentColor = c.muted,
+                    ) {
+                        Box(Modifier.height(26.dp).padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
+                            Text(
+                                text = tr("Cancel", "取消"),
+                                style = TrefoilType.meta.copy(fontSize = 10.5.sp),
+                                color = c.muted,
+                            )
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = TfIcons.Check,
+                        contentDescription = null,
+                        modifier = Modifier.padding(top = 2.dp).size(12.dp),
+                        tint = c.muted,
+                    )
+                    Text(
+                        text = displayText,
+                        style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                        color = c.text,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (queued.canSendNow) {
+                        Surface(
+                            onClick = { onSteerQueued(queued.runId) },
+                            enabled = enabled,
+                            shape = CircleShape,
+                            color = c.accent.copy(alpha = 0.20f),
+                            border = BorderStroke(1.dp, c.accent.copy(alpha = 0.65f)),
+                        ) {
+                            Row(
+                                Modifier.height(25.dp).padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Icon(TfIcons.Steer, null, Modifier.size(11.dp), tint = c.accent)
+                                Text(
+                                    text = tr("Send now", "立即发送"),
+                                    style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                                    color = c.accent,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                    if (onEditQueued != null) {
+                        Surface(
+                            onClick = {
+                                draftText = queued.text
+                                editing = true
+                            },
+                            enabled = enabled,
+                            shape = CircleShape,
+                            color = c.s2,
+                            border = BorderStroke(1.dp, c.line),
+                        ) {
+                            Row(
+                                Modifier.height(25.dp).padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Icon(TfIcons.Edit, null, Modifier.size(11.dp), tint = c.text)
+                                Text(
+                                    text = tr("Edit", "编辑"),
+                                    style = TrefoilType.meta.copy(fontSize = 10.5.sp),
+                                    color = c.text,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                    Surface(
+                        onClick = { onCancelQueued(queued.runId) },
+                        enabled = enabled,
+                        shape = CircleShape,
+                        color = c.red.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, c.red.copy(alpha = 0.45f)),
+                    ) {
+                        Row(
+                            Modifier.height(25.dp).padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Icon(TfIcons.Close, null, Modifier.size(11.dp), tint = c.red)
+                            Text(
+                                text = tr("Remove", "移除"),
+                                style = TrefoilType.meta.copy(fontSize = 10.5.sp),
+                                color = c.red,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -654,19 +1057,42 @@ internal fun WatchConversationScreen(
         val eff = effectiveSubagents(state.subagents, state.threads)
         subagentRoster(state.runs, eff)?.liveCount ?: 0
     }
-    val liveStatus = remember(workStartedAt, dockedTodoList, liveSubagentCount) {
+    val isArchived = thread != null && (thread.archived || thread.archivedAt != null)
+    val activeDraft = draft?.takeIf { it.threadId == threadId }
+    val canWrite = !isArchived && state.connection == ConnectionStatus.Connected &&
+        (if (activeDraft != null) state.canLaunchThreads else state.canWrite)
+    val queueBusy = stopKey(state.environment?.id, threadId) in queueOperationKeys
+    val onEditQueued = LocalConversationExtras.current.onEditQueuedMessage
+    val liveStatus = remember(
+        workStartedAt,
+        dockedTodoList,
+        liveSubagentCount,
+        state.queuedMessages,
+        state.queueHeld,
+        queueBusy,
+        canWrite,
+        onCancelQueued,
+        onSteerQueued,
+        onResumeQueue,
+        onEditQueued,
+    ) {
         WatchLiveStatusOverlay(
             workStartedAt = workStartedAt,
             todoList = dockedTodoList,
             liveSubagentCount = liveSubagentCount,
+            queuedMessages = state.queuedMessages,
+            queueHeld = state.queueHeld,
+            queueBusy = queueBusy,
+            canWrite = canWrite,
+            onCancelQueued = onCancelQueued,
+            onSteerQueued = onSteerQueued,
+            onResumeQueue = onResumeQueue,
+            onEditQueued = onEditQueued,
         )
     }
 
-    val isArchived = thread != null && (thread.archived || thread.archivedAt != null)
-    val activeDraft = draft?.takeIf { it.threadId == threadId }
-
     SideEffect {
-        chrome.canWrite = !isArchived && state.connection == ConnectionStatus.Connected && (if (activeDraft != null) state.canLaunchThreads else state.canWrite)
+        chrome.canWrite = canWrite
         chrome.stopPending = isStopPending
         chrome.statusKind = when {
             state.connection != ConnectionStatus.Connected -> WatchChatStatusKind.Disconnected
@@ -792,7 +1218,8 @@ internal fun WatchCompactChatHeader(
 }
 
 /**
- * Dedicated full-screen watch reply screen (spacious input + file/image attachments + vertical quick phrases).
+ * Dedicated full-screen watch reply screen (spacious input + file/image attachments +
+ * Steer vs Queue delivery choice while running + live queued messages manager + vertical quick phrases).
  */
 @Composable
 internal fun WatchReplyScreen(
@@ -800,6 +1227,10 @@ internal fun WatchReplyScreen(
     threadId: String,
     composerAttachments: ComposerAttachmentUi = ComposerAttachmentUi(),
     submitMessage: (ComposerSubmission, FollowUpMode?) -> Unit = { _, _ -> },
+    queueOperationKeys: Set<String> = emptySet(),
+    onCancelQueued: (String) -> Unit = {},
+    onSteerQueued: (String) -> Unit = {},
+    onResumeQueue: () -> Unit = {},
     onBack: () -> Unit,
     onSend: (String) -> Unit,
 ) {
@@ -809,6 +1240,12 @@ internal fun WatchReplyScreen(
     val thread = remember(state.threads, threadId) { state.threads.firstOrNull { it.id == threadId } }
     var text by rememberSaveable(threadId) { mutableStateOf("") }
     val canSend = state.connection == ConnectionStatus.Connected && state.canWrite
+    val isRunningFollowUp = state.runningFollowUp(isDraft = false)
+    val canSteerNow = isRunningFollowUp && state.canSteer
+    val queueBusy = stopKey(state.environment?.id, threadId) in queueOperationKeys
+    val onEditQueued = LocalConversationExtras.current.onEditQueuedMessage
+    var quickPhraseQueue by rememberSaveable(threadId) { mutableStateOf(false) }
+
     val attachmentKey = remember(state.environment?.id, threadId) {
         state.environment?.id?.let { "$it:$threadId" } ?: threadId
     }
@@ -817,14 +1254,31 @@ internal fun WatchReplyScreen(
         if (uris.isNotEmpty()) composerAttachments.onAddUris(attachmentKey, uris)
     }
 
+    fun dispatchMessage(rawText: String, attachments: List<PendingComposerAttachment>, mode: FollowUpMode?) {
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty() && attachments.isEmpty()) return
+        if (mode == null && attachments.isEmpty()) {
+            onSend(trimmed)
+        } else {
+            val submission = newSubmission(
+                state = state.copy(selectedThreadId = threadId),
+                text = trimmed,
+                attachments = attachments,
+                attachmentKey = attachmentKey,
+            )
+            submitMessage(submission, mode)
+        }
+    }
+
     WatchPageScaffold(
         title = tr("Reply", "回复"),
         subtitle = thread?.title?.takeIf { it.isNotBlank() },
+        statusDotColor = if (isRunningFollowUp) c.blue else c.accent,
         onBack = onBack,
         listState = listState,
         itemSpacing = 8.dp,
     ) {
-        item(key = "reply-input") {
+        item(key = "reply-input", contentType = "input") {
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = c.s1,
@@ -833,7 +1287,11 @@ internal fun WatchReplyScreen(
             ) {
                 Box(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), contentAlignment = Alignment.CenterStart) {
                     if (text.isEmpty()) {
-                        Text(tr("Type message…", "输入回复内容…"), style = TrefoilType.meta.copy(fontSize = 13.sp), color = c.muted)
+                        Text(
+                            text = composerPlaceholder(state, isDraft = false),
+                            style = TrefoilType.meta.copy(fontSize = 12.5.sp),
+                            color = c.muted,
+                        )
                     }
                     BasicTextField(
                         value = text,
@@ -847,7 +1305,7 @@ internal fun WatchReplyScreen(
                 }
             }
         }
-        item(key = "reply-attach") {
+        item(key = "reply-attach", contentType = "action") {
             WatchActionPill(
                 label = if (pendingAttachments.isEmpty()) tr("Add attachment", "添加附件 / 图片") else tr("Add more (${pendingAttachments.size})", "继续添加附件（已选 ${pendingAttachments.size}）"),
                 icon = TfIcons.Attach,
@@ -857,7 +1315,7 @@ internal fun WatchReplyScreen(
         }
         if (composerAttachments.uploading) {
             val progress = composerAttachments.uploadProgress
-            item(key = "reply-upload-progress") {
+            item(key = "reply-upload-progress", contentType = "progress") {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = c.s1,
@@ -883,12 +1341,12 @@ internal fun WatchReplyScreen(
             }
         }
         composerAttachments.error?.takeIf { it.isNotBlank() }?.let { err ->
-            item(key = "reply-attach-err") {
+            item(key = "reply-attach-err", contentType = "error") {
                 Text(err, style = TrefoilType.meta.copy(fontSize = 11.sp), color = c.red)
             }
         }
         if (pendingAttachments.isNotEmpty()) {
-            items(pendingAttachments, key = { "watch-att:${it.localId}" }) { att ->
+            items(pendingAttachments, key = { "watch-att:${it.localId}" }, contentType = { "attachment" }) { att ->
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = c.s1,
@@ -925,47 +1383,161 @@ internal fun WatchReplyScreen(
                 }
             }
         }
-        item(key = "reply-send") {
-            val hasPayload = text.isNotBlank() || pendingAttachments.isNotEmpty()
-            WatchActionPill(
-                label = if (pendingAttachments.isNotEmpty()) tr("Send with ${pendingAttachments.size} file(s)", "发送（含 ${pendingAttachments.size} 个附件）") else tr("Send", "发送"),
-                icon = TfIcons.Send,
-                containerColor = c.accent,
-                contentColor = c.onAccent,
-                enabled = canSend && !composerAttachments.uploading && hasPayload,
-                onClick = {
-                    val trimmed = text.trim()
-                    if (pendingAttachments.isNotEmpty()) {
-                        val submission = newSubmission(
-                            state = state.copy(selectedThreadId = threadId),
-                            text = trimmed,
-                            attachments = pendingAttachments,
-                            attachmentKey = attachmentKey,
-                        )
-                        submitMessage(submission, null)
+
+        val hasPayload = text.isNotBlank() || pendingAttachments.isNotEmpty()
+        val sendEnabled = canSend && !composerAttachments.uploading && hasPayload
+        if (isRunningFollowUp) {
+            if (canSteerNow) {
+                item(key = "reply-send-steer", contentType = "send") {
+                    WatchActionPill(
+                        label = if (pendingAttachments.isNotEmpty()) tr("Send now (${pendingAttachments.size} files)", "直接发送（含 ${pendingAttachments.size} 附件）") else tr("Send now (Steer)", "直接发送（转向）"),
+                        subtitle = tr("Insert into current run", "立即插入当前运行中"),
+                        icon = TfIcons.Steer,
+                        containerColor = c.accent,
+                        contentColor = c.onAccent,
+                        enabled = sendEnabled,
+                        onClick = {
+                            dispatchMessage(text, pendingAttachments, FollowUpMode.Steer)
+                            text = ""
+                            onBack()
+                        },
+                    )
+                }
+            }
+            item(key = "reply-send-queue", contentType = "send") {
+                val primaryQueue = !canSteerNow
+                WatchActionPill(
+                    label = if (pendingAttachments.isNotEmpty()) tr("Add to queue (${pendingAttachments.size} files)", "发到待发列表（含 ${pendingAttachments.size} 附件）") else tr("Add to queue", "发到待发列表"),
+                    subtitle = tr("Send after current turn", "等当前轮次完成后自动发送"),
+                    icon = TfIcons.Queue,
+                    containerColor = if (primaryQueue) c.accent else c.blue.copy(alpha = 0.20f),
+                    contentColor = if (primaryQueue) c.onAccent else c.blue,
+                    borderColor = if (primaryQueue) null else c.blue.copy(alpha = 0.6f),
+                    enabled = sendEnabled,
+                    onClick = {
+                        dispatchMessage(text, pendingAttachments, FollowUpMode.Queue)
                         text = ""
                         onBack()
-                    } else if (trimmed.isNotEmpty()) {
-                        onSend(trimmed)
+                    },
+                )
+            }
+        } else {
+            item(key = "reply-send", contentType = "send") {
+                WatchActionPill(
+                    label = if (pendingAttachments.isNotEmpty()) tr("Send with ${pendingAttachments.size} file(s)", "发送（含 ${pendingAttachments.size} 个附件）") else tr("Send", "发送"),
+                    icon = TfIcons.Send,
+                    containerColor = c.accent,
+                    contentColor = c.onAccent,
+                    enabled = sendEnabled,
+                    onClick = {
+                        dispatchMessage(text, pendingAttachments, null)
                         text = ""
                         onBack()
-                    }
-                },
-            )
+                    },
+                )
+            }
         }
+
+        if (state.queuedMessages.isNotEmpty() || state.queueHeld) {
+            item(key = "reply-queued-header", contentType = "section") {
+                WatchSectionTitle(
+                    if (state.queueHeld) tr("Queued (paused · ${state.queuedMessages.size})", "待发送消息（已暂停 · ${state.queuedMessages.size}）")
+                    else tr("Queued (${state.queuedMessages.size})", "待发送消息（${state.queuedMessages.size}）"),
+                )
+            }
+            if (state.queueHeld) {
+                item(key = "reply-queued-resume", contentType = "banner") {
+                    WatchActionPill(
+                        label = tr("Resume queue", "恢复待发队列"),
+                        icon = TfIcons.Refresh,
+                        containerColor = c.amber.copy(alpha = 0.20f),
+                        contentColor = c.amber,
+                        borderColor = c.amber.copy(alpha = 0.65f),
+                        enabled = canSend && !queueBusy,
+                        onClick = onResumeQueue,
+                    )
+                }
+            }
+            items(state.queuedMessages, key = { "reply-queued:${it.runId}" }, contentType = { "queued-card" }) { queued ->
+                WatchQueuedMessageCard(
+                    queued = queued,
+                    canWrite = canSend,
+                    queueBusy = queueBusy,
+                    onSteerQueued = onSteerQueued,
+                    onCancelQueued = onCancelQueued,
+                    onEditQueued = onEditQueued,
+                )
+            }
+        }
+
         if (templates.isNotEmpty()) {
-            item(key = "reply-quick-header") {
+            item(key = "reply-quick-header", contentType = "section") {
                 WatchSectionTitle(tr("Quick phrases", "快捷短语"))
             }
-            items(templates, key = { it.id }) { tpl ->
+            if (isRunningFollowUp && canSteerNow) {
+                item(key = "reply-quick-mode", contentType = "toggle") {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        val steerSelected = !quickPhraseQueue
+                        Surface(
+                            onClick = { quickPhraseQueue = false },
+                            shape = CircleShape,
+                            color = if (steerSelected) c.accent.copy(alpha = 0.22f) else c.s1,
+                            border = BorderStroke(1.dp, if (steerSelected) c.accent else c.line),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Box(Modifier.padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = tr("Direct send", "直发：转向"),
+                                    style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = if (steerSelected) FontWeight.SemiBold else FontWeight.Normal),
+                                    color = if (steerSelected) c.accent else c.muted,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        Surface(
+                            onClick = { quickPhraseQueue = true },
+                            shape = CircleShape,
+                            color = if (quickPhraseQueue) c.blue.copy(alpha = 0.22f) else c.s1,
+                            border = BorderStroke(1.dp, if (quickPhraseQueue) c.blue else c.line),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Box(Modifier.padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = tr("To queue", "直发：待发"),
+                                    style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = if (quickPhraseQueue) FontWeight.SemiBold else FontWeight.Normal),
+                                    color = if (quickPhraseQueue) c.blue else c.muted,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            items(templates, key = { it.id }, contentType = { "quick-phrase" }) { tpl ->
+                val quickFollowUp = when {
+                    !isRunningFollowUp -> null
+                    !canSteerNow || quickPhraseQueue -> FollowUpMode.Queue
+                    else -> FollowUpMode.Steer
+                }
                 WatchActionPill(
                     label = tpl.title,
-                    subtitle = if (tpl.sendImmediately) tr("Send now · ${tpl.body}", "直发 · ${tpl.body}") else tpl.body,
-                    icon = if (tpl.sendImmediately) TfIcons.Bolt else TfIcons.Insert,
+                    subtitle = if (tpl.sendImmediately) {
+                        when (quickFollowUp) {
+                            FollowUpMode.Queue -> tr("Queue · ${tpl.body}", "待发 · ${tpl.body}")
+                            FollowUpMode.Steer -> tr("Steer · ${tpl.body}", "直发 · ${tpl.body}")
+                            null -> tr("Send now · ${tpl.body}", "直发 · ${tpl.body}")
+                        }
+                    } else tpl.body,
+                    icon = if (tpl.sendImmediately) {
+                        if (quickFollowUp == FollowUpMode.Queue) TfIcons.Queue else TfIcons.Bolt
+                    } else TfIcons.Insert,
                     enabled = canSend && !composerAttachments.uploading,
                     onClick = {
                         if (tpl.sendImmediately) {
-                            onSend(tpl.body)
+                            dispatchMessage(tpl.body, emptyList(), quickFollowUp)
                             onBack()
                         } else {
                             text = if (text.isBlank()) tpl.body else "$text\n${tpl.body}"

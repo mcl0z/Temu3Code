@@ -65,7 +65,19 @@ internal class WatchStateCache(
     private val homeByEnv = LinkedHashMap<String, HomeSnapshot>()
     private val threadSnapshots = LinkedHashMap<String, ThreadSnapshot>(maxCachedThreads + 1, 0.75f, true)
     private var lastEnvId: String? = null
+    private var lastRecordedEnvId: String? = null
+    private var lastRecordedThreads: List<ThreadSummary>? = null
+    private var lastRecordedProjects: List<Project>? = null
+    private var lastRecordedModels: List<ModelOption>? = null
+    private var lastRecordedProviders: List<ProviderInstance>? = null
+    private var lastRecordedThreadId: String? = null
+    private var lastRecordedMessages: List<ConversationMessage>? = null
+    private var lastRecordedActivities: List<ToolActivity>? = null
     private var lastDiskSignature: String = ""
+    @Volatile
+    private var pendingPersistPayload: WatchDiskCachePayload? = null
+    @Volatile
+    private var pendingPersistSig: String = ""
 
     init {
         val raw = runCatching { storage.readJson() }.getOrNull()
@@ -84,26 +96,51 @@ internal class WatchStateCache(
         }
     }
 
-    fun record(state: ClientState) {
-        val envId = state.environment?.id ?: return
+    /**
+     * Records live snapshots into memory with O(1) reference checks (zero JSON serialization on UI thread).
+     * Returns a signature string that changes only when disk persistence should be scheduled asynchronously.
+     */
+    fun record(state: ClientState): String {
+        val envId = state.environment?.id ?: return pendingPersistSig
         lastEnvId = envId
-        val prevHome = homeByEnv[envId]
-        val nextThreads = if (state.threads.isNotEmpty()) state.threads else prevHome?.threads.orEmpty()
-        val nextProjects = if (state.projects.isNotEmpty()) state.projects else prevHome?.projects.orEmpty()
-        val nextModels = if (state.models.isNotEmpty()) state.models else prevHome?.models.orEmpty()
-        val nextProviders = if (state.providers.isNotEmpty()) state.providers else prevHome?.providers.orEmpty()
-        if (nextThreads.isNotEmpty() || nextProjects.isNotEmpty() || nextModels.isNotEmpty()) {
-            homeByEnv[envId] = HomeSnapshot(
-                threads = nextThreads,
-                projects = nextProjects,
-                models = nextModels,
-                providers = nextProviders,
-            )
-            persistHomeIfChanged(envId, nextThreads, nextProjects)
+
+        val homeChanged = envId != lastRecordedEnvId ||
+            state.threads !== lastRecordedThreads ||
+            state.projects !== lastRecordedProjects ||
+            state.models !== lastRecordedModels ||
+            state.providers !== lastRecordedProviders
+
+        if (homeChanged) {
+            lastRecordedEnvId = envId
+            lastRecordedThreads = state.threads
+            lastRecordedProjects = state.projects
+            lastRecordedModels = state.models
+            lastRecordedProviders = state.providers
+
+            val prevHome = homeByEnv[envId]
+            val nextThreads = if (state.threads.isNotEmpty()) state.threads else prevHome?.threads.orEmpty()
+            val nextProjects = if (state.projects.isNotEmpty()) state.projects else prevHome?.projects.orEmpty()
+            val nextModels = if (state.models.isNotEmpty()) state.models else prevHome?.models.orEmpty()
+            val nextProviders = if (state.providers.isNotEmpty()) state.providers else prevHome?.providers.orEmpty()
+            if (nextThreads.isNotEmpty() || nextProjects.isNotEmpty() || nextModels.isNotEmpty()) {
+                homeByEnv[envId] = HomeSnapshot(
+                    threads = nextThreads,
+                    projects = nextProjects,
+                    models = nextModels,
+                    providers = nextProviders,
+                )
+                stagePersistPayloadIfChanged(envId, nextThreads, nextProjects)
+            }
         }
 
         val tid = state.selectedThreadId
-        if (!tid.isNullOrBlank() && (state.messages.isNotEmpty() || state.activities.isNotEmpty())) {
+        val threadChanged = tid != lastRecordedThreadId ||
+            state.messages !== lastRecordedMessages ||
+            state.activities !== lastRecordedActivities
+        if (threadChanged && !tid.isNullOrBlank() && (state.messages.isNotEmpty() || state.activities.isNotEmpty())) {
+            lastRecordedThreadId = tid
+            lastRecordedMessages = state.messages
+            lastRecordedActivities = state.activities
             val key = "$envId:$tid"
             threadSnapshots[key] = ThreadSnapshot(
                 messages = state.messages,
@@ -118,15 +155,16 @@ internal class WatchStateCache(
                 threadSnapshots.remove(eldest)
             }
         }
+        return pendingPersistSig
     }
 
-    private fun persistHomeIfChanged(envId: String, threads: List<ThreadSummary>, projects: List<Project>) {
+    private fun stagePersistPayloadIfChanged(envId: String, threads: List<ThreadSummary>, projects: List<Project>) {
         if (threads.isEmpty() && projects.isEmpty()) return
         val topThreads = threads.take(80)
         val sig = "$envId:${topThreads.size}:${topThreads.firstOrNull()?.id}:${topThreads.firstOrNull()?.updatedAt}:${projects.size}"
-        if (sig == lastDiskSignature) return
-        lastDiskSignature = sig
-        val payload = WatchDiskCachePayload(
+        if (sig == lastDiskSignature || sig == pendingPersistSig) return
+        pendingPersistSig = sig
+        pendingPersistPayload = WatchDiskCachePayload(
             version = 1,
             lastEnvId = lastEnvId,
             envs = homeByEnv.entries.take(6).associate { (id, snap) ->
@@ -136,6 +174,15 @@ internal class WatchStateCache(
                 )
             },
         )
+    }
+
+    /** Encodes and persists the latest staged payload on a background dispatcher. */
+    fun flushPendingToDisk() {
+        val payload = pendingPersistPayload ?: return
+        val sig = pendingPersistSig
+        if (sig == lastDiskSignature) return
+        lastDiskSignature = sig
+        pendingPersistPayload = null
         runCatching { storage.writeJson(json.encodeToString(payload)) }
     }
 
