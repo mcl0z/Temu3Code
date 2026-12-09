@@ -61,8 +61,15 @@ class FileDownloadCoordinator(private val scope: CoroutineScope, private val cli
                 val completed = store.save(reference, { isCurrent(key) }) { output ->
                     currentCoroutineContext().ensureActive()
                     check(isCurrent(key)) { "Download context changed" }
+                    var lastProgressEmitMs = 0L
                     client.downloadFile(reference, output, key.environmentId, key.threadId) { progress ->
-                        updateAttempt(key, attempt) { it.copy(bytesDownloaded = progress.bytesDownloaded, totalBytes = progress.totalBytes) }
+                        val nowMs = System.currentTimeMillis()
+                        val total = progress.totalBytes
+                        val finished = total != null && progress.bytesDownloaded >= total
+                        if (finished || nowMs - lastProgressEmitMs >= 250L) {
+                            lastProgressEmitMs = nowMs
+                            updateAttempt(key, attempt) { it.copy(bytesDownloaded = progress.bytesDownloaded, totalBytes = progress.totalBytes) }
+                        }
                     }
                 }
                 currentCoroutineContext().ensureActive()

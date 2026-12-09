@@ -53,9 +53,14 @@ internal fun Modifier.androidWatchRotaryScroll(scrollableState: ScrollableState)
     }
     this
         .onRotaryScrollEvent { event ->
-            onRotaryDelta?.invoke(event.verticalScrollPixels)
-            scope.launch {
-                scrollableState.scrollBy(event.verticalScrollPixels)
+            val delta = event.verticalScrollPixels
+            onRotaryDelta?.invoke(delta)
+            // Synchronous dispatchRawDelta avoids per-tick coroutine scheduling jitter during heavy recompositions (e.g. file downloads).
+            val consumed = scrollableState.dispatchRawDelta(delta)
+            if (consumed == 0f && delta != 0f) {
+                scope.launch {
+                    scrollableState.scrollBy(delta)
+                }
             }
             true
         }

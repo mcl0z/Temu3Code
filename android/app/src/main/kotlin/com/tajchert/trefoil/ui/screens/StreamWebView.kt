@@ -66,16 +66,28 @@ fun StreamWebView(
         AndroidView(
             modifier = modifier,
             factory = { context ->
-                val viewer = NativeStreamViewer(context, target, access, controller) { statusCallback(it) }
-                holder.viewer = viewer
-                holder.access = access
-                viewer.webView
+                try {
+                    val viewer = NativeStreamViewer(context, target, access, controller) { statusCallback(it) }
+                    holder.viewer = viewer
+                    holder.access = access
+                    viewer.webView
+                } catch (t: Throwable) {
+                    statusCallback(
+                        StreamViewerStatus(
+                            phase = StreamPhase.Error,
+                            detail = "WebView unavailable on this device (${t.javaClass.simpleName}).",
+                        ),
+                    )
+                    android.view.View(context).apply {
+                        setBackgroundColor(android.graphics.Color.rgb(16, 16, 20))
+                    }
+                }
             },
             onRelease = { view ->
-                (view.tag as? NativeStreamViewer)?.release()
+                runCatching { (view.tag as? NativeStreamViewer)?.release() }
                 if (holder.viewer?.webView === view) holder.viewer = null
             },
-            update = { view -> if (!connected) (view.tag as? NativeStreamViewer)?.halt(StreamPhase.Stopped) },
+            update = { view -> if (!connected) runCatching { (view.tag as? NativeStreamViewer)?.halt(StreamPhase.Stopped) } },
         )
     }
 }
@@ -108,7 +120,7 @@ private class NativeStreamViewer(
     private val lease: Any
     private val bootstrapTimeout = Runnable { halt(StreamPhase.Error) }
     init {
-        WebView.setWebContentsDebuggingEnabled(false)
+        runCatching { WebView.setWebContentsDebuggingEnabled(false) }
         webView.tag = this
         webView.isSaveEnabled = false
         webView.setBackgroundColor(android.graphics.Color.rgb(16, 16, 20))
@@ -138,8 +150,10 @@ private class NativeStreamViewer(
             setGeolocationEnabled(false)
         }
         // This app has no web login surface. Pixel viewers authenticate solely with media tickets.
-        CookieManager.getInstance().setAcceptCookie(false)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
+        runCatching {
+            CookieManager.getInstance().setAcceptCookie(false)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
+        }
         webView.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean = true
             override fun onPermissionRequest(request: PermissionRequest) { request.deny() }

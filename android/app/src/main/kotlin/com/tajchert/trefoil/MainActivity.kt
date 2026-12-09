@@ -13,7 +13,11 @@ import android.content.Intent
 import android.view.KeyboardShortcutGroup
 import android.view.Menu
 import com.tajchert.trefoil.ui.shell.keyboardShortcutGroups
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -441,7 +445,7 @@ class MainActivity : ComponentActivity() {
                     onRunStorageCleanup = model::runStorageCleanup,
                     providerActionBusy = providerActionBusy,
                     settingsNotice = settingsNotice,
-                    appVersionLabel = "v0.34.0",
+                    appVersionLabel = "v0.34.1",
                 )
             }
             val watchHardware = remember { com.tajchert.trefoil.watch.isWatchHardware(this@MainActivity) }
@@ -456,15 +460,54 @@ class MainActivity : ComponentActivity() {
                     },
                     screenStreamContent = { target, access, environment, connected, modifier ->
                         val controller = remember(target) { com.tajchert.trefoil.ui.screens.StreamController() }
-                        com.tajchert.trefoil.ui.screens.StreamWebView(
-                            target = target,
-                            access = access,
-                            environment = environment,
-                            connected = connected,
-                            controller = controller,
-                            onStatus = {},
-                            modifier = modifier,
-                        )
+                        var streamStatus by remember(target, access) { mutableStateOf(com.tajchert.trefoil.ui.screens.StreamViewerStatus()) }
+                        androidx.compose.foundation.layout.Box(modifier) {
+                            com.tajchert.trefoil.ui.screens.StreamWebView(
+                                target = target,
+                                access = access,
+                                environment = environment,
+                                connected = connected,
+                                controller = controller,
+                                onStatus = { streamStatus = it },
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                            val detail = streamStatus.detail
+                            if (streamStatus.phase == com.tajchert.trefoil.ui.screens.StreamPhase.Error || !detail.isNullOrBlank()) {
+                                val c = com.tajchert.trefoil.ui.Tf.colors
+                                androidx.compose.foundation.layout.Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(c.bg)
+                                        .padding(horizontal = 24.dp, vertical = 42.dp),
+                                    verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
+                                    horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
+                                ) {
+                                    androidx.compose.material3.Text(
+                                        text = when (target) {
+                                            is com.tajchert.trefoil.core.model.ScreenTarget.Browser -> target.title.ifBlank { target.url }
+                                            is com.tajchert.trefoil.core.model.ScreenTarget.Device -> target.name
+                                        },
+                                        style = com.tajchert.trefoil.ui.TrefoilType.rowTitle,
+                                        color = c.text,
+                                        maxLines = 2,
+                                    )
+                                    if (target is com.tajchert.trefoil.core.model.ScreenTarget.Browser && target.url.isNotBlank()) {
+                                        androidx.compose.material3.Text(
+                                            text = target.url,
+                                            style = com.tajchert.trefoil.ui.TrefoilType.meta,
+                                            color = c.accent,
+                                            maxLines = 2,
+                                        )
+                                    }
+                                    androidx.compose.material3.Text(
+                                        text = detail ?: com.tajchert.trefoil.ui.tr("Live browser view unavailable on this watch.", "当前手表系统不支持 WebView 实时浏览器流。"),
+                                        style = com.tajchert.trefoil.ui.TrefoilType.meta,
+                                        color = c.muted,
+                                        maxLines = 3,
+                                    )
+                                }
+                            }
+                        }
                     },
                 )
             }
