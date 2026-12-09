@@ -9,6 +9,10 @@ import com.tajchert.trefoil.ui.platform.rememberPlatformMultiFilePicker
 import com.tajchert.trefoil.ui.shell.RegisterShortcut
 import com.tajchert.trefoil.ui.shell.ShortcutId
 import com.tajchert.trefoil.ui.shell.alternateFollowUp
+import com.tajchert.trefoil.ui.watch.LocalWatchConversationChrome
+import com.tajchert.trefoil.ui.watch.LocalWatchEnv
+import com.tajchert.trefoil.ui.watch.WatchCompactChatBottomBar
+import com.tajchert.trefoil.ui.watch.WatchCompactChatHeader
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ContentTransform
@@ -670,49 +674,72 @@ internal fun Conversation(
                     onDismiss = { headerIconEditorOpen = false },
                 )
             }
+            val watchChrome = LocalWatchConversationChrome.current
+            val watchEnv = LocalWatchEnv.current
+            val conversationTitle = if (draft != null) tr("New thread", "新建对话") else thread?.title?.ifBlank { tr("Untitled conversation", "无标题对话") } ?: tr("Conversation", "对话")
+            val conversationWorking = conversationIsWorking(state.activeRunId, providerStartingUi, compactionUi.isCompacting, providerSubagentLive)
+            val conversationStartingLabel = if (compactionUi.isCompacting) tr("Compacting", "压缩中") else providerStartingUi?.label
             Column(Modifier.fillMaxSize()) {
-                ConversationHeader(
-                    title = if (draft != null) tr("New thread", "新建对话") else thread?.title?.ifBlank { tr("Untitled conversation", "无标题对话") } ?: tr("Conversation", "对话"),
-                    projectTitle = project?.title, branch = thread?.branch?.takeIf { it.isNotBlank() },
-                    working = conversationIsWorking(state.activeRunId, providerStartingUi, compactionUi.isCompacting, providerSubagentLive), workStartedAt = workStartedAt,
-                    startingLabel = if (compactionUi.isCompacting) tr("Compacting", "压缩中") else providerStartingUi?.label, onBack = onBack,
-                    actions = {
-                        ThreadArtifactsAction(draft == null, state.environment?.id, activeThreadId, state.messages)
-                        if (draft == null && state.messages.isNotEmpty()) {
-                            TfIconButton(
-                                TfIcons.Search,
-                                tr("Find in thread", "在对话中查找"),
-                                { findOpen = !findOpen },
-                                Modifier.testTag("conversation-find-button"),
-                                iconSize = 20.dp,
-                                tint = if (findOpen) c.accent else c.muted,
-                                tooltip = tr("Find in thread", "在对话中查找"),
-                            )
-                        }
-                        actions()
-                    },
-                    subtitle = subtitle, otherNeedsYou = otherNeedsYou, navigationIcon = navigationIcon, compact = compactHeight,
-                    environmentId = state.environment?.id,
-                    threadId = activeThreadId,
-                    onClickIcon = if (activeThreadId != null && !readOnly) ({ headerIconEditorOpen = true }) else null)
-                HorizontalDivider(color = c.line)
-                ConversationFindBarHost(
-                    open = findOpen,
-                    threadId = state.selectedThreadId,
-                    messages = state.messages,
-                    onScrollToMessage = { messageId ->
-                        val headerAt = liveTurn.headerIndex?.minus(window.hiddenCount)?.coerceIn(0, shown.size)
-                        citationScrollIndex(shown, messageId, if (window.hasEarlier) 1 else 0, headerAt)?.let { idx ->
-                            following = false
-                            scope.launch { list.animateScrollToItem(idx) }
-                        }
-                    },
-                    onClose = { findOpen = false },
-                )
+                if (watchChrome != null) {
+                    WatchCompactChatHeader(
+                        title = conversationTitle,
+                        working = conversationWorking,
+                        startingLabel = conversationStartingLabel,
+                        onBack = watchChrome.onBack,
+                    )
+                } else {
+                    ConversationHeader(
+                        title = conversationTitle,
+                        projectTitle = project?.title, branch = thread?.branch?.takeIf { it.isNotBlank() },
+                        working = conversationWorking, workStartedAt = workStartedAt,
+                        startingLabel = conversationStartingLabel, onBack = onBack,
+                        actions = {
+                            ThreadArtifactsAction(draft == null, state.environment?.id, activeThreadId, state.messages)
+                            if (draft == null && state.messages.isNotEmpty()) {
+                                TfIconButton(
+                                    TfIcons.Search,
+                                    tr("Find in thread", "在对话中查找"),
+                                    { findOpen = !findOpen },
+                                    Modifier.testTag("conversation-find-button"),
+                                    iconSize = 20.dp,
+                                    tint = if (findOpen) c.accent else c.muted,
+                                    tooltip = tr("Find in thread", "在对话中查找"),
+                                )
+                            }
+                            actions()
+                        },
+                        subtitle = subtitle, otherNeedsYou = otherNeedsYou, navigationIcon = navigationIcon, compact = compactHeight,
+                        environmentId = state.environment?.id,
+                        threadId = activeThreadId,
+                        onClickIcon = if (activeThreadId != null && !readOnly) ({ headerIconEditorOpen = true }) else null)
+                    HorizontalDivider(color = c.line)
+                    ConversationFindBarHost(
+                        open = findOpen,
+                        threadId = state.selectedThreadId,
+                        messages = state.messages,
+                        onScrollToMessage = { messageId ->
+                            val headerAt = liveTurn.headerIndex?.minus(window.hiddenCount)?.coerceIn(0, shown.size)
+                            citationScrollIndex(shown, messageId, if (window.hasEarlier) 1 else 0, headerAt)?.let { idx ->
+                                following = false
+                                scope.launch { list.animateScrollToItem(idx) }
+                            }
+                        },
+                        onClose = { findOpen = false },
+                    )
+                }
                 CompositionLocalProvider(LocalUriHandler provides timelineUriHandler) { Box(Modifier.weight(1f)) {
                     // Wide: the list spans the pane (scrolling and the scrollbar work anywhere) and centres the reading column with its side padding.
-                    val sidePadding = if (layout.wide) layout.contentPadding.dp else 16.dp
-                    LazyColumn(Modifier.fillMaxSize().nestedScroll(autoHideConnection), state = list, contentPadding = PaddingValues(start = sidePadding, end = sidePadding, top = if (compactHeight) 8.dp else 16.dp, bottom = 8.dp)) {
+                    val sidePadding = when {
+                        watchChrome != null -> if (watchEnv.isRound) 18.dp else 10.dp
+                        layout.wide -> layout.contentPadding.dp
+                        else -> 16.dp
+                    }
+                    val listModifier = if (watchChrome != null) {
+                        Modifier.fillMaxSize().then(watchEnv.rotaryScroll(list))
+                    } else {
+                        Modifier.fillMaxSize().nestedScroll(autoHideConnection)
+                    }
+                    LazyColumn(listModifier, state = list, contentPadding = PaddingValues(start = sidePadding, end = sidePadding, top = if (compactHeight) 8.dp else 16.dp, bottom = 8.dp)) {
                         if (state.busy && entries.isEmpty()) item { LinearProgressIndicator(Modifier.fillMaxWidth(), color = c.accent, trackColor = c.s2) }
                         if (!state.busy && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null) item {
                             Column(Modifier.fillMaxWidth().padding(vertical = 56.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -948,7 +975,7 @@ internal fun Conversation(
                                 }
                             }
                         }
-                        AnimatedVisibility(visible = composerCollapsed, enter = pillEnter, exit = pillExit) {
+                        AnimatedVisibility(visible = composerCollapsed && watchChrome == null, enter = pillEnter, exit = pillExit) {
                             Surface(
                                 onClick = { autoHide = ComposerAutoHideState(); pendingComposerFocus = true },
                                 modifier = Modifier.testTag("expand-composer-pill").focusRing(RoundedCornerShape(16.dp)).handPointer(),
@@ -963,6 +990,19 @@ internal fun Conversation(
                     }
                 } }
                 // The composer owns its bottom insets: it rides above the keyboard, or above the navigation bar when closed.
+                if (watchChrome != null) {
+                    WatchCompactChatBottomBar(
+                        draftText = text,
+                        canSend = canSend && !workspaceHold && !readOnly,
+                        working = conversationWorking,
+                        stopPending = stopPending,
+                        hasModels = state.models.isNotEmpty(),
+                        onStop = interrupt,
+                        onOpenReply = watchChrome.onOpenReply,
+                        onOpenModelPicker = watchChrome.onOpenModelPicker,
+                        onOpenThreadInfo = watchChrome.onOpenThreadInfo,
+                    )
+                } else {
                 ConversationBottomDock(
                     state = state,
                     rawState = rawState,
@@ -1019,6 +1059,7 @@ internal fun Conversation(
                     onFocusRequestConsumed = { pendingComposerFocus = false },
                     sendMoveOn = sendMoveOn,
                 )
+                }
             }
         }
     }
