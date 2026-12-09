@@ -24,6 +24,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.tajchert.trefoil.core.model.ModelOption
+import com.tajchert.trefoil.core.model.ProviderInstance
+import com.tajchert.trefoil.core.model.SavedEnvironment
+import com.tajchert.trefoil.core.model.ScreenAccess
+import com.tajchert.trefoil.core.model.ScreenTarget
+import com.tajchert.trefoil.core.model.ThreadSummary
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.TrefoilType
@@ -41,12 +47,52 @@ data class WatchEnv(
     val isRound: Boolean = false,
     val isWatchHardware: Boolean = false,
     val rotaryScroll: (ScrollableState) -> Modifier = { Modifier },
+    /** Optional Android StreamWebView renderer injected by MainActivity so WatchBrowserScreen stays 100% KMP-safe. */
+    val screenStreamContent: (@Composable (
+        target: ScreenTarget,
+        access: ScreenAccess,
+        environment: SavedEnvironment,
+        connected: Boolean,
+        modifier: Modifier,
+    ) -> Unit)? = null,
 )
 
 val LocalWatchEnv = staticCompositionLocalOf { WatchEnv() }
 
 /** Optional observer invoked with raw Wear OS rotary crown vertical scroll deltas (in pixels). */
 val LocalWatchRotaryDelta = compositionLocalOf<((Float) -> Unit)?> { null }
+
+/** Resolves the provider driver string for rendering [com.tajchert.trefoil.ui.ProviderMark] on models. */
+internal fun resolveDriverForModel(model: ModelOption?, providers: List<ProviderInstance>): String {
+    if (model == null) return ""
+    val fromProvider = providers.firstOrNull { it.instanceId == model.instanceId }?.driver
+    if (!fromProvider.isNullOrBlank()) return fromProvider
+    val slug = (model.subProvider ?: model.model).lowercase()
+    return when {
+        "claude" in slug || "anthropic" in slug -> "claudeAgent"
+        "gemini" in slug || "google" in slug -> "antigravity"
+        "gpt" in slug || "codex" in slug || "openai" in slug -> "codex"
+        "cursor" in slug -> "cursor"
+        else -> model.instanceId
+    }
+}
+
+/** Resolves the provider driver string for rendering [com.tajchert.trefoil.ui.ProviderMark] on thread cards. */
+internal fun resolveDriverForThread(thread: ThreadSummary, providers: List<ProviderInstance>): String? {
+    val instanceId = thread.modelInstanceId ?: thread.providerInstanceId
+    if (!instanceId.isNullOrBlank()) {
+        providers.firstOrNull { it.instanceId == instanceId }?.driver?.takeIf { it.isNotBlank() }?.let { return it }
+    }
+    val m = thread.model?.lowercase().orEmpty()
+    if (m.isBlank()) return null
+    return when {
+        "claude" in m || "opus" in m || "sonnet" in m || "haiku" in m -> "claudeAgent"
+        "gemini" in m -> "antigravity"
+        "gpt" in m || "codex" in m || "o3" in m || "o4" in m -> "codex"
+        "cursor" in m -> "cursor"
+        else -> instanceId
+    }
+}
 
 /** Focused single-purpose pages tailored for small watch screens. */
 internal sealed interface WatchRoute {
@@ -57,6 +103,7 @@ internal sealed interface WatchRoute {
     data class ThreadInfo(val threadId: String) : WatchRoute
     data class ModelPicker(val threadId: String) : WatchRoute
     data class RuntimeModePicker(val threadId: String) : WatchRoute
+    data class Browser(val threadId: String? = null) : WatchRoute
     data object NewThread : WatchRoute
     data object Machines : WatchRoute
     data object Ssh : WatchRoute

@@ -441,7 +441,7 @@ class MainActivity : ComponentActivity() {
                     onRunStorageCleanup = model::runStorageCleanup,
                     providerActionBusy = providerActionBusy,
                     settingsNotice = settingsNotice,
-                    appVersionLabel = "v0.33.6",
+                    appVersionLabel = "v0.34.0",
                 )
             }
             val watchHardware = remember { com.tajchert.trefoil.watch.isWatchHardware(this@MainActivity) }
@@ -453,6 +453,18 @@ class MainActivity : ComponentActivity() {
                     isWatchHardware = watchHardware,
                     rotaryScroll = { scrollable ->
                         with(com.tajchert.trefoil.watch.WatchRotaryBridge) { scrollable.rotaryModifier() }
+                    },
+                    screenStreamContent = { target, access, environment, connected, modifier ->
+                        val controller = remember(target) { com.tajchert.trefoil.ui.screens.StreamController() }
+                        com.tajchert.trefoil.ui.screens.StreamWebView(
+                            target = target,
+                            access = access,
+                            environment = environment,
+                            connected = connected,
+                            controller = controller,
+                            onStatus = {},
+                            modifier = modifier,
+                        )
                     },
                 )
             }
@@ -535,6 +547,11 @@ class MainActivity : ComponentActivity() {
                         onSteerQueued = model::steerQueued,
                         onResumeQueue = model::resumeQueue,
                         promptSuggestions = promptSuggestionUi,
+                        screenViewer = screenViewer,
+                        onRefreshScreens = model.screenSessions::refresh,
+                        onOpenScreen = model.screenSessions::open,
+                        onCloseScreen = model.screenSessions::close,
+                        isScreenAccessCurrent = model.screenSessions::isCurrent,
                     )
                     }
                     }

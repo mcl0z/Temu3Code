@@ -4,14 +4,14 @@ import androidx.compose.runtime.*
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.*
 import com.tajchert.trefoil.ui.platform.PlatformBackHandler
+import com.tajchert.trefoil.ui.screens.ScreenViewerState
 import com.tajchert.trefoil.ui.settings.AppThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 
 /**
- * Top-level Watch UI root. Uses a clean single-page drill-down navigation stack tailored for small
- * round/square watch screens, while reusing the full-featured [Conversation] (streaming, live work
- * status, AskQuestionCard, approvals, composer) inside [WatchConversationScreen].
+ * Top-level Watch UI root: single-page drill-down navigation stack with instant home & conversation
+ * snapshot caching, model/thinking management, file attachments, SSH setup, and live browser control.
  */
 @Composable
 fun WatchApp(
@@ -57,9 +57,27 @@ fun WatchApp(
     onSteerQueued: (String) -> Unit = {},
     onResumeQueue: () -> Unit = {},
     promptSuggestions: PromptSuggestionUi = PromptSuggestionUi(),
+    screenViewer: ScreenViewerState = ScreenViewerState(),
+    onRefreshScreens: () -> Unit = {},
+    onOpenScreen: (ScreenTarget) -> Unit = {},
+    onCloseScreen: () -> Unit = {},
+    isScreenAccessCurrent: (ScreenAccess) -> Boolean = { false },
 ) {
     var stack by remember { mutableStateOf<List<WatchRoute>>(listOf(WatchRoute.Home)) }
     val current = stack.lastOrNull() ?: WatchRoute.Home
+
+    // In-memory snapshot cache for instant home & conversation reopen across reconnects/navigation
+    val cache = remember { WatchStateCache() }
+    val activeThreadRouteId = when (current) {
+        is WatchRoute.Thread -> current.threadId
+        is WatchRoute.Reply -> current.threadId
+        is WatchRoute.ThreadInfo -> current.threadId
+        is WatchRoute.ModelPicker -> current.threadId
+        is WatchRoute.RuntimeModePicker -> current.threadId
+        else -> null
+    }
+    cache.record(state)
+    val effectiveState = remember(state, activeThreadRouteId) { cache.merge(state, activeThreadRouteId) }
 
     fun push(route: WatchRoute) {
         if (stack.lastOrNull() != route) stack = stack + route
@@ -92,9 +110,10 @@ fun WatchApp(
         onDispose { onThreadShown(false) }
     }
 
-    PlatformBackHandler(enabled = stack.size > 1 || sshHostKey != null || sshLogin != null) {
+    PlatformBackHandler(enabled = stack.size > 1 || sshHostKey != null || sshLogin != null || screenViewer.target != null) {
         when {
             sshHostKey != null || sshLogin != null -> { submittedSsh = false; onCancelSsh() }
+            current is WatchRoute.Browser && screenViewer.target != null -> onCloseScreen()
             current is WatchRoute.Ssh -> { submittedSsh = false; onCancelSsh(); pop() }
             else -> pop()
         }
@@ -111,7 +130,7 @@ fun WatchApp(
 
     if (sshLogin != null && current !is WatchRoute.Ssh) {
         WatchSshConnectScreen(
-            busy = state.busy,
+            busy = effectiveState.busy,
             initial = sshLogin,
             attempt = connectionAttempt.takeIf { it.kind == ConnectionKind.Ssh } ?: ConnectionAttempt(),
             onBack = { submittedSsh = false; onCancelSsh() },
@@ -120,14 +139,14 @@ fun WatchApp(
         return
     }
 
-    val otherNeedsYou = remember(state.threads, state.selectedThreadId) {
-        val currentId = state.selectedThreadId
-        threadListRows(state.threads, state.environment?.id).count { it.id != currentId && threadNeedsYou(it) }
+    val otherNeedsYou = remember(effectiveState.threads, effectiveState.selectedThreadId) {
+        val currentId = effectiveState.selectedThreadId
+        threadListRows(effectiveState.threads, effectiveState.environment?.id).count { it.id != currentId && threadNeedsYou(it) }
     }
 
     when (val route = current) {
         WatchRoute.Home -> WatchThreadListScreen(
-            state = state,
+            state = effectiveState,
             savedEnvironments = savedEnvironments,
             isRefreshing = isRefreshing,
             onRefresh = onRefresh,
@@ -138,10 +157,14 @@ fun WatchApp(
             onOpenNewThread = { push(WatchRoute.NewThread) },
             onOpenMachines = { push(WatchRoute.Machines) },
             onOpenSsh = { push(WatchRoute.Ssh) },
+            onOpenBrowser = {
+                onRefreshScreens()
+                push(WatchRoute.Browser(null))
+            },
         )
 
         is WatchRoute.Thread -> WatchConversationScreen(
-            state = state,
+            state = effectiveState,
             threadId = route.threadId,
             onSend = onSend,
             onStop = onStop,
@@ -179,45 +202,72 @@ fun WatchApp(
         )
 
         is WatchRoute.Reply -> WatchReplyScreen(
-            state = state,
+            state = effectiveState,
             threadId = route.threadId,
+            composerAttachments = composerAttachments,
+            submitMessage = submitMessage,
             onBack = ::pop,
             onSend = onSend,
         )
 
         is WatchRoute.ThreadInfo -> WatchThreadInfoScreen(
-            state = state,
+            state = effectiveState,
             threadId = route.threadId,
             onBack = ::pop,
             onOpenModelPicker = { push(WatchRoute.ModelPicker(route.threadId)) },
             onOpenRuntimeModePicker = { push(WatchRoute.RuntimeModePicker(route.threadId)) },
+            onOpenBrowser = {
+                onRefreshScreens()
+                push(WatchRoute.Browser(route.threadId))
+            },
             onThreadAction = onThreadAction,
             onLeaveThread = ::popToHome,
         )
 
         is WatchRoute.ModelPicker -> WatchModelPickerScreen(
-            state = state,
+            state = effectiveState,
             onBack = ::pop,
             onSelectModel = onSetModel,
+            onSetModelOption = onSetModelOption,
+            onSetModelFavorite = onSetModelFavorite,
         )
 
         is WatchRoute.RuntimeModePicker -> WatchRuntimeModePickerScreen(
-            state = state,
+            state = effectiveState,
             onBack = ::pop,
             onSelectMode = onSetRuntimeMode,
         )
 
+        is WatchRoute.Browser -> WatchBrowserScreen(
+            state = effectiveState,
+            viewerState = screenViewer,
+            focusThreadId = route.threadId,
+            onRefreshScreens = onRefreshScreens,
+            onOpenScreen = onOpenScreen,
+            onCloseScreen = onCloseScreen,
+            isScreenAccessCurrent = isScreenAccessCurrent,
+            onOpenThread = { tid ->
+                onCloseScreen()
+                onSelectThread(tid)
+                stack = listOf(WatchRoute.Home, WatchRoute.Thread(tid))
+            },
+            onBack = {
+                onCloseScreen()
+                pop()
+            },
+        )
+
         WatchRoute.NewThread -> WatchNewThreadScreen(
-            state = state,
+            state = effectiveState,
             onBack = ::pop,
             onStartThread = { projectId, prompt ->
-                val model = state.selectedModel ?: state.models.firstOrNull()
+                val model = effectiveState.selectedModel ?: effectiveState.models.firstOrNull()
                 if (model != null) {
                     val draft = ThreadDraft(
                         projectId = projectId,
                         model = model,
-                        runtimeMode = state.selectedRuntimeMode ?: state.defaultRuntimeMode ?: RuntimeMode.ApprovalRequired,
-                        envMode = state.defaultThreadEnvMode ?: ThreadEnvMode.Local,
+                        runtimeMode = effectiveState.selectedRuntimeMode ?: effectiveState.defaultRuntimeMode ?: RuntimeMode.ApprovalRequired,
+                        envMode = effectiveState.defaultThreadEnvMode ?: ThreadEnvMode.Local,
                     )
                     onStartDraft(draft)
                     onSend(prompt)
@@ -227,7 +277,7 @@ fun WatchApp(
         )
 
         WatchRoute.Machines -> WatchMachinesScreen(
-            state = state,
+            state = effectiveState,
             savedEnvironments = savedEnvironments,
             onBack = ::pop,
             onConnect = onConnect,
@@ -238,7 +288,7 @@ fun WatchApp(
         )
 
         WatchRoute.Ssh -> WatchSshConnectScreen(
-            busy = state.busy,
+            busy = effectiveState.busy,
             initial = sshLogin,
             attempt = connectionAttempt.takeIf { it.kind == ConnectionKind.Ssh } ?: ConnectionAttempt(),
             onBack = { submittedSsh = false; onCancelSsh(); pop() },

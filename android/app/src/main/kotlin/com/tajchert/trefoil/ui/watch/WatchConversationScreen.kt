@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.*
 import com.tajchert.trefoil.ui.adaptive.LocalCompactHeight
+import com.tajchert.trefoil.ui.platform.rememberPlatformMultiFilePicker
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 
@@ -560,22 +561,30 @@ internal fun WatchCompactChatHeader(
 }
 
 /**
- * Dedicated full-screen watch reply screen (spacious input + vertical quick phrases).
+ * Dedicated full-screen watch reply screen (spacious input + file/image attachments + vertical quick phrases).
  */
 @Composable
 internal fun WatchReplyScreen(
     state: ClientState,
     threadId: String,
+    composerAttachments: ComposerAttachmentUi = ComposerAttachmentUi(),
+    submitMessage: (ComposerSubmission, FollowUpMode?) -> Unit = { _, _ -> },
     onBack: () -> Unit,
     onSend: (String) -> Unit,
 ) {
     val c = Tf.colors
-    val env = LocalWatchEnv.current
     val listState = rememberLazyListState()
     val templates = LocalPromptTemplates.current.templates
     val thread = remember(state.threads, threadId) { state.threads.firstOrNull { it.id == threadId } }
     var text by rememberSaveable(threadId) { mutableStateOf("") }
     val canSend = state.connection == ConnectionStatus.Connected && state.canWrite
+    val attachmentKey = remember(state.environment?.id, threadId) {
+        state.environment?.id?.let { "$it:$threadId" } ?: threadId
+    }
+    val pendingAttachments = composerAttachments.pendingForKey(attachmentKey)
+    val pickFiles = rememberPlatformMultiFilePicker { uris ->
+        if (uris.isNotEmpty()) composerAttachments.onAddUris(attachmentKey, uris)
+    }
 
     WatchPageScaffold(
         title = tr("Reply", "回复"),
@@ -585,65 +594,154 @@ internal fun WatchReplyScreen(
         itemSpacing = 8.dp,
     ) {
         item(key = "reply-input") {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = c.s1,
+                border = BorderStroke(1.dp, c.line),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+            ) {
+                Box(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), contentAlignment = Alignment.CenterStart) {
+                    if (text.isEmpty()) {
+                        Text(tr("Type message…", "输入回复内容…"), style = TrefoilType.meta.copy(fontSize = 13.sp), color = c.muted)
+                    }
+                    BasicTextField(
+                        value = text,
+                        onValueChange = { text = it },
+                        enabled = canSend && !composerAttachments.uploading,
+                        maxLines = 4,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, color = c.text),
+                        cursorBrush = SolidColor(c.accent),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+        item(key = "reply-attach") {
+            WatchActionPill(
+                label = if (pendingAttachments.isEmpty()) tr("Add attachment", "添加附件 / 图片") else tr("Add more (${pendingAttachments.size})", "继续添加附件（已选 ${pendingAttachments.size}）"),
+                icon = TfIcons.Attach,
+                enabled = canSend && !composerAttachments.uploading,
+                onClick = pickFiles,
+            )
+        }
+        if (composerAttachments.uploading) {
+            val progress = composerAttachments.uploadProgress
+            item(key = "reply-upload-progress") {
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(14.dp),
                     color = c.s1,
-                    border = BorderStroke(1.dp, c.line),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                    border = BorderStroke(1.dp, c.blue.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Box(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), contentAlignment = Alignment.CenterStart) {
-                        if (text.isEmpty()) {
-                            Text(tr("Type message…", "输入回复内容…"), style = TrefoilType.meta.copy(fontSize = 13.sp), color = c.muted)
-                        }
-                        BasicTextField(
-                            value = text,
-                            onValueChange = { text = it },
-                            enabled = canSend,
-                            maxLines = 4,
-                            textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, color = c.text),
-                            cursorBrush = SolidColor(c.accent),
-                            modifier = Modifier.fillMaxWidth(),
+                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Text(
+                            text = if (progress != null) tr("Uploading ${progress.fileName} (${progress.percent}%)", "正在上传 ${progress.fileName}（${progress.percent}%）") else tr("Uploading attachments…", "正在上传附件…"),
+                            style = TrefoilType.meta.copy(fontSize = 11.sp),
+                            color = c.blue,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        LinearProgressIndicator(
+                            progress = { progress?.fraction ?: 0f },
+                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                            color = c.blue,
+                            trackColor = c.s2,
                         )
                     }
                 }
             }
-            item(key = "reply-send") {
+        }
+        composerAttachments.error?.takeIf { it.isNotBlank() }?.let { err ->
+            item(key = "reply-attach-err") {
+                Text(err, style = TrefoilType.meta.copy(fontSize = 11.sp), color = c.red)
+            }
+        }
+        if (pendingAttachments.isNotEmpty()) {
+            items(pendingAttachments, key = { "watch-att:${it.localId}" }) { att ->
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = c.s1,
+                    border = BorderStroke(1.dp, c.line),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(TfIcons.Attach, null, Modifier.size(13.dp), tint = c.accent)
+                        Text(
+                            text = att.spec.name,
+                            style = TrefoilType.meta.copy(fontSize = 11.sp),
+                            color = c.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Box(
+                            Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(c.s2)
+                                .clickable(enabled = !composerAttachments.uploading) {
+                                    composerAttachments.onRemove(attachmentKey, att.localId)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(TfIcons.Close, tr("Remove", "移除"), Modifier.size(12.dp), tint = c.muted)
+                        }
+                    }
+                }
+            }
+        }
+        item(key = "reply-send") {
+            val hasPayload = text.isNotBlank() || pendingAttachments.isNotEmpty()
+            WatchActionPill(
+                label = if (pendingAttachments.isNotEmpty()) tr("Send with ${pendingAttachments.size} file(s)", "发送（含 ${pendingAttachments.size} 个附件）") else tr("Send", "发送"),
+                icon = TfIcons.Send,
+                containerColor = c.accent,
+                contentColor = c.onAccent,
+                enabled = canSend && !composerAttachments.uploading && hasPayload,
+                onClick = {
+                    val trimmed = text.trim()
+                    if (pendingAttachments.isNotEmpty()) {
+                        val submission = newSubmission(
+                            state = state.copy(selectedThreadId = threadId),
+                            text = trimmed,
+                            attachments = pendingAttachments,
+                            attachmentKey = attachmentKey,
+                        )
+                        submitMessage(submission, null)
+                        text = ""
+                        onBack()
+                    } else if (trimmed.isNotEmpty()) {
+                        onSend(trimmed)
+                        text = ""
+                        onBack()
+                    }
+                },
+            )
+        }
+        if (templates.isNotEmpty()) {
+            item(key = "reply-quick-header") {
+                WatchSectionTitle(tr("Quick phrases", "快捷短语"))
+            }
+            items(templates, key = { it.id }) { tpl ->
                 WatchActionPill(
-                    label = tr("Send", "发送"),
-                    icon = TfIcons.Send,
-                    containerColor = c.accent,
-                    contentColor = c.onAccent,
-                    enabled = canSend && text.isNotBlank(),
+                    label = tpl.title,
+                    subtitle = if (tpl.sendImmediately) tr("Send now · ${tpl.body}", "直发 · ${tpl.body}") else tpl.body,
+                    icon = if (tpl.sendImmediately) TfIcons.Bolt else TfIcons.Insert,
+                    enabled = canSend && !composerAttachments.uploading,
                     onClick = {
-                        val trimmed = text.trim()
-                        if (trimmed.isNotEmpty()) {
-                            onSend(trimmed)
-                            text = ""
+                        if (tpl.sendImmediately) {
+                            onSend(tpl.body)
                             onBack()
+                        } else {
+                            text = if (text.isBlank()) tpl.body else "$text\n${tpl.body}"
                         }
                     },
                 )
             }
-            if (templates.isNotEmpty()) {
-                item(key = "reply-quick-header") {
-                    WatchSectionTitle(tr("Quick phrases", "快捷短语"))
-                }
-                items(templates, key = { it.id }) { tpl ->
-                    WatchActionPill(
-                        label = tpl.title,
-                        subtitle = if (tpl.sendImmediately) tr("Send now · ${tpl.body}", "直发 · ${tpl.body}") else tpl.body,
-                        icon = if (tpl.sendImmediately) TfIcons.Bolt else TfIcons.Insert,
-                        enabled = canSend,
-                        onClick = {
-                            if (tpl.sendImmediately) {
-                                onSend(tpl.body)
-                                onBack()
-                            } else {
-                                text = if (text.isBlank()) tpl.body else "$text\n${tpl.body}"
-                            }
-                        },
-                    )
-                }
-            }
+        }
     }
 }
