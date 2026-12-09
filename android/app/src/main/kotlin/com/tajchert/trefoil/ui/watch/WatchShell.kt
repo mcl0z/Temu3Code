@@ -65,6 +65,12 @@ val LocalWatchRotaryDelta = compositionLocalOf<((Float) -> Unit)?> { null }
 /** Optional observer invoked when rotary crown scrolls forward while already at the bottom edge. */
 val LocalWatchRotaryBottomEdge = compositionLocalOf<(() -> Unit)?> { null }
 
+/** Incremented on route pop or overlay dismissal so the active watch scrollable reliably reclaims rotary focus. */
+val LocalWatchRotaryFocusEpoch = compositionLocalOf { 0 }
+
+/** True while a full-screen watch overlay covers the underlying scrollable, pausing its rotary focus claims. */
+val LocalWatchRotaryPaused = compositionLocalOf { false }
+
 /** Resolves the provider driver string for rendering [com.tajchert.trefoil.ui.ProviderMark] on models. */
 internal fun resolveDriverForModel(model: ModelOption?, providers: List<ProviderInstance>): String {
     if (model == null) return ""

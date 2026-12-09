@@ -74,6 +74,10 @@ fun WatchApp(
 ) {
     var stack by remember { mutableStateOf<List<WatchRoute>>(listOf(WatchRoute.Home)) }
     val current = stack.lastOrNull() ?: WatchRoute.Home
+    var rotaryFocusEpoch by remember { mutableIntStateOf(0) }
+    LaunchedEffect(current, sshHostKey == null, sshLogin == null, screenViewer.target == null) {
+        rotaryFocusEpoch++
+    }
 
     // Disk + memory snapshot cache for instant cold-start home list & seamless conversation switching
     val cacheStorage = LocalWatchCacheStorage.current
@@ -181,6 +185,7 @@ fun WatchApp(
         threadListRows(effectiveState.threads, effectiveState.environment?.id).count { it.id != currentId && threadNeedsYou(it) }
     }
 
+    CompositionLocalProvider(LocalWatchRotaryFocusEpoch provides rotaryFocusEpoch) {
     when (val route = current) {
         WatchRoute.Home -> WatchThreadListScreen(
             state = effectiveState,
@@ -338,5 +343,6 @@ fun WatchApp(
         )
 
         is WatchRoute.Request -> pop()
+    }
     }
 }

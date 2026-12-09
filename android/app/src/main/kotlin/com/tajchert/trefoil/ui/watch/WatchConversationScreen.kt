@@ -43,6 +43,7 @@ import com.tajchert.trefoil.ui.*
 import com.tajchert.trefoil.ui.adaptive.LocalCompactHeight
 import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import com.tajchert.trefoil.ui.platform.rememberPlatformMultiFilePicker
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 
@@ -50,7 +51,10 @@ import kotlinx.coroutines.flow.emptyFlow
 internal data class WatchLiveStatusOverlay(
     val workStartedAt: Long? = null,
     val todoList: TodoListItem? = null,
-    val liveSubagentCount: Int = 0,
+    val subagentRoster: SubagentRoster? = null,
+    val providers: List<ProviderInstance> = emptyList(),
+    val models: List<ModelOption> = emptyList(),
+    val onOpenSubagentThread: ((String) -> Unit)? = null,
     val queuedMessages: List<QueuedMessage> = emptyList(),
     val queueHeld: Boolean = false,
     val queueBusy: Boolean = false,
@@ -181,6 +185,7 @@ internal fun ConversationChromeScaffold(
     val c = Tf.colors
     val density = LocalDensity.current
     var bottomEdgeRevealed by remember(watchChrome) { mutableStateOf(false) }
+    var overlayOpen by remember(watchChrome) { mutableStateOf(false) }
 
     val scrollConnection = remember(density, watchChrome) {
         WatchChromeScrollConnection(
@@ -224,6 +229,7 @@ internal fun ConversationChromeScaffold(
             CompositionLocalProvider(
                 LocalWatchRotaryDelta provides { dy -> scrollConnection.onRotaryDelta(dy) },
                 LocalWatchRotaryBottomEdge provides { bottomEdgeRevealed = true },
+                LocalWatchRotaryPaused provides overlayOpen,
             ) {
                 timeline(Modifier.fillMaxSize().nestedScroll(scrollConnection))
             }
@@ -267,13 +273,14 @@ internal fun ConversationChromeScaffold(
                 )
             }
 
-            // Isolated leaf host reading LocalWatchLiveStatus so live timer/todo/queue updates never recompose timeline.
+            // Isolated leaf host reading LocalWatchLiveStatus so live timer/todo/queue/subagent updates never recompose timeline.
             WatchBottomBarHost(
                 watchChrome = watchChrome,
                 isWorking = effectiveKind == WatchChatStatusKind.Working,
                 bottomEdgeRevealed = bottomEdgeRevealed,
                 forceShowBottomDock = forceShowBottomDock,
                 onConsumeBottomEdge = { bottomEdgeRevealed = false },
+                onOverlayOpenChange = { overlayOpen = it },
             )
         }
     }
@@ -286,12 +293,14 @@ private fun BoxScope.WatchBottomBarHost(
     bottomEdgeRevealed: Boolean,
     forceShowBottomDock: Boolean,
     onConsumeBottomEdge: () -> Unit,
+    onOverlayOpenChange: (Boolean) -> Unit = {},
 ) {
     val c = Tf.colors
     val env = LocalWatchEnv.current
     val liveStatus = LocalWatchLiveStatus.current
     var todoSheetOpen by remember(watchChrome) { mutableStateOf(false) }
     var queueSheetOpen by remember(watchChrome) { mutableStateOf(false) }
+    var subagentsSheetOpen by remember(watchChrome) { mutableStateOf(false) }
 
     val bottomGradient = remember(c.bg) {
         Brush.verticalGradient(
@@ -303,9 +312,28 @@ private fun BoxScope.WatchBottomBarHost(
         (isWorking || watchChrome.canWrite)
     val activeWorkStart = if (isWorking) liveStatus.workStartedAt else null
     val todoList = liveStatus.todoList
+    val hasTodo = todoList != null && todoList.steps.isNotEmpty()
     val queuedMessages = liveStatus.queuedMessages
     val hasQueued = queuedMessages.isNotEmpty() || liveStatus.queueHeld
-    val showLivePills = activeWorkStart != null || (todoList != null && todoList.steps.isNotEmpty()) || hasQueued
+    val subagentRoster = liveStatus.subagentRoster
+    val subagentBadge = remember(subagentRoster) { subagentPill(subagentRoster) }
+    val showSubagentPill = subagentRoster != null && subagentBadge != null
+    val showLivePills = activeWorkStart != null || hasTodo || hasQueued || showSubagentPill
+
+    val pillCount = (if (activeWorkStart != null) 1 else 0) +
+        (if (hasQueued) 1 else 0) +
+        (if (hasTodo) 1 else 0) +
+        (if (showSubagentPill) 1 else 0) +
+        (if (showBottomAction && isWorking) 1 else 0) +
+        (if (showBottomAction && watchChrome.canWrite) 1 else 0)
+    val crowded = pillCount >= 3
+
+    val anyOverlayOpen = (todoSheetOpen && todoList != null) ||
+        queueSheetOpen ||
+        (subagentsSheetOpen && subagentRoster != null)
+    LaunchedEffect(anyOverlayOpen) {
+        onOverlayOpenChange(anyOverlayOpen)
+    }
 
     if (showLivePills || showBottomAction) {
         Box(
@@ -315,8 +343,8 @@ private fun BoxScope.WatchBottomBarHost(
                 .background(bottomGradient)
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
                 .padding(
-                    start = if (env.isRound) 18.dp else 8.dp,
-                    end = if (env.isRound) 18.dp else 8.dp,
+                    start = if (env.isRound) 16.dp else 8.dp,
+                    end = if (env.isRound) 16.dp else 8.dp,
                     top = 8.dp,
                     bottom = if (env.isRound) 10.dp else 6.dp,
                 ),
@@ -327,18 +355,20 @@ private fun BoxScope.WatchBottomBarHost(
                     .animateContentSize()
                     .horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (crowded) 4.dp else 5.dp),
             ) {
                 if (showLivePills) {
                     WatchBottomLiveProgressPills(
                         workStartedAt = activeWorkStart,
                         todoList = todoList,
-                        liveSubagentCount = liveStatus.liveSubagentCount,
+                        subagentRoster = subagentRoster,
+                        subagentBadge = subagentBadge,
                         queuedCount = queuedMessages.size,
                         queueHeld = liveStatus.queueHeld,
-                        compact = showBottomAction,
+                        crowded = crowded,
                         onOpenTodo = { if (todoList != null) todoSheetOpen = true },
                         onOpenQueue = { queueSheetOpen = true },
+                        onOpenSubagents = { if (subagentRoster != null) subagentsSheetOpen = true },
                     )
                 }
                 AnimatedVisibility(
@@ -350,6 +380,7 @@ private fun BoxScope.WatchBottomBarHost(
                         isWorking = isWorking,
                         canWrite = watchChrome.canWrite,
                         stopPending = watchChrome.stopPending,
+                        iconOnlyReply = crowded,
                         onStop = {
                             onConsumeBottomEdge()
                             watchChrome.onStop()
@@ -372,6 +403,23 @@ private fun BoxScope.WatchBottomBarHost(
         WatchTodoChecklistOverlay(
             todoList = todoList,
             onClose = { todoSheetOpen = false },
+        )
+    }
+
+    // Watch-friendly full-screen Subagents status overlay when tapping the subagent pill
+    PlatformBackHandler(enabled = subagentsSheetOpen) { subagentsSheetOpen = false }
+    if (subagentsSheetOpen && subagentRoster != null) {
+        WatchSubagentsOverlay(
+            roster = subagentRoster,
+            providers = liveStatus.providers,
+            models = liveStatus.models,
+            onOpenSubagentThread = liveStatus.onOpenSubagentThread?.let { openThread ->
+                { childId ->
+                    subagentsSheetOpen = false
+                    openThread(childId)
+                }
+            },
+            onClose = { subagentsSheetOpen = false },
         )
     }
 
@@ -398,19 +446,85 @@ private fun BoxScope.WatchBottomBarHost(
 }
 
 /**
+ * Watch-specific live timer pill: shows full `1m 24s` when spacious, and collapses to the largest
+ * unit only (`45s` / `1m` / `2h`) when bottom pills are crowded so circular edges never clip text.
+ */
+@Composable
+private fun WatchWorkTimerPill(
+    startedAt: Long,
+    maxUnitOnly: Boolean,
+) {
+    val c = Tf.colors
+    var elapsedSec by remember(startedAt) {
+        mutableStateOf(((System.currentTimeMillis() - startedAt).coerceAtLeast(0L) / 1_000L).toInt())
+    }
+    LaunchedEffect(startedAt, maxUnitOnly) {
+        while (true) {
+            val sec = ((System.currentTimeMillis() - startedAt).coerceAtLeast(0L) / 1_000L).toInt()
+            elapsedSec = sec
+            delay(if (maxUnitOnly && sec >= 60) 5_000L else 1_000L)
+        }
+    }
+    val text = remember(elapsedSec, maxUnitOnly) {
+        val h = elapsedSec / 3600
+        val m = (elapsedSec % 3600) / 60
+        val s = elapsedSec % 60
+        if (maxUnitOnly) {
+            when {
+                h > 0 -> "${h}h"
+                m > 0 -> "${m}m"
+                else -> "${s}s"
+            }
+        } else {
+            when {
+                h > 0 -> "${h}h ${m}m"
+                m > 0 -> "${m}m ${s}s"
+                else -> "${s}s"
+            }
+        }
+    }
+    Surface(
+        shape = CircleShape,
+        color = c.s2,
+        border = BorderStroke(1.dp, c.line),
+        shadowElevation = 1.dp,
+    ) {
+        Row(
+            Modifier.height(24.dp).padding(horizontal = if (maxUnitOnly) 6.dp else 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(if (maxUnitOnly) 4.dp else 5.dp),
+        ) {
+            Box(Modifier.size(6.dp).background(c.accent, CircleShape))
+            Text(
+                text = text,
+                style = TrefoilType.meta.copy(
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFeatureSettings = "tnum",
+                ),
+                color = c.text.copy(alpha = 0.9f),
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+/**
  * Curved-bottom-friendly live progress pills mirroring phone's composer border pills:
- * `● 3m 58s` (live ticking work timer) + `☰ 1/5` (clickable Todo progress pill).
+ * `● 1m` (live ticking work timer), queued pill, `☰ 1/5` (clickable Todo), and clickable Subagents pill.
  */
 @Composable
 private fun WatchBottomLiveProgressPills(
     workStartedAt: Long?,
     todoList: TodoListItem?,
-    liveSubagentCount: Int,
+    subagentRoster: SubagentRoster?,
+    subagentBadge: SubagentPill?,
     queuedCount: Int = 0,
     queueHeld: Boolean = false,
-    compact: Boolean = false,
+    crowded: Boolean = false,
     onOpenTodo: () -> Unit,
     onOpenQueue: () -> Unit = {},
+    onOpenSubagents: () -> Unit = {},
 ) {
     val c = Tf.colors
     val pillH = 24.dp
@@ -419,7 +533,7 @@ private fun WatchBottomLiveProgressPills(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         if (workStartedAt != null) {
-            ComposerWorkTimerPill(startedAt = workStartedAt)
+            WatchWorkTimerPill(startedAt = workStartedAt, maxUnitOnly = crowded)
         }
         if (queuedCount > 0 || queueHeld) {
             val badgeColor = if (queueHeld) c.amber else c.accent
@@ -432,7 +546,7 @@ private fun WatchBottomLiveProgressPills(
                 shadowElevation = 1.dp,
             ) {
                 Row(
-                    Modifier.height(pillH).padding(horizontal = if (compact) 6.dp else 8.dp),
+                    Modifier.height(pillH).padding(horizontal = if (crowded) 6.dp else 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
@@ -444,9 +558,8 @@ private fun WatchBottomLiveProgressPills(
                     )
                     Text(
                         text = when {
-                            queueHeld && compact -> tr("P$queuedCount", "停$queuedCount")
+                            crowded -> queuedCount.toString()
                             queueHeld -> tr("Paused $queuedCount", "暂停 $queuedCount")
-                            compact -> tr("Q$queuedCount", "待$queuedCount")
                             else -> tr("Queued $queuedCount", "待发 $queuedCount")
                         },
                         style = TrefoilType.meta.copy(
@@ -473,7 +586,7 @@ private fun WatchBottomLiveProgressPills(
                 shadowElevation = 1.dp,
             ) {
                 Row(
-                    Modifier.height(pillH).padding(horizontal = if (compact) 6.dp else 8.dp),
+                    Modifier.height(pillH).padding(horizontal = if (crowded) 6.dp else 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
@@ -496,24 +609,198 @@ private fun WatchBottomLiveProgressPills(
                 }
             }
         }
-        if (liveSubagentCount > 0 && !compact) {
+        if (subagentRoster != null && subagentBadge != null) {
+            val liveCount = subagentRoster.liveCount
+            val totalCount = subagentRoster.subagents.size
+            val isLive = liveCount > 0
+            val anyFailed = subagentRoster.subagents.any { it.status == "failed" }
+            val tint = when {
+                isLive -> c.blue
+                anyFailed -> c.red
+                else -> c.accent
+            }
+            val labelText = when {
+                isLive && crowded -> if (totalCount == 1) "$liveCount" else "$liveCount/$totalCount"
+                isLive -> subagentBadge.label
+                crowded -> totalCount.toString()
+                else -> localizedSubagentPillLabel(subagentBadge.label)
+            }
             Surface(
+                onClick = onOpenSubagents,
                 shape = CircleShape,
-                color = c.s2,
-                border = BorderStroke(1.dp, c.blue.copy(alpha = 0.55f)),
+                color = if (isLive) c.blue.copy(alpha = 0.14f) else c.s2,
+                contentColor = tint,
+                border = BorderStroke(1.dp, tint.copy(alpha = if (isLive) 0.65f else 0.45f)),
+                shadowElevation = 1.dp,
             ) {
                 Row(
-                    Modifier.height(pillH).padding(horizontal = 6.dp),
+                    Modifier.height(pillH).padding(horizontal = if (crowded) 6.dp else 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    Box(Modifier.size(5.dp).background(c.blue, CircleShape))
+                    if (isLive) {
+                        WorkingSpinner(size = 9.dp)
+                    } else {
+                        Icon(
+                            imageVector = TfIcons.Agents,
+                            contentDescription = tr("Subagents", "子代理"),
+                            modifier = Modifier.size(11.dp),
+                            tint = tint,
+                        )
+                    }
                     Text(
-                        text = liveSubagentCount.toString(),
-                        style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
-                        color = c.blue,
+                        text = labelText,
+                        style = TrefoilType.meta.copy(
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = tint,
                         maxLines = 1,
                     )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Watch-friendly full-screen Subagents live status panel shown when tapping the bottom subagent pill.
+ */
+@Composable
+private fun WatchSubagentsOverlay(
+    roster: SubagentRoster,
+    providers: List<ProviderInstance>,
+    models: List<ModelOption>,
+    onOpenSubagentThread: ((String) -> Unit)?,
+    onClose: () -> Unit,
+) {
+    val c = Tf.colors
+    val listState = rememberLazyListState()
+    val hasLive = roster.liveCount > 0
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(hasLive) {
+        if (!hasLive) return@LaunchedEffect
+        while (true) {
+            nowMs = System.currentTimeMillis()
+            delay(1_000L)
+        }
+    }
+    val anyFailed = roster.subagents.any { it.status == "failed" }
+    val subtitle = if (hasLive) {
+        tr("${roster.liveCount}/${roster.subagents.size} running", "${roster.liveCount}/${roster.subagents.size} 运行中")
+    } else {
+        subagentPill(roster)?.let { localizedSubagentPillLabel(it.label) }
+            ?: tr("${roster.subagents.size} agents", "共 ${roster.subagents.size} 个")
+    }
+    WatchPageScaffold(
+        title = tr("Subagents", "子代理"),
+        subtitle = subtitle,
+        statusDotColor = when {
+            hasLive -> c.blue
+            anyFailed -> c.red
+            else -> c.accent
+        },
+        onBack = onClose,
+        listState = listState,
+        itemSpacing = 6.dp,
+    ) {
+        items(roster.subagents, key = { it.id }, contentType = { "subagent-card" }) { subagent ->
+            val tone = subagentTone(subagent.status)
+            val accent = when (tone) {
+                SubagentTone.Working -> c.blue
+                SubagentTone.Completed -> c.accent
+                SubagentTone.Failed -> c.red
+                SubagentTone.Stopped -> c.muted
+            }
+            val title = remember(subagent.id, subagent.title, subagent.prompt) { subagentRowTitle(subagent) }
+            val statusLabel = subagentStatusLabel(subagent.status)
+            val elapsedText = subagentElapsedMs(subagent, nowMs)?.let(::formatSubagentDuration)
+            val workflowText = remember(subagent.workflow) { subagentWorkflowSummary(subagent) }
+            val modelLine = remember(subagent.providerInstanceId, subagent.selectionInstanceId, subagent.model, subagent.selectionModel, subagent.selectionOptions, providers, models) {
+                subagentModelLine(subagent, providers, models)
+            }
+            val detail = remember(subagent.status, subagent.progress, subagent.result) { subagentDetail(subagent) }
+            val openThreadId = remember(subagent.childThreadId) { subagentOpenThreadId(subagent) }
+            val canOpen = openThreadId != null && onOpenSubagentThread != null
+
+            Surface(
+                onClick = { if (openThreadId != null) onOpenSubagentThread?.invoke(openThreadId) },
+                enabled = canOpen,
+                shape = RoundedCornerShape(16.dp),
+                color = c.s1,
+                border = BorderStroke(
+                    1.dp,
+                    when (tone) {
+                        SubagentTone.Working -> c.blue.copy(alpha = 0.65f)
+                        SubagentTone.Completed -> c.accent.copy(alpha = 0.42f)
+                        SubagentTone.Failed -> c.red.copy(alpha = 0.55f)
+                        SubagentTone.Stopped -> c.line
+                    },
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        when (tone) {
+                            SubagentTone.Working -> WorkingSpinner(size = 11.dp)
+                            SubagentTone.Completed -> Icon(TfIcons.Check, null, Modifier.size(12.dp), tint = c.accent)
+                            SubagentTone.Failed -> Icon(TfIcons.Close, null, Modifier.size(12.dp), tint = c.red)
+                            SubagentTone.Stopped -> Box(Modifier.size(7.dp).background(c.muted.copy(alpha = 0.6f), CircleShape))
+                        }
+                        Text(
+                            text = title,
+                            style = TrefoilType.meta.copy(
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = c.text,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (canOpen) {
+                            Icon(TfIcons.ChevronRight, null, Modifier.size(13.dp), tint = c.muted)
+                        }
+                    }
+                    val metaLine = listOfNotNull(statusLabel, elapsedText, workflowText).joinToString(" · ")
+                    if (metaLine.isNotEmpty()) {
+                        Text(
+                            text = metaLine,
+                            style = TrefoilType.meta.copy(
+                                fontSize = 10.sp,
+                                fontWeight = if (tone == SubagentTone.Working) FontWeight.SemiBold else FontWeight.Normal,
+                                fontFeatureSettings = "tnum",
+                            ),
+                            color = accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (!modelLine.isNullOrBlank()) {
+                        Text(
+                            text = modelLine,
+                            style = TrefoilType.meta.copy(fontSize = 10.sp),
+                            color = c.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (!detail.isNullOrBlank()) {
+                        Text(
+                            text = detail,
+                            style = TrefoilType.meta.copy(fontSize = 10.5.sp),
+                            color = c.text.copy(alpha = 0.82f),
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
@@ -645,6 +932,7 @@ private fun WatchBottomActionPill(
     isWorking: Boolean,
     canWrite: Boolean,
     stopPending: Boolean,
+    iconOnlyReply: Boolean = false,
     onStop: () -> Unit,
     onOpenReply: () -> Unit,
 ) {
@@ -697,18 +985,24 @@ private fun WatchBottomActionPill(
                 color = c.accent,
                 contentColor = c.onAccent,
             ) {
-                Row(
-                    Modifier.height(24.dp).padding(horizontal = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Icon(TfIcons.Edit, tr("Reply", "回复"), Modifier.size(10.dp), tint = c.onAccent)
-                    Text(
-                        text = tr("Reply", "回复"),
-                        style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
-                        color = c.onAccent,
-                        maxLines = 1,
-                    )
+                if (iconOnlyReply) {
+                    Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+                        Icon(TfIcons.Edit, tr("Reply", "回复"), Modifier.size(11.dp), tint = c.onAccent)
+                    }
+                } else {
+                    Row(
+                        Modifier.height(24.dp).padding(horizontal = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(TfIcons.Edit, tr("Reply", "回复"), Modifier.size(10.dp), tint = c.onAccent)
+                        Text(
+                            text = tr("Reply", "回复"),
+                            style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                            color = c.onAccent,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
@@ -1055,9 +1349,9 @@ internal fun WatchConversationScreen(
         val activeRunStart = state.runs.firstOrNull { it.id == state.activeRunId }?.startedAt?.let(::validThreadInstant)
         activeRunStart ?: thread?.let { threadWorkStartedAt(it)?.let(::validThreadInstant) }
     }
-    val liveSubagentCount = remember(state.subagents, state.threads, state.runs) {
+    val subagentRoster = remember(state.subagents, state.threads, state.runs) {
         val eff = effectiveSubagents(state.subagents, state.threads)
-        subagentRoster(state.runs, eff)?.liveCount ?: 0
+        subagentRoster(state.runs, eff)
     }
     val isArchived = thread != null && (thread.archived || thread.archivedAt != null)
     val activeDraft = draft?.takeIf { it.threadId == threadId }
@@ -1068,7 +1362,10 @@ internal fun WatchConversationScreen(
     val liveStatus = remember(
         workStartedAt,
         dockedTodoList,
-        liveSubagentCount,
+        subagentRoster,
+        state.providers,
+        state.models,
+        onOpenThread,
         state.queuedMessages,
         state.queueHeld,
         queueBusy,
@@ -1081,7 +1378,10 @@ internal fun WatchConversationScreen(
         WatchLiveStatusOverlay(
             workStartedAt = workStartedAt,
             todoList = dockedTodoList,
-            liveSubagentCount = liveSubagentCount,
+            subagentRoster = subagentRoster,
+            providers = state.providers,
+            models = state.models,
+            onOpenSubagentThread = onOpenThread,
             queuedMessages = state.queuedMessages,
             queueHeld = state.queueHeld,
             queueBusy = queueBusy,
