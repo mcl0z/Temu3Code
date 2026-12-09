@@ -570,24 +570,29 @@ private fun WatchThreadCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                if (!providerDriver.isNullOrBlank()) {
-                    ProviderMark(providerDriver, null, Modifier.size(11.dp))
+                Row(
+                    Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    if (!providerDriver.isNullOrBlank()) {
+                        ProviderMark(providerDriver, null, Modifier.size(11.dp))
+                    }
+                    val metaLabel = projectTitle?.takeIf { it.isNotBlank() } ?: thread.model?.takeIf { it.isNotBlank() }
+                    if (!metaLabel.isNullOrBlank()) {
+                        Text(
+                            text = metaLabel,
+                            style = metaStyle,
+                            color = c.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                    if (browserCount > 0) {
+                        Icon(TfIcons.Screens, null, Modifier.size(11.dp), tint = c.blue)
+                    }
                 }
-                val metaLabel = projectTitle?.takeIf { it.isNotBlank() } ?: thread.model?.takeIf { it.isNotBlank() }
-                if (!metaLabel.isNullOrBlank()) {
-                    Text(
-                        text = metaLabel,
-                        style = metaStyle,
-                        color = c.muted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                }
-                if (browserCount > 0) {
-                    Icon(TfIcons.Screens, null, Modifier.size(11.dp), tint = c.blue)
-                }
-                Spacer(Modifier.weight(1f))
                 if (isArchived) {
                     Text(
                         text = tr("Archived", "已归档"),

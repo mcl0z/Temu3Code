@@ -498,9 +498,14 @@ internal fun ShelfLabel(title: String, count: Int, open: Boolean, dot: Color?, u
     val expandedState = if (open) tr("Expanded", "已展开") else tr("Collapsed", "已折叠")
     Row(Modifier.fillMaxWidth().focusRing().handPointer().clickable(onClick = toggle).semantics { contentDescription = shelfDescription; stateDescription = expandedState; heading() }
         .padding(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionLabel(displayTitle, Modifier.weight(1f, fill = false), dot = dot)
-        if (unreadCount > 0) ShelfUnreadBadge(unreadCount)
-        Spacer(Modifier.weight(1f))
+        Row(
+            Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            SectionLabel(displayTitle, Modifier.weight(1f, fill = false), dot = dot)
+            if (unreadCount > 0) ShelfUnreadBadge(unreadCount)
+        }
         if (!open) {
             Text(count.toString(), style = TrefoilType.section, color = c.muted)
             Icon(TfIcons.ChevronRight, null, Modifier.padding(start = 4.dp).size(16.dp), tint = c.muted)
