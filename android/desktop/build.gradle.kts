@@ -84,7 +84,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Exe, TargetFormat.Deb)
             packageName = "Temu3Code"
-            packageVersion = "1.5.4"
+            packageVersion = "1.5.5"
             description = "Temu3Code Desktop Client for T3 Code"
             vendor = "Temu3Code"
             modules("java.desktop", "java.instrument", "java.logging", "java.naming", "java.net.http", "java.prefs", "java.sql", "java.xml", "jdk.crypto.ec", "jdk.unsupported")

@@ -13,6 +13,7 @@ import android.content.Intent
 import android.view.KeyboardShortcutGroup
 import android.view.Menu
 import com.tajchert.trefoil.ui.shell.keyboardShortcutGroups
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -440,7 +441,7 @@ class MainActivity : ComponentActivity() {
                     onRunStorageCleanup = model::runStorageCleanup,
                     providerActionBusy = providerActionBusy,
                     settingsNotice = settingsNotice,
-                    appVersionLabel = "v0.33.4",
+                    appVersionLabel = "v0.33.5",
                 )
             }
             val watchHardware = remember { com.tajchert.trefoil.watch.isWatchHardware(this@MainActivity) }
@@ -475,9 +476,17 @@ class MainActivity : ComponentActivity() {
                     com.tajchert.trefoil.ui.LocalThreadReadUi provides threadReadUi,
                     com.tajchert.trefoil.ui.watch.LocalWatchEnv provides watchEnv,
                 ) { if (useWatchUi) {
+                    val watchAppearance = remember(appearance) {
+                        appearance.copy(fontScale = (appearance.fontScale * 0.84f).coerceIn(0.76f, 1.15f))
+                    }
                     com.tajchert.trefoil.ui.TrefoilTheme(
                         darkTheme = if (watchHardware) true else androidx.compose.foundation.isSystemInDarkTheme(),
-                        appearance = appearance,
+                        appearance = watchAppearance,
+                    ) {
+                    androidx.compose.material3.Surface(
+                        modifier = androidx.compose.ui.Modifier.fillMaxSize(),
+                        color = com.tajchert.trefoil.ui.Tf.colors.bg,
+                        contentColor = com.tajchert.trefoil.ui.Tf.colors.text,
                     ) {
                     com.tajchert.trefoil.ui.watch.WatchApp(
                         state = state.copy(error = notice ?: state.error, busy = working || state.busy),
@@ -527,6 +536,7 @@ class MainActivity : ComponentActivity() {
                         onResumeQueue = model::resumeQueue,
                         promptSuggestions = promptSuggestionUi,
                     )
+                    }
                     }
                 } else TrefoilApp(
                 onThreadShown = { shown -> threadVisibleOnScreen = shown; model.setThreadShown(shown) },

@@ -22,13 +22,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -39,10 +39,17 @@ import com.tajchert.trefoil.ui.adaptive.LocalCompactHeight
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 
+internal enum class WatchChatStatusKind {
+    Idle,
+    Working,
+    NeedsApproval,
+    NeedsQuestion,
+    Disconnected,
+}
+
 /**
  * Watch-specific chrome controller injected into the untouched native [Conversation] screen via
- * [LocalWatchConversationChrome]. Keeping state & overlay layout in this small file prevents
- * adding any control-flow branches or local vars inside the giant `Conversation()` composable.
+ * [LocalWatchConversationChrome]. Keeps state & overlay layout outside `Conversation()`.
  */
 @Stable
 internal class WatchConversationChrome(
@@ -50,8 +57,13 @@ internal class WatchConversationChrome(
     val onOpenModelPicker: () -> Unit,
     val onOpenThreadInfo: () -> Unit,
     val onBack: () -> Unit,
+    val onStop: () -> Unit,
 ) {
     var barsVisible by mutableStateOf(false)
+    var statusKind by mutableStateOf(WatchChatStatusKind.Idle)
+    var statusLabel by mutableStateOf("")
+    var canWrite by mutableStateOf(false)
+    var stopPending by mutableStateOf(false)
 
     fun hideBars() {
         barsVisible = false
@@ -61,9 +73,9 @@ internal class WatchConversationChrome(
 internal val LocalWatchConversationChrome = staticCompositionLocalOf<WatchConversationChrome?> { null }
 
 /**
- * Scroll gesture detector for Watch conversation chrome:
- * - Swiping top-to-bottom (finger drags down, positive totalY) reveals the header & native bottom composer.
- * - Swiping bottom-to-top (finger drags up, negative totalY) hides them back to 100% full-screen timeline.
+ * Scroll gesture detector for Watch conversation top actions:
+ * - Swiping top-to-bottom (finger drags down) reveals the compact top navigation/action bar.
+ * - Swiping bottom-to-top (finger drags up) hides it back to pure full-screen reading.
  */
 internal class WatchChromeScrollConnection(
     private val showThresholdPx: Float,
@@ -89,9 +101,11 @@ internal class WatchChromeScrollConnection(
 }
 
 /**
- * Small standalone layout frame used by `Conversation(...)` so Watch mode floats the compact
- * header and native bottom composer over the 100% full-screen timeline without adding any
- * extra branches or local mutable vars to `Conversation(...)` (keeps K2 DFA fast and lean).
+ * Standalone layout frame used by `Conversation(...)`:
+ * - Phone mode (`watchChrome == null`): 100% untouched phone Column layout.
+ * - Watch mode: solid OLED theme background (fixes white-on-white bleed), full-screen untouched
+ *   phone timeline, top curved-style status + clock pill, minimal bottom status-only pill (no bulky
+ *   bottom composer), and swipe-down quick header with Back / Reply / Details.
  */
 @Composable
 internal fun ConversationChromeScaffold(
@@ -116,69 +130,248 @@ internal fun ConversationChromeScaffold(
     }
 
     val c = Tf.colors
-    val watchEnv = LocalWatchEnv.current
     val density = LocalDensity.current
-    val focusManager = LocalFocusManager.current
-    val keyboard = LocalSoftwareKeyboardController.current
-    val dockVisible = watchChrome.barsVisible || forceShowBottomDock
-
-    LaunchedEffect(watchChrome.barsVisible) {
-        if (!watchChrome.barsVisible) {
-            focusManager.clearFocus()
-            keyboard?.hide()
-        }
-    }
+    val clock = rememberWatchClockText()
 
     val scrollConnection = remember(density, watchChrome) {
         WatchChromeScrollConnection(
-            showThresholdPx = with(density) { 16.dp.toPx() },
+            showThresholdPx = with(density) { 18.dp.toPx() },
             hideThresholdPx = with(density) { 14.dp.toPx() },
             chrome = watchChrome,
         )
     }
 
-    val dismissAfterAction: () -> Unit = {
-        watchChrome.hideBars()
-        focusManager.clearFocus()
-        keyboard?.hide()
+    val effectiveKind = when {
+        watchChrome.statusKind == WatchChatStatusKind.NeedsApproval -> WatchChatStatusKind.NeedsApproval
+        watchChrome.statusKind == WatchChatStatusKind.NeedsQuestion -> WatchChatStatusKind.NeedsQuestion
+        watchChrome.statusKind == WatchChatStatusKind.Disconnected -> WatchChatStatusKind.Disconnected
+        working || watchChrome.statusKind == WatchChatStatusKind.Working -> WatchChatStatusKind.Working
+        else -> WatchChatStatusKind.Idle
+    }
+    val statusColor = when (effectiveKind) {
+        WatchChatStatusKind.Working -> c.blue
+        WatchChatStatusKind.NeedsApproval, WatchChatStatusKind.NeedsQuestion -> c.amber
+        WatchChatStatusKind.Disconnected -> c.red
+        WatchChatStatusKind.Idle -> c.accent
+    }
+    val topStatusText = when (effectiveKind) {
+        WatchChatStatusKind.NeedsApproval -> tr("Approval", "需要审批")
+        WatchChatStatusKind.NeedsQuestion -> tr("Question", "提问")
+        WatchChatStatusKind.Working -> startingLabel?.takeIf { it.isNotBlank() } ?: tr("Working", "运行中")
+        WatchChatStatusKind.Disconnected -> tr("Offline", "未连接")
+        WatchChatStatusKind.Idle -> tr("Ready", "就绪")
     }
 
-    Box(Modifier.fillMaxSize()) {
-        timeline(Modifier.fillMaxSize().nestedScroll(scrollConnection))
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = c.bg,
+        contentColor = c.text,
+    ) {
+        Box(Modifier.fillMaxSize()) {
+            // 100% untouched native phone timeline rendering filling the full watch dial
+            timeline(Modifier.fillMaxSize().nestedScroll(scrollConnection))
 
-        AnimatedVisibility(
-            visible = watchChrome.barsVisible,
-            modifier = Modifier.align(Alignment.TopCenter),
-            enter = slideInVertically { -it } + fadeIn(),
-            exit = slideOutVertically { -it } + fadeOut(),
-        ) {
-            WatchCompactChatHeader(
-                title = title,
-                working = working,
-                startingLabel = startingLabel,
-                onBack = watchChrome.onBack,
-                onOpenThreadInfo = {
-                    watchChrome.hideBars()
-                    watchChrome.onOpenThreadInfo()
-                },
+            // Top arc-positioned status + clock bar (matches MD3 TimeText status indicator)
+            AnimatedVisibility(
+                visible = !watchChrome.barsVisible,
+                modifier = Modifier.align(Alignment.TopCenter),
+                enter = fadeIn(),
+                exit = fadeOut(),
+            ) {
+                WatchTopStatusArcBar(
+                    statusText = topStatusText,
+                    clockText = clock,
+                    dotColor = statusColor,
+                    working = effectiveKind == WatchChatStatusKind.Working,
+                    onClick = { watchChrome.barsVisible = true },
+                )
+            }
+
+            // Swipe-down (or tap top status) compact navigation/action header
+            AnimatedVisibility(
+                visible = watchChrome.barsVisible,
+                modifier = Modifier.align(Alignment.TopCenter),
+                enter = slideInVertically { -it } + fadeIn(),
+                exit = slideOutVertically { -it } + fadeOut(),
+            ) {
+                WatchCompactChatHeader(
+                    title = title,
+                    working = working,
+                    startingLabel = startingLabel,
+                    onBack = watchChrome.onBack,
+                    onOpenReply = {
+                        watchChrome.hideBars()
+                        watchChrome.onOpenReply()
+                    },
+                    onOpenThreadInfo = {
+                        watchChrome.hideBars()
+                        watchChrome.onOpenThreadInfo()
+                    },
+                )
+            }
+
+            // Bottom status-only bar (clean, ultra-compact, never crowds the round screen)
+            WatchBottomStatusBar(
+                modifier = Modifier.align(Alignment.BottomCenter),
+                statusKind = effectiveKind,
+                statusText = topStatusText,
+                dotColor = statusColor,
+                canWrite = watchChrome.canWrite,
+                stopPending = watchChrome.stopPending,
+                onStop = watchChrome.onStop,
+                onOpenReply = watchChrome.onOpenReply,
             )
         }
+    }
+}
 
-        Box(
-            Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .then(if (dockVisible) Modifier.background(c.bg.copy(alpha = 0.96f)) else Modifier)
-                .then(if (watchEnv.isRound && dockVisible) Modifier.padding(start = 6.dp, end = 6.dp, bottom = 8.dp) else Modifier),
+/**
+ * Top status + clock indicator positioned cleanly inside the upper circular chord
+ * (e.g. `● 需要审批 · 23:29`, `● 提问 · 23:30`, `● 运行中 · 23:26`).
+ */
+@Composable
+private fun WatchTopStatusArcBar(
+    statusText: String,
+    clockText: String,
+    dotColor: Color,
+    working: Boolean,
+    onClick: () -> Unit,
+) {
+    val c = Tf.colors
+    val env = LocalWatchEnv.current
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(c.bg.copy(alpha = 0.94f), c.bg.copy(alpha = 0.72f), Color.Transparent),
+                ),
+            )
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
+            .clickable(onClick = onClick)
+            .padding(top = if (env.isRound) 6.dp else 3.dp, bottom = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            bottomDock(dockVisible, dismissAfterAction)
+            if (working) {
+                WorkingSpinner(size = 10.dp)
+            } else {
+                Box(Modifier.size(6.dp).background(dotColor, CircleShape))
+            }
+            Text(
+                text = statusText,
+                style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                color = dotColor,
+                maxLines = 1,
+            )
+            Text(
+                text = "·",
+                style = TrefoilType.meta.copy(fontSize = 11.sp),
+                color = c.muted,
+            )
+            Text(
+                text = clockText,
+                style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                color = c.text.copy(alpha = 0.9f),
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+/**
+ * Minimal bottom status-only indicator for the Watch conversation screen.
+ * Keeps the circular bottom arc clean while giving one-tap Stop when running or Reply when idle.
+ */
+@Composable
+private fun WatchBottomStatusBar(
+    modifier: Modifier = Modifier,
+    statusKind: WatchChatStatusKind,
+    statusText: String,
+    dotColor: Color,
+    canWrite: Boolean,
+    stopPending: Boolean,
+    onStop: () -> Unit,
+    onOpenReply: () -> Unit,
+) {
+    val c = Tf.colors
+    val env = LocalWatchEnv.current
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(Color.Transparent, c.bg.copy(alpha = 0.80f), c.bg.copy(alpha = 0.96f)),
+                ),
+            )
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+            .padding(top = 10.dp, bottom = if (env.isRound) 8.dp else 5.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        val isWorking = statusKind == WatchChatStatusKind.Working
+        val clickable = when {
+            isWorking -> !stopPending
+            canWrite -> true
+            else -> false
+        }
+        Surface(
+            onClick = { if (isWorking) onStop() else if (canWrite) onOpenReply() },
+            enabled = clickable,
+            shape = RoundedCornerShape(14.dp),
+            color = c.s2.copy(alpha = 0.92f),
+            border = BorderStroke(
+                width = 1.dp,
+                color = when (statusKind) {
+                    WatchChatStatusKind.NeedsApproval, WatchChatStatusKind.NeedsQuestion -> c.amber.copy(alpha = 0.55f)
+                    WatchChatStatusKind.Working -> c.blue.copy(alpha = 0.50f)
+                    WatchChatStatusKind.Disconnected -> c.red.copy(alpha = 0.50f)
+                    WatchChatStatusKind.Idle -> c.line
+                },
+            ),
+        ) {
+            Row(
+                Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                if (isWorking) {
+                    if (stopPending) {
+                        CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.5.dp, color = c.red)
+                    } else {
+                        Icon(TfIcons.Stop, tr("Stop", "停止"), Modifier.size(10.dp), tint = c.red)
+                    }
+                    Text(
+                        text = if (stopPending) tr("Stopping…", "正在停止…") else tr("$statusText · Stop", "$statusText · 停止"),
+                        style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
+                        color = c.text,
+                        maxLines = 1,
+                    )
+                } else {
+                    Box(Modifier.size(6.dp).background(dotColor, CircleShape))
+                    Text(
+                        text = when (statusKind) {
+                            WatchChatStatusKind.NeedsApproval -> tr("Awaiting approval", "等待审批确认")
+                            WatchChatStatusKind.NeedsQuestion -> tr("Awaiting answer", "等待回答提问")
+                            WatchChatStatusKind.Disconnected -> tr("Disconnected", "设备未连接")
+                            WatchChatStatusKind.Idle -> if (canWrite) tr("Ready · Reply", "就绪 · 回复") else tr("Ready", "就绪")
+                            WatchChatStatusKind.Working -> statusText
+                        },
+                        style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
+                        color = if (statusKind == WatchChatStatusKind.Idle) c.muted else dotColor,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
     }
 }
 
 /**
  * Watch conversation screen: directly delegates to the full native [Conversation] composable so
- * every bit of phone timeline rendering and the native bottom composer are preserved intact.
+ * every bit of phone timeline rendering is preserved intact on top of a solid theme Surface.
  */
 @Composable
 internal fun WatchConversationScreen(
@@ -215,13 +408,31 @@ internal fun WatchConversationScreen(
     onOpenThreadInfo: () -> Unit,
     onOpenModelPicker: () -> Unit,
 ) {
-    val chrome = remember(threadId, onOpenReply, onOpenModelPicker, onOpenThreadInfo, onBack) {
+    val chrome = remember(threadId, onOpenReply, onOpenModelPicker, onOpenThreadInfo, onBack, onStop) {
         WatchConversationChrome(
             onOpenReply = onOpenReply,
             onOpenModelPicker = onOpenModelPicker,
             onOpenThreadInfo = onOpenThreadInfo,
             onBack = onBack,
+            onStop = onStop,
         )
+    }
+
+    val thread = remember(state.threads, threadId) { state.threads.firstOrNull { it.id == threadId } }
+    val pendingRequest = remember(state.requests) { state.requests.firstOrNull { it.canApprove } }
+    val isWorking = state.activeRunId != null || (thread != null && threadIsWorking(thread))
+    val isStopPending = stopKey(state.environment?.id, threadId) in stopPendingKeys
+
+    SideEffect {
+        chrome.canWrite = state.connection == ConnectionStatus.Connected && state.canWrite
+        chrome.stopPending = isStopPending
+        chrome.statusKind = when {
+            state.connection != ConnectionStatus.Connected -> WatchChatStatusKind.Disconnected
+            pendingRequest != null && pendingRequest.questions.isNotEmpty() -> WatchChatStatusKind.NeedsQuestion
+            pendingRequest != null -> WatchChatStatusKind.NeedsApproval
+            isWorking -> WatchChatStatusKind.Working
+            else -> WatchChatStatusKind.Idle
+        }
     }
 
     CompositionLocalProvider(
@@ -262,8 +473,8 @@ internal fun WatchConversationScreen(
 }
 
 /**
- * Compact floating single-row header for Watch conversations (shown on swipe-down, hidden on swipe-up).
- * Keeps circular bezel insets safe and includes quick access to Thread Details (model/mode/actions).
+ * Compact floating single-row header for Watch conversations (shown on swipe-down or tapping top status).
+ * Keeps circular bezel insets safe and includes Back, Reply, and Details triggers.
  */
 @Composable
 internal fun WatchCompactChatHeader(
@@ -271,6 +482,7 @@ internal fun WatchCompactChatHeader(
     working: Boolean,
     startingLabel: String?,
     onBack: () -> Unit,
+    onOpenReply: () -> Unit,
     onOpenThreadInfo: () -> Unit,
 ) {
     val c = Tf.colors
@@ -281,15 +493,15 @@ internal fun WatchCompactChatHeader(
             .background(c.bg.copy(alpha = 0.96f))
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
     ) {
-        val sidePad = if (env.isRound) maxOf(28.dp, maxWidth * 0.17f) else 8.dp
+        val sidePad = if (env.isRound) maxOf(26.dp, maxWidth * 0.16f) else 8.dp
         val topPad = if (env.isRound) 10.dp else 4.dp
         Column(Modifier.fillMaxWidth()) {
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .padding(start = sidePad, end = sidePad, top = topPad, bottom = 4.dp),
+                    .padding(start = sidePad, end = sidePad, top = topPad, bottom = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 Box(
                     Modifier
@@ -309,8 +521,15 @@ internal fun WatchCompactChatHeader(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (working) {
-                    WorkingSpinner(size = 12.dp)
+                Box(
+                    Modifier
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .background(c.accent.copy(alpha = 0.20f))
+                        .clickable(onClick = onOpenReply),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(TfIcons.Edit, tr("Reply", "回复"), Modifier.size(13.dp), tint = c.accent)
                 }
                 Box(
                     Modifier
@@ -329,7 +548,7 @@ internal fun WatchCompactChatHeader(
 }
 
 /**
- * Dedicated full-screen watch reply screen (optional quick-phrase view).
+ * Dedicated full-screen watch reply screen (spacious input + vertical quick phrases).
  */
 @Composable
 internal fun WatchReplyScreen(
