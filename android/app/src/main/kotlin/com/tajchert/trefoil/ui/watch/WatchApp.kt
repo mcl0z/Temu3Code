@@ -140,38 +140,22 @@ fun WatchApp(
 
         is WatchRoute.Thread -> WatchConversationScreen(
             state = state,
-            onSend = onSend,
+            threadId = route.threadId,
             onStop = onStop,
             onRespond = onRespond,
             onLoadActivity = onLoadActivity,
             fileDownloadUi = fileDownloadUi,
-            history = history,
-            onLoadEarlierHistory = onLoadEarlierHistory,
-            onSetRuntimeMode = onSetRuntimeMode,
-            onSetModel = onSetModel,
-            onSetModelOption = onSetModelOption,
-            onSetModelFavorite = onSetModelFavorite,
-            sendFailed = sendFailed,
-            composerDrafts = composerDrafts,
-            composerAttachments = composerAttachments,
-            submitMessage = submitMessage,
-            sendOutcomes = sendOutcomes,
-            sendsInFlight = sendsInFlight,
-            onConsumeSendOutcome = onConsumeSendOutcome,
-            stopPendingKeys = stopPendingKeys,
-            queueOperationKeys = queueOperationKeys,
-            onCancelQueued = onCancelQueued,
-            onSteerQueued = onSteerQueued,
-            onResumeQueue = onResumeQueue,
-            promptSuggestions = promptSuggestions,
-            otherNeedsYou = otherNeedsYou,
             onBack = ::pop,
-            onOpenThread = { targetId ->
-                onSelectThread(targetId)
-                push(WatchRoute.Thread(targetId))
-            },
+            onOpenReply = { push(WatchRoute.Reply(route.threadId)) },
             onOpenThreadInfo = { push(WatchRoute.ThreadInfo(route.threadId)) },
             onOpenModelPicker = { push(WatchRoute.ModelPicker(route.threadId)) },
+        )
+
+        is WatchRoute.Reply -> WatchReplyScreen(
+            state = state,
+            threadId = route.threadId,
+            onBack = ::pop,
+            onSend = onSend,
         )
 
         is WatchRoute.ThreadInfo -> WatchThreadInfoScreen(
@@ -233,6 +217,6 @@ fun WatchApp(
             onSubmit = { input -> submittedSsh = true; onSshConnect(input) },
         )
 
-        is WatchRoute.Request, is WatchRoute.Reply -> pop()
+        is WatchRoute.Request -> pop()
     }
 }
