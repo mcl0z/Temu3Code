@@ -1,11 +1,13 @@
 package com.tajchert.trefoil.ui.watch
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.*
@@ -13,6 +15,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -370,14 +373,13 @@ internal fun WatchNewThreadScreen(
                     ThreadEnvMode.entries.forEach { option ->
                         val active = envMode == option
                         Surface(
-                            onClick = { chosenEnvWire = option.wire },
+                            modifier = Modifier.weight(1f).height(34.dp).clip(RoundedCornerShape(16.dp)).clickable { chosenEnvWire = option.wire },
                             shape = RoundedCornerShape(16.dp),
                             color = if (active) c.accent else c.s2,
                             border = BorderStroke(1.dp, if (active) c.accent else c.line),
-                            modifier = Modifier.weight(1f),
                         ) {
                             Row(
-                                Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+                                Modifier.padding(horizontal = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center,
                             ) {
@@ -460,13 +462,13 @@ internal fun WatchNewThreadScreen(
                     allowedModes.forEach { m ->
                         val active = runtimeMode == m
                         Surface(
-                            onClick = { chosenModeWire = m.wire },
-                            shape = RoundedCornerShape(15.dp),
+                            modifier = Modifier.height(28.dp).clip(CircleShape).clickable { chosenModeWire = m.wire },
+                            shape = CircleShape,
                             color = if (active) c.accent else c.s2,
                             border = BorderStroke(1.dp, if (active) c.accent else c.line),
                         ) {
                             Row(
-                                Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                Modifier.padding(horizontal = 9.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {

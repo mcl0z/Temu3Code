@@ -198,8 +198,8 @@ internal fun WatchPageScaffold(
     val screenW = metrics.widthDp
     val screenH = metrics.heightDp
     val hPad = watchHorizontalPadding(env.isRound, screenW)
-    val headerExtraSidePad = if (env.isRound) 6.dp else 0.dp
-    val topPad = if (env.isRound) maxOf(14.dp, screenH * 0.06f) else 6.dp
+    val headerExtraSidePad = if (env.isRound) 10.dp else 0.dp
+    val topPad = if (env.isRound) maxOf(18.dp, screenH * 0.08f) else 6.dp
     val bottomPad = watchBottomScrollPadding(env.isRound, screenH)
 
     Box(
@@ -362,7 +362,7 @@ internal fun WatchActionPill(
     }
 }
 
-/** Compact metric chip for top filter/summary row on watch. */
+/** Compact metric chip for top filter/summary row on watch (no invisible 48dp Material3 padding bloat). */
 @Composable
 internal fun WatchMetricChip(
     label: String,
@@ -374,14 +374,16 @@ internal fun WatchMetricChip(
 ) {
     val c = Tf.colors
     Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(16.dp),
+        modifier = modifier
+            .height(28.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+        shape = CircleShape,
         color = if (selected) dotColor.copy(alpha = 0.22f) else c.s2,
-        border = if (selected) BorderStroke(1.dp, dotColor) else null,
-        modifier = modifier.heightIn(min = 32.dp),
+        border = BorderStroke(1.dp, if (selected) dotColor else c.line.copy(alpha = 0.7f)),
     ) {
         Row(
-            Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+            Modifier.padding(horizontal = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
         ) {
@@ -389,7 +391,11 @@ internal fun WatchMetricChip(
             Spacer(Modifier.width(4.dp))
             Text(
                 text = if (count != null) "$label $count" else label,
-                style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium),
+                style = TrefoilType.meta.copy(
+                    fontSize = 11.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    fontFeatureSettings = "tnum",
+                ),
                 color = if (selected) dotColor else c.text,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,

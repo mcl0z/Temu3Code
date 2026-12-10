@@ -12,6 +12,7 @@ import com.tajchert.trefoil.ui.shell.alternateFollowUp
 import com.tajchert.trefoil.ui.watch.ConversationChromeScaffold
 import com.tajchert.trefoil.ui.watch.LocalWatchConversationChrome
 import com.tajchert.trefoil.ui.watch.LocalWatchEnv
+import com.tajchert.trefoil.ui.watch.LocalWatchRotaryDelta
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ContentTransform
@@ -459,7 +460,23 @@ internal fun Conversation(
     // the top and again a frame later. A reader's scrolled-up position (not following) is restored as it was.
     val list = rememberSaveable(saver = followingListSaver { endIndex.takeIf { following } }) { LazyListState(if (following) endIndex else 0) }
     val scope = rememberCoroutineScope()
-    val nearBottom by remember { derivedStateOf { !list.canScrollForward || (list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= list.layoutInfo.totalItemsCount - 2 } }
+    val watchChrome = LocalWatchConversationChrome.current
+    val watchEnv = LocalWatchEnv.current
+    val nearBottom by remember(watchChrome) {
+        derivedStateOf {
+            if (watchChrome != null) {
+                if (!list.canScrollForward) true
+                else {
+                    val info = list.layoutInfo
+                    val last = info.visibleItemsInfo.lastOrNull()
+                    last != null && last.index >= info.totalItemsCount - 1 &&
+                        (last.offset + last.size) <= info.viewportEndOffset + 24
+                }
+            } else {
+                !list.canScrollForward || (list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= list.layoutInfo.totalItemsCount - 2
+            }
+        }
+    }
     // A thread opened without cached rows: its first rows land at the end in the measure that shows them, not a frame after
     // the top. Applied before that measure (a side effect runs before layout) and only into an empty list, so no reader
     // gesture is cancelled.
@@ -673,8 +690,6 @@ internal fun Conversation(
                     onDismiss = { headerIconEditorOpen = false },
                 )
             }
-            val watchChrome = LocalWatchConversationChrome.current
-            val watchEnv = LocalWatchEnv.current
             val conversationTitle = if (draft != null) tr("New thread", "新建对话") else thread?.title?.ifBlank { tr("Untitled conversation", "无标题对话") } ?: tr("Conversation", "对话")
             val conversationWorking = conversationIsWorking(state.activeRunId, providerStartingUi, compactionUi.isCompacting, providerSubagentLive)
             val conversationStartingLabel = if (compactionUi.isCompacting) tr("Compacting", "压缩中") else providerStartingUi?.label
@@ -725,7 +740,21 @@ internal fun Conversation(
                     )
                 },
                 timeline = { frameModifier ->
-                CompositionLocalProvider(LocalUriHandler provides timelineUriHandler) { Box(frameModifier) {
+                val parentRotaryDelta = LocalWatchRotaryDelta.current
+                val timelineRotaryDelta: ((Float) -> Unit)? = if (watchChrome != null) {
+                    { dy ->
+                        parentRotaryDelta?.invoke(dy)
+                        if (dy < 0f) {
+                            following = false
+                        } else if (dy > 0f && nearBottom) {
+                            following = true
+                        }
+                    }
+                } else parentRotaryDelta
+                CompositionLocalProvider(
+                    LocalUriHandler provides timelineUriHandler,
+                    LocalWatchRotaryDelta provides timelineRotaryDelta,
+                ) { Box(frameModifier) {
                     // Wide: the list spans the pane (scrolling and the scrollbar work anywhere) and centres the reading column with its side padding.
                     val sidePadding = if (watchChrome != null) (if (watchEnv.isRound) 18.dp else 10.dp) else if (layout.wide) layout.contentPadding.dp else 16.dp
                     val listModifier = if (watchChrome != null) Modifier.fillMaxSize().then(watchEnv.rotaryScroll(list)) else Modifier.fillMaxSize().nestedScroll(autoHideConnection)

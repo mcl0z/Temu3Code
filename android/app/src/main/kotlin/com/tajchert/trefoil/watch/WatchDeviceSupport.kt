@@ -114,9 +114,9 @@ internal fun Modifier.androidWatchRotaryScroll(scrollableState: ScrollableState)
             if (rotaryPaused) return@onRotaryScrollEvent false
             val delta = event.verticalScrollPixels
             val wasAtBottom = delta > 0f && !scrollableState.canScrollForward
-            onRotaryDelta?.invoke(delta)
             // Synchronous dispatchRawDelta avoids per-tick coroutine scheduling jitter during heavy recompositions (e.g. file downloads).
             val consumed = scrollableState.dispatchRawDelta(delta)
+            onRotaryDelta?.invoke(delta)
             if (wasAtBottom || (delta > 0f && !scrollableState.canScrollForward && consumed <= 0.5f)) {
                 onRotaryBottomEdge?.invoke()
             } else if (consumed == 0f && delta != 0f) {

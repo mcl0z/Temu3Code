@@ -151,13 +151,13 @@ internal fun WatchModelPickerScreen(
                 ) {
                     val favSelected = activeTab == FAVOURITES_TAB
                     Surface(
-                        onClick = { selectedTab = FAVOURITES_TAB },
-                        shape = RoundedCornerShape(15.dp),
+                        modifier = Modifier.height(28.dp).clip(CircleShape).clickable { selectedTab = FAVOURITES_TAB },
+                        shape = CircleShape,
                         color = if (favSelected) c.accent else c.s2,
                         border = BorderStroke(1.dp, if (favSelected) c.accent else c.line),
                     ) {
                         Row(
-                            Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                            Modifier.padding(horizontal = 9.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
@@ -180,13 +180,13 @@ internal fun WatchModelPickerScreen(
                         val providerObj = state.providers.firstOrNull { it.instanceId == section.instanceId }
                         val tabQuota = remember(providerObj) { providerObj?.let(::watchProviderTightestPercent) }
                         Surface(
-                            onClick = { selectedTab = section.instanceId },
-                            shape = RoundedCornerShape(15.dp),
+                            modifier = Modifier.height(28.dp).clip(CircleShape).clickable { selectedTab = section.instanceId },
+                            shape = CircleShape,
                             color = if (tabSel) c.accent else c.s2,
                             border = BorderStroke(1.dp, if (tabSel) c.accent else c.line),
                         ) {
                             Row(
-                                Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                Modifier.padding(horizontal = 9.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
@@ -363,8 +363,8 @@ internal fun WatchModelOptionsCard(
                 )
                 if (onDone != null) {
                     Surface(
-                        onClick = onDone,
-                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.clip(CircleShape).clickable(onClick = onDone),
+                        shape = CircleShape,
                         color = c.accent,
                         contentColor = c.onAccent,
                     ) {
@@ -372,7 +372,7 @@ internal fun WatchModelOptionsCard(
                             text = tr("Done", "完成"),
                             style = TrefoilType.meta.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
                             color = c.onAccent,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
                         )
                     }
                 }
@@ -388,14 +388,16 @@ internal fun WatchModelOptionsCard(
                         val active = choice.id == resolved
                         val bars = effortBarCount(idx, choices.size)
                         Surface(
-                            onClick = { if (enabled) onSetOption(reasoning.id, choice.id) },
-                            enabled = enabled,
-                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .height(26.dp)
+                                .clip(CircleShape)
+                                .clickable(enabled = enabled) { onSetOption(reasoning.id, choice.id) },
+                            shape = CircleShape,
                             color = if (active) c.accent else c.s2,
                             border = BorderStroke(1.dp, if (active) c.accent else c.line),
                         ) {
                             Row(
-                                Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                Modifier.padding(horizontal = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {

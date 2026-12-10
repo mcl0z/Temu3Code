@@ -5,7 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -16,6 +16,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -26,11 +27,12 @@ import com.tajchert.trefoil.ui.*
 private enum class WatchListFilter { All, NeedsYou, Working, Unread, Settled, Archived }
 
 /**
- * Watch home screen aligned 1:1 with phone [ThreadListUi] semantics:
- * - Directly reuses native [threadShelves] and [threadSections] (Needs you, Pinned, Working,
- *   Recent with unread group badge, Snoozed, folded Settled, folded Archived).
- * - Renders native [ThreadAvatarTile] + [ProviderMark] model icons + live working indicators.
- * - Includes browser control entry, new thread action, and machines/theme/SSH hub.
+ * Watch home screen styled closely after the phone [ThreadListUi] / [ThreadListParts]:
+ * - Top compact pill bar with All / Quota ring / Needs you / Working / Unread / Settled / Archived.
+ * - Collapsible shelf headers (`ShelfLabel` style) with unread badge & right-aligned count + chevron.
+ * - Clean borderless flat list rows (`ThreadAvatarTile` + title/time + single-line preview +
+ *   project/branch/provider mark meta row) separated by subtle indented dividers so 3-4 threads fit
+ *   comfortably per screen on round watch dials.
  */
 @Composable
 internal fun WatchThreadListScreen(
@@ -49,6 +51,7 @@ internal fun WatchThreadListScreen(
     val readUi = LocalThreadReadUi.current
     val listState = rememberLazyListState()
     var filter by rememberSaveable { mutableStateOf(WatchListFilter.All) }
+    var collapsedShelves by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var settledExpanded by rememberSaveable { mutableStateOf(false) }
     var archivedExpanded by rememberSaveable { mutableStateOf(false) }
 
@@ -75,7 +78,6 @@ internal fun WatchThreadListScreen(
     val overallLimitPct = remember(state.providers) { watchOverallTightestPercent(state.providers) }
     val now = remember(state.threads.size) { System.currentTimeMillis() }
 
-    // Directly reuse the exact phone-side shelf & section engine in a single memoized pass.
     val derivedShelves = remember(state.threads, envId, now) {
         val shelves = threadShelves(state.threads, now)
         val allSections = threadSections(shelves, ThreadFilter.All)
@@ -91,6 +93,9 @@ internal fun WatchThreadListScreen(
     val recentThreads = sectionMap["Recent"]?.threads.orEmpty()
     val settledThreads = sectionMap["Settled"]?.threads.orEmpty()
     val archivedThreads = sectionMap["Archived"]?.threads.orEmpty()
+    val totalActiveCount = remember(allSections) {
+        allSections.filterNot { it.title == "Archived" }.sumOf { it.threads.size }
+    }
 
     val unreadIds = remember(recentThreads, envId, readUi.readWatermarks, now) {
         if (envId == null) emptySet()
@@ -108,7 +113,7 @@ internal fun WatchThreadListScreen(
     val subtitleText = when (state.connection) {
         ConnectionStatus.Connected -> when {
             needsThreads.isNotEmpty() -> tr("${needsThreads.size} need you", "${needsThreads.size} 个待处理")
-            workingThreads.isNotEmpty() -> tr("${workingThreads.size} working", "${workingThreads.size} 个工作中")
+            workingThreads.isNotEmpty() -> tr("${workingThreads.size} working", "${workingThreads.size} 个处理中")
             else -> null
         }
         ConnectionStatus.Connecting -> tr("Connecting…", "连接中…")
@@ -137,22 +142,22 @@ internal fun WatchThreadListScreen(
         subtitle = subtitleText,
         statusDotColor = statusColor,
         listState = listState,
-        itemSpacing = 7.dp,
+        itemSpacing = 4.dp,
         trailing = {
-            Surface(
-                onClick = onOpenMachines,
-                shape = CircleShape,
-                color = c.s2,
-                modifier = Modifier.size(32.dp),
+            Box(
+                Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .background(c.s2)
+                    .clickable(onClick = onOpenMachines),
+                contentAlignment = Alignment.Center,
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(TfIcons.Server, tr("Machines & settings", "设备与设置"), Modifier.size(16.dp), tint = c.text)
-                }
+                Icon(TfIcons.Server, tr("Machines & settings", "设备与设置"), Modifier.size(15.dp), tint = c.text)
             }
         },
     ) {
         if (state.environment == null && savedEnvironments.isEmpty()) {
-            item(key = "watch-connect-notice") {
+            item(key = "watch-connect-notice", contentType = "watch-notice") {
                 WatchCenteredNotice(
                     title = tr("Connect T3 Code", "连接 T3 Code"),
                     body = tr("Connect over SSH or pair with a link directly on your watch.", "直接在手表上通过 SSH 或配对链接连接机器。"),
@@ -160,7 +165,7 @@ internal fun WatchThreadListScreen(
                     onAction = onOpenSsh,
                 )
             }
-            item(key = "watch-pair-btn") {
+            item(key = "watch-pair-btn", contentType = "watch-action") {
                 WatchActionPill(
                     label = tr("Pair with link", "配对链接连接"),
                     icon = TfIcons.Link,
@@ -171,7 +176,7 @@ internal fun WatchThreadListScreen(
         }
 
         if (showLoadingBar) {
-            item(key = "watch-loading") {
+            item(key = "watch-loading", contentType = "watch-loading") {
                 LinearProgressIndicator(
                     Modifier.fillMaxWidth().padding(horizontal = 8.dp).height(2.dp),
                     color = c.accent,
@@ -180,22 +185,68 @@ internal fun WatchThreadListScreen(
             }
         }
 
-        // Compact horizontal MD3 filter chips matching phone shelves + live model quota pill
+        // Phone-aligned compact horizontal filter pills (All + live quota + status shelves)
         item(key = "watch-metrics", contentType = "watch-metrics") {
             Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp, bottom = 4.dp)
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
+                // "All N" inverted pill matching phone's TfChip
+                val allSelected = filter == WatchListFilter.All
+                Surface(
+                    modifier = Modifier
+                        .height(28.dp)
+                        .clip(CircleShape)
+                        .clickable { filter = WatchListFilter.All },
+                    shape = CircleShape,
+                    color = if (allSelected) c.text else Color.Transparent,
+                    border = if (allSelected) null else BorderStroke(1.dp, c.line),
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = tr("All", "全部"),
+                            style = TrefoilType.meta.copy(
+                                fontSize = 11.sp,
+                                fontWeight = if (allSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            ),
+                            color = if (allSelected) c.bg else c.text,
+                            maxLines = 1,
+                        )
+                        if (totalActiveCount > 0) {
+                            Text(
+                                text = totalActiveCount.toString(),
+                                style = TrefoilType.meta.copy(
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFeatureSettings = "tnum",
+                                ),
+                                color = (if (allSelected) c.bg else c.muted).copy(alpha = 0.85f),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
                 if (overallLimitPct != null) {
                     val qTint = watchLimitTint(overallLimitPct, c)
                     Surface(
-                        modifier = Modifier.clip(CircleShape).clickable(onClick = onOpenUsage),
+                        modifier = Modifier
+                            .height(28.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onOpenUsage),
                         shape = CircleShape,
                         color = if (overallLimitPct <= 30) qTint.copy(alpha = 0.16f) else c.s2,
                         border = BorderStroke(1.dp, qTint.copy(alpha = if (overallLimitPct <= 30) 0.65f else 0.45f)),
                     ) {
                         Row(
-                            Modifier.height(28.dp).padding(horizontal = 8.dp),
+                            Modifier.padding(horizontal = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
@@ -214,14 +265,14 @@ internal fun WatchThreadListScreen(
                     }
                 }
                 WatchMetricChip(
-                    label = tr("Need", "待办"),
+                    label = tr("Need", "需要处理"),
                     count = needsThreads.size,
                     dotColor = c.amber,
                     selected = filter == WatchListFilter.NeedsYou,
                     onClick = { filter = if (filter == WatchListFilter.NeedsYou) WatchListFilter.All else WatchListFilter.NeedsYou },
                 )
                 WatchMetricChip(
-                    label = tr("Working", "工作中"),
+                    label = tr("Working", "处理中"),
                     count = workingThreads.size,
                     dotColor = c.blue,
                     selected = filter == WatchListFilter.Working,
@@ -243,32 +294,34 @@ internal fun WatchThreadListScreen(
                         onClick = { filter = if (filter == WatchListFilter.Settled) WatchListFilter.All else WatchListFilter.Settled },
                     )
                 }
-                WatchMetricChip(
-                    label = tr("Archived", "归档"),
-                    count = archivedThreads.size,
-                    dotColor = c.muted,
-                    selected = filter == WatchListFilter.Archived,
-                    onClick = { filter = if (filter == WatchListFilter.Archived) WatchListFilter.All else WatchListFilter.Archived },
-                )
+                if (archivedThreads.isNotEmpty() || filter == WatchListFilter.Archived) {
+                    WatchMetricChip(
+                        label = tr("Archived", "归档"),
+                        count = archivedThreads.size,
+                        dotColor = c.muted,
+                        selected = filter == WatchListFilter.Archived,
+                        onClick = { filter = if (filter == WatchListFilter.Archived) WatchListFilter.All else WatchListFilter.Archived },
+                    )
+                }
             }
         }
 
         if (visibleSections.isEmpty()) {
             if (filter == WatchListFilter.All && threadListLoading(state)) {
-                item(key = "watch-syncing") {
+                item(key = "watch-syncing", contentType = "watch-notice") {
                     WatchCenteredNotice(
                         title = tr("Syncing threads…", "正在同步对话…"),
                         body = tr("Connecting to ${state.environment?.name ?: "host"}…", "正在连接 ${state.environment?.name ?: "主机"}…"),
                     )
                 }
             } else {
-                item(key = "watch-empty") {
+                item(key = "watch-empty", contentType = "watch-notice") {
                     WatchCenteredNotice(
                         title = when (filter) {
                             WatchListFilter.All -> tr("No active threads", "暂无对话")
                             WatchListFilter.Archived -> tr("No archived threads", "暂无已归档对话")
                             WatchListFilter.Settled -> tr("No settled threads", "暂无已结束对话")
-                            WatchListFilter.Working -> tr("Nothing running", "暂无工作中任务")
+                            WatchListFilter.Working -> tr("Nothing running", "暂无处理中任务")
                             else -> tr("All clear", "全部清空")
                         },
                         body = if (filter == WatchListFilter.All) {
@@ -283,84 +336,55 @@ internal fun WatchThreadListScreen(
             }
         } else {
             visibleSections.forEach { section ->
-                val isFoldable = section.folded && filter == WatchListFilter.All
-                val isExpanded = when (section.title) {
-                    "Settled" -> !isFoldable || settledExpanded
-                    "Archived" -> !isFoldable || archivedExpanded
+                val isQuietFolded = section.folded && filter == WatchListFilter.All
+                val isOpen = when {
+                    isQuietFolded && section.title == "Settled" -> settledExpanded
+                    isQuietFolded && section.title == "Archived" -> archivedExpanded
+                    filter == WatchListFilter.All -> section.title !in collapsedShelves
                     else -> true
                 }
                 val displayTitle = watchSectionDisplayTitle(section.title)
+                val shelfUnread = if (section.title == "Recent") unreadIds.size else 0
 
-                if (isFoldable) {
-                    item(key = "watch-fold:${section.title}", contentType = "watch-fold") {
-                        Surface(
-                            onClick = {
-                                if (section.title == "Settled") settledExpanded = !settledExpanded
-                                else if (section.title == "Archived") archivedExpanded = !archivedExpanded
-                            },
-                            shape = RoundedCornerShape(16.dp),
-                            color = c.s1,
-                            border = BorderStroke(1.dp, c.line),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text(
-                                    text = "$displayTitle (${section.threads.size})",
-                                    style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
-                                    color = c.muted,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Icon(
-                                    imageVector = if (isExpanded) TfIcons.ChevronDown else TfIcons.ChevronRight,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(14.dp),
-                                    tint = c.muted,
-                                )
+                item(key = "watch-sec:${section.title}", contentType = "watch-section") {
+                    WatchPhoneShelfHeader(
+                        title = displayTitle,
+                        rawTitle = section.title,
+                        count = section.threads.size,
+                        open = isOpen,
+                        quietFoldedStyle = isQuietFolded,
+                        unreadCount = shelfUnread,
+                        onToggle = {
+                            when {
+                                isQuietFolded && section.title == "Settled" -> settledExpanded = !settledExpanded
+                                isQuietFolded && section.title == "Archived" -> archivedExpanded = !archivedExpanded
+                                filter == WatchListFilter.All -> {
+                                    collapsedShelves = if (section.title in collapsedShelves) {
+                                        collapsedShelves - section.title
+                                    } else {
+                                        collapsedShelves + section.title
+                                    }
+                                }
                             }
-                        }
-                    }
-                } else {
-                    item(key = "watch-sec:${section.title}", contentType = "watch-section") {
-                        Row(
-                            Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 1.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                text = displayTitle,
-                                style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
-                                color = when (section.title) {
-                                    "Needs you" -> c.amber
-                                    "Working" -> c.blue
-                                    else -> c.muted
-                                },
-                            )
-                            if (section.title == "Recent" && unreadIds.isNotEmpty()) {
-                                ShelfUnreadBadge(count = unreadIds.size)
-                            }
-                        }
-                    }
+                        },
+                    )
                 }
 
-                if (isExpanded) {
+                if (isOpen) {
                     val limit = if (section.title in setOf("Recent", "Settled", "Archived")) 25 else section.threads.size
                     val shownThreads = section.threads.take(limit)
-                    items(
+                    itemsIndexed(
                         items = shownThreads,
-                        key = { "watch-row:${section.title}:${it.id}" },
-                        contentType = { "watch-thread-card" },
-                    ) { thread ->
+                        key = { _, it -> "watch-row:${section.title}:${it.id}" },
+                        contentType = { _, _ -> "watch-thread-row" },
+                    ) { index, thread ->
                         val isUnread = thread.id in unreadIds
                         val driver = remember(thread.modelInstanceId, thread.providerInstanceId, thread.model, providerDriverById) {
                             val instanceId = thread.modelInstanceId ?: thread.providerInstanceId
                             instanceId?.let { providerDriverById[it] } ?: resolveDriverForThread(thread, state.providers)
                         }
                         val threadBrowsers = browserCountByThread[thread.id] ?: 0
-                        WatchThreadCard(
+                        WatchPhoneStyleThreadRow(
                             environmentId = envId,
                             thread = thread,
                             projectTitle = projectsById[thread.projectId]?.title,
@@ -369,6 +393,7 @@ internal fun WatchThreadListScreen(
                             connection = state.connection,
                             unread = isUnread,
                             isArchived = section.title == "Archived" || thread.archived || thread.archivedAt != null,
+                            showBottomDivider = index < shownThreads.lastIndex,
                             now = now,
                             onClick = {
                                 if (envId != null) readUi.onMarkRead(envId, thread.id, threadReadMarkTimestamp(thread))
@@ -381,6 +406,9 @@ internal fun WatchThreadListScreen(
         }
 
         // Bottom quick action buttons
+        item(key = "watch-actions-spacer", contentType = "watch-spacer") {
+            Spacer(Modifier.height(4.dp))
+        }
         item(key = "watch-actions-header", contentType = "watch-section") {
             WatchSectionTitle(tr("Actions", "快捷操作"))
         }
@@ -443,7 +471,7 @@ internal fun WatchThreadListScreen(
 private fun watchSectionDisplayTitle(title: String): String = when (title) {
     "Needs you" -> l10n("Needs you", "需要处理")
     "Pinned" -> l10n("Pinned", "已置顶")
-    "Working" -> l10n("Working", "工作中")
+    "Working" -> l10n("Working", "处理中")
     "Recent" -> l10n("Recent", "最近")
     "Unread" -> l10n("Unread", "未读")
     "Snoozed" -> l10n("Snoozed", "已推迟")
@@ -452,8 +480,98 @@ private fun watchSectionDisplayTitle(title: String): String = when (title) {
     else -> title
 }
 
+/**
+ * Phone-style collapsible shelf header mirroring `ShelfLabel` and `FoldedShelfRow`:
+ * single-weight start group (dot/icon + title + unread badge) with right-aligned count + chevron.
+ */
 @Composable
-private fun WatchThreadCard(
+private fun WatchPhoneShelfHeader(
+    title: String,
+    rawTitle: String,
+    count: Int,
+    open: Boolean,
+    quietFoldedStyle: Boolean,
+    unreadCount: Int,
+    onToggle: () -> Unit,
+) {
+    val c = Tf.colors
+    val dotColor = when (rawTitle) {
+        "Needs you" -> c.amber
+        "Working" -> c.blue
+        else -> null
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 4.dp, vertical = if (quietFoldedStyle) 8.dp else 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            if (dotColor != null) {
+                Box(Modifier.size(6.dp).background(dotColor, CircleShape))
+            }
+            Text(
+                text = title,
+                style = TrefoilType.section.copy(
+                    fontSize = 11.sp,
+                    fontWeight = if (quietFoldedStyle) FontWeight.Medium else FontWeight.SemiBold,
+                ),
+                color = dotColor ?: c.muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (quietFoldedStyle) {
+                Text(
+                    text = count.toString(),
+                    style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontFeatureSettings = "tnum"),
+                    color = c.muted.copy(alpha = 0.8f),
+                    maxLines = 1,
+                )
+            } else if (unreadCount > 0) {
+                ShelfUnreadBadge(count = unreadCount)
+            }
+        }
+        if (quietFoldedStyle) {
+            Icon(
+                imageVector = if (open) TfIcons.ChevronDown else TfIcons.ChevronRight,
+                contentDescription = null,
+                modifier = Modifier.size(13.dp),
+                tint = c.muted,
+            )
+        } else if (!open) {
+            Text(
+                text = count.toString(),
+                style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontFeatureSettings = "tnum"),
+                color = c.muted,
+                maxLines = 1,
+            )
+            Icon(
+                imageVector = TfIcons.ChevronRight,
+                contentDescription = null,
+                modifier = Modifier.size(13.dp),
+                tint = c.muted,
+            )
+        }
+    }
+}
+
+/**
+ * Clean borderless phone-style thread row tailored for compact watch screens:
+ * - Left: 28dp rounded project/thread avatar tile (with a subtle 2.5dp accent edge bar for attention/working/unread).
+ * - Top line: single-line title + right-aligned live status indicator & relative timestamp.
+ * - Middle line: single-line latest message preview (or amber action-needed label + preview).
+ * - Bottom line: project title + git branch + browser indicator, with official [ProviderMark] anchored at end.
+ */
+@Composable
+private fun WatchPhoneStyleThreadRow(
     environmentId: String?,
     thread: ThreadSummary,
     projectTitle: String?,
@@ -462,6 +580,7 @@ private fun WatchThreadCard(
     connection: ConnectionStatus,
     unread: Boolean,
     isArchived: Boolean,
+    showBottomDivider: Boolean,
     now: Long,
     onClick: () -> Unit,
 ) {
@@ -469,6 +588,7 @@ private fun WatchThreadCard(
     val indicator = remember(thread, connection) { threadIndicator(thread, connection) }
     val needsYou = indicator.kind == "attention" || indicator.kind == "input"
     val working = indicator.kind == "working"
+    val offlineKind = indicator.kind in ThreadConnectionKinds
     val time = remember(thread.updatedAt, thread.status, thread.activityRunStatus, now, connection) {
         threadRowTime(thread, now, connection)
     }
@@ -476,14 +596,11 @@ private fun WatchThreadCard(
     val preview = remember(thread.latestMessage) {
         thread.latestMessage.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
     }
-
-    val border = remember(needsYou, working, unread, c.amber, c.blue, c.accent, c.line) {
-        when {
-            needsYou -> BorderStroke(1.2.dp, c.amber.copy(alpha = 0.72f))
-            working -> BorderStroke(1.1.dp, c.blue.copy(alpha = 0.62f))
-            unread -> BorderStroke(1.dp, c.accent.copy(alpha = 0.55f))
-            else -> BorderStroke(1.dp, c.line)
-        }
+    val accentBarColor = when {
+        needsYou -> c.amber
+        working -> c.blue
+        unread -> c.accent
+        else -> null
     }
     val titleStyle = remember(unread, needsYou, working, TrefoilType.rowTitle) {
         TrefoilType.rowTitle.copy(
@@ -491,132 +608,203 @@ private fun WatchThreadCard(
             fontWeight = if (unread || needsYou || working) FontWeight.SemiBold else FontWeight.Medium,
         )
     }
-    val previewStyle = remember(needsYou, TrefoilType.meta) {
-        TrefoilType.meta.copy(
-            fontSize = 10.5.sp,
-            fontWeight = if (needsYou) FontWeight.SemiBold else FontWeight.Normal,
-        )
+    val previewStyle = remember(TrefoilType.meta) {
+        TrefoilType.meta.copy(fontSize = 10.5.sp)
     }
     val metaStyle = remember(TrefoilType.meta) {
-        TrefoilType.meta.copy(fontSize = 10.sp)
+        TrefoilType.meta.copy(fontSize = 9.8.sp)
     }
 
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(18.dp),
-        color = c.s1,
-        border = border,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+    Column(Modifier.fillMaxWidth()) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(onClick = onClick),
         ) {
+            if (accentBarColor != null) {
+                Box(
+                    Modifier
+                        .align(Alignment.CenterStart)
+                        .padding(vertical = 8.dp)
+                        .size(width = 2.5.dp, height = 22.dp)
+                        .background(accentBarColor, RoundedCornerShape(topEnd = 2.dp, bottomEnd = 2.dp)),
+                )
+            }
             Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = if (accentBarColor != null) 7.dp else 4.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 val avatarFallback = projectTitle?.takeIf { it.isNotBlank() } ?: title
                 ThreadAvatarTile(
                     environmentId = environmentId,
                     threadId = thread.id,
                     fallbackTitle = avatarFallback,
-                    size = 20.dp,
+                    size = 28.dp,
                     key = avatarFallback,
                 )
-                Text(
-                    text = title,
-                    style = titleStyle,
-                    color = c.text,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                if (working) {
-                    WorkingSpinner(size = 12.dp)
-                } else if (needsYou) {
-                    Box(Modifier.size(7.dp).background(c.amber, CircleShape))
-                } else if (unread) {
-                    Box(Modifier.size(7.dp).background(c.accent, CircleShape))
-                }
-            }
-            if (needsYou) {
-                Text(
-                    text = indicator.label,
-                    style = previewStyle,
-                    color = c.amber,
-                    maxLines = 1,
-                )
-            } else if (working) {
-                Text(
-                    text = preview ?: tr("Working…", "工作中…"),
-                    style = previewStyle,
-                    color = c.blue,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            } else if (!preview.isNullOrBlank()) {
-                Text(
-                    text = preview,
-                    style = previewStyle,
-                    color = c.muted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Row(
-                    Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    if (!providerDriver.isNullOrBlank()) {
-                        ProviderMark(providerDriver, null, Modifier.size(11.dp))
-                    }
-                    val metaLabel = projectTitle?.takeIf { it.isNotBlank() } ?: thread.model?.takeIf { it.isNotBlank() }
-                    if (!metaLabel.isNullOrBlank()) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    // Top line: title + live dot/spinner + relative time (mirrors phone ThreadRow)
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
                         Text(
-                            text = metaLabel,
-                            style = metaStyle,
-                            color = c.muted,
+                            text = title,
+                            style = titleStyle,
+                            color = if (isArchived) c.muted else c.text,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
+                            modifier = Modifier.weight(1f),
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            when {
+                                working -> WorkingSpinner(size = 10.dp)
+                                needsYou -> Box(Modifier.size(6.dp).background(c.amber, CircleShape))
+                                unread -> Box(Modifier.size(6.dp).background(c.accent, CircleShape))
+                            }
+                            if (time.isNotEmpty()) {
+                                Text(
+                                    text = time,
+                                    style = metaStyle.copy(
+                                        fontWeight = if (working || needsYou || unread) FontWeight.Medium else FontWeight.Normal,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    color = when {
+                                        working -> c.blue
+                                        needsYou -> c.amber
+                                        unread -> c.accent
+                                        else -> c.muted
+                                    },
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+
+                    // Middle line: preview / attention status / offline hint
+                    when {
+                        offlineKind -> Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Icon(TfIcons.WifiOff, null, Modifier.size(10.dp), tint = c.muted)
+                            Text(
+                                text = if (preview != null) "${indicator.label} · $preview" else indicator.label,
+                                style = previewStyle,
+                                color = c.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        needsYou -> Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = indicator.label,
+                                style = previewStyle.copy(fontWeight = FontWeight.SemiBold),
+                                color = c.amber,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            if (preview != null) {
+                                Text(
+                                    text = " · $preview",
+                                    style = previewStyle,
+                                    color = c.muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                            }
+                        }
+                        preview != null -> Text(
+                            text = preview,
+                            style = previewStyle,
+                            color = if (working) c.blue.copy(alpha = 0.9f) else c.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        working -> Text(
+                            text = tr("Working…", "处理中…"),
+                            style = previewStyle,
+                            color = c.blue,
+                            maxLines = 1,
+                        )
+                        indicator.kind == "error" -> Text(
+                            text = indicator.label,
+                            style = previewStyle,
+                            color = c.red,
+                            maxLines = 1,
                         )
                     }
-                    if (browserCount > 0) {
-                        Icon(TfIcons.Screens, null, Modifier.size(11.dp), tint = c.blue)
+
+                    // Bottom meta line: project + branch + browser icon on start, provider mark at end
+                    val metaLabel = projectTitle?.takeIf { it.isNotBlank() }
+                    val branch = thread.branch?.takeIf { it.isNotBlank() }
+                    if (metaLabel != null || branch != null || browserCount > 0 || !providerDriver.isNullOrBlank() || isArchived) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(top = 1.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Row(
+                                Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                if (metaLabel != null) {
+                                    Text(
+                                        text = metaLabel,
+                                        style = metaStyle,
+                                        color = c.muted.copy(alpha = 0.85f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                }
+                                if (branch != null) {
+                                    Icon(TfIcons.Branch, null, Modifier.size(10.dp), tint = c.muted.copy(alpha = 0.75f))
+                                    Text(
+                                        text = branch,
+                                        style = metaStyle,
+                                        color = c.muted.copy(alpha = 0.75f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                }
+                                if (browserCount > 0) {
+                                    Icon(TfIcons.Screens, null, Modifier.size(10.dp), tint = c.blue)
+                                }
+                                if (isArchived) {
+                                    Text(
+                                        text = tr("Archived", "已归档"),
+                                        style = metaStyle,
+                                        color = c.muted,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            if (!providerDriver.isNullOrBlank()) {
+                                ProviderMark(providerDriver, null, Modifier.size(12.dp))
+                            }
+                        }
                     }
                 }
-                if (isArchived) {
-                    Text(
-                        text = tr("Archived", "已归档"),
-                        style = metaStyle,
-                        color = c.muted,
-                        maxLines = 1,
-                    )
-                } else if (unread) {
-                    Text(
-                        text = tr("Unread", "未读"),
-                        style = metaStyle.copy(fontWeight = FontWeight.SemiBold),
-                        color = c.accent,
-                        maxLines = 1,
-                    )
-                }
-                if (time.isNotEmpty()) {
-                    Text(
-                        text = time,
-                        style = metaStyle,
-                        color = if (working) c.blue else c.muted,
-                        maxLines = 1,
-                    )
-                }
             }
+        }
+        if (showBottomDivider) {
+            HorizontalDivider(
+                modifier = Modifier.padding(start = 40.dp, end = 4.dp),
+                thickness = 0.5.dp,
+                color = c.line.copy(alpha = 0.55f),
+            )
         }
     }
 }

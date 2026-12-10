@@ -1185,20 +1185,22 @@ private fun WatchQueuedMessageCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Surface(
-                        onClick = {
-                            val trimmed = draftText.trim()
-                            if (trimmed.isNotEmpty()) {
-                                onEditQueued?.invoke(queued.runId, trimmed)
-                                editing = false
-                            }
-                        },
-                        enabled = enabled && draftText.isNotBlank(),
+                        modifier = Modifier
+                            .height(26.dp)
+                            .clip(CircleShape)
+                            .clickable(enabled = enabled && draftText.isNotBlank()) {
+                                val trimmed = draftText.trim()
+                                if (trimmed.isNotEmpty()) {
+                                    onEditQueued?.invoke(queued.runId, trimmed)
+                                    editing = false
+                                }
+                            },
                         shape = CircleShape,
-                        color = c.accent,
+                        color = if (enabled && draftText.isNotBlank()) c.accent else c.accent.copy(alpha = 0.45f),
                         contentColor = c.onAccent,
                     ) {
                         Row(
-                            Modifier.height(26.dp).padding(horizontal = 10.dp),
+                            Modifier.padding(horizontal = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
@@ -1211,15 +1213,18 @@ private fun WatchQueuedMessageCard(
                         }
                     }
                     Surface(
-                        onClick = {
-                            draftText = queued.text
-                            editing = false
-                        },
+                        modifier = Modifier
+                            .height(26.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                draftText = queued.text
+                                editing = false
+                            },
                         shape = CircleShape,
                         color = c.s2,
                         contentColor = c.muted,
                     ) {
-                        Box(Modifier.height(26.dp).padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
+                        Box(Modifier.padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
                             Text(
                                 text = tr("Cancel", "取消"),
                                 style = TrefoilType.meta.copy(fontSize = 10.5.sp),
@@ -1255,14 +1260,16 @@ private fun WatchQueuedMessageCard(
                 ) {
                     if (queued.canSendNow) {
                         Surface(
-                            onClick = { onSteerQueued(queued.runId) },
-                            enabled = enabled,
+                            modifier = Modifier
+                                .height(25.dp)
+                                .clip(CircleShape)
+                                .clickable(enabled = enabled) { onSteerQueued(queued.runId) },
                             shape = CircleShape,
                             color = c.accent.copy(alpha = 0.20f),
                             border = BorderStroke(1.dp, c.accent.copy(alpha = 0.65f)),
                         ) {
                             Row(
-                                Modifier.height(25.dp).padding(horizontal = 8.dp),
+                                Modifier.padding(horizontal = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(3.dp),
                             ) {
@@ -1278,17 +1285,19 @@ private fun WatchQueuedMessageCard(
                     }
                     if (onEditQueued != null) {
                         Surface(
-                            onClick = {
-                                draftText = queued.text
-                                editing = true
-                            },
-                            enabled = enabled,
+                            modifier = Modifier
+                                .height(25.dp)
+                                .clip(CircleShape)
+                                .clickable(enabled = enabled) {
+                                    draftText = queued.text
+                                    editing = true
+                                },
                             shape = CircleShape,
                             color = c.s2,
                             border = BorderStroke(1.dp, c.line),
                         ) {
                             Row(
-                                Modifier.height(25.dp).padding(horizontal = 8.dp),
+                                Modifier.padding(horizontal = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(3.dp),
                             ) {
@@ -1303,14 +1312,16 @@ private fun WatchQueuedMessageCard(
                         }
                     }
                     Surface(
-                        onClick = { onCancelQueued(queued.runId) },
-                        enabled = enabled,
+                        modifier = Modifier
+                            .height(25.dp)
+                            .clip(CircleShape)
+                            .clickable(enabled = enabled) { onCancelQueued(queued.runId) },
                         shape = CircleShape,
                         color = c.red.copy(alpha = 0.14f),
                         border = BorderStroke(1.dp, c.red.copy(alpha = 0.45f)),
                     ) {
                         Row(
-                            Modifier.height(25.dp).padding(horizontal = 8.dp),
+                            Modifier.padding(horizontal = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
                         ) {

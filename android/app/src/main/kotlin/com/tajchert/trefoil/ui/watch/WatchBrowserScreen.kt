@@ -254,25 +254,26 @@ private fun WatchLiveBrowserViewer(
                 }
             }
 
-            // Floating compact top bar over the live stream
-            BoxWithConstraints(
+            // Floating compact top bar over the live stream (uses cached watch screen metrics & bezel-safe padding)
+            val screenW = LocalWatchScreenMetrics.current.widthDp
+            val sidePad = if (env.isRound) maxOf(38.dp, screenW * 0.19f) else 8.dp
+            Box(
                 Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
                     .background(
                         Brush.verticalGradient(
-                            colors = listOf(c.bg.copy(alpha = 0.92f), c.bg.copy(alpha = 0.6f), Color.Transparent),
+                            colors = listOf(c.bg.copy(alpha = 0.94f), c.bg.copy(alpha = 0.65f), Color.Transparent),
                         ),
                     )
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
             ) {
-                val sidePad = if (env.isRound) maxOf(26.dp, maxWidth * 0.16f) else 8.dp
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .padding(start = sidePad, end = sidePad, top = if (env.isRound) 10.dp else 4.dp, bottom = 6.dp),
+                        .padding(start = sidePad, end = sidePad, top = if (env.isRound) 22.dp else 4.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     Box(
                         Modifier
