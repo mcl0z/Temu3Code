@@ -137,6 +137,8 @@ internal class DesktopAppModel(
     val providerActionBusy: StateFlow<Set<String>> = _providerActionBusy.asStateFlow()
     private val _settingsNotice = MutableStateFlow<String?>(null)
     val settingsNotice: StateFlow<String?> = _settingsNotice.asStateFlow()
+    private val _serverUpdate = MutableStateFlow(com.tajchert.trefoil.ui.ServerUpdateUiState())
+    val serverUpdate: StateFlow<com.tajchert.trefoil.ui.ServerUpdateUiState> = _serverUpdate.asStateFlow()
 
     private fun loadAppearanceSettings(): ClientAppearanceSettings {
         val keys = listOf("themeMode", "language", "uiFont", "codeFont", "fontScale", "codeFontSizeSp", "chatWidth", "timestampFormat", "sideThreadOpenMode", "todoBarTucked")
@@ -486,12 +488,85 @@ internal class DesktopAppModel(
             _providerActionBusy.update { it + busyKey }
             try {
                 client.refreshProviders(refreshModels = true, reloadSecrets = true)
-                _settingsNotice.value = l10n("Provider status refreshed.", "供应商状态已刷新。")
+                _settingsNotice.value = l10n("Provider status refreshed.", "提供方状态已刷新。")
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                _settingsNotice.value = e.message ?: l10n("Could not refresh providers.", "刷新供应商状态失败。")
+                _settingsNotice.value = e.message ?: l10n("Could not refresh providers.", "刷新提供方状态失败。")
             } finally {
                 _providerActionBusy.update { it - busyKey }
+            }
+        }
+    }
+
+    fun checkServerUpdate() {
+        val currentState = state.value
+        val envId = currentState.environment?.id
+        if (_serverUpdate.value.checking || _serverUpdate.value.updating) return
+        val currentVersion = currentState.serverVersion
+        val spec = if (currentVersion?.contains("-nightly", ignoreCase = true) == true) "nightly" else "latest"
+        scope.launch {
+            _settingsNotice.value = null
+            _serverUpdate.value = com.tajchert.trefoil.ui.ServerUpdateUiState(
+                environmentId = envId,
+                checking = true,
+                availableRelease = _serverUpdate.value.takeIf { it.environmentId == envId }?.availableRelease,
+            )
+            try {
+                val release = client.checkServerUpdate(spec)
+                val hasNew = currentVersion.isNullOrBlank() || release.version != currentVersion
+                _serverUpdate.value = com.tajchert.trefoil.ui.ServerUpdateUiState(
+                    environmentId = envId,
+                    checking = false,
+                    availableRelease = if (hasNew) release else null,
+                    notice = if (hasNew) {
+                        l10n("Update available: ${release.version}", "发现新版本：${release.version}")
+                    } else {
+                        l10n("T3 Code is up to date ($currentVersion).", "T3 Code 已是最新版本（$currentVersion）。")
+                    },
+                )
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                _serverUpdate.value = _serverUpdate.value.copy(
+                    environmentId = envId,
+                    checking = false,
+                    notice = e.message ?: l10n("Could not check for updates.", "检查更新失败。"),
+                )
+            }
+        }
+    }
+
+    fun applyServerUpdate() {
+        val currentState = state.value
+        val envId = currentState.environment?.id
+        val release = _serverUpdate.value.takeIf { it.environmentId == envId }?.availableRelease ?: return
+        if (_serverUpdate.value.updating || _serverUpdate.value.checking) return
+        scope.launch {
+            _settingsNotice.value = null
+            _serverUpdate.value = _serverUpdate.value.copy(
+                environmentId = envId,
+                updating = true,
+                notice = l10n("Updating T3 Code to ${release.version}…", "正在更新 T3 Code 至 ${release.version}…"),
+            )
+            try {
+                val res = mutationsInFlight.tracked {
+                    client.updateServer(release.version, release.databaseMigration)
+                }
+                _serverUpdate.value = com.tajchert.trefoil.ui.ServerUpdateUiState(
+                    environmentId = envId,
+                    updating = false,
+                    availableRelease = null,
+                    notice = when (res.method) {
+                        "desktop-app" -> l10n("Update staged for ${res.targetVersion}. Restart T3 Code Desktop to finish.", "已准备更新至 ${res.targetVersion}，重启桌面端后生效。")
+                        else -> l10n("Updating server to ${res.targetVersion}. Reconnecting shortly…", "已触发更新至 ${res.targetVersion}，服务端正在重启…")
+                    },
+                )
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                _serverUpdate.value = _serverUpdate.value.copy(
+                    environmentId = envId,
+                    updating = false,
+                    notice = e.message ?: l10n("Server update failed.", "更新服务端失败。"),
+                )
             }
         }
     }

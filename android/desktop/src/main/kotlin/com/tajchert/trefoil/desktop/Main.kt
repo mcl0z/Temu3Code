@@ -270,13 +270,24 @@ private fun DesktopAppContent(model: DesktopAppModel) {
     val threadEnvModeUi = remember(model) {
         ThreadEnvModeUi(onSetEnvMode = model::setEnvMode)
     }
-    val machineExtrasUi = remember(hostResources, pinnedEnvironmentIds, model) {
+    val providerActionBusy by model.providerActionBusy.collectAsState()
+    val settingsNotice by model.settingsNotice.collectAsState()
+    val serverUpdateState by model.serverUpdate.collectAsState()
+    val machineExtrasUi = remember(hostResources, pinnedEnvironmentIds, serverUpdateState, providerActionBusy, settingsNotice, model) {
         MachineExtrasUi(
             onRename = model::renameEnvironment,
             hostResources = hostResources,
             onRefreshHostResources = model::refreshHostResources,
             pinnedEnvironmentIds = pinnedEnvironmentIds,
             onTogglePin = model::togglePinEnvironment,
+            serverUpdate = serverUpdateState,
+            providerActionBusy = providerActionBusy,
+            providerNotice = settingsNotice,
+            onCheckServerUpdate = model::checkServerUpdate,
+            onApplyServerUpdate = model::applyServerUpdate,
+            onRefreshProviders = model::refreshProviders,
+            onUpdateProvider = model::updateProvider,
+            onUpdateAllProviders = model::updateAllProviders,
         )
     }
     val inboxUi = remember(inboxAggregation, inboxRefreshing, inboxOpening, inboxOpenError, model) {
@@ -295,8 +306,6 @@ private fun DesktopAppContent(model: DesktopAppModel) {
     }
     val openedThread by model.openedThread.collectAsState()
     val threadIcons by model.threadIcons.collectAsState()
-    val providerActionBusy by model.providerActionBusy.collectAsState()
-    val settingsNotice by model.settingsNotice.collectAsState()
     val settingsActions = remember(hideTestFiles, providerActionBusy, settingsNotice) {
         SettingsActions(
             onUpdateAppearance = model::updateAppearance,
@@ -319,7 +328,7 @@ private fun DesktopAppContent(model: DesktopAppModel) {
             onRunStorageCleanup = model::runStorageCleanup,
             providerActionBusy = providerActionBusy,
             settingsNotice = settingsNotice,
-            appVersionLabel = "v0.34.10",
+            appVersionLabel = "v0.34.11",
         )
     }
 

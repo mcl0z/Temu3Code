@@ -345,6 +345,88 @@ internal fun WatchMachinesScreen(
                         onClick = onOpenUsage,
                     )
                 }
+
+                // T3 Code server version & update check + Agent providers refresh/update
+                val envServerUpdate = machineExtras.serverUpdate.takeIf { it.environmentId == null || it.environmentId == state.environment?.id }
+                    ?: ServerUpdateUiState()
+                val availableServer = envServerUpdate.availableRelease?.takeIf { it.version.isNotBlank() && it.version != state.serverVersion }
+                val busyKeys = machineExtras.providerActionBusy
+                val refreshingProviders = "refresh_all" in busyKeys || "refresh" in busyKeys || "all" in busyKeys
+                val bannerText = machineExtras.providerNotice ?: envServerUpdate.notice
+                if (!bannerText.isNullOrBlank()) {
+                    item(key = "watch-maint-notice") {
+                        Text(
+                            text = bannerText,
+                            style = TrefoilType.meta.copy(fontSize = 10.5.sp),
+                            color = c.accent,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                        )
+                    }
+                }
+                if (machineExtras.onCheckServerUpdate != null || state.serverVersion != null) {
+                    item(key = "watch-t3-header") { WatchSectionTitle("T3 Code") }
+                    item(key = "watch-t3-check") {
+                        WatchActionPill(
+                            label = if (envServerUpdate.checking) tr("Checking updates…", "正在检查更新…") else tr("Check for updates", "检查更新"),
+                            subtitle = state.serverVersion?.let { tr("Version $it", "版本 $it") } ?: tr("Server version", "服务端版本"),
+                            icon = TfIcons.Refresh,
+                            enabled = !envServerUpdate.checking && !envServerUpdate.updating && machineExtras.onCheckServerUpdate != null,
+                            onClick = { machineExtras.onCheckServerUpdate?.invoke() },
+                        )
+                    }
+                    if (availableServer != null && !state.serverSelfUpdateCapability.isNullOrBlank() && machineExtras.onApplyServerUpdate != null) {
+                        item(key = "watch-t3-apply") {
+                            WatchActionPill(
+                                label = if (envServerUpdate.updating) tr("Updating server…", "正在更新服务端…") else tr("Update to ${availableServer.version}", "更新至 ${availableServer.version}"),
+                                icon = TfIcons.Refresh,
+                                containerColor = c.accent.copy(alpha = 0.2f),
+                                contentColor = c.accent,
+                                borderColor = c.accent.copy(alpha = 0.6f),
+                                enabled = !envServerUpdate.updating && !envServerUpdate.checking,
+                                onClick = { machineExtras.onApplyServerUpdate.invoke() },
+                            )
+                        }
+                    }
+                }
+                if (machineExtras.onRefreshProviders != null) {
+                    item(key = "watch-prov-header") { WatchSectionTitle(tr("Agent providers", "智能体提供方")) }
+                    item(key = "watch-prov-refresh") {
+                        WatchActionPill(
+                            label = if (refreshingProviders) tr("Refreshing providers…", "正在刷新提供方…") else tr("Refresh providers", "刷新提供方"),
+                            subtitle = tr("${state.providers.size} configured", "已配置 ${state.providers.size} 个"),
+                            icon = TfIcons.Refresh,
+                            enabled = !refreshingProviders,
+                            onClick = { machineExtras.onRefreshProviders.invoke() },
+                        )
+                    }
+                    val updatableProviders = state.providers.filter { it.updateAvailable }
+                    if (updatableProviders.isNotEmpty()) {
+                        items(updatableProviders, key = { "watch-prov-upd:${it.instanceId}:${it.driver}" }) { provider ->
+                            val isUpd = provider.instanceId in busyKeys || provider.driver in busyKeys
+                            val verLine = buildList {
+                                provider.version?.takeIf { it.isNotBlank() }?.let(::add)
+                                provider.latestVersion?.takeIf { it.isNotBlank() }?.let { add(tr("Latest $it", "最新 $it")) }
+                            }.joinToString(" · ")
+                            WatchActionPill(
+                                label = if (isUpd) tr("Updating ${providerDisplayName(provider)}…", "正在更新 ${providerDisplayName(provider)}…")
+                                else tr("Update ${providerDisplayName(provider)}", "更新 ${providerDisplayName(provider)}"),
+                                subtitle = verLine.ifEmpty { null },
+                                icon = TfIcons.Refresh,
+                                containerColor = c.accent.copy(alpha = 0.16f),
+                                contentColor = c.accent,
+                                borderColor = c.accent.copy(alpha = 0.55f),
+                                enabled = state.canManageProviders && !isUpd && machineExtras.onUpdateProvider != null,
+                                onClick = {
+                                    machineExtras.onUpdateProvider?.invoke(
+                                        provider.driver,
+                                        provider.instanceId.takeIf { it.isNotBlank() },
+                                        provider.latestVersion,
+                                    )
+                                },
+                            )
+                        }
+                    }
+                }
             }
 
             if (sortedEnvs.isNotEmpty()) {

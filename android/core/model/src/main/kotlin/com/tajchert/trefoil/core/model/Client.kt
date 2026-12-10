@@ -495,6 +495,28 @@ data class ClientState(
     val canWriteAccess: Boolean = false,
     /** Live server settings mirrored from config snapshot and `settingsUpdated`. */
     val serverSettings: ServerSettingsState = ServerSettingsState(),
+    /** Connected T3 Code server version reported in `config.environment.serverVersion`. */
+    val serverVersion: String? = null,
+    /** Highest database migration held by the connected server (`config.environment.databaseMigration`). */
+    val serverDatabaseMigration: Int? = null,
+    /** Server supports `server.getNpmRelease` (`capabilities.npmReleaseLookup`). */
+    val npmReleaseLookupSupported: Boolean = false,
+    /** Server self-update mode (`capabilities.serverSelfUpdate`: "boot-service" | "respawn" | "desktop-managed"). */
+    val serverSelfUpdateCapability: String? = null,
+)
+
+/** Result of `server.getNpmRelease` (checking latest or nightly T3 Code release). */
+data class ServerNpmReleaseInfo(
+    val version: String,
+    val databaseMigration: Int? = null,
+)
+
+/** Result of `server.updateServer` (self-update trigger). */
+data class ServerSelfUpdateResultInfo(
+    val targetVersion: String,
+    val method: String,
+    val updateId: String? = null,
+    val desktopUpdateToken: String? = null,
 )
 
 /** State of the selected thread's server history paging (`GET /api/orchestration/threads/{id}/history`). */
@@ -705,6 +727,10 @@ interface TrefoilClient {
     suspend fun refreshProviders(refreshModels: Boolean = true, reloadSecrets: Boolean = true, instanceId: String? = null) {}
     /** Runs a server-managed provider CLI update (`server.updateProvider`). */
     suspend fun updateProvider(driver: String, instanceId: String? = null, targetVersion: String? = null) {}
+    /** Checks the server's configured npm registry for a release (`server.getNpmRelease`, e.g. spec="latest" or "nightly"). */
+    suspend fun checkServerUpdate(spec: String): ServerNpmReleaseInfo { error("Server update check is unavailable") }
+    /** Triggers a server-managed self-update (`server.updateServer`). */
+    suspend fun updateServer(targetVersion: String, targetDatabaseMigration: Int? = null): ServerSelfUpdateResultInfo { error("Server self-update is unavailable") }
     /** Patches server settings (`server.updateSettings`). */
     suspend fun updateServerSettings(patch: Map<String, Any?>) {}
     /** Updates a provider instance's display name, accent color, or enabled state via `server.updateSettings` `providerInstanceMutation`. */

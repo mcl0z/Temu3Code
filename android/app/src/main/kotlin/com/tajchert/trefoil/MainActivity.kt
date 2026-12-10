@@ -389,13 +389,24 @@ class MainActivity : ComponentActivity() {
             val threadEnvModeUi = remember(model) {
                 com.tajchert.trefoil.ui.ThreadEnvModeUi(onSetEnvMode = model::setEnvMode)
             }
-            val machineExtrasUi = remember(hostResources, pinnedEnvironmentIds, model) {
+            val providerActionBusy by model.providerActionBusy.collectAsStateWithLifecycle()
+            val settingsNotice by model.settingsNotice.collectAsStateWithLifecycle()
+            val serverUpdateState by model.serverUpdate.collectAsStateWithLifecycle()
+            val machineExtrasUi = remember(hostResources, pinnedEnvironmentIds, serverUpdateState, providerActionBusy, settingsNotice, model) {
                 com.tajchert.trefoil.ui.MachineExtrasUi(
                     onRename = model::renameEnvironment,
                     hostResources = hostResources,
                     onRefreshHostResources = model::refreshHostResources,
                     pinnedEnvironmentIds = pinnedEnvironmentIds,
                     onTogglePin = model::togglePinEnvironment,
+                    serverUpdate = serverUpdateState,
+                    providerActionBusy = providerActionBusy,
+                    providerNotice = settingsNotice,
+                    onCheckServerUpdate = model::checkServerUpdate,
+                    onApplyServerUpdate = model::applyServerUpdate,
+                    onRefreshProviders = model::refreshProviders,
+                    onUpdateProvider = model::updateProvider,
+                    onUpdateAllProviders = model::updateAllProviders,
                 )
             }
             val inboxUi = remember(inboxAggregation, inboxRefreshing, inboxOpening, inboxOpenError, model) {
@@ -421,8 +432,6 @@ class MainActivity : ComponentActivity() {
                     onImportImage = model::importThreadIconImage,
                 )
             }
-            val providerActionBusy by model.providerActionBusy.collectAsStateWithLifecycle()
-            val settingsNotice by model.settingsNotice.collectAsStateWithLifecycle()
             val settingsActions = remember(keepConnected, agentNotifications, hideTestFiles, providerActionBusy, settingsNotice) {
                 SettingsActions(
                     onUpdateAppearance = model::updateAppearance,
@@ -445,7 +454,7 @@ class MainActivity : ComponentActivity() {
                     onRunStorageCleanup = model::runStorageCleanup,
                     providerActionBusy = providerActionBusy,
                     settingsNotice = settingsNotice,
-                    appVersionLabel = "v0.34.10",
+                    appVersionLabel = "v0.34.11",
                 )
             }
             val watchHardware = remember { com.tajchert.trefoil.watch.isWatchHardware(this@MainActivity) }

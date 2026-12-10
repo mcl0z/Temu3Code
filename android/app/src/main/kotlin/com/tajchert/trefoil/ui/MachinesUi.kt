@@ -40,6 +40,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -60,12 +61,28 @@ import java.util.Locale
 import kotlin.math.round
 import kotlin.math.roundToInt
 
+data class ServerUpdateUiState(
+    val environmentId: String? = null,
+    val checking: Boolean = false,
+    val updating: Boolean = false,
+    val availableRelease: ServerNpmReleaseInfo? = null,
+    val notice: String? = null,
+)
+
 internal data class MachineExtrasUi(
     val onRename: ((SavedEnvironment, String) -> Unit)? = null,
     val hostResources: HostResourcesSnapshot? = null,
     val onRefreshHostResources: (() -> Unit)? = null,
     val pinnedEnvironmentIds: Set<String> = emptySet(),
     val onTogglePin: ((SavedEnvironment) -> Unit)? = null,
+    val serverUpdate: ServerUpdateUiState = ServerUpdateUiState(),
+    val providerActionBusy: Set<String> = emptySet(),
+    val providerNotice: String? = null,
+    val onCheckServerUpdate: (() -> Unit)? = null,
+    val onApplyServerUpdate: (() -> Unit)? = null,
+    val onRefreshProviders: (() -> Unit)? = null,
+    val onUpdateProvider: ((driver: String, instanceId: String?, targetVersion: String?) -> Unit)? = null,
+    val onUpdateAllProviders: (() -> Unit)? = null,
 )
 
 /** Moves environments whose id is in [pinnedIds] to the front while preserving relative order in both groups. */
@@ -647,7 +664,324 @@ private fun MachineInspector(
             }
             val card = RoundedCornerShape(16.dp)
             RoutesSection(environment, activeRoute, onAllowLocalHttp, Modifier.fillMaxWidth().clip(card).background(c.s1).border(1.dp, c.line, card).padding(horizontal = 20.dp, vertical = 18.dp), enabled = !state.busy)
+            if (live) {
+                val extras = LocalMachineExtras.current
+                val envServerUpdate = extras.serverUpdate.takeIf { it.environmentId == null || it.environmentId == environment.id } ?: ServerUpdateUiState()
+                val statusBanner = extras.providerNotice ?: envServerUpdate.notice
+                if (!statusBanner.isNullOrBlank()) {
+                    Text(
+                        text = statusBanner,
+                        style = TrefoilType.meta,
+                        color = c.muted,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                }
+                T3ServerUpdateSection(
+                    state = state,
+                    updateState = envServerUpdate,
+                    onCheckUpdate = extras.onCheckServerUpdate,
+                    onApplyUpdate = extras.onApplyServerUpdate,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                MachineProvidersSection(
+                    state = state,
+                    busyKeys = extras.providerActionBusy,
+                    onRefreshProviders = extras.onRefreshProviders,
+                    onUpdateProvider = extras.onUpdateProvider,
+                    onUpdateAllProviders = extras.onUpdateAllProviders,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
+        }
+    }
+}
+
+@Composable
+private fun T3ServerUpdateSection(
+    state: ClientState,
+    updateState: ServerUpdateUiState,
+    onCheckUpdate: (() -> Unit)?,
+    onApplyUpdate: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    val card = RoundedCornerShape(16.dp)
+    val currentVersion = state.serverVersion
+    val available = updateState.availableRelease?.takeIf { it.version.isNotBlank() && it.version != currentVersion }
+    val canSelfUpdate = !state.serverSelfUpdateCapability.isNullOrBlank()
+    val checking = updateState.checking
+    val updating = updateState.updating
+
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("T3 Code", style = TrefoilType.section, color = c.muted, modifier = Modifier.padding(horizontal = 4.dp))
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(card)
+                .background(c.s1)
+                .border(1.dp, c.line, card),
+        ) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = currentVersion?.let { tr("Version $it", "版本 $it") } ?: tr("Version unknown", "版本未知"),
+                    style = TrefoilType.rowTitle.copy(fontSize = 14.5.sp),
+                    color = c.text,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (available != null) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = c.accentSoft,
+                    ) {
+                        Text(
+                            text = tr("Latest ${available.version}", "最新 ${available.version}"),
+                            style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+                            color = c.accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                }
+            }
+            if (onCheckUpdate != null) {
+                HorizontalDivider(color = c.line.copy(alpha = 0.65f))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .handPointer(!checking && !updating)
+                        .clickable(enabled = !checking && !updating, role = Role.Button, onClick = onCheckUpdate)
+                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (checking) {
+                        WorkingSpinner(size = 18.dp, color = c.accent)
+                    } else {
+                        Icon(TfIcons.Refresh, null, Modifier.size(18.dp), tint = c.text)
+                    }
+                    Text(
+                        text = if (checking) tr("Checking for updates…", "正在检查更新…") else tr("Check for updates", "检查更新"),
+                        style = TrefoilType.rowTitle.copy(fontSize = 14.5.sp),
+                        color = if (checking) c.muted else c.text,
+                        maxLines = 1,
+                    )
+                }
+            }
+            if (available != null) {
+                HorizontalDivider(color = c.line.copy(alpha = 0.65f))
+                if (canSelfUpdate && onApplyUpdate != null) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .handPointer(!updating && !checking)
+                            .clickable(enabled = !updating && !checking, role = Role.Button, onClick = onApplyUpdate)
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        if (updating) {
+                            WorkingSpinner(size = 18.dp, color = c.accent)
+                        } else {
+                            Icon(TfIcons.Refresh, null, Modifier.size(18.dp), tint = c.accent)
+                        }
+                        Text(
+                            text = if (updating) {
+                                tr("Updating to ${available.version}…", "正在更新至 ${available.version}…")
+                            } else {
+                                tr("Update to ${available.version}", "更新至 ${available.version}")
+                            },
+                            style = TrefoilType.rowTitle.copy(fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold),
+                            color = c.accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                } else {
+                    Text(
+                        text = tr("Run `t3 update` on the host to install ${available.version}.", "请在主机上运行 `t3 update` 安装 ${available.version}。"),
+                        style = TrefoilType.meta,
+                        color = c.muted,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MachineProvidersSection(
+    state: ClientState,
+    busyKeys: Set<String>,
+    onRefreshProviders: (() -> Unit)?,
+    onUpdateProvider: ((driver: String, instanceId: String?, targetVersion: String?) -> Unit)?,
+    onUpdateAllProviders: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    val card = RoundedCornerShape(16.dp)
+    val refreshing = "refresh_all" in busyKeys || "refresh" in busyKeys || "all" in busyKeys
+    val updatingAll = "update_all" in busyKeys || "updateAll" in busyKeys
+    val updatableCount = remember(state.providers) { state.providers.count { it.updateAvailable } }
+
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = tr("Agent providers", "智能体提供方"),
+            style = TrefoilType.section,
+            color = c.muted,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(card)
+                .background(c.s1)
+                .border(1.dp, c.line, card),
+        ) {
+            if (onRefreshProviders != null) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .handPointer(!refreshing)
+                        .clickable(enabled = !refreshing, role = Role.Button, onClick = onRefreshProviders)
+                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (refreshing) {
+                        WorkingSpinner(size = 18.dp, color = c.accent)
+                    } else {
+                        Icon(TfIcons.Refresh, null, Modifier.size(18.dp), tint = c.text)
+                    }
+                    Text(
+                        text = if (refreshing) tr("Refreshing providers…", "正在刷新提供方…") else tr("Refresh providers", "刷新提供方"),
+                        style = TrefoilType.rowTitle.copy(fontSize = 14.5.sp),
+                        color = if (refreshing) c.muted else c.text,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                    )
+                    if (updatableCount > 1 && state.canManageProviders && onUpdateAllProviders != null) {
+                        Surface(
+                            onClick = onUpdateAllProviders,
+                            enabled = !updatingAll,
+                            shape = RoundedCornerShape(999.dp),
+                            color = c.accentSoft,
+                            border = BorderStroke(1.dp, c.accent.copy(alpha = 0.45f)),
+                        ) {
+                            Row(
+                                Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                if (updatingAll) WorkingSpinner(size = 12.dp, color = c.accent)
+                                Text(
+                                    text = tr("Update all ($updatableCount)", "全部更新 ($updatableCount)"),
+                                    style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+                                    color = c.accent,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (state.providers.isEmpty()) {
+                HorizontalDivider(color = c.line.copy(alpha = 0.65f))
+                Text(
+                    text = tr("No providers reported yet.", "暂未探测到智能体提供方。"),
+                    style = TrefoilType.meta,
+                    color = c.muted,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                )
+            } else {
+                state.providers.forEach { provider ->
+                    HorizontalDivider(color = c.line.copy(alpha = 0.65f))
+                    val displayName = providerDisplayName(provider)
+                    val updating = provider.instanceId in busyKeys ||
+                        provider.driver in busyKeys ||
+                        provider.updateStatus.equals("updating", ignoreCase = true) ||
+                        provider.updateStatus.equals("running", ignoreCase = true)
+                    val versionPart = provider.version?.takeIf { it.isNotBlank() }
+                    val latestPart = provider.latestVersion?.takeIf { it.isNotBlank() && provider.updateAvailable }
+                    val statusPart = when {
+                        updating -> tr("Updating…", "正在更新…")
+                        !provider.enabled -> tr("Disabled", "已停用")
+                        provider.status.equals("ready", ignoreCase = true) -> tr("Ready", "就绪")
+                        provider.status.equals("unauthenticated", ignoreCase = true) -> tr("Sign in required", "需要登录")
+                        provider.status.equals("error", ignoreCase = true) -> tr("Error", "异常")
+                        provider.status.equals("warning", ignoreCase = true) || provider.status.equals("degraded", ignoreCase = true) -> tr("Warning", "警告")
+                        else -> provider.status?.takeIf { it.isNotBlank() }
+                    }
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        ProviderMark(provider.driver, null, Modifier.size(20.dp))
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = displayName,
+                                style = TrefoilType.rowTitle.copy(fontSize = 14.5.sp),
+                                color = if (provider.enabled) c.text else c.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val detailLine = buildList {
+                                if (versionPart != null) add(versionPart)
+                                if (latestPart != null) add(tr("Latest $latestPart", "最新 $latestPart"))
+                                else if (versionPart == null && statusPart != null) add(statusPart)
+                                else if (updating) add(tr("Updating…", "正在更新…"))
+                            }.joinToString(" · ")
+                            if (detailLine.isNotEmpty()) {
+                                Text(
+                                    text = detailLine,
+                                    style = TrefoilType.meta,
+                                    color = if (latestPart != null) c.accent else c.muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (updating) {
+                            WorkingSpinner(size = 16.dp, color = c.accent)
+                        } else if (provider.updateAvailable && state.canManageProviders && onUpdateProvider != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    onUpdateProvider(
+                                        provider.driver,
+                                        provider.instanceId.takeIf { it.isNotBlank() },
+                                        provider.latestVersion,
+                                    )
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                border = BorderStroke(1.dp, c.accent.copy(alpha = 0.55f)),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = c.accent),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                modifier = Modifier.height(30.dp),
+                            ) {
+                                Text(
+                                    text = tr("Update", "更新"),
+                                    style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

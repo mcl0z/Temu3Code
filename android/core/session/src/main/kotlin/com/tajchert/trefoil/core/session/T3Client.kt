@@ -776,7 +776,13 @@ class T3Client(
             val issues = (config.obj("environment").obj("capabilities")["issues"] as? JsonPrimitive)?.booleanOrNull == true
             val handoffSupported = threadHandoffSupported(config)
             val workspaceMoves = threadWorkspaceMovesSupported(config)
-            val issueLinkedThreads = issues && (config.obj("environment").obj("capabilities")["issueLinkedThreads"] as? JsonPrimitive)?.booleanOrNull == true
+            val envJson = config.obj("environment")
+            val envCaps = envJson.obj("capabilities")
+            val serverVer = envJson.string("serverVersion").trim().takeIf { it.isNotEmpty() }
+            val serverDbMigration = (envJson["databaseMigration"] as? JsonPrimitive)?.intOrNull
+            val npmReleaseLookup = (envCaps["npmReleaseLookup"] as? JsonPrimitive)?.booleanOrNull == true
+            val serverSelfUpdateCap = (envCaps["serverSelfUpdate"] as? JsonPrimitive)?.takeUnless { it is JsonNull }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            val issueLinkedThreads = issues && (envCaps["issueLinkedThreads"] as? JsonPrimitive)?.booleanOrNull == true
             // The capability only says the server honors `enablePreviewTunnel` (absent where the tunnel cannot be switched off);
             // whether the tunnel is off comes from the config's effective value.
             val tunnel = PreviewTunnelConfig().withConfig(config)
@@ -804,7 +810,7 @@ class T3Client(
                 update { it.copy(canManageProviders = mayManageProviders, usageAccessAnswers = settingsProviderInstances?.let(::usageAccessAnswers)) }
                 // An early shell synchronized before its origin was known has a checkpoint without its cursor.
                 if (shellSynced) checkpointShell(marker = false)
-                update { it.copy(connection = ConnectionStatus.Connected, threadActionsConfigured = true, activeRoute = route, canReadUsage = mayReadUsage, models = models, providers = providers, providerCommands = commands, defaultRuntimeMode = defaultMode, defaultThreadEnvMode = defaultEnvMode, defaultModelSelection = defaultModel, projectDefaults = projectDefaults, modelPreferences = preferences, serverSettings = parsedServerSettings, threadStopSupported = threadStop, sideChatsSupported = sideChats, threadWorkspaceMovesSupported = workspaceMoves, issuesSupported = issues, issueLinkedThreadsSupported = issueLinkedThreads, pullRequestsSupported = pullRequestsCapable, pullRequestChecksSupported = pullRequestChecksCapable, threadHandoffSupported = handoffSupported, canWriteSourceControl = mayWriteSourceControl, canWriteAccess = mayWriteAccess, previewTunnelSetting = tunnel.capability, previewTunnelDisabled = tunnel.disabled,
+                update { it.copy(connection = ConnectionStatus.Connected, threadActionsConfigured = true, activeRoute = route, canReadUsage = mayReadUsage, models = models, providers = providers, providerCommands = commands, defaultRuntimeMode = defaultMode, defaultThreadEnvMode = defaultEnvMode, defaultModelSelection = defaultModel, projectDefaults = projectDefaults, modelPreferences = preferences, serverSettings = parsedServerSettings, serverVersion = serverVer, serverDatabaseMigration = serverDbMigration, npmReleaseLookupSupported = npmReleaseLookup, serverSelfUpdateCapability = serverSelfUpdateCap, threadStopSupported = threadStop, sideChatsSupported = sideChats, threadWorkspaceMovesSupported = workspaceMoves, issuesSupported = issues, issueLinkedThreadsSupported = issueLinkedThreads, pullRequestsSupported = pullRequestsCapable, pullRequestChecksSupported = pullRequestChecksCapable, threadHandoffSupported = handoffSupported, canWriteSourceControl = mayWriteSourceControl, canWriteAccess = mayWriteAccess, previewTunnelSetting = tunnel.capability, previewTunnelDisabled = tunnel.disabled,
                     selectedModel = it.selectedModel?.let { selected -> models.firstOrNull { m -> m.instanceId == selected.instanceId && m.model == selected.model } ?: selected }) }
                 // Route hints (a second config snapshot and the link-state read) would compete with the snapshot on a slow
                 // link; they wait for the shell's synchronized marker.
@@ -3604,6 +3610,65 @@ class T3Client(
                 applyConfigProviders(mergeProviders(configProviders, returned))
             }
         }
+    }
+
+    override suspend fun checkServerUpdate(spec: String): ServerNpmReleaseInfo {
+        val cleanSpec = spec.trim().ifEmpty { "latest" }
+        val epoch = synchronized(lifecycleLock) {
+            check(socket != null && state.value.connection == ConnectionStatus.Connected) { "Connect before checking updates" }
+            generation
+        }
+        val payload = buildJsonObject { put("spec", cleanSpec) }
+        val reply = try {
+            rpc(
+                "server.getNpmRelease",
+                payload,
+                epoch,
+                timeoutMillis = maxOf(requestTimeoutMillis, 20_000L),
+            ).jsonObject
+        } catch (error: ServerRejected) {
+            val reason = error.error?.string("reason")?.takeIf { it.isNotBlank() }
+                ?: error.error?.string("message")?.takeIf { it.isNotBlank() }
+                ?: error.reason?.reason?.takeIf { it.isNotBlank() }
+            throw IllegalStateException(reason ?: "Could not check server updates", error)
+        }
+        val version = reply.string("version").trim()
+        check(version.isNotEmpty()) { "Server returned an empty version" }
+        val migration = (reply["databaseMigration"] as? JsonPrimitive)?.intOrNull
+        return ServerNpmReleaseInfo(version = version, databaseMigration = migration)
+    }
+
+    override suspend fun updateServer(targetVersion: String, targetDatabaseMigration: Int?): ServerSelfUpdateResultInfo = mutating {
+        val cleanVersion = targetVersion.trim()
+        require(cleanVersion.isNotEmpty()) { "Target version is required" }
+        val epoch = synchronized(lifecycleLock) {
+            check(socket != null && state.value.connection == ConnectionStatus.Connected) { "Connect before updating server" }
+            generation
+        }
+        val payload = buildJsonObject {
+            put("targetVersion", cleanVersion)
+            if (targetDatabaseMigration != null) put("targetDatabaseMigration", targetDatabaseMigration)
+        }
+        val reply = try {
+            rpc(
+                "server.updateServer",
+                payload,
+                epoch,
+                guard = { state.value.connection == ConnectionStatus.Connected },
+                timeoutMillis = maxOf(requestTimeoutMillis, 180_000L),
+            ).jsonObject
+        } catch (error: ServerRejected) {
+            val reason = error.error?.string("reason")?.takeIf { it.isNotBlank() }
+                ?: error.error?.string("message")?.takeIf { it.isNotBlank() }
+                ?: error.reason?.reason?.takeIf { it.isNotBlank() }
+            throw IllegalStateException(reason ?: "Server update failed", error)
+        }
+        ServerSelfUpdateResultInfo(
+            targetVersion = reply.string("targetVersion").trim().ifEmpty { cleanVersion },
+            method = reply.string("method").trim(),
+            updateId = (reply["updateId"] as? JsonPrimitive)?.takeUnless { it is JsonNull }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            desktopUpdateToken = (reply["desktopUpdateToken"] as? JsonPrimitive)?.takeUnless { it is JsonNull }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+        )
     }
 
     override suspend fun updateServerSettings(patch: Map<String, Any?>): Unit = mutating {
