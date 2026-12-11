@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -216,363 +217,314 @@ class MainActivity : ComponentActivity() {
             model.keepAliveActive.collect { active -> if (!active && !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) unregisterNetworkCallback() }
         }
         setContent {
-            val state by model.state.collectAsStateWithLifecycle()
-            val screenViewer by model.screenSessions.state.collectAsStateWithLifecycle()
-            val downloads by model.fileDownloads.state.collectAsStateWithLifecycle()
-            val environments by model.environments.collectAsStateWithLifecycle()
-            val draft by model.draft.collectAsStateWithLifecycle()
-            val notice by model.notice.collectAsStateWithLifecycle()
-            val sendOutcomes by model.sendOutcomes.collectAsStateWithLifecycle()
-            val sendsInFlight by model.sendsInFlight.collectAsStateWithLifecycle()
-            val stopPending by model.stopPending.collectAsStateWithLifecycle()
-            val queueOperations by model.queueOperationPending.collectAsStateWithLifecycle()
-            val working by model.working.collectAsStateWithLifecycle()
-            val sshHostKey by model.sshHostKey.collectAsStateWithLifecycle()
-            val sshLogin by model.sshLogin.collectAsStateWithLifecycle()
-            val connectionAttempt by model.connectionAttempt.collectAsStateWithLifecycle()
-            val machineProbes by model.machineProbes.collectAsStateWithLifecycle()
-            val usage by model.usage.collectAsStateWithLifecycle()
-            val issueList by model.issues.collectAsStateWithLifecycle()
-            val issueDetail by model.issueDetail.collectAsStateWithLifecycle()
-            val issueLinkPending by model.issueLinkPending.collectAsStateWithLifecycle()
-            val issueStart by model.issueStart.collectAsStateWithLifecycle()
-            val issueLinkNotice by model.issueLinkNotice.collectAsStateWithLifecycle()
-            val issuesUi = remember(issueList, issueDetail, issueLinkPending, issueStart, issueLinkNotice) {
-                IssuesUi(issueList, issueDetail, model.issuesController::open, model.issuesController::setQuery, model.issuesController::refresh,
-                    model.issuesController::loadMore, model.issuesController::retry, model.issueDetailController::open,
-                    model.issueDetailController::refresh, model.issueDetailController::retry, model.issueDetailController::loadOlderComments,
-                    model::openIssueThread, model.issuesController::resolveLink, model::linkIssue, model::unlinkIssue, issueLinkPending,
-                    issueStart, model::startThreadFromIssue, model::replaceIssueStartDraft, model::keepIssueStartDraft, model::cancelIssueStart,
-                    issueLinkNotice, model::retryIssueLink, model::dismissIssueLinkNotice, onRetryTracker = model.issuesController::retryTracker)
-            }
-            val keepConnected by model.keepConnected.collectAsStateWithLifecycle()
-            val hideTestFiles by model.hideTestFiles.collectAsStateWithLifecycle()
-            val changesUi = remember(hideTestFiles) { ChangesUi(model::loadTurnDiff, hideTestFiles, model::setHideTestFiles) }
-            val pullRequestUi = remember {
-                PullRequestUi(
-                    model::prPanel, model::refreshPullRequest, model::loadPullRequestDiff, model::runPullRequestAction, model::commentOnPullRequest,
-                    model.pullRequestBusy, model.pullRequestErrors, model::dismissPullRequestError,
-                    loadFilesViewed = model::loadPullRequestFilesViewed, setFileViewed = model::setPullRequestFileViewed,
-                    hideViewed = model.hideViewedFiles, onHideViewedChange = model::setHideViewedFiles,
-                )
-            }
-            val agentNotifications by model.agentNotifications.collectAsStateWithLifecycle()
-            val openedThread by model.openedThread.collectAsStateWithLifecycle()
-            val portBrowser by model.portForwards.browser.collectAsStateWithLifecycle()
-            val stoppedForwards by model.portForwards.stoppedNotices.collectAsStateWithLifecycle()
-            val refreshing by model.isRefreshing.collectAsStateWithLifecycle()
-            // New-thread records and first-line reply previews change only on visible edits, not on every reply keystroke.
-            val newThreadDrafts by model.newThreadComposerDrafts.collectAsStateWithLifecycle()
-            val replyPreviews by model.replyDraftPreviews.collectAsStateWithLifecycle()
-            val draftsLoaded by model.composerDraftsLoaded.collectAsStateWithLifecycle()
-            val composerDraftUi = remember(newThreadDrafts, replyPreviews, draftsLoaded) {
-                ComposerDraftUi(newThreadDrafts + replyPreviews, model::composerDraft, model::updateComposerDraft, model::clearComposerDraft,
-                    model::discardComposerDraft, model::restoreComposerDraft, model::moveComposerDraft, model::updateComposerDraftText, draftsLoaded,
-                    updateWithEnv = model::updateComposerDraftWithEnv)
-            }
-            val composerAttachmentsMap by model.composerAttachments.collectAsStateWithLifecycle()
-            val attachmentUploading by model.attachmentUploading.collectAsStateWithLifecycle()
-            val attachmentUploadProgress by model.attachmentUploadProgress.collectAsStateWithLifecycle()
-            val attachmentError by model.attachmentError.collectAsStateWithLifecycle()
-            val composerAttachmentUi = remember(composerAttachmentsMap, Triple(attachmentUploading, attachmentUploadProgress, attachmentError)) {
-                ComposerAttachmentUi(
-                    pendingForKey = { key -> composerAttachmentsMap[key].orEmpty() },
-                    uploading = attachmentUploading,
-                    uploadProgress = attachmentUploadProgress,
-                    error = attachmentError,
-                    onAddUris = model::addComposerAttachments,
-                    onRemove = model::removeComposerAttachment,
-                    onClearError = model::clearAttachmentError,
-                    onReplace = model::replaceComposerAttachment,
-                )
-            }
-            val dismissedSuggestions by model.dismissedPromptSuggestions.collectAsStateWithLifecycle()
-            val sideChatState by model.sideChat.collectAsStateWithLifecycle()
-            val sideChatUi = remember(sideChatState) { SideChatUi(sideChatState.inFlight, sideChatState.result, model::startSideChat, model::consumeSideChatResult, model::deleteSideChat) }
-            val handoffState by model.handoff.state.collectAsStateWithLifecycle()
-            // The take-over card follows the current selection and its shell row on every recomposition.
-            val adoption = threadAdoption(handoffState, state)
-            val environmentIdentities = remember(environments) { environments.associate { it.id to it.name } }
-            val handoffUi = remember(handoffState, environmentIdentities, state.threadHandoffSupported, state.canWriteThreads, state.connection, state.shellLive, adoption) {
-                handoffUi(handoffState, environments, state, model.handoff, model::openHandoffThread)
-            }
-            val workspaceMissing by model.workspaceRecovery.state.collectAsStateWithLifecycle()
-            val workspaceMoves by model.workspaceMoves.state.collectAsStateWithLifecycle()
-            val canMoveWorkspace = workspaceMoves.allows(state)
-            val workspaceUi = remember(workspaceMissing, workspaceMoves, canMoveWorkspace) {
-                ThreadWorkspaceUi(workspaceMissing, canMoveWorkspace, workspaceMoves.sheet, workspaceMoves.busy, model.workspaceRecovery::checkAgain,
-                    model.workspaceMoves::openSheet, model.workspaceMoves::move, model.workspaceMoves::closeSheet)
-            }
-            val promptSuggestionUi = remember(dismissedSuggestions) { PromptSuggestionUi(dismissedSuggestions, model::dismissPromptSuggestion) }
-            val mcpSignInState by model.mcpSignIn.state.collectAsStateWithLifecycle()
-            val mcpSignInUi = remember(mcpSignInState, state.environment?.id, state.connection, state.canManageProviders) {
-                mcpSignInUi(mcpSignInState, state, model.mcpSignIn)
-            }
-            val conversationExtrasUi = remember(model) {
-                ConversationExtrasUi(
-                    onSetRuntimeMode = model::setRuntimeMode,
-                    onSetInteractionMode = model::setInteractionMode,
-                    onApproveProposedPlan = model::approveProposedPlan,
-                    onAnswerSecretRequest = model::answerSecretRequest,
-                    onAnswerLinkRequest = model::answerLinkRequest,
-                    onAnswerFeedbackRequest = model::answerFeedbackRequest,
-                    onRespondWithFeedback = model::respondWithFeedback,
-                    onDismissUserInput = model::dismissUserInput,
-                    onRespondChildApproval = model::respondChildApproval,
-                    observeCommandOutput = model::observeCommandOutput,
-                    onForceStopThread = model::forceStopThread,
-                    onSetTodoBarTucked = model::setTodoBarTucked,
-                    resolveRollbackTarget = model::resolveRollbackTarget,
-                    onRollbackCheckpoint = model::rollbackCheckpoint,
-                    onEditQueuedMessage = model::editQueued,
-                    onSearchProjectEntries = model::searchProjectEntries,
-                    onSearchThreadMessages = model::searchThreadMessages,
-                    onBrowseFilesystem = model::browseFilesystem,
-                    onEnsureProjectForDirectory = model::ensureProjectForDirectory,
-                    onRefreshProviderWorkspaceCommands = model::refreshProviderWorkspaceCommands,
-                )
-            }
             val appearance by model.appearance.collectAsStateWithLifecycle()
-            val promptTemplates by model.promptTemplates.collectAsStateWithLifecycle()
-            val promptTemplateChipsVisible by model.promptTemplateChipsVisible.collectAsStateWithLifecycle()
-            val promptTemplatesUi = remember(promptTemplates, promptTemplateChipsVisible, model) {
-                PromptTemplatesUi(
-                    templates = promptTemplates,
-                    chipsVisible = promptTemplateChipsVisible,
-                    onSetChipsVisible = model::setPromptTemplateChipsVisible,
-                    onSave = model::savePromptTemplate,
-                    onDelete = model::deletePromptTemplate,
-                    onMove = model::movePromptTemplate,
-                    onResetDefaults = model::resetPromptTemplates,
-                )
-            }
-            val inboxAggregation by model.inbox.collectAsStateWithLifecycle()
-            val inboxRefreshing by model.inboxRefreshing.collectAsStateWithLifecycle()
-            val inboxOpening by model.inboxOpening.collectAsStateWithLifecycle()
-            val inboxOpenError by model.inboxOpenError.collectAsStateWithLifecycle()
-            val hostResources by model.hostResources.collectAsStateWithLifecycle()
-            val pinnedEnvironmentIds by model.pinnedEnvironmentIds.collectAsStateWithLifecycle()
-            val pinnedBrowserHeaderThreads by model.pinnedBrowserHeaderThreads.collectAsStateWithLifecycle()
-            val hiddenBrowserHeaderThreads by model.hiddenBrowserHeaderThreads.collectAsStateWithLifecycle()
-            val threadReadWatermarks by model.threadReadWatermarks.collectAsStateWithLifecycle()
-            val answersPending by model.answersPending.collectAsStateWithLifecycle()
-            val threadReadUi = remember(threadReadWatermarks, model) {
-                com.tajchert.trefoil.ui.ThreadReadUi(
-                    readWatermarks = threadReadWatermarks,
-                    onMarkRead = model::markThreadRead,
-                )
-            }
-            var threadVisibleOnScreen by remember { mutableStateOf(false) }
-            val activeThreadReadAnchor = remember(state.environment?.id, state.selectedThreadId, state.threads) {
-                val envId = state.environment?.id
-                val tid = state.selectedThreadId
-                val thread = if (envId != null && tid != null) state.threads.firstOrNull { it.id == tid } else null
-                if (envId != null && thread != null) Triple(envId, thread.id, com.tajchert.trefoil.ui.threadReadMarkTimestamp(thread)) else null
-            }
-            LaunchedEffect(threadVisibleOnScreen, activeThreadReadAnchor) {
-                if (threadVisibleOnScreen && activeThreadReadAnchor != null) {
-                    model.markThreadRead(activeThreadReadAnchor.first, activeThreadReadAnchor.second, activeThreadReadAnchor.third)
-                }
-            }
-            val threadBrowserUi = remember(pinnedBrowserHeaderThreads, hiddenBrowserHeaderThreads, model) {
-                com.tajchert.trefoil.ui.screens.ThreadBrowserUi(
-                    pinnedThreadIds = pinnedBrowserHeaderThreads,
-                    hiddenThreadIds = hiddenBrowserHeaderThreads,
-                    onSetHeaderVisible = model::setThreadBrowserHeaderVisible,
-                    onJumpToThread = model::selectThread,
-                )
-            }
-            val pendingAnswerUi = remember(answersPending, model) {
-                com.tajchert.trefoil.ui.PendingAnswerUi(
-                    onAnswer = model::answer,
-                    pendingIds = answersPending,
-                )
-            }
-            val threadEnvModeUi = remember(model) {
-                com.tajchert.trefoil.ui.ThreadEnvModeUi(onSetEnvMode = model::setEnvMode)
-            }
-            val providerActionBusy by model.providerActionBusy.collectAsStateWithLifecycle()
-            val settingsNotice by model.settingsNotice.collectAsStateWithLifecycle()
-            val serverUpdateState by model.serverUpdate.collectAsStateWithLifecycle()
-            val machineExtrasUi = remember(hostResources, pinnedEnvironmentIds, serverUpdateState, providerActionBusy, settingsNotice, model) {
-                com.tajchert.trefoil.ui.MachineExtrasUi(
-                    onRename = model::renameEnvironment,
-                    hostResources = hostResources,
-                    onRefreshHostResources = model::refreshHostResources,
-                    pinnedEnvironmentIds = pinnedEnvironmentIds,
-                    onTogglePin = model::togglePinEnvironment,
-                    serverUpdate = serverUpdateState,
-                    providerActionBusy = providerActionBusy,
-                    providerNotice = settingsNotice,
-                    onCheckServerUpdate = model::checkServerUpdate,
-                    onApplyServerUpdate = model::applyServerUpdate,
-                    onRefreshProviders = model::refreshProviders,
-                    onUpdateProvider = model::updateProvider,
-                    onUpdateAllProviders = model::updateAllProviders,
-                )
-            }
-            val inboxUi = remember(inboxAggregation, inboxRefreshing, inboxOpening, inboxOpenError, model) {
-                InboxUi(
-                    aggregation = inboxAggregation,
-                    isRefreshing = inboxRefreshing,
-                    onSetVisible = model.inboxController::setVisible,
-                    onRefreshAll = model.inboxController::refreshAll,
-                    onRefreshMachine = model.inboxController::refreshMachine,
-                    onOpenEntry = model::openInboxThread,
-                    openingEnvironmentId = inboxOpening?.environmentId,
-                    openingThreadId = inboxOpening?.threadId,
-                    openError = inboxOpenError,
-                    onDismissOpenError = model::dismissInboxOpenError,
-                )
-            }
-            val threadIcons by model.threadIcons.collectAsStateWithLifecycle()
-            val threadIconStore = remember(threadIcons, model) {
-                ThreadIconStoreUi(
-                    icons = threadIcons,
-                    onSave = model::saveThreadIcon,
-                    onClear = model::clearThreadIcon,
-                    onImportImage = model::importThreadIconImage,
-                )
-            }
-            val settingsActions = remember(keepConnected, agentNotifications, hideTestFiles, providerActionBusy, settingsNotice) {
-                SettingsActions(
-                    onUpdateAppearance = model::updateAppearance,
-                    onResetAppearance = model::resetAppearance,
-                    keepConnected = keepConnected,
-                    onKeepConnectedChange = ::onKeepConnectedChange,
-                    agentNotifications = agentNotifications,
-                    onAgentNotificationsChange = ::onAgentNotificationsChange,
-                    hideTestFiles = hideTestFiles,
-                    onHideTestFilesChange = model::setHideTestFiles,
-                    isDesktop = false,
-                    onRefreshProviders = model::refreshProviders,
-                    onUpdateProvider = model::updateProvider,
-                    onUpdateAllProviders = model::updateAllProviders,
-                    onUpdateProviderInstance = model::updateProviderInstance,
-                    onToggleModelFavorite = model::setModelFavorite,
-                    onToggleModelHidden = model::setModelHidden,
-                    onUpdateServerSettings = model::updateServerSettings,
-                    onSetDefaultRuntimeMode = model::setDefaultRuntimeMode,
-                    onRunStorageCleanup = model::runStorageCleanup,
-                    providerActionBusy = providerActionBusy,
-                    settingsNotice = settingsNotice,
-                    appVersionLabel = "v0.35.3",
-                )
-            }
             val watchHardware = remember { com.tajchert.trefoil.watch.isWatchHardware(this@MainActivity) }
             val roundWatch = remember { com.tajchert.trefoil.watch.isRoundWatchScreen(this@MainActivity) }
             val useWatchUi = com.tajchert.trefoil.watch.shouldUseWatchUi(this@MainActivity, appearance.watchUiMode)
-            val watchEnv = remember(roundWatch, watchHardware) {
-                com.tajchert.trefoil.ui.watch.WatchEnv(
-                    isRound = roundWatch,
-                    isWatchHardware = watchHardware,
-                    rotaryScroll = { scrollable ->
-                        with(com.tajchert.trefoil.watch.WatchRotaryBridge) { scrollable.rotaryModifier() }
-                    },
-                    screenStreamContent = { target, access, environment, connected, modifier ->
-                        val controller = remember(target) { com.tajchert.trefoil.ui.screens.StreamController() }
-                        var streamStatus by remember(target, access) { mutableStateOf(com.tajchert.trefoil.ui.screens.StreamViewerStatus()) }
-                        androidx.compose.foundation.layout.Box(modifier) {
-                            com.tajchert.trefoil.ui.screens.StreamWebView(
-                                target = target,
-                                access = access,
-                                environment = environment,
-                                connected = connected,
-                                controller = controller,
-                                onStatus = { streamStatus = it },
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                            val detail = streamStatus.detail
-                            if (streamStatus.phase == com.tajchert.trefoil.ui.screens.StreamPhase.Error || !detail.isNullOrBlank()) {
-                                val c = com.tajchert.trefoil.ui.Tf.colors
-                                androidx.compose.foundation.layout.Column(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(c.bg)
-                                        .padding(horizontal = 24.dp, vertical = 42.dp),
-                                    verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
-                                    horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
-                                ) {
+            LaunchedEffect(useWatchUi) { model.setWatchMode(useWatchUi) }
+            if (useWatchUi) {
+                WatchActivityRoot(
+                    appearance = appearance,
+                    watchHardware = watchHardware,
+                    roundWatch = roundWatch,
+                )
+            } else {
+                StandardActivityRoot(appearance = appearance)
+            }
+        }
+    }
+
+    @Composable
+    private fun WatchActivityRoot(
+        appearance: com.tajchert.trefoil.ui.settings.ClientAppearanceSettings,
+        watchHardware: Boolean,
+        roundWatch: Boolean,
+    ) {
+        val state by model.state.collectAsStateWithLifecycle()
+        val screenViewer by model.screenSessions.state.collectAsStateWithLifecycle()
+        val downloads by model.fileDownloads.state.collectAsStateWithLifecycle()
+        val environments by model.environments.collectAsStateWithLifecycle()
+        val draft by model.draft.collectAsStateWithLifecycle()
+        val notice by model.notice.collectAsStateWithLifecycle()
+        val sendOutcomes by model.sendOutcomes.collectAsStateWithLifecycle()
+        val sendsInFlight by model.sendsInFlight.collectAsStateWithLifecycle()
+        val stopPending by model.stopPending.collectAsStateWithLifecycle()
+        val queueOperations by model.queueOperationPending.collectAsStateWithLifecycle()
+        val working by model.working.collectAsStateWithLifecycle()
+        val sshHostKey by model.sshHostKey.collectAsStateWithLifecycle()
+        val sshLogin by model.sshLogin.collectAsStateWithLifecycle()
+        val connectionAttempt by model.connectionAttempt.collectAsStateWithLifecycle()
+        val usage by model.usage.collectAsStateWithLifecycle()
+        val refreshing by model.isRefreshing.collectAsStateWithLifecycle()
+        val newThreadDrafts by model.newThreadComposerDrafts.collectAsStateWithLifecycle()
+        val replyPreviews by model.replyDraftPreviews.collectAsStateWithLifecycle()
+        val draftsLoaded by model.composerDraftsLoaded.collectAsStateWithLifecycle()
+        val composerDraftUi = remember(newThreadDrafts, replyPreviews, draftsLoaded) {
+            ComposerDraftUi(
+                newThreadDrafts + replyPreviews, model::composerDraft, model::updateComposerDraft, model::clearComposerDraft,
+                model::discardComposerDraft, model::restoreComposerDraft, model::moveComposerDraft, model::updateComposerDraftText, draftsLoaded,
+                updateWithEnv = model::updateComposerDraftWithEnv,
+            )
+        }
+        val composerAttachmentsMap by model.composerAttachments.collectAsStateWithLifecycle()
+        val attachmentUploading by model.attachmentUploading.collectAsStateWithLifecycle()
+        val attachmentUploadProgress by model.attachmentUploadProgress.collectAsStateWithLifecycle()
+        val attachmentError by model.attachmentError.collectAsStateWithLifecycle()
+        val composerAttachmentUi = remember(composerAttachmentsMap, Triple(attachmentUploading, attachmentUploadProgress, attachmentError)) {
+            ComposerAttachmentUi(
+                pendingForKey = { key -> composerAttachmentsMap[key].orEmpty() },
+                uploading = attachmentUploading,
+                uploadProgress = attachmentUploadProgress,
+                error = attachmentError,
+                onAddUris = model::addComposerAttachments,
+                onRemove = model::removeComposerAttachment,
+                onClearError = model::clearAttachmentError,
+                onReplace = model::replaceComposerAttachment,
+            )
+        }
+        val dismissedSuggestions by model.dismissedPromptSuggestions.collectAsStateWithLifecycle()
+        val promptSuggestionUi = remember(dismissedSuggestions) { PromptSuggestionUi(dismissedSuggestions, model::dismissPromptSuggestion) }
+        val conversationExtrasUi = remember(model) {
+            ConversationExtrasUi(
+                onSetRuntimeMode = model::setRuntimeMode,
+                onSetInteractionMode = model::setInteractionMode,
+                onApproveProposedPlan = model::approveProposedPlan,
+                onAnswerSecretRequest = model::answerSecretRequest,
+                onAnswerLinkRequest = model::answerLinkRequest,
+                onAnswerFeedbackRequest = model::answerFeedbackRequest,
+                onRespondWithFeedback = model::respondWithFeedback,
+                onDismissUserInput = model::dismissUserInput,
+                onRespondChildApproval = model::respondChildApproval,
+                observeCommandOutput = model::observeCommandOutput,
+                onForceStopThread = model::forceStopThread,
+                onSetTodoBarTucked = model::setTodoBarTucked,
+                resolveRollbackTarget = model::resolveRollbackTarget,
+                onRollbackCheckpoint = model::rollbackCheckpoint,
+                onEditQueuedMessage = model::editQueued,
+                onSearchProjectEntries = model::searchProjectEntries,
+                onSearchThreadMessages = model::searchThreadMessages,
+                onBrowseFilesystem = model::browseFilesystem,
+                onEnsureProjectForDirectory = model::ensureProjectForDirectory,
+                onRefreshProviderWorkspaceCommands = model::refreshProviderWorkspaceCommands,
+            )
+        }
+        val promptTemplates by model.promptTemplates.collectAsStateWithLifecycle()
+        val promptTemplateChipsVisible by model.promptTemplateChipsVisible.collectAsStateWithLifecycle()
+        val promptTemplatesUi = remember(promptTemplates, promptTemplateChipsVisible, model) {
+            PromptTemplatesUi(
+                templates = promptTemplates,
+                chipsVisible = promptTemplateChipsVisible,
+                onSetChipsVisible = model::setPromptTemplateChipsVisible,
+                onSave = model::savePromptTemplate,
+                onDelete = model::deletePromptTemplate,
+                onMove = model::movePromptTemplate,
+                onResetDefaults = model::resetPromptTemplates,
+            )
+        }
+        val hostResources by model.hostResources.collectAsStateWithLifecycle()
+        val pinnedEnvironmentIds by model.pinnedEnvironmentIds.collectAsStateWithLifecycle()
+        val threadReadWatermarks by model.threadReadWatermarks.collectAsStateWithLifecycle()
+        val answersPending by model.answersPending.collectAsStateWithLifecycle()
+        val threadReadUi = remember(threadReadWatermarks, model) {
+            com.tajchert.trefoil.ui.ThreadReadUi(
+                readWatermarks = threadReadWatermarks,
+                onMarkRead = model::markThreadRead,
+            )
+        }
+        var threadVisibleOnScreen by remember { mutableStateOf(false) }
+        val activeThreadReadAnchor = remember(state.environment?.id, state.selectedThreadId, state.threads) {
+            val envId = state.environment?.id
+            val tid = state.selectedThreadId
+            val thread = if (envId != null && tid != null) state.threads.firstOrNull { it.id == tid } else null
+            if (envId != null && thread != null) Triple(envId, thread.id, com.tajchert.trefoil.ui.threadReadMarkTimestamp(thread)) else null
+        }
+        LaunchedEffect(threadVisibleOnScreen, activeThreadReadAnchor) {
+            if (threadVisibleOnScreen && activeThreadReadAnchor != null) {
+                model.markThreadRead(activeThreadReadAnchor.first, activeThreadReadAnchor.second, activeThreadReadAnchor.third)
+            }
+        }
+        val pendingAnswerUi = remember(answersPending, model) {
+            com.tajchert.trefoil.ui.PendingAnswerUi(
+                onAnswer = model::answer,
+                pendingIds = answersPending,
+            )
+        }
+        val threadEnvModeUi = remember(model) {
+            com.tajchert.trefoil.ui.ThreadEnvModeUi(onSetEnvMode = model::setEnvMode)
+        }
+        val providerActionBusy by model.providerActionBusy.collectAsStateWithLifecycle()
+        val settingsNotice by model.settingsNotice.collectAsStateWithLifecycle()
+        val serverUpdateState by model.serverUpdate.collectAsStateWithLifecycle()
+        val machineExtrasUi = remember(hostResources, pinnedEnvironmentIds, serverUpdateState, providerActionBusy, settingsNotice, model) {
+            com.tajchert.trefoil.ui.MachineExtrasUi(
+                onRename = model::renameEnvironment,
+                hostResources = hostResources,
+                onRefreshHostResources = model::refreshHostResources,
+                pinnedEnvironmentIds = pinnedEnvironmentIds,
+                onTogglePin = model::togglePinEnvironment,
+                serverUpdate = serverUpdateState,
+                providerActionBusy = providerActionBusy,
+                providerNotice = settingsNotice,
+                onCheckServerUpdate = model::checkServerUpdate,
+                onApplyServerUpdate = model::applyServerUpdate,
+                onRefreshProviders = model::refreshProviders,
+                onUpdateProvider = model::updateProvider,
+                onUpdateAllProviders = model::updateAllProviders,
+            )
+        }
+        val watchEnv = remember(roundWatch, watchHardware) {
+            com.tajchert.trefoil.ui.watch.WatchEnv(
+                isRound = roundWatch,
+                isWatchHardware = watchHardware,
+                rotaryScroll = { scrollable ->
+                    with(com.tajchert.trefoil.watch.WatchRotaryBridge) { scrollable.rotaryModifier() }
+                },
+                screenStreamContent = { target, access, environment, connected, modifier ->
+                    val controller = remember(target) { com.tajchert.trefoil.ui.screens.StreamController() }
+                    var streamStatus by remember(target, access) { mutableStateOf(com.tajchert.trefoil.ui.screens.StreamViewerStatus()) }
+                    androidx.compose.foundation.layout.Box(modifier) {
+                        com.tajchert.trefoil.ui.screens.StreamWebView(
+                            target = target,
+                            access = access,
+                            environment = environment,
+                            connected = connected,
+                            controller = controller,
+                            onStatus = { streamStatus = it },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        val detail = streamStatus.detail
+                        if (streamStatus.phase == com.tajchert.trefoil.ui.screens.StreamPhase.Error || !detail.isNullOrBlank()) {
+                            val c = com.tajchert.trefoil.ui.Tf.colors
+                            androidx.compose.foundation.layout.Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(c.bg)
+                                    .padding(horizontal = 24.dp, vertical = 42.dp),
+                                verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
+                                horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
+                            ) {
+                                androidx.compose.material3.Text(
+                                    text = when (target) {
+                                        is com.tajchert.trefoil.core.model.ScreenTarget.Browser -> target.title.ifBlank { target.url }
+                                        is com.tajchert.trefoil.core.model.ScreenTarget.Device -> target.name
+                                    },
+                                    style = com.tajchert.trefoil.ui.TrefoilType.rowTitle,
+                                    color = c.text,
+                                    maxLines = 2,
+                                )
+                                if (target is com.tajchert.trefoil.core.model.ScreenTarget.Browser && target.url.isNotBlank()) {
                                     androidx.compose.material3.Text(
-                                        text = when (target) {
-                                            is com.tajchert.trefoil.core.model.ScreenTarget.Browser -> target.title.ifBlank { target.url }
-                                            is com.tajchert.trefoil.core.model.ScreenTarget.Device -> target.name
-                                        },
-                                        style = com.tajchert.trefoil.ui.TrefoilType.rowTitle,
-                                        color = c.text,
+                                        text = target.url,
+                                        style = com.tajchert.trefoil.ui.TrefoilType.meta,
+                                        color = c.accent,
                                         maxLines = 2,
                                     )
-                                    if (target is com.tajchert.trefoil.core.model.ScreenTarget.Browser && target.url.isNotBlank()) {
-                                        androidx.compose.material3.Text(
-                                            text = target.url,
-                                            style = com.tajchert.trefoil.ui.TrefoilType.meta,
-                                            color = c.accent,
-                                            maxLines = 2,
-                                        )
-                                    }
-                                    androidx.compose.material3.Text(
-                                        text = detail ?: com.tajchert.trefoil.ui.tr("Live browser view unavailable on this watch.", "当前手表系统不支持 WebView 实时浏览器流。"),
-                                        style = com.tajchert.trefoil.ui.TrefoilType.meta,
-                                        color = c.muted,
-                                        maxLines = 3,
-                                    )
                                 }
+                                androidx.compose.material3.Text(
+                                    text = detail ?: com.tajchert.trefoil.ui.tr("Live browser view unavailable on this watch.", "当前手表系统不支持 WebView 实时浏览器流。"),
+                                    style = com.tajchert.trefoil.ui.TrefoilType.meta,
+                                    color = c.muted,
+                                    maxLines = 3,
+                                )
                             }
                         }
-                    },
-                )
-            }
-            val watchCacheStorage = remember {
-                val cacheFile = java.io.File(this@MainActivity.filesDir, "watch_home_cache_v1.json")
-                val writeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
-                com.tajchert.trefoil.ui.watch.WatchCacheStorage(
-                    readJson = { runCatching { if (cacheFile.exists()) cacheFile.readText(Charsets.UTF_8) else null }.getOrNull() },
-                    writeJson = { payload ->
-                        writeExecutor.execute {
-                            runCatching {
-                                val tmp = java.io.File(this@MainActivity.filesDir, "watch_home_cache_v1.json.tmp")
-                                tmp.writeText(payload, Charsets.UTF_8)
-                                tmp.renameTo(cacheFile)
-                            }
-                        }
-                    },
-                )
-            }
-            val fileDownloadUiObj = FileDownloadUi(state.environment?.id, state.selectedThreadId,
-                state.connection == com.tajchert.trefoil.core.model.ConnectionStatus.Connected && (state.canRead || state.canWrite), downloads,
-                { environmentId, threadId, reference -> model.fileDownloads.download(reference, environmentId, threadId) },
-                { environmentId, threadId, reference -> model.fileDownloads.cancel(reference, environmentId, threadId) },
-                { openDownloaded(it) }, { openDownloaded(it, share = true) }, { openDownloaded(it, install = true) },
-                imageLoader = model.fileDownloads.images, htmlLoader = model.fileDownloads.htmlRenders)
-            ProvideWindowFold {
-                CompositionLocalProvider(
-                    LocalMcpSignIn provides mcpSignInUi,
-                    LocalConversationExtras provides conversationExtrasUi,
-                    LocalThreadIcons provides threadIconStore,
-                    LocalPromptTemplates provides promptTemplatesUi,
-                    LocalInboxUi provides inboxUi,
-                    com.tajchert.trefoil.ui.LocalMachineExtras provides machineExtrasUi,
-                    com.tajchert.trefoil.ui.LocalPendingAnswerUi provides pendingAnswerUi,
-                    com.tajchert.trefoil.ui.LocalThreadEnvModeUi provides threadEnvModeUi,
-                    com.tajchert.trefoil.ui.screens.LocalThreadBrowserUi provides threadBrowserUi,
-                    com.tajchert.trefoil.ui.LocalThreadReadUi provides threadReadUi,
-                    com.tajchert.trefoil.ui.watch.LocalWatchEnv provides watchEnv,
-                    com.tajchert.trefoil.ui.watch.LocalWatchCacheStorage provides watchCacheStorage,
-                ) { if (useWatchUi) {
-                    val watchAppearance = remember(appearance) {
-                        appearance.copy(fontScale = (appearance.fontScale * 0.84f).coerceIn(0.68f, 1.25f))
                     }
-                    com.tajchert.trefoil.ui.TrefoilTheme(
-                        darkTheme = if (watchHardware) true else androidx.compose.foundation.isSystemInDarkTheme(),
-                        appearance = watchAppearance,
-                    ) {
-                    androidx.compose.material3.Surface(
-                        modifier = androidx.compose.ui.Modifier.fillMaxSize(),
-                        color = com.tajchert.trefoil.ui.Tf.colors.bg,
-                        contentColor = com.tajchert.trefoil.ui.Tf.colors.text,
-                    ) {
+                },
+            )
+        }
+        val watchCacheStorage = remember {
+            val cacheFile = java.io.File(this@MainActivity.filesDir, "watch_home_cache_v1.json")
+            val writeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+            com.tajchert.trefoil.ui.watch.WatchCacheStorage(
+                readJson = { runCatching { if (cacheFile.exists()) cacheFile.readText(Charsets.UTF_8) else null }.getOrNull() },
+                writeJson = { payload ->
+                    writeExecutor.execute {
+                        runCatching {
+                            val tmp = java.io.File(this@MainActivity.filesDir, "watch_home_cache_v1.json.tmp")
+                            tmp.writeText(payload, Charsets.UTF_8)
+                            tmp.renameTo(cacheFile)
+                        }
+                    }
+                },
+            )
+        }
+        val canDownload = state.connection == com.tajchert.trefoil.core.model.ConnectionStatus.Connected && (state.canRead || state.canWrite)
+        val onDownloadFile = remember(model) {
+            { environmentId: String, threadId: String, reference: com.tajchert.trefoil.core.model.RemoteFileReference ->
+                model.fileDownloads.download(reference, environmentId, threadId)
+            }
+        }
+        val onCancelDownload = remember(model) {
+            { environmentId: String, threadId: String, reference: com.tajchert.trefoil.core.model.RemoteFileReference ->
+                model.fileDownloads.cancel(reference, environmentId, threadId)
+            }
+        }
+        val onOpenDownload = remember(this) { { file: CompletedDownload -> openDownloaded(file) } }
+        val onShareDownload = remember(this) { { file: CompletedDownload -> openDownloaded(file, share = true) } }
+        val onInstallDownload = remember(this) { { file: CompletedDownload -> openDownloaded(file, install = true) } }
+        val fileDownloadUiObj = remember(state.environment?.id, state.selectedThreadId, canDownload, downloads, model) {
+            FileDownloadUi(
+                state.environment?.id,
+                state.selectedThreadId,
+                canDownload,
+                downloads,
+                onDownloadFile,
+                onCancelDownload,
+                onOpenDownload,
+                onShareDownload,
+                onInstallDownload,
+                imageLoader = model.fileDownloads.images,
+                htmlLoader = model.fileDownloads.htmlRenders,
+            )
+        }
+        val mergedState = remember(state, notice, working) {
+            val effectiveError = notice ?: state.error
+            val effectiveBusy = working || state.busy
+            if (effectiveError == state.error && effectiveBusy == state.busy) state
+            else state.copy(error = effectiveError, busy = effectiveBusy)
+        }
+        val onThreadShown = remember(model) {
+            { shown: Boolean ->
+                threadVisibleOnScreen = shown
+                model.setThreadShown(shown)
+            }
+        }
+        val onSwitchToStandardUi = remember(model) {
+            {
+                model.updateAppearance(
+                    model.appearance.value.copy(watchUiMode = com.tajchert.trefoil.ui.settings.WatchUiMode.Standard),
+                )
+            }
+        }
+        val onSetThemeMode = remember(model) {
+            { mode: com.tajchert.trefoil.ui.settings.AppThemeMode ->
+                model.updateAppearance(model.appearance.value.copy(themeMode = mode))
+            }
+        }
+        val watchAppearance = remember(appearance) {
+            appearance.copy(fontScale = (appearance.fontScale * 0.84f).coerceIn(0.68f, 1.25f))
+        }
+        CompositionLocalProvider(
+            LocalConversationExtras provides conversationExtrasUi,
+            LocalPromptTemplates provides promptTemplatesUi,
+            com.tajchert.trefoil.ui.LocalMachineExtras provides machineExtrasUi,
+            com.tajchert.trefoil.ui.LocalPendingAnswerUi provides pendingAnswerUi,
+            com.tajchert.trefoil.ui.LocalThreadEnvModeUi provides threadEnvModeUi,
+            com.tajchert.trefoil.ui.LocalThreadReadUi provides threadReadUi,
+            com.tajchert.trefoil.ui.watch.LocalWatchEnv provides watchEnv,
+            com.tajchert.trefoil.ui.watch.LocalWatchCacheStorage provides watchCacheStorage,
+        ) {
+            com.tajchert.trefoil.ui.TrefoilTheme(
+                darkTheme = if (watchHardware) true else androidx.compose.foundation.isSystemInDarkTheme(),
+                appearance = watchAppearance,
+            ) {
+                androidx.compose.material3.Surface(
+                    modifier = androidx.compose.ui.Modifier.fillMaxSize(),
+                    color = com.tajchert.trefoil.ui.Tf.colors.bg,
+                    contentColor = com.tajchert.trefoil.ui.Tf.colors.text,
+                ) {
                     com.tajchert.trefoil.ui.watch.WatchApp(
-                        state = state.copy(error = notice ?: state.error, busy = working || state.busy),
+                        state = mergedState,
                         savedEnvironments = environments,
                         isRefreshing = refreshing,
                         onRefresh = model::refresh,
@@ -584,7 +536,7 @@ class MainActivity : ComponentActivity() {
                         onRespond = model::respond,
                         onLoadActivity = model::loadActivity,
                         fileDownloadUi = fileDownloadUiObj,
-                        history = state.threadHistory,
+                        history = mergedState.threadHistory,
                         onLoadEarlierHistory = model::loadEarlierHistory,
                         onStartDraft = model::startDraft,
                         draft = draft,
@@ -594,13 +546,9 @@ class MainActivity : ComponentActivity() {
                         onSetModelOption = model::setModelOption,
                         onSetModelFavorite = model::setModelFavorite,
                         onThreadAction = model::threadAction,
-                        onThreadShown = { shown -> threadVisibleOnScreen = shown; model.setThreadShown(shown) },
-                        onSwitchToStandardUi = {
-                            model.updateAppearance(appearance.copy(watchUiMode = com.tajchert.trefoil.ui.settings.WatchUiMode.Standard))
-                        },
-                        onSetThemeMode = { mode ->
-                            model.updateAppearance(appearance.copy(themeMode = mode))
-                        },
+                        onThreadShown = onThreadShown,
+                        onSwitchToStandardUi = onSwitchToStandardUi,
+                        onSetThemeMode = onSetThemeMode,
                         rawAppearance = appearance,
                         onUpdateAppearance = model::updateAppearance,
                         onSshConnect = model::connectSsh,
@@ -632,104 +580,403 @@ class MainActivity : ComponentActivity() {
                         onRefreshUsage = model.usageController::refresh,
                         onStopSubagent = model::stopSubagent,
                     )
-                    }
-                    }
-                } else TrefoilApp(
-                onThreadShown = { shown -> threadVisibleOnScreen = shown; model.setThreadShown(shown) },
-                onHtmlPreviewTheme = model::setHtmlPreviewTheme,
-                usageOpenRequest = usageRequest,
-                pairLinkRequest = pairLinkRequest,
-                openedThread = openedThread,
-                onOpenedThreadShown = model::consumeOpenedThread,
-                usage = usage,
-                issues = issuesUi,
-                onOpenUsage = model.usageController::open,
-                onUsageRange = model.usageController::selectRange,
-                onRefreshUsage = model.usageController::refresh,
-                onRetryUsage = model.usageController::retry,
-                onAnswerUsageAccess = model.usageController::answerAccess,
-                state = state.copy(error = notice ?: state.error, busy = working || state.busy),
-                savedEnvironments = environments,
-                onPair = model::pair,
-                onConnect = model::selectMachine,
-                onSelectThread = model::selectThread,
-                onSend = model::send,
-                onSubmitMessage = model::submitMessage,
-                onConsumeSendOutcome = model::consumeSendOutcome,
-                stopPendingKeys = stopPending,
-                queueOperationKeys = queueOperations,
-                sendOutcomes = sendOutcomes,
-                sendsInFlight = sendsInFlight,
-                onStop = model::stopThread,
-                onCancelQueued = model::cancelQueued,
-                onSteerQueued = model::steerQueued,
-                onResumeQueue = model::resumeQueue,
-                onStopSubagent = model::stopSubagent,
-                onOpenInspector = model::openInspector,
-                onCloseInspector = model::closeInspector,
-                onThreadAction = model::threadAction,
-                isRefreshing = refreshing,
-                onRefresh = model::refresh,
-                composerDrafts = composerDraftUi,
-                composerAttachments = composerAttachmentUi,
-                onSendWithAttachments = model::sendWithAttachments,
-                promptSuggestions = promptSuggestionUi,
-                sideChat = sideChatUi,
-                handoff = handoffUi,
-                workspace = workspaceUi,
-                onUndoSettlement = model::undoSettlement,
-                onLoadActivity = model::loadActivity,
-                history = state.threadHistory,
-                onLoadEarlierHistory = model::loadEarlierHistory,
-                screenViewer = screenViewer,
-                onRefreshScreens = model.screenSessions::refresh,
-                onOpenScreen = model.screenSessions::open,
-                onCloseScreen = model.screenSessions::close,
-                isScreenAccessCurrent = model.screenSessions::isCurrent,
-                fileDownloadUi = FileDownloadUi(state.environment?.id, state.selectedThreadId,
-                    state.connection == com.tajchert.trefoil.core.model.ConnectionStatus.Connected && (state.canRead || state.canWrite), downloads,
-                    { environmentId, threadId, reference -> model.fileDownloads.download(reference, environmentId, threadId) },
-                    { environmentId, threadId, reference -> model.fileDownloads.cancel(reference, environmentId, threadId) },
-                    { openDownloaded(it) }, { openDownloaded(it, share = true) }, { openDownloaded(it, install = true) },
-                    imageLoader = model.fileDownloads.images, htmlLoader = model.fileDownloads.htmlRenders),
-                portBrowser = portBrowser,
-                onOpenPortInApp = model.portForwards::openInApp,
-                onOpenPortExternal = model.portForwards::openExternal,
-                onStopPortForward = model.portForwards::stop,
-                onForwardPort = model.portForwards::forwardManual,
-                onClosePortBrowser = model.portForwards::closeBrowser,
-                stoppedForwards = stoppedForwards,
-                onDismissStoppedForwards = model::dismissStoppedForwards,
-                onRespond = model::respond,
-                draft = draft,
-                sendFailed = model.sendFailed,
-                onStartDraft = model::startDraft,
-                onCancelDraft = model::cancelDraft,
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun StandardActivityRoot(
+        appearance: com.tajchert.trefoil.ui.settings.ClientAppearanceSettings,
+    ) {
+        val state by model.state.collectAsStateWithLifecycle()
+        val screenViewer by model.screenSessions.state.collectAsStateWithLifecycle()
+        val downloads by model.fileDownloads.state.collectAsStateWithLifecycle()
+        val environments by model.environments.collectAsStateWithLifecycle()
+        val draft by model.draft.collectAsStateWithLifecycle()
+        val notice by model.notice.collectAsStateWithLifecycle()
+        val sendOutcomes by model.sendOutcomes.collectAsStateWithLifecycle()
+        val sendsInFlight by model.sendsInFlight.collectAsStateWithLifecycle()
+        val stopPending by model.stopPending.collectAsStateWithLifecycle()
+        val queueOperations by model.queueOperationPending.collectAsStateWithLifecycle()
+        val working by model.working.collectAsStateWithLifecycle()
+        val sshHostKey by model.sshHostKey.collectAsStateWithLifecycle()
+        val sshLogin by model.sshLogin.collectAsStateWithLifecycle()
+        val connectionAttempt by model.connectionAttempt.collectAsStateWithLifecycle()
+        val machineProbes by model.machineProbes.collectAsStateWithLifecycle()
+        val usage by model.usage.collectAsStateWithLifecycle()
+        val issueList by model.issues.collectAsStateWithLifecycle()
+        val issueDetail by model.issueDetail.collectAsStateWithLifecycle()
+        val issueLinkPending by model.issueLinkPending.collectAsStateWithLifecycle()
+        val issueStart by model.issueStart.collectAsStateWithLifecycle()
+        val issueLinkNotice by model.issueLinkNotice.collectAsStateWithLifecycle()
+        val issuesUi = remember(issueList, issueDetail, issueLinkPending, issueStart, issueLinkNotice) {
+            IssuesUi(issueList, issueDetail, model.issuesController::open, model.issuesController::setQuery, model.issuesController::refresh,
+                model.issuesController::loadMore, model.issuesController::retry, model.issueDetailController::open,
+                model.issueDetailController::refresh, model.issueDetailController::retry, model.issueDetailController::loadOlderComments,
+                model::openIssueThread, model.issuesController::resolveLink, model::linkIssue, model::unlinkIssue, issueLinkPending,
+                issueStart, model::startThreadFromIssue, model::replaceIssueStartDraft, model::keepIssueStartDraft, model::cancelIssueStart,
+                issueLinkNotice, model::retryIssueLink, model::dismissIssueLinkNotice, onRetryTracker = model.issuesController::retryTracker)
+        }
+        val keepConnected by model.keepConnected.collectAsStateWithLifecycle()
+        val hideTestFiles by model.hideTestFiles.collectAsStateWithLifecycle()
+        val changesUi = remember(hideTestFiles) { ChangesUi(model::loadTurnDiff, hideTestFiles, model::setHideTestFiles) }
+        val pullRequestUi = remember {
+            PullRequestUi(
+                model::prPanel, model::refreshPullRequest, model::loadPullRequestDiff, model::runPullRequestAction, model::commentOnPullRequest,
+                model.pullRequestBusy, model.pullRequestErrors, model::dismissPullRequestError,
+                loadFilesViewed = model::loadPullRequestFilesViewed, setFileViewed = model::setPullRequestFileViewed,
+                hideViewed = model.hideViewedFiles, onHideViewedChange = model::setHideViewedFiles,
+            )
+        }
+        val agentNotifications by model.agentNotifications.collectAsStateWithLifecycle()
+        val openedThread by model.openedThread.collectAsStateWithLifecycle()
+        val portBrowser by model.portForwards.browser.collectAsStateWithLifecycle()
+        val stoppedForwards by model.portForwards.stoppedNotices.collectAsStateWithLifecycle()
+        val refreshing by model.isRefreshing.collectAsStateWithLifecycle()
+        // New-thread records and first-line reply previews change only on visible edits, not on every reply keystroke.
+        val newThreadDrafts by model.newThreadComposerDrafts.collectAsStateWithLifecycle()
+        val replyPreviews by model.replyDraftPreviews.collectAsStateWithLifecycle()
+        val draftsLoaded by model.composerDraftsLoaded.collectAsStateWithLifecycle()
+        val composerDraftUi = remember(newThreadDrafts, replyPreviews, draftsLoaded) {
+            ComposerDraftUi(newThreadDrafts + replyPreviews, model::composerDraft, model::updateComposerDraft, model::clearComposerDraft,
+                model::discardComposerDraft, model::restoreComposerDraft, model::moveComposerDraft, model::updateComposerDraftText, draftsLoaded,
+                updateWithEnv = model::updateComposerDraftWithEnv)
+        }
+        val composerAttachmentsMap by model.composerAttachments.collectAsStateWithLifecycle()
+        val attachmentUploading by model.attachmentUploading.collectAsStateWithLifecycle()
+        val attachmentUploadProgress by model.attachmentUploadProgress.collectAsStateWithLifecycle()
+        val attachmentError by model.attachmentError.collectAsStateWithLifecycle()
+        val composerAttachmentUi = remember(composerAttachmentsMap, Triple(attachmentUploading, attachmentUploadProgress, attachmentError)) {
+            ComposerAttachmentUi(
+                pendingForKey = { key -> composerAttachmentsMap[key].orEmpty() },
+                uploading = attachmentUploading,
+                uploadProgress = attachmentUploadProgress,
+                error = attachmentError,
+                onAddUris = model::addComposerAttachments,
+                onRemove = model::removeComposerAttachment,
+                onClearError = model::clearAttachmentError,
+                onReplace = model::replaceComposerAttachment,
+            )
+        }
+        val dismissedSuggestions by model.dismissedPromptSuggestions.collectAsStateWithLifecycle()
+        val sideChatState by model.sideChat.collectAsStateWithLifecycle()
+        val sideChatUi = remember(sideChatState) { SideChatUi(sideChatState.inFlight, sideChatState.result, model::startSideChat, model::consumeSideChatResult, model::deleteSideChat) }
+        val handoffState by model.handoff.state.collectAsStateWithLifecycle()
+        // The take-over card follows the current selection and its shell row on every recomposition.
+        val adoption = threadAdoption(handoffState, state)
+        val environmentIdentities = remember(environments) { environments.associate { it.id to it.name } }
+        val handoffUi = remember(handoffState, environmentIdentities, state.threadHandoffSupported, state.canWriteThreads, state.connection, state.shellLive, adoption) {
+            handoffUi(handoffState, environments, state, model.handoff, model::openHandoffThread)
+        }
+        val workspaceMissing by model.workspaceRecovery.state.collectAsStateWithLifecycle()
+        val workspaceMoves by model.workspaceMoves.state.collectAsStateWithLifecycle()
+        val canMoveWorkspace = workspaceMoves.allows(state)
+        val workspaceUi = remember(workspaceMissing, workspaceMoves, canMoveWorkspace) {
+            ThreadWorkspaceUi(workspaceMissing, canMoveWorkspace, workspaceMoves.sheet, workspaceMoves.busy, model.workspaceRecovery::checkAgain,
+                model.workspaceMoves::openSheet, model.workspaceMoves::move, model.workspaceMoves::closeSheet)
+        }
+        val promptSuggestionUi = remember(dismissedSuggestions) { PromptSuggestionUi(dismissedSuggestions, model::dismissPromptSuggestion) }
+        val mcpSignInState by model.mcpSignIn.state.collectAsStateWithLifecycle()
+        val mcpSignInUi = remember(mcpSignInState, state.environment?.id, state.connection, state.canManageProviders) {
+            mcpSignInUi(mcpSignInState, state, model.mcpSignIn)
+        }
+        val conversationExtrasUi = remember(model) {
+            ConversationExtrasUi(
                 onSetRuntimeMode = model::setRuntimeMode,
-                onSetModel = model::setModel,
-                onSetModelOption = model::setModelOption,
-                onSetModelFavorite = model::setModelFavorite,
-                onReconnect = model::reconnect,
-                onDisconnect = model::disconnect,
-                onForget = model::forget,
-                onSshConnect = model::connectSsh,
-                sshHostKey = sshHostKey,
-                onTrustSsh = model::trustSsh,
-                onCancelSsh = model::cancelSsh,
-                sshLogin = sshLogin,
-                connectionAttempt = connectionAttempt,
-                onSshKeyPickerActive = { model.sshFilePickerActive = it },
-                machineProbes = machineProbes,
-                onAllowLocalNetworkHttp = model::allowLocalNetworkHttp,
+                onSetInteractionMode = model::setInteractionMode,
+                onApproveProposedPlan = model::approveProposedPlan,
+                onAnswerSecretRequest = model::answerSecretRequest,
+                onAnswerLinkRequest = model::answerLinkRequest,
+                onAnswerFeedbackRequest = model::answerFeedbackRequest,
+                onRespondWithFeedback = model::respondWithFeedback,
+                onDismissUserInput = model::dismissUserInput,
+                onRespondChildApproval = model::respondChildApproval,
+                observeCommandOutput = model::observeCommandOutput,
+                onForceStopThread = model::forceStopThread,
+                onSetTodoBarTucked = model::setTodoBarTucked,
+                resolveRollbackTarget = model::resolveRollbackTarget,
+                onRollbackCheckpoint = model::rollbackCheckpoint,
+                onEditQueuedMessage = model::editQueued,
+                onSearchProjectEntries = model::searchProjectEntries,
+                onSearchThreadMessages = model::searchThreadMessages,
+                onBrowseFilesystem = model::browseFilesystem,
+                onEnsureProjectForDirectory = model::ensureProjectForDirectory,
+                onRefreshProviderWorkspaceCommands = model::refreshProviderWorkspaceCommands,
+            )
+        }
+        val promptTemplates by model.promptTemplates.collectAsStateWithLifecycle()
+        val promptTemplateChipsVisible by model.promptTemplateChipsVisible.collectAsStateWithLifecycle()
+        val promptTemplatesUi = remember(promptTemplates, promptTemplateChipsVisible, model) {
+            PromptTemplatesUi(
+                templates = promptTemplates,
+                chipsVisible = promptTemplateChipsVisible,
+                onSetChipsVisible = model::setPromptTemplateChipsVisible,
+                onSave = model::savePromptTemplate,
+                onDelete = model::deletePromptTemplate,
+                onMove = model::movePromptTemplate,
+                onResetDefaults = model::resetPromptTemplates,
+            )
+        }
+        val inboxAggregation by model.inbox.collectAsStateWithLifecycle()
+        val inboxRefreshing by model.inboxRefreshing.collectAsStateWithLifecycle()
+        val inboxOpening by model.inboxOpening.collectAsStateWithLifecycle()
+        val inboxOpenError by model.inboxOpenError.collectAsStateWithLifecycle()
+        val hostResources by model.hostResources.collectAsStateWithLifecycle()
+        val pinnedEnvironmentIds by model.pinnedEnvironmentIds.collectAsStateWithLifecycle()
+        val pinnedBrowserHeaderThreads by model.pinnedBrowserHeaderThreads.collectAsStateWithLifecycle()
+        val hiddenBrowserHeaderThreads by model.hiddenBrowserHeaderThreads.collectAsStateWithLifecycle()
+        val threadReadWatermarks by model.threadReadWatermarks.collectAsStateWithLifecycle()
+        val answersPending by model.answersPending.collectAsStateWithLifecycle()
+        val threadReadUi = remember(threadReadWatermarks, model) {
+            com.tajchert.trefoil.ui.ThreadReadUi(
+                readWatermarks = threadReadWatermarks,
+                onMarkRead = model::markThreadRead,
+            )
+        }
+        var threadVisibleOnScreen by remember { mutableStateOf(false) }
+        val activeThreadReadAnchor = remember(state.environment?.id, state.selectedThreadId, state.threads) {
+            val envId = state.environment?.id
+            val tid = state.selectedThreadId
+            val thread = if (envId != null && tid != null) state.threads.firstOrNull { it.id == tid } else null
+            if (envId != null && thread != null) Triple(envId, thread.id, com.tajchert.trefoil.ui.threadReadMarkTimestamp(thread)) else null
+        }
+        LaunchedEffect(threadVisibleOnScreen, activeThreadReadAnchor) {
+            if (threadVisibleOnScreen && activeThreadReadAnchor != null) {
+                model.markThreadRead(activeThreadReadAnchor.first, activeThreadReadAnchor.second, activeThreadReadAnchor.third)
+            }
+        }
+        val threadBrowserUi = remember(pinnedBrowserHeaderThreads, hiddenBrowserHeaderThreads, model) {
+            com.tajchert.trefoil.ui.screens.ThreadBrowserUi(
+                pinnedThreadIds = pinnedBrowserHeaderThreads,
+                hiddenThreadIds = hiddenBrowserHeaderThreads,
+                onSetHeaderVisible = model::setThreadBrowserHeaderVisible,
+                onJumpToThread = model::selectThread,
+            )
+        }
+        val pendingAnswerUi = remember(answersPending, model) {
+            com.tajchert.trefoil.ui.PendingAnswerUi(
+                onAnswer = model::answer,
+                pendingIds = answersPending,
+            )
+        }
+        val threadEnvModeUi = remember(model) {
+            com.tajchert.trefoil.ui.ThreadEnvModeUi(onSetEnvMode = model::setEnvMode)
+        }
+        val providerActionBusy by model.providerActionBusy.collectAsStateWithLifecycle()
+        val settingsNotice by model.settingsNotice.collectAsStateWithLifecycle()
+        val serverUpdateState by model.serverUpdate.collectAsStateWithLifecycle()
+        val machineExtrasUi = remember(hostResources, pinnedEnvironmentIds, serverUpdateState, providerActionBusy, settingsNotice, model) {
+            com.tajchert.trefoil.ui.MachineExtrasUi(
+                onRename = model::renameEnvironment,
+                hostResources = hostResources,
+                onRefreshHostResources = model::refreshHostResources,
+                pinnedEnvironmentIds = pinnedEnvironmentIds,
+                onTogglePin = model::togglePinEnvironment,
+                serverUpdate = serverUpdateState,
+                providerActionBusy = providerActionBusy,
+                providerNotice = settingsNotice,
+                onCheckServerUpdate = model::checkServerUpdate,
+                onApplyServerUpdate = model::applyServerUpdate,
+                onRefreshProviders = model::refreshProviders,
+                onUpdateProvider = model::updateProvider,
+                onUpdateAllProviders = model::updateAllProviders,
+            )
+        }
+        val inboxUi = remember(inboxAggregation, inboxRefreshing, inboxOpening, inboxOpenError, model) {
+            InboxUi(
+                aggregation = inboxAggregation,
+                isRefreshing = inboxRefreshing,
+                onSetVisible = model.inboxController::setVisible,
+                onRefreshAll = model.inboxController::refreshAll,
+                onRefreshMachine = model.inboxController::refreshMachine,
+                onOpenEntry = model::openInboxThread,
+                openingEnvironmentId = inboxOpening?.environmentId,
+                openingThreadId = inboxOpening?.threadId,
+                openError = inboxOpenError,
+                onDismissOpenError = model::dismissInboxOpenError,
+            )
+        }
+        val threadIcons by model.threadIcons.collectAsStateWithLifecycle()
+        val threadIconStore = remember(threadIcons, model) {
+            ThreadIconStoreUi(
+                icons = threadIcons,
+                onSave = model::saveThreadIcon,
+                onClear = model::clearThreadIcon,
+                onImportImage = model::importThreadIconImage,
+            )
+        }
+        val settingsActions = remember(keepConnected, agentNotifications, hideTestFiles, providerActionBusy, settingsNotice) {
+            SettingsActions(
+                onUpdateAppearance = model::updateAppearance,
+                onResetAppearance = model::resetAppearance,
                 keepConnected = keepConnected,
                 onKeepConnectedChange = ::onKeepConnectedChange,
                 agentNotifications = agentNotifications,
                 onAgentNotificationsChange = ::onAgentNotificationsChange,
-                changes = changesUi,
-                pullRequests = pullRequestUi,
-                appearance = appearance,
-                settingsActions = settingsActions,
-            ) }
+                hideTestFiles = hideTestFiles,
+                onHideTestFilesChange = model::setHideTestFiles,
+                isDesktop = false,
+                onRefreshProviders = model::refreshProviders,
+                onUpdateProvider = model::updateProvider,
+                onUpdateAllProviders = model::updateAllProviders,
+                onUpdateProviderInstance = model::updateProviderInstance,
+                onToggleModelFavorite = model::setModelFavorite,
+                onToggleModelHidden = model::setModelHidden,
+                onUpdateServerSettings = model::updateServerSettings,
+                onSetDefaultRuntimeMode = model::setDefaultRuntimeMode,
+                onRunStorageCleanup = model::runStorageCleanup,
+                providerActionBusy = providerActionBusy,
+                settingsNotice = settingsNotice,
+                appVersionLabel = "v0.35.4",
+            )
+        }
+        val canDownload = state.connection == com.tajchert.trefoil.core.model.ConnectionStatus.Connected && (state.canRead || state.canWrite)
+        val onDownloadFile = remember(model) {
+            { environmentId: String, threadId: String, reference: com.tajchert.trefoil.core.model.RemoteFileReference ->
+                model.fileDownloads.download(reference, environmentId, threadId)
+            }
+        }
+        val onCancelDownload = remember(model) {
+            { environmentId: String, threadId: String, reference: com.tajchert.trefoil.core.model.RemoteFileReference ->
+                model.fileDownloads.cancel(reference, environmentId, threadId)
+            }
+        }
+        val onOpenDownload = remember(this) { { file: CompletedDownload -> openDownloaded(file) } }
+        val onShareDownload = remember(this) { { file: CompletedDownload -> openDownloaded(file, share = true) } }
+        val onInstallDownload = remember(this) { { file: CompletedDownload -> openDownloaded(file, install = true) } }
+        val fileDownloadUiObj = remember(state.environment?.id, state.selectedThreadId, canDownload, downloads, model) {
+            FileDownloadUi(
+                state.environment?.id,
+                state.selectedThreadId,
+                canDownload,
+                downloads,
+                onDownloadFile,
+                onCancelDownload,
+                onOpenDownload,
+                onShareDownload,
+                onInstallDownload,
+                imageLoader = model.fileDownloads.images,
+                htmlLoader = model.fileDownloads.htmlRenders,
+            )
+        }
+        val mergedState = remember(state, notice, working) {
+            val effectiveError = notice ?: state.error
+            val effectiveBusy = working || state.busy
+            if (effectiveError == state.error && effectiveBusy == state.busy) state
+            else state.copy(error = effectiveError, busy = effectiveBusy)
+        }
+        val onThreadShown = remember(model) {
+            { shown: Boolean ->
+                threadVisibleOnScreen = shown
+                model.setThreadShown(shown)
+            }
+        }
+        val onSshKeyPickerActive = remember(model) { { active: Boolean -> model.sshFilePickerActive = active } }
+        ProvideWindowFold {
+            CompositionLocalProvider(
+                LocalMcpSignIn provides mcpSignInUi,
+                LocalConversationExtras provides conversationExtrasUi,
+                LocalThreadIcons provides threadIconStore,
+                LocalPromptTemplates provides promptTemplatesUi,
+                LocalInboxUi provides inboxUi,
+                com.tajchert.trefoil.ui.LocalMachineExtras provides machineExtrasUi,
+                com.tajchert.trefoil.ui.LocalPendingAnswerUi provides pendingAnswerUi,
+                com.tajchert.trefoil.ui.LocalThreadEnvModeUi provides threadEnvModeUi,
+                com.tajchert.trefoil.ui.screens.LocalThreadBrowserUi provides threadBrowserUi,
+                com.tajchert.trefoil.ui.LocalThreadReadUi provides threadReadUi,
+            ) {
+                TrefoilApp(
+                    onThreadShown = onThreadShown,
+                    onHtmlPreviewTheme = model::setHtmlPreviewTheme,
+                    usageOpenRequest = usageRequest,
+                    pairLinkRequest = pairLinkRequest,
+                    openedThread = openedThread,
+                    onOpenedThreadShown = model::consumeOpenedThread,
+                    usage = usage,
+                    issues = issuesUi,
+                    onOpenUsage = model.usageController::open,
+                    onUsageRange = model.usageController::selectRange,
+                    onRefreshUsage = model.usageController::refresh,
+                    onRetryUsage = model.usageController::retry,
+                    onAnswerUsageAccess = model.usageController::answerAccess,
+                    state = mergedState,
+                    savedEnvironments = environments,
+                    onPair = model::pair,
+                    onConnect = model::selectMachine,
+                    onSelectThread = model::selectThread,
+                    onSend = model::send,
+                    onSubmitMessage = model::submitMessage,
+                    onConsumeSendOutcome = model::consumeSendOutcome,
+                    stopPendingKeys = stopPending,
+                    queueOperationKeys = queueOperations,
+                    sendOutcomes = sendOutcomes,
+                    sendsInFlight = sendsInFlight,
+                    onStop = model::stopThread,
+                    onCancelQueued = model::cancelQueued,
+                    onSteerQueued = model::steerQueued,
+                    onResumeQueue = model::resumeQueue,
+                    onStopSubagent = model::stopSubagent,
+                    onOpenInspector = model::openInspector,
+                    onCloseInspector = model::closeInspector,
+                    onThreadAction = model::threadAction,
+                    isRefreshing = refreshing,
+                    onRefresh = model::refresh,
+                    composerDrafts = composerDraftUi,
+                    composerAttachments = composerAttachmentUi,
+                    onSendWithAttachments = model::sendWithAttachments,
+                    promptSuggestions = promptSuggestionUi,
+                    sideChat = sideChatUi,
+                    handoff = handoffUi,
+                    workspace = workspaceUi,
+                    onUndoSettlement = model::undoSettlement,
+                    onLoadActivity = model::loadActivity,
+                    history = mergedState.threadHistory,
+                    onLoadEarlierHistory = model::loadEarlierHistory,
+                    screenViewer = screenViewer,
+                    onRefreshScreens = model.screenSessions::refresh,
+                    onOpenScreen = model.screenSessions::open,
+                    onCloseScreen = model.screenSessions::close,
+                    isScreenAccessCurrent = model.screenSessions::isCurrent,
+                    fileDownloadUi = fileDownloadUiObj,
+                    portBrowser = portBrowser,
+                    onOpenPortInApp = model.portForwards::openInApp,
+                    onOpenPortExternal = model.portForwards::openExternal,
+                    onStopPortForward = model.portForwards::stop,
+                    onForwardPort = model.portForwards::forwardManual,
+                    onClosePortBrowser = model.portForwards::closeBrowser,
+                    stoppedForwards = stoppedForwards,
+                    onDismissStoppedForwards = model::dismissStoppedForwards,
+                    onRespond = model::respond,
+                    draft = draft,
+                    sendFailed = model.sendFailed,
+                    onStartDraft = model::startDraft,
+                    onCancelDraft = model::cancelDraft,
+                    onSetRuntimeMode = model::setRuntimeMode,
+                    onSetModel = model::setModel,
+                    onSetModelOption = model::setModelOption,
+                    onSetModelFavorite = model::setModelFavorite,
+                    onReconnect = model::reconnect,
+                    onDisconnect = model::disconnect,
+                    onForget = model::forget,
+                    onSshConnect = model::connectSsh,
+                    sshHostKey = sshHostKey,
+                    onTrustSsh = model::trustSsh,
+                    onCancelSsh = model::cancelSsh,
+                    sshLogin = sshLogin,
+                    connectionAttempt = connectionAttempt,
+                    onSshKeyPickerActive = onSshKeyPickerActive,
+                    machineProbes = machineProbes,
+                    onAllowLocalNetworkHttp = model::allowLocalNetworkHttp,
+                    keepConnected = keepConnected,
+                    onKeepConnectedChange = ::onKeepConnectedChange,
+                    agentNotifications = agentNotifications,
+                    onAgentNotificationsChange = ::onAgentNotificationsChange,
+                    changes = changesUi,
+                    pullRequests = pullRequestUi,
+                    appearance = appearance,
+                    settingsActions = settingsActions,
+                )
             }
         }
     }

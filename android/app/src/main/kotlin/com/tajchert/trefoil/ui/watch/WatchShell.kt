@@ -33,8 +33,10 @@ import com.tajchert.trefoil.core.model.ThreadSummary
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.TrefoilType
+import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
 import com.tajchert.trefoil.ui.tr
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 
@@ -145,8 +147,8 @@ internal fun watchBottomScrollPadding(isRound: Boolean, heightDp: Dp = 220.dp): 
 internal fun rememberWatchClockText(): String {
     val formatter = remember { DateTimeFormatter.ofPattern("HH:mm") }
     var text by remember { mutableStateOf(LocalTime.now().format(formatter)) }
-    LaunchedEffect(Unit) {
-        while (true) {
+    PlatformForegroundEffect(Unit) {
+        while (isActive) {
             val now = LocalTime.now()
             text = now.format(formatter)
             val remainingMs = ((60 - now.second) * 1000L - (now.nano / 1_000_000L)).coerceIn(1_000L, 60_000L)

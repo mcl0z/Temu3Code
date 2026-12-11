@@ -177,7 +177,20 @@ fun WatchApp(
         is WatchRoute.RuntimeModePicker -> current.threadId
         else -> null
     }
-    val persistSig = cache.record(state)
+    var persistSig by remember(cache) { mutableStateOf("") }
+    LaunchedEffect(
+        cache,
+        state.environment?.id,
+        state.threads,
+        state.projects,
+        state.models,
+        state.providers,
+        state.selectedThreadId,
+        state.messages,
+        state.activities,
+    ) {
+        persistSig = cache.record(state)
+    }
     LaunchedEffect(persistSig) {
         if (persistSig.isNotEmpty()) {
             delay(1200L)
@@ -189,6 +202,18 @@ fun WatchApp(
     val effectiveState = remember(state, activeThreadRouteId, savedEnvironments, diskCacheRevision) {
         cache.merge(state, activeThreadRouteId, savedEnvironments)
     }
+
+    val latestEffectiveState by rememberUpdatedState(effectiveState)
+    val latestDraft by rememberUpdatedState(draft)
+    val latestOnClearDraft by rememberUpdatedState(onClearDraft)
+    val latestOnSelectThread by rememberUpdatedState(onSelectThread)
+    val latestOnOpenUsage by rememberUpdatedState(onOpenUsage)
+    val latestOnRefreshScreens by rememberUpdatedState(onRefreshScreens)
+    val latestOnCloseScreen by rememberUpdatedState(onCloseScreen)
+    val latestOnCancelSsh by rememberUpdatedState(onCancelSsh)
+    val latestOnSshConnect by rememberUpdatedState(onSshConnect)
+    val latestOnStartDraft by rememberUpdatedState(onStartDraft)
+    val latestOnSend by rememberUpdatedState(onSend)
 
     // When a newly launched draft thread settles into a real server threadId, update the watch route stack
     // seamlessly with no transition flash so Thread Info / Model Picker / Reply resolve the real thread.
@@ -205,7 +230,7 @@ fun WatchApp(
     fun push(route: WatchRoute) {
         val leaving = stack.lastOrNull()
         if (leaving != route) {
-            if (leaving != null) exitSnapshot = leaving to effectiveState
+            if (leaving != null) exitSnapshot = leaving to latestEffectiveState
             transitionMotion = WatchTransitionMotion.Push
             stack = stack + route
         }
@@ -214,20 +239,20 @@ fun WatchApp(
     fun pop() {
         if (stack.size > 1) {
             val leaving = stack.lastOrNull()
-            if (leaving != null) exitSnapshot = leaving to effectiveState
+            if (leaving != null) exitSnapshot = leaving to latestEffectiveState
             transitionMotion = WatchTransitionMotion.Pop
             stack = stack.dropLast(1)
-            if (leaving is WatchRoute.Thread && stack.lastOrNull() == WatchRoute.Home && draft != null) {
-                onClearDraft()
+            if (leaving is WatchRoute.Thread && stack.lastOrNull() == WatchRoute.Home && latestDraft != null) {
+                latestOnClearDraft()
             }
         }
     }
 
     fun popToHome() {
-        if (draft != null) onClearDraft()
+        if (latestDraft != null) latestOnClearDraft()
         val leaving = stack.lastOrNull()
         if (leaving != null && leaving != WatchRoute.Home) {
-            exitSnapshot = leaving to effectiveState
+            exitSnapshot = leaving to latestEffectiveState
             transitionMotion = WatchTransitionMotion.Pop
         }
         stack = listOf(WatchRoute.Home)
@@ -235,12 +260,82 @@ fun WatchApp(
 
     fun replaceWithThread(threadId: String) {
         val leaving = stack.lastOrNull()
-        if (leaving != null) exitSnapshot = leaving to effectiveState
+        if (leaving != null) exitSnapshot = leaving to latestEffectiveState
         transitionMotion = WatchTransitionMotion.Replace
         stack = listOf(WatchRoute.Home, WatchRoute.Thread(threadId))
     }
 
     var submittedSsh by remember { mutableStateOf(false) }
+
+    val onPop = remember { { pop() } }
+    val onPopToHome = remember { { popToHome() } }
+    val onOpenNewThread = remember { { push(WatchRoute.NewThread) } }
+    val onOpenMachines = remember { { push(WatchRoute.Machines) } }
+    val onOpenUsageRoute = remember {
+        {
+            latestOnOpenUsage()
+            push(WatchRoute.Usage)
+        }
+    }
+    val onOpenSsh = remember { { push(WatchRoute.Ssh) } }
+    val onOpenFontSettings = remember { { push(WatchRoute.FontSettings) } }
+    val onOpenBrowserRoot = remember {
+        {
+            latestOnRefreshScreens()
+            push(WatchRoute.Browser(null))
+        }
+    }
+    val onOpenThreadFromHome = remember {
+        { thread: ThreadSummary ->
+            latestOnSelectThread(thread.id)
+            push(WatchRoute.Thread(thread.id))
+        }
+    }
+    val onOpenThreadFromChat = remember {
+        { childId: String ->
+            latestOnSelectThread(childId)
+            push(WatchRoute.Thread(childId))
+        }
+    }
+    val onOpenThreadFromBrowser = remember {
+        { tid: String ->
+            latestOnCloseScreen()
+            latestOnSelectThread(tid)
+            replaceWithThread(tid)
+        }
+    }
+    val onCloseBrowserAndPop = remember {
+        {
+            latestOnCloseScreen()
+            pop()
+        }
+    }
+    val onStartThreadFromNew = remember {
+        { newDraft: ThreadDraft, prompt: String ->
+            latestOnStartDraft(newDraft)
+            if (prompt.isNotBlank()) latestOnSend(prompt)
+            replaceWithThread(newDraft.threadId)
+        }
+    }
+    val onCancelSshAndPop = remember {
+        {
+            submittedSsh = false
+            latestOnCancelSsh()
+            pop()
+        }
+    }
+    val onCancelSshOverlay = remember {
+        {
+            submittedSsh = false
+            latestOnCancelSsh()
+        }
+    }
+    val onSubmitSsh = remember {
+        { input: SshConnectionInput ->
+            submittedSsh = true
+            latestOnSshConnect(input)
+        }
+    }
 
     // Automatically return to Home once an SSH connection initiated from the Watch succeeds.
     LaunchedEffect(state.connection, state.environment?.id, connectionAttempt.kind, submittedSsh) {
@@ -270,10 +365,11 @@ fun WatchApp(
 
     val otherNeedsYou = remember(current is WatchRoute.Thread, effectiveState.threads, effectiveState.selectedThreadId, effectiveState.environment?.id) {
         if (current !is WatchRoute.Thread) 0
-        else {
-            val currentId = effectiveState.selectedThreadId
-            threadListRows(effectiveState.threads, effectiveState.environment?.id).count { it.id != currentId && threadNeedsYou(it) }
-        }
+        else countOtherNeedsYouThreads(
+            threads = effectiveState.threads,
+            environmentId = effectiveState.environment?.id,
+            currentThreadId = effectiveState.selectedThreadId,
+        )
     }
 
     val sshOverlayVisible = sshHostKey != null || (sshLogin != null && current !is WatchRoute.Ssh)
@@ -312,62 +408,55 @@ fun WatchApp(
                                     savedEnvironments = savedEnvironments,
                                     isRefreshing = isRefreshing,
                                     onRefresh = onRefresh,
-                                    onOpenThread = { thread ->
-                                        onSelectThread(thread.id)
-                                        push(WatchRoute.Thread(thread.id))
-                                    },
-                                    onOpenNewThread = { push(WatchRoute.NewThread) },
-                                    onOpenMachines = { push(WatchRoute.Machines) },
-                                    onOpenUsage = {
-                                        onOpenUsage()
-                                        push(WatchRoute.Usage)
-                                    },
-                                    onOpenSsh = { push(WatchRoute.Ssh) },
-                                    onOpenBrowser = {
-                                        onRefreshScreens()
-                                        push(WatchRoute.Browser(null))
-                                    },
+                                    onOpenThread = onOpenThreadFromHome,
+                                    onOpenNewThread = onOpenNewThread,
+                                    onOpenMachines = onOpenMachines,
+                                    onOpenUsage = onOpenUsageRoute,
+                                    onOpenSsh = onOpenSsh,
+                                    onOpenBrowser = onOpenBrowserRoot,
                                 )
 
-                                is WatchRoute.Thread -> WatchConversationScreen(
-                                    state = routeState,
-                                    threadId = route.threadId,
-                                    draft = if (isCurrent) draft else null,
-                                    onSend = onSend,
-                                    onStop = onStop,
-                                    onRespond = onRespond,
-                                    onLoadActivity = onLoadActivity,
-                                    fileDownloadUi = fileDownloadUi,
-                                    history = history,
-                                    onLoadEarlierHistory = onLoadEarlierHistory,
-                                    onSetRuntimeMode = onSetRuntimeMode,
-                                    onSetModel = onSetModel,
-                                    onSetModelOption = onSetModelOption,
-                                    onSetModelFavorite = onSetModelFavorite,
-                                    sendFailed = sendFailed,
-                                    otherNeedsYou = otherNeedsYou,
-                                    composerDrafts = composerDrafts,
-                                    composerAttachments = composerAttachments,
-                                    submitMessage = submitMessage,
-                                    sendOutcomes = sendOutcomes,
-                                    sendsInFlight = sendsInFlight,
-                                    onConsumeSendOutcome = onConsumeSendOutcome,
-                                    stopPendingKeys = stopPendingKeys,
-                                    queueOperationKeys = queueOperationKeys,
-                                    onCancelQueued = onCancelQueued,
-                                    onSteerQueued = onSteerQueued,
-                                    onResumeQueue = onResumeQueue,
-                                    promptSuggestions = promptSuggestions,
-                                    onOpenThread = { childId ->
-                                        onSelectThread(childId)
-                                        push(WatchRoute.Thread(childId))
-                                    },
-                                    onBack = ::pop,
-                                    onOpenReply = { push(WatchRoute.Reply(route.threadId)) },
-                                    onOpenThreadInfo = { push(WatchRoute.ThreadInfo(route.threadId)) },
-                                    onOpenModelPicker = { push(WatchRoute.ModelPicker(route.threadId)) },
-                                    onStopSubagent = onStopSubagent,
-                                )
+                                is WatchRoute.Thread -> {
+                                    val onOpenReply = remember(route.threadId) { { push(WatchRoute.Reply(route.threadId)) } }
+                                    val onOpenThreadInfo = remember(route.threadId) { { push(WatchRoute.ThreadInfo(route.threadId)) } }
+                                    val onOpenModelPicker = remember(route.threadId) { { push(WatchRoute.ModelPicker(route.threadId)) } }
+                                    WatchConversationScreen(
+                                        state = routeState,
+                                        threadId = route.threadId,
+                                        draft = if (isCurrent) draft else null,
+                                        onSend = onSend,
+                                        onStop = onStop,
+                                        onRespond = onRespond,
+                                        onLoadActivity = onLoadActivity,
+                                        fileDownloadUi = fileDownloadUi,
+                                        history = history,
+                                        onLoadEarlierHistory = onLoadEarlierHistory,
+                                        onSetRuntimeMode = onSetRuntimeMode,
+                                        onSetModel = onSetModel,
+                                        onSetModelOption = onSetModelOption,
+                                        onSetModelFavorite = onSetModelFavorite,
+                                        sendFailed = sendFailed,
+                                        otherNeedsYou = otherNeedsYou,
+                                        composerDrafts = composerDrafts,
+                                        composerAttachments = composerAttachments,
+                                        submitMessage = submitMessage,
+                                        sendOutcomes = sendOutcomes,
+                                        sendsInFlight = sendsInFlight,
+                                        onConsumeSendOutcome = onConsumeSendOutcome,
+                                        stopPendingKeys = stopPendingKeys,
+                                        queueOperationKeys = queueOperationKeys,
+                                        onCancelQueued = onCancelQueued,
+                                        onSteerQueued = onSteerQueued,
+                                        onResumeQueue = onResumeQueue,
+                                        promptSuggestions = promptSuggestions,
+                                        onOpenThread = onOpenThreadFromChat,
+                                        onBack = onPop,
+                                        onOpenReply = onOpenReply,
+                                        onOpenThreadInfo = onOpenThreadInfo,
+                                        onOpenModelPicker = onOpenModelPicker,
+                                        onStopSubagent = onStopSubagent,
+                                    )
+                                }
 
                                 is WatchRoute.Reply -> WatchReplyScreen(
                                     state = routeState,
@@ -378,39 +467,43 @@ fun WatchApp(
                                     onCancelQueued = onCancelQueued,
                                     onSteerQueued = onSteerQueued,
                                     onResumeQueue = onResumeQueue,
-                                    onBack = ::pop,
+                                    onBack = onPop,
                                     onSend = onSend,
                                 )
 
-                                is WatchRoute.ThreadInfo -> WatchThreadInfoScreen(
-                                    state = routeState,
-                                    threadId = route.threadId,
-                                    onBack = ::pop,
-                                    onOpenModelPicker = { push(WatchRoute.ModelPicker(route.threadId)) },
-                                    onOpenRuntimeModePicker = { push(WatchRoute.RuntimeModePicker(route.threadId)) },
-                                    onOpenBrowser = {
-                                        onRefreshScreens()
-                                        push(WatchRoute.Browser(route.threadId))
-                                    },
-                                    onThreadAction = onThreadAction,
-                                    onLeaveThread = ::popToHome,
-                                )
+                                is WatchRoute.ThreadInfo -> {
+                                    val onOpenModelPicker = remember(route.threadId) { { push(WatchRoute.ModelPicker(route.threadId)) } }
+                                    val onOpenRuntimeModePicker = remember(route.threadId) { { push(WatchRoute.RuntimeModePicker(route.threadId)) } }
+                                    val onOpenBrowserForThread = remember(route.threadId) {
+                                        {
+                                            latestOnRefreshScreens()
+                                            push(WatchRoute.Browser(route.threadId))
+                                        }
+                                    }
+                                    WatchThreadInfoScreen(
+                                        state = routeState,
+                                        threadId = route.threadId,
+                                        onBack = onPop,
+                                        onOpenModelPicker = onOpenModelPicker,
+                                        onOpenRuntimeModePicker = onOpenRuntimeModePicker,
+                                        onOpenBrowser = onOpenBrowserForThread,
+                                        onThreadAction = onThreadAction,
+                                        onLeaveThread = onPopToHome,
+                                    )
+                                }
 
                                 is WatchRoute.ModelPicker -> WatchModelPickerScreen(
                                     state = routeState,
-                                    onBack = ::pop,
+                                    onBack = onPop,
                                     onSelectModel = onSetModel,
                                     onSetModelOption = onSetModelOption,
                                     onSetModelFavorite = onSetModelFavorite,
-                                    onOpenUsage = {
-                                        onOpenUsage()
-                                        push(WatchRoute.Usage)
-                                    },
+                                    onOpenUsage = onOpenUsageRoute,
                                 )
 
                                 is WatchRoute.RuntimeModePicker -> WatchRuntimeModePickerScreen(
                                     state = routeState,
-                                    onBack = ::pop,
+                                    onBack = onPop,
                                     onSelectMode = onSetRuntimeMode,
                                 )
 
@@ -422,40 +515,26 @@ fun WatchApp(
                                     onOpenScreen = onOpenScreen,
                                     onCloseScreen = onCloseScreen,
                                     isScreenAccessCurrent = isScreenAccessCurrent,
-                                    onOpenThread = { tid ->
-                                        onCloseScreen()
-                                        onSelectThread(tid)
-                                        replaceWithThread(tid)
-                                    },
-                                    onBack = {
-                                        onCloseScreen()
-                                        pop()
-                                    },
+                                    onOpenThread = onOpenThreadFromBrowser,
+                                    onBack = onCloseBrowserAndPop,
                                 )
 
                                 WatchRoute.NewThread -> WatchNewThreadScreen(
                                     state = routeState,
-                                    onBack = ::pop,
+                                    onBack = onPop,
                                     onSetModelFavorite = onSetModelFavorite,
-                                    onStartThread = { newDraft, prompt ->
-                                        onStartDraft(newDraft)
-                                        if (prompt.isNotBlank()) onSend(prompt)
-                                        replaceWithThread(newDraft.threadId)
-                                    },
+                                    onStartThread = onStartThreadFromNew,
                                 )
 
                                 WatchRoute.Machines -> WatchMachinesScreen(
                                     state = routeState,
                                     savedEnvironments = savedEnvironments,
-                                    onBack = ::pop,
+                                    onBack = onPop,
                                     onConnect = onConnect,
                                     onPair = onPair,
-                                    onOpenSsh = { push(WatchRoute.Ssh) },
-                                    onOpenUsage = {
-                                        onOpenUsage()
-                                        push(WatchRoute.Usage)
-                                    },
-                                    onOpenFontSettings = { push(WatchRoute.FontSettings) },
+                                    onOpenSsh = onOpenSsh,
+                                    onOpenUsage = onOpenUsageRoute,
+                                    onOpenFontSettings = onOpenFontSettings,
                                     onSwitchToStandardUi = onSwitchToStandardUi,
                                     onSetThemeMode = onSetThemeMode,
                                     rawAppearance = rawAppearance,
@@ -467,21 +546,21 @@ fun WatchApp(
                                     usage = usage,
                                     onOpenUsage = onOpenUsage,
                                     onRefreshUsage = onRefreshUsage,
-                                    onBack = ::pop,
+                                    onBack = onPop,
                                 )
 
                                 WatchRoute.FontSettings -> WatchFontSettingsScreen(
                                     appearance = rawAppearance,
                                     onUpdateAppearance = onUpdateAppearance,
-                                    onBack = ::pop,
+                                    onBack = onPop,
                                 )
 
                                 WatchRoute.Ssh -> WatchSshConnectScreen(
                                     busy = routeState.busy,
                                     initial = sshLogin,
                                     attempt = connectionAttempt.takeIf { it.kind == ConnectionKind.Ssh } ?: ConnectionAttempt(),
-                                    onBack = { submittedSsh = false; onCancelSsh(); pop() },
-                                    onSubmit = { input -> submittedSsh = true; onSshConnect(input) },
+                                    onBack = onCancelSshAndPop,
+                                    onSubmit = onSubmitSsh,
                                 )
 
                                 is WatchRoute.Request -> LaunchedEffect(route) { pop() }
@@ -500,7 +579,7 @@ fun WatchApp(
                     WatchSshHostKeyScreen(
                         hostKey = key,
                         onTrust = onTrustSsh,
-                        onCancel = { submittedSsh = false; onCancelSsh() },
+                        onCancel = onCancelSshOverlay,
                     )
                 }
             }
@@ -515,11 +594,125 @@ fun WatchApp(
                         busy = effectiveState.busy,
                         initial = login,
                         attempt = connectionAttempt.takeIf { it.kind == ConnectionKind.Ssh } ?: ConnectionAttempt(),
-                        onBack = { submittedSsh = false; onCancelSsh() },
-                        onSubmit = { input -> submittedSsh = true; onSshConnect(input) },
+                        onBack = onCancelSshOverlay,
+                        onSubmit = onSubmitSsh,
                     )
                 }
             }
         }
     }
+}
+
+private val LiveSubagentStatuses = setOf("preparing", "starting", "running", "waiting")
+
+private fun countOtherNeedsYouThreads(
+    threads: List<ThreadSummary>,
+    environmentId: String?,
+    currentThreadId: String?,
+): Int {
+    if (threads.isEmpty()) return 0
+    var hasPotentialChildRollup = false
+    var hasDepartedHandoff = false
+    for (i in threads.indices) {
+        val t = threads[i]
+        if (t.deletedAt != null) continue
+        if (!t.archived && t.archivedAt == null && t.parentThreadId != null &&
+            ((t.pendingRequestKind != null && t.pendingRequestKind != "auth_refresh") || t.backgroundWorkNeedsUserAction)
+        ) {
+            hasPotentialChildRollup = true
+        }
+        val handoff = t.handoff
+        if (t.relationshipToParent != "subagent" && !t.sideChat &&
+            handoff != null && handoff.state == HandoffState.Departed && handoff.threadId != null
+        ) {
+            hasDepartedHandoff = true
+        }
+        if (hasPotentialChildRollup && hasDepartedHandoff) break
+    }
+
+    if (!hasPotentialChildRollup && !hasDepartedHandoff) {
+        var count = 0
+        for (i in threads.indices) {
+            val t = threads[i]
+            if (t.id != currentThreadId &&
+                t.deletedAt == null &&
+                !t.archived &&
+                t.archivedAt == null &&
+                t.relationshipToParent != "subagent" &&
+                !t.sideChat &&
+                threadNeedsYou(t)
+            ) {
+                count++
+            }
+        }
+        return count
+    }
+
+    val movedCopies = if (hasDepartedHandoff) movedThreadCopyIds(threads, environmentId) else emptySet()
+    val rolledUpRequests: Map<String, String> = if (hasPotentialChildRollup) {
+        val byId = HashMap<String, ThreadSummary>(threads.size)
+        for (i in threads.indices) {
+            val t = threads[i]
+            if (!t.archived && t.archivedAt == null && t.deletedAt == null) {
+                byId[t.id] = t
+            }
+        }
+        val requests = HashMap<String, String>()
+        fun flag(id: String, kind: String) {
+            if (requests[id] != "approval") requests[id] = kind
+        }
+        for (i in threads.indices) {
+            val child = threads[i]
+            if (child.archived || child.archivedAt != null || child.deletedAt != null) continue
+            val parentId = child.parentThreadId ?: continue
+            val ownRequest = child.pendingRequestKind?.takeIf { it != "auth_refresh" }?.let {
+                if (it == "user_input") "user_input" else "approval"
+            }
+            if (child.sideChat) {
+                val request = ownRequest ?: if (child.backgroundWorkNeedsUserAction) "user_input" else null
+                if (request != null) flag(parentId, request)
+                continue
+            }
+            if (child.relationshipToParent != "subagent" || child.isProviderNativeSubagentThread()) continue
+            val live = if (child.activityRunStatusPresent) child.activityRunStatus != null
+                else child.status in LiveSubagentStatuses
+            val liveRequest = if (live) ownRequest else null
+            val request = liveRequest ?: if (child.backgroundWorkNeedsUserAction) "user_input" else null
+            val rollsUp = when (request) {
+                "approval" -> true
+                "user_input" -> child.pendingRequestUserOnly || child.backgroundWorkNeedsUserAction
+                else -> false
+            }
+            if (request == null || !rollsUp) continue
+            var parent: String? = parentId
+            val seen = hashSetOf(child.id)
+            while (parent != null && seen.add(parent)) {
+                flag(parent, request)
+                val row = byId[parent]
+                parent = if (row?.relationshipToParent == "subagent" || row?.sideChat == true) row.parentThreadId else null
+            }
+        }
+        requests
+    } else {
+        emptyMap()
+    }
+
+    var count = 0
+    for (i in threads.indices) {
+        val t = threads[i]
+        if (t.id == currentThreadId ||
+            t.deletedAt != null ||
+            t.archived ||
+            t.archivedAt != null ||
+            t.relationshipToParent == "subagent" ||
+            t.sideChat ||
+            t.id in movedCopies
+        ) {
+            continue
+        }
+        val request = rolledUpRequests[t.id] ?: t.pendingChildRequestKind
+        val effective = if (request == t.pendingChildRequestKind) t else t.copy(pendingChildRequestKind = request)
+        if (threadNeedsYou(effective)) count++
+    }
+    return count
 }

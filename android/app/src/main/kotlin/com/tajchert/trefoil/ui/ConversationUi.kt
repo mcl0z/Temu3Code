@@ -13,6 +13,7 @@ import com.tajchert.trefoil.ui.watch.ConversationChromeScaffold
 import com.tajchert.trefoil.ui.watch.LocalWatchConversationChrome
 import com.tajchert.trefoil.ui.watch.LocalWatchEnv
 import com.tajchert.trefoil.ui.watch.LocalWatchRotaryDelta
+import com.tajchert.trefoil.ui.watch.LocalWatchScreenMetrics
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ContentTransform
@@ -73,6 +74,7 @@ import androidx.compose.material3.*
 import com.tajchert.trefoil.core.session.RollbackTarget
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -134,6 +136,30 @@ internal fun draftComposerKey(draft: ThreadDraft) = "draft:${draft.projectId}:${
 internal class IssueAwareUriHandler(private val delegate: UriHandler, private val openIssue: (String) -> Boolean) : UriHandler {
     override fun openUri(uri: String) {
         if (!openIssue(uri)) delegate.openUri(uri)
+    }
+}
+
+@Composable
+private fun ConversationViewportContainer(
+    isWatchMode: Boolean,
+    chatWidth: com.tajchert.trefoil.ui.settings.ChatWidthMode,
+    content: @Composable (ConversationLayout) -> Unit,
+) {
+    if (isWatchMode) {
+        val watchMetrics = LocalWatchScreenMetrics.current
+        val layout = remember(watchMetrics.widthDp, chatWidth) {
+            conversationLayoutFor(watchMetrics.widthDp.value, chatWidth)
+        }
+        Box(Modifier.fillMaxSize()) {
+            content(layout)
+        }
+    } else {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val layout = remember(maxWidth, chatWidth) {
+                conversationLayoutFor(maxWidth.value, chatWidth)
+            }
+            content(layout)
+        }
     }
 }
 
@@ -204,7 +230,6 @@ internal fun Conversation(
     sendWithAttachments: (String, List<PendingComposerAttachment>, String?) -> Unit = { value, _, _ -> send(value) },
 ) {
     val c = Tf.colors
-    val sendMoveOn = LocalSendMoveOn.current
     val pendingAnswerUi = LocalPendingAnswerUi.current
     val answerHandler: (String, Map<String, List<String>>, Map<String, String>) -> Unit =
         pendingAnswerUi.onAnswer ?: { id, answers, _ -> respond(id, "accept", answers) }
@@ -231,24 +256,31 @@ internal fun Conversation(
         }
         return
     }
+    val watchChrome = LocalWatchConversationChrome.current
+    val watchEnv = LocalWatchEnv.current
+    val isWatchMode = watchChrome != null
     // A new-thread conversation edits its project's NewThread draft; a thread edits its Reply draft.
     val composerKey = if (draft != null) draftComposerKey(draft) else state.selectedThreadId
-    val attachmentKey = state.environment?.id?.let { "$it:$composerKey" } ?: composerKey.orEmpty()
-    val pendingAttachments = composerAttachments.pendingForKey(attachmentKey)
-    val editorKey = state.environment?.id?.let { environment ->
+    val attachmentKey = if (isWatchMode) "" else state.environment?.id?.let { "$it:$composerKey" } ?: composerKey.orEmpty()
+    val pendingAttachments = if (isWatchMode) emptyList() else composerAttachments.pendingForKey(attachmentKey)
+    val editorKey = if (isWatchMode) null else state.environment?.id?.let { environment ->
         if (draft != null) ComposerDraftKey.NewThread(environment, draft.projectId) else state.selectedThreadId?.let { ComposerDraftKey.Reply(environment, it) }
     }
-    var text by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(editorKey?.let { composerDrafts.get(it)?.text }.orEmpty()) }
+    var text by rememberSaveable(state.environment?.id, composerKey) {
+        mutableStateOf(if (isWatchMode) "" else editorKey?.let { composerDrafts.get(it)?.text }.orEmpty())
+    }
     // The store loads asynchronously: a stored draft that arrives later fills an untouched, empty composer, never one the user edited.
     var edited by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(false) }
-    LaunchedEffect(editorKey, composerDrafts.loaded) {
-        if (composerDrafts.loaded && !edited && text.isBlank()) editorKey?.let { composerDrafts.get(it)?.text }?.takeIf { it.isNotBlank() }?.let { text = it }
+    if (!isWatchMode) {
+        LaunchedEffect(editorKey, composerDrafts.loaded) {
+            if (composerDrafts.loaded && !edited && text.isBlank()) editorKey?.let { composerDrafts.get(it)?.text }?.takeIf { it.isNotBlank() }?.let { text = it }
+        }
     }
     var editRevision by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(0) }
     // The last `/side` failure (or a reference that did not fit), shown above the composer until the text is edited again.
     var sideNotice by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
     val commandUi = remember(state.environment?.id, composerKey) { ConversationCommandUiState() }
-    fun editText(value: String) { text = value; edited = true; editRevision++; sideNotice = null; commandUi.commandNotice = null; if (composerDrafts.loaded) editorKey?.let { composerDrafts.updateText(it, value) } }
+    fun editText(value: String) { text = value; edited = true; editRevision++; sideNotice = null; commandUi.commandNotice = null; if (!isWatchMode && composerDrafts.loaded) editorKey?.let { composerDrafts.updateText(it, value) } }
     var submitted by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
     // Every message and queued message present at submission: a confirmation must be something new (an older identical one moving into the timeline is not).
     var idsAtSend by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(arrayListOf<String>()) }
@@ -281,7 +313,10 @@ internal fun Conversation(
     }
     // Tracks whether this composer just submitted a message so its bubble plays the send entrance animation.
     val expectingSentBubble = remember(state.environment?.id, composerKey) { booleanArrayOf(false) }
-    var autoHide by remember(state.environment?.id, composerKey) { mutableStateOf(ComposerAutoHideState()) }
+    val autoHideState = if (isWatchMode) null else remember(state.environment?.id, composerKey) { mutableStateOf(ComposerAutoHideState()) }
+    fun resetAutoHide() {
+        autoHideState?.value = ComposerAutoHideState()
+    }
     var pendingComposerFocus by remember(state.environment?.id, composerKey) { mutableStateOf(false) }
     // Whether the active run has already ended, needed before the compaction state is resolved.
     val turnEnded = state.runs.firstOrNull { it.id == state.activeRunId }?.turnEnded == true
@@ -306,7 +341,7 @@ internal fun Conversation(
         composerAttachments.onClearError()
         edited = true // the accepted send clears the stored draft; a late-loading one must not refill the composer
         expectingSentBubble[0] = true
-        autoHide = ComposerAutoHideState()
+        resetAutoHide()
         idsAtSend = ArrayList(state.messages.map { it.id } + state.queuedMessages.map { it.messageId })
         revisionAtSend = editRevision
         submitted = value
@@ -337,9 +372,8 @@ internal fun Conversation(
     // that thread's, otherwise it waits (a composer restored later finds it). A result that is never consumed is replaced by the next start.
     var sideSubmitted by rememberSaveable(environmentId, composerKey) { mutableStateOf(false) }
     var sideRevision by rememberSaveable(environmentId, composerKey) { mutableStateOf(0) }
-    val openSideChat by rememberUpdatedState(onOpenThread)
     // Long-press a chip to delete it; offered only while the shell can write (the same gate as the thread actions).
-    val deleteSideChat: ((ThreadSummary) -> Unit)? = state.environment?.id?.takeIf {
+    val deleteSideChat: ((ThreadSummary) -> Unit)? = if (isWatchMode) null else state.environment?.id?.takeIf {
         !readOnly && state.canWriteThreads && state.connection == ConnectionStatus.Connected && !state.busy
     }?.let { environmentId -> { chat -> sideChat.delete(ThreadTarget(environmentId, chat.id)) } }
     fun startSideChat(question: String) {
@@ -349,66 +383,69 @@ internal fun Conversation(
         sideRevision = editRevision
         sideChat.start(question)
     }
-    // A flag restored from saved state that this process knows nothing about (process death) will never be answered. Checked once.
-    LaunchedEffect(environmentId, composerKey) { if (sideSubmitted && !sideChat.inFlight && sideChat.result == null) sideSubmitted = false }
-    LaunchedEffect(sideChat.result, sideSubmitted) {
-        val result = sideChat.result
-        if (!sideSubmitted || result == null || result.environmentId != environmentId || result.parentThreadId != state.selectedThreadId) return@LaunchedEffect
-        sideSubmitted = false
-        when (result) {
-            is SideChatResult.Started -> {
-                if (editRevision == sideRevision) editText("") // text typed since is kept
-                openSideChat?.invoke(result.threadId)
+    if (!isWatchMode) {
+        val openSideChat by rememberUpdatedState(onOpenThread)
+        // A flag restored from saved state that this process knows nothing about (process death) will never be answered. Checked once.
+        LaunchedEffect(environmentId, composerKey) { if (sideSubmitted && !sideChat.inFlight && sideChat.result == null) sideSubmitted = false }
+        LaunchedEffect(sideChat.result, sideSubmitted) {
+            val result = sideChat.result
+            if (!sideSubmitted || result == null || result.environmentId != environmentId || result.parentThreadId != state.selectedThreadId) return@LaunchedEffect
+            sideSubmitted = false
+            when (result) {
+                is SideChatResult.Started -> {
+                    if (editRevision == sideRevision) editText("") // text typed since is kept
+                    openSideChat?.invoke(result.threadId)
+                }
+                is SideChatResult.Failed -> sideNotice = result.message // the text stays so it can be sent again
             }
-            is SideChatResult.Failed -> sideNotice = result.message // the text stays so it can be sent again
+            sideChat.consume()
         }
-        sideChat.consume()
-    }
-    // "Add to chat": the reference goes into this thread's draft once, after the stored draft has loaded, and only into the composer it was meant for.
-    val noRoomForReference = tr("There is no room for another reference in this draft.", "当前草稿已没有空间添加更多引用。")
-    LaunchedEffect(threadReferenceInsert, composerDrafts.loaded, draft != null) {
-        val insert = threadReferenceInsert ?: return@LaunchedEffect
-        if (draft != null || readOnly || !composerDrafts.loaded || insert.environmentId != environmentId || insert.parentThreadId != state.selectedThreadId) return@LaunchedEffect
-        val current = if (!edited && text.isBlank()) editorKey?.let { composerDrafts.get(it)?.text }.orEmpty() else text
-        val next = addThreadReference(current, insert.reference, ComposerDraftStore.MAX_TEXT)
-        if (next == null) sideNotice = noRoomForReference else if (next != current) editText(next)
-        onThreadReferenceInserted()
-    }
-    // Survives recomposition and configuration change so the seed is never submitted twice.
-    var seedHandled by rememberSaveable(seedPrompt) { mutableStateOf(false) }
-    LaunchedEffect(seedPrompt, draft != null, seedHandled) {
-        if (seedPrompt != null && draft != null && !seedHandled) {
-            seedHandled = true
-            text = seedPrompt
-            submit(seedPrompt) // if this cannot send (read-only), the text stays in the composer
-            onSeedConsumed()
+        // "Add to chat": the reference goes into this thread's draft once, after the stored draft has loaded, and only into the composer it was meant for.
+        val noRoomForReference = tr("There is no room for another reference in this draft.", "当前草稿已没有空间添加更多引用。")
+        LaunchedEffect(threadReferenceInsert, composerDrafts.loaded, draft != null) {
+            val insert = threadReferenceInsert ?: return@LaunchedEffect
+            if (draft != null || readOnly || !composerDrafts.loaded || insert.environmentId != environmentId || insert.parentThreadId != state.selectedThreadId) return@LaunchedEffect
+            val current = if (!edited && text.isBlank()) editorKey?.let { composerDrafts.get(it)?.text }.orEmpty() else text
+            val next = addThreadReference(current, insert.reference, ComposerDraftStore.MAX_TEXT)
+            if (next == null) sideNotice = noRoomForReference else if (next != current) editText(next)
+            onThreadReferenceInserted()
         }
-    }
-    // A follow-up behind a running turn shows up in the queue (or steers straight into the timeline), not as a new message.
-    LaunchedEffect(state.messages, state.queuedMessages) {
-        val pending = submitted
-        if (pending != null && pending.isNotBlank() && sendAccepted(pending, state, idsAtSend)) {
-            // A matching message may be another client's. A correlated send frees the composer but keeps its submission, so its own
-            // outcome still decides: a later failure brings the text back (unless it was edited meanwhile).
-            if (submissionId == null) settle(clear = true)
-            else { if (editRevision == revisionAtSend) text = ""; submitted = null }
+        // Survives recomposition and configuration change so the seed is never submitted twice.
+        var seedHandled by rememberSaveable(seedPrompt) { mutableStateOf(false) }
+        LaunchedEffect(seedPrompt, draft != null, seedHandled) {
+            if (seedPrompt != null && draft != null && !seedHandled) {
+                seedHandled = true
+                text = seedPrompt
+                submit(seedPrompt) // if this cannot send (read-only), the text stays in the composer
+                onSeedConsumed()
+            }
         }
+        // A follow-up behind a running turn shows up in the queue (or steers straight into the timeline), not as a new message.
+        LaunchedEffect(state.messages, state.queuedMessages) {
+            val pending = submitted
+            if (pending != null && pending.isNotBlank() && sendAccepted(pending, state, idsAtSend)) {
+                // A matching message may be another client's. A correlated send frees the composer but keeps its submission, so its own
+                // outcome still decides: a later failure brings the text back (unless it was edited meanwhile).
+                if (submissionId == null) settle(clear = true)
+                else { if (editRevision == revisionAtSend) text = ""; submitted = null }
+            }
+        }
+        // The view model's answer for this submission: accepted (done, whether or not the message shows up yet) or failed (text stays).
+        val latestMoveToNextNeedsYou = rememberUpdatedState(LocalSendMoveOn.current.onMoveNext)
+        LaunchedEffect(submissionId, sendOutcomes) {
+            applySendOutcome(submissionId, sendOutcomes, moveOnState, { settle(clear = true) }, { failSubmission() }, latestMoveToNextNeedsYou.value)
+        }
+        // A submission id restored from saved state that this process knows nothing about (process death) will never be answered:
+        // settle it as failed, keeping the text so it can be sent again. Checked once when the composer is (re)created.
+        LaunchedEffect(state.environment?.id, composerKey) {
+            val id = submissionId
+            if (id != null && id !in sendOutcomes && id !in sendsInFlight) failSubmission()
+        }
+        // Uncorrelated signals only free a send that has no submission of its own (a new-thread launch).
+        LaunchedEffect(state.error) { if (state.error != null && submissionId == null) submitted = null }
+        // Identical consecutive errors do not retrigger the effect above, so every failed send also emits here.
+        LaunchedEffect(sendFailed) { sendFailed.collect { if (submissionId == null) submitted = null } }
     }
-    // The view model's answer for this submission: accepted (done, whether or not the message shows up yet) or failed (text stays).
-    val latestMoveToNextNeedsYou = rememberUpdatedState(sendMoveOn.onMoveNext)
-    LaunchedEffect(submissionId, sendOutcomes) {
-        applySendOutcome(submissionId, sendOutcomes, moveOnState, { settle(clear = true) }, { failSubmission() }, latestMoveToNextNeedsYou.value)
-    }
-    // A submission id restored from saved state that this process knows nothing about (process death) will never be answered:
-    // settle it as failed, keeping the text so it can be sent again. Checked once when the composer is (re)created.
-    LaunchedEffect(state.environment?.id, composerKey) {
-        val id = submissionId
-        if (id != null && id !in sendOutcomes && id !in sendsInFlight) failSubmission()
-    }
-    // Uncorrelated signals only free a send that has no submission of its own (a new-thread launch).
-    LaunchedEffect(state.error) { if (state.error != null && submissionId == null) submitted = null }
-    // Identical consecutive errors do not retrigger the effect above, so every failed send also emits here.
-    LaunchedEffect(sendFailed) { sendFailed.collect { if (submissionId == null) submitted = null } }
     val foldMemo = LocalTimelineFoldMemo.current
     val dockedTodo = remember(draft, state.activities, state.messages, state.activeRunId, state.runs) {
         if (draft != null) null else resolveDockedTodoActivity(state.activities, state.messages, state.activeRunId, state.runs)
@@ -455,18 +492,20 @@ internal fun Conversation(
     // Record what is on screen: the first load, rewinds, and live work that widened the window (so it stays put after).
     SideEffect { turnWindow.settled(turnCount, window).let { if (it != turnWindow) turnWindow = it } }
     val shown = window.visible
-    var following by rememberSaveable { mutableStateOf(true) }
+    val followingState = rememberSaveable { mutableStateOf(true) }
     // At least the index of the list's last item (rows plus the fixed extras below); LazyColumn clamps it to the last one.
     val endIndex = shown.size + liveTurn.orphanSubagents.size + state.requests.size + TIMELINE_EXTRA_ITEMS
     // Opening or switching back to a thread that follows its end lays the list out once, already at the end, instead of at
     // the top and again a frame later. A reader's scrolled-up position (not following) is restored as it was.
-    val list = rememberSaveable(saver = followingListSaver { endIndex.takeIf { following } }) { LazyListState(if (following) endIndex else 0) }
+    val list = rememberSaveable(
+        saver = followingListSaver { Snapshot.withoutReadObservation { endIndex.takeIf { followingState.value } } },
+    ) {
+        LazyListState(Snapshot.withoutReadObservation { if (followingState.value) endIndex else 0 })
+    }
     val scope = rememberCoroutineScope()
-    val watchChrome = LocalWatchConversationChrome.current
-    val watchEnv = LocalWatchEnv.current
-    val nearBottom by remember(watchChrome) {
+    val nearBottom by remember(isWatchMode) {
         derivedStateOf {
-            if (watchChrome != null) {
+            if (isWatchMode) {
                 if (!list.canScrollForward) true
                 else {
                     val info = list.layoutInfo
@@ -486,11 +525,11 @@ internal fun Conversation(
     SideEffect {
         if (awaitingRows[0] && entries.isNotEmpty()) {
             awaitingRows[0] = false
-            if (following) list.requestScrollToItem(endIndex)
+            if (followingState.value) list.requestScrollToItem(endIndex)
         }
     }
     LaunchedEffect(list) {
-        snapshotFlow { list.isScrollInProgress to nearBottom }.collect { (scrolling, bottom) -> if (scrolling) following = bottom }
+        snapshotFlow { list.isScrollInProgress to nearBottom }.collect { (scrolling, bottom) -> if (scrolling) followingState.value = bottom }
     }
     // Keyed on the full timeline, not the window: revealing earlier turns must not yank the list to the bottom.
     val thread = if (draft != null) null else state.threads.find { it.id == state.selectedThreadId }
@@ -506,7 +545,7 @@ internal fun Conversation(
         resolveProviderStartingUi(activeRun, sendStarting, fallbackInstanceId, state.providers)
     }
     LaunchedEffect(entries, state.requests, state.activeRunId, liveTurn, backgroundWork, providerStartingUi) {
-        if (following) {
+        if (followingState.value) {
             // Let LazyColumn measure new rows before scrolling to the trailing anchor.
             withFrameNanos { }
             if (list.layoutInfo.totalItemsCount > 0) list.scrollToItem(list.layoutInfo.totalItemsCount - 1)
@@ -577,7 +616,7 @@ internal fun Conversation(
         AssistantCiting(
             onCite = if (canCite) ({ message -> citingMessageId = message.id }) else null,
             canGoTo = { latestCitedIndex(it) != null },
-            goTo = { citation -> latestCitedIndex(citation)?.let { index -> following = false; scope.launch { list.animateScrollToItem(index) } } },
+            goTo = { citation -> latestCitedIndex(citation)?.let { index -> followingState.value = false; scope.launch { list.animateScrollToItem(index) } } },
         )
     }
     // MCP sign-in scoped to this conversation: the read-only inspector never signs in, and the sheet shows only where it was opened.
@@ -586,41 +625,49 @@ internal fun Conversation(
         appMcpSignIn.forConversation(state.selectedThreadId?.takeIf { draft == null && !readOnly })
     }
     val reducedMotion = rememberAnimationsOff()
-    val focusManager = LocalFocusManager.current
-    val conversationKeyboard = LocalSoftwareKeyboardController.current
-    val density = LocalDensity.current
     val providerSubagent = thread != null && thread.isProviderNativeSubagentThread()
     val providerSubagentLive = remember(providerSubagent, state.activities, state.messages) {
         providerSubagent && hasActiveProviderSubagentWork(state.activities, state.messages)
     }
-    val canAutoHide = canAutoHideComposer(
-        isDraft = draft != null,
-        hasEntries = entries.isNotEmpty(),
-        hasRequests = state.requests.isNotEmpty(),
-        hasQueued = state.queuedMessages.isNotEmpty() || state.queueHeld,
-        waiting = submitted != null,
-        readOnly = readOnlyNotice != null || providerSubagent,
-        handoffClosesComposer = selectedHandoff?.closesComposer == true,
-    )
-    val composerCollapsed = autoHide.collapsed && canAutoHide
-    LaunchedEffect(canAutoHide) { if (!canAutoHide && autoHide.collapsed) autoHide = ComposerAutoHideState() }
-    LaunchedEffect(citingMessageId) { if (citingMessageId != null && autoHide.collapsed) autoHide = ComposerAutoHideState() }
-    LaunchedEffect(composerCollapsed) {
-        if (composerCollapsed) {
-            pendingComposerFocus = false
-            focusManager.clearFocus()
-            conversationKeyboard?.hide()
-        }
-    }
-    val latestCanAutoHide by rememberUpdatedState(canAutoHide)
-    val autoHideConnection = remember(density, state.environment?.id, composerKey) {
-        ComposerAutoHideConnection(
-            collapseThresholdPx = with(density) { COMPOSER_AUTO_HIDE_COLLAPSE_DP.toPx() },
-            expandThresholdPx = with(density) { COMPOSER_AUTO_HIDE_EXPAND_DP.toPx() },
-            canCollapse = { latestCanAutoHide },
-            getState = { autoHide },
-            onStateChange = { autoHide = it },
+    val composerCollapsed: Boolean
+    val autoHideConnection: ComposerAutoHideConnection?
+    if (!isWatchMode) {
+        val focusManager = LocalFocusManager.current
+        val conversationKeyboard = LocalSoftwareKeyboardController.current
+        val density = LocalDensity.current
+        val currentAutoHide = autoHideState!!
+        val canAutoHide = canAutoHideComposer(
+            isDraft = draft != null,
+            hasEntries = entries.isNotEmpty(),
+            hasRequests = state.requests.isNotEmpty(),
+            hasQueued = state.queuedMessages.isNotEmpty() || state.queueHeld,
+            waiting = submitted != null,
+            readOnly = readOnlyNotice != null || providerSubagent,
+            handoffClosesComposer = selectedHandoff?.closesComposer == true,
         )
+        composerCollapsed = currentAutoHide.value.collapsed && canAutoHide
+        LaunchedEffect(canAutoHide) { if (!canAutoHide && currentAutoHide.value.collapsed) currentAutoHide.value = ComposerAutoHideState() }
+        LaunchedEffect(citingMessageId) { if (citingMessageId != null && currentAutoHide.value.collapsed) currentAutoHide.value = ComposerAutoHideState() }
+        LaunchedEffect(composerCollapsed) {
+            if (composerCollapsed) {
+                pendingComposerFocus = false
+                focusManager.clearFocus()
+                conversationKeyboard?.hide()
+            }
+        }
+        val latestCanAutoHide by rememberUpdatedState(canAutoHide)
+        autoHideConnection = remember(density, state.environment?.id, composerKey) {
+            ComposerAutoHideConnection(
+                collapseThresholdPx = with(density) { COMPOSER_AUTO_HIDE_COLLAPSE_DP.toPx() },
+                expandThresholdPx = with(density) { COMPOSER_AUTO_HIDE_EXPAND_DP.toPx() },
+                canCollapse = { latestCanAutoHide },
+                getState = { currentAutoHide.value },
+                onStateChange = { currentAutoHide.value = it },
+            )
+        }
+    } else {
+        composerCollapsed = false
+        autoHideConnection = null
     }
     val extras = LocalConversationExtras.current
     var findOpen by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(false) }
@@ -641,13 +688,12 @@ internal fun Conversation(
             actionable = !readOnly && draft == null && thread?.hasActionableProposedPlan == true && canSend && state.activeRunId == null && extras.onApproveProposedPlan != null,
             busy = state.busy || submitted != null,
             onApprove = { planId, markdown -> extras.onApproveProposedPlan?.invoke(planId, markdown) },
-            onRevise = if (!readOnly && draft == null && canSend) ({ autoHide = ComposerAutoHideState(); pendingComposerFocus = true }) else null,
+            onRevise = if (!readOnly && draft == null && canSend) ({ resetAutoHide(); pendingComposerFocus = true }) else null,
         )
     }
     // The layout follows the width of the pane this conversation is given, never the window: a pane under 600dp is the phone UI.
     val chatWidth = com.tajchert.trefoil.ui.settings.LocalClientAppearance.current.chatWidth
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val layout = remember(maxWidth, chatWidth) { conversationLayoutFor(maxWidth.value, chatWidth) }
+    ConversationViewportContainer(isWatchMode = isWatchMode, chatWidth = chatWidth) { layout ->
         val compactHeight = LocalCompactHeight.current
         CompositionLocalProvider(
             LocalFileDownloadUi provides fileDownloadUi,
@@ -667,7 +713,7 @@ internal fun Conversation(
                 onDismiss = { rewindTarget = null; rewindMessage = null },
                 onRestored = { restored ->
                     editText(restored)
-                    autoHide = ComposerAutoHideState()
+                    resetAutoHide()
                     pendingComposerFocus = true
                     rewindTarget = null
                     rewindMessage = null
@@ -695,13 +741,15 @@ internal fun Conversation(
             val conversationTitle = if (draft != null) tr("New thread", "新建对话") else thread?.title?.ifBlank { tr("Untitled conversation", "无标题对话") } ?: tr("Conversation", "对话")
             val conversationWorking = conversationIsWorking(state.activeRunId, providerStartingUi, compactionUi.isCompacting, providerSubagentLive)
             val conversationStartingLabel = if (compactionUi.isCompacting) tr("Compacting", "压缩中") else providerStartingUi?.label
+            val emptyPhoneHeader: @Composable () -> Unit = {}
+            val emptyBottomDock: @Composable (Boolean, () -> Unit) -> Unit = { _, _ -> }
             ConversationChromeScaffold(
                 watchChrome = watchChrome,
                 title = conversationTitle,
                 working = conversationWorking,
                 startingLabel = conversationStartingLabel,
                 forceShowBottomDock = entries.isEmpty() && !state.busy,
-                phoneHeader = {
+                phoneHeader = if (isWatchMode) emptyPhoneHeader else ({
                     ConversationHeader(
                         title = conversationTitle,
                         projectTitle = project?.title, branch = thread?.branch?.takeIf { it.isNotBlank() },
@@ -734,22 +782,26 @@ internal fun Conversation(
                         onScrollToMessage = { messageId ->
                             val headerAt = liveTurn.headerIndex?.minus(window.hiddenCount)?.coerceIn(0, shown.size)
                             citationScrollIndex(shown, messageId, if (window.hasEarlier) 1 else 0, headerAt)?.let { idx ->
-                                following = false
+                                followingState.value = false
                                 scope.launch { list.animateScrollToItem(idx) }
                             }
                         },
                         onClose = { findOpen = false },
                     )
-                },
+                }),
                 timeline = { frameModifier ->
                 val parentRotaryDelta = LocalWatchRotaryDelta.current
-                val timelineRotaryDelta: ((Float) -> Unit)? = if (watchChrome != null) {
-                    { dy ->
-                        parentRotaryDelta?.invoke(dy)
-                        if (dy < 0f) {
-                            following = false
-                        } else if (dy > 0f && nearBottom) {
-                            following = true
+                val timelineRotaryDelta: ((Float) -> Unit)? = if (isWatchMode) {
+                    val latestNearBottom by rememberUpdatedState(nearBottom)
+                    val latestFollowingState by rememberUpdatedState(followingState)
+                    remember(parentRotaryDelta) {
+                        { dy: Float ->
+                            parentRotaryDelta?.invoke(dy)
+                            if (dy < 0f) {
+                                latestFollowingState.value = false
+                            } else if (dy > 0f && latestNearBottom) {
+                                latestFollowingState.value = true
+                            }
                         }
                     }
                 } else parentRotaryDelta
@@ -758,10 +810,10 @@ internal fun Conversation(
                     LocalWatchRotaryDelta provides timelineRotaryDelta,
                 ) { Box(frameModifier) {
                     // Wide: the list spans the pane (scrolling and the scrollbar work anywhere) and centres the reading column with its side padding.
-                    val sidePadding = if (watchChrome != null) (if (watchEnv.isRound) 18.dp else 10.dp) else if (layout.wide) layout.contentPadding.dp else 16.dp
-                    val listModifier = if (watchChrome != null) Modifier.fillMaxSize().then(watchEnv.rotaryScroll(list)) else Modifier.fillMaxSize().nestedScroll(autoHideConnection)
-                    val listTopPad = if (watchChrome != null) (if (watchEnv.isRound) 34.dp else 26.dp) else (if (compactHeight) 8.dp else 16.dp)
-                    val listBottomPad = if (watchChrome != null) (if (watchEnv.isRound) 50.dp else 42.dp) else 8.dp
+                    val sidePadding = if (isWatchMode) (if (watchEnv.isRound) 18.dp else 10.dp) else if (layout.wide) layout.contentPadding.dp else 16.dp
+                    val listModifier = if (isWatchMode) Modifier.fillMaxSize().then(watchEnv.rotaryScroll(list)) else autoHideConnection?.let { Modifier.fillMaxSize().nestedScroll(it) } ?: Modifier.fillMaxSize()
+                    val listTopPad = if (isWatchMode) (if (watchEnv.isRound) 34.dp else 26.dp) else (if (compactHeight) 8.dp else 16.dp)
+                    val listBottomPad = if (isWatchMode) (if (watchEnv.isRound) 50.dp else 42.dp) else 8.dp
                     val unifiedLiveStatus = remember(
                         compactionUi.isCompacting,
                         turnEnded,
@@ -971,7 +1023,7 @@ internal fun Conversation(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         AnimatedVisibility(visible = !nearBottom && pendingCardCount > 0, enter = pillEnter, exit = pillExit) {
-                            val jumpToLatest: () -> Unit = { following = true; pendingComposerFocus = false; autoHide = ComposerAutoHideState(); scope.launch { list.animateScrollToItem(list.layoutInfo.totalItemsCount - 1) } }
+                            val jumpToLatest: () -> Unit = { followingState.value = true; pendingComposerFocus = false; resetAutoHide(); scope.launch { list.animateScrollToItem(list.layoutInfo.totalItemsCount - 1) } }
                             Surface(
                                 modifier = Modifier.focusRing(RoundedCornerShape(16.dp)).handPointer().clip(RoundedCornerShape(16.dp)).clickable(onClick = jumpToLatest),
                                 shape = RoundedCornerShape(16.dp), color = c.amberSoft, contentColor = c.amber, border = BorderStroke(1.dp, c.amber.copy(alpha = 0.55f)), shadowElevation = 2.dp,
@@ -983,7 +1035,7 @@ internal fun Conversation(
                             }
                         }
                         AnimatedVisibility(visible = !nearBottom && pendingCardCount == 0, enter = pillEnter, exit = pillExit) {
-                            val jumpToLatest: () -> Unit = { following = true; pendingComposerFocus = false; autoHide = ComposerAutoHideState(); scope.launch { list.animateScrollToItem(list.layoutInfo.totalItemsCount - 1) } }
+                            val jumpToLatest: () -> Unit = { followingState.value = true; pendingComposerFocus = false; resetAutoHide(); scope.launch { list.animateScrollToItem(list.layoutInfo.totalItemsCount - 1) } }
                             Surface(
                                 modifier = Modifier.focusRing(RoundedCornerShape(16.dp)).handPointer().clip(RoundedCornerShape(16.dp)).clickable(onClick = jumpToLatest),
                                 shape = RoundedCornerShape(16.dp), color = c.s2, contentColor = c.text, border = BorderStroke(1.dp, c.line), shadowElevation = 2.dp,
@@ -993,9 +1045,9 @@ internal fun Conversation(
                                 }
                             }
                         }
-                        AnimatedVisibility(visible = composerCollapsed && watchChrome == null, enter = pillEnter, exit = pillExit) {
+                        AnimatedVisibility(visible = composerCollapsed && !isWatchMode, enter = pillEnter, exit = pillExit) {
                             Surface(
-                                onClick = { autoHide = ComposerAutoHideState(); pendingComposerFocus = true },
+                                onClick = { resetAutoHide(); pendingComposerFocus = true },
                                 modifier = Modifier.testTag("expand-composer-pill").focusRing(RoundedCornerShape(16.dp)).handPointer(),
                                 shape = RoundedCornerShape(16.dp), color = c.s2, contentColor = c.text, border = BorderStroke(1.dp, c.line), shadowElevation = 2.dp,
                             ) {
@@ -1008,7 +1060,7 @@ internal fun Conversation(
                     }
                 } }
                 },
-                bottomDock = { dockVisible, onDoneAction ->
+                bottomDock = if (isWatchMode) emptyBottomDock else ({ _, onDoneAction ->
                 // The composer owns its bottom insets: it rides above the keyboard, or above the navigation bar when closed.
                 ConversationBottomDock(
                     state = state,
@@ -1021,8 +1073,8 @@ internal fun Conversation(
                     handoff = handoff,
                     selectedHandoff = selectedHandoff,
                     workspace = workspace,
-                    dockedTodoList = if (watchChrome != null) null else dockedTodo?.todoList,
-                    composerCollapsed = if (watchChrome != null) !dockVisible else composerCollapsed,
+                    dockedTodoList = dockedTodo?.todoList,
+                    composerCollapsed = composerCollapsed,
                     reducedMotion = reducedMotion,
                     providerSubagent = providerSubagent,
                     turnEnded = turnEnded,
@@ -1064,9 +1116,9 @@ internal fun Conversation(
                     attachmentKey = attachmentKey,
                     pendingComposerFocus = pendingComposerFocus,
                     onFocusRequestConsumed = { pendingComposerFocus = false },
-                    sendMoveOn = sendMoveOn,
+                    sendMoveOn = LocalSendMoveOn.current,
                 )
-                },
+                }),
             )
         }
     }

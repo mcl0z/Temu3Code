@@ -14,7 +14,9 @@ import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
@@ -235,36 +237,99 @@ object TrefoilType {
     private val basePreview = TextStyle(fontFamily = InterFamily, fontWeight = FontWeight.Normal, fontSize = 14.sp, lineHeight = 20.sp)
     private val baseMeta = TextStyle(fontFamily = InterFamily, fontWeight = FontWeight.Medium, fontSize = 13.sp, lineHeight = 18.sp)
     private val baseMessage = TextStyle(fontFamily = InterFamily, fontWeight = FontWeight.Normal, fontSize = 15.sp, lineHeight = 23.sp)
-    private val baseDisplay = TextStyle(fontFamily = InterFamily, fontWeight = FontWeight.Bold, fontSize = 32.sp, lineHeight = 38.sp, letterSpacing = (-0.02).em)
+    internal val baseDisplay = TextStyle(fontFamily = InterFamily, fontWeight = FontWeight.Bold, fontSize = 32.sp, lineHeight = 38.sp, letterSpacing = (-0.02).em)
+
+    private var cachedSection by mutableStateOf(baseSection)
+    private var cachedMono by mutableStateOf(baseMono)
+    private var cachedCode by mutableStateOf(baseCode)
+    private var cachedRowTitle by mutableStateOf(baseRowTitle)
+    private var cachedPreview by mutableStateOf(basePreview)
+    private var cachedMeta by mutableStateOf(baseMeta)
+    private var cachedMessage by mutableStateOf(baseMessage)
+    private var cachedDisplay by mutableStateOf(baseDisplay)
+
+    internal fun sync(
+        uiFontFamily: FontFamily,
+        codeFontFamily: FontFamily,
+        codeFontSizeSp: Int,
+        textLocaleList: LocaleList?,
+    ) {
+        // Read active* outside snapshot tracking so TrefoilTheme does not subscribe to its own writes.
+        val changedMask = Snapshot.withoutReadObservation {
+            var mask = 0
+            if (activeUiFontFamily != uiFontFamily) mask = mask or 1
+            if (activeCodeFontFamily != codeFontFamily) mask = mask or 2
+            if (activeCodeFontSizeSp != codeFontSizeSp) mask = mask or 4
+            if (activeTextLocaleList != textLocaleList) mask = mask or 8
+            mask
+        }
+        if (changedMask == 0) return
+        val uiChanged = (changedMask and 1) != 0
+        val codeFontChanged = (changedMask and 2) != 0
+        val codeSizeChanged = (changedMask and 4) != 0
+        val localeChanged = (changedMask and 8) != 0
+        if (uiChanged) activeUiFontFamily = uiFontFamily
+        if (codeFontChanged) activeCodeFontFamily = codeFontFamily
+        if (codeSizeChanged) activeCodeFontSizeSp = codeFontSizeSp
+        if (localeChanged) activeTextLocaleList = textLocaleList
+
+        if (uiChanged || localeChanged) {
+            cachedSection = baseSection.copy(fontFamily = uiFontFamily, localeList = textLocaleList)
+            cachedRowTitle = baseRowTitle.copy(fontFamily = uiFontFamily, localeList = textLocaleList)
+            cachedPreview = basePreview.copy(fontFamily = uiFontFamily, localeList = textLocaleList)
+            cachedMeta = baseMeta.copy(fontFamily = uiFontFamily, localeList = textLocaleList)
+            cachedMessage = baseMessage.copy(fontFamily = uiFontFamily, localeList = textLocaleList)
+            cachedDisplay = baseDisplay.copy(fontFamily = uiFontFamily, localeList = textLocaleList)
+        }
+        if (codeFontChanged || localeChanged) {
+            cachedMono = baseMono.copy(fontFamily = codeFontFamily, localeList = textLocaleList)
+        }
+        if (codeFontChanged || codeSizeChanged || localeChanged) {
+            cachedCode = baseCode.copy(
+                fontFamily = codeFontFamily,
+                fontSize = codeFontSizeSp.sp,
+                lineHeight = (codeFontSizeSp + 6).sp,
+                localeList = textLocaleList,
+            )
+        }
+    }
 
     /** Active UI font family following user appearance preference. */
     val uiFontFamily: FontFamily get() = activeUiFontFamily
     /** Active code/mono font family following user appearance preference. */
     val codeFontFamily: FontFamily get() = activeCodeFontFamily
     /** Uppercase section label, e.g. NEEDS YOU / WORKING / SAVED. Uppercase the string yourself. */
-    val section: TextStyle get() = baseSection.copy(fontFamily = activeUiFontFamily, localeList = activeTextLocaleList)
+    val section: TextStyle get() = cachedSection
     /** Branch names, paths, commands: 12sp monospace medium. */
-    val mono: TextStyle get() = baseMono.copy(fontFamily = activeCodeFontFamily, localeList = activeTextLocaleList)
+    val mono: TextStyle get() = cachedMono
     /** Code blocks and inline code inside messages. */
-    val code: TextStyle get() = baseCode.copy(fontFamily = activeCodeFontFamily, fontSize = activeCodeFontSizeSp.sp, lineHeight = (activeCodeFontSizeSp + 6).sp, localeList = activeTextLocaleList)
+    val code: TextStyle get() = cachedCode
     /** Row title: 16/22 semibold. */
-    val rowTitle: TextStyle get() = baseRowTitle.copy(fontFamily = activeUiFontFamily, localeList = activeTextLocaleList)
+    val rowTitle: TextStyle get() = cachedRowTitle
     /** Row preview: 14/20 regular, muted. */
-    val preview: TextStyle get() = basePreview.copy(fontFamily = activeUiFontFamily, localeList = activeTextLocaleList)
+    val preview: TextStyle get() = cachedPreview
     /** Row meta line and timestamps: 13/18 medium, muted. */
-    val meta: TextStyle get() = baseMeta.copy(fontFamily = activeUiFontFamily, localeList = activeTextLocaleList)
+    val meta: TextStyle get() = cachedMeta
     /** Assistant message body: 15/23. */
-    val message: TextStyle get() = baseMessage.copy(fontFamily = activeUiFontFamily, localeList = activeTextLocaleList)
+    val message: TextStyle get() = cachedMessage
     /** Big screen title such as "Machines": 32/38 bold, tight tracking. */
-    val display: TextStyle get() = baseDisplay.copy(fontFamily = activeUiFontFamily, localeList = activeTextLocaleList)
+    val display: TextStyle get() = cachedDisplay
 }
+
+private val TrefoilShapes = Shapes(
+    extraSmall = RoundedCornerShape(6.dp),
+    small = RoundedCornerShape(10.dp),
+    medium = RoundedCornerShape(14.dp),
+    large = RoundedCornerShape(20.dp),
+    extraLarge = RoundedCornerShape(28.dp),
+)
 
 private fun trefoilTypography(uiFontFamily: FontFamily, localeList: LocaleList?): Typography {
     val base = Typography()
     fun TextStyle.withUiFont(weight: FontWeight? = null) = copy(fontFamily = uiFontFamily, fontWeight = weight ?: fontWeight, localeList = localeList)
     return Typography(
         displayLarge = base.displayLarge.withUiFont(FontWeight.Bold), displayMedium = base.displayMedium.withUiFont(FontWeight.Bold), displaySmall = base.displaySmall.withUiFont(FontWeight.Bold),
-        headlineLarge = TrefoilType.display.copy(fontFamily = uiFontFamily, localeList = localeList),
+        headlineLarge = TrefoilType.baseDisplay.copy(fontFamily = uiFontFamily, localeList = localeList),
         headlineMedium = base.headlineMedium.withUiFont(FontWeight.Bold).copy(letterSpacing = (-0.02).em),
         headlineSmall = TextStyle(fontFamily = uiFontFamily, fontWeight = FontWeight.Bold, fontSize = 22.sp, lineHeight = 28.sp, letterSpacing = (-0.01).em, localeList = localeList),
         titleLarge = TextStyle(fontFamily = uiFontFamily, fontWeight = FontWeight.Bold, fontSize = 22.sp, lineHeight = 28.sp, letterSpacing = (-0.01).em, localeList = localeList),
@@ -336,13 +401,19 @@ fun TrefoilTheme(
     val codeFontFamily = resolveCodeFontFamily(appearance.codeFont)
     val codeFontSize = appearance.codeFontSizeSp.coerceIn(MIN_CODE_FONT_SIZE_SP, MAX_CODE_FONT_SIZE_SP)
     val textLocaleList = if (isChineseLocale()) LocaleList("zh-CN") else null
-    if (activeUiFontFamily != uiFontFamily) activeUiFontFamily = uiFontFamily
-    if (activeCodeFontFamily != codeFontFamily) activeCodeFontFamily = codeFontFamily
-    if (activeCodeFontSizeSp != codeFontSize) activeCodeFontSizeSp = codeFontSize
-    if (activeTextLocaleList != textLocaleList) activeTextLocaleList = textLocaleList
+    TrefoilType.sync(
+        uiFontFamily = uiFontFamily,
+        codeFontFamily = codeFontFamily,
+        codeFontSizeSp = codeFontSize,
+        textLocaleList = textLocaleList,
+    )
     val uiScale = appearance.fontScale.coerceIn(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
     val baseDensity = LocalDensity.current
-    val scaledDensity = Density(density = baseDensity.density, fontScale = baseDensity.fontScale * uiScale)
+    val scaledDensity = remember(baseDensity.density, baseDensity.fontScale, uiScale) {
+        Density(density = baseDensity.density, fontScale = baseDensity.fontScale * uiScale)
+    }
+    val colorScheme = remember(tokens) { tokens.toMaterial() }
+    val typography = remember(uiFontFamily, textLocaleList) { trefoilTypography(uiFontFamily, textLocaleList) }
 
     CompositionLocalProvider(
         LocalTrefoilColors provides tokens,
@@ -352,13 +423,9 @@ fun TrefoilTheme(
         LocalDensity provides scaledDensity,
     ) {
         MaterialTheme(
-            colorScheme = tokens.toMaterial(),
-            typography = trefoilTypography(uiFontFamily, textLocaleList),
-            shapes = Shapes(
-                extraSmall = RoundedCornerShape(6.dp), small = RoundedCornerShape(10.dp),
-                medium = RoundedCornerShape(14.dp), large = RoundedCornerShape(20.dp),
-                extraLarge = RoundedCornerShape(28.dp),
-            ),
+            colorScheme = colorScheme,
+            typography = typography,
+            shapes = TrefoilShapes,
             content = content,
         )
     }

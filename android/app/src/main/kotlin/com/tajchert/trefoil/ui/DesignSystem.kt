@@ -19,6 +19,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -320,12 +321,34 @@ fun StatusDot(color: Color, modifier: Modifier = Modifier, size: Dp = 8.dp) {
     Box(modifier.size(size).background(color, CircleShape))
 }
 
+/** Optional shared rotation clock (0f..360f) for active [WorkingSpinner] instances in the same subtree. */
+val LocalSharedWorkingSpinnerAngle = compositionLocalOf<State<Float>?> { null }
+
+/** Runs a single shared 1.1s 0°..360° rotation clock when [active] and animations are enabled, or returns null. */
+@Composable
+internal fun rememberSharedWorkingSpinnerAngle(active: Boolean): State<Float>? =
+    if (active && !rememberAnimationsOff()) {
+        rememberInfiniteTransition(label = "sharedSpinner").animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart),
+            label = "sharedSpinnerAngle",
+        )
+    } else {
+        null
+    }
+
 /** The design's working spinner: a 216° arc rotating once per 1.1s, blue by default. */
 @Composable
 fun WorkingSpinner(modifier: Modifier = Modifier, size: Dp = 16.dp, color: Color = Tf.colors.blue, animated: Boolean = true) {
+    val sharedAngle = if (animated) LocalSharedWorkingSpinnerAngle.current else null
     val angleState: State<Float>? = if (animated) {
-        val transition = rememberInfiniteTransition(label = "spinner")
-        transition.animateFloat(0f, 360f, infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart), label = "angle")
+        sharedAngle ?: rememberInfiniteTransition(label = "spinner").animateFloat(
+            0f,
+            360f,
+            infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart),
+            label = "angle",
+        )
     } else null
     Canvas(modifier.size(size).graphicsLayer { rotationZ = angleState?.value ?: -54f }) {
         val stroke = this.size.minDimension * 2.6f / 24f

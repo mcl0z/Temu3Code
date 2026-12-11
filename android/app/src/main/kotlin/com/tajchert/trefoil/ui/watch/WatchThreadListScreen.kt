@@ -16,9 +16,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -139,26 +140,102 @@ internal fun WatchThreadListScreen(
     }
 
     val showLoadingBar = isRefreshing || state.busy || threadListUpdating(state)
+    val animationsOff = rememberAnimationsOff()
+    val providers = state.providers
+    val connection = state.connection
 
-    WatchPageScaffold(
-        title = machineTitle,
-        subtitle = subtitleText,
-        statusDotColor = statusColor,
-        listState = listState,
-        itemSpacing = 4.dp,
-        trailing = {
-            Box(
-                Modifier
-                    .size(30.dp)
-                    .clip(CircleShape)
-                    .background(c.s2)
-                    .clickable(onClick = onOpenMachines),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(TfIcons.Server, tr("Machines & settings", "设备与设置"), Modifier.size(15.dp), tint = c.text)
-            }
-        },
+    val shownThreadsBySection = remember(visibleSections) {
+        visibleSections.associate { section ->
+            val limit = if (section.title in CAPPED_WATCH_SECTIONS) 25 else section.threads.size
+            section.title to if (section.threads.size <= limit) section.threads else section.threads.take(limit)
+        }
+    }
+    val outlinesBySection: Map<String, Map<ThreadSummary, ThreadGroupRow>> = remember(shownThreadsBySection) {
+        shownThreadsBySection.mapValues { (_, threads) -> threadGroupRows(threads) }
+    }
+    val hasActiveSpinners = remember(
+        visibleSections,
+        shownThreadsBySection,
+        filter,
+        collapsedShelves,
+        settledExpanded,
+        archivedExpanded,
+        connection,
+        animationsOff,
     ) {
+        if (animationsOff) return@remember false
+        visibleSections.any { section ->
+            val isQuietFolded = section.folded && filter == WatchListFilter.All
+            val isOpen = when {
+                isQuietFolded && section.title == "Settled" -> settledExpanded
+                isQuietFolded && section.title == "Archived" -> archivedExpanded
+                filter == WatchListFilter.All -> section.title !in collapsedShelves
+                else -> true
+            }
+            if (!isOpen) return@any false
+            shownThreadsBySection[section.title].orEmpty().any { thread ->
+                threadIndicator(thread, connection).kind == "working"
+            }
+        }
+    }
+
+    val baseRowTitle = TrefoilType.rowTitle
+    val baseMeta = TrefoilType.meta
+    val rowStyles = remember(baseRowTitle, baseMeta) {
+        WatchThreadRowStyles(
+            heading = baseMeta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
+            titleMedium = baseRowTitle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+            titleSemiBold = baseRowTitle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
+            preview = baseMeta.copy(fontSize = 10.5.sp),
+            previewSemiBold = baseMeta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+            meta = baseMeta.copy(fontSize = 9.8.sp),
+            timeNormal = baseMeta.copy(
+                fontSize = 9.8.sp,
+                fontWeight = FontWeight.Normal,
+                fontFeatureSettings = "tnum",
+            ),
+            timeMedium = baseMeta.copy(
+                fontSize = 9.8.sp,
+                fontWeight = FontWeight.Medium,
+                fontFeatureSettings = "tnum",
+            ),
+        )
+    }
+
+    val currentEnvId by rememberUpdatedState(envId)
+    val currentReadUi by rememberUpdatedState(readUi)
+    val currentOnOpenThread by rememberUpdatedState(onOpenThread)
+    val onThreadClick = remember {
+        { thread: ThreadSummary ->
+            val activeEnvId = currentEnvId
+            if (activeEnvId != null) {
+                currentReadUi.onMarkRead(activeEnvId, thread.id, threadReadMarkTimestamp(thread))
+            }
+            currentOnOpenThread(thread)
+        }
+    }
+
+    val sharedSpinnerAngle = rememberSharedWorkingSpinnerAngle(hasActiveSpinners)
+    CompositionLocalProvider(LocalSharedWorkingSpinnerAngle provides sharedSpinnerAngle) {
+        WatchPageScaffold(
+            title = machineTitle,
+            subtitle = subtitleText,
+            statusDotColor = statusColor,
+            listState = listState,
+            itemSpacing = 4.dp,
+            trailing = {
+                Box(
+                    Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(c.s2)
+                        .clickable(onClick = onOpenMachines),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(TfIcons.Server, tr("Machines & settings", "设备与设置"), Modifier.size(15.dp), tint = c.text)
+                }
+            },
+        ) {
         if (state.environment == null && savedEnvironments.isEmpty()) {
             item(key = "watch-connect-notice", contentType = "watch-notice") {
                 WatchCenteredNotice(
@@ -374,18 +451,17 @@ internal fun WatchThreadListScreen(
                 }
 
                 if (isOpen) {
-                    val limit = if (section.title in setOf("Recent", "Settled", "Archived")) 25 else section.threads.size
-                    val shownThreads = section.threads.take(limit)
-                    val outlines = threadGroupRows(shownThreads)
+                    val shownThreads = shownThreadsBySection[section.title].orEmpty()
+                    val outlines = outlinesBySection[section.title].orEmpty()
                     itemsIndexed(
                         items = shownThreads,
                         key = { _, it -> "watch-row:${section.title}:${it.id}" },
                         contentType = { _, _ -> "watch-thread-row" },
                     ) { index, thread ->
                         val isUnread = thread.id in unreadIds
-                        val driver = remember(thread.modelInstanceId, thread.providerInstanceId, thread.model, providerDriverById) {
+                        val driver = remember(thread.modelInstanceId, thread.providerInstanceId, thread.model, providerDriverById, providers) {
                             val instanceId = thread.modelInstanceId ?: thread.providerInstanceId
-                            instanceId?.let { providerDriverById[it] } ?: resolveDriverForThread(thread, state.providers)
+                            instanceId?.let { providerDriverById[it] } ?: resolveDriverForThread(thread, providers)
                         }
                         val threadBrowsers = browserCountByThread[thread.id] ?: 0
                         val rowOutline = outlines[thread]
@@ -399,16 +475,15 @@ internal fun WatchThreadListScreen(
                             projectTitle = projectsById[thread.projectId]?.title,
                             providerDriver = driver,
                             browserCount = threadBrowsers,
-                            connection = state.connection,
+                            connection = connection,
                             unread = isUnread,
                             isArchived = section.title == "Archived" || thread.archived || thread.archivedAt != null,
                             showBottomDivider = showDivider,
                             outline = rowOutline,
                             now = now,
-                            onClick = {
-                                if (envId != null) readUi.onMarkRead(envId, thread.id, threadReadMarkTimestamp(thread))
-                                onOpenThread(thread)
-                            },
+                            styles = rowStyles,
+                            animationsOff = animationsOff,
+                            onThreadClick = onThreadClick,
                         )
                     }
                 }
@@ -475,7 +550,44 @@ internal fun WatchThreadListScreen(
                 onClick = onRefresh,
             )
         }
+        }
     }
+}
+
+private val CAPPED_WATCH_SECTIONS = setOf("Recent", "Settled", "Archived")
+
+@Immutable
+private data class WatchThreadRowStyles(
+    val heading: TextStyle,
+    val titleMedium: TextStyle,
+    val titleSemiBold: TextStyle,
+    val preview: TextStyle,
+    val previewSemiBold: TextStyle,
+    val meta: TextStyle,
+    val timeNormal: TextStyle,
+    val timeMedium: TextStyle,
+)
+
+private fun firstNonBlankLine(text: String): String? {
+    val len = text.length
+    var i = 0
+    while (i < len) {
+        val lineStart = i
+        while (i < len && text[i] != '\n' && text[i] != '\r') {
+            i++
+        }
+        var s = lineStart
+        while (s < i && text[s].isWhitespace()) s++
+        var e = i
+        while (e > s && text[e - 1].isWhitespace()) e--
+        if (s < e) {
+            return if (s == 0 && e == len) text else text.substring(s, e)
+        }
+        if (i < len) {
+            if (text[i] == '\r' && i + 1 < len && text[i + 1] == '\n') i += 2 else i++
+        }
+    }
+    return null
 }
 
 private data class WatchDerivedShelves(
@@ -600,7 +712,9 @@ private fun WatchPhoneStyleThreadRow(
     showBottomDivider: Boolean,
     outline: ThreadGroupRow? = null,
     now: Long,
-    onClick: () -> Unit,
+    styles: WatchThreadRowStyles,
+    animationsOff: Boolean,
+    onThreadClick: (ThreadSummary) -> Unit,
 ) {
     val c = Tf.colors
     val indicator = remember(thread, connection) { threadIndicator(thread, connection) }
@@ -611,37 +725,48 @@ private fun WatchPhoneStyleThreadRow(
         threadRowTime(thread, now, connection)
     }
     val title = thread.title.ifBlank { tr("Untitled thread", "未命名对话") }
-    val preview = remember(thread.latestMessage) {
-        thread.latestMessage.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
-    }
+    val preview = remember(thread.latestMessage) { firstNonBlankLine(thread.latestMessage) }
     val accentBarColor = when {
         needsYou -> c.amber
         working -> c.blue
         unread -> c.accent
         else -> null
     }
-    val titleStyle = remember(unread, needsYou, working, TrefoilType.rowTitle) {
-        TrefoilType.rowTitle.copy(
-            fontSize = 12.5.sp,
-            fontWeight = if (unread || needsYou || working) FontWeight.SemiBold else FontWeight.Medium,
-        )
-    }
-    val previewStyle = remember(TrefoilType.meta) {
-        TrefoilType.meta.copy(fontSize = 10.5.sp)
-    }
-    val metaStyle = remember(TrefoilType.meta) {
-        TrefoilType.meta.copy(fontSize = 9.8.sp)
+    val titleStyle = if (unread || needsYou || working) styles.titleSemiBold else styles.titleMedium
+    val previewStyle = styles.preview
+    val metaStyle = styles.meta
+    val handleClick = remember(onThreadClick, thread) {
+        { onThreadClick(thread) }
     }
 
     val grouped = outline != null
+    val groupLineColor = remember(c.line) { c.line.copy(alpha = 0.85f) }
+    val groupLineModifier = remember(grouped, groupLineColor) {
+        if (!grouped) {
+            Modifier
+        } else {
+            Modifier.drawWithCache {
+                val strokeWidth = 1.dp.toPx()
+                val x = 5.dp.toPx() + strokeWidth / 2f
+                val start = Offset(x, 0f)
+                val end = Offset(x, size.height)
+                onDrawBehind {
+                    drawLine(
+                        color = groupLineColor,
+                        start = start,
+                        end = end,
+                        strokeWidth = strokeWidth,
+                    )
+                }
+            }
+        }
+    }
+
     Column(Modifier.fillMaxWidth()) {
         outline?.heading?.let { headingText ->
             Text(
                 text = headingText,
-                style = TrefoilType.meta.copy(
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Medium,
-                ),
+                style = styles.heading,
                 color = c.text.copy(alpha = 0.85f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -653,25 +778,10 @@ private fun WatchPhoneStyleThreadRow(
         Box(
             Modifier
                 .fillMaxWidth()
-                .then(
-                    if (grouped) {
-                        Modifier.drawBehind {
-                            val strokeWidth = 1.dp.toPx()
-                            val x = 5.dp.toPx() + strokeWidth / 2f
-                            drawLine(
-                                color = c.line.copy(alpha = 0.85f),
-                                start = Offset(x, 0f),
-                                end = Offset(x, size.height),
-                                strokeWidth = strokeWidth,
-                            )
-                        }
-                    } else {
-                        Modifier
-                    },
-                )
+                .then(groupLineModifier)
                 .padding(start = if (grouped) 8.dp else 0.dp)
                 .clip(RoundedCornerShape(12.dp))
-                .clickable(onClick = onClick),
+                .clickable(onClick = handleClick),
         ) {
             if (accentBarColor != null) {
                 Box(
@@ -717,17 +827,14 @@ private fun WatchPhoneStyleThreadRow(
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
                             when {
-                                working -> WorkingSpinner(size = 10.dp)
+                                working -> WorkingSpinner(size = 10.dp, animated = !animationsOff)
                                 needsYou -> Box(Modifier.size(6.dp).background(c.amber, CircleShape))
                                 unread -> Box(Modifier.size(6.dp).background(c.accent, CircleShape))
                             }
                             if (time.isNotEmpty()) {
                                 Text(
                                     text = time,
-                                    style = metaStyle.copy(
-                                        fontWeight = if (working || needsYou || unread) FontWeight.Medium else FontWeight.Normal,
-                                        fontFeatureSettings = "tnum",
-                                    ),
+                                    style = if (working || needsYou || unread) styles.timeMedium else styles.timeNormal,
                                     color = when {
                                         working -> c.blue
                                         needsYou -> c.amber
@@ -758,7 +865,7 @@ private fun WatchPhoneStyleThreadRow(
                         needsYou -> Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
                                 text = indicator.label,
-                                style = previewStyle.copy(fontWeight = FontWeight.SemiBold),
+                                style = styles.previewSemiBold,
                                 color = c.amber,
                                 maxLines = 1,
                                 softWrap = false,

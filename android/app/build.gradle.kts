@@ -19,7 +19,7 @@ val hasReleaseSigning = listOf(releaseStoreFile, releaseStorePassword, releaseKe
 android {
     namespace = "com.tajchert.trefoil"
     compileSdk = 37
-    defaultConfig { applicationId = "com.mcl0z.temu3code"; minSdk = 29; targetSdk = 37; versionCode = 79; versionName = "0.35.3"; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
+    defaultConfig { applicationId = "com.mcl0z.temu3code"; minSdk = 29; targetSdk = 37; versionCode = 80; versionName = "0.35.4"; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
     buildFeatures { compose = true }
     testOptions {
         unitTests.isIncludeAndroidResources = true
@@ -56,6 +56,9 @@ android {
 }
 // One screenshot run renders every preview in a single test JVM; Gradle's 512 MB default runs out of heap.
 tasks.withType<Test>().configureEach { if (name.contains("ScreenshotTest")) maxHeapSize = "2g" }
+composeCompiler {
+    stabilityConfigurationFiles.add(layout.projectDirectory.file("compose-stability.conf"))
+}
 dependencies {
     implementation(project(":core:model")); implementation(project(":core:session")); implementation(project(":core:ssh"))
     implementation(platform(libs.compose.bom))

@@ -58,6 +58,7 @@ import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.*
 import com.tajchert.trefoil.ui.adaptive.LocalCompactHeight
 import com.tajchert.trefoil.ui.platform.PlatformBackHandler
+import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
 import com.tajchert.trefoil.ui.platform.rememberPlatformMultiFilePicker
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -105,6 +106,8 @@ internal class WatchConversationChrome(
     val onStop: () -> Unit,
 ) {
     var barsVisible by mutableStateOf(false)
+    var bottomEdgeRevealed by mutableStateOf(false)
+    var overlayOpen by mutableStateOf(false)
     var statusKind by mutableStateOf(WatchChatStatusKind.Idle)
     var statusLabel by mutableStateOf("")
     var canWrite by mutableStateOf(false)
@@ -201,18 +204,19 @@ internal fun ConversationChromeScaffold(
 
     val c = Tf.colors
     val density = LocalDensity.current
-    var bottomEdgeRevealed by remember(watchChrome) { mutableStateOf(false) }
-    var overlayOpen by remember(watchChrome) { mutableStateOf(false) }
 
     val scrollConnection = remember(density, watchChrome) {
         WatchChromeScrollConnection(
             hideThresholdPx = with(density) { 14.dp.toPx() },
             bottomEdgeThresholdPx = with(density) { 8.dp.toPx() },
             chrome = watchChrome,
-            onBottomEdgeReveal = { bottomEdgeRevealed = true },
-            onBottomEdgeHide = { bottomEdgeRevealed = false },
+            onBottomEdgeReveal = { watchChrome.bottomEdgeRevealed = true },
+            onBottomEdgeHide = { watchChrome.bottomEdgeRevealed = false },
         )
     }
+    val rotaryDelta = remember(scrollConnection) { { dy: Float -> scrollConnection.onRotaryDelta(dy) } }
+    val rotaryBottomEdge = remember(watchChrome) { { watchChrome.bottomEdgeRevealed = true } }
+    val timelineModifier = remember(scrollConnection) { Modifier.fillMaxSize().nestedScroll(scrollConnection) }
 
     val effectiveKind = when {
         watchChrome.statusKind == WatchChatStatusKind.NeedsApproval -> WatchChatStatusKind.NeedsApproval
@@ -244,62 +248,102 @@ internal fun ConversationChromeScaffold(
             // 100% untouched native phone timeline rendering filling the full watch dial.
             // Feed both touch nested-scroll and Wear OS rotary crown deltas (including bottom-edge reveal).
             CompositionLocalProvider(
-                LocalWatchRotaryDelta provides { dy -> scrollConnection.onRotaryDelta(dy) },
-                LocalWatchRotaryBottomEdge provides { bottomEdgeRevealed = true },
-                LocalWatchRotaryPaused provides overlayOpen,
+                LocalWatchRotaryDelta provides rotaryDelta,
+                LocalWatchRotaryBottomEdge provides rotaryBottomEdge,
             ) {
-                timeline(Modifier.fillMaxSize().nestedScroll(scrollConnection))
+                WatchRotaryPausedScope(watchChrome = watchChrome) {
+                    timeline(timelineModifier)
+                }
             }
 
-            // Top arc-positioned status + clock bar (clock isolated in WatchClockText leaf composable)
-            AnimatedVisibility(
-                visible = !watchChrome.barsVisible,
-                modifier = Modifier.align(Alignment.TopCenter),
-                enter = fadeIn(),
-                exit = fadeOut(),
-            ) {
-                WatchTopStatusArcBar(
-                    statusText = topStatusText,
-                    dotColor = statusColor,
-                    working = effectiveKind == WatchChatStatusKind.Working,
-                    onClick = { watchChrome.barsVisible = true },
-                )
-            }
-
-            // Swipe-down (or tap top status) compact navigation/action header
-            AnimatedVisibility(
-                visible = watchChrome.barsVisible,
-                modifier = Modifier.align(Alignment.TopCenter),
-                enter = slideInVertically { -it } + fadeIn(),
-                exit = slideOutVertically { -it } + fadeOut(),
-            ) {
-                WatchCompactChatHeader(
-                    title = title,
-                    working = working,
-                    startingLabel = startingLabel,
-                    onBack = watchChrome.onBack,
-                    onDismiss = { watchChrome.hideBars() },
-                    onOpenReply = {
-                        watchChrome.hideBars()
-                        watchChrome.onOpenReply()
-                    },
-                    onOpenThreadInfo = {
-                        watchChrome.hideBars()
-                        watchChrome.onOpenThreadInfo()
-                    },
-                )
-            }
+            WatchTopBarsOverlay(
+                watchChrome = watchChrome,
+                title = title,
+                working = working,
+                startingLabel = startingLabel,
+                effectiveKind = effectiveKind,
+                statusColor = statusColor,
+                topStatusText = topStatusText,
+            )
 
             // Isolated leaf host reading LocalWatchLiveStatus so live timer/todo/queue/subagent updates never recompose timeline.
             WatchBottomBarHost(
                 watchChrome = watchChrome,
                 isWorking = effectiveKind == WatchChatStatusKind.Working,
-                bottomEdgeRevealed = bottomEdgeRevealed,
                 forceShowBottomDock = forceShowBottomDock,
-                onConsumeBottomEdge = { bottomEdgeRevealed = false },
-                onOverlayOpenChange = { overlayOpen = it },
             )
         }
+    }
+}
+
+@Composable
+private fun WatchRotaryPausedScope(
+    watchChrome: WatchConversationChrome,
+    content: @Composable () -> Unit,
+) {
+    val paused = LocalWatchRotaryPaused.current || watchChrome.overlayOpen
+    CompositionLocalProvider(
+        LocalWatchRotaryPaused provides paused,
+        content = content,
+    )
+}
+
+@Composable
+private fun BoxScope.WatchTopBarsOverlay(
+    watchChrome: WatchConversationChrome,
+    title: String,
+    working: Boolean,
+    startingLabel: String?,
+    effectiveKind: WatchChatStatusKind,
+    statusColor: Color,
+    topStatusText: String,
+) {
+    val onExpandBars = remember(watchChrome) { { watchChrome.barsVisible = true } }
+    val onDismissBars = remember(watchChrome) { { watchChrome.hideBars() } }
+    val onOpenReply = remember(watchChrome) {
+        {
+            watchChrome.hideBars()
+            watchChrome.onOpenReply()
+        }
+    }
+    val onOpenThreadInfo = remember(watchChrome) {
+        {
+            watchChrome.hideBars()
+            watchChrome.onOpenThreadInfo()
+        }
+    }
+
+    // Top arc-positioned status + clock bar (clock isolated in WatchClockText leaf composable)
+    AnimatedVisibility(
+        visible = !watchChrome.barsVisible,
+        modifier = Modifier.align(Alignment.TopCenter),
+        enter = fadeIn(),
+        exit = fadeOut(),
+    ) {
+        WatchTopStatusArcBar(
+            statusText = topStatusText,
+            dotColor = statusColor,
+            working = effectiveKind == WatchChatStatusKind.Working,
+            onClick = onExpandBars,
+        )
+    }
+
+    // Swipe-down (or tap top status) compact navigation/action header
+    AnimatedVisibility(
+        visible = watchChrome.barsVisible,
+        modifier = Modifier.align(Alignment.TopCenter),
+        enter = slideInVertically { -it } + fadeIn(),
+        exit = slideOutVertically { -it } + fadeOut(),
+    ) {
+        WatchCompactChatHeader(
+            title = title,
+            working = working,
+            startingLabel = startingLabel,
+            onBack = watchChrome.onBack,
+            onDismiss = onDismissBars,
+            onOpenReply = onOpenReply,
+            onOpenThreadInfo = onOpenThreadInfo,
+        )
     }
 }
 
@@ -307,14 +351,12 @@ internal fun ConversationChromeScaffold(
 private fun BoxScope.WatchBottomBarHost(
     watchChrome: WatchConversationChrome,
     isWorking: Boolean,
-    bottomEdgeRevealed: Boolean,
     forceShowBottomDock: Boolean,
-    onConsumeBottomEdge: () -> Unit,
-    onOverlayOpenChange: (Boolean) -> Unit = {},
 ) {
     val c = Tf.colors
     val env = LocalWatchEnv.current
     val liveStatus = LocalWatchLiveStatus.current
+    val currentLiveStatus by rememberUpdatedState(liveStatus)
     var todoSheetOpen by remember(watchChrome) { mutableStateOf(false) }
     var queueSheetOpen by remember(watchChrome) { mutableStateOf(false) }
     var subagentsSheetOpen by remember(watchChrome) { mutableStateOf(false) }
@@ -325,7 +367,7 @@ private fun BoxScope.WatchBottomBarHost(
         )
     }
 
-    val showBottomAction = (watchChrome.barsVisible || bottomEdgeRevealed || forceShowBottomDock) &&
+    val showBottomAction = (watchChrome.barsVisible || watchChrome.bottomEdgeRevealed || forceShowBottomDock) &&
         (isWorking || watchChrome.canWrite)
     val activeWorkStart = if (isWorking) liveStatus.workStartedAt else null
     val todoList = liveStatus.todoList
@@ -348,8 +390,29 @@ private fun BoxScope.WatchBottomBarHost(
     val anyOverlayOpen = (todoSheetOpen && todoList != null) ||
         queueSheetOpen ||
         (subagentsSheetOpen && subagentRoster != null)
-    LaunchedEffect(anyOverlayOpen) {
-        onOverlayOpenChange(anyOverlayOpen)
+    LaunchedEffect(watchChrome, anyOverlayOpen) {
+        watchChrome.overlayOpen = anyOverlayOpen
+    }
+    DisposableEffect(watchChrome) {
+        onDispose { watchChrome.overlayOpen = false }
+    }
+
+    val onOpenTodo = remember { { if (currentLiveStatus.todoList != null) todoSheetOpen = true } }
+    val onOpenQueue = remember { { queueSheetOpen = true } }
+    val onOpenSubagents = remember { { if (currentLiveStatus.subagentRoster != null) subagentsSheetOpen = true } }
+    val onStop = remember(watchChrome) {
+        {
+            watchChrome.bottomEdgeRevealed = false
+            watchChrome.onStop()
+            watchChrome.hideBars()
+        }
+    }
+    val onOpenReply = remember(watchChrome) {
+        {
+            watchChrome.bottomEdgeRevealed = false
+            watchChrome.hideBars()
+            watchChrome.onOpenReply()
+        }
     }
 
     if (showLivePills || showBottomAction) {
@@ -381,9 +444,9 @@ private fun BoxScope.WatchBottomBarHost(
                         queuedCount = queuedMessages.size,
                         queueHeld = liveStatus.queueHeld,
                         crowded = crowded,
-                        onOpenTodo = { if (todoList != null) todoSheetOpen = true },
-                        onOpenQueue = { queueSheetOpen = true },
-                        onOpenSubagents = { if (subagentRoster != null) subagentsSheetOpen = true },
+                        onOpenTodo = onOpenTodo,
+                        onOpenQueue = onOpenQueue,
+                        onOpenSubagents = onOpenSubagents,
                     )
                 }
                 AnimatedVisibility(
@@ -396,16 +459,8 @@ private fun BoxScope.WatchBottomBarHost(
                         canWrite = watchChrome.canWrite,
                         stopPending = watchChrome.stopPending,
                         iconOnlyReply = crowded,
-                        onStop = {
-                            onConsumeBottomEdge()
-                            watchChrome.onStop()
-                            watchChrome.hideBars()
-                        },
-                        onOpenReply = {
-                            onConsumeBottomEdge()
-                            watchChrome.hideBars()
-                            watchChrome.onOpenReply()
-                        },
+                        onStop = onStop,
+                        onOpenReply = onOpenReply,
                     )
                 }
             }
@@ -432,8 +487,27 @@ private fun BoxScope.WatchBottomBarHost(
     var lastRoster by remember(watchChrome) { mutableStateOf(subagentRoster) }
     if (subagentRoster != null) lastRoster = subagentRoster
 
+    val closeTodoSheet = remember { { todoSheetOpen = false } }
+    val closeSubagentsSheet = remember { { subagentsSheetOpen = false } }
+    val closeQueueSheet = remember { { queueSheetOpen = false } }
+    val openSubagentThread = remember(liveStatus.onOpenSubagentThread) {
+        liveStatus.onOpenSubagentThread?.let { openThread ->
+            { childId: String ->
+                subagentsSheetOpen = false
+                openThread(childId)
+            }
+        }
+    }
+    val openReplyFromQueue = remember(watchChrome) {
+        {
+            queueSheetOpen = false
+            watchChrome.hideBars()
+            watchChrome.onOpenReply()
+        }
+    }
+
     // Watch-friendly full-screen Todo checklist overlay when tapping the `1/5` pill
-    PlatformBackHandler(enabled = todoSheetOpen) { todoSheetOpen = false }
+    PlatformBackHandler(enabled = todoSheetOpen, onBack = closeTodoSheet)
     AnimatedVisibility(
         visible = todoSheetOpen && todoList != null,
         modifier = Modifier.fillMaxSize(),
@@ -443,13 +517,13 @@ private fun BoxScope.WatchBottomBarHost(
         lastTodo?.let { list ->
             WatchTodoChecklistOverlay(
                 todoList = list,
-                onClose = { todoSheetOpen = false },
+                onClose = closeTodoSheet,
             )
         }
     }
 
     // Watch-friendly full-screen Subagents status overlay when tapping the subagent pill
-    PlatformBackHandler(enabled = subagentsSheetOpen) { subagentsSheetOpen = false }
+    PlatformBackHandler(enabled = subagentsSheetOpen, onBack = closeSubagentsSheet)
     AnimatedVisibility(
         visible = subagentsSheetOpen && subagentRoster != null,
         modifier = Modifier.fillMaxSize(),
@@ -462,20 +536,15 @@ private fun BoxScope.WatchBottomBarHost(
                 providers = liveStatus.providers,
                 models = liveStatus.models,
                 canWrite = liveStatus.canWrite,
-                onOpenSubagentThread = liveStatus.onOpenSubagentThread?.let { openThread ->
-                    { childId ->
-                        subagentsSheetOpen = false
-                        openThread(childId)
-                    }
-                },
+                onOpenSubagentThread = openSubagentThread,
                 onStopSubagent = liveStatus.onStopSubagent,
-                onClose = { subagentsSheetOpen = false },
+                onClose = closeSubagentsSheet,
             )
         }
     }
 
     // Watch-friendly full-screen Queued messages manager when tapping the `待发 N` pill
-    PlatformBackHandler(enabled = queueSheetOpen) { queueSheetOpen = false }
+    PlatformBackHandler(enabled = queueSheetOpen, onBack = closeQueueSheet)
     AnimatedVisibility(
         visible = queueSheetOpen,
         modifier = Modifier.fillMaxSize(),
@@ -491,12 +560,8 @@ private fun BoxScope.WatchBottomBarHost(
             onSteerQueued = liveStatus.onSteerQueued,
             onResumeQueue = liveStatus.onResumeQueue,
             onEditQueued = liveStatus.onEditQueued,
-            onOpenReply = {
-                queueSheetOpen = false
-                watchChrome.hideBars()
-                watchChrome.onOpenReply()
-            },
-            onClose = { queueSheetOpen = false },
+            onOpenReply = openReplyFromQueue,
+            onClose = closeQueueSheet,
         )
     }
 }
@@ -512,9 +577,9 @@ private fun WatchWorkTimerPill(
 ) {
     val c = Tf.colors
     var elapsedSec by remember(startedAt) {
-        mutableStateOf(((System.currentTimeMillis() - startedAt).coerceAtLeast(0L) / 1_000L).toInt())
+        mutableIntStateOf(((System.currentTimeMillis() - startedAt).coerceAtLeast(0L) / 1_000L).toInt())
     }
-    LaunchedEffect(startedAt, maxUnitOnly) {
+    PlatformForegroundEffect(startedAt, maxUnitOnly) {
         while (true) {
             val sec = ((System.currentTimeMillis() - startedAt).coerceAtLeast(0L) / 1_000L).toInt()
             elapsedSec = sec
@@ -736,15 +801,7 @@ private fun WatchSubagentsOverlay(
     val c = Tf.colors
     val listState = rememberLazyListState()
     val hasLive = roster.liveCount > 0
-    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
     var stoppingIds by remember { mutableStateOf(emptySet<String>()) }
-    LaunchedEffect(hasLive) {
-        if (!hasLive) return@LaunchedEffect
-        while (true) {
-            nowMs = System.currentTimeMillis()
-            delay(1_000L)
-        }
-    }
     val anyFailed = roster.subagents.any { it.status == "failed" }
     val subtitle = if (hasLive) {
         tr("${roster.liveCount}/${roster.subagents.size} running", "${roster.liveCount}/${roster.subagents.size} 运行中")
@@ -774,7 +831,6 @@ private fun WatchSubagentsOverlay(
             }
             val title = remember(subagent.id, subagent.title, subagent.prompt) { subagentRowTitle(subagent) }
             val statusLabel = subagentStatusLabel(subagent.status)
-            val elapsedText = subagentElapsedMs(subagent, nowMs)?.let(::formatSubagentDuration)
             val workflowText = remember(subagent.workflow) { localizedSubagentWorkflowSummary(subagent) }
             val modelLine = remember(subagent.providerInstanceId, subagent.selectionInstanceId, subagent.model, subagent.selectionModel, subagent.selectionOptions, providers, models) {
                 subagentModelLine(subagent, providers, models)
@@ -857,20 +913,13 @@ private fun WatchSubagentsOverlay(
                                 Icon(TfIcons.ChevronRight, null, Modifier.size(13.dp), tint = c.muted)
                             }
                         }
-                        val metaLine = listOfNotNull(statusLabel, elapsedText, workflowText).joinToString(" · ")
-                        if (metaLine.isNotEmpty()) {
-                            Text(
-                                text = metaLine,
-                                style = TrefoilType.meta.copy(
-                                    fontSize = 10.sp,
-                                    fontWeight = if (tone == SubagentTone.Working) FontWeight.SemiBold else FontWeight.Normal,
-                                    fontFeatureSettings = "tnum",
-                                ),
-                                color = accent,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                        WatchSubagentMetaLine(
+                            subagent = subagent,
+                            statusLabel = statusLabel,
+                            workflowText = workflowText,
+                            tone = tone,
+                            accent = accent,
+                        )
                         if (!modelLine.isNullOrBlank()) {
                             Text(
                                 text = modelLine,
@@ -901,6 +950,50 @@ private fun WatchSubagentsOverlay(
                 }
             }
         }
+    }
+}
+
+/**
+ * Leaf composable for a subagent's live elapsed-time meta line: ticks every 1s via
+ * [PlatformForegroundEffect] only for actively running subagents so settled cards never recompose.
+ */
+@Composable
+private fun WatchSubagentMetaLine(
+    subagent: Subagent,
+    statusLabel: String,
+    workflowText: String?,
+    tone: SubagentTone,
+    accent: Color,
+) {
+    val isLive = tone == SubagentTone.Working && subagent.isActive
+    val hasStarted = remember(subagent.startedAt) { validThreadInstant(subagent.startedAt) != null }
+    var nowMs by remember(subagent.id, isLive) { mutableLongStateOf(System.currentTimeMillis()) }
+    if (isLive && hasStarted) {
+        PlatformForegroundEffect(subagent.id, subagent.startedAt) {
+            while (true) {
+                nowMs = System.currentTimeMillis()
+                delay(1_000L)
+            }
+        }
+    }
+    val elapsedText = remember(subagent, nowMs) {
+        subagentElapsedMs(subagent, nowMs)?.let(::formatSubagentDuration)
+    }
+    val metaLine = remember(statusLabel, elapsedText, workflowText) {
+        listOfNotNull(statusLabel, elapsedText, workflowText).joinToString(" · ")
+    }
+    if (metaLine.isNotEmpty()) {
+        Text(
+            text = metaLine,
+            style = TrefoilType.meta.copy(
+                fontSize = 10.sp,
+                fontWeight = if (tone == SubagentTone.Working) FontWeight.SemiBold else FontWeight.Normal,
+                fontFeatureSettings = "tnum",
+            ),
+            color = accent,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -967,12 +1060,19 @@ private fun WatchWorkflowMembersTree(
     val c = Tf.colors
     val activeLineColor = c.blue.copy(alpha = 0.45f)
     val inactiveLineColor = c.line
+    val density = LocalDensity.current
+    val strokeStyle = remember(density) {
+        with(density) { Stroke(width = 1.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round) }
+    }
+    val lastActiveIndex = remember(agents) {
+        agents.indexOfLast { workflowAgentTone(it.state) == SubagentTone.Working }
+    }
     Column(Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
         agents.forEachIndexed { index, member ->
             val isLast = index == agents.lastIndex
             val tone = workflowAgentTone(member.state)
             val branchActive = tone == SubagentTone.Working
-            val nextSiblingsActive = agents.drop(index + 1).any { workflowAgentTone(it.state) == SubagentTone.Working }
+            val nextSiblingsActive = index < lastActiveIndex
             val memberAccent = when (tone) {
                 SubagentTone.Working -> c.blue
                 SubagentTone.Completed -> c.accent
@@ -988,6 +1088,7 @@ private fun WatchWorkflowMembersTree(
             }
             val memberThreadId = member.childThreadId?.takeIf { it.isNotBlank() }
             val canOpenMember = memberThreadId != null && onOpenSubagentThread != null
+            val elbow = remember { Path() }
 
             Box(
                 Modifier
@@ -1002,8 +1103,7 @@ private fun WatchWorkflowMembersTree(
                     ),
             ) {
                 Canvas(Modifier.matchParentSize()) {
-                    val strokePx = 1.dp.toPx()
-                    val strokeStyle = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    val strokePx = strokeStyle.width
                     val parentRawX = 15.dp.toPx()
                     val endRawX = 24.dp.toPx()
                     val nodeY = 12.dp.toPx().coerceAtMost(size.height / 2f)
@@ -1024,12 +1124,11 @@ private fun WatchWorkflowMembersTree(
                             cap = StrokeCap.Butt,
                         )
                     }
-                    val elbow = Path().apply {
-                        moveTo(parentX, 0f)
-                        lineTo(parentX, (nodeY - r).coerceAtLeast(0f))
-                        quadraticTo(parentX, nodeY, curveEndX, nodeY)
-                        lineTo(endX, nodeY)
-                    }
+                    elbow.reset()
+                    elbow.moveTo(parentX, 0f)
+                    elbow.lineTo(parentX, (nodeY - r).coerceAtLeast(0f))
+                    elbow.quadraticTo(parentX, nodeY, curveEndX, nodeY)
+                    elbow.lineTo(endX, nodeY)
                     drawPath(
                         path = elbow,
                         color = if (branchActive) activeLineColor else inactiveLineColor,

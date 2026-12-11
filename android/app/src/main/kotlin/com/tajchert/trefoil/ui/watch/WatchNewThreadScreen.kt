@@ -80,7 +80,16 @@ internal fun WatchNewThreadScreen(
     val effectiveProjectId = matchedProject?.id.orEmpty()
     val hasDirectory = selectedDirectory.trim().isNotEmpty()
 
-    val defaults = remember(state, effectiveProjectId) { state.newThreadSettings(effectiveProjectId.ifEmpty { null }) }
+    val defaults = remember(
+        state.models,
+        state.projectDefaults,
+        state.defaultModelSelection,
+        state.defaultRuntimeMode,
+        state.defaultThreadEnvMode,
+        effectiveProjectId,
+    ) {
+        state.newThreadSettings(effectiveProjectId.ifEmpty { null })
+    }
     val model = state.models.getOrNull(modelIndex) ?: defaults.model
     val reasoning = model?.reasoning?.takeIf { it.selectableChoices.isNotEmpty() }
     val baseOptions = if (model != null && model.sameModelAs(defaults.model)) defaults.options else emptyMap()

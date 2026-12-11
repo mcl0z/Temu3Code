@@ -346,8 +346,26 @@ class TrefoilViewModel internal constructor(
     private val _hostResources = MutableStateFlow<HostResourcesSnapshot?>(null)
     val hostResources: StateFlow<HostResourcesSnapshot?> = _hostResources.asStateFlow()
     private var hostResourcesJob: Job? = null
+    @Volatile private var watchMode: Boolean = false
+
+    fun setWatchMode(enabled: Boolean) {
+        if (watchMode == enabled) return
+        watchMode = enabled
+        if (!enabled) {
+            inboxController.onClientState(client.state.value)
+            val cur = client.state.value
+            if (cur.environment != null && cur.connection == ConnectionStatus.Connected && _hostResources.value == null) {
+                refreshHostResources()
+            }
+        }
+    }
+
     init {
-        viewModelScope.launch { client.state.collect(inboxController::onClientState) }
+        viewModelScope.launch {
+            client.state.collect { st ->
+                if (!watchMode) inboxController.onClientState(st)
+            }
+        }
         viewModelScope.launch { _environments.collect(inboxController::onEnvironmentsChanged) }
         viewModelScope.launch {
             client.state
@@ -355,7 +373,7 @@ class TrefoilViewModel internal constructor(
                 .distinctUntilChanged()
                 .collect { (envId, conn) ->
                     if (envId != null && conn == ConnectionStatus.Connected) {
-                        refreshHostResources()
+                        if (!watchMode) refreshHostResources()
                     } else {
                         hostResourcesJob?.cancel()
                         _hostResources.value = null
@@ -2352,6 +2370,9 @@ class TrefoilViewModel internal constructor(
             val live = state.value.environment?.id?.takeIf {
                 state.value.connection in setOf(ConnectionStatus.Connected, ConnectionStatus.Connecting, ConnectionStatus.Reconnecting)
             }
+            // Watch UI does not display background probe badges; skip multi-machine network fan-out
+            // once an active or resuming target exists (preserves cold-start auto-connect above).
+            if (watchMode && (live != null || skipId != null || !autoConnectPending)) return@launch
             val targets = _environments.value.filter { it.id != skipId && it.id != live && it.id != failedLastUsed }
             val keys = if (targets.any { it.ssh != null }) awaitHostKeys() else emptyList()
             _machineProbes.update { probes ->

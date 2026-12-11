@@ -9,12 +9,9 @@ import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -33,7 +30,9 @@ import com.tajchert.trefoil.ui.watch.LocalWatchRotaryBottomEdge
 import com.tajchert.trefoil.ui.watch.LocalWatchRotaryDelta
 import com.tajchert.trefoil.ui.watch.LocalWatchRotaryFocusEpoch
 import com.tajchert.trefoil.ui.watch.LocalWatchRotaryPaused
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 
 internal fun isWatchHardware(context: Context): Boolean {
@@ -71,55 +70,73 @@ internal fun Modifier.androidWatchRotaryScroll(scrollableState: ScrollableState)
     val onRotaryBottomEdge by rememberUpdatedState(LocalWatchRotaryBottomEdge.current)
     val focusEpoch = LocalWatchRotaryFocusEpoch.current
     val rotaryPaused = LocalWatchRotaryPaused.current
+    val currentRotaryPaused by rememberUpdatedState(rotaryPaused)
     val windowFocused = LocalWindowInfo.current.isWindowFocused
+    val currentWindowFocused by rememberUpdatedState(windowFocused)
     val lifecycleOwner = LocalLifecycleOwner.current
-    var resumeTick by remember { mutableIntStateOf(0) }
-    var hasFocus by remember { mutableStateOf(false) }
+    // Plain mutable ref & buffered signal avoid recomposing the host list on focus or resume events.
+    val focusHolder = remember { BooleanArray(1) }
+    val resumeSignals = remember {
+        MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                resumeTick++
+                resumeSignals.tryEmit(Unit)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(windowFocused, focusEpoch, rotaryPaused, resumeTick) {
+    LaunchedEffect(focusRequester) {
+        resumeSignals.collect {
+            if (currentWindowFocused && !currentRotaryPaused) {
+                withFrameNanos { }
+                runCatching { focusRequester.requestFocus() }
+                delay(240L)
+                if (!focusHolder[0] && currentWindowFocused && !currentRotaryPaused) {
+                    runCatching { focusRequester.requestFocus() }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(windowFocused, focusEpoch, rotaryPaused) {
         if (windowFocused && !rotaryPaused) {
             withFrameNanos { }
             runCatching { focusRequester.requestFocus() }
             delay(240L)
-            if (!hasFocus && windowFocused && !rotaryPaused) {
+            if (!focusHolder[0] && windowFocused && !rotaryPaused) {
                 runCatching { focusRequester.requestFocus() }
             }
         }
     }
 
     this
-        .onFocusChanged { hasFocus = it.isFocused }
-        .pointerInput(rotaryPaused) {
-            if (rotaryPaused) return@pointerInput
+        .onFocusChanged { focusHolder[0] = it.isFocused }
+        .pointerInput(focusRequester) {
             awaitPointerEventScope {
                 while (true) {
                     val event = awaitPointerEvent(PointerEventPass.Initial)
-                    if (!hasFocus && event.changes.any { it.pressed }) {
+                    if (!currentRotaryPaused && !focusHolder[0] && event.changes.any { it.pressed }) {
                         runCatching { focusRequester.requestFocus() }
                     }
                 }
             }
         }
         .onRotaryScrollEvent { event ->
-            if (rotaryPaused) return@onRotaryScrollEvent false
+            if (currentRotaryPaused) return@onRotaryScrollEvent false
             val delta = event.verticalScrollPixels
+            val canScrollInDirection = if (delta > 0f) scrollableState.canScrollForward else scrollableState.canScrollBackward
             val wasAtBottom = delta > 0f && !scrollableState.canScrollForward
             // Synchronous dispatchRawDelta avoids per-tick coroutine scheduling jitter during heavy recompositions (e.g. file downloads).
             val consumed = scrollableState.dispatchRawDelta(delta)
             onRotaryDelta?.invoke(delta)
             if (wasAtBottom || (delta > 0f && !scrollableState.canScrollForward && consumed <= 0.5f)) {
                 onRotaryBottomEdge?.invoke()
-            } else if (consumed == 0f && delta != 0f) {
+            } else if (consumed == 0f && delta != 0f && canScrollInDirection) {
                 scope.launch {
                     scrollableState.scrollBy(delta)
                 }

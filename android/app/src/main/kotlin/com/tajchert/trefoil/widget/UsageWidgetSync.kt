@@ -1,8 +1,10 @@
 package com.tajchert.trefoil.widget
 
 import android.content.Context
+import android.content.pm.PackageManager
 import androidx.glance.appwidget.GlanceAppWidgetManager
 import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.watch.isWatchHardware
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import java.time.ZoneId
@@ -65,36 +67,42 @@ class UsageWidgetSync(private val context: Context, private val scope: Coroutine
     private val liveState = { client.state.value }
     init {
         UsageWidgetLiveConnection.state = liveState
-        scope.launch {
-            combine(client.state.map { Triple(it.environment?.takeIf { _ -> it.connection == ConnectionStatus.Connected },
-                widgetProviders(it.providers), it.canReadUsage) }.distinctUntilChanged(), environments) { projection, saved ->
-                projection.first?.let { environment -> Triple(saved.firstOrNull { it.id == environment.id } ?: environment.forStorage(),
-                    projection.second, projection.third) }
-            }.distinctUntilChanged().collect { projection ->
-                if (projection != null) {
-                    try {
-                        store.update { mergeWidgetSnapshot(it, projection.first, projection.second,
-                            System.currentTimeMillis(), widgetRefreshEligible(projection.first, emptyList())) }
-                        if (projection.third) scope.launch {
-                            try { if (usageWidgetsPlaced(context)) fetch() }
-                            catch (e: CancellationException) { throw e }
-                            catch (_: Exception) { /* Widget failures are isolated from the app connection. */ }
-                        }
-                    } catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { /* A later projection can retry storage. */ }
+        // Wear OS and devices without launcher app-widget support never host Glance widgets;
+        // skipping background collectors avoids per-token provider filtering and 60s IPC polling.
+        val widgetsSupported = !isWatchHardware(context) &&
+            context.packageManager.hasSystemFeature(PackageManager.FEATURE_APP_WIDGETS)
+        if (widgetsSupported) {
+            scope.launch {
+                combine(client.state.map { Triple(it.environment?.takeIf { _ -> it.connection == ConnectionStatus.Connected },
+                    widgetProviders(it.providers), it.canReadUsage) }.distinctUntilChanged(), environments) { projection, saved ->
+                    projection.first?.let { environment -> Triple(saved.firstOrNull { it.id == environment.id } ?: environment.forStorage(),
+                        projection.second, projection.third) }
+                }.distinctUntilChanged().collect { projection ->
+                    if (projection != null) {
+                        try {
+                            store.update { mergeWidgetSnapshot(it, projection.first, projection.second,
+                                System.currentTimeMillis(), widgetRefreshEligible(projection.first, emptyList())) }
+                            if (projection.third) scope.launch {
+                                try { if (usageWidgetsPlaced(context)) fetch() }
+                                catch (e: CancellationException) { throw e }
+                                catch (_: Exception) { /* Widget failures are isolated from the app connection. */ }
+                            }
+                        } catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { /* A later projection can retry storage. */ }
+                    }
                 }
             }
-        }
-        scope.launch {
-            while (isActive) {
-                try {
-                    if (usageWidgetsPlaced(context)) {
-                        UsageWidgetRefresh.schedulePeriodic(context)
-                        fetch()
-                    }
-                } catch (e: CancellationException) { throw e }
-                catch (_: Exception) { /* Launcher/work scheduling failures must not affect the app. */ }
-                delay(60_000)
+            scope.launch {
+                while (isActive) {
+                    try {
+                        if (usageWidgetsPlaced(context)) {
+                            UsageWidgetRefresh.schedulePeriodic(context)
+                            fetch()
+                        }
+                    } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { /* Launcher/work scheduling failures must not affect the app. */ }
+                    delay(60_000)
+                }
             }
         }
     }

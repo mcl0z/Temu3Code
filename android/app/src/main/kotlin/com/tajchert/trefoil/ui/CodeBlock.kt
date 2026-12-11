@@ -283,7 +283,9 @@ internal fun CodeBlockCard(
 ) {
     val c = Tf.colors
     val clipboard = LocalClipboardManager.current
-    val meta = remember(rawLanguage, code) { parseCodeFenceMeta(rawLanguage, code) }
+    val firstLineEnd = code.indexOf('\n')
+    val firstLine = if (firstLineEnd >= 0) code.substring(0, firstLineEnd) else code
+    val meta = remember(rawLanguage, firstLine) { parseCodeFenceMeta(rawLanguage, firstLine) }
     val plan = remember(code) { computeCodeCollapsePlan(code) }
     var expanded by rememberSaveable { mutableStateOf(false) }
     var wrapLines by rememberSaveable { mutableStateOf(false) }

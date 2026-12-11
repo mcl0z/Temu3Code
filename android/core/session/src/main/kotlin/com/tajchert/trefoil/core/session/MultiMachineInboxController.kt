@@ -58,7 +58,34 @@ class MultiMachineInboxController(
 
     private var savedEnvironments: List<SavedEnvironment> = emptyList()
     private var liveState: ClientState = ClientState()
+    private var lastLiveProjection: LiveInboxProjection? = null
+    private var lastLiveSyncedAtMillis: Long? = null
+    private var lastLiveEnvironmentId: String? = null
     private var visible: Boolean = false
+
+    private data class LiveInboxProjection(
+        val environmentId: String?,
+        val environmentName: String?,
+        val connection: ConnectionStatus,
+        val shellLive: Boolean,
+        val shellLoaded: Boolean,
+        val busy: Boolean,
+        val error: String?,
+        val projects: List<com.tajchert.trefoil.core.model.Project>,
+        val threads: List<com.tajchert.trefoil.core.model.ThreadSummary>,
+    )
+
+    private fun ClientState.toInboxProjection(): LiveInboxProjection = LiveInboxProjection(
+        environmentId = environment?.id,
+        environmentName = environment?.name,
+        connection = connection,
+        shellLive = shellLive,
+        shellLoaded = shellLoaded,
+        busy = busy,
+        error = error,
+        projects = projects,
+        threads = threads,
+    )
 
     private val cachedShells = mutableMapOf<String, CachedShell>()
     private val lastAttemptAt = mutableMapOf<String, Long>()
@@ -75,10 +102,19 @@ class MultiMachineInboxController(
 
     /** Feeds the latest live [ClientState] into the inbox (current machine stays real-time). */
     fun onClientState(state: ClientState) {
-        synchronized(lock) {
+        val nextProjection = state.toInboxProjection()
+        val changed = synchronized(lock) {
             liveState = state
+            if (lastLiveProjection == nextProjection) {
+                false
+            } else {
+                lastLiveProjection = nextProjection
+                true
+            }
         }
-        recompute()
+        if (changed) {
+            recompute()
+        }
     }
 
     /** Feeds the saved machines list and warms their local [ShellCacheStore] entries with 0 network. */
@@ -137,6 +173,7 @@ class MultiMachineInboxController(
             recompute()
             return
         }
+        recompute(refreshLiveTimestamp = true)
         // Re-read disk caches first (fast, 0 network) in case another session updated them.
         loadCachesFromDisk(synchronized(lock) { savedEnvironments })
         targets.forEach { env -> launchShortRefresh(env, manual = false) }
@@ -379,9 +416,10 @@ class MultiMachineInboxController(
         }
     }
 
-    private fun recompute() {
+    private fun recompute(refreshLiveTimestamp: Boolean = false) {
         val snapshots: List<InboxMachineSnapshot>
         val anyRefreshing: Boolean
+        val now = clockMillis()
         synchronized(lock) {
             val state = liveState
             val currentEnv = state.environment
@@ -391,7 +429,10 @@ class MultiMachineInboxController(
                     add(0, currentEnv)
                 }
             }
-            val now = clockMillis()
+            if (currentEnv?.id != lastLiveEnvironmentId) {
+                lastLiveEnvironmentId = currentEnv?.id
+                lastLiveSyncedAtMillis = null
+            }
             snapshots = machines.map { env ->
                 val isCurrent = env.id == currentEnv?.id
                 val cached = cachedShells[env.id]
@@ -399,6 +440,15 @@ class MultiMachineInboxController(
                     val live = state.connection == ConnectionStatus.Connected && (state.shellLive || state.shellLoaded)
                     val projects = if (state.projects.isNotEmpty() || state.shellLoaded) state.projects else cached?.projects.orEmpty()
                     val threads = if (state.threads.isNotEmpty() || state.shellLoaded) state.threads else cached?.threads.orEmpty()
+                    val syncedAt = if (live) {
+                        if (visible || refreshLiveTimestamp || lastLiveSyncedAtMillis == null) {
+                            lastLiveSyncedAtMillis = now
+                        }
+                        lastLiveSyncedAtMillis
+                    } else {
+                        lastLiveSyncedAtMillis = null
+                        cached?.savedAtMillis
+                    }
                     InboxMachineSnapshot(
                         environmentId = env.id,
                         environmentName = env.name,
@@ -406,7 +456,7 @@ class MultiMachineInboxController(
                         isSsh = env.ssh != null,
                         projects = projects,
                         threads = threads,
-                        syncedAtMillis = if (live) now else cached?.savedAtMillis,
+                        syncedAtMillis = syncedAt,
                         isLive = live,
                         isRefreshing = state.busy || state.connection == ConnectionStatus.Connecting || state.connection == ConnectionStatus.Reconnecting,
                         errorMessage = state.error,
@@ -429,7 +479,7 @@ class MultiMachineInboxController(
             anyRefreshing = refreshingIds.isNotEmpty()
         }
         _isRefreshingAny.value = anyRefreshing
-        _result.value = aggregateInbox(snapshots, nowMillis = clockMillis())
+        _result.value = aggregateInbox(snapshots, nowMillis = now)
     }
 
     companion object {

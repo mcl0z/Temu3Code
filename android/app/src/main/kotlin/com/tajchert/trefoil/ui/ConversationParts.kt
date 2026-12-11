@@ -250,7 +250,14 @@ internal fun MessageRow(
     val layout = LocalConversationLayout.current
     // Both phone and wide columns shrink-wrap user bubbles up to their cap at the column's end; files sit under it (user) or at prose width.
     val cardWidth = if (!layout.wide) Modifier.fillMaxWidth(if (user) .86f else 1f) else Modifier.widthIn(max = (if (user) layout.bubbleMax else layout.proseMax).dp).fillMaxWidth()
-    val inlineImagePaths = remember(message.text, user) { if (user) emptySet() else inlineMarkdownImagePaths(message.text) }
+    val imageMarkerCount = if (!user && message.streaming) countImageMarkers(message.text) else 0
+    val inlineImagePaths = remember(
+        if (user || message.streaming) imageMarkerCount else message.text,
+        user,
+        message.streaming,
+    ) {
+        if (user) emptySet() else inlineMarkdownImagePaths(message.text)
+    }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = if (user) Alignment.End else Alignment.Start) {
         if (user && message.freshContext) {
             FreshSessionDividerRow(Modifier.padding(bottom = 10.dp))
@@ -318,6 +325,17 @@ internal fun MessageRow(
                 }
             }
         }
+    }
+}
+
+private fun countImageMarkers(text: String): Int {
+    var count = 0
+    var index = 0
+    while (true) {
+        val found = text.indexOf("![", startIndex = index)
+        if (found < 0) return count
+        count++
+        index = found + 2
     }
 }
 
@@ -438,7 +456,25 @@ private fun Modifier.maxWidthFraction(fraction: Float): Modifier = layout { meas
 
 /* ---------- Work log: flat, muted rows (after T3 Code's TimelineWorkGroupRows) ---------- */
 
-internal val WorkRowText: androidx.compose.ui.text.TextStyle get() = TrefoilType.meta.copy(fontSize = 14.sp, fontWeight = FontWeight.Normal)
+private class CachedWorkRowStyle(
+    val meta: androidx.compose.ui.text.TextStyle,
+    val style: androidx.compose.ui.text.TextStyle,
+)
+
+@Volatile
+private var workRowTextCache: CachedWorkRowStyle? = null
+
+internal val WorkRowText: androidx.compose.ui.text.TextStyle
+    get() {
+        val meta = TrefoilType.meta
+        val cached = workRowTextCache
+        if (cached != null && (cached.meta === meta || cached.meta == meta)) {
+            return cached.style
+        }
+        return meta.copy(fontSize = 14.sp, fontWeight = FontWeight.Normal).also { style ->
+            workRowTextCache = CachedWorkRowStyle(meta, style)
+        }
+    }
 
 internal fun WorkIcon.toImageVector(): ImageVector = when (this) {
     WorkIcon.Read -> TfIcons.Eye
