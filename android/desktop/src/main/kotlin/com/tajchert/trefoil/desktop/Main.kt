@@ -376,7 +376,7 @@ private fun DesktopAppContent(
             onRunStorageCleanup = model::runStorageCleanup,
             providerActionBusy = providerActionBusy,
             settingsNotice = settingsNotice,
-            appVersionLabel = "v0.35.5",
+            appVersionLabel = "v0.35.6",
         )
     }
 

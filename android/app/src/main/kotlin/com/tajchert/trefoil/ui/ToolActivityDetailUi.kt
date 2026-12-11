@@ -276,34 +276,30 @@ internal fun ToolActivityDetailCard(
     }
 
     if (activity.kind == "reasoning" || activity.kind == "proposed_plan") {
-        val cardShape = RoundedCornerShape(12.dp)
-        Surface(
-            shape = cardShape,
-            color = c.s1,
-            border = BorderStroke(
-                1.dp,
-                if (activity.displayFailure) c.red.copy(alpha = 0.35f) else c.line.copy(alpha = 0.7f),
-            ),
-            modifier = Modifier.fillMaxWidth().padding(start = if (watchMode) 6.dp else 20.dp, top = 4.dp, bottom = 6.dp),
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(
+                    start = if (watchMode) 6.dp else 24.dp,
+                    end = if (watchMode) 2.dp else 4.dp,
+                    top = 4.dp,
+                    bottom = 8.dp,
+                ),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Column(
-                Modifier.fillMaxWidth().padding(horizontal = if (watchMode) 10.dp else 12.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (activity.reasoningText.isNotBlank()) {
-                    MarkdownContent(activity.reasoningText)
-                }
-                activity.failure?.takeIf { it.isNotBlank() }?.let { err ->
-                    ToolFailureBanner(err)
-                }
-                if (needsLoad) {
-                    ToolDetailLoadRow(
-                        activity = activity,
-                        autoLoading = autoLoading,
-                        canLoadActivity = canLoadActivity,
-                        onReload = manualReload,
-                    )
-                }
+            if (activity.reasoningText.isNotBlank()) {
+                MarkdownContent(activity.reasoningText)
+            }
+            activity.failure?.takeIf { it.isNotBlank() }?.let { err ->
+                ToolFailureBanner(err)
+            }
+            if (needsLoad) {
+                ToolDetailLoadRow(
+                    activity = activity,
+                    autoLoading = autoLoading,
+                    canLoadActivity = canLoadActivity,
+                    onReload = manualReload,
+                )
             }
         }
         return

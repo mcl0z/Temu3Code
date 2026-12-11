@@ -822,7 +822,7 @@ class MainActivity : ComponentActivity() {
                 onRunStorageCleanup = model::runStorageCleanup,
                 providerActionBusy = providerActionBusy,
                 settingsNotice = settingsNotice,
-                appVersionLabel = "v0.35.5",
+                appVersionLabel = "v0.35.6",
             )
         }
         val canDownload = state.connection == com.tajchert.trefoil.core.model.ConnectionStatus.Connected && (state.canRead || state.canWrite)
