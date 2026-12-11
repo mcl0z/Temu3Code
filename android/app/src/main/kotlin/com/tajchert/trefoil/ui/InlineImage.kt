@@ -183,7 +183,12 @@ private fun FullScreenImage(name: String, image: ImageBitmap, onClose: () -> Uni
                         if (scale == 1f) { offsetX = 0f; offsetY = 0f } else { offsetX += pan.x; offsetY += pan.y }
                     }
                 }
-                .graphicsLayer(scaleX = scale, scaleY = scale, translationX = offsetX, translationY = offsetY),
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    translationX = offsetX
+                    translationY = offsetY
+                },
                 contentScale = ContentScale.Fit)
             Box(Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(8.dp)) { TfIconButton(Icons.Default.Close, tr("Close image", "关闭图片"), onClose, tint = Color.White) }
         }

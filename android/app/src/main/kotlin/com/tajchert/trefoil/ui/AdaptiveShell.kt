@@ -53,6 +53,8 @@ internal data class ShellActions(
     /** Multi-machine inbox destination; null hides the entry. */
     val onInbox: (() -> Unit)? = null,
     val inboxNeedsYou: Int = 0,
+    /** Desktop builds omit Android-only background service and notification toggles. */
+    val isDesktop: Boolean = false,
 )
 
 /** Live states (Online … Failed) describe the active connection; the rest come from background probes. */
@@ -151,13 +153,15 @@ internal fun ColumnScope.ShellMenuItems(state: ClientState, actions: ShellAction
         onClick = { close(); actions.onMachines() })
     DropdownMenuItem(text = { Text(tr("Connect machine", "连接新设备")) }, enabled = !state.busy, leadingIcon = { Icon(TfIcons.Plus, null, Modifier.size(20.dp)) },
         onClick = { close(); actions.onConnectMachine() })
-    if (actions.onKeepConnectedChange != null || actions.onAgentNotificationsChange != null) HorizontalDivider(Modifier.padding(vertical = 4.dp))
-    if (actions.onKeepConnectedChange != null) DropdownMenuItem(text = { Text(tr("Keep connected in background", "后台保持连接")) },
+    val showKeepConnected = !actions.isDesktop && actions.onKeepConnectedChange != null
+    val showAgentNotifications = !actions.isDesktop && actions.onAgentNotificationsChange != null
+    if (showKeepConnected || showAgentNotifications) HorizontalDivider(Modifier.padding(vertical = 4.dp))
+    if (showKeepConnected) DropdownMenuItem(text = { Text(tr("Keep connected in background", "后台保持连接")) },
         trailingIcon = { Checkbox(checked = actions.keepConnected, onCheckedChange = null) },
-        onClick = { close(); actions.onKeepConnectedChange.invoke(!actions.keepConnected) })
-    if (actions.onAgentNotificationsChange != null) DropdownMenuItem(text = { Text(tr("Notify about agent activity", "开启代理通知")) },
+        onClick = { close(); actions.onKeepConnectedChange?.invoke(!actions.keepConnected) })
+    if (showAgentNotifications) DropdownMenuItem(text = { Text(tr("Notify about agent activity", "开启代理通知")) },
         trailingIcon = { Checkbox(checked = actions.agentNotifications, onCheckedChange = null) },
-        onClick = { close(); actions.onAgentNotificationsChange.invoke(!actions.agentNotifications) })
+        onClick = { close(); actions.onAgentNotificationsChange?.invoke(!actions.agentNotifications) })
     if (actions.onDisconnect != null) DropdownMenuItem(text = { Text(tr("Disconnect machine", "断开设备连接")) },
         leadingIcon = { Icon(TfIcons.Disconnect, null, Modifier.size(20.dp)) }, onClick = { close(); actions.onDisconnect.invoke() })
 }
@@ -176,15 +180,15 @@ internal fun ConnectionBanner(state: ClientState, reconnect: () -> Unit, modifie
     val tone = if (failed) c.red else c.amber
     val background = if (failed) c.red.copy(alpha = if (c.isDark) .16f else .10f).compositeOver(c.bg) else c.amberSoft
     val message = state.error ?: when {
-        state.connection == ConnectionStatus.Reconnecting -> "Reconnecting…"
-        state.connection == ConnectionStatus.Connecting -> "Connecting…"
-        else -> "Offline. Drafts stay here."
+        state.connection == ConnectionStatus.Reconnecting -> tr("Reconnecting…", "正在重连…")
+        state.connection == ConnectionStatus.Connecting -> tr("Connecting…", "正在连接…")
+        else -> tr("Offline. Drafts stay here.", "当前离线，草稿已保留在本地。")
     }
     Row(modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).background(background, RoundedCornerShape(12.dp))
         .height(48.dp).padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         if (connecting) WorkingSpinner(size = 16.dp, color = tone) else StatusDot(tone)
         Text(message, Modifier.weight(1f).padding(vertical = 8.dp), style = TrefoilType.meta, color = c.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
         if (state.environment != null) TextButton(onClick = reconnect, enabled = !connecting && !state.busy, colors = ButtonDefaults.textButtonColors(contentColor = tone),
-            contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Reconnect", fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 14.sp) }
+            contentPadding = PaddingValues(horizontal = 12.dp)) { Text(tr("Reconnect", "重新连接"), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 14.sp) }
     }
 }

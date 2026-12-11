@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.*
+import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
 import kotlinx.coroutines.delay
 
 /** Tightest remaining percentage across all windows of a single provider (including model-scoped windows). */
@@ -135,10 +136,10 @@ internal fun WatchUsageScreen(
     }
 
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
+    PlatformForegroundEffect(Unit) {
         while (true) {
-            delay(60_000L)
             now = System.currentTimeMillis()
+            delay(60_000L)
         }
     }
 
@@ -169,7 +170,7 @@ internal fun WatchUsageScreen(
                     contentAlignment = Alignment.Center,
                 ) {
                     if (usage.limitsRefreshing) {
-                        WorkingSpinner(size = 13.dp)
+                        WorkingSpinner(size = 13.dp, animated = !rememberAnimationsOff())
                     } else {
                         Icon(TfIcons.Refresh, tr("Refresh", "刷新"), Modifier.size(14.dp), tint = c.text)
                     }

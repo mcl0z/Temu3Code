@@ -56,6 +56,7 @@ import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.adaptive.TfAdaptiveSheet
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.l10n
+import com.tajchert.trefoil.ui.platform.platformElapsedRealtime
 import com.tajchert.trefoil.ui.platform.platformHasHardwareKeyboard
 import com.tajchert.trefoil.ui.threadSections
 import com.tajchert.trefoil.ui.threadShelves
@@ -75,6 +76,10 @@ internal enum class ShortcutId {
 
 internal enum class ShortcutScope { Global, Composer, NewThread }
 
+private val isMacOs: Boolean = System.getProperty("os.name").orEmpty().let {
+    it.contains("mac", ignoreCase = true) || it.contains("darwin", ignoreCase = true)
+}
+
 internal data class Chord(
     val key: Key,
     val keyName: String,
@@ -82,24 +87,30 @@ internal data class Chord(
     val shift: Boolean = false,
     val alt: Boolean = false,
     val meta: Boolean = false,
+    val primary: Boolean = false,
 ) {
     val label: String
         get() = (listOfNotNull(
-            "Ctrl".takeIf { ctrl },
+            "Ctrl".takeIf { ctrl && !(primary && isMacOs) },
+            "Cmd".takeIf { (primary && isMacOs) || (meta && !primary && isMacOs) },
             "Alt".takeIf { alt },
             "Shift".takeIf { shift },
-            "Meta".takeIf { meta },
+            "Meta".takeIf { meta && !isMacOs },
         ) + keyName).joinToString("+")
 
     val parts: List<String> get() = label.split('+')
 
-    val safeForGlobal: Boolean get() = ctrl || alt || meta || key == Key.Escape || key in FunctionKeys
+    val safeForGlobal: Boolean get() = primary || ctrl || alt || meta || key == Key.Escape || key in FunctionKeys
 
-    fun matches(event: KeyEvent): Boolean = event.key == key &&
-        event.isCtrlPressed == ctrl &&
-        event.isShiftPressed == shift &&
-        event.isAltPressed == alt &&
-        event.isMetaPressed == meta
+    fun matches(event: KeyEvent): Boolean {
+        if (event.key != key || event.isShiftPressed != shift || event.isAltPressed != alt) return false
+        return if (primary && isMacOs) {
+            // Accept both Cmd (native macOS) and Ctrl (muscle-memory fallback), without both held simultaneously.
+            event.isMetaPressed xor event.isCtrlPressed
+        } else {
+            event.isCtrlPressed == ctrl && event.isMetaPressed == meta
+        }
+    }
 }
 
 private val FunctionKeys = setOf(
@@ -107,57 +118,108 @@ private val FunctionKeys = setOf(
     Key.F7, Key.F8, Key.F9, Key.F10, Key.F11, Key.F12,
 )
 
+internal enum class ShortcutGroup(private val en: String, private val zh: String) {
+    General("General", "通用"),
+    Threads("Threads", "对话"),
+    Navigation("Navigation", "导航"),
+    Panels("Panels", "面板"),
+    Message("Message box", "输入框");
+
+    val title: String get() = l10n(en, zh)
+}
+
 internal data class ShortcutEntry(
     val id: ShortcutId,
-    val label: String,
-    val group: String,
+    val labelEn: String,
+    val labelZh: String,
+    val groupId: ShortcutGroup,
     val chords: List<Chord>,
     val scope: ShortcutScope = ShortcutScope.Global,
-)
+) {
+    val label: String get() = l10n(labelEn, labelZh)
+    val group: String get() = groupId.title
+}
 
-internal val GroupGeneral: String get() = l10n("General", "通用")
-internal val GroupThreads: String get() = l10n("Threads", "对话")
-internal val GroupNavigation: String get() = l10n("Navigation", "导航")
-internal val GroupPanels: String get() = l10n("Panels", "面板")
-internal val GroupMessage: String get() = l10n("Message box", "输入框")
+internal val GroupGeneral: String get() = ShortcutGroup.General.title
+internal val GroupThreads: String get() = ShortcutGroup.Threads.title
+internal val GroupNavigation: String get() = ShortcutGroup.Navigation.title
+internal val GroupPanels: String get() = ShortcutGroup.Panels.title
+internal val GroupMessage: String get() = ShortcutGroup.Message.title
 
 internal val ShortcutGroups: List<String>
-    get() = listOf(GroupGeneral, GroupThreads, GroupNavigation, GroupPanels, GroupMessage)
+    get() = ShortcutGroup.entries.map { it.title }
 
-private fun ctrl(key: Key, name: String, shift: Boolean = false) = Chord(key, name, ctrl = true, shift = shift)
+private fun primary(key: Key, name: String, shift: Boolean = false) = Chord(
+    key = key,
+    keyName = name,
+    ctrl = !isMacOs,
+    shift = shift,
+    meta = isMacOs,
+    primary = true,
+)
 
-internal val ShortcutTable: List<ShortcutEntry>
-    get() = listOf(
-        ShortcutEntry(ShortcutId.ShowShortcuts, l10n("Keyboard shortcuts", "键盘快捷键"), GroupGeneral, listOf(ctrl(Key.Slash, "/"), Chord(Key.F1, "F1"))),
-        ShortcutEntry(ShortcutId.Dismiss, l10n("Close or go back", "关闭或返回"), GroupGeneral, listOf(Chord(Key.Escape, "Esc"))),
-        ShortcutEntry(ShortcutId.Refresh, l10n("Refresh", "刷新"), GroupGeneral, listOf(ctrl(Key.R, "R"), Chord(Key.F5, "F5"))),
+internal val ShortcutTable: List<ShortcutEntry> = listOf(
+    ShortcutEntry(ShortcutId.ShowShortcuts, "Keyboard shortcuts", "键盘快捷键", ShortcutGroup.General, listOf(primary(Key.Slash, "/"), Chord(Key.F1, "F1"))),
+    ShortcutEntry(ShortcutId.Dismiss, "Close or go back", "关闭或返回", ShortcutGroup.General, listOf(Chord(Key.Escape, "Esc"))),
+    ShortcutEntry(ShortcutId.Refresh, "Refresh", "刷新", ShortcutGroup.General, listOf(primary(Key.R, "R"), Chord(Key.F5, "F5"))),
 
-        ShortcutEntry(ShortcutId.NewThread, l10n("New thread", "新建对话"), GroupThreads, listOf(ctrl(Key.N, "N"))),
-        ShortcutEntry(ShortcutId.SearchThreads, l10n("Search threads", "搜索对话"), GroupThreads, listOf(ctrl(Key.K, "K"), ctrl(Key.F, "F"))),
-        ShortcutEntry(ShortcutId.NextThread, l10n("Next thread", "下一个对话"), GroupThreads, listOf(Chord(Key.DirectionDown, "Down", alt = true), ctrl(Key.RightBracket, "]"))),
-        ShortcutEntry(ShortcutId.PreviousThread, l10n("Previous thread", "上一个对话"), GroupThreads, listOf(Chord(Key.DirectionUp, "Up", alt = true), ctrl(Key.LeftBracket, "["))),
-        ShortcutEntry(ShortcutId.NextNeedsYou, l10n("Next thread that needs you", "下一个需要处理的对话"), GroupThreads, listOf(ctrl(Key.U, "U", shift = true))),
+    ShortcutEntry(ShortcutId.NewThread, "New thread", "新建对话", ShortcutGroup.Threads, listOf(primary(Key.N, "N"))),
+    ShortcutEntry(ShortcutId.SearchThreads, "Search threads", "搜索对话", ShortcutGroup.Threads, listOf(primary(Key.K, "K"), primary(Key.F, "F"))),
+    ShortcutEntry(ShortcutId.NextThread, "Next thread", "下一个对话", ShortcutGroup.Threads, listOf(Chord(Key.DirectionDown, "Down", alt = true), primary(Key.RightBracket, "]"))),
+    ShortcutEntry(ShortcutId.PreviousThread, "Previous thread", "上一个对话", ShortcutGroup.Threads, listOf(Chord(Key.DirectionUp, "Up", alt = true), primary(Key.LeftBracket, "["))),
+    ShortcutEntry(ShortcutId.NextNeedsYou, "Next thread that needs you", "下一个需要处理的对话", ShortcutGroup.Threads, listOf(primary(Key.U, "U", shift = true))),
 
-        ShortcutEntry(ShortcutId.GoThreads, l10n("Threads", "对话"), GroupNavigation, listOf(ctrl(Key.One, "1"))),
-        ShortcutEntry(ShortcutId.GoScreens, l10n("Screens", "屏幕"), GroupNavigation, listOf(ctrl(Key.Two, "2"))),
-        ShortcutEntry(ShortcutId.GoServers, l10n("Dev servers", "开发服务"), GroupNavigation, listOf(ctrl(Key.Three, "3"))),
-        ShortcutEntry(ShortcutId.GoUsage, l10n("Limits & usage", "额度与用量"), GroupNavigation, listOf(ctrl(Key.Four, "4"))),
+    ShortcutEntry(ShortcutId.GoThreads, "Threads", "对话", ShortcutGroup.Navigation, listOf(primary(Key.One, "1"))),
+    ShortcutEntry(ShortcutId.GoScreens, "Screens", "屏幕", ShortcutGroup.Navigation, listOf(primary(Key.Two, "2"))),
+    ShortcutEntry(ShortcutId.GoServers, "Dev servers", "开发服务", ShortcutGroup.Navigation, listOf(primary(Key.Three, "3"))),
+    ShortcutEntry(ShortcutId.GoUsage, "Limits & usage", "额度与用量", ShortcutGroup.Navigation, listOf(primary(Key.Four, "4"))),
 
-        ShortcutEntry(ShortcutId.MachineSwitcher, l10n("Switch machine", "切换设备"), GroupNavigation, listOf(ctrl(Key.M, "M", shift = true))),
+    ShortcutEntry(ShortcutId.MachineSwitcher, "Switch machine", "切换设备", ShortcutGroup.Navigation, listOf(primary(Key.M, "M", shift = true))),
 
-        ShortcutEntry(ShortcutId.ToggleThreadList, l10n("Show or hide the thread list", "显示或隐藏对话列表"), GroupPanels, listOf(ctrl(Key.Backslash, "\\"))),
-        ShortcutEntry(ShortcutId.ToggleSidePanel, l10n("Show or hide the side panel", "显示或隐藏侧边栏"), GroupPanels, listOf(ctrl(Key.Period, "."))),
-        ShortcutEntry(ShortcutId.OpenAgents, l10n("Agents", "代理"), GroupPanels, listOf(ctrl(Key.A, "A", shift = true))),
+    ShortcutEntry(ShortcutId.ToggleThreadList, "Show or hide the thread list", "显示或隐藏对话列表", ShortcutGroup.Panels, listOf(primary(Key.Backslash, "\\"))),
+    ShortcutEntry(ShortcutId.ToggleSidePanel, "Show or hide the side panel", "显示或隐藏侧边栏", ShortcutGroup.Panels, listOf(primary(Key.Period, "."))),
+    ShortcutEntry(ShortcutId.OpenAgents, "Agents", "代理", ShortcutGroup.Panels, listOf(primary(Key.A, "A", shift = true))),
 
-        ShortcutEntry(ShortcutId.ModelPicker, l10n("Choose the model", "选择模型"), GroupMessage, listOf(ctrl(Key.L, "L", shift = true))),
-        ShortcutEntry(ShortcutId.ComposerSend, l10n("Send (or steer, or queue)", "发送（或引导、加入队列）"), GroupMessage, listOf(Chord(Key.Enter, "Enter")), ShortcutScope.Composer),
-        ShortcutEntry(ShortcutId.ComposerSendAndMoveOn, l10n("Send and open next", "发送并打开下一个"), GroupMessage, listOf(ctrl(Key.Enter, "Enter")), ShortcutScope.Composer),
-        ShortcutEntry(ShortcutId.ComposerNewline, l10n("New line", "换行"), GroupMessage, listOf(Chord(Key.Enter, "Enter", shift = true), Chord(Key.Enter, "Enter", alt = true)), ShortcutScope.Composer),
-        ShortcutEntry(ShortcutId.ComposerSendOther, l10n("Send the other way (steer or queue)", "以另一种方式发送（引导或加入队列）"), GroupMessage, listOf(ctrl(Key.Enter, "Enter", shift = true)), ShortcutScope.Composer),
-        ShortcutEntry(ShortcutId.StartThread, l10n("Start the thread (New thread)", "开始对话（新建对话）"), GroupMessage, listOf(ctrl(Key.Enter, "Enter")), ShortcutScope.NewThread),
-    )
+    ShortcutEntry(ShortcutId.ModelPicker, "Choose the model", "选择模型", ShortcutGroup.Message, listOf(primary(Key.L, "L", shift = true))),
+    ShortcutEntry(ShortcutId.ComposerSend, "Send (or steer, or queue)", "发送（或引导、加入队列）", ShortcutGroup.Message, listOf(Chord(Key.Enter, "Enter")), ShortcutScope.Composer),
+    ShortcutEntry(ShortcutId.ComposerSendAndMoveOn, "Send and open next", "发送并打开下一个", ShortcutGroup.Message, listOf(primary(Key.Enter, "Enter")), ShortcutScope.Composer),
+    ShortcutEntry(ShortcutId.ComposerNewline, "New line", "换行", ShortcutGroup.Message, listOf(Chord(Key.Enter, "Enter", shift = true), Chord(Key.Enter, "Enter", alt = true)), ShortcutScope.Composer),
+    ShortcutEntry(ShortcutId.ComposerSendOther, "Send the other way (steer or queue)", "以另一种方式发送（引导或加入队列）", ShortcutGroup.Message, listOf(primary(Key.Enter, "Enter", shift = true)), ShortcutScope.Composer),
+    ShortcutEntry(ShortcutId.StartThread, "Start the thread (New thread)", "开始对话（新建对话）", ShortcutGroup.Message, listOf(primary(Key.Enter, "Enter")), ShortcutScope.NewThread),
+)
 
-private val ChordsById = ShortcutTable.associate { it.id to it.chords }
+private val GlobalShortcutTable: List<ShortcutEntry> = ShortcutTable.filter { it.scope == ShortcutScope.Global }
+private val ChordsById: Map<ShortcutId, List<Chord>> = ShortcutTable.associate { it.id to it.chords }
+private val EntriesByGroup: Map<ShortcutGroup, List<ShortcutEntry>> = ShortcutTable.groupBy { it.groupId }
+
+/**
+ * Tracks held shortcut keys on Desktop (where AWT `KeyEvent` has no `repeatCount`) so holding down a
+ * shortcut chord suppresses OS key-repeat floods without locking out future presses if focus moves away
+ * before `KeyUp` arrives.
+ */
+private class DesktopShortcutRepeatGuard(
+    private val clockMs: () -> Long = ::platformElapsedRealtime,
+    private val holdWindowMs: Long = 650L,
+) {
+    private val heldKeys = HashMap<Key, Long>()
+
+    fun onKeyUp(key: Key) {
+        heldKeys.remove(key)
+    }
+
+    fun isRepeat(key: Key): Boolean {
+        val now = clockMs()
+        val last = heldKeys[key]
+        if (last != null && (now - last) in 0L until holdWindowMs) {
+            heldKeys[key] = now
+            return true
+        }
+        heldKeys[key] = now
+        return false
+    }
+}
+
+private val globalShortcutRepeatGuard = DesktopShortcutRepeatGuard()
 
 internal fun shortcutHint(id: ShortcutId): String? = ChordsById[id]?.firstOrNull()?.label
 
@@ -169,7 +231,7 @@ internal fun tooltipWithShortcut(label: String, id: ShortcutId): String =
     if (platformHasHardwareKeyboard()) labelWithShortcut(label, id) else label
 
 internal fun shortcutFor(event: KeyEvent): ShortcutEntry? =
-    ShortcutTable.firstOrNull { it.scope == ShortcutScope.Global && it.chords.any { chord -> chord.matches(event) } }
+    GlobalShortcutTable.firstOrNull { it.chords.any { chord -> chord.matches(event) } }
 
 internal fun dispatchShortcut(
     event: KeyEvent,
@@ -177,10 +239,16 @@ internal fun dispatchShortcut(
     bindings: Map<ShortcutId, () -> Boolean>,
     registered: (ShortcutId) -> (() -> Boolean)? = { null },
 ): Boolean {
+    if (event.type == KeyEventType.KeyUp) {
+        globalShortcutRepeatGuard.onKeyUp(event.key)
+        return false
+    }
     if (event.type != KeyEventType.KeyDown) return false
     val entry = shortcutFor(event) ?: return false
     if (modalOpen && entry.id != ShortcutId.ShowShortcuts && entry.id != ShortcutId.Dismiss) return false
-    return (bindings[entry.id] ?: registered(entry.id))?.invoke() ?: false
+    val action = bindings[entry.id] ?: registered(entry.id) ?: return false
+    if (globalShortcutRepeatGuard.isRepeat(event.key)) return true
+    return action()
 }
 
 internal class ShortcutRegistry {
@@ -280,9 +348,13 @@ internal fun KeyboardShortcutsContent(onClose: () -> Unit, modifier: Modifier = 
         modifier
             .fillMaxWidth()
             .onPreviewKeyEvent { event ->
+                if (event.type == KeyEventType.KeyUp) {
+                    globalShortcutRepeatGuard.onKeyUp(event.key)
+                    return@onPreviewKeyEvent false
+                }
                 val chords = ChordsById[ShortcutId.ShowShortcuts]
                 if (event.type == KeyEventType.KeyDown && chords != null && chords.any { it.matches(event) }) {
-                    onClose()
+                    if (!globalShortcutRepeatGuard.isRepeat(event.key)) onClose()
                     true
                 } else false
             }
@@ -304,11 +376,11 @@ internal fun KeyboardShortcutsContent(onClose: () -> Unit, modifier: Modifier = 
             Column(Modifier.verticalScroll(scroll).padding(start = 20.dp, end = 20.dp, bottom = 20.dp)) {
                 if (two) {
                     Row(horizontalArrangement = Arrangement.spacedBy(32.dp)) {
-                        Column(Modifier.weight(1f)) { ShortcutGroups.take(3).forEach { ShortcutGroupBlock(it) } }
-                        Column(Modifier.weight(1f)) { ShortcutGroups.drop(3).forEach { ShortcutGroupBlock(it) } }
+                        Column(Modifier.weight(1f)) { ShortcutGroup.entries.take(3).forEach { ShortcutGroupBlock(it) } }
+                        Column(Modifier.weight(1f)) { ShortcutGroup.entries.drop(3).forEach { ShortcutGroupBlock(it) } }
                     }
                 } else {
-                    ShortcutGroups.forEach { ShortcutGroupBlock(it) }
+                    ShortcutGroup.entries.forEach { ShortcutGroupBlock(it) }
                 }
             }
             if (scroll.canScrollBackward) Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(1.dp).background(c.line))
@@ -318,17 +390,17 @@ internal fun KeyboardShortcutsContent(onClose: () -> Unit, modifier: Modifier = 
 }
 
 @Composable
-private fun ColumnScope.ShortcutGroupBlock(group: String) {
+private fun ColumnScope.ShortcutGroupBlock(group: ShortcutGroup) {
     val c = Tf.colors
     Text(
-        group.uppercase(),
+        group.title.uppercase(),
         Modifier.padding(top = 16.dp, bottom = 4.dp).semantics { heading() },
         style = TrefoilType.section,
         color = c.muted,
     )
     val orSep = tr(" or ", " 或 ")
     val plusSep = tr(" plus ", " 加 ")
-    ShortcutTable.filter { it.group == group }.forEach { entry ->
+    EntriesByGroup[group].orEmpty().forEach { entry ->
         Row(
             Modifier
                 .fillMaxWidth()

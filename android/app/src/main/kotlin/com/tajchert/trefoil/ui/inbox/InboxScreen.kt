@@ -33,6 +33,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -142,19 +143,24 @@ internal fun InboxScreen(
     }
 
     // Clear stale machine filter if a machine was forgotten.
-    if (selectedMachineId != null && aggregation.machines.none { it.environmentId == selectedMachineId }) {
-        selectedMachineId = null
+    val effectiveSelectedMachineId = selectedMachineId?.takeIf { id ->
+        aggregation.machines.any { it.environmentId == id }
+    }
+    LaunchedEffect(aggregation.machines, selectedMachineId) {
+        if (selectedMachineId != null && effectiveSelectedMachineId == null) {
+            selectedMachineId = null
+        }
     }
 
-    val filteredEntries = remember(aggregation, filter, selectedMachineId) {
-        aggregation.entriesFor(filter, selectedMachineId)
+    val filteredEntries = remember(aggregation, filter, effectiveSelectedMachineId) {
+        aggregation.entriesFor(filter, effectiveSelectedMachineId)
     }
     val needsYou = remember(filteredEntries) { filteredEntries.filter { it.bucket == InboxBucket.NeedsYou } }
     val working = remember(filteredEntries) { filteredEntries.filter { it.bucket == InboxBucket.Working } }
     val recent = remember(filteredEntries) { filteredEntries.filter { it.bucket == InboxBucket.RecentlyCompleted } }
 
     val hasWorking = working.isNotEmpty()
-    val clockNow = if (hasWorking) rememberThreadWorkClock(true) else System.currentTimeMillis()
+    val clockNow = rememberThreadWorkClock(hasWorking)
 
     BoxWithConstraints(modifier.fillMaxSize().background(c.bg).testTag("inbox-screen")) {
         val wide = maxWidth >= 680.dp
@@ -186,10 +192,10 @@ internal fun InboxScreen(
                     item(key = "machine-strip") {
                         InboxMachineStrip(
                             machines = aggregation.machines,
-                            selectedMachineId = selectedMachineId,
+                            selectedMachineId = effectiveSelectedMachineId,
                             nowMillis = clockNow,
                             onToggleMachine = { id ->
-                                selectedMachineId = if (selectedMachineId == id) null else id
+                                selectedMachineId = if (effectiveSelectedMachineId == id) null else id
                             },
                             onRefreshMachine = inbox.onRefreshMachine,
                         )
@@ -198,10 +204,10 @@ internal fun InboxScreen(
                     item(key = "machine-strip-compact") {
                         InboxMachineStrip(
                             machines = aggregation.machines,
-                            selectedMachineId = selectedMachineId,
+                            selectedMachineId = effectiveSelectedMachineId,
                             nowMillis = clockNow,
                             onToggleMachine = { id ->
-                                selectedMachineId = if (selectedMachineId == id) null else id
+                                selectedMachineId = if (effectiveSelectedMachineId == id) null else id
                             },
                             onRefreshMachine = inbox.onRefreshMachine,
                         )
@@ -212,7 +218,7 @@ internal fun InboxScreen(
                     InboxFilterBar(
                         selected = filter,
                         counts = aggregation.counts,
-                        selectedMachine = aggregation.machines.firstOrNull { it.environmentId == selectedMachineId },
+                        selectedMachine = aggregation.machines.firstOrNull { it.environmentId == effectiveSelectedMachineId },
                         onSelect = { filter = it },
                         onClearMachine = { selectedMachineId = null },
                     )
@@ -222,7 +228,7 @@ internal fun InboxScreen(
                     item(key = "inbox-empty") {
                         InboxEmptyState(
                             hasMachines = aggregation.machines.isNotEmpty(),
-                            filtered = filter != InboxFilter.All || selectedMachineId != null,
+                            filtered = filter != InboxFilter.All || effectiveSelectedMachineId != null,
                             onRefreshAll = inbox.onRefreshAll,
                         )
                     }
@@ -464,24 +470,28 @@ private fun InboxMachineCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            if (machine.isSsh) {
-                Surface(
-                    onClick = onRefresh,
-                    enabled = machine.syncState != InboxMachineSyncState.Refreshing,
-                    shape = RoundedCornerShape(8.dp),
-                    color = c.s2,
-                    contentColor = c.text,
-                    border = BorderStroke(1.dp, c.line),
-                    modifier = Modifier.handPointer(machine.syncState != InboxMachineSyncState.Refreshing),
-                ) {
-                    Text(
-                        tr("Refresh", "刷新"),
-                        Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
-                        color = c.text,
-                    )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (machine.isSsh) {
+                    Surface(
+                        onClick = onRefresh,
+                        enabled = machine.syncState != InboxMachineSyncState.Refreshing,
+                        shape = RoundedCornerShape(8.dp),
+                        color = c.s2,
+                        contentColor = c.text,
+                        border = BorderStroke(1.dp, c.line),
+                        modifier = Modifier.handPointer(machine.syncState != InboxMachineSyncState.Refreshing),
+                    ) {
+                        Text(
+                            tr("Refresh", "刷新"),
+                            Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                            color = c.text,
+                        )
+                    }
                 }
-            } else {
                 Box(
                     Modifier
                         .size(24.dp)

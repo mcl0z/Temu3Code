@@ -6,13 +6,13 @@ package com.tajchert.trefoil.ui
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.staticCompositionLocalOf
 import com.tajchert.trefoil.core.model.Question
 import com.tajchert.trefoil.core.model.RuntimeRequest
 
@@ -199,7 +199,7 @@ internal data class PendingAnswerUi(
     val pendingIds: Set<String> = emptySet(),
 )
 
-internal val LocalPendingAnswerUi = staticCompositionLocalOf { PendingAnswerUi() }
+internal val LocalPendingAnswerUi = compositionLocalOf { PendingAnswerUi() }
 
 /**
  * Holds per-request answer drafts and double-submit guards for one conversation without adding top-level `var`s

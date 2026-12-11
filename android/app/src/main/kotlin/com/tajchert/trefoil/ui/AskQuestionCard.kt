@@ -103,40 +103,72 @@ internal fun AskQuestionCard(
     val isMultiQuestion = questions.size > 1
     val isLastQuestion = activeIndex >= questions.lastIndex
 
+    fun usableCustomFor(question: Question): String? {
+        val raw = customAnswersByQuestion[question.id].orEmpty().trim()
+        if (raw.isEmpty()) return null
+        val allowed = if (question.options.isEmpty()) question.allowCustomAnswer else question.acceptsCustom
+        return raw.takeIf { allowed }
+    }
+
+    fun validSelectionsFor(question: Question): List<String> =
+        selectedOptionsByQuestion[question.id].orEmpty().filter { it in question.options }.distinct()
+
     fun resolvedAnswerFor(question: Question): List<String> {
-        val selected = selectedOptionsByQuestion[question.id].orEmpty()
-        val custom = customAnswersByQuestion[question.id].orEmpty().trim()
+        val selected = validSelectionsFor(question)
+        val custom = usableCustomFor(question)
         val customOpen = customExpandedByQuestion[question.id] == true
         return when {
-            question.options.isEmpty() -> listOfNotNull(custom.takeIf { it.isNotEmpty() })
+            question.options.isEmpty() -> listOfNotNull(custom)
             !question.multiple -> {
-                if ((customOpen || selected.isEmpty()) && custom.isNotEmpty()) listOf(custom)
+                if ((customOpen || selected.isEmpty()) && custom != null) listOf(custom)
                 else selected.take(1)
             }
-            else -> (selected + listOfNotNull(custom.takeIf { it.isNotEmpty() })).distinct()
+            else -> (selected + listOfNotNull(custom)).distinct()
         }
     }
 
-    fun isQuestionSatisfied(question: Question): Boolean =
-        !question.required || resolvedAnswerFor(question).isNotEmpty()
+    fun isQuestionSatisfied(question: Question): Boolean {
+        val selected = validSelectionsFor(question)
+        val custom = usableCustomFor(question)
+        val minReq = (question.minSelections ?: 1).coerceAtLeast(1)
+        if (!question.required) {
+            return if (question.multiple && question.minSelections != null && selected.isNotEmpty() && custom == null) {
+                selected.size >= minReq
+            } else {
+                true
+            }
+        }
+        if (question.options.isEmpty()) {
+            return custom != null
+        }
+        if (question.selectionsRequired) {
+            return selected.size >= minReq
+        }
+        if (custom != null) return true
+        return if (question.multiple) {
+            selected.size >= minReq
+        } else {
+            selected.isNotEmpty()
+        }
+    }
 
     fun submitAll() {
         if (onAnswer != null) {
             val chosen = LinkedHashMap<String, List<String>>()
             val customMap = LinkedHashMap<String, String>()
             questions.forEach { q ->
-                val selected = selectedOptionsByQuestion[q.id].orEmpty()
-                val custom = customAnswersByQuestion[q.id].orEmpty().trim()
+                val selected = validSelectionsFor(q)
+                val custom = usableCustomFor(q)
                 val customOpen = customExpandedByQuestion[q.id] == true
                 when {
-                    q.options.isEmpty() -> if (custom.isNotEmpty()) customMap[q.id] = custom
+                    q.options.isEmpty() -> if (custom != null) customMap[q.id] = custom
                     !q.multiple -> {
-                        if ((customOpen || selected.isEmpty()) && custom.isNotEmpty()) customMap[q.id] = custom
+                        if ((customOpen || selected.isEmpty()) && custom != null) customMap[q.id] = custom
                         else if (selected.isNotEmpty()) chosen[q.id] = selected.take(1)
                     }
                     else -> {
                         if (selected.isNotEmpty()) chosen[q.id] = selected
-                        if (custom.isNotEmpty()) customMap[q.id] = custom
+                        if (custom != null) customMap[q.id] = custom
                     }
                 }
             }
@@ -151,9 +183,11 @@ internal fun AskQuestionCard(
         if (!enabled) return
         if (!isLastQuestion) {
             if (isQuestionSatisfied(activeQuestion)) {
+                autoAdvanceToken = 0
                 questionIndex = activeIndex + 1
             }
         } else if (questions.all(::isQuestionSatisfied)) {
+            autoAdvanceToken = 0
             submitAll()
         }
     }
@@ -163,6 +197,7 @@ internal fun AskQuestionCard(
         if (autoAdvanceToken == 0 || !enabled || !isMultiQuestion || isLastQuestion) return@LaunchedEffect
         delay(170L)
         if (!activeQuestion.multiple && isQuestionSatisfied(activeQuestion) && activeIndex < questions.lastIndex) {
+            autoAdvanceToken = 0
             questionIndex = activeIndex + 1
         }
     }
@@ -276,7 +311,7 @@ internal fun AskQuestionCard(
                         QuestionStepperBar(
                             questions = questions,
                             activeIndex = activeIndex,
-                            isAnswered = { q -> resolvedAnswerFor(q).isNotEmpty() },
+                            isAnswered = { q -> resolvedAnswerFor(q).isNotEmpty() && isQuestionSatisfied(q) },
                             onSelectStep = { target ->
                                 autoAdvanceToken = 0
                                 questionIndex = target
@@ -380,13 +415,21 @@ internal fun AskQuestionCard(
                                 if (activeIndex > 0) questionIndex = activeIndex - 1
                             },
                             onSkip = {
+                                autoAdvanceToken = 0
                                 selectedOptionsByQuestion = selectedOptionsByQuestion - activeQuestion.id
                                 customAnswersByQuestion = customAnswersByQuestion - activeQuestion.id
                                 customExpandedByQuestion = customExpandedByQuestion + (activeQuestion.id to false)
                                 if (!isLastQuestion) {
                                     questionIndex = activeIndex + 1
                                 } else {
-                                    submitAll()
+                                    val firstUnsatisfied = questions.indexOfFirst { q ->
+                                        q.id != activeQuestion.id && !isQuestionSatisfied(q)
+                                    }
+                                    if (firstUnsatisfied >= 0) {
+                                        questionIndex = firstUnsatisfied
+                                    } else {
+                                        submitAll()
+                                    }
                                 }
                             },
                             onPrimary = { advanceOrSubmit() },
@@ -599,7 +642,7 @@ private fun AskQuestionStepBody(
                 onClear = onClearCustom,
                 onFocusChange = onCustomFocusChange,
                 onSubmit = onSubmitFromKeyboard,
-                enabled = enabled,
+                enabled = enabled && question.allowCustomAnswer,
                 autoFocus = false,
                 placeholder = tr("Your answer", "您的回答"),
             )
@@ -624,7 +667,7 @@ private fun AskQuestionStepBody(
                     )
                 }
 
-                if (question.allowCustomAnswer) {
+                if (question.acceptsCustom) {
                     AskQuestionCustomOptionRow(
                         multiple = question.multiple,
                         expanded = customExpanded || customText.isNotEmpty(),
@@ -1000,6 +1043,7 @@ private fun OptionShortcutBadge(index: Int, selected: Boolean) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AskQuestionFooterRow(
     enabled: Boolean,
@@ -1019,12 +1063,12 @@ private fun AskQuestionFooterRow(
         else -> tr("Submit answer", "提交回答")
     }
 
-    Row(
+    FlowRow(
         modifier = Modifier
             .fillMaxWidth()
             .padding(top = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         if (showPrevious) {
             Surface(
@@ -1071,8 +1115,6 @@ private fun AskQuestionFooterRow(
                 primary = false,
             )
         }
-
-        Spacer(Modifier.weight(1f))
 
         TfButton(
             label = primaryLabel,

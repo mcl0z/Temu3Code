@@ -158,8 +158,14 @@ class TrefoilViewModel internal constructor(
         return try { client.selectThreadIn(environmentId, threadId) } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
     }
     val screenSessions = com.tajchert.trefoil.ui.screens.ScreenSessionCoordinator(viewModelScope, client)
-    val fileDownloads = com.tajchert.trefoil.downloads.FileDownloadCoordinator(viewModelScope, client,
-        com.tajchert.trefoil.downloads.MediaStoreDownloadStore(application))
+    private val watchHardwareDevice = com.tajchert.trefoil.watch.isWatchHardware(application)
+    val fileDownloads = com.tajchert.trefoil.downloads.FileDownloadCoordinator(
+        viewModelScope,
+        client,
+        com.tajchert.trefoil.downloads.MediaStoreDownloadStore(application),
+        imageMaxEdgePx = if (watchHardwareDevice) 640 else com.tajchert.trefoil.downloads.InlineImageLoader.MAX_EDGE_PX,
+        imageCacheBytes = if (watchHardwareDevice) 8 * 1024 * 1024 else 32 * 1024 * 1024,
+    )
     private val connector = SshTunnelConnector()
     private val vaultMutex = Mutex()
     private val connectionMutex = Mutex()
@@ -198,9 +204,32 @@ class TrefoilViewModel internal constructor(
     val newThreadComposerDrafts: StateFlow<Map<ComposerDraftKey, ComposerDraft>> = composerDraftStore.records
         .map { all -> all.filterKeys { it is ComposerDraftKey.NewThread } }.distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+    private val replyPreviewCache = HashMap<ComposerDraftKey, Pair<String, String>>()
     /** Reply drafts with content reduced to their first line (the thread-row preview); unchanged while typing past it. */
     val replyDraftPreviews: StateFlow<Map<ComposerDraftKey, ComposerDraft>> = composerDraftStore.drafts
-        .map { all -> all.filterKeys { it is ComposerDraftKey.Reply }.mapValues { (_, d) -> d.copy(text = assistantCitationsToPlainText(d.text).lineSequence().map { it.trim() }.first { it.isNotEmpty() }, updatedAtMillis = 0) } }
+        .map { all ->
+            val out = LinkedHashMap<ComposerDraftKey, ComposerDraft>()
+            for ((key, d) in all) {
+                if (key !is ComposerDraftKey.Reply) continue
+                val cached = replyPreviewCache[key]
+                val preview = if (cached != null && cached.first == d.text) {
+                    cached.second
+                } else {
+                    val computed = assistantCitationsToPlainText(d.text)
+                        .lineSequence()
+                        .map { it.trim() }
+                        .firstOrNull { it.isNotEmpty() }
+                        .orEmpty()
+                    replyPreviewCache[key] = d.text to computed
+                    computed
+                }
+                if (preview.isNotEmpty()) {
+                    out[key] = d.copy(text = preview, updatedAtMillis = 0)
+                }
+            }
+            replyPreviewCache.keys.retainAll(out.keys)
+            out
+        }
         .distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
     /** The client every composer send goes through: it counts the mutation and clears the accepted reply's draft. */
     private val composerClient = ComposerDraftSettlingClient(MutationTrackingClient(client, mutationsInFlight), composerDraftStore)
@@ -253,9 +282,12 @@ class TrefoilViewModel internal constructor(
         // A launch whose thread a connected snapshot lists is settled, also one restored from an earlier session. Only the
         // live shell counts (see launchEvidence): cached or retained rows may still list a thread the server has since deleted.
         viewModelScope.launch {
+            val pendingLaunchKeys = composerDraftStore.drafts
+                .map { all -> all.entries.mapNotNull { (k, d) -> if (d.pendingLaunch != null) k else null }.toSet() }
+                .distinctUntilChanged()
             client.state.map(::launchEvidence)
                 .distinctUntilChanged()
-                .combine(composerDraftStore.drafts) { snapshot, _ -> snapshot }
+                .combine(pendingLaunchKeys) { snapshot, keys -> if (keys.isEmpty()) null else snapshot }
                 .collect { snapshot -> snapshot?.let { (environmentId, threadIds) -> composerDraftStore.reconcileLaunches(environmentId, threadIds) } }
         }
     }
@@ -325,7 +357,13 @@ class TrefoilViewModel internal constructor(
     private val _threadReadWatermarks = MutableStateFlow(loadThreadReadWatermarks())
     val threadReadWatermarks: StateFlow<Map<String, Long>> = _threadReadWatermarks.asStateFlow()
     private val answerSubmissions = AnswerSubmissions().also { guard ->
-        viewModelScope.launch { client.state.collect { st -> guard.reconcile(st.selectedThreadId, st.requests.mapTo(HashSet()) { it.id }) } }
+        viewModelScope.launch {
+            client.state
+                .distinctUntilChanged { old, new ->
+                    old.selectedThreadId == new.selectedThreadId && old.requests === new.requests
+                }
+                .collect { st -> guard.reconcile(st.selectedThreadId, st.requests.mapTo(HashSet()) { it.id }) }
+        }
     }
     internal val answersPending: StateFlow<Set<String>> = answerSubmissions.pending
     val inboxController = MultiMachineInboxController(
@@ -346,12 +384,14 @@ class TrefoilViewModel internal constructor(
     private val _hostResources = MutableStateFlow<HostResourcesSnapshot?>(null)
     val hostResources: StateFlow<HostResourcesSnapshot?> = _hostResources.asStateFlow()
     private var hostResourcesJob: Job? = null
-    @Volatile private var watchMode: Boolean = false
+    @Volatile private var watchMode: Boolean = com.tajchert.trefoil.watch.shouldUseWatchUi(application, _appearance.value.watchUiMode)
 
     fun setWatchMode(enabled: Boolean) {
         if (watchMode == enabled) return
         watchMode = enabled
+        client.setWatchCompactMode(enabled)
         if (!enabled) {
+            inboxController.onEnvironmentsChanged(_environments.value)
             inboxController.onClientState(client.state.value)
             val cur = client.state.value
             if (cur.environment != null && cur.connection == ConnectionStatus.Connected && _hostResources.value == null) {
@@ -361,12 +401,17 @@ class TrefoilViewModel internal constructor(
     }
 
     init {
+        client.setWatchCompactMode(watchMode)
         viewModelScope.launch {
             client.state.collect { st ->
                 if (!watchMode) inboxController.onClientState(st)
             }
         }
-        viewModelScope.launch { _environments.collect(inboxController::onEnvironmentsChanged) }
+        viewModelScope.launch {
+            _environments.collect { envs ->
+                if (!watchMode) inboxController.onEnvironmentsChanged(envs)
+            }
+        }
         viewModelScope.launch {
             client.state
                 .map { it.environment?.id to it.connection }
@@ -478,6 +523,50 @@ class TrefoilViewModel internal constructor(
         return result
     }
 
+    private var watermarkPersistJob: Job? = null
+    private val watchCacheIo = Dispatchers.IO.limitedParallelism(1)
+    private val watchCacheFile = File(application.filesDir, "watch_home_cache_v1.json")
+
+    internal fun readWatchCacheJson(): String? =
+        runCatching { if (watchCacheFile.exists()) watchCacheFile.readText(Charsets.UTF_8) else null }.getOrNull()
+
+    internal fun writeWatchCacheJson(payload: String) {
+        viewModelScope.launch(watchCacheIo) {
+            runCatching {
+                val tmp = File(watchCacheFile.parentFile, "watch_home_cache_v1.json.tmp")
+                tmp.writeText(payload, Charsets.UTF_8)
+                tmp.renameTo(watchCacheFile)
+            }
+        }
+    }
+
+    private fun purgeWatchCacheForEnvironment(environmentId: String) {
+        viewModelScope.launch(watchCacheIo) {
+            runCatching {
+                if (!watchCacheFile.exists()) return@runCatching
+                val raw = watchCacheFile.readText(Charsets.UTF_8)
+                if (!raw.contains(environmentId)) return@runCatching
+                val root = kotlinx.serialization.json.Json.parseToJsonElement(raw) as? kotlinx.serialization.json.JsonObject
+                    ?: run { watchCacheFile.delete(); return@runCatching }
+                val envs = root["environments"] as? kotlinx.serialization.json.JsonObject
+                if (envs == null || environmentId !in envs) return@runCatching
+                val nextEnvs = kotlinx.serialization.json.JsonObject(envs.filterKeys { it != environmentId })
+                val nextRoot = kotlinx.serialization.json.JsonObject(root + ("environments" to nextEnvs))
+                val tmp = File(watchCacheFile.parentFile, "watch_home_cache_v1.json.tmp")
+                tmp.writeText(nextRoot.toString(), Charsets.UTF_8)
+                tmp.renameTo(watchCacheFile)
+            }
+        }
+    }
+
+    private fun flushThreadReadWatermarksNow() {
+        watermarkPersistJob?.cancel()
+        watermarkPersistJob = null
+        val snapshot = _threadReadWatermarks.value
+        val serialized = snapshot.entries.joinToString("\n") { "${it.key}=${it.value}" }
+        prefs.edit().putString(THREAD_READ_WATERMARKS_KEY, serialized).apply()
+    }
+
     fun markThreadRead(environmentId: String, threadId: String, atMillis: Long) {
         if (environmentId.isBlank() || threadId.isBlank() || atMillis <= 0L) return
         val key = com.tajchert.trefoil.ui.threadReadKey(environmentId, threadId)
@@ -490,8 +579,12 @@ class TrefoilViewModel internal constructor(
             updated.entries.sortedByDescending { it.value }.take(500).associate { it.key to it.value }
         } else updated
         _threadReadWatermarks.value = bounded
-        val serialized = bounded.entries.joinToString("\n") { "${it.key}=${it.value}" }
-        prefs.edit().putString(THREAD_READ_WATERMARKS_KEY, serialized).apply()
+        watermarkPersistJob?.cancel()
+        watermarkPersistJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(1_500L)
+            val serialized = _threadReadWatermarks.value.entries.joinToString("\n") { "${it.key}=${it.value}" }
+            prefs.edit().putString(THREAD_READ_WATERMARKS_KEY, serialized).apply()
+        }
     }
 
     private fun markVisibleThreadReadIfNeeded() {
@@ -500,7 +593,11 @@ class TrefoilViewModel internal constructor(
         val envId = snapshot.environment?.id ?: return
         val threadId = snapshot.selectedThreadId ?: return
         val thread = snapshot.threads.firstOrNull { it.id == threadId } ?: return
-        markThreadRead(envId, threadId, com.tajchert.trefoil.ui.threadReadMarkTimestamp(thread))
+        val serverTs = maxOf(
+            com.tajchert.trefoil.ui.parseThreadTimestampMillis(thread.latestRunCompletedAt),
+            com.tajchert.trefoil.ui.parseThreadTimestampMillis(thread.updatedAt),
+        )
+        if (serverTs > 0L) markThreadRead(envId, threadId, serverTs)
     }
 
     fun dismissInboxOpenError() {
@@ -683,6 +780,12 @@ class TrefoilViewModel internal constructor(
             )
             try {
                 val release = client.checkServerUpdate(spec)
+                if (state.value.environment?.id != envId) {
+                    if (_serverUpdate.value.environmentId == envId) {
+                        _serverUpdate.value = com.tajchert.trefoil.ui.ServerUpdateUiState()
+                    }
+                    return@launch
+                }
                 val hasNew = currentVersion.isNullOrBlank() || release.version != currentVersion
                 _serverUpdate.value = com.tajchert.trefoil.ui.ServerUpdateUiState(
                     environmentId = envId,
@@ -696,11 +799,15 @@ class TrefoilViewModel internal constructor(
                 )
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                _serverUpdate.value = _serverUpdate.value.copy(
-                    environmentId = envId,
-                    checking = false,
-                    notice = e.message ?: l10n("Could not check for updates.", "检查更新失败。"),
-                )
+                if (state.value.environment?.id == envId) {
+                    _serverUpdate.value = _serverUpdate.value.copy(
+                        environmentId = envId,
+                        checking = false,
+                        notice = e.message ?: l10n("Could not check for updates.", "检查更新失败。"),
+                    )
+                } else if (_serverUpdate.value.environmentId == envId) {
+                    _serverUpdate.value = com.tajchert.trefoil.ui.ServerUpdateUiState()
+                }
             }
         }
     }
@@ -721,6 +828,12 @@ class TrefoilViewModel internal constructor(
                 val res = mutationsInFlight.tracked {
                     client.updateServer(release.version, release.databaseMigration)
                 }
+                if (state.value.environment?.id != envId) {
+                    if (_serverUpdate.value.environmentId == envId) {
+                        _serverUpdate.value = com.tajchert.trefoil.ui.ServerUpdateUiState()
+                    }
+                    return@launch
+                }
                 _serverUpdate.value = com.tajchert.trefoil.ui.ServerUpdateUiState(
                     environmentId = envId,
                     updating = false,
@@ -732,23 +845,30 @@ class TrefoilViewModel internal constructor(
                 )
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                _serverUpdate.value = _serverUpdate.value.copy(
-                    environmentId = envId,
-                    updating = false,
-                    notice = e.message ?: l10n("Server update failed.", "更新服务端失败。"),
-                )
+                if (state.value.environment?.id == envId) {
+                    _serverUpdate.value = _serverUpdate.value.copy(
+                        environmentId = envId,
+                        updating = false,
+                        notice = e.message ?: l10n("Server update failed.", "更新服务端失败。"),
+                    )
+                } else if (_serverUpdate.value.environmentId == envId) {
+                    _serverUpdate.value = com.tajchert.trefoil.ui.ServerUpdateUiState()
+                }
             }
         }
     }
 
     fun updateProvider(driver: String, instanceId: String?, targetVersion: String?) {
-        val busyKey = instanceId ?: driver
-        if (busyKey in _providerActionBusy.value) return
+        val busyKey = instanceId?.takeIf { it.isNotBlank() } ?: driver
+        val currentBusy = _providerActionBusy.value
+        if (busyKey in currentBusy || "update_all" in currentBusy) return
+        val startEnvId = state.value.environment?.id
         viewModelScope.launch {
             _settingsNotice.value = null
             _providerActionBusy.update { it + busyKey }
             try {
-                mutationsInFlight.tracked { client.updateProvider(driver, instanceId, targetVersion) }
+                client.updateProvider(driver, instanceId, targetVersion)
+                if (state.value.environment?.id != startEnvId) return@launch
                 val updated = state.value.providers.firstOrNull {
                     if (!instanceId.isNullOrBlank()) it.instanceId == instanceId else it.driver == driver
                 }
@@ -761,7 +881,9 @@ class TrefoilViewModel internal constructor(
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                _settingsNotice.value = e.message ?: l10n("Could not update provider.", "更新供应商失败。")
+                if (state.value.environment?.id == startEnvId) {
+                    _settingsNotice.value = e.message ?: l10n("Could not update provider.", "更新供应商失败。")
+                }
             } finally {
                 _providerActionBusy.update { it - busyKey }
             }
@@ -769,58 +891,71 @@ class TrefoilViewModel internal constructor(
     }
 
     fun updateAllProviders() {
-        val updatable = state.value.providers.filter { it.updateAvailable && it.enabled }
-        if (updatable.isEmpty()) return
+        val currentBusy = _providerActionBusy.value
         val busyKey = "update_all"
-        if (busyKey in _providerActionBusy.value) return
+        if (busyKey in currentBusy) return
+        val updatable = state.value.providers.filter { p ->
+            p.updateAvailable && p.enabled && p.instanceId.ifBlank { p.driver } !in currentBusy
+        }
+        if (updatable.isEmpty()) return
+        val startEnvId = state.value.environment?.id
+        val itemKeys = updatable.map { it.instanceId.ifBlank { it.driver } }
         viewModelScope.launch {
             _settingsNotice.value = null
-            _providerActionBusy.update { it + busyKey }
+            _providerActionBusy.update { it + busyKey + itemKeys }
             var failures = 0
             var lastError: String? = null
             try {
                 for (provider in updatable) {
                     val key = provider.instanceId.ifBlank { provider.driver }
-                    _providerActionBusy.update { it + key }
                     try {
-                        mutationsInFlight.tracked {
-                            client.updateProvider(
-                                provider.driver,
-                                provider.instanceId.takeIf { it.isNotBlank() },
-                                provider.recommendedInstallVersion,
-                            )
-                        }
+                        if (state.value.environment?.id != startEnvId) break
+                        client.updateProvider(
+                            provider.driver,
+                            provider.instanceId.takeIf { it.isNotBlank() },
+                            provider.recommendedInstallVersion,
+                        )
                     } catch (e: CancellationException) { throw e }
                     catch (e: Exception) {
                         failures++
                         lastError = e.message
+                    } finally {
+                        _providerActionBusy.update { it - key }
                     }
-                    finally { _providerActionBusy.update { it - key } }
                 }
-                _settingsNotice.value = if (failures == 0) {
-                    l10n("Updated ${updatable.size} providers.", "已更新 ${updatable.size} 个供应商。")
-                } else {
-                    lastError?.takeIf { failures == 1 }
-                        ?: l10n("Updated with $failures failure(s).", "更新完成，其中 $failures 项失败。")
+                if (state.value.environment?.id == startEnvId) {
+                    _settingsNotice.value = if (failures == 0) {
+                        l10n("Updated ${updatable.size} providers.", "已更新 ${updatable.size} 个供应商。")
+                    } else {
+                        lastError?.takeIf { failures == 1 }
+                            ?: l10n("Updated with $failures failure(s).", "更新完成，其中 $failures 项失败。")
+                    }
                 }
             } finally {
-                _providerActionBusy.update { it - busyKey }
+                _providerActionBusy.update { it - busyKey - itemKeys.toSet() }
             }
         }
     }
 
     fun updateProviderInstance(instanceId: String, displayName: String?, accentColor: String?, enabled: Boolean?) {
+        val cfgKey = "cfg:$instanceId"
+        if (cfgKey in _providerActionBusy.value) return
+        val startEnvId = state.value.environment?.id
         viewModelScope.launch {
             _settingsNotice.value = null
-            _providerActionBusy.update { it + instanceId }
+            _providerActionBusy.update { it + cfgKey }
             try {
                 mutationsInFlight.tracked { client.updateProviderInstance(instanceId, displayName, accentColor, enabled) }
-                _settingsNotice.value = l10n("Provider settings saved.", "供应商配置已保存。")
+                if (state.value.environment?.id == startEnvId) {
+                    _settingsNotice.value = l10n("Provider settings saved.", "供应商配置已保存。")
+                }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                _settingsNotice.value = e.message ?: l10n("Could not update provider.", "保存供应商配置失败。")
+                if (state.value.environment?.id == startEnvId) {
+                    _settingsNotice.value = e.message ?: l10n("Could not update provider.", "保存供应商配置失败。")
+                }
             } finally {
-                _providerActionBusy.update { it - instanceId }
+                _providerActionBusy.update { it - cfgKey }
             }
         }
     }
@@ -1038,11 +1173,16 @@ class TrefoilViewModel internal constructor(
         viewModelScope.launch {
             client.threadSnapshotUpdated.collect { (environmentId, threadId) ->
                 if (_environments.value.none { it.id == environmentId }) return@collect
-                prefs.edit().putString("$LAST_THREAD_PREFIX$environmentId", threadId).apply()
+                val prefKey = "$LAST_THREAD_PREFIX$environmentId"
+                if (prefs.getString(prefKey, null) != threadId) {
+                    prefs.edit().putString(prefKey, threadId).apply()
+                }
                 threadSnapshotSaveJob?.cancel()
                 threadSnapshotSaveJob = viewModelScope.launch(Dispatchers.Default) {
                     delay(THREAD_SNAPSHOT_SAVE_DEBOUNCE_MS)
+                    if (_environments.value.none { it.id == environmentId }) return@launch
                     val bytes = client.exportThreadSnapshot(environmentId, threadId) ?: return@launch
+                    if (_environments.value.none { it.id == environmentId }) return@launch
                     threadSnapshotStore.writeAsync(environmentId, threadId, bytes)
                 }
             }
@@ -1602,12 +1742,14 @@ class TrefoilViewModel internal constructor(
         if (key == null) return
         _composerAttachments.update { it - key }
     }
+    private val attachmentUploadMutex = Mutex()
+
     private suspend fun uploadPendingAttachments(
         environmentId: String,
         threadId: String?,
         items: List<PendingComposerAttachment>,
-    ): List<UploadedAttachment> {
-        if (items.isEmpty()) return emptyList()
+    ): List<UploadedAttachment> = attachmentUploadMutex.withLock {
+        if (items.isEmpty()) return@withLock emptyList()
         val resolver = getApplication<Application>().contentResolver
         val uploaded = mutableListOf<UploadedAttachment>()
         val completedIds = mutableSetOf<String>()
@@ -1659,7 +1801,7 @@ class TrefoilViewModel internal constructor(
                 uploaded += result
                 completedIds += item.localId
             }
-            return uploaded
+            return@withLock uploaded
         } catch (error: Throwable) {
             withContext(NonCancellable) {
                 uploaded.forEach { client.discardAttachment(it.id, environmentId) }
@@ -1678,12 +1820,14 @@ class TrefoilViewModel internal constructor(
             _attachmentError.value = null
             val current = client.state.value
             val environmentId = current.environment?.id
+            val startDraft = draft.value
+            val startThreadId = current.selectedThreadId
             if (environmentId == null) {
                 _notice.value = l10n("Connect before sending attachments.", "请先连接后再发送附件。")
                 return@launch
             }
             val uploaded = try {
-                uploadPendingAttachments(environmentId, threadId = if (draft.value != null) null else current.selectedThreadId, items = attachments)
+                uploadPendingAttachments(environmentId, threadId = if (startDraft != null) null else startThreadId, items = attachments)
             } catch (e: CancellationException) {
                 coroutineContext.ensureActive()
                 _notice.value = l10n("File upload was cancelled.", "文件上传已取消。")
@@ -1692,8 +1836,54 @@ class TrefoilViewModel internal constructor(
                 _notice.value = e.message ?: "Could not upload attachments."
                 return@launch
             }
-            clearComposerAttachments(attachmentKey)
-            drafts.send(text, uploaded)
+            val latest = client.state.value
+            val targetMatches = latest.environment?.id == environmentId && (
+                if (startDraft != null) draft.value?.threadId == startDraft.threadId
+                else draft.value == null && latest.selectedThreadId == startThreadId
+            )
+            if (!targetMatches) {
+                withContext(NonCancellable) { uploaded.forEach { client.discardAttachment(it.id, environmentId) } }
+                _notice.value = l10n("The conversation changed before the message was sent.", "发送前会话已切换，请重试。")
+                return@launch
+            }
+            if (startDraft == null) {
+                try {
+                    composerClient.sendMessage(text, uploaded)
+                    clearComposerAttachments(attachmentKey)
+                } catch (e: CancellationException) {
+                    coroutineContext.ensureActive()
+                    _notice.value = UNCERTAIN_MESSAGE
+                } catch (_: UncertainOutcomeException) {
+                    _notice.value = UNCERTAIN_MESSAGE
+                } catch (e: Exception) {
+                    withContext(NonCancellable) { uploaded.forEach { client.discardAttachment(it.id, environmentId) } }
+                    _notice.value = e.message ?: "Could not send the message."
+                }
+            } else {
+                // Track the draft send outcome before discarding local attachments.
+                val outcomeJob = viewModelScope.launch {
+                    val failedSignal = async { drafts.sendFailed.first(); false }
+                    val clearedSignal = async { drafts.draft.first { it?.threadId != startDraft.threadId }; true }
+                    val succeeded = kotlinx.coroutines.selects.select<Boolean> {
+                        failedSignal.onAwait { it }
+                        clearedSignal.onAwait { it }
+                    }
+                    failedSignal.cancel()
+                    clearedSignal.cancel()
+                    if (succeeded) {
+                        clearComposerAttachments(attachmentKey)
+                    } else {
+                        withContext(NonCancellable) { uploaded.forEach { client.discardAttachment(it.id, environmentId) } }
+                    }
+                }
+                try {
+                    drafts.send(text, uploaded)
+                } catch (e: Exception) {
+                    outcomeJob.cancel()
+                    withContext(NonCancellable) { uploaded.forEach { client.discardAttachment(it.id, environmentId) } }
+                    throw e
+                }
+            }
         }
     }
     /**
@@ -1840,14 +2030,20 @@ class TrefoilViewModel internal constructor(
         } catch (_: Exception) {
             Result.failure(FeedbackRequestRefused("Could not answer the feedback request. Try again."))
         }
-    fun respondWithFeedback(id: String, decision: String, answers: Map<String, List<String>> = emptyMap(), feedback: String? = null) =
+    fun respondWithFeedback(id: String, decision: String, answers: Map<String, List<String>> = emptyMap(), feedback: String? = null) {
+        if (!answerSubmissions.tryStart(id, state.value.selectedThreadId)) return
         mutation("Response failed or its outcome is uncertain. Check the thread before trying again.") {
-            client.respond(id, decision, answers, feedback)
+            var success = false
+            try { client.respond(id, decision, answers, feedback); success = true } finally { answerSubmissions.settled(id, success) }
         }
-    fun dismissUserInput(id: String) =
+    }
+    fun dismissUserInput(id: String) {
+        if (!answerSubmissions.tryStart(id, state.value.selectedThreadId)) return
         mutation("Could not dismiss this question. Check the thread before trying again.") {
-            client.dismissUserInput(id)
+            var success = false
+            try { client.dismissUserInput(id); success = true } finally { answerSubmissions.settled(id, success) }
         }
+    }
     suspend fun respondChildApproval(childThreadId: String, requestId: String, decision: String, feedback: String? = null): Result<Unit> =
         try {
             mutationsInFlight.tracked { client.respondChildApproval(childThreadId, requestId, decision, feedback) }
@@ -1868,9 +2064,14 @@ class TrefoilViewModel internal constructor(
             Result.failure(error)
         }
     fun resolveRollbackTarget(message: ConversationMessage): RollbackTarget? = client.resolveRollbackTargetFor(message)
-    suspend fun rollbackCheckpoint(target: RollbackTarget, restoreFiles: Boolean): Result<Unit> = runCatching {
-        client.rollbackCheckpoint(target, restoreFiles)
-    }
+    suspend fun rollbackCheckpoint(target: RollbackTarget, restoreFiles: Boolean): Result<Unit> =
+        try {
+            Result.success(client.rollbackCheckpoint(target, restoreFiles))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     suspend fun searchProjectEntries(cwd: String, query: String): List<ProjectEntryMatch> =
         client.searchProjectEntries(cwd, query)
     suspend fun searchThreadMessages(threadId: String, query: String): List<ThreadSearchHit> =
@@ -1898,7 +2099,13 @@ class TrefoilViewModel internal constructor(
     fun threadAction(target: ThreadTarget, operation: ThreadAction, value: String?) = mutation("Could not update thread. Check its status before trying again.") { client.threadAction(target, operation, value) }
     fun deleteSideChat(target: ThreadTarget) = mutation("Could not delete the side chat. Check the thread list before trying again.") { client.deleteSideChat(target) }
     fun undoSettlement(undo: SettlementUndo) = mutation("Could not undo settlement. Check the thread status.") { client.undoSettlement(undo) }
-    fun respond(id: String, decision: String, answers: Map<String,List<String>>) = mutation("Response outcome is uncertain. Check the request status before responding again.") { client.respond(id, decision, answers) }
+    fun respond(id: String, decision: String, answers: Map<String,List<String>>) {
+        if (!answerSubmissions.tryStart(id, state.value.selectedThreadId)) return
+        mutation("Response outcome is uncertain. Check the request status before responding again.") {
+            var success = false
+            try { client.respond(id, decision, answers); success = true } finally { answerSubmissions.settled(id, success) }
+        }
+    }
     fun answer(id: String, answers: Map<String, List<String>>, customAnswers: Map<String, String>) {
         if (!answerSubmissions.tryStart(id, state.value.selectedThreadId)) return
         mutation("Response outcome is uncertain. Check the request status before responding again.") {
@@ -2190,8 +2397,17 @@ class TrefoilViewModel internal constructor(
         }
     }
     fun forget(environment: SavedEnvironment) = action("Could not remove saved credentials.") {
-        // Before anything suspends: a cache read still running for this machine is never restored.
+        // Before anything suspends: a cache read or debounced snapshot write for this machine is cancelled immediately.
         shellCacheRead += environment.id
+        threadSnapshotSaveJob?.cancel(); threadSnapshotSaveJob = null
+        threadSnapshotStore.clearAsync(environment.id)
+        purgeWatchCacheForEnvironment(environment.id)
+        val envPrefix = "${environment.id}:"
+        val remainingWatermarks = _threadReadWatermarks.value.filterKeys { !it.startsWith(envPrefix) }
+        if (remainingWatermarks.size != _threadReadWatermarks.value.size) {
+            _threadReadWatermarks.value = remainingWatermarks
+            flushThreadReadWatermarksNow()
+        }
         if (pendingOpen?.environmentId == environment.id) dropPendingOpen()
         composerDraftStore.clearEnvironment(environment.id)
         if (drafts.environmentId == environment.id || state.value.environment?.id == environment.id) clearDraft()
@@ -2225,6 +2441,7 @@ class TrefoilViewModel internal constructor(
     fun setHtmlPreviewTheme(theme: HtmlPreviewTheme?) = client.setHtmlPreviewTheme(theme)
     fun pause() {
         flushComposerDrafts()
+        if (watermarkPersistJob?.isActive == true) flushThreadReadWatermarksNow()
         state.value.environment?.id?.let(shellCacheWriter::flush)
         if (!foreground) return
         screenSessions.pause()

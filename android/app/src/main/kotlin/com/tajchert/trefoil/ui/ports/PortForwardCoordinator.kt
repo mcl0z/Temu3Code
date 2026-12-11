@@ -116,7 +116,7 @@ class PortForwardCoordinator(
     }
 
     private fun ClientState.failed(mark: ExternalForward) =
-        portForwards.any { it.remotePort == mark.remotePort && it.instance == mark.instance && it.status == PortForwardStatus.Failed }
+        portForwards.any { it.environmentId == mark.environmentId && it.remotePort == mark.remotePort && it.instance == mark.instance && it.status == PortForwardStatus.Failed }
 
     private fun pruneExternal(state: ClientState) {
         // A state change can be the first thing the app runs after deep sleep: a passed deadline ends its hold first.

@@ -9,6 +9,7 @@ import com.tajchert.trefoil.core.model.InboxMachineSnapshot
 import com.tajchert.trefoil.core.model.InboxMachineStatus
 import com.tajchert.trefoil.core.model.InboxMachineSyncState
 import com.tajchert.trefoil.core.model.ThreadSummary
+import com.tajchert.trefoil.core.model.isProviderNativeSubagentThread
 import com.tajchert.trefoil.core.model.movedThreadCopyIds
 import java.time.Instant
 import java.util.Locale
@@ -156,9 +157,15 @@ private fun entryOutranks(candidate: InboxEntry, existing: InboxEntry): Boolean 
     return candidate.timestampMillis >= existing.timestampMillis
 }
 
+private val LIVE_SUBAGENT_STATUSES = setOf("preparing", "starting", "running", "waiting")
+private val ACTIVE_RUN_STATUSES_INBOX = setOf("preparing", "queued", "starting", "running", "waiting")
+private val WORKING_THREAD_STATUSES = setOf("preparing", "queued", "starting", "running", "waiting", "working", "streaming")
+private val WAITING_INPUT_STATUSES = setOf("waiting_for_input", "awaiting_input")
+private val FAILED_THREAD_STATUSES = setOf("failed", "error")
+
 /**
- * Mirrors `ThreadListUi.threadListRows`: removes deleted threads, subagents, side chats,
- * and handoff moved copies, while bubbling child pending approval/input requests up to parent threads.
+ * Mirrors `ThreadListUi.threadListRows`: removes deleted threads, subagents, side chats, workflow steps,
+ * and handoff moved copies, while bubbling child pending approval/input/background-user-action requests up to parent threads.
  */
 private fun normalizeTopLevelThreads(threads: List<ThreadSummary>, environmentId: String): List<ThreadSummary> {
     val active = threads.filter { !it.archived && it.archivedAt == null && it.deletedAt == null }
@@ -169,22 +176,31 @@ private fun normalizeTopLevelThreads(threads: List<ThreadSummary>, environmentId
     }
 
     active.forEach { child ->
-        val kind = child.pendingRequestKind?.takeIf { it != "auth_refresh" } ?: return@forEach
         val parentId = child.parentThreadId ?: return@forEach
-        val request = if (kind == "user_input") "user_input" else "approval"
+        val ownRequest = child.pendingRequestKind?.takeIf { it != "auth_refresh" }?.let {
+            if (it == "user_input") "user_input" else "approval"
+        }
         if (child.sideChat) {
-            flag(parentId, request)
+            val request = ownRequest ?: if (child.backgroundWorkNeedsUserAction) "user_input" else null
+            if (request != null) flag(parentId, request)
             return@forEach
         }
-        if (child.relationshipToParent != "subagent" || child.creationSource == "provider" || request == "user_input") {
+        if (child.relationshipToParent != "subagent" || child.isProviderNativeSubagentThread()) {
             return@forEach
         }
         val live = if (child.activityRunStatusPresent) {
             child.activityRunStatus != null
         } else {
-            child.status in setOf("preparing", "starting", "running", "waiting")
+            child.status in LIVE_SUBAGENT_STATUSES
         }
-        if (!live) return@forEach
+        val liveRequest = if (live) ownRequest else null
+        val request = liveRequest ?: if (child.backgroundWorkNeedsUserAction) "user_input" else null
+        val rollsUp = when (request) {
+            "approval" -> true
+            "user_input" -> child.pendingRequestUserOnly || child.backgroundWorkNeedsUserAction
+            else -> false
+        }
+        if (request == null || !rollsUp) return@forEach
         var parent: String? = parentId
         val seen = mutableSetOf(child.id)
         while (parent != null && seen.add(parent)) {
@@ -198,7 +214,7 @@ private fun normalizeTopLevelThreads(threads: List<ThreadSummary>, environmentId
     return threads
         .asSequence()
         .filter { it.deletedAt == null && !it.archived && it.archivedAt == null }
-        .filter { it.relationshipToParent != "subagent" && !it.sideChat && it.id !in movedCopies }
+        .filter { it.relationshipToParent != "subagent" && !it.sideChat && !it.workflowStep && it.id !in movedCopies }
         .distinctBy { it.id }
         .map { row ->
             val childReq = childRequests[row.id] ?: row.pendingChildRequestKind
@@ -226,6 +242,7 @@ private fun classifyThreadForInbox(
         }
         val ts = firstPositiveTimestamp(
             thread.pendingRequestCreatedAt,
+            thread.backgroundWorkUserActionAt,
             thread.updatedAt,
             thread.latestRunCompletedAt,
             thread.latestRunRequestedAt,
@@ -310,38 +327,57 @@ private fun classifyThreadForInbox(
 private enum class NeedsYouKind { Approval, Input, Plan, Other }
 
 private fun resolveNeedsYouKind(thread: ThreadSummary): NeedsYouKind? {
-    val requests = listOfNotNull(
-        thread.pendingRequestKind?.takeIf { it != "auth_refresh" },
-        thread.pendingChildRequestKind,
-    ).map { it.lowercase(Locale.ROOT) }
+    val own = thread.pendingRequestKind?.takeIf { it != "auth_refresh" }?.lowercase(Locale.ROOT)
+    val child = thread.pendingChildRequestKind?.takeIf { it != "auth_refresh" }?.lowercase(Locale.ROOT)
     val status = (if (thread.completionHeldBackgroundWork && thread.status != "failed") "idle" else thread.activityRunStatus ?: thread.status)
         .lowercase(Locale.ROOT)
     val terminalRun = thread.latestRunId != null &&
-        thread.status !in setOf("preparing", "queued", "starting", "running", "waiting") &&
+        thread.status !in ACTIVE_RUN_STATUSES_INBOX &&
         thread.activeRunId != thread.latestRunId
 
     return when {
-        requests.any { it.contains("approval") } || status.contains("approval") -> NeedsYouKind.Approval
-        requests.any { it.contains("input") } || status in setOf("waiting_for_input", "awaiting_input") -> NeedsYouKind.Input
-        requests.isNotEmpty() -> NeedsYouKind.Other
+        own != null && (own == "user_input" || own.contains("input")) -> NeedsYouKind.Input
+        own != null && own.contains("approval") -> NeedsYouKind.Approval
+        own != null -> NeedsYouKind.Other
+        thread.backgroundWorkNeedsUserAction -> NeedsYouKind.Input
+        child != null && (child == "user_input" || child.contains("input")) -> NeedsYouKind.Input
+        child != null && child.contains("approval") -> NeedsYouKind.Approval
+        child != null -> NeedsYouKind.Other
+        status.contains("approval") -> NeedsYouKind.Approval
+        status in WAITING_INPUT_STATUSES -> NeedsYouKind.Input
         thread.interactionMode == "plan" && thread.hasActionableProposedPlan && terminalRun -> NeedsYouKind.Plan
         else -> null
     }
 }
 
 private fun isThreadWorking(thread: ThreadSummary): Boolean {
-    if (thread.pendingRequestKind != null && thread.pendingRequestKind != "auth_refresh" || thread.pendingChildRequestKind != null) {
+    if (thread.pendingRequestKind != null && thread.pendingRequestKind != "auth_refresh" ||
+        thread.backgroundWorkNeedsUserAction ||
+        thread.pendingChildRequestKind != null
+    ) {
         return false
     }
     val status = (if (thread.completionHeldBackgroundWork && thread.status != "failed") "idle" else thread.activityRunStatus ?: thread.status)
         .lowercase(Locale.ROOT)
-    val active = status in setOf("preparing", "queued", "starting", "running", "waiting", "working", "streaming")
+    val active = status in WORKING_THREAD_STATUSES
     val idle = status == "idle" && (thread.latestRunId != null || thread.activeProviderThreadId != null || thread.completionHeldBackgroundWork)
     if (!active && !idle) return false
     val terminalRun = thread.latestRunId != null &&
-        thread.status !in setOf("preparing", "queued", "starting", "running", "waiting") &&
+        thread.status !in ACTIVE_RUN_STATUSES_INBOX &&
         thread.activeRunId != thread.latestRunId
     return !(thread.interactionMode == "plan" && thread.hasActionableProposedPlan && terminalRun)
+}
+
+private fun newestPendingUserInputAt(thread: ThreadSummary): Long? {
+    var newest: Long? = null
+    if (thread.pendingRequestKind == "user_input") {
+        newest = parseIsoMillis(thread.pendingRequestCreatedAt) ?: return null
+    }
+    if (thread.backgroundWorkNeedsUserAction && thread.backgroundWorkUserActionAt != null) {
+        val marked = parseIsoMillis(thread.backgroundWorkUserActionAt) ?: return null
+        if (newest == null || marked > newest) newest = marked
+    }
+    return newest
 }
 
 private fun isThreadSnoozed(thread: ThreadSummary, nowMillis: Long): Boolean {
@@ -349,14 +385,14 @@ private fun isThreadSnoozed(thread: ThreadSummary, nowMillis: Long): Boolean {
     if (until <= nowMillis) return false
     val request = thread.pendingRequestKind
     if (request != null && request != "user_input") return false
-    if (request == "user_input") {
-        val question = parseIsoMillis(thread.pendingRequestCreatedAt)
+    if (request == "user_input" || thread.backgroundWorkNeedsUserAction) {
+        val question = newestPendingUserInputAt(thread)
         val snoozedAt = parseIsoMillis(thread.snoozedAt)
         if (question == null || snoozedAt == null || question > snoozedAt) return false
     }
     if (thread.pendingChildRequestKind != null || thread.pendingGuestMessageCount > 0) return false
     val runtimeStatus = if (thread.completionHeldBackgroundWork && thread.status != "failed") "idle" else thread.activityRunStatus ?: thread.status
-    if (runtimeStatus in setOf("failed", "error")) {
+    if (runtimeStatus in FAILED_THREAD_STATUSES) {
         val failed = if (thread.latestRunId != null && thread.status == "failed") parseIsoMillis(thread.latestRunCompletedAt) else parseIsoMillis(thread.updatedAt)
         val snoozedAt = parseIsoMillis(thread.snoozedAt)
         if (snoozedAt == null || (failed != null && failed > snoozedAt)) return false

@@ -73,8 +73,22 @@ class UsageWidgetSync(private val context: Context, private val scope: Coroutine
             context.packageManager.hasSystemFeature(PackageManager.FEATURE_APP_WIDGETS)
         if (widgetsSupported) {
             scope.launch {
-                combine(client.state.map { Triple(it.environment?.takeIf { _ -> it.connection == ConnectionStatus.Connected },
-                    widgetProviders(it.providers), it.canReadUsage) }.distinctUntilChanged(), environments) { projection, saved ->
+                val widgetInputs = client.state
+                    .distinctUntilChanged { old, new ->
+                        old.environment?.id == new.environment?.id &&
+                            old.connection == new.connection &&
+                            old.providers === new.providers &&
+                            old.canReadUsage == new.canReadUsage
+                    }
+                    .map {
+                        Triple(
+                            it.environment?.takeIf { _ -> it.connection == ConnectionStatus.Connected },
+                            widgetProviders(it.providers),
+                            it.canReadUsage,
+                        )
+                    }
+                    .distinctUntilChanged()
+                combine(widgetInputs, environments) { projection, saved ->
                     projection.first?.let { environment -> Triple(saved.firstOrNull { it.id == environment.id } ?: environment.forStorage(),
                         projection.second, projection.third) }
                 }.distinctUntilChanged().collect { projection ->

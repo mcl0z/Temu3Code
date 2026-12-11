@@ -31,6 +31,53 @@ internal enum class WorkIcon { Read, Edit, Command, CodeSearch, WebSearch, Brows
 /** Header for a multi-entry tool group ("Ran 1 command and read 2 files"). [hasFailure] is for accessibility only. */
 internal data class WorkGroupSummary(val label: String, val icon: WorkIcon, val hasFailure: Boolean)
 
+private const val DISPLAY_FAILURE_CACHE_CAPACITY = 128
+
+private data class DisplayFailureCacheKey(
+    val id: String,
+    val kind: String,
+    val status: String,
+    val title: String,
+    val exitCode: Int?,
+    val outputIndicatesFailure: Boolean?,
+    val failure: String?,
+    val inputHash: Int,
+    val outputLength: Int,
+    val outputHash: Int,
+)
+
+private object DisplayFailureCache {
+    private val lock = Any()
+    private val map = object : LinkedHashMap<DisplayFailureCacheKey, Boolean>(DISPLAY_FAILURE_CACHE_CAPACITY, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<DisplayFailureCacheKey, Boolean>?): Boolean =
+            size > DISPLAY_FAILURE_CACHE_CAPACITY
+    }
+
+    fun getOrCompute(activity: ToolActivity, compute: () -> Boolean): Boolean {
+        val out = activity.output
+        val key = DisplayFailureCacheKey(
+            id = activity.id,
+            kind = activity.kind,
+            status = activity.status,
+            title = activity.title,
+            exitCode = activity.exitCode,
+            outputIndicatesFailure = activity.outputIndicatesFailure,
+            failure = activity.failure,
+            inputHash = activity.input?.hashCode() ?: 0,
+            outputLength = out?.length ?: -1,
+            outputHash = out?.hashCode() ?: 0,
+        )
+        synchronized(lock) {
+            map[key]?.let { return it }
+        }
+        val computed = compute()
+        synchronized(lock) {
+            map[key] = computed
+        }
+        return computed
+    }
+}
+
 /**
  * T3 `workEntryDisplayIndicatesToolFailure`: error items, failed/declined status, failure text, a failed T3 tool result,
  * then for commands the exit code (which outranks output text), outputIndicatesFailure and the output text heuristic.
@@ -40,13 +87,19 @@ internal val ToolActivity.displayFailure: Boolean get() {
     if (kind == "error" || status in failedStatuses) return true
     if (kind == "reasoning" || kind in nonToolKinds) return false
     if (!failure.isNullOrBlank()) return true
-    if (t3Tool != null && t3ResultIndicatesFailure(output)) return true
-    if (kind == "command_execution") {
-        exitCode?.let { return it != 0 }
-        if (outputIndicatesFailure == true) return true
-        return output?.let { toolOutputIndicatesFailure(it.take(maxScannedOutput)) } == true
+    if (output.isNullOrEmpty()) {
+        if (kind == "command_execution" && exitCode != null) return exitCode != 0
+        return outputIndicatesFailure == true
     }
-    return outputIndicatesFailure == true || output?.let { toolOutputIndicatesFailure(it.take(maxScannedOutput)) } == true
+    return DisplayFailureCache.getOrCompute(this) {
+        if (t3Tool != null && t3ResultIndicatesFailure(output)) return@getOrCompute true
+        if (kind == "command_execution") {
+            exitCode?.let { return@getOrCompute it != 0 }
+            if (outputIndicatesFailure == true) return@getOrCompute true
+            return@getOrCompute output?.let { toolOutputIndicatesFailure(it.take(maxScannedOutput)) } == true
+        }
+        outputIndicatesFailure == true || output?.let { toolOutputIndicatesFailure(it.take(maxScannedOutput)) } == true
+    }
 }
 
 /** Provider error items (kind `error`) and other severe failures render prominently (destructive colour); everything else stays subtle. */

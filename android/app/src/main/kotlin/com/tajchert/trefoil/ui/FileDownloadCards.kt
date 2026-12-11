@@ -27,6 +27,9 @@ import com.tajchert.trefoil.downloads.*
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.handPointer
+import com.tajchert.trefoil.ui.platform.platformScreenWidthDp
+import com.tajchert.trefoil.ui.watch.LocalWatchConversationChrome
+import com.tajchert.trefoil.ui.watch.LocalWatchEnv
 import java.util.Locale
 
 /** UI-origin identity accompanies every remote action; local completed-file actions work offline. */
@@ -43,7 +46,7 @@ data class FileDownloadUi(
     val imageLoader: InlineImageLoader? = null,
     val htmlLoader: HtmlRenderLoader? = null,
 )
-internal val LocalFileDownloadUi = staticCompositionLocalOf { FileDownloadUi() }
+internal val LocalFileDownloadUi = compositionLocalOf { FileDownloadUi() }
 
 private const val COMPACT_GROUP_PREVIEW_LIMIT = 6
 private const val COMPACT_HEADER_PREVIEW_NAMES = 2
@@ -68,10 +71,10 @@ internal fun partitionMessageFiles(files: List<RemoteFileReference>): FileCardPa
     }
     val priority = downloadFiles.filter { it.isPriorityDeliverable() }
     val regular = downloadFiles.filterNot { it.isPriorityDeliverable() }
-    return when {
-        priority.size <= 2 && regular.size >= 2 -> FileCardPartition(inlineFiles, priority, regular)
-        priority.size <= 2 -> FileCardPartition(inlineFiles, downloadFiles, emptyList())
-        else -> FileCardPartition(inlineFiles, emptyList(), downloadFiles)
+    return if (regular.size >= 2) {
+        FileCardPartition(inlineFiles, priority, regular)
+    } else {
+        FileCardPartition(inlineFiles, downloadFiles, emptyList())
     }
 }
 
@@ -104,18 +107,34 @@ internal fun FileDownloadUi.unsavedFiles(files: List<RemoteFileReference>): List
 }
 
 @Composable
-internal fun MessageFileCards(message: ConversationMessage, modifier: Modifier = Modifier, excludePaths: Set<String> = emptySet()) {
+internal fun MessageFileCards(
+    message: ConversationMessage,
+    modifier: Modifier = Modifier,
+    excludePaths: Set<String> = emptySet(),
+    excludePathsResolved: Boolean = false,
+) {
     // Images the markdown already draws in place (only with a loader, see MdImage) are not repeated in the trailing list.
     val drawsInline = LocalFileDownloadUi.current.imageLoader != null
-    val files = remember(message, drawsInline, excludePaths) {
+    val files = remember(message, drawsInline, excludePaths, excludePathsResolved) {
         if (message.streaming) emptyList()
         else if (!drawsInline || message.role != "assistant") message.remoteFiles()
         else {
-            // The same parse the screen draws from, so a dropped card is always an image shown above.
-            val inlineIds = inlineImageReferences(message.text).map { it.identity }.toSet()
-            message.remoteFiles().filterNot { ref ->
-                ref.identity in inlineIds ||
-                    (ref.attachmentId == null && ref.toolOutputItemId == null && ref.path != null && ref.path in excludePaths && ref.isInlineImage())
+            val normalizedExcluded = if (excludePathsResolved) {
+                excludePaths
+            } else {
+                buildSet {
+                    excludePaths.forEach { add(markdownImageHostPath(it) ?: it) }
+                    addAll(inlineMarkdownImagePaths(message.text))
+                }
+            }
+            if (normalizedExcluded.isEmpty()) {
+                message.remoteFiles()
+            } else {
+                message.remoteFiles().filterNot { ref ->
+                    if (!ref.isInlineImage()) return@filterNot false
+                    val normalizedPath = ref.path?.let { markdownImageHostPath(it) ?: it }
+                    normalizedPath != null && normalizedPath in normalizedExcluded
+                }
             }
         }
     }
@@ -211,16 +230,26 @@ internal fun ArtifactTray(files: List<RemoteFileReference>, partition: FileCardP
                 }
             }
             HorizontalDivider(color = c.line)
+            val singleColumn = LocalWatchEnv.current.isWatchHardware ||
+                LocalWatchConversationChrome.current != null ||
+                platformScreenWidthDp() < 220
             Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 layout.heroes.forEach { reference -> key(reference.identity) { DownloadFileCard(reference) } }
-                layout.tiles.chunked(2).forEach { row ->
-                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        row.forEach { reference -> key(reference.identity) { FileTile(reference, Modifier.weight(1f).fillMaxHeight()) } }
+                if (singleColumn) {
+                    layout.tiles.forEach { reference -> key(reference.identity) { FileTile(reference, Modifier.fillMaxWidth()) } }
+                    layout.images.forEach { reference -> key(reference.identity) { InlineOrCard(reference, Modifier.fillMaxWidth()) } }
+                } else {
+                    layout.tiles.chunked(2).forEach { row ->
+                        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            row.forEach { reference -> key(reference.identity) { FileTile(reference, Modifier.weight(1f).fillMaxHeight()) } }
+                            if (row.size == 1) Spacer(Modifier.weight(1f))
+                        }
                     }
-                }
-                layout.images.chunked(2).forEach { row ->
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        row.forEach { reference -> key(reference.identity) { Box(Modifier.weight(1f)) { InlineOrCard(reference) } } }
+                    layout.images.chunked(2).forEach { row ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            row.forEach { reference -> key(reference.identity) { Box(Modifier.weight(1f)) { InlineOrCard(reference) } } }
+                            if (row.size == 1) Spacer(Modifier.weight(1f))
+                        }
                     }
                 }
                 if (layout.grouped.isNotEmpty()) CompactFileGroupCard(layout.grouped)
@@ -548,6 +577,7 @@ private fun HeroTag(text: String, color: androidx.compose.ui.graphics.Color, bac
  * The hero card for a priority deliverable (APK, attachment, tool output) or any lone file: type tile, name, tags, then one clear
  * next step: download, watch progress (with speed and time left) and cancel, install/open, or retry.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun DownloadFileCard(reference: RemoteFileReference, modifier: Modifier = Modifier) {
     val ui = LocalFileDownloadUi.current
@@ -586,7 +616,11 @@ internal fun DownloadFileCard(reference: RemoteFileReference, modifier: Modifier
                         maxLines = 1,
                         overflow = TextOverflow.MiddleEllipsis,
                     )
-                    Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    FlowRow(
+                        Modifier.padding(top = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
                         if (apk) HeroTag(tr("Android package", "Android 安装包"), c.muted, c.text.copy(alpha = .06f))
                         val size = completed?.sizeBytes ?: reference.sizeBytes
                         if (size != null && !downloading) HeroTag(fileByteLabel(size), c.muted, c.text.copy(alpha = .06f))

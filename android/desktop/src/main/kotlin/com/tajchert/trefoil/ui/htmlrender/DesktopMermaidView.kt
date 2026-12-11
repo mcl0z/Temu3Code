@@ -92,8 +92,8 @@ internal fun platformOpenMermaidExternal(
 }.getOrDefault(false)
 
 /**
- * Desktop diagram surface: lazily writes the offline HTML file and launches it in the system browser
- * when the user switches to Diagram mode, while showing a themed status card inline.
+ * Desktop diagram surface: shows a themed inline preview card and opens the offline Mermaid HTML
+ * in the system browser only when the user explicitly clicks "Open in Browser".
  */
 @Composable
 internal fun MermaidPlatformSurface(
@@ -107,11 +107,10 @@ internal fun MermaidPlatformSurface(
 ) {
     val c = Tf.colors
     val heightCallback by rememberUpdatedState(onContentHeight)
-    var opened by remember(source, dark) { mutableStateOf<Boolean?>(null) }
+    var opened by remember(source) { mutableStateOf<Boolean?>(null) }
 
-    LaunchedEffect(source, dark) {
-        heightCallback(180f)
-        opened = platformOpenMermaidExternal(source, dark, colors)
+    LaunchedEffect(source, fullScreen) {
+        heightCallback(if (fullScreen) 240f else 180f)
     }
 
     Box(
@@ -136,7 +135,7 @@ internal fun MermaidPlatformSurface(
                     text = when (opened) {
                         true -> tr("Mermaid diagram opened in your system browser", "已在系统浏览器中打开 Mermaid 图表")
                         false -> tr("Could not open the system browser for this diagram", "无法调用系统浏览器打开该 Mermaid 图表")
-                        null -> tr("Preparing offline Mermaid diagram…", "正在生成离线 Mermaid 图表…")
+                        null -> tr("Mermaid diagram ready · Open in browser to view", "Mermaid 图表已就绪 · 点击在浏览器中查看")
                     },
                     style = TrefoilType.rowTitle,
                     color = if (opened == false) c.red else c.text,

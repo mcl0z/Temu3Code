@@ -1,7 +1,7 @@
 package com.tajchert.trefoil.ui.inbox
 
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.compositionLocalOf
 import com.tajchert.trefoil.core.model.InboxAggregationResult
 
 /**
@@ -22,4 +22,4 @@ data class InboxUi(
     val onDismissOpenError: () -> Unit = {},
 )
 
-val LocalInboxUi = staticCompositionLocalOf { InboxUi() }
+val LocalInboxUi = compositionLocalOf { InboxUi() }

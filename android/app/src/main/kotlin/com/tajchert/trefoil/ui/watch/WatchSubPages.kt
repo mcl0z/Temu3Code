@@ -46,6 +46,7 @@ import kotlin.math.roundToInt
 internal fun WatchThreadInfoScreen(
     state: ClientState,
     threadId: String,
+    draft: ThreadDraft? = null,
     onBack: () -> Unit,
     onOpenModelPicker: () -> Unit,
     onOpenRuntimeModePicker: () -> Unit,
@@ -56,21 +57,23 @@ internal fun WatchThreadInfoScreen(
     val c = Tf.colors
     val listState = rememberLazyListState()
     val thread = remember(state.threads, threadId) { state.threads.firstOrNull { it.id == threadId } }
-    val project = remember(state.projects, thread?.projectId) {
-        thread?.projectId?.let { pid -> state.projects.firstOrNull { it.id == pid } }
+    val effectiveProjectId = draft?.projectId ?: thread?.projectId
+    val project = remember(state.projects, effectiveProjectId) {
+        effectiveProjectId?.let { pid -> state.projects.firstOrNull { it.id == pid } }
     }
-    val selectedModel = state.selectedModel
+    val selectedModel = draft?.model ?: state.selectedModel
+    val selectedModelOptions = draft?.modelOptions ?: state.selectedModelOptions
     val modelLabel = selectedModel?.let { it.shortName ?: it.label } ?: tr("Default", "默认")
     val modelDriver = remember(selectedModel, state.providers) { resolveDriverForModel(selectedModel, state.providers) }
     val reasoningSpec = selectedModel?.reasoning
-    val currentReasoningLabel = remember(reasoningSpec, state.selectedModelOptions) {
+    val currentReasoningLabel = remember(reasoningSpec, selectedModelOptions) {
         if (reasoningSpec == null) null
         else {
-            val raw = (state.selectedModelOptions[reasoningSpec.id] as? String) ?: reasoningSpec.currentValue
+            val raw = (selectedModelOptions[reasoningSpec.id] as? String) ?: reasoningSpec.currentValue
             reasoningSpec.selectableChoices.firstOrNull { it.id == raw }?.label ?: raw
         }
     }
-    val currentRuntimeMode = state.selectedRuntimeMode ?: state.defaultRuntimeMode ?: RuntimeMode.ApprovalRequired
+    val currentRuntimeMode = draft?.runtimeMode ?: state.selectedRuntimeMode ?: state.defaultRuntimeMode ?: RuntimeMode.ApprovalRequired
     val runtimeLabel = watchRuntimeModeLabel(currentRuntimeMode)
     val envId = state.environment?.id
     val threadBrowsers = remember(state.screens, threadId) { state.screens.browsersFor(threadId) }
@@ -92,7 +95,8 @@ internal fun WatchThreadInfoScreen(
                 ) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Text(
-                            text = thread?.title?.ifBlank { tr("Untitled thread", "未命名对话") } ?: tr("Conversation", "对话"),
+                            text = thread?.title?.ifBlank { tr("Untitled thread", "未命名对话") }
+                                ?: if (draft != null) tr("New thread", "新建对话") else tr("Conversation", "对话"),
                             style = TrefoilType.rowTitle.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
                             color = c.text,
                             maxLines = 3,
@@ -240,15 +244,17 @@ internal fun WatchThreadInfoScreen(
 @Composable
 internal fun WatchRuntimeModePickerScreen(
     state: ClientState,
+    draft: ThreadDraft? = null,
     onBack: () -> Unit,
     onSelectMode: (RuntimeMode) -> Unit,
 ) {
     val c = Tf.colors
-    val env = LocalWatchEnv.current
     val listState = rememberLazyListState()
-    val supported = remember(state.selectedModel) {
-        state.selectedModel?.supportedRuntimeModes?.takeIf { it.isNotEmpty() } ?: RuntimeMode.entries
+    val activeModel = draft?.model ?: state.selectedModel
+    val supported = remember(activeModel) {
+        activeModel?.supportedRuntimeModes?.takeIf { it.isNotEmpty() } ?: RuntimeMode.entries
     }
+    val currentMode = draft?.runtimeMode ?: state.selectedRuntimeMode ?: state.defaultRuntimeMode ?: RuntimeMode.ApprovalRequired
 
     WatchPageScaffold(
         title = tr("Runtime mode", "运行模式"),
@@ -257,7 +263,7 @@ internal fun WatchRuntimeModePickerScreen(
         itemSpacing = 7.dp,
     ) {
             items(supported, key = { it.wire }) { mode ->
-                val selected = (state.selectedRuntimeMode ?: state.defaultRuntimeMode ?: RuntimeMode.ApprovalRequired) == mode
+                val selected = currentMode == mode
                 WatchActionPill(
                     label = watchRuntimeModeLabel(mode),
                     subtitle = watchRuntimeModeDesc(mode),
@@ -289,6 +295,7 @@ internal fun WatchMachinesScreen(
     onSetThemeMode: (AppThemeMode) -> Unit = {},
     rawAppearance: ClientAppearanceSettings = LocalClientAppearance.current,
     onUpdateAppearance: (ClientAppearanceSettings) -> Unit = {},
+    connectionAttempt: ConnectionAttempt = ConnectionAttempt(),
 ) {
     val c = Tf.colors
     val env = LocalWatchEnv.current
@@ -313,6 +320,52 @@ internal fun WatchMachinesScreen(
     var pairUrl by rememberSaveable { mutableStateOf("") }
     var pairName by rememberSaveable { mutableStateOf("") }
     var allowHttp by rememberSaveable { mutableStateOf(false) }
+    var pairSubmittedAttemptId by remember { mutableStateOf<Long?>(null) }
+    var seenPairProgress by remember { mutableStateOf(false) }
+    val latestOnBack by rememberUpdatedState(onBack)
+
+    val pairAttempt = connectionAttempt.takeIf { it.kind == ConnectionKind.Pairing }
+    val pairingInProgress = pairSubmittedAttemptId != null &&
+        (state.busy || pairAttempt?.phase == ConnectionPhase.Testing || !seenPairProgress)
+    val pairStageText = pairAttempt?.message?.takeIf { pairAttempt.phase == ConnectionPhase.Testing && it.isNotBlank() }
+    val pairErrorText = pairAttempt?.message?.takeIf { pairAttempt.phase == ConnectionPhase.Failed && it.isNotBlank() }
+
+    LaunchedEffect(
+        pairSubmittedAttemptId,
+        state.connection,
+        state.busy,
+        connectionAttempt.id,
+        connectionAttempt.kind,
+        connectionAttempt.phase,
+    ) {
+        val baselineId = pairSubmittedAttemptId ?: return@LaunchedEffect
+        val isFresh = connectionAttempt.id != baselineId && connectionAttempt.kind == ConnectionKind.Pairing
+        if (isFresh || state.busy || (connectionAttempt.kind == ConnectionKind.Pairing && connectionAttempt.phase == ConnectionPhase.Testing)) {
+            seenPairProgress = true
+        }
+        if (seenPairProgress &&
+            connectionAttempt.kind == ConnectionKind.Pairing &&
+            connectionAttempt.phase == ConnectionPhase.Failed &&
+            !state.busy
+        ) {
+            pairSubmittedAttemptId = null
+            seenPairProgress = false
+            return@LaunchedEffect
+        }
+        if (seenPairProgress &&
+            state.connection == ConnectionStatus.Connected &&
+            !state.busy &&
+            connectionAttempt.kind == ConnectionKind.Pairing &&
+            connectionAttempt.phase != ConnectionPhase.Testing &&
+            connectionAttempt.phase != ConnectionPhase.Failed
+        ) {
+            pairSubmittedAttemptId = null
+            seenPairProgress = false
+            pairUrl = ""
+            pairName = ""
+            latestOnBack()
+        }
+    }
 
     val limitPct = remember(state.providers) { watchOverallTightestPercent(state.providers) }
     val hostRes = machineExtras.hostResources
@@ -404,14 +457,16 @@ internal fun WatchMachinesScreen(
                     val updatableProviders = state.providers.filter {
                         it.enabled && (it.updateAvailable ||
                             it.updateStatus.equals("queued", ignoreCase = true) ||
-                            it.updateStatus.equals("running", ignoreCase = true))
+                            it.updateStatus.equals("running", ignoreCase = true) ||
+                            it.updateStatus.equals("updating", ignoreCase = true))
                     }
                     if (updatableProviders.isNotEmpty()) {
                         items(updatableProviders, key = { "watch-prov-upd:${it.instanceId}:${it.driver}" }) { provider ->
                             val isUpd = provider.instanceId in busyKeys ||
                                 provider.driver in busyKeys ||
                                 provider.updateStatus.equals("queued", ignoreCase = true) ||
-                                provider.updateStatus.equals("running", ignoreCase = true)
+                                provider.updateStatus.equals("running", ignoreCase = true) ||
+                                provider.updateStatus.equals("updating", ignoreCase = true)
                             val verLine = buildList {
                                 provider.version?.takeIf { it.isNotBlank() }?.let(::add)
                                 provider.latestVersion?.takeIf { it.isNotBlank() }?.let { add(tr("Latest $it", "最新 $it")) }
@@ -518,15 +573,32 @@ internal fun WatchMachinesScreen(
                                 Text(tr("Allow LAN HTTP", "允许局域网 HTTP"), style = TrefoilType.meta, color = c.muted)
                                 Switch(checked = allowHttp, onCheckedChange = { allowHttp = it })
                             }
+                            if (pairingInProgress || pairAttempt?.phase == ConnectionPhase.Testing) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp), color = c.accent, trackColor = c.s2)
+                                    Text(
+                                        text = pairStageText ?: tr("Pairing and verifying connection…", "正在配对并验证连接…"),
+                                        style = TrefoilType.meta.copy(fontSize = 10.5.sp),
+                                        color = c.muted,
+                                    )
+                                }
+                            } else if (!pairErrorText.isNullOrBlank()) {
+                                Text(
+                                    text = pairErrorText,
+                                    style = TrefoilType.meta.copy(fontSize = 10.5.sp),
+                                    color = c.red,
+                                )
+                            }
                             WatchActionPill(
-                                label = tr("Connect", "开始配对"),
+                                label = if (pairingInProgress || pairAttempt?.phase == ConnectionPhase.Testing) tr("Pairing…", "正在配对…") else tr("Connect", "开始配对"),
                                 icon = TfIcons.Check,
                                 containerColor = c.accent,
                                 contentColor = c.onAccent,
-                                enabled = pairUrl.isNotBlank() && !state.busy,
+                                enabled = pairUrl.isNotBlank() && !state.busy && !pairingInProgress,
                                 onClick = {
+                                    pairSubmittedAttemptId = connectionAttempt.id
+                                    seenPairProgress = false
                                     onPair(pairUrl.trim(), pairName.trim(), allowHttp)
-                                    onBack()
                                 },
                             )
                         }
@@ -589,7 +661,7 @@ internal fun WatchMachinesScreen(
             AppColorPalette.entries.forEach { palette ->
                 item(key = "watch-palette-${palette.wire}") {
                     val selected = rawAppearance.colorPalette == palette
-                    val preview = resolveTrefoilColors(palette, c.isDark)
+                    val preview = remember(palette, c.isDark) { resolveTrefoilColors(palette, c.isDark) }
                     WatchActionPill(
                         label = appColorPaletteLabel(palette),
                         subtitle = if (selected) tr("Active", "当前使用") else null,

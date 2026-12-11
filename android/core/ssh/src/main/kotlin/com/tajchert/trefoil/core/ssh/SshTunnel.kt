@@ -149,15 +149,19 @@ class SshTunnel internal constructor(private val client: SSHClient, val hostKey:
     lateinit var baseUrl: String; private set
     lateinit var serverVersion: String; private set
     private var environmentId: String? = input.savedEnvironmentId
-    private var executable: String? = null
+    @Volatile private var executable: String? = null
     @Volatile private var descriptorValidated = false
     private var pairingAttempted = false
 
     private companion object {
-        /** Shared bounded daemon pool for draining SSH exec stdout/stderr without spawning 2 OS threads per command. */
-        val outputPool = ThreadPoolExecutor(8, 8, 30, TimeUnit.SECONDS, LinkedBlockingQueue()) { task ->
+        /** Dedicated daemon pool for outer async SSH commands, separated from stream drainers to avoid nested starvation. */
+        val commandPool: ExecutorService = Executors.newCachedThreadPool { task ->
+            Thread(task, "trefoil-ssh-cmd").apply { isDaemon = true }
+        }
+        /** Elastic daemon pool for draining SSH exec stdout/stderr without starving nested command tasks. */
+        val outputPool: ExecutorService = Executors.newCachedThreadPool { task ->
             Thread(task, "trefoil-ssh-output").apply { isDaemon = true }
-        }.apply { allowCoreThreadTimeOut(true) }
+        }
     }
 
     /** Reads the runtime file and checks its pid is alive in one exec; a missing or unverifiable verdict gets a separate `kill -0`. */
@@ -220,7 +224,7 @@ class SshTunnel internal constructor(private val client: SSHClient, val hostKey:
         scope.launch { try { runInterruptible { forwarder!!.listen() } } catch (_: Exception) {} finally { close() } }
         // Pairing is the only user of the executable; a saved machine resolves it there. First-time pairing overlaps it with descriptor validation when serverVersion is already known.
         val executableCheck = if (input.savedEnvironmentId == null && serverVersion.isNotBlank()) {
-            outputPool.submit(Callable { resolveExecutable() })
+            commandPool.submit(Callable { resolveExecutable() })
         } else null
         try {
             validateDescriptor()

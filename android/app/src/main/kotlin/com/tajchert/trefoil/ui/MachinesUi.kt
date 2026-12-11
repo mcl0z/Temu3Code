@@ -96,7 +96,7 @@ internal fun sortMachinesByPinned(
     return pinned + unpinned
 }
 
-internal val LocalMachineExtras = staticCompositionLocalOf { MachineExtrasUi() }
+internal val LocalMachineExtras = compositionLocalOf { MachineExtrasUi() }
 
 /** Text-field styling shared by the connect flows: accent focus, line border, s1 container. */
 @Composable

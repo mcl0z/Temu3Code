@@ -4,7 +4,7 @@ import com.tajchert.trefoil.core.model.ClientState
 import kotlinx.coroutines.flow.StateFlow
 
 /** What a queue command changes: the rows waiting, and whether the queue is held. */
-internal fun ClientState.queueSignature(): List<Any> = listOf(queueHeld, queuedMessages.map { Pair(it.runId, it.canSendNow) })
+internal fun ClientState.queueSignature(): List<Any> = listOf(queueHeld, queuedMessages.map { Triple(it.runId, it.canSendNow, it.text) })
 
 /**
  * One queue operation (Resume, Send now, Remove) in flight per thread. The guard is taken synchronously at the tap, so a

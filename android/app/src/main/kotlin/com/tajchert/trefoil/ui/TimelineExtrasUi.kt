@@ -18,6 +18,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,12 +46,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -1363,11 +1366,26 @@ internal fun LiveCommandOutputBox(
     val cleanedText = remember(rawText) { stripAnsiEscapes(rawText) }
     val isRunning = liveState?.running ?: true
     val truncated = liveState?.truncated == true
-    val scrollState = rememberScrollState()
+    val vScrollState = rememberScrollState()
+    val hScrollState = rememberScrollState()
+    var followBottom by remember(threadId, itemId) { mutableStateOf(true) }
+    var lastSeenScrollValue by remember(threadId, itemId) { mutableIntStateOf(0) }
+
+    LaunchedEffect(vScrollState) {
+        snapshotFlow { vScrollState.value to vScrollState.maxValue }.collect { (value, max) ->
+            if (value < lastSeenScrollValue && max - value > 32) {
+                followBottom = false
+            } else if (max - value <= 32) {
+                followBottom = true
+            }
+            lastSeenScrollValue = value
+        }
+    }
 
     LaunchedEffect(cleanedText) {
-        if (cleanedText.isNotEmpty()) {
-            scrollState.scrollTo(scrollState.maxValue)
+        if (cleanedText.isNotEmpty() && followBottom) {
+            vScrollState.scrollTo(vScrollState.maxValue)
+            lastSeenScrollValue = vScrollState.value
         }
     }
 
@@ -1422,7 +1440,8 @@ internal fun LiveCommandOutputBox(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 44.dp, max = 220.dp)
-                    .verticalScroll(scrollState)
+                    .verticalScroll(vScrollState)
+                    .then(if (cleanedText.isNotEmpty()) Modifier.horizontalScroll(hScrollState) else Modifier)
                     .padding(horizontal = 10.dp, vertical = 8.dp),
             ) {
                 if (cleanedText.isEmpty()) {
@@ -1445,6 +1464,7 @@ internal fun LiveCommandOutputBox(
                             text = cleanedText,
                             style = TrefoilType.code.copy(fontSize = 12.sp, lineHeight = 17.sp),
                             color = c.text,
+                            softWrap = false,
                         )
                     }
                 }

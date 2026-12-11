@@ -3,6 +3,7 @@ package com.tajchert.trefoil.ui
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -64,7 +65,7 @@ internal val LocalConversationExtras = staticCompositionLocalOf { ConversationEx
  * Conversation-scoped callback that opens the rewind/rollback dialog for a user message
  * and restores its text into the composer when rollback succeeds.
  */
-internal val LocalMessageRewind = staticCompositionLocalOf<((ConversationMessage) -> Unit)?> { null }
+internal val LocalMessageRewind = compositionLocalOf<((ConversationMessage) -> Unit)?> { null }
 
 /** Conversation-scoped plan approval trigger for `proposed_plan` items. */
 internal data class ProposedPlanUi(

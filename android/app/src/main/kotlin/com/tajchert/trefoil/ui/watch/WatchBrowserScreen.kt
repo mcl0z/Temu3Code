@@ -15,6 +15,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -256,7 +258,7 @@ private fun WatchLiveBrowserViewer(
 
             // Floating compact top bar over the live stream (uses cached watch screen metrics & bezel-safe padding)
             val screenW = LocalWatchScreenMetrics.current.widthDp
-            val sidePad = if (env.isRound) maxOf(38.dp, screenW * 0.19f) else 8.dp
+            val sidePad = if (env.isRound) maxOf(24.dp, screenW * 0.13f) else 8.dp
             Box(
                 Modifier
                     .align(Alignment.TopCenter)
@@ -266,24 +268,37 @@ private fun WatchLiveBrowserViewer(
                             colors = listOf(c.bg.copy(alpha = 0.94f), c.bg.copy(alpha = 0.65f), Color.Transparent),
                         ),
                     )
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                awaitPointerEvent(PointerEventPass.Main).changes.forEach { it.consume() }
+                            }
+                        }
+                    }
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
             ) {
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .padding(start = sidePad, end = sidePad, top = if (env.isRound) 22.dp else 4.dp, bottom = 6.dp),
+                        .padding(start = sidePad, end = sidePad, top = if (env.isRound) 18.dp else 4.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Box(
                         Modifier
-                            .size(26.dp)
+                            .size(36.dp)
                             .clip(CircleShape)
-                            .background(c.s2.copy(alpha = 0.9f))
                             .clickable(onClick = onClose),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(TfIcons.Back, tr("Back", "返回"), Modifier.size(14.dp), tint = c.text)
+                        Box(
+                            Modifier
+                                .size(28.dp)
+                                .background(c.s2.copy(alpha = 0.9f), CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(TfIcons.Back, tr("Back", "返回"), Modifier.size(14.dp), tint = c.text)
+                        }
                     }
                     Text(
                         text = title,
@@ -295,13 +310,19 @@ private fun WatchLiveBrowserViewer(
                     )
                     Box(
                         Modifier
-                            .size(26.dp)
+                            .size(36.dp)
                             .clip(CircleShape)
-                            .background(c.s2.copy(alpha = 0.9f))
                             .clickable(onClick = onReload),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(TfIcons.Refresh, tr("Reload", "刷新"), Modifier.size(13.dp), tint = c.text)
+                        Box(
+                            Modifier
+                                .size(28.dp)
+                                .background(c.s2.copy(alpha = 0.9f), CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(TfIcons.Refresh, tr("Reload", "刷新"), Modifier.size(13.dp), tint = c.text)
+                        }
                     }
                 }
             }

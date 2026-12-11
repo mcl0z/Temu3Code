@@ -43,9 +43,12 @@ import com.tajchert.trefoil.ui.*
 import com.tajchert.trefoil.ui.adaptive.ProvideWindowFold
 import com.tajchert.trefoil.ui.diff.ChangesUi
 import com.tajchert.trefoil.ui.issues.IssuesUi
+import com.tajchert.trefoil.ui.platform.DesktopBackDispatcher
 import com.tajchert.trefoil.ui.platform.DesktopWindowMetrics
+import com.tajchert.trefoil.ui.platform.LocalDesktopBackDispatcher
 import com.tajchert.trefoil.ui.platform.LocalDesktopWindowMetrics
 import com.tajchert.trefoil.ui.pr.PullRequestUi
+import com.tajchert.trefoil.ui.settings.ClientAppearanceSettings
 import com.tajchert.trefoil.ui.settings.SettingsActions
 import java.awt.datatransfer.DataFlavor
 import java.awt.dnd.DnDConstants
@@ -55,6 +58,7 @@ import java.awt.dnd.DropTargetDragEvent
 import java.awt.dnd.DropTargetDropEvent
 import java.awt.dnd.DropTargetEvent
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.launch
 
 fun main() {
@@ -67,7 +71,11 @@ fun main() {
             runCatching {
                 Thread.currentThread().contextClassLoader
                     ?.getResourceAsStream("icons/temu3code.png")
-                    ?.use { BitmapPainter(SkiaImage.makeFromEncoded(it.readBytes()).toComposeImageBitmap()) }
+                    ?.use { stream ->
+                        SkiaImage.makeFromEncoded(stream.readBytes()).use { img ->
+                            BitmapPainter(img.toComposeImageBitmap())
+                        }
+                    }
             }.getOrNull()
         }
         Window(
@@ -80,24 +88,43 @@ fun main() {
             icon = appIcon,
         ) {
             var draggingFiles by remember { mutableStateOf(false) }
+            val threadVisibleOnScreenRef = remember { AtomicBoolean(false) }
             val scope = rememberCoroutineScope()
-            DisposableEffect(window, model, scope) {
+            DisposableEffect(window, model, scope, threadVisibleOnScreenRef) {
+                fun canAcceptFileDrop(): Boolean {
+                    val currentState = model.state.value
+                    if (currentState.busy || model.working.value || model.attachmentUploading.value) return false
+                    if (model.sshLogin.value != null || model.sshHostKey.value != null) return false
+                    if (currentState.environment == null || currentState.connection != ConnectionStatus.Connected) return false
+                    if (model.portForwards.browser.value != null || model.screenSessions.state.value.target != null) return false
+                    val currentDraft = model.draft.value
+                    if (currentDraft != null) {
+                        return currentState.canLaunchThreads
+                    }
+                    if (!threadVisibleOnScreenRef.get()) return false
+                    return currentState.selectedThreadId != null &&
+                        currentState.canWrite &&
+                        !currentState.selectedHandoff.closesComposer
+                }
+
                 val listener = object : DropTargetAdapter() {
                     override fun dragEnter(dtde: DropTargetDragEvent) {
-                        if (dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                        if (dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor) && canAcceptFileDrop()) {
                             dtde.acceptDrag(DnDConstants.ACTION_COPY)
                             scope.launch { draggingFiles = true }
                         } else {
                             dtde.rejectDrag()
+                            scope.launch { draggingFiles = false }
                         }
                     }
 
                     override fun dragOver(dtde: DropTargetDragEvent) {
-                        if (dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                        if (dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor) && canAcceptFileDrop()) {
                             dtde.acceptDrag(DnDConstants.ACTION_COPY)
                             if (!draggingFiles) scope.launch { draggingFiles = true }
                         } else {
                             dtde.rejectDrag()
+                            if (draggingFiles) scope.launch { draggingFiles = false }
                         }
                     }
 
@@ -107,7 +134,7 @@ fun main() {
 
                     override fun drop(dtde: DropTargetDropEvent) {
                         scope.launch { draggingFiles = false }
-                        if (!dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                        if (!dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor) || !canAcceptFileDrop()) {
                             dtde.rejectDrop()
                             return
                         }
@@ -121,12 +148,7 @@ fun main() {
                             val currentState = model.state.value
                             val currentDraft = model.draft.value
                             val composerKey = currentDraft?.let { draftComposerKey(it) } ?: currentState.selectedThreadId
-                            val canAttach = if (currentDraft != null) {
-                                currentState.canLaunchThreads
-                            } else {
-                                currentState.canWrite && !currentState.selectedHandoff.closesComposer
-                            }
-                            if (composerKey != null && paths.isNotEmpty() && canAttach && !currentState.busy) {
+                            if (composerKey != null && paths.isNotEmpty() && canAcceptFileDrop()) {
                                 val attachmentKey = currentState.environment?.id?.let { "$it:$composerKey" } ?: composerKey
                                 model.addComposerAttachments(attachmentKey, paths)
                                 true
@@ -150,17 +172,24 @@ fun main() {
                         heightDp = maxHeight.value.toInt().coerceAtLeast(480),
                     )
                 }
+                val backDispatcher = remember { DesktopBackDispatcher() }
                 val appearance by model.appearance.collectAsState()
-                CompositionLocalProvider(LocalDesktopWindowMetrics provides metrics) {
-                    TrefoilTheme(appearance = appearance) {
-                        Box(Modifier.fillMaxSize()) {
-                            DesktopAppContent(model)
-                            AnimatedVisibility(
-                                visible = draggingFiles,
-                                enter = fadeIn(tween(120)),
-                                exit = fadeOut(tween(100)),
-                                modifier = Modifier.fillMaxSize(),
-                            ) {
+                val onThreadVisibleChanged = remember(threadVisibleOnScreenRef) {
+                    { visible: Boolean -> threadVisibleOnScreenRef.set(visible) }
+                }
+                CompositionLocalProvider(
+                    LocalDesktopWindowMetrics provides metrics,
+                    LocalDesktopBackDispatcher provides backDispatcher,
+                ) {
+                    Box(Modifier.fillMaxSize()) {
+                        DesktopAppContent(model, appearance, onThreadVisibleChanged)
+                        AnimatedVisibility(
+                            visible = draggingFiles,
+                            enter = fadeIn(tween(120)),
+                            exit = fadeOut(tween(100)),
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            TrefoilTheme(appearance = appearance) {
                                 DesktopDropFilesOverlay()
                             }
                         }
@@ -172,7 +201,11 @@ fun main() {
 }
 
 @Composable
-private fun DesktopAppContent(model: DesktopAppModel) {
+private fun DesktopAppContent(
+    model: DesktopAppModel,
+    appearance: ClientAppearanceSettings,
+    onThreadVisibleChanged: (Boolean) -> Unit,
+) {
     val state by model.state.collectAsState()
     val screenViewer by model.screenSessions.state.collectAsState()
     val downloads by model.fileDownloads.state.collectAsState()
@@ -211,7 +244,6 @@ private fun DesktopAppContent(model: DesktopAppModel) {
     val workspaceMissing by model.workspaceRecovery.state.collectAsState()
     val workspaceMoves by model.workspaceMoves.state.collectAsState()
     val mcpSignInState by model.mcpSignIn.state.collectAsState()
-    val appearance by model.appearance.collectAsState()
     val promptTemplates by model.promptTemplates.collectAsState()
     val promptTemplateChipsVisible by model.promptTemplateChipsVisible.collectAsState()
     val promptTemplatesUi = remember(promptTemplates, promptTemplateChipsVisible, model) {
@@ -242,11 +274,27 @@ private fun DesktopAppContent(model: DesktopAppModel) {
         )
     }
     var threadVisibleOnScreen by remember { mutableStateOf(false) }
-    val activeThreadReadAnchor = remember(state.environment?.id, state.selectedThreadId, state.threads) {
-        val envId = state.environment?.id
+    val activeThread = remember(state.selectedThreadId, state.threads) {
         val tid = state.selectedThreadId
-        val thread = if (envId != null && tid != null) state.threads.firstOrNull { it.id == tid } else null
-        if (envId != null && thread != null) Triple(envId, thread.id, com.tajchert.trefoil.ui.threadReadMarkTimestamp(thread)) else null
+        if (tid != null) state.threads.firstOrNull { it.id == tid } else null
+    }
+    val activeThreadReadAnchor = remember(
+        state.environment?.id,
+        activeThread?.id,
+        activeThread?.latestRunCompletedAt,
+        activeThread?.updatedAt,
+    ) {
+        val envId = state.environment?.id
+        val thread = activeThread
+        if (envId != null && thread != null) {
+            val serverTs = maxOf(
+                com.tajchert.trefoil.ui.parseThreadTimestampMillis(thread.latestRunCompletedAt),
+                com.tajchert.trefoil.ui.parseThreadTimestampMillis(thread.updatedAt),
+            )
+            if (serverTs > 0L) Triple(envId, thread.id, serverTs) else null
+        } else {
+            null
+        }
     }
     LaunchedEffect(threadVisibleOnScreen, activeThreadReadAnchor) {
         if (threadVisibleOnScreen && activeThreadReadAnchor != null) {
@@ -328,7 +376,7 @@ private fun DesktopAppContent(model: DesktopAppModel) {
             onRunStorageCleanup = model::runStorageCleanup,
             providerActionBusy = providerActionBusy,
             settingsNotice = settingsNotice,
-            appVersionLabel = "v0.35.4",
+            appVersionLabel = "v0.35.5",
         )
     }
 
@@ -423,6 +471,52 @@ private fun DesktopAppContent(model: DesktopAppModel) {
         )
     }
 
+    val canDownload = state.connection == ConnectionStatus.Connected && (state.canRead || state.canWrite)
+    val onDownloadFile = remember(model) {
+        { environmentId: String, threadId: String, reference: com.tajchert.trefoil.core.model.RemoteFileReference ->
+            model.fileDownloads.download(reference, environmentId, threadId)
+        }
+    }
+    val onCancelDownload = remember(model) {
+        { environmentId: String, threadId: String, reference: com.tajchert.trefoil.core.model.RemoteFileReference ->
+            model.fileDownloads.cancel(reference, environmentId, threadId)
+        }
+    }
+    val onOpenDownload = remember(model) {
+        { file: com.tajchert.trefoil.downloads.CompletedDownload -> model.openDownloaded(file) }
+    }
+    val onRevealDownload = remember(model) {
+        { file: com.tajchert.trefoil.downloads.CompletedDownload -> model.revealDownloaded(file) }
+    }
+    val fileDownloadUiObj = remember(state.environment?.id, state.selectedThreadId, canDownload, downloads, model) {
+        FileDownloadUi(
+            state.environment?.id,
+            state.selectedThreadId,
+            canDownload,
+            downloads,
+            onDownloadFile,
+            onCancelDownload,
+            onOpenDownload,
+            onRevealDownload,
+            onOpenDownload,
+            imageLoader = model.fileDownloads.images,
+            htmlLoader = model.fileDownloads.htmlRenders,
+        )
+    }
+    val mergedState = remember(state, notice, working) {
+        val effectiveError = notice ?: state.error
+        val effectiveBusy = working || state.busy
+        if (effectiveError == state.error && effectiveBusy == state.busy) state
+        else state.copy(error = effectiveError, busy = effectiveBusy)
+    }
+    val onThreadShown = remember(model, onThreadVisibleChanged) {
+        { shown: Boolean ->
+            threadVisibleOnScreen = shown
+            onThreadVisibleChanged(shown)
+            model.setThreadShown(shown)
+        }
+    }
+
     ProvideWindowFold {
         CompositionLocalProvider(
             LocalMcpSignIn provides mcpSignInUi,
@@ -437,7 +531,7 @@ private fun DesktopAppContent(model: DesktopAppModel) {
             com.tajchert.trefoil.ui.LocalThreadReadUi provides threadReadUi,
         ) {
             TrefoilApp(
-                onThreadShown = { shown -> threadVisibleOnScreen = shown; model.setThreadShown(shown) },
+                onThreadShown = onThreadShown,
                 onHtmlPreviewTheme = model::setHtmlPreviewTheme,
                 usageOpenRequest = null,
                 pairLinkRequest = null,
@@ -450,7 +544,7 @@ private fun DesktopAppContent(model: DesktopAppModel) {
                 onRefreshUsage = model.usageController::refresh,
                 onRetryUsage = model.usageController::retry,
                 onAnswerUsageAccess = model.usageController::answerAccess,
-                state = state.copy(error = notice ?: state.error, busy = working || state.busy),
+                state = mergedState,
                 savedEnvironments = environments,
                 onPair = model::pair,
                 onConnect = model::selectMachine,
@@ -481,26 +575,14 @@ private fun DesktopAppContent(model: DesktopAppModel) {
                 workspace = workspaceUi,
                 onUndoSettlement = model::undoSettlement,
                 onLoadActivity = model::loadActivity,
-                history = state.threadHistory,
+                history = mergedState.threadHistory,
                 onLoadEarlierHistory = model::loadEarlierHistory,
                 screenViewer = screenViewer,
                 onRefreshScreens = model.screenSessions::refresh,
                 onOpenScreen = model.screenSessions::open,
                 onCloseScreen = model.screenSessions::close,
                 isScreenAccessCurrent = model.screenSessions::isCurrent,
-                fileDownloadUi = FileDownloadUi(
-                    state.environment?.id,
-                    state.selectedThreadId,
-                    state.connection == ConnectionStatus.Connected && (state.canRead || state.canWrite),
-                    downloads,
-                    { environmentId, threadId, reference -> model.fileDownloads.download(reference, environmentId, threadId) },
-                    { environmentId, threadId, reference -> model.fileDownloads.cancel(reference, environmentId, threadId) },
-                    { model.openDownloaded(it) },
-                    { model.revealDownloaded(it) },
-                    { model.openDownloaded(it) },
-                    imageLoader = model.fileDownloads.images,
-                    htmlLoader = model.fileDownloads.htmlRenders,
-                ),
+                fileDownloadUi = fileDownloadUiObj,
                 portBrowser = portBrowser,
                 onOpenPortInApp = model.portForwards::openInApp,
                 onOpenPortExternal = model.portForwards::openExternal,

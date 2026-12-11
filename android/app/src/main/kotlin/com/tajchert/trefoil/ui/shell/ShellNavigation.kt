@@ -331,13 +331,15 @@ internal fun ShellDrawerSheet(model: ShellNavModel, drawerState: DrawerState, cl
             Text(tr("Machines", "设备"), style = TrefoilType.meta, color = c.muted, modifier = Modifier.padding(start = 16.dp, top = 4.dp, bottom = 4.dp).semantics { heading() })
             MachineMenuItems(model, close)
             val actions = model.actions
-            if (actions.onKeepConnectedChange != null || actions.onAgentNotificationsChange != null || actions.onDisconnect != null) HorizontalDivider(Modifier.padding(vertical = 4.dp), color = c.line)
-            if (actions.onKeepConnectedChange != null) DropdownMenuItem(text = { Text(tr("Keep connected in background", "后台保持连接")) },
+            val showKeepConnected = !actions.isDesktop && actions.onKeepConnectedChange != null
+            val showAgentNotifications = !actions.isDesktop && actions.onAgentNotificationsChange != null
+            if (showKeepConnected || showAgentNotifications || actions.onDisconnect != null) HorizontalDivider(Modifier.padding(vertical = 4.dp), color = c.line)
+            if (showKeepConnected) DropdownMenuItem(text = { Text(tr("Keep connected in background", "后台保持连接")) },
                 trailingIcon = { Checkbox(checked = actions.keepConnected, onCheckedChange = null) },
-                onClick = { close(); actions.onKeepConnectedChange.invoke(!actions.keepConnected) })
-            if (actions.onAgentNotificationsChange != null) DropdownMenuItem(text = { Text(tr("Notify about agent activity", "开启代理通知")) },
+                onClick = { close(); actions.onKeepConnectedChange?.invoke(!actions.keepConnected) })
+            if (showAgentNotifications) DropdownMenuItem(text = { Text(tr("Notify about agent activity", "开启代理通知")) },
                 trailingIcon = { Checkbox(checked = actions.agentNotifications, onCheckedChange = null) },
-                onClick = { close(); actions.onAgentNotificationsChange.invoke(!actions.agentNotifications) })
+                onClick = { close(); actions.onAgentNotificationsChange?.invoke(!actions.agentNotifications) })
             if (actions.onDisconnect != null) DropdownMenuItem(text = { Text(tr("Disconnect machine", "断开设备连接")) },
                 leadingIcon = { Icon(TfIcons.Disconnect, null, Modifier.size(20.dp)) }, onClick = { close(); actions.onDisconnect.invoke() })
         }

@@ -26,6 +26,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.*
+import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
+import kotlinx.coroutines.delay
 
 private enum class WatchListFilter { All, NeedsYou, Working, Unread, Settled, Archived }
 
@@ -79,7 +81,15 @@ internal fun WatchThreadListScreen(
         state.screens.effectiveAllBrowsers.size + state.screens.effectiveAllDevices.size
     }
     val overallLimitPct = remember(state.providers) { watchOverallTightestPercent(state.providers) }
-    val now = remember(state.threads.size) { System.currentTimeMillis() }
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    PlatformForegroundEffect(Unit) {
+        while (true) {
+            val currentMs = System.currentTimeMillis()
+            now = currentMs
+            val remainingMs = (60_000L - (currentMs % 60_000L)).coerceIn(1_000L, 60_000L)
+            delay(remainingMs)
+        }
+    }
 
     val derivedShelves = remember(state.threads, envId, now) {
         val shelves = threadShelves(state.threads, now)
@@ -144,9 +154,9 @@ internal fun WatchThreadListScreen(
     val providers = state.providers
     val connection = state.connection
 
-    val shownThreadsBySection = remember(visibleSections) {
+    val shownThreadsBySection = remember(visibleSections, filter) {
         visibleSections.associate { section ->
-            val limit = if (section.title in CAPPED_WATCH_SECTIONS) 25 else section.threads.size
+            val limit = if (filter == WatchListFilter.All && section.title in CAPPED_WATCH_SECTIONS) 25 else section.threads.size
             section.title to if (section.threads.size <= limit) section.threads else section.threads.take(limit)
         }
     }
@@ -434,6 +444,7 @@ internal fun WatchThreadListScreen(
                         open = isOpen,
                         quietFoldedStyle = isQuietFolded,
                         unreadCount = shelfUnread,
+                        toggleEnabled = filter == WatchListFilter.All,
                         onToggle = {
                             when {
                                 isQuietFolded && section.title == "Settled" -> settledExpanded = !settledExpanded
@@ -621,6 +632,7 @@ private fun WatchPhoneShelfHeader(
     open: Boolean,
     quietFoldedStyle: Boolean,
     unreadCount: Int,
+    toggleEnabled: Boolean = true,
     onToggle: () -> Unit,
 ) {
     val c = Tf.colors
@@ -633,7 +645,7 @@ private fun WatchPhoneShelfHeader(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onToggle)
+            .clickable(enabled = toggleEnabled, onClick = onToggle)
             .padding(horizontal = 4.dp, vertical = if (quietFoldedStyle) 8.dp else 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),

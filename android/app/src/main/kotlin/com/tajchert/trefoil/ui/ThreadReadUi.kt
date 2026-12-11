@@ -11,7 +11,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -26,12 +27,13 @@ private const val UNREAD_DEFAULT_WINDOW_MILLIS = 24L * 60L * 60L * 1000L
  * Per-environment local read watermarks (`"$environmentId:$threadId"` -> epoch millis)
  * combined with server `lastVisitedAt` to drive unread indicators in the "Recent" shelf.
  */
+@Immutable
 internal data class ThreadReadUi(
     val readWatermarks: Map<String, Long> = emptyMap(),
     val onMarkRead: (environmentId: String, threadId: String, atMillis: Long) -> Unit = { _, _, _ -> },
 )
 
-internal val LocalThreadReadUi = staticCompositionLocalOf { ThreadReadUi() }
+internal val LocalThreadReadUi = compositionLocalOf { ThreadReadUi() }
 
 internal fun threadReadKey(environmentId: String, threadId: String): String = "$environmentId:$threadId"
 

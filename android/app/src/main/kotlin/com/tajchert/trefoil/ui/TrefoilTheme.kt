@@ -11,6 +11,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -44,6 +45,7 @@ import com.tajchert.trefoil.ui.settings.MAX_CODE_FONT_SIZE_SP
 import com.tajchert.trefoil.ui.settings.MAX_UI_FONT_SCALE
 import com.tajchert.trefoil.ui.settings.MIN_CODE_FONT_SIZE_SP
 import com.tajchert.trefoil.ui.settings.MIN_UI_FONT_SCALE
+import com.tajchert.trefoil.ui.settings.TimestampFormatMode
 
 /**
  * Trefoil design tokens. Names follow the design canvas: `bg` ground, `s1`–`s3` raised surfaces,
@@ -122,7 +124,7 @@ val AmberDark = TrefoilDark.copy(
 val AmberLight = TrefoilLight.copy(
     bg = Color(0xFFFAF7F2), s1 = Color(0xFFFFFFFF), s2 = Color(0xFFF1EAE0), s3 = Color(0xFFE7DDD0), line = Color(0xFFE2D8CA),
     text = Color(0xFF1D1811), muted = Color(0xFF6B5F50),
-    accent = Color(0xFFB86609), accentSoft = Color(0xFFFCEBD2), onAccent = Color(0xFFFFFFFF),
+    accent = Color(0xFF9C5400), accentSoft = Color(0xFFFCEBD2), onAccent = Color(0xFFFFFFFF),
     sheet = Color(0xFFFFFFFF), rail = Color(0xFFF3ECE2),
 )
 
@@ -182,9 +184,9 @@ val CatppuccinLight = TrefoilLight.copy(
     bg = Color(0xFFEFF1F5), s1 = Color(0xFFFFFFFF), s2 = Color(0xFFE6E9EF), s3 = Color(0xFFDCE0E8), line = Color(0xFFD5DAE4),
     text = Color(0xFF4C4F69), muted = Color(0xFF6C6F85),
     accent = Color(0xFF8839EF), accentSoft = Color(0xFFEAE0FB), onAccent = Color(0xFFFFFFFF),
-    amber = Color(0xFFDF8E1D), amberSoft = Color(0xFFFAECD6),
+    amber = Color(0xFFA66200), amberSoft = Color(0xFFFAECD6),
     blue = Color(0xFF1E66F5), blueSoft = Color(0xFFDCE7FC),
-    green = Color(0xFF40A02B), red = Color(0xFFD20F39),
+    green = Color(0xFF2B7A1B), red = Color(0xFFD20F39),
     sheet = Color(0xFFFFFFFF), rail = Color(0xFFE6E9EF),
 )
 
@@ -213,15 +215,16 @@ fun appColorPaletteLabel(palette: AppColorPalette): String = when (palette) {
 val LocalTrefoilColors = staticCompositionLocalOf { TrefoilDark }
 
 /** Inter for UI copy, JetBrains Mono for branches, paths, commands and code, Comic Neue for playful Comic Sans. All bundled (OFL). */
-val SystemSansFamily: FontFamily = platformSystemSansFontFamily()
-val InterFamily: FontFamily = platformInterFontFamily()
-val MonoFamily: FontFamily = platformMonoFontFamily()
-val ComicFamily: FontFamily = platformComicFontFamily()
-val ComicBoldFamily: FontFamily = platformComicBoldFontFamily()
-val HuninnFamily: FontFamily = platformHuninnFontFamily()
+val SystemSansFamily: FontFamily by lazy(LazyThreadSafetyMode.NONE) { platformSystemSansFontFamily() }
+val InterFamily: FontFamily by lazy(LazyThreadSafetyMode.NONE) { platformInterFontFamily() }
+val MonoFamily: FontFamily by lazy(LazyThreadSafetyMode.NONE) { platformMonoFontFamily() }
+val ComicFamily: FontFamily by lazy(LazyThreadSafetyMode.NONE) { platformComicFontFamily() }
+val ComicBoldFamily: FontFamily by lazy(LazyThreadSafetyMode.NONE) { platformComicBoldFontFamily() }
+val HuninnFamily: FontFamily by lazy(LazyThreadSafetyMode.NONE) { platformHuninnFontFamily() }
 
 val LocalCodeFontFamily = staticCompositionLocalOf { MonoFamily }
 val LocalCodeFontSizeSp = staticCompositionLocalOf { 13 }
+val LocalTimestampFormat = compositionLocalOf { TimestampFormatMode.System }
 
 private var activeUiFontFamily by mutableStateOf(InterFamily)
 private var activeCodeFontFamily by mutableStateOf(MonoFamily)
@@ -420,6 +423,7 @@ fun TrefoilTheme(
         LocalClientAppearance provides appearance,
         LocalCodeFontFamily provides codeFontFamily,
         LocalCodeFontSizeSp provides codeFontSize,
+        LocalTimestampFormat provides appearance.timestampFormat,
         LocalDensity provides scaledDensity,
     ) {
         MaterialTheme(

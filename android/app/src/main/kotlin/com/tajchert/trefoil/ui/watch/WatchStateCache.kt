@@ -5,6 +5,7 @@ import com.tajchert.trefoil.core.model.*
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Platform storage hook for persisting Watch home snapshots (threads & projects) across cold
@@ -62,22 +63,35 @@ internal class WatchStateCache(
         val selectedRuntimeMode: RuntimeMode?,
     )
 
+    private data class PendingPersist(
+        val sig: String,
+        val payload: WatchDiskCachePayload,
+    )
+
     private val homeByEnv = LinkedHashMap<String, HomeSnapshot>()
+    private val forgottenEnvIds = HashSet<String>()
     private val threadSnapshots = LinkedHashMap<String, ThreadSnapshot>(maxCachedThreads + 1, 0.75f, true)
+    private val diskLoadLock = Any()
+    private var diskLoadAttempted: Boolean = false
     private var lastEnvId: String? = null
     private var lastRecordedEnvId: String? = null
     private var lastRecordedThreads: List<ThreadSummary>? = null
     private var lastRecordedProjects: List<Project>? = null
     private var lastRecordedModels: List<ModelOption>? = null
     private var lastRecordedProviders: List<ProviderInstance>? = null
+    private var lastRecordedShellAuthoritative: Boolean = false
     private var lastRecordedThreadId: String? = null
     private var lastRecordedMessages: List<ConversationMessage>? = null
     private var lastRecordedActivities: List<ToolActivity>? = null
+    private var lastRecordedRuns: List<ConversationRun>? = null
+    private var lastRecordedSelectedModel: ModelOption? = null
+    private var lastRecordedSelectedModelOptions: ModelOptionValues? = null
+    private var lastRecordedSelectedRuntimeMode: RuntimeMode? = null
+    @Volatile
     private var lastDiskSignature: String = ""
     @Volatile
-    private var pendingPersistPayload: WatchDiskCachePayload? = null
-    @Volatile
-    private var pendingPersistSig: String = ""
+    private var lastStagedSig: String = ""
+    private val pendingPersist = AtomicReference<PendingPersist?>(null)
     @Volatile
     private var diskLoaded: Boolean = false
 
@@ -86,25 +100,42 @@ internal class WatchStateCache(
      * disk I/O or JSON decoding. Returns true when cached data was populated.
      */
     fun loadFromDiskIfNeeded(): Boolean {
-        if (diskLoaded) return false
-        diskLoaded = true
-        val raw = runCatching { storage.readJson() }.getOrNull()
-        if (raw.isNullOrBlank()) return false
-        val payload = runCatching { json.decodeFromString<WatchDiskCachePayload>(raw) }.getOrNull() ?: return false
-        var populated = false
-        synchronized(homeByEnv) {
-            if (lastEnvId == null) lastEnvId = payload.lastEnvId
-            payload.envs.forEach { (envId, envCache) ->
-                if (!homeByEnv.containsKey(envId) && (envCache.threads.isNotEmpty() || envCache.projects.isNotEmpty())) {
-                    homeByEnv[envId] = HomeSnapshot(
-                        threads = envCache.threads,
-                        projects = envCache.projects,
-                    )
-                    populated = true
+        synchronized(diskLoadLock) {
+            if (diskLoadAttempted) return false
+            diskLoadAttempted = true
+            var populated = false
+            val raw = runCatching { storage.readJson() }.getOrNull()
+            val payload = if (!raw.isNullOrBlank()) {
+                runCatching { json.decodeFromString<WatchDiskCachePayload>(raw) }.getOrNull()
+            } else {
+                null
+            }
+            if (payload != null) {
+                synchronized(homeByEnv) {
+                    if (lastEnvId == null && payload.lastEnvId !in forgottenEnvIds) {
+                        lastEnvId = payload.lastEnvId
+                    }
+                    payload.envs.forEach { (envId, envCache) ->
+                        if (envId !in forgottenEnvIds &&
+                            !homeByEnv.containsKey(envId) &&
+                            (envCache.threads.isNotEmpty() || envCache.projects.isNotEmpty())
+                        ) {
+                            homeByEnv[envId] = HomeSnapshot(
+                                threads = envCache.threads,
+                                projects = envCache.projects,
+                            )
+                            populated = true
+                        }
+                    }
                 }
             }
+            val staged = pendingPersist.get()
+            if (staged != null) {
+                pendingPersist.compareAndSet(staged, staged.copy(payload = buildDiskPayload()))
+            }
+            diskLoaded = true
+            return populated
         }
-        return populated
     }
 
     /**
@@ -112,14 +143,19 @@ internal class WatchStateCache(
      * Returns a signature string that changes only when disk persistence should be scheduled asynchronously.
      */
     fun record(state: ClientState): String {
-        val envId = state.environment?.id ?: return pendingPersistSig
-        lastEnvId = envId
+        val envId = state.environment?.id ?: return lastStagedSig
+        synchronized(homeByEnv) {
+            forgottenEnvIds.remove(envId)
+            lastEnvId = envId
+        }
 
+        val shellAuthoritative = state.shellLive || state.shellLoaded
         val homeChanged = envId != lastRecordedEnvId ||
             state.threads !== lastRecordedThreads ||
             state.projects !== lastRecordedProjects ||
             state.models !== lastRecordedModels ||
-            state.providers !== lastRecordedProviders
+            state.providers !== lastRecordedProviders ||
+            shellAuthoritative != lastRecordedShellAuthoritative
 
         if (homeChanged) {
             lastRecordedEnvId = envId
@@ -127,13 +163,14 @@ internal class WatchStateCache(
             lastRecordedProjects = state.projects
             lastRecordedModels = state.models
             lastRecordedProviders = state.providers
+            lastRecordedShellAuthoritative = shellAuthoritative
 
             val prevHome = synchronized(homeByEnv) { homeByEnv[envId] }
-            val nextThreads = if (state.threads.isNotEmpty()) state.threads else prevHome?.threads.orEmpty()
-            val nextProjects = if (state.projects.isNotEmpty()) state.projects else prevHome?.projects.orEmpty()
+            val nextThreads = if (state.threads.isNotEmpty() || shellAuthoritative) state.threads else prevHome?.threads.orEmpty()
+            val nextProjects = if (state.projects.isNotEmpty() || shellAuthoritative) state.projects else prevHome?.projects.orEmpty()
             val nextModels = if (state.models.isNotEmpty()) state.models else prevHome?.models.orEmpty()
             val nextProviders = if (state.providers.isNotEmpty()) state.providers else prevHome?.providers.orEmpty()
-            if (nextThreads.isNotEmpty() || nextProjects.isNotEmpty() || nextModels.isNotEmpty()) {
+            if (nextThreads.isNotEmpty() || nextProjects.isNotEmpty() || nextModels.isNotEmpty() || (shellAuthoritative && prevHome != null)) {
                 synchronized(homeByEnv) {
                     homeByEnv[envId] = HomeSnapshot(
                         threads = nextThreads,
@@ -142,63 +179,143 @@ internal class WatchStateCache(
                         providers = nextProviders,
                     )
                 }
-                stagePersistPayloadIfChanged(envId, nextThreads, nextProjects)
+                stagePersistPayloadIfChanged(envId, nextThreads, nextProjects, allowEmpty = shellAuthoritative)
             }
         }
 
         val tid = state.selectedThreadId
         val threadChanged = tid != lastRecordedThreadId ||
             state.messages !== lastRecordedMessages ||
-            state.activities !== lastRecordedActivities
-        if (threadChanged && !tid.isNullOrBlank() && (state.messages.isNotEmpty() || state.activities.isNotEmpty())) {
-            lastRecordedThreadId = tid
-            lastRecordedMessages = state.messages
-            lastRecordedActivities = state.activities
+            state.activities !== lastRecordedActivities ||
+            state.runs !== lastRecordedRuns ||
+            state.selectedModel != lastRecordedSelectedModel ||
+            state.selectedModelOptions != lastRecordedSelectedModelOptions ||
+            state.selectedRuntimeMode != lastRecordedSelectedRuntimeMode
+        if (threadChanged && !tid.isNullOrBlank()) {
             val key = "$envId:$tid"
-            threadSnapshots[key] = ThreadSnapshot(
-                messages = state.messages,
-                activities = state.activities,
-                runs = state.runs,
-                selectedModel = state.selectedModel,
-                selectedModelOptions = state.selectedModelOptions,
-                selectedRuntimeMode = state.selectedRuntimeMode,
-            )
-            while (threadSnapshots.size > maxCachedThreads) {
-                val eldest = threadSnapshots.entries.iterator().next().key
-                threadSnapshots.remove(eldest)
+            val hasTimeline = state.messages.isNotEmpty() || state.activities.isNotEmpty()
+            synchronized(threadSnapshots) {
+                val prev = threadSnapshots[key]
+                if (hasTimeline || prev != null) {
+                    lastRecordedThreadId = tid
+                    lastRecordedMessages = state.messages
+                    lastRecordedActivities = state.activities
+                    lastRecordedRuns = state.runs
+                    lastRecordedSelectedModel = state.selectedModel
+                    lastRecordedSelectedModelOptions = state.selectedModelOptions
+                    lastRecordedSelectedRuntimeMode = state.selectedRuntimeMode
+                    threadSnapshots[key] = ThreadSnapshot(
+                        messages = if (hasTimeline) state.messages else prev!!.messages,
+                        activities = if (hasTimeline) state.activities else prev!!.activities,
+                        runs = if (state.runs.isNotEmpty() || hasTimeline) state.runs else prev?.runs.orEmpty(),
+                        selectedModel = state.selectedModel ?: prev?.selectedModel,
+                        selectedModelOptions = if (state.selectedModelOptions.isNotEmpty() || state.selectedModel != null) {
+                            state.selectedModelOptions
+                        } else {
+                            prev?.selectedModelOptions.orEmpty()
+                        },
+                        selectedRuntimeMode = state.selectedRuntimeMode ?: prev?.selectedRuntimeMode,
+                    )
+                    while (threadSnapshots.size > maxCachedThreads) {
+                        val eldest = threadSnapshots.entries.iterator().next().key
+                        threadSnapshots.remove(eldest)
+                    }
+                }
             }
         }
-        return pendingPersistSig
+        return lastStagedSig
     }
 
-    private fun stagePersistPayloadIfChanged(envId: String, threads: List<ThreadSummary>, projects: List<Project>) {
-        if (threads.isEmpty() && projects.isEmpty()) return
+    /** Removes an environment from both memory and persisted disk cache and triggers a disk flush. */
+    fun forgetEnvironment(environmentId: String) {
+        val removedHome = synchronized(homeByEnv) {
+            forgottenEnvIds.add(environmentId)
+            val removed = homeByEnv.remove(environmentId) != null
+            if (lastEnvId == environmentId) {
+                lastEnvId = homeByEnv.keys.firstOrNull()
+            }
+            removed
+        }
+        synchronized(threadSnapshots) {
+            val prefix = "$environmentId:"
+            val iter = threadSnapshots.entries.iterator()
+            while (iter.hasNext()) {
+                if (iter.next().key.startsWith(prefix)) iter.remove()
+            }
+        }
+        if (lastRecordedEnvId == environmentId) {
+            lastRecordedEnvId = null
+            lastRecordedThreads = null
+            lastRecordedProjects = null
+            lastRecordedModels = null
+            lastRecordedProviders = null
+            lastRecordedShellAuthoritative = false
+            lastRecordedThreadId = null
+            lastRecordedMessages = null
+            lastRecordedActivities = null
+            lastRecordedRuns = null
+            lastRecordedSelectedModel = null
+            lastRecordedSelectedModelOptions = null
+            lastRecordedSelectedRuntimeMode = null
+        }
+        if (removedHome || lastDiskSignature.isNotEmpty()) {
+            val remaining = synchronized(homeByEnv) { homeByEnv.keys.joinToString(",") }
+            val sig = "forget:$environmentId:$remaining:${lastEnvId.orEmpty()}"
+            lastStagedSig = sig
+            pendingPersist.set(PendingPersist(sig, buildDiskPayload()))
+            if (diskLoaded) {
+                flushPendingToDisk()
+            }
+        }
+    }
+
+    private fun buildDiskPayload(): WatchDiskCachePayload = WatchDiskCachePayload(
+        version = 1,
+        lastEnvId = lastEnvId,
+        envs = synchronized(homeByEnv) {
+            homeByEnv.entries.take(6).associate { (id, snap) ->
+                id to WatchDiskEnvCache(
+                    threads = snap.threads.take(80),
+                    projects = snap.projects.take(40),
+                )
+            }
+        },
+    )
+
+    private fun stagePersistPayloadIfChanged(
+        envId: String,
+        threads: List<ThreadSummary>,
+        projects: List<Project>,
+        allowEmpty: Boolean = false,
+    ) {
+        if (!allowEmpty && threads.isEmpty() && projects.isEmpty()) return
         val topThreads = threads.take(80)
-        val sig = "$envId:${topThreads.size}:${topThreads.firstOrNull()?.id}:${topThreads.firstOrNull()?.updatedAt}:${projects.size}"
-        if (sig == lastDiskSignature || sig == pendingPersistSig) return
-        pendingPersistSig = sig
-        pendingPersistPayload = WatchDiskCachePayload(
-            version = 1,
-            lastEnvId = lastEnvId,
-            envs = synchronized(homeByEnv) {
-                homeByEnv.entries.take(6).associate { (id, snap) ->
-                    id to WatchDiskEnvCache(
-                        threads = snap.threads.take(80),
-                        projects = snap.projects.take(40),
-                    )
-                }
-            },
-        )
+        var hash = 17
+        val sampleCount = minOf(topThreads.size, 20)
+        for (i in 0 until sampleCount) {
+            val t = topThreads[i]
+            hash = 31 * hash + t.id.hashCode()
+            hash = 31 * hash + t.updatedAt.hashCode()
+            hash = 31 * hash + t.status.hashCode()
+            hash = 31 * hash + t.pendingRequestKind.hashCode()
+        }
+        val sig = "$envId:${topThreads.size}:$hash:${projects.size}"
+        if (sig == lastDiskSignature || sig == lastStagedSig) return
+        lastStagedSig = sig
+        pendingPersist.set(PendingPersist(sig, buildDiskPayload()))
     }
 
     /** Encodes and persists the latest staged payload on a background dispatcher. */
     fun flushPendingToDisk() {
-        val payload = pendingPersistPayload ?: return
-        val sig = pendingPersistSig
-        if (sig == lastDiskSignature) return
-        lastDiskSignature = sig
-        pendingPersistPayload = null
-        runCatching { storage.writeJson(json.encodeToString(payload)) }
+        if (!diskLoaded) return
+        val pending = pendingPersist.getAndSet(null) ?: return
+        if (pending.sig == lastDiskSignature) return
+        val ok = runCatching { storage.writeJson(json.encodeToString(pending.payload)) }.isSuccess
+        if (ok) {
+            lastDiskSignature = pending.sig
+        } else {
+            pendingPersist.compareAndSet(null, pending)
+        }
     }
 
     /** Applies cached home list & active conversation timeline whenever live data is temporarily empty. */
@@ -216,9 +333,10 @@ internal class WatchStateCache(
         if (merged.environment == null) {
             savedEnvironments.firstOrNull { it.id == envId }?.let { merged = merged.copy(environment = it) }
         }
+        val shellAuthoritative = merged.shellLive || merged.shellLoaded
         if (home != null) {
-            val needThreads = merged.threads.isEmpty() && home.threads.isNotEmpty()
-            val needProjects = merged.projects.isEmpty() && home.projects.isNotEmpty()
+            val needThreads = !shellAuthoritative && merged.threads.isEmpty() && home.threads.isNotEmpty()
+            val needProjects = !shellAuthoritative && merged.projects.isEmpty() && home.projects.isNotEmpty()
             val needModels = merged.models.isEmpty() && home.models.isNotEmpty()
             val needProviders = merged.providers.isEmpty() && home.providers.isNotEmpty()
             if (needThreads || needProjects || needModels || needProviders) {
@@ -232,7 +350,7 @@ internal class WatchStateCache(
         }
         val targetTid = activeThreadId ?: merged.selectedThreadId
         if (!targetTid.isNullOrBlank() && merged.messages.isEmpty() && merged.activities.isEmpty()) {
-            val cachedThread = threadSnapshots["$envId:$targetTid"]
+            val cachedThread = synchronized(threadSnapshots) { threadSnapshots["$envId:$targetTid"] }
             if (cachedThread != null) {
                 merged = merged.copy(
                     selectedThreadId = targetTid,

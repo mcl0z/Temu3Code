@@ -30,6 +30,8 @@ import com.tajchert.trefoil.core.session.sameWorkspaceDirectory
 import com.tajchert.trefoil.core.session.workspaceDirectoryTitle
 import com.tajchert.trefoil.ui.*
 import com.tajchert.trefoil.ui.platform.PlatformBackHandler
+import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -63,7 +65,8 @@ internal fun WatchNewThreadScreen(
     var launchingProject by remember { mutableStateOf(false) }
     var launchError by remember { mutableStateOf<String?>(null) }
 
-    var modelIndex by rememberSaveable { mutableIntStateOf(-1) }
+    var selectedInstanceId by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedModelId by rememberSaveable { mutableStateOf<String?>(null) }
     var chosenModeWire by rememberSaveable { mutableStateOf<String?>(null) }
     var chosenEffort by rememberSaveable { mutableStateOf<String?>(null) }
     var chosenFast by rememberSaveable { mutableStateOf<Boolean?>(null) }
@@ -90,7 +93,15 @@ internal fun WatchNewThreadScreen(
     ) {
         state.newThreadSettings(effectiveProjectId.ifEmpty { null })
     }
-    val model = state.models.getOrNull(modelIndex) ?: defaults.model
+    val model = remember(state.models, selectedInstanceId, selectedModelId, defaults.model) {
+        val inst = selectedInstanceId
+        val mod = selectedModelId
+        if (inst != null && mod != null) {
+            state.models.firstOrNull { it.instanceId == inst && it.model == mod } ?: defaults.model
+        } else {
+            defaults.model
+        }
+    }
     val reasoning = model?.reasoning?.takeIf { it.selectableChoices.isNotEmpty() }
     val baseOptions = if (model != null && model.sameModelAs(defaults.model)) defaults.options else emptyMap()
     val explicitOptions: ModelOptionValues = model?.validOptions(
@@ -116,6 +127,7 @@ internal fun WatchNewThreadScreen(
     val envMode = ThreadEnvMode.fromWire(chosenEnvWire) ?: defaults.envMode
 
     fun chooseDirectory(rawPath: String, existingProjectId: String? = null) {
+        if (launchingProject) return
         val normalized = normalizeWorkspaceDirectoryPath(rawPath)
         selectedDirectory = normalized
         projectId = existingProjectId ?: state.projects.firstOrNull { sameWorkspaceDirectory(it.path, normalized) }?.id.orEmpty()
@@ -124,10 +136,17 @@ internal fun WatchNewThreadScreen(
         launchError = null
     }
 
+    val browseFilesystem = extras.onBrowseFilesystem
+    LaunchedEffect(browseFilesystem == null) {
+        if (browseFilesystem == null && browsingHostDir) browsingHostDir = false
+    }
+
     // Intercept system/watch swipe-back when inside nested model picker or directory browser
-    PlatformBackHandler(enabled = pickingModel || browsingHostDir) {
-        if (pickingModel) pickingModel = false
-        else if (browsingHostDir) browsingHostDir = false
+    PlatformBackHandler(enabled = pickingModel) {
+        pickingModel = false
+    }
+    PlatformBackHandler(enabled = !pickingModel && browsingHostDir && browseFilesystem != null) {
+        browsingHostDir = false
     }
 
     if (pickingModel) {
@@ -138,8 +157,8 @@ internal fun WatchNewThreadScreen(
             isDraft = true,
             onBack = { pickingModel = false },
             onSelectModel = { chosen ->
-                val idx = state.models.indexOfFirst { it.sameModelAs(chosen) }
-                if (idx >= 0) modelIndex = idx
+                selectedInstanceId = chosen.instanceId
+                selectedModelId = chosen.model
                 chosenEffort = null
                 chosenFast = null
             },
@@ -152,7 +171,6 @@ internal fun WatchNewThreadScreen(
         return
     }
 
-    val browseFilesystem = extras.onBrowseFilesystem
     if (browsingHostDir && browseFilesystem != null) {
         WatchHostDirectoryBrowser(
             initialPath = selectedDirectory.ifBlank { state.projects.firstOrNull()?.path.orEmpty() },
@@ -167,7 +185,15 @@ internal fun WatchNewThreadScreen(
     }
 
     val activity = remember(state.threads) { projectActivity(state.threads) }
-    val now = remember(state.threads.size) { System.currentTimeMillis() }
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    PlatformForegroundEffect(Unit) {
+        while (true) {
+            val currentMs = System.currentTimeMillis()
+            now = currentMs
+            val remainingMs = (60_000L - (currentMs % 60_000L)).coerceIn(1_000L, 60_000L)
+            delay(remainingMs)
+        }
+    }
     val sortedProjects = remember(state.projects, activity) { projectsByRecentActivity(state.projects, activity) }
     val matchedProjects = remember(sortedProjects, directoryQuery) { searchProjects(sortedProjects, directoryQuery) }
     val shownProjects = if (directoryQuery.isNotBlank() || showAllProjects) matchedProjects else matchedProjects.take(RECENT_PROJECT_LIMIT)
@@ -240,6 +266,7 @@ internal fun WatchNewThreadScreen(
             item(key = "nt-selected-dir") {
                 Surface(
                     onClick = { directoryPickerExpanded = true },
+                    enabled = !launchingProject,
                     shape = RoundedCornerShape(18.dp),
                     color = c.accent.copy(alpha = 0.16f),
                     border = BorderStroke(1.dp, c.accent.copy(alpha = 0.65f)),
@@ -267,7 +294,7 @@ internal fun WatchNewThreadScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        Text(tr("Change", "更换"), style = TrefoilType.meta.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold), color = c.accent)
+                        Text(tr("Change", "更换"), style = TrefoilType.meta.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold), color = if (launchingProject) c.muted else c.accent)
                     }
                 }
             }
@@ -275,6 +302,7 @@ internal fun WatchNewThreadScreen(
                 item(key = "nt-create-missing") {
                     Surface(
                         onClick = { createIfMissing = !createIfMissing },
+                        enabled = !launchingProject,
                         shape = RoundedCornerShape(16.dp),
                         color = c.s1,
                         border = BorderStroke(1.dp, c.line),
@@ -291,7 +319,7 @@ internal fun WatchNewThreadScreen(
                                 color = c.text,
                                 modifier = Modifier.weight(1f),
                             )
-                            Switch(checked = createIfMissing, onCheckedChange = { createIfMissing = it })
+                            Switch(checked = createIfMissing, enabled = !launchingProject, onCheckedChange = { createIfMissing = it })
                         }
                     }
                 }
@@ -300,7 +328,7 @@ internal fun WatchNewThreadScreen(
             item(key = "nt-dir-search") {
                 WatchCompactSearchField(
                     value = directoryQuery,
-                    onValueChange = { directoryQuery = it },
+                    onValueChange = { if (!launchingProject) directoryQuery = it },
                     placeholder = tr("Search or type /path…", "搜索项目或输入 /路径…"),
                 )
             }
@@ -314,6 +342,7 @@ internal fun WatchNewThreadScreen(
                         containerColor = c.accent.copy(alpha = 0.2f),
                         contentColor = c.accent,
                         borderColor = c.accent,
+                        enabled = !launchingProject,
                         onClick = { chooseDirectory(customPath) },
                     )
                 }
@@ -324,6 +353,7 @@ internal fun WatchNewThreadScreen(
                         label = tr("Browse host folders", "浏览主机目录"),
                         subtitle = tr("Pick any folder on host", "自由浏览并选择任意路径"),
                         icon = TfIcons.Folder,
+                        enabled = !launchingProject,
                         onClick = { browsingHostDir = true },
                     )
                 }
@@ -356,6 +386,7 @@ internal fun WatchNewThreadScreen(
                         containerColor = if (isSel) c.accent.copy(alpha = 0.2f) else c.s2,
                         contentColor = if (isSel) c.accent else c.text,
                         borderColor = if (isSel) c.accent else null,
+                        enabled = !launchingProject,
                         onClick = { chooseDirectory(proj.path, proj.id) },
                     )
                 }
@@ -382,7 +413,7 @@ internal fun WatchNewThreadScreen(
                     ThreadEnvMode.entries.forEach { option ->
                         val active = envMode == option
                         Surface(
-                            modifier = Modifier.weight(1f).height(34.dp).clip(RoundedCornerShape(16.dp)).clickable { chosenEnvWire = option.wire },
+                            modifier = Modifier.weight(1f).height(34.dp).clip(RoundedCornerShape(16.dp)).clickable(enabled = !launchingProject) { chosenEnvWire = option.wire },
                             shape = RoundedCornerShape(16.dp),
                             color = if (active) c.accent else c.s2,
                             border = BorderStroke(1.dp, if (active) c.accent else c.line),
@@ -417,7 +448,7 @@ internal fun WatchNewThreadScreen(
                 val sub = listOfNotNull(effortText, fastText).joinToString(" · ")
                 Surface(
                     onClick = { pickingModel = true },
-                    enabled = state.models.isNotEmpty(),
+                    enabled = !launchingProject && state.models.isNotEmpty(),
                     shape = RoundedCornerShape(20.dp),
                     color = c.s2,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
@@ -452,7 +483,7 @@ internal fun WatchNewThreadScreen(
                         model = model,
                         providers = state.providers,
                         values = explicitOptions,
-                        enabled = true,
+                        enabled = !launchingProject,
                         threadSelection = false,
                         onSetOption = { id, value ->
                             if (id == FAST_MODE_OPTION_ID && value is Boolean) chosenFast = value
@@ -471,7 +502,7 @@ internal fun WatchNewThreadScreen(
                     allowedModes.forEach { m ->
                         val active = runtimeMode == m
                         Surface(
-                            modifier = Modifier.height(28.dp).clip(CircleShape).clickable { chosenModeWire = m.wire },
+                            modifier = Modifier.height(28.dp).clip(CircleShape).clickable(enabled = !launchingProject) { chosenModeWire = m.wire },
                             shape = CircleShape,
                             color = if (active) c.accent else c.s2,
                             border = BorderStroke(1.dp, if (active) c.accent else c.line),
@@ -569,30 +600,32 @@ private fun WatchHostDirectoryBrowser(
 ) {
     val c = Tf.colors
     val listState = rememberLazyListState()
-    var currentPath by rememberSaveable { mutableStateOf(initialPath.ifBlank { "~" }) }
+    val startPath = initialPath.ifBlank { "~" }
+    var requestedPath by rememberSaveable { mutableStateOf(startPath) }
+    var displayPath by rememberSaveable { mutableStateOf(startPath) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var result by remember { mutableStateOf<FilesystemBrowseResult?>(null) }
 
-    LaunchedEffect(currentPath) {
+    LaunchedEffect(requestedPath) {
         loading = true
         error = null
-        val queryPath = directoryBrowsePartialPath(currentPath)
+        val queryPath = directoryBrowsePartialPath(requestedPath)
         onBrowse(queryPath, null).onSuccess { res ->
             result = res
-            if (res.parentPath.isNotBlank()) currentPath = res.parentPath
+            displayPath = res.parentPath.takeIf { it.isNotBlank() } ?: requestedPath
         }.onFailure { err ->
             error = err.message?.takeIf { it.isNotBlank() } ?: l10n("Could not list directory.", "无法读取目录列表。")
         }
         loading = false
     }
 
-    val parentPath = remember(currentPath) { parentDirectoryPath(currentPath) }
+    val parentPath = remember(displayPath) { parentDirectoryPath(displayPath) }
     val entries = result?.entries.orEmpty()
 
     WatchPageScaffold(
         title = tr("Browse folders", "浏览目录"),
-        subtitle = shortProjectPath(currentPath).ifEmpty { currentPath },
+        subtitle = shortProjectPath(displayPath).ifEmpty { displayPath },
         onBack = onBack,
         listState = listState,
         itemSpacing = 7.dp,
@@ -600,21 +633,24 @@ private fun WatchHostDirectoryBrowser(
         item(key = "wdir-select-current") {
             WatchActionPill(
                 label = tr("Select this folder", "选择当前目录"),
-                subtitle = currentPath,
+                subtitle = displayPath,
                 icon = TfIcons.Check,
                 containerColor = c.accent,
                 contentColor = c.onAccent,
-                enabled = currentPath.isNotBlank(),
-                onClick = { onPickDirectory(currentPath) },
+                enabled = displayPath.isNotBlank(),
+                onClick = { onPickDirectory(displayPath) },
             )
         }
-        if (parentPath != null && parentPath != currentPath) {
+        if (parentPath != null && parentPath != displayPath) {
             item(key = "wdir-parent") {
                 WatchActionPill(
                     label = tr("Parent folder (..)", "返回上一级 (..)"),
                     subtitle = shortProjectPath(parentPath).ifEmpty { parentPath },
                     icon = TfIcons.Back,
-                    onClick = { currentPath = parentPath },
+                    onClick = {
+                        displayPath = parentPath
+                        requestedPath = parentPath
+                    },
                 )
             }
         }
@@ -640,7 +676,10 @@ private fun WatchHostDirectoryBrowser(
                 WatchActionPill(
                     label = entry.name,
                     icon = TfIcons.Folder,
-                    onClick = { currentPath = entry.fullPath },
+                    onClick = {
+                        displayPath = entry.fullPath
+                        requestedPath = entry.fullPath
+                    },
                 )
             }
         }

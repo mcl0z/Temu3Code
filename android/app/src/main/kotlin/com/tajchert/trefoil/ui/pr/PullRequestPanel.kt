@@ -74,6 +74,7 @@ import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.l10n
 import com.tajchert.trefoil.ui.tr
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -166,7 +167,13 @@ internal fun PullRequestPanel(state: ClientState, ui: PullRequestUi, onClose: ((
     LaunchedEffect(loader, key, live) {
         if (shouldRefreshOnLive(wasLive[0], live)) {
             loader.markStale()
-            runCatching { ui.refresh(key) }
+            try {
+                ui.refresh(key)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Panel error state reports refresh failures.
+            }
         }
         wasLive[0] = live
     }
@@ -185,11 +192,24 @@ internal fun PullRequestPanel(state: ClientState, ui: PullRequestUi, onClose: ((
     val wantsFiles = current == PrSection.Files && panel.detail?.canViewDiff == true
     LaunchedEffect(loader, wantsFiles, live) { if (wantsFiles && live) loader.ensure() }
     LaunchedEffect(viewedLoader, wantsFiles, live) { if (wantsFiles && live) viewedLoader.ensure() }
-    // Another client may have changed the marks while offline: a reconnect reads them again.
+    // Another client may have changed the marks while offline: a reconnect reads them again immediately on Files,
+    // or defers until the reader switches back to Files.
     val viewedWasLive = remember(viewedLoader) { booleanArrayOf(live) }
-    LaunchedEffect(viewedLoader, live) {
-        if (wantsFiles && shouldRefreshOnLive(viewedWasLive[0], live)) viewedLoader.refresh()
+    var pendingReconnectRefresh by remember(viewedLoader) { mutableStateOf(false) }
+    LaunchedEffect(viewedLoader, live, wantsFiles) {
+        val reconnected = shouldRefreshOnLive(viewedWasLive[0], live)
         viewedWasLive[0] = live
+        if (reconnected) {
+            if (wantsFiles) {
+                pendingReconnectRefresh = false
+                viewedLoader.refresh()
+            } else {
+                pendingReconnectRefresh = true
+            }
+        } else if (wantsFiles && live && pendingReconnectRefresh) {
+            pendingReconnectRefresh = false
+            viewedLoader.refresh()
+        }
     }
 
     val busyKeys by ui.busy.collectAsPlatformState()
@@ -271,6 +291,7 @@ internal fun PullRequestPanelContent(
                         onLoadMore = onLoadMore, onRetry = onRetryFiles,
                         viewed = env.viewed, hideViewed = env.hideViewed, canMarkViewed = env.canMarkViewed, onHideViewedChange = onHideViewedChange, onToggleViewed = onToggleViewed,
                         initialViewedListOpen = env.viewedListOpen,
+                        prKey = link?.key, headSha = panel.detail?.headSha,
                     )
                     PrSection.Actions -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                         PullRequestActionsSection(env.actions, panel.pendingAction, env.localError, env.busy, handlers, prKey = link?.key)
@@ -572,7 +593,17 @@ internal fun PullRequestChipContent(model: PrChipModel, onClick: () -> Unit, mod
 @Composable
 internal fun PullRequestChip(links: List<ThreadPullRequest>, live: Boolean, ui: PullRequestUi, onClick: () -> Unit) {
     val key = links.firstOrNull()?.key
-    LaunchedEffect(key, live) { if (key != null && live) runCatching { ui.refresh(key) } }
+    LaunchedEffect(key, live) {
+        if (key != null && live) {
+            try {
+                ui.refresh(key)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Chip prefetch failures are non-fatal.
+            }
+        }
+    }
     val model = remember(links) { prChipModel(links) } ?: return
     PullRequestChipContent(model, onClick)
 }

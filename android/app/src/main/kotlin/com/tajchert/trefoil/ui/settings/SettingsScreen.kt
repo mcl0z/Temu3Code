@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
@@ -202,7 +201,7 @@ private fun SettingsSection.matches(query: String, state: ClientState): Boolean 
             title(), subtitle(),
             "provider", "供应商", "model", "模型", "upgrade", "更新",
             "favorite", "收藏", "hide", "隐藏", "accent", "强调色",
-        ) + state.providers.flatMap { listOfNotNull(it.driver, it.instanceId, it.displayName) } +
+        ) + state.providers.flatMap { listOfNotNull(it.driver, it.instanceId, it.displayName, providerDisplayName(it)) } +
             state.models.flatMap { listOf(it.label, it.model) }
         SettingsSection.Server -> listOf(
             title(), subtitle(),
@@ -235,7 +234,7 @@ internal fun SettingsScreen(
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var showResetDialog by remember { mutableStateOf(false) }
 
-    BoxWithConstraints(modifier.fillMaxSize().background(c.bg).statusBarsPadding()) {
+    BoxWithConstraints(modifier.fillMaxSize().background(c.bg)) {
         val wide = maxWidth >= 720.dp
         val matchingSections = SettingsSection.entries.filter { it.matches(searchQuery, state) }
         val activeWideSection = if (selectedSection in matchingSections) {
@@ -1228,9 +1227,15 @@ private fun ProvidersSettingsSection(
     val connected = state.connection == ConnectionStatus.Connected
     val refreshing = "refresh_all" in actions.providerActionBusy || "refresh" in actions.providerActionBusy || "all" in actions.providerActionBusy
     val updatingAll = "update_all" in actions.providerActionBusy || "updateAll" in actions.providerActionBusy
-    val anyUpdateAvailable = state.providers.any {
-        val flag: Boolean? = it.updateAvailable
-        flag == true
+    val anyUpdateAvailable = state.providers.any { it.enabled && it.updateAvailable }
+    val anyProviderUpdating = remember(state.providers, actions.providerActionBusy, updatingAll) {
+        updatingAll || state.providers.any { p ->
+            p.instanceId in actions.providerActionBusy ||
+                p.driver in actions.providerActionBusy ||
+                p.updateStatus.equals("queued", ignoreCase = true) ||
+                p.updateStatus.equals("updating", ignoreCase = true) ||
+                p.updateStatus.equals("running", ignoreCase = true)
+        }
     }
 
     SettingsCard {
@@ -1274,7 +1279,7 @@ private fun ProvidersSettingsSection(
             ) {
                 OutlinedButton(
                     onClick = actions.onRefreshProviders,
-                    enabled = connected && !refreshing,
+                    enabled = connected && !refreshing && !anyProviderUpdating,
                     shape = RoundedCornerShape(10.dp),
                     border = BorderStroke(1.dp, c.line),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
@@ -1292,7 +1297,7 @@ private fun ProvidersSettingsSection(
                 if (anyUpdateAvailable && state.canManageProviders) {
                     Button(
                         onClick = actions.onUpdateAllProviders,
-                        enabled = connected && !updatingAll,
+                        enabled = connected && !updatingAll && !anyProviderUpdating,
                         shape = RoundedCornerShape(10.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
@@ -1370,7 +1375,18 @@ private fun ProvidersSettingsSection(
                 .any { normalizedQuery in it.lowercase(Locale.ROOT) }
             val hitModel = pModels.any { normalizedQuery in it.label.lowercase(Locale.ROOT) || normalizedQuery in it.model.lowercase(Locale.ROOT) }
             hitSelf || hitModel
-        }.ifEmpty { state.providers }
+        }
+    }
+
+    if (visibleProviders.isEmpty()) {
+        SettingsCard {
+            Text(
+                tr("No matching providers or models.", "未找到匹配的供应商或模型。"),
+                style = TrefoilType.preview,
+                color = c.muted,
+            )
+        }
+        return
     }
 
     visibleProviders.forEach { p ->
@@ -1641,7 +1657,7 @@ private fun ProviderInstanceCard(
                         onClick = {
                             actions.onUpdateProviderInstance(
                                 provider.instanceId,
-                                nameDraft.trim().ifEmpty { null },
+                                nameDraft.trim(),
                                 null,
                                 null,
                             )
@@ -2007,15 +2023,23 @@ private fun AboutSettingsSection(
                     color = c.muted,
                 )
             }
+            val cleaningStorage = "storage_cleanup" in actions.providerActionBusy
+            val canRunCleanup = connected && !cleaningStorage
             OutlinedButton(
                 onClick = actions.onRunStorageCleanup,
-                enabled = connected,
+                enabled = canRunCleanup,
                 shape = RoundedCornerShape(10.dp),
                 border = BorderStroke(1.dp, c.line),
             ) {
-                Icon(TfIcons.Trash, null, Modifier.size(15.dp), tint = if (connected) c.text else c.muted)
-                Spacer(Modifier.width(6.dp))
-                Text(tr("Run cleanup", "立即清理"), color = if (connected) c.text else c.muted)
+                if (cleaningStorage) {
+                    WorkingSpinner(size = 14.dp, color = c.accent)
+                    Spacer(Modifier.width(6.dp))
+                    Text(tr("Cleaning…", "正在清理…"), color = c.muted)
+                } else {
+                    Icon(TfIcons.Trash, null, Modifier.size(15.dp), tint = if (canRunCleanup) c.text else c.muted)
+                    Spacer(Modifier.width(6.dp))
+                    Text(tr("Run cleanup", "立即清理"), color = if (canRunCleanup) c.text else c.muted)
+                }
             }
         }
     }

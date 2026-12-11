@@ -3,6 +3,7 @@ package com.tajchert.trefoil.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -20,9 +21,12 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.RemoteFileReference
@@ -30,6 +34,7 @@ import com.tajchert.trefoil.core.model.ToolActivity
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.handPointer
+import com.tajchert.trefoil.ui.platform.platformScreenWidthDp
 import com.tajchert.trefoil.ui.watch.LocalWatchConversationChrome
 import com.tajchert.trefoil.ui.watch.LocalWatchEnv
 import kotlinx.serialization.json.Json
@@ -41,9 +46,17 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 
 private val toolDetailJson = Json { ignoreUnknownKeys = true; isLenient = true }
+private val prettyToolDetailJson = Json { prettyPrint = true; ignoreUnknownKeys = true; isLenient = true }
+private const val TOOL_DETAIL_LOAD_TIMEOUT_MS = 12_000L
 private val camelCaseSplitRegex = Regex("([a-z0-9])([A-Z])")
 private val imagePathExtRegex = Regex("""\.(png|jpe?g|webp|gif|bmp)$""", RegexOption.IGNORE_CASE)
 private val codeSearchLineRegex = Regex("""^([^\s:][^:]{0,220}):(\d+)(?::\d+)?[:\s]+(.*)$""")
+
+private data class ParsedSearchLine(
+    val raw: String,
+    val location: String?,
+    val snippet: String?,
+)
 
 internal data class ToolKvField(
     val key: String,
@@ -150,9 +163,17 @@ private fun jsonObjectToKvFields(obj: JsonObject, skipKeys: Set<String> = emptyS
         .take(maxFields)
         .toList()
 
-private fun extractDetailImages(activity: ToolActivity, outputObj: JsonObject?): List<RemoteFileReference> {
+private fun extractDetailImages(
+    activity: ToolActivity,
+    outputObj: JsonObject?,
+    excludeAlreadyShownImages: Boolean = true,
+): List<RemoteFileReference> {
+    val shownIdentities = if (excludeAlreadyShownImages) activity.images.mapTo(HashSet()) { it.identity } else emptySet()
+    val shownPaths = if (excludeAlreadyShownImages) activity.images.mapNotNullTo(HashSet()) { it.path } else emptySet()
     val result = LinkedHashMap<String, RemoteFileReference>()
-    activity.images.forEach { ref -> result[ref.identity] = ref }
+    if (!excludeAlreadyShownImages) {
+        activity.images.forEach { ref -> result[ref.identity] = ref }
+    }
     if (outputObj != null) {
         val candidateKeys = listOf("screenshotPath", "imagePath", "savedPath", "filePath", "path")
         for (k in candidateKeys) {
@@ -163,6 +184,7 @@ private fun extractDetailImages(activity: ToolActivity, outputObj: JsonObject?):
                     fileName = rawPath.substringAfterLast('/'),
                     sourceThreadId = activity.sourceThreadId,
                 )
+                if (ref.identity in shownIdentities || rawPath in shownPaths) continue
                 result.putIfAbsent(ref.identity, ref)
             }
         }
@@ -174,9 +196,8 @@ private fun prettyPrintJsonIfPossible(raw: String): String {
     val trimmed = raw.trim()
     if ((!trimmed.startsWith("{") && !trimmed.startsWith("[")) || trimmed.length > 16_000) return raw
     return runCatching {
-        val pretty = Json { prettyPrint = true; ignoreUnknownKeys = true; isLenient = true }
-        val el = pretty.parseToJsonElement(trimmed)
-        pretty.encodeToString(JsonElement.serializer(), el)
+        val el = prettyToolDetailJson.parseToJsonElement(trimmed)
+        prettyToolDetailJson.encodeToString(JsonElement.serializer(), el)
     }.getOrDefault(raw)
 }
 
@@ -186,25 +207,46 @@ internal fun ToolActivityDetailCard(
     live: Boolean = false,
     canLoadActivity: Boolean,
     onLoadActivity: (String) -> Unit,
+    excludeAlreadyShownImages: Boolean = true,
 ) {
     val c = Tf.colors
     val clipboard = LocalClipboardManager.current
     val uriHandler = LocalUriHandler.current
     val watchMode = LocalWatchEnv.current.isWatchHardware || LocalWatchConversationChrome.current != null
+    val ultraNarrow = watchMode || platformScreenWidthDp() < 220
     val activeThreadId = LocalActiveThreadId.current ?: activity.sourceThreadId
 
     val needsLoad = activity.outputOmitted || activity.detailsOmitted || activity.detailTruncated
     var autoLoadAttempted by remember(activity.id, needsLoad) { mutableStateOf(false) }
     var autoLoading by remember(activity.id) { mutableStateOf(false) }
+    var loadAttemptToken by remember(activity.id) { mutableIntStateOf(0) }
 
     LaunchedEffect(activity.id, needsLoad, canLoadActivity) {
-        if (needsLoad && canLoadActivity && !autoLoadAttempted) {
+        if (!needsLoad) {
+            autoLoading = false
+        } else if (!canLoadActivity) {
+            // Reconnecting resets the auto-load guard so omitted details retry once the link returns.
+            autoLoading = false
+            autoLoadAttempted = false
+        } else if (!autoLoadAttempted) {
             autoLoadAttempted = true
             autoLoading = true
+            loadAttemptToken += 1
             onLoadActivity(activity.id)
-        } else if (!needsLoad) {
+        }
+    }
+
+    LaunchedEffect(activity.id, autoLoading, loadAttemptToken, needsLoad) {
+        if (autoLoading && needsLoad) {
+            kotlinx.coroutines.delay(TOOL_DETAIL_LOAD_TIMEOUT_MS)
             autoLoading = false
         }
+    }
+
+    val manualReload: () -> Unit = {
+        autoLoading = true
+        loadAttemptToken += 1
+        onLoadActivity(activity.id)
     }
 
     val liveCommandStreaming = activity.kind == "command_execution" &&
@@ -216,7 +258,9 @@ internal fun ToolActivityDetailCard(
     val iconKind = remember(activity) { workEntryIcon(activity) }
     val inputObj = remember(activity.input) { parseJsonObjectOrNull(activity.input) }
     val outputObj = remember(activity.output) { parseJsonObjectOrNull(activity.output) }
-    val detailImages = remember(activity.images, outputObj) { extractDetailImages(activity, outputObj) }
+    val detailImages = remember(activity.images, outputObj, excludeAlreadyShownImages) {
+        extractDetailImages(activity, outputObj, excludeAlreadyShownImages)
+    }
     val structured = remember(activity) {
         listOfNotNull(activity.input, activity.output, activity.diffStr, activity.oldStr, activity.newStr, activity.searchResults, activity.failure)
             .filter { it.isNotBlank() }
@@ -231,16 +275,35 @@ internal fun ToolActivityDetailCard(
         }
     }
 
-    if (activity.kind in setOf("reasoning", "proposed_plan")) {
+    if (activity.kind == "reasoning" || activity.kind == "proposed_plan") {
         val cardShape = RoundedCornerShape(12.dp)
         Surface(
             shape = cardShape,
             color = c.s1,
-            border = BorderStroke(1.dp, c.line.copy(alpha = 0.7f)),
+            border = BorderStroke(
+                1.dp,
+                if (activity.displayFailure) c.red.copy(alpha = 0.35f) else c.line.copy(alpha = 0.7f),
+            ),
             modifier = Modifier.fillMaxWidth().padding(start = if (watchMode) 6.dp else 20.dp, top = 4.dp, bottom = 6.dp),
         ) {
-            Box(Modifier.padding(horizontal = if (watchMode) 10.dp else 12.dp, vertical = 10.dp)) {
-                MarkdownContent(activity.reasoningText)
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = if (watchMode) 10.dp else 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (activity.reasoningText.isNotBlank()) {
+                    MarkdownContent(activity.reasoningText)
+                }
+                activity.failure?.takeIf { it.isNotBlank() }?.let { err ->
+                    ToolFailureBanner(err)
+                }
+                if (needsLoad) {
+                    ToolDetailLoadRow(
+                        activity = activity,
+                        autoLoading = autoLoading,
+                        canLoadActivity = canLoadActivity,
+                        onReload = manualReload,
+                    )
+                }
             }
         }
         return
@@ -269,6 +332,7 @@ internal fun ToolActivityDetailCard(
         ) {
             if (liveCommandStreaming && activeThreadId != null) {
                 CommandHeaderStrip(
+                    activityId = activity.id,
                     command = activity.input,
                     exitCode = activity.exitCode,
                     running = true,
@@ -296,6 +360,7 @@ internal fun ToolActivityDetailCard(
                                 copied = true
                             },
                             watchMode = watchMode,
+                            ultraNarrow = ultraNarrow,
                         )
                     }
                     activity.kind == "file_change" || !activity.diffStr.isNullOrBlank() || (!activity.oldStr.isNullOrBlank() && !activity.newStr.isNullOrBlank()) -> {
@@ -308,6 +373,7 @@ internal fun ToolActivityDetailCard(
                                 copied = true
                             },
                             watchMode = watchMode,
+                            ultraNarrow = ultraNarrow,
                         )
                     }
                     iconKind == WorkIcon.Browser || iconKind == WorkIcon.Device -> {
@@ -324,6 +390,7 @@ internal fun ToolActivityDetailCard(
                             },
                             onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
                             watchMode = watchMode,
+                            ultraNarrow = ultraNarrow,
                         )
                     }
                     iconKind == WorkIcon.CodeSearch || iconKind == WorkIcon.WebSearch -> {
@@ -340,6 +407,7 @@ internal fun ToolActivityDetailCard(
                             },
                             onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
                             watchMode = watchMode,
+                            ultraNarrow = ultraNarrow,
                         )
                     }
                     else -> {
@@ -356,6 +424,7 @@ internal fun ToolActivityDetailCard(
                             },
                             onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
                             watchMode = watchMode,
+                            ultraNarrow = ultraNarrow,
                         )
                     }
                 }
@@ -370,65 +439,16 @@ internal fun ToolActivityDetailCard(
             }
 
             activity.failure?.takeIf { it.isNotBlank() }?.let { err ->
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = c.red.copy(alpha = 0.10f),
-                    border = BorderStroke(1.dp, c.red.copy(alpha = 0.30f)),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    SelectionContainer {
-                        Text(
-                            text = err,
-                            style = TrefoilType.meta.copy(fontSize = 12.sp),
-                            color = c.red,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                        )
-                    }
-                }
+                ToolFailureBanner(err)
             }
 
             if (needsLoad) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (autoLoading && canLoadActivity) {
-                        WorkingSpinner(size = 12.dp, color = c.accent)
-                        Text(
-                            text = tr("Loading full output…", "正在自动加载完整结果…"),
-                            style = TrefoilType.meta.copy(fontSize = 12.sp),
-                            color = c.muted,
-                            modifier = Modifier.weight(1f),
-                        )
-                    } else {
-                        Text(
-                            text = when {
-                                activity.detailsOmitted -> tr("File details omitted in snapshot.", "快照未包含完整文件详情。")
-                                activity.detailTruncated -> tr("Full text omitted in snapshot.", "快照已截断完整内容。")
-                                else -> tr("Full output omitted in snapshot.", "快照未包含完整输出。")
-                            },
-                            style = TrefoilType.meta.copy(fontSize = 12.sp),
-                            color = c.muted,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    if (canLoadActivity) {
-                        Text(
-                            text = tr("Reload", "加载输出"),
-                            style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
-                            color = c.accent,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .handPointer()
-                                .clickable(role = Role.Button) {
-                                    autoLoading = true
-                                    onLoadActivity(activity.id)
-                                }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                        )
-                    }
-                }
+                ToolDetailLoadRow(
+                    activity = activity,
+                    autoLoading = autoLoading,
+                    canLoadActivity = canLoadActivity,
+                    onReload = manualReload,
+                )
             }
 
             if (hasRawJson && !watchMode) {
@@ -460,9 +480,82 @@ internal fun ToolActivityDetailCard(
                             activity.output?.takeIf { it.isNotBlank() }?.let { prettyPrintJsonIfPossible(it) },
                         ).joinToString("\n\n")
                     }
-                    CollapsibleMonoBox(rawCombined, maxCollapsedLines = 16)
+                    CollapsibleMonoBox(
+                        text = rawCombined,
+                        stateKey = "${activity.id}:raw",
+                        maxCollapsedLines = 16,
+                        ultraNarrow = ultraNarrow,
+                    )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ToolFailureBanner(error: String) {
+    val c = Tf.colors
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = c.red.copy(alpha = 0.10f),
+        border = BorderStroke(1.dp, c.red.copy(alpha = 0.30f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        SelectionContainer {
+            Text(
+                text = error,
+                style = TrefoilType.meta.copy(fontSize = 12.sp),
+                color = c.red,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ToolDetailLoadRow(
+    activity: ToolActivity,
+    autoLoading: Boolean,
+    canLoadActivity: Boolean,
+    onReload: () -> Unit,
+) {
+    val c = Tf.colors
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (autoLoading && canLoadActivity) {
+            WorkingSpinner(size = 12.dp, color = c.accent)
+            Text(
+                text = tr("Loading full output…", "正在自动加载完整结果…"),
+                style = TrefoilType.meta.copy(fontSize = 12.sp),
+                color = c.muted,
+                modifier = Modifier.weight(1f),
+            )
+        } else {
+            Text(
+                text = when {
+                    activity.detailsOmitted -> tr("File details omitted in snapshot.", "快照未包含完整文件详情。")
+                    activity.detailTruncated -> tr("Full text omitted in snapshot.", "快照已截断完整内容。")
+                    else -> tr("Full output omitted in snapshot.", "快照未包含完整输出。")
+                },
+                style = TrefoilType.meta.copy(fontSize = 12.sp),
+                color = c.muted,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        if (canLoadActivity) {
+            Text(
+                text = tr("Reload", "加载输出"),
+                style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                color = c.accent,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .handPointer()
+                    .clickable(role = Role.Button, onClick = onReload)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            )
         }
     }
 }
@@ -487,6 +580,7 @@ private fun CompactCopyButton(
 
 @Composable
 private fun CommandHeaderStrip(
+    activityId: String,
     command: String?,
     exitCode: Int?,
     running: Boolean,
@@ -495,41 +589,61 @@ private fun CommandHeaderStrip(
     onCopy: () -> Unit,
 ) {
     val c = Tf.colors
+    var expanded by remember(activityId) { mutableStateOf(false) }
+    var hasOverflow by remember(activityId, command) { mutableStateOf(false) }
     Surface(
         shape = RoundedCornerShape(8.dp),
         color = c.s2,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(
-            Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            SelectionContainer(Modifier.weight(1f)) {
-                Text(
-                    text = command?.takeIf { it.isNotBlank() }?.let { "$ $it" } ?: "$",
-                    style = TrefoilType.code.copy(fontSize = 12.sp, lineHeight = 17.sp, fontWeight = FontWeight.Medium),
-                    color = c.text,
-                    maxLines = 4,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (exitCode != null && !running) {
-                val ok = exitCode == 0
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = if (ok) c.green.copy(alpha = 0.14f) else c.red.copy(alpha = 0.16f),
-                ) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                SelectionContainer(Modifier.weight(1f)) {
                     Text(
-                        text = if (ok) "0" else "exit $exitCode",
-                        style = TrefoilType.mono.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
-                        color = if (ok) c.green else c.red,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                        maxLines = 1,
+                        text = command?.takeIf { it.isNotBlank() }?.let { "$ $it" } ?: "$",
+                        style = TrefoilType.code.copy(fontSize = 12.sp, lineHeight = 17.sp, fontWeight = FontWeight.Medium),
+                        color = c.text,
+                        maxLines = if (expanded) Int.MAX_VALUE else 4,
+                        overflow = TextOverflow.Ellipsis,
+                        onTextLayout = { result ->
+                            if (!expanded) hasOverflow = result.hasVisualOverflow
+                        },
                     )
                 }
+                if (exitCode != null && !running) {
+                    val ok = exitCode == 0
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (ok) c.green.copy(alpha = 0.14f) else c.red.copy(alpha = 0.16f),
+                    ) {
+                        Text(
+                            text = if (ok) "0" else "exit $exitCode",
+                            style = TrefoilType.mono.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                            color = if (ok) c.green else c.red,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            maxLines = 1,
+                        )
+                    }
+                }
+                CompactCopyButton(copyText.isNotBlank(), copied, onCopy)
             }
-            CompactCopyButton(copyText.isNotBlank(), copied, onCopy)
+            if (hasOverflow || expanded) {
+                Text(
+                    text = if (expanded) tr("Collapse command", "收起命令") else tr("Show full command", "展开完整命令"),
+                    style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                    color = c.accent,
+                    modifier = Modifier
+                        .padding(start = 10.dp, end = 10.dp, bottom = 6.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .handPointer()
+                        .clickable(role = Role.Button) { expanded = !expanded }
+                        .padding(vertical = 2.dp),
+                )
+            }
         }
     }
 }
@@ -541,8 +655,10 @@ private fun CommandDetailSection(
     copied: Boolean,
     onCopy: () -> Unit,
     watchMode: Boolean,
+    ultraNarrow: Boolean,
 ) {
     CommandHeaderStrip(
+        activityId = activity.id,
         command = activity.input,
         exitCode = activity.exitCode,
         running = activity.isRunning,
@@ -553,7 +669,12 @@ private fun CommandDetailSection(
     val out = activity.output?.takeIf { it.isNotBlank() }
         ?: activity.detail.takeIf { it.isNotBlank() && it != activity.input }
     if (out != null) {
-        CollapsibleMonoBox(out, maxCollapsedLines = if (watchMode) 8 else 14)
+        CollapsibleMonoBox(
+            text = out,
+            stateKey = "${activity.id}:cmd-out",
+            maxCollapsedLines = if (watchMode) 8 else 14,
+            ultraNarrow = ultraNarrow,
+        )
     }
 }
 
@@ -564,6 +685,7 @@ private fun FileDiffDetailSection(
     copied: Boolean,
     onCopy: () -> Unit,
     watchMode: Boolean,
+    ultraNarrow: Boolean,
 ) {
     val c = Tf.colors
     val stats = remember(activity.diffStr) { diffStats(activity.diffStr) }
@@ -601,22 +723,47 @@ private fun FileDiffDetailSection(
 
     val diffText = activity.diffStr?.takeIf { it.isNotBlank() }
     if (diffText != null) {
-        ColoredDiffBox(diffText, maxCollapsedLines = if (watchMode) 10 else 22)
+        ColoredDiffBox(
+            diff = diffText,
+            stateKey = "${activity.id}:diff",
+            maxCollapsedLines = if (watchMode) 10 else 22,
+            ultraNarrow = ultraNarrow,
+        )
     } else {
         val oldText = activity.oldStr?.takeIf { it.isNotBlank() }
         val newText = activity.newStr?.takeIf { it.isNotBlank() }
         if (oldText != null) {
-            LabeledDiffBlock(label = tr("Before", "修改前"), text = oldText, tint = c.red, watchMode = watchMode)
+            LabeledDiffBlock(
+                label = tr("Before", "修改前"),
+                text = oldText,
+                stateKey = "${activity.id}:before",
+                tint = c.red,
+                watchMode = watchMode,
+                ultraNarrow = ultraNarrow,
+            )
         }
         if (newText != null) {
-            LabeledDiffBlock(label = tr("After", "修改后"), text = newText, tint = c.green, watchMode = watchMode)
+            LabeledDiffBlock(
+                label = tr("After", "修改后"),
+                text = newText,
+                stateKey = "${activity.id}:after",
+                tint = c.green,
+                watchMode = watchMode,
+                ultraNarrow = ultraNarrow,
+            )
         }
     }
 }
 
 @Composable
-private fun LabeledDiffBlock(label: String, text: String, tint: Color, watchMode: Boolean) {
-    val c = Tf.colors
+private fun LabeledDiffBlock(
+    label: String,
+    text: String,
+    stateKey: Any,
+    tint: Color,
+    watchMode: Boolean,
+    ultraNarrow: Boolean,
+) {
     Column(
         Modifier
             .fillMaxWidth()
@@ -626,18 +773,53 @@ private fun LabeledDiffBlock(label: String, text: String, tint: Color, watchMode
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Text(label, style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold), color = tint)
-        CollapsibleMonoBox(text, maxCollapsedLines = if (watchMode) 6 else 10, containerColor = Color.Transparent, padding = 0.dp)
+        CollapsibleMonoBox(
+            text = text,
+            stateKey = stateKey,
+            maxCollapsedLines = if (watchMode) 6 else 10,
+            containerColor = Color.Transparent,
+            padding = 0.dp,
+            ultraNarrow = ultraNarrow,
+        )
     }
 }
 
 @Composable
-private fun ColoredDiffBox(diff: String, maxCollapsedLines: Int) {
+private fun ColoredDiffBox(
+    diff: String,
+    stateKey: Any,
+    maxCollapsedLines: Int,
+    ultraNarrow: Boolean,
+) {
     val c = Tf.colors
     val allLines = remember(diff) { diff.lines() }
-    var expanded by remember(diff) { mutableStateOf(false) }
+    var expanded by remember(stateKey) { mutableStateOf(false) }
     val truncated = !expanded && allLines.size > maxCollapsedLines
-    val shown = if (truncated) allLines.take(maxCollapsedLines) else allLines
+    val shown = remember(allLines, truncated, maxCollapsedLines) {
+        if (truncated) allLines.take(maxCollapsedLines) else allLines
+    }
+    val diffAnnotated = remember(shown, c) {
+        buildAnnotatedString {
+            shown.forEachIndexed { index, line ->
+                val (bg, fg) = when {
+                    line.startsWith("+") && !line.startsWith("+++") -> c.green.copy(alpha = 0.14f) to c.green
+                    line.startsWith("-") && !line.startsWith("---") -> c.red.copy(alpha = 0.14f) to c.red
+                    line.startsWith("@@") -> c.blue.copy(alpha = 0.12f) to c.blue
+                    else -> Color.Transparent to c.muted
+                }
+                withStyle(SpanStyle(color = fg, background = bg)) {
+                    append(line)
+                }
+                if (index < shown.lastIndex) append('\n')
+            }
+        }
+    }
     val codeStyle = TrefoilType.code.copy(fontSize = 11.5.sp, lineHeight = 16.sp)
+    val verticalConstraintModifier = if (!ultraNarrow && !expanded) {
+        Modifier.fillMaxWidth().heightIn(max = 260.dp).verticalScroll(rememberScrollState())
+    } else {
+        Modifier.fillMaxWidth()
+    }
 
     Column(
         Modifier
@@ -647,21 +829,16 @@ private fun ColoredDiffBox(diff: String, maxCollapsedLines: Int) {
             .padding(vertical = 4.dp),
     ) {
         SelectionContainer {
-            Column(Modifier.fillMaxWidth().heightIn(max = 260.dp).verticalScroll(rememberScrollState())) {
-                shown.forEach { line ->
-                    val (bg, fg) = when {
-                        line.startsWith("+") && !line.startsWith("+++") -> c.green.copy(alpha = 0.14f) to c.green
-                        line.startsWith("-") && !line.startsWith("---") -> c.red.copy(alpha = 0.14f) to c.red
-                        line.startsWith("@@") -> c.blue.copy(alpha = 0.12f) to c.blue
-                        else -> Color.Transparent to c.muted
-                    }
-                    Text(
-                        text = line,
-                        style = codeStyle,
-                        color = fg,
-                        modifier = Modifier.fillMaxWidth().background(bg).padding(horizontal = 8.dp, vertical = 1.dp),
-                    )
-                }
+            Box(verticalConstraintModifier) {
+                Text(
+                    text = diffAnnotated,
+                    style = codeStyle,
+                    softWrap = false,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                )
             }
         }
         if (allLines.size > maxCollapsedLines) {
@@ -686,6 +863,7 @@ private fun BrowserOrDeviceDetailSection(
     onCopy: () -> Unit,
     onOpenUrl: (String) -> Unit,
     watchMode: Boolean,
+    ultraNarrow: Boolean,
 ) {
     val c = Tf.colors
     val url = remember(inputObj, outputObj) {
@@ -694,13 +872,19 @@ private fun BrowserOrDeviceDetailSection(
     val pageTitle = remember(outputObj, inputObj) {
         outputObj?.firstString("title", "pageTitle") ?: inputObj?.firstString("title")
     }
-    val inputFields = remember(inputObj, url) {
-        inputObj?.let { jsonObjectToKvFields(it, skipKeys = if (url != null) setOf("url", "pageUrl") else emptySet()) }.orEmpty()
+    val inputFields = remember(inputObj, url, pageTitle) {
+        inputObj?.let {
+            val skip = buildSet {
+                if (url != null) { add("url"); add("pageUrl"); add("target") }
+                if (pageTitle != null) { add("title"); add("pageTitle") }
+            }
+            jsonObjectToKvFields(it, skipKeys = skip)
+        }.orEmpty()
     }
     val outputFields = remember(outputObj, url, pageTitle) {
         outputObj?.let {
             val skip = buildSet {
-                if (url != null) { add("url"); add("pageUrl") }
+                if (url != null) { add("url"); add("pageUrl"); add("target") }
                 if (pageTitle != null) { add("title"); add("pageTitle") }
             }
             jsonObjectToKvFields(it, skipKeys = skip)
@@ -760,14 +944,21 @@ private fun BrowserOrDeviceDetailSection(
         }
     }
 
+    val noHeaderAndNoFields = url == null && pageTitle == null && inputFields.isEmpty() && outputFields.isEmpty()
     if (inputFields.isNotEmpty()) {
         KvFieldList(
             title = if (outputFields.isNotEmpty()) tr("Parameters", "参数") else null,
             fields = inputFields,
             onOpenUrl = onOpenUrl,
+            ultraNarrow = ultraNarrow,
         )
-    } else if (inputObj == null && !activity.input.isNullOrBlank()) {
-        CollapsibleMonoBox(activity.input.orEmpty(), maxCollapsedLines = if (watchMode) 6 else 10)
+    } else if ((inputObj == null || noHeaderAndNoFields) && !activity.input.isNullOrBlank()) {
+        CollapsibleMonoBox(
+            text = if (inputObj != null) prettyPrintJsonIfPossible(activity.input.orEmpty()) else activity.input.orEmpty(),
+            stateKey = "${activity.id}:browser-in",
+            maxCollapsedLines = if (watchMode) 6 else 10,
+            ultraNarrow = ultraNarrow,
+        )
     }
 
     if (outputFields.isNotEmpty()) {
@@ -775,11 +966,22 @@ private fun BrowserOrDeviceDetailSection(
             title = tr("Result", "结果"),
             fields = outputFields,
             onOpenUrl = onOpenUrl,
+            ultraNarrow = ultraNarrow,
         )
-    } else if (outputObj == null && !activity.output.isNullOrBlank()) {
-        CollapsibleMonoBox(activity.output.orEmpty(), maxCollapsedLines = if (watchMode) 6 else 12)
-    } else if (inputFields.isEmpty() && outputFields.isEmpty() && url == null && !fallback.isNullOrBlank()) {
-        CollapsibleMonoBox(fallback, maxCollapsedLines = if (watchMode) 6 else 10)
+    } else if ((outputObj == null || noHeaderAndNoFields) && !activity.output.isNullOrBlank()) {
+        CollapsibleMonoBox(
+            text = if (outputObj != null) prettyPrintJsonIfPossible(activity.output.orEmpty()) else activity.output.orEmpty(),
+            stateKey = "${activity.id}:browser-out",
+            maxCollapsedLines = if (watchMode) 6 else 12,
+            ultraNarrow = ultraNarrow,
+        )
+    } else if (noHeaderAndNoFields && activity.input.isNullOrBlank() && activity.output.isNullOrBlank() && !fallback.isNullOrBlank()) {
+        CollapsibleMonoBox(
+            text = fallback,
+            stateKey = "${activity.id}:browser-fallback",
+            maxCollapsedLines = if (watchMode) 6 else 10,
+            ultraNarrow = ultraNarrow,
+        )
     }
 }
 
@@ -794,6 +996,7 @@ private fun SearchDetailSection(
     onCopy: () -> Unit,
     onOpenUrl: (String) -> Unit,
     watchMode: Boolean,
+    ultraNarrow: Boolean,
 ) {
     val c = Tf.colors
     val query = remember(inputObj, activity.input) {
@@ -838,54 +1041,105 @@ private fun SearchDetailSection(
         ?: fallback
     if (resultsText != null) {
         val lines = remember(resultsText) { resultsText.lines().filter { it.isNotBlank() } }
-        val looksLikeCodeSearch = remember(lines) { lines.take(5).any { codeSearchLineRegex.matches(it) } }
+        val parsedLines = remember(lines) {
+            lines.map { line ->
+                val match = codeSearchLineRegex.matchEntire(line)
+                if (match != null) {
+                    ParsedSearchLine(
+                        raw = line,
+                        location = "${match.groupValues[1]}:${match.groupValues[2]}",
+                        snippet = match.groupValues[3].trim(),
+                    )
+                } else {
+                    ParsedSearchLine(raw = line, location = null, snippet = null)
+                }
+            }
+        }
+        val looksLikeCodeSearch = remember(parsedLines) { parsedLines.take(5).any { it.location != null } }
         if (looksLikeCodeSearch) {
-            var expanded by remember(resultsText) { mutableStateOf(false) }
+            var expanded by remember(activity.id) { mutableStateOf(false) }
             val limit = if (watchMode) 6 else 12
-            val shown = if (!expanded && lines.size > limit) lines.take(limit) else lines
+            val shown = if (!expanded && parsedLines.size > limit) parsedLines.take(limit) else parsedLines
             Column(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(c.s2).padding(8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 SelectionContainer {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        shown.forEach { line ->
-                            val match = codeSearchLineRegex.matchEntire(line)
-                            if (match != null) {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(
-                                        text = "${match.groupValues[1]}:${match.groupValues[2]}",
-                                        style = TrefoilType.mono.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
-                                        color = c.blue,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.widthIn(max = 180.dp),
-                                    )
-                                    Text(
-                                        text = match.groupValues[3].trim(),
-                                        style = TrefoilType.code.copy(fontSize = 11.5.sp, lineHeight = 16.sp),
-                                        color = c.text,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(if (ultraNarrow) 6.dp else 4.dp)) {
+                        shown.forEach { parsed ->
+                            if (parsed.location != null) {
+                                if (ultraNarrow) {
+                                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = parsed.location,
+                                            style = TrefoilType.mono.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                                            color = c.blue,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = parsed.snippet.orEmpty(),
+                                            style = TrefoilType.code.copy(fontSize = 11.5.sp, lineHeight = 16.sp),
+                                            color = c.text,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                } else {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            text = parsed.location,
+                                            style = TrefoilType.mono.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                                            color = c.blue,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.widthIn(max = 180.dp),
+                                        )
+                                        Text(
+                                            text = parsed.snippet.orEmpty(),
+                                            style = TrefoilType.code.copy(fontSize = 11.5.sp, lineHeight = 16.sp),
+                                            color = c.text,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
                                 }
                             } else {
-                                Text(line, style = TrefoilType.code.copy(fontSize = 11.5.sp), color = c.muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text(parsed.raw, style = TrefoilType.code.copy(fontSize = 11.5.sp), color = c.muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
                 }
-                if (lines.size > limit) {
-                    ExpandLinesToggle(expanded = expanded, totalLines = lines.size, onToggle = { expanded = !expanded })
+                if (parsedLines.size > limit) {
+                    ExpandLinesToggle(expanded = expanded, totalLines = parsedLines.size, onToggle = { expanded = !expanded })
                 }
             }
         } else {
-            CollapsibleMonoBox(resultsText, maxCollapsedLines = if (watchMode) 6 else 12)
+            CollapsibleMonoBox(
+                text = resultsText,
+                stateKey = "${activity.id}:search-out",
+                maxCollapsedLines = if (watchMode) 6 else 12,
+                ultraNarrow = ultraNarrow,
+            )
         }
     } else if (outputObj != null) {
         val fields = remember(outputObj) { jsonObjectToKvFields(outputObj) }
-        if (fields.isNotEmpty()) KvFieldList(title = tr("Result", "结果"), fields = fields, onOpenUrl = onOpenUrl)
+        if (fields.isNotEmpty()) {
+            KvFieldList(
+                title = tr("Result", "结果"),
+                fields = fields,
+                onOpenUrl = onOpenUrl,
+                ultraNarrow = ultraNarrow,
+            )
+        } else if (!activity.output.isNullOrBlank()) {
+            CollapsibleMonoBox(
+                text = prettyPrintJsonIfPossible(activity.output.orEmpty()),
+                stateKey = "${activity.id}:search-out-raw",
+                maxCollapsedLines = if (watchMode) 6 else 12,
+                ultraNarrow = ultraNarrow,
+            )
+        }
     }
 }
 
@@ -900,6 +1154,7 @@ private fun GenericToolDetailSection(
     onCopy: () -> Unit,
     onOpenUrl: (String) -> Unit,
     watchMode: Boolean,
+    ultraNarrow: Boolean,
 ) {
     val c = Tf.colors
     val inputFields = remember(inputObj) { inputObj?.let { jsonObjectToKvFields(it) }.orEmpty() }
@@ -938,9 +1193,15 @@ private fun GenericToolDetailSection(
             title = if (outputFields.isNotEmpty() || !activity.output.isNullOrBlank()) tr("Input", "参数") else null,
             fields = inputFields,
             onOpenUrl = onOpenUrl,
+            ultraNarrow = ultraNarrow,
         )
-    } else if (inputObj == null && !activity.input.isNullOrBlank()) {
-        CollapsibleMonoBox(activity.input.orEmpty(), maxCollapsedLines = if (watchMode) 6 else 10)
+    } else if (!activity.input.isNullOrBlank()) {
+        CollapsibleMonoBox(
+            text = if (inputObj != null) prettyPrintJsonIfPossible(activity.input.orEmpty()) else activity.input.orEmpty(),
+            stateKey = "${activity.id}:generic-in",
+            maxCollapsedLines = if (watchMode) 6 else 10,
+            ultraNarrow = ultraNarrow,
+        )
     }
 
     if (outputFields.isNotEmpty()) {
@@ -948,11 +1209,22 @@ private fun GenericToolDetailSection(
             title = tr("Output", "输出"),
             fields = outputFields,
             onOpenUrl = onOpenUrl,
+            ultraNarrow = ultraNarrow,
         )
-    } else if (outputObj == null && !activity.output.isNullOrBlank()) {
-        CollapsibleMonoBox(activity.output.orEmpty(), maxCollapsedLines = if (watchMode) 8 else 14)
-    } else if (inputFields.isEmpty() && outputFields.isEmpty() && !fallback.isNullOrBlank()) {
-        CollapsibleMonoBox(fallback, maxCollapsedLines = if (watchMode) 8 else 14)
+    } else if (!activity.output.isNullOrBlank()) {
+        CollapsibleMonoBox(
+            text = if (outputObj != null) prettyPrintJsonIfPossible(activity.output.orEmpty()) else activity.output.orEmpty(),
+            stateKey = "${activity.id}:generic-out",
+            maxCollapsedLines = if (watchMode) 8 else 14,
+            ultraNarrow = ultraNarrow,
+        )
+    } else if (inputFields.isEmpty() && outputFields.isEmpty() && activity.input.isNullOrBlank() && !fallback.isNullOrBlank()) {
+        CollapsibleMonoBox(
+            text = fallback,
+            stateKey = "${activity.id}:generic-fallback",
+            maxCollapsedLines = if (watchMode) 8 else 14,
+            ultraNarrow = ultraNarrow,
+        )
     }
 }
 
@@ -961,7 +1233,9 @@ private fun KvFieldList(
     title: String?,
     fields: List<ToolKvField>,
     onOpenUrl: (String) -> Unit,
+    ultraNarrow: Boolean = false,
 ) {
+    if (fields.isEmpty()) return
     val c = Tf.colors
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (!title.isNullOrBlank()) {
@@ -976,42 +1250,63 @@ private fun KvFieldList(
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             SelectionContainer {
-                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(if (ultraNarrow) 7.dp else 5.dp)) {
                     fields.forEach { field ->
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.Top,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = field.label,
-                                style = TrefoilType.meta.copy(fontSize = 11.5.sp),
-                                color = c.muted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.widthIn(min = 56.dp, max = 96.dp),
+                        val valueStyle = if (field.isCode || field.isUrl) {
+                            TrefoilType.mono.copy(
+                                fontSize = 11.5.sp,
+                                textDecoration = if (field.isUrl) TextDecoration.Underline else TextDecoration.None,
                             )
-                            Text(
-                                text = field.value,
-                                style = if (field.isCode || field.isUrl) {
-                                    TrefoilType.mono.copy(
-                                        fontSize = 11.5.sp,
-                                        textDecoration = if (field.isUrl) TextDecoration.Underline else TextDecoration.None,
-                                    )
-                                } else {
-                                    TrefoilType.meta.copy(fontSize = 12.sp)
-                                },
-                                color = when {
-                                    field.isError -> c.red
-                                    field.isUrl -> c.blue
-                                    else -> c.text
-                                },
-                                maxLines = 4,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .then(if (field.isUrl) Modifier.handPointer().clickable(role = Role.Button) { onOpenUrl(field.value) } else Modifier),
-                            )
+                        } else {
+                            TrefoilType.meta.copy(fontSize = 12.sp)
+                        }
+                        val valueColor = when {
+                            field.isError -> c.red
+                            field.isUrl -> c.blue
+                            else -> c.text
+                        }
+                        val valueClickMod = if (field.isUrl) Modifier.handPointer().clickable(role = Role.Button) { onOpenUrl(field.value) } else Modifier
+                        if (ultraNarrow) {
+                            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = field.label,
+                                    style = TrefoilType.meta.copy(fontSize = 11.sp),
+                                    color = c.muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = field.value,
+                                    style = valueStyle,
+                                    color = valueColor,
+                                    maxLines = 4,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.fillMaxWidth().then(valueClickMod),
+                                )
+                            }
+                        } else {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = field.label,
+                                    style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                                    color = c.muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(min = 56.dp, max = 96.dp),
+                                )
+                                Text(
+                                    text = field.value,
+                                    style = valueStyle,
+                                    color = valueColor,
+                                    maxLines = 4,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f).then(valueClickMod),
+                                )
+                            }
                         }
                     }
                 }
@@ -1023,16 +1318,23 @@ private fun KvFieldList(
 @Composable
 private fun CollapsibleMonoBox(
     text: String,
+    stateKey: Any = text,
     maxCollapsedLines: Int = 14,
     containerColor: Color = Tf.colors.s2,
     padding: androidx.compose.ui.unit.Dp = 8.dp,
+    ultraNarrow: Boolean = false,
 ) {
     val c = Tf.colors
     val lines = remember(text) { text.lines() }
-    var expanded by remember(text) { mutableStateOf(false) }
+    var expanded by remember(stateKey) { mutableStateOf(false) }
     val truncated = !expanded && lines.size > maxCollapsedLines
     val shownText = remember(text, expanded, maxCollapsedLines) {
         if (truncated) lines.take(maxCollapsedLines).joinToString("\n") else text
+    }
+    val scrollBoxModifier = if (!ultraNarrow && !expanded) {
+        Modifier.fillMaxWidth().heightIn(max = 260.dp).verticalScroll(rememberScrollState())
+    } else {
+        Modifier.fillMaxWidth()
     }
     Column(
         Modifier
@@ -1042,7 +1344,7 @@ private fun CollapsibleMonoBox(
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         SelectionContainer {
-            Box(Modifier.fillMaxWidth().heightIn(max = 260.dp).verticalScroll(rememberScrollState())) {
+            Box(scrollBoxModifier) {
                 Text(
                     text = shownText,
                     style = TrefoilType.code.copy(fontSize = 11.5.sp, lineHeight = 16.5.sp),

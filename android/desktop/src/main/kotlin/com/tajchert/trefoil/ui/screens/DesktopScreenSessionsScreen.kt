@@ -58,7 +58,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
@@ -85,6 +84,7 @@ import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.maxContentWidth
 import com.tajchert.trefoil.ui.adaptive.rememberTwoPaneState
 import com.tajchert.trefoil.ui.l10n
+import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import com.tajchert.trefoil.ui.platform.platformOpenExternalUrl
 import com.tajchert.trefoil.ui.shell.PanelActionEffect
 import com.tajchert.trefoil.ui.shell.SidePanelHost
@@ -122,10 +122,19 @@ fun ScreenSessionsScreen(
     val key = target?.key
     val controller = remember(key) { StreamController() }
     var status by remember(key, access) { mutableStateOf(StreamViewerStatus()) }
+    var openedExternally by remember(key, access) { mutableStateOf(false) }
     val transportConnected = state.connection == ConnectionStatus.Connected && state.environment?.id == viewerState.environmentId
     val connected = transportConnected && (access == null || isAccessCurrent(access))
     val ready = connected && access?.interactive == true && status.phase == StreamPhase.Streaming
     val canInput = ready && status.inputConnected
+
+    PlatformBackHandler(enabled = onLeave != null || fullscreen || target != null) {
+        when {
+            fullscreen -> onFullscreen(false)
+            target != null -> onClose()
+            else -> onLeave?.invoke()
+        }
+    }
 
     LaunchedEffect(state.environment?.id, state.selectedThreadId, state.connection, state.canRead, state.canWrite) {
         if (target == null && connectedForCatalog(state)) onRefresh()
@@ -141,6 +150,7 @@ fun ScreenSessionsScreen(
         ready = ready,
         canInput = canInput,
         status = status,
+        openedExternally = openedExternally,
         loading = viewerState.loading,
         error = viewerState.error,
         controller = controller,
@@ -149,6 +159,7 @@ fun ScreenSessionsScreen(
         onFullscreen = onFullscreen,
         viewerContent = viewerContent,
         onStatus = { status = it },
+        onExternalLaunchChanged = { openedExternally = it },
     )
     val stage = remember { movableContentOf { v: ViewerContext -> ViewerStage(v) } }
     val openFromCatalog: (ScreenTarget) -> Unit = { next ->
@@ -159,7 +170,7 @@ fun ScreenSessionsScreen(
     }
     val compactHeight = LocalCompactHeight.current
 
-    BoxWithConstraints(modifier.fillMaxSize().background(if (fullscreen) Color.Black else c.bg)) {
+    BoxWithConstraints(modifier.fillMaxSize().background(c.bg)) {
         val wide = maxWidth.value >= ListDetailMinWidthDp && panel == null
         val readable = maxWidth.value >= AdaptiveSpec.MediumMinWidth
         if (wide && !fullscreen) {
@@ -171,8 +182,8 @@ fun ScreenSessionsScreen(
 }
 
 /**
- * Desktop replacement for Android [StreamWebView]. Reports live status and provides a one-click action
- * to open the screen stream URL in the system default browser.
+ * Desktop replacement for Android [StreamWebView]. Distinguishes "ready to open in browser" from an active
+ * in-app media stream and provides a one-click action to open the stream URL in the system default browser.
  */
 @Composable
 fun StreamWebView(
@@ -183,18 +194,31 @@ fun StreamWebView(
     controller: StreamController,
     onStatus: (StreamViewerStatus) -> Unit,
     modifier: Modifier = Modifier,
+    onExternalLaunchChanged: (Boolean) -> Unit = {},
 ) {
     val c = Tf.colors
     val statusCallback by rememberUpdatedState(onStatus)
+    val externalLaunchCallback by rememberUpdatedState(onExternalLaunchChanged)
     val allowed = connected && target == access.target && validateScreenAccess(access, environment)
     var openError by remember(access) { mutableStateOf(false) }
+    var launchedExternal by remember(access) { mutableStateOf(false) }
     val streamUrl = remember(access) { buildStreamBrowserUrl(access) }
+
+    val launchInBrowser: () -> Boolean = {
+        val ok = platformOpenExternalUrl(streamUrl)
+        openError = !ok
+        if (ok) {
+            launchedExternal = true
+            externalLaunchCallback(true)
+        }
+        ok
+    }
 
     DisposableEffect(controller, streamUrl, allowed) {
         val lease = controller.attach { command ->
             if (!allowed) false
             else if (command == StreamCommand.Reload) {
-                openError = !platformOpenExternalUrl(streamUrl)
+                launchInBrowser()
                 true
             } else {
                 false
@@ -205,14 +229,17 @@ fun StreamWebView(
 
     LaunchedEffect(allowed, access, target) {
         if (allowed) {
+            // Desktop does not maintain an embedded media stream; keep phase non-Streaming so UI does not fake a live stream dot.
             statusCallback(
                 StreamViewerStatus(
-                    phase = StreamPhase.Streaming,
+                    phase = StreamPhase.Connecting,
                     inputConnected = false,
-                    canOperate = access.interactive,
+                    canOperate = false,
                 ),
             )
         } else {
+            launchedExternal = false
+            externalLaunchCallback(false)
             statusCallback(StreamViewerStatus(phase = StreamPhase.Stopped))
         }
     }
@@ -222,7 +249,7 @@ fun StreamWebView(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color(0xFF101014))
+            .background(c.bg)
             .padding(24.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -275,10 +302,17 @@ fun StreamWebView(
                 }
 
                 Text(
-                    text = tr(
-                        "Desktop opens interactive screen streams in your system browser.",
-                        "桌面端将在系统默认浏览器中打开实时屏幕串流。",
-                    ),
+                    text = if (launchedExternal) {
+                        tr(
+                            "Stream link opened in your system browser. Click below to open it again.",
+                            "已在系统默认浏览器中打开串流链接，可随时点击下方按钮再次打开。",
+                        )
+                    } else {
+                        tr(
+                            "Ready to open · Desktop launches interactive screen streams in your system browser.",
+                            "就绪待打开 · 桌面端将在系统默认浏览器中打开实时屏幕串流。",
+                        )
+                    },
                     style = TrefoilType.meta,
                     color = c.muted,
                 )
@@ -297,7 +331,7 @@ fun StreamWebView(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Button(
-                        onClick = { openError = !platformOpenExternalUrl(streamUrl) },
+                        onClick = { launchInBrowser() },
                         colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
                     ) {
                         Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(16.dp))
@@ -328,6 +362,7 @@ private class ViewerContext(
     val ready: Boolean,
     val canInput: Boolean,
     val status: StreamViewerStatus,
+    val openedExternally: Boolean,
     val loading: Boolean,
     val error: String?,
     val controller: StreamController,
@@ -336,8 +371,20 @@ private class ViewerContext(
     val onFullscreen: (Boolean) -> Unit,
     val viewerContent: (@Composable (StreamController, (StreamViewerStatus) -> Unit) -> Unit)?,
     val onStatus: (StreamViewerStatus) -> Unit,
+    val onExternalLaunchChanged: (Boolean) -> Unit,
 ) {
-    val statusText: String get() = viewerStatusText(connected, canInput, status)
+    val isDesktopExternalMode: Boolean get() = viewerContent == null
+    val isLiveStreaming: Boolean get() = connected && !isDesktopExternalMode && status.phase == StreamPhase.Streaming
+    val statusText: String
+        get() = when {
+            !connected -> l10n("Disconnected", "已断开")
+            isDesktopExternalMode -> when {
+                loading || access == null -> l10n("Preparing stream link…", "正在准备串流链接…")
+                openedExternally -> l10n("Opened in system browser", "已在系统浏览器中打开")
+                else -> l10n("Ready · open in browser", "就绪 · 待在浏览器中打开")
+            }
+            else -> viewerStatusText(connected, canInput, status)
+        }
     val canReconnect: Boolean get() = transportConnected && !loading
 }
 
@@ -364,11 +411,21 @@ private val ScreenTarget.subtitle: String
 
 @Composable
 private fun ViewerStage(v: ViewerContext) {
+    val c = Tf.colors
     val target = v.target ?: return
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    Box(Modifier.fillMaxSize().background(c.bg)) {
         if (v.access != null && v.environment != null) {
             if (v.viewerContent != null) v.viewerContent.invoke(v.controller, v.onStatus)
-            else StreamWebView(target, v.access, v.environment, v.connected, v.controller, v.onStatus, Modifier.fillMaxSize())
+            else StreamWebView(
+                target = target,
+                access = v.access,
+                environment = v.environment,
+                connected = v.connected,
+                controller = v.controller,
+                onStatus = v.onStatus,
+                modifier = Modifier.fillMaxSize(),
+                onExternalLaunchChanged = v.onExternalLaunchChanged,
+            )
         }
         val error = v.error ?: if (!v.connected) {
             tr("Reconnect to resume this screen.", "重新连接以恢复此屏幕。")
@@ -381,14 +438,14 @@ private fun ViewerStage(v: ViewerContext) {
         }
         if (error != null) {
             Column(Modifier.align(Alignment.Center).padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(Icons.Default.VideocamOff, null, tint = Color.White)
-                Text(error, Modifier.padding(vertical = 12.dp), color = Color.White, style = MaterialTheme.typography.bodyMedium)
+                Icon(Icons.Default.VideocamOff, null, tint = c.muted)
+                Text(error, Modifier.padding(vertical = 12.dp), color = c.text, style = MaterialTheme.typography.bodyMedium)
                 Button(onClick = v.reconnect, enabled = v.canReconnect) { Text(tr("Reconnect stream", "重新连接串流")) }
             }
-        } else if (v.loading || v.access == null || v.status.phase == StreamPhase.Connecting) {
+        } else if (v.loading || v.access == null || (!v.isDesktopExternalMode && v.status.phase == StreamPhase.Connecting)) {
             Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
                 CircularProgressIndicator(Modifier.size(28.dp))
-                Text(tr("Connecting screen…", "正在连接屏幕…"), Modifier.padding(top = 12.dp), color = Color.White)
+                Text(tr("Connecting screen…", "正在连接屏幕…"), Modifier.padding(top = 12.dp), color = c.text)
             }
         }
     }
@@ -449,8 +506,13 @@ private fun SinglePaneLayout(
                 Box(Modifier.fillMaxSize()) {
                     stage(v)
                     if (v.fullscreen) {
-                        Box(Modifier.align(Alignment.TopEnd).padding(12.dp)) {
-                            TfIconButton(Icons.Default.FullscreenExit, tr("Exit full screen", "退出全屏"), { v.onFullscreen(false) }, tint = Color.White)
+                        Surface(
+                            modifier = Modifier.align(Alignment.TopEnd).padding(12.dp),
+                            shape = CircleShape,
+                            color = c.s1.copy(alpha = 0.92f),
+                            border = BorderStroke(1.dp, c.line),
+                        ) {
+                            TfIconButton(Icons.Default.FullscreenExit, tr("Exit full screen", "退出全屏"), { v.onFullscreen(false) }, tint = c.text)
                         }
                     }
                 }
@@ -458,12 +520,17 @@ private fun SinglePaneLayout(
         }
         if (target != null && !v.fullscreen) {
             HorizontalDivider(color = c.line)
+            val statusDotColor = when {
+                v.isLiveStreaming -> c.green
+                v.isDesktopExternalMode && v.connected && v.openedExternally -> c.accent
+                else -> c.muted
+            }
             Surface(color = c.s1) {
                 Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(6.dp).background(if (v.status.phase == StreamPhase.Streaming) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape))
-                    Text(v.statusText, Modifier.padding(start = 8.dp).weight(1f), style = MaterialTheme.typography.labelSmall)
+                    Box(Modifier.size(6.dp).background(statusDotColor, CircleShape))
+                    Text(v.statusText, Modifier.padding(start = 8.dp).weight(1f), style = MaterialTheme.typography.labelSmall, color = c.text)
                     if (v.access != null) {
-                        TfIconButton(Icons.Default.Refresh, tr("Reconnect stream", "重新连接串流"), v.reconnect, enabled = v.canReconnect)
+                        TfIconButton(Icons.Default.Refresh, tr("Reconnect stream", "重新连接串流"), v.reconnect, enabled = v.canReconnect, tint = c.text)
                     }
                 }
             }
@@ -556,12 +623,17 @@ private fun SessionsHeader(
 private fun ViewerTopBar(v: ViewerContext, height: Dp) {
     val c = Tf.colors
     val target = v.target ?: return
+    val statusDotColor = when {
+        v.isLiveStreaming -> c.green
+        v.isDesktopExternalMode && v.connected && v.openedExternally -> c.accent
+        else -> c.muted
+    }
     Row(
         Modifier.fillMaxWidth().height(height).background(c.s1).padding(start = 16.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Box(Modifier.size(8.dp).background(if (v.status.phase == StreamPhase.Streaming) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape))
+        Box(Modifier.size(8.dp).background(statusDotColor, CircleShape))
         Column(Modifier.weight(1f)) {
             Text(target.title, style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(v.statusText, style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)

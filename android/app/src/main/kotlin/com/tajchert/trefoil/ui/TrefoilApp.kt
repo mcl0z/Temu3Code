@@ -466,24 +466,44 @@ fun TrefoilApp(
             else state.localServers.servers.filter { it.belongsToThread(selectedId) }
         }
         val inboxUi = LocalInboxUi.current
-        val shell = ShellActions(
-            onMachines = { navigate(ShellDestination.Machines); showThread = false },
-            onConnectMachine = { adding = true },
-            onInbox = { navigate(ShellDestination.Inbox) },
-            inboxNeedsYou = inboxUi.aggregation.totalNeedsYou,
-            onScreens = if (connected) ({ navigate(ShellDestination.Screens) }) else null,
-            onDevServers = if (portsAvailable) ({ navigate(ShellDestination.Servers) }) else null,
-            // Offline the screen shows cached limits; only a connection that can read usage fetches (the effect above covers a later connect).
-            onIssues = if (issuesAvailable) ({ issueDetailOpen = false; navigate(ShellDestination.Issues) }) else null,
-            onUsage = if (connected) ({ usageTab = 0; navigate(ShellDestination.Usage); if (state.canReadUsage) onOpenUsage() }) else null,
-            onSettings = { navigate(ShellDestination.Settings) },
-            onDisconnect = if (connected) ({ onDisconnect(); navigate(ShellDestination.Machines); showThread = false }) else null,
-            keepConnected = keepConnected,
-            onKeepConnectedChange = onKeepConnectedChange,
-            agentNotifications = agentNotifications,
-            onAgentNotificationsChange = onAgentNotificationsChange,
-            onDockBrowserBesideThread = if (portsAvailable) dockBrowserBesideThread else null,
-        )
+        val latestNavigate by rememberUpdatedState(navigate)
+        val latestOnDisconnect by rememberUpdatedState(onDisconnect)
+        val latestOnOpenUsage by rememberUpdatedState(onOpenUsage)
+        val latestCanReadUsage by rememberUpdatedState(state.canReadUsage)
+        val latestOnKeepConnectedChange by rememberUpdatedState(onKeepConnectedChange)
+        val latestOnAgentNotificationsChange by rememberUpdatedState(onAgentNotificationsChange)
+        val latestDockBrowserBesideThread by rememberUpdatedState(dockBrowserBesideThread)
+        val inboxNeedsYou = inboxUi.aggregation.totalNeedsYou
+        val isDesktop = settingsActions.isDesktop
+        val shell = remember(
+            connected,
+            portsAvailable,
+            issuesAvailable,
+            inboxNeedsYou,
+            keepConnected,
+            agentNotifications,
+            isDesktop,
+        ) {
+            ShellActions(
+                onMachines = { latestNavigate(ShellDestination.Machines); showThread = false },
+                onConnectMachine = { adding = true },
+                onInbox = { latestNavigate(ShellDestination.Inbox) },
+                inboxNeedsYou = inboxNeedsYou,
+                onScreens = if (connected) ({ latestNavigate(ShellDestination.Screens) }) else null,
+                onDevServers = if (portsAvailable) ({ latestNavigate(ShellDestination.Servers) }) else null,
+                // Offline the screen shows cached limits; only a connection that can read usage fetches (the effect above covers a later connect).
+                onIssues = if (issuesAvailable) ({ issueDetailOpen = false; latestNavigate(ShellDestination.Issues) }) else null,
+                onUsage = if (connected) ({ usageTab = 0; latestNavigate(ShellDestination.Usage); if (latestCanReadUsage) latestOnOpenUsage() }) else null,
+                onSettings = { latestNavigate(ShellDestination.Settings) },
+                onDisconnect = if (connected) ({ latestOnDisconnect(); latestNavigate(ShellDestination.Machines); showThread = false }) else null,
+                keepConnected = keepConnected,
+                onKeepConnectedChange = if (isDesktop) null else ({ latestOnKeepConnectedChange(it) }),
+                agentNotifications = agentNotifications,
+                onAgentNotificationsChange = if (isDesktop) null else ({ latestOnAgentNotificationsChange(it) }),
+                onDockBrowserBesideThread = if (portsAvailable) ({ latestDockBrowserBesideThread() }) else null,
+                isDesktop = isDesktop,
+            )
+        }
         val needsYouThreads = remember(state.threads) { needsYouThreads(state.threads) }
         val needsYou = needsYouThreads.size
         // The conversation counts as open only while it is on screen; the list, machines, usage and screens hide it.
@@ -1088,7 +1108,7 @@ fun TrefoilApp(
                                         SidePanelTab.Preview -> devServersSurface(Modifier.fillMaxSize())
                                         SidePanelTab.Screens -> screensSurface(Modifier.fillMaxSize())
                                         // Opening a child keeps the roster beside it; the tab follows the new thread's roster.
-                                        SidePanelTab.Agents -> roster?.let { SidePanelAgents(it, state.providers, state.models, steadyWrite, openSideThread, onStopSubagent, Modifier.fillMaxSize(), threads = state.threads) }
+                                        SidePanelTab.Agents -> roster?.let { SidePanelAgents(it, state.providers, state.models, steadyWrite, openSideThread, onStopSubagent, Modifier.fillMaxSize(), threads = state.threads, threadId = state.selectedThreadId) }
                                         // The read-only inspector of a subagent or side chat; its header actions are offered to the tab bar while it shows.
                                         SidePanelTab.Thread -> inspectorThreadId?.let { id ->
                                             val addToChat = addToChatReference(state, id)
@@ -1170,7 +1190,7 @@ fun TrefoilApp(
                 // The pull request panel where no panel can dock: an adaptive sheet over the conversation.
                 if (presentation.prSheet && panelTab == SidePanelTab.PullRequest && hasPullRequests && connected) PullRequestSheet(state, pullRequests, closePanel)
                 if ((showAgents || presentation.agentsSheet) && roster != null) ThreadAgentsSheet(roster, state.providers, state.models, steadyWrite,
-                    { showAgents = false; if (presentation.agentsSheet) closePanel() }, { id -> showAgents = false; if (presentation.agentsSheet) closePanel(); openSideThread(id) }, onStopSubagent, threads = state.threads)
+                    { showAgents = false; if (presentation.agentsSheet) closePanel() }, { id -> showAgents = false; if (presentation.agentsSheet) closePanel(); openSideThread(id) }, onStopSubagent, threads = state.threads, threadId = state.selectedThreadId)
                 if (showIssueLinks && issueLinks.isNotEmpty()) ThreadIssueLinksSheet(issueLinks, onOpen = { showIssueLinks = false; openIssueDetail(it, canDock) }, onDismiss = { showIssueLinks = false },
                     onUnlink = if (state.connection == ConnectionStatus.Connected && state.canWriteThreads && state.issuesSupported) ({ link -> issues.onUnlinkIssue(link.key) }) else null,
                     unlinkEnabled = issues.linkPending == null)

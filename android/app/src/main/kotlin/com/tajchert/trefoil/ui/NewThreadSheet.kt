@@ -212,8 +212,9 @@ internal fun NewThreadSheetContent(
     var createIfMissing by rememberSaveable { mutableStateOf(false) }
     var launchingProject by remember { mutableStateOf(false) }
     var launchError by remember { mutableStateOf<String?>(null) }
-    // Model and access stay unset (-1 / null) until the user or a stored draft picks one: the project's T3 defaults apply.
-    var modelIndex by rememberSaveable { mutableIntStateOf(-1) }
+    // Model (stable (instanceId, model) key) and access stay unset (null) until the user or a stored draft picks one: the project's T3 defaults apply.
+    var chosenModelInstanceId by rememberSaveable { mutableStateOf<String?>(null) }
+    var chosenModelId by rememberSaveable { mutableStateOf<String?>(null) }
     var chosenMode by rememberSaveable { mutableStateOf<String?>(null) }
     var prompt by rememberSaveable { mutableStateOf(if (projectId.isNotEmpty()) composerDrafts.get(ComposerDraftKey.NewThread(environmentId.orEmpty(), projectId))?.text.orEmpty() else "") }
     // True once the user changed text, directory or settings: a draft that loads later must not overwrite that.
@@ -241,7 +242,19 @@ internal fun NewThreadSheetContent(
     var envMenu by rememberSaveable { mutableStateOf(false) }
     var modelMenu by rememberSaveable { mutableStateOf(false) }
     val defaults = state.newThreadSettings(effectiveProjectId.ifEmpty { null })
-    val model = state.models.getOrNull(modelIndex) ?: defaults.model
+    fun resolveChosenModel(
+        instanceId: String? = chosenModelInstanceId,
+        modelId: String? = chosenModelId,
+        fallbackProjectId: String? = effectiveProjectId.ifEmpty { null },
+    ): ModelOption? {
+        val explicit = if (instanceId != null && modelId != null) {
+            state.models.firstOrNull { it.instanceId == instanceId && it.model == modelId }
+        } else {
+            null
+        }
+        return explicit ?: state.newThreadSettings(fallbackProjectId).model
+    }
+    val model = resolveChosenModel()
     val previewDraft = model?.let { ThreadDraft(effectiveProjectId, it, RuntimeMode.Auto) }
     // Warm up per-cwd harness slash commands & skills as soon as a directory and model are picked.
     val sheetSlashTrigger = if (!state.busy && !launchingProject && loaded) detectSlashTrigger(prompt, prompt.length) else null
@@ -261,10 +274,14 @@ internal fun NewThreadSheetContent(
         if (touched || environmentId == null || !loaded || openProjectId == null || effectiveProjectId.isEmpty()) return@LaunchedEffect
         val saved = composerDrafts.get(ComposerDraftKey.NewThread(environmentId, effectiveProjectId)) ?: return@LaunchedEffect
         if (prompt.isBlank() && saved.text.isNotBlank()) prompt = saved.text
-        state.models.indexOfFirst { it.instanceId == saved.modelInstanceId && it.model == saved.model }.takeIf { it >= 0 }?.let { modelIndex = it }
+        val savedModel = state.models.firstOrNull { it.instanceId == saved.modelInstanceId && it.model == saved.model }
+        if (savedModel != null) {
+            chosenModelInstanceId = savedModel.instanceId
+            chosenModelId = savedModel.model
+        }
         saved.runtimeMode?.let { chosenMode = it }
         saved.envMode?.let { chosenEnv = it }
-        val restored = state.models.getOrNull(modelIndex) ?: state.newThreadSettings(effectiveProjectId).model
+        val restored = savedModel ?: resolveChosenModel(fallbackProjectId = effectiveProjectId)
         restored.offeredEffort(saved.effort)?.let { chosenEffort = it }
         restored.offeredFast(saved.fastMode)?.let { chosenFast = it }
     }
@@ -273,10 +290,19 @@ internal fun NewThreadSheetContent(
     val envMode = ThreadEnvMode.fromWire(chosenEnv) ?: defaults.envMode
     // Write-through: every user change goes to the store (it debounces); initial composition never writes, so it cannot
     // overwrite a draft that has not loaded yet.
-    fun persist(text: String = prompt, index: Int = modelIndex, modeWire: String = chosenMode ?: mode.wire, effort: String? = chosenEffort, fast: Boolean? = chosenFast, envWire: String = chosenEnv ?: envMode.wire, id: String = effectiveProjectId) {
+    fun persist(
+        text: String = prompt,
+        modelInstanceId: String? = chosenModelInstanceId,
+        modelId: String? = chosenModelId,
+        modeWire: String = chosenMode ?: mode.wire,
+        effort: String? = chosenEffort,
+        fast: Boolean? = chosenFast,
+        envWire: String = chosenEnv ?: envMode.wire,
+        id: String = effectiveProjectId,
+    ) {
         val env = environmentId ?: return
         if (id.isEmpty() || !loaded) return
-        val chosen = state.models.getOrNull(index) ?: state.newThreadSettings(id).model
+        val chosen = resolveChosenModel(modelInstanceId, modelId, id)
         if (composerDrafts.get(ComposerDraftKey.NewThread(env, id)) == null && id !in createdHere) createdHere = createdHere + id
         composerDrafts.updateDraft(ComposerDraftKey.NewThread(env, id), text, chosen?.instanceId, chosen?.model, modeWire.takeIf { chosen != null }, chosen.offeredEffort(effort), chosen.offeredFast(fast), envWire)
     }
@@ -305,7 +331,10 @@ internal fun NewThreadSheetContent(
         if (target != null) {
             projectId = matchedId
             if (target.hasContent()) prompt = target.text
-            state.models.indexOfFirst { it.instanceId == target.modelInstanceId && it.model == target.model }.takeIf { it >= 0 }?.let { modelIndex = it }
+            state.models.firstOrNull { it.instanceId == target.modelInstanceId && it.model == target.model }?.let { matched ->
+                chosenModelInstanceId = matched.instanceId
+                chosenModelId = matched.model
+            }
             target.runtimeMode?.let { chosenMode = it }
             chosenEnv = target.envMode
             chosenEffort = target.effort
@@ -583,7 +612,15 @@ internal fun NewThreadSheetContent(
         // Outside the layout branches so the picker keeps its place when the dialog crosses 840dp; it is a window of its own.
         if (modelMenu) ModelPickerSheet(
             models = state.models, providers = state.providers, current = model, explicit = explicitOptions, enabled = loaded, dismiss = { modelMenu = false },
-            onSetModel = { option -> state.models.indexOfFirst { it.sameModelAs(option) }.takeIf { it >= 0 && loaded }?.let { index -> modelIndex = index; touched = true; persist(index = index) } },
+            onSetModel = { option ->
+                val matched = state.models.firstOrNull { it.sameModelAs(option) }
+                if (matched != null && loaded) {
+                    chosenModelInstanceId = matched.instanceId
+                    chosenModelId = matched.model
+                    touched = true
+                    persist(modelInstanceId = matched.instanceId, modelId = matched.model)
+                }
+            },
             // An effort pick takes the chosenEffort path, the Fast switch the chosenFast one; both persist with the draft.
             onSetModelOption = { id, value ->
                 val effortId = model?.reasoning?.id

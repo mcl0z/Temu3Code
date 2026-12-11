@@ -11,6 +11,7 @@ import com.tajchert.trefoil.core.model.SshHostKey
 import com.tajchert.trefoil.core.model.candidateRoutes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -93,6 +94,8 @@ class MultiMachineInboxController(
     private val machineErrors = mutableMapOf<String, String>()
     private val activeRefreshJobs = mutableMapOf<String, Job>()
     private var cacheLoadJob: Job? = null
+    private var snapshotSeq = 0L
+    private var publishedSeq = 0L
 
     private val _result = MutableStateFlow(InboxAggregationResult())
     val result: StateFlow<InboxAggregationResult> = _result.asStateFlow()
@@ -226,15 +229,23 @@ class MultiMachineInboxController(
     }
 
     private fun loadCachesFromDisk(environments: List<SavedEnvironment>) {
-        cacheLoadJob?.cancel()
-        cacheLoadJob = scope.launch(Dispatchers.IO) {
+        val oldJob: Job?
+        val nextJob = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             val loaded = mutableMapOf<String, CachedShell>()
             for (env in environments) {
-                val cached = runCatching { shellCache.read(env.id) }.getOrNull()
+                val cached = try {
+                    shellCache.read(env.id)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
                 if (cached != null) loaded[env.id] = cached
             }
             synchronized(lock) {
+                val validIds = savedEnvironments.mapTo(HashSet()) { it.id }
                 for ((id, shell) in loaded) {
+                    if (id !in validIds) continue
                     val existing = cachedShells[id]
                     if (existing == null || shell.savedAtMillis >= existing.savedAtMillis) {
                         cachedShells[id] = shell
@@ -243,12 +254,19 @@ class MultiMachineInboxController(
             }
             recompute()
         }
+        synchronized(lock) {
+            oldJob = cacheLoadJob
+            cacheLoadJob = nextJob
+        }
+        oldJob?.cancel()
+        nextJob.start()
     }
 
     private fun launchShortRefresh(environment: SavedEnvironment, manual: Boolean) {
-        synchronized(lock) {
+        val job = synchronized(lock) {
             if (activeRefreshJobs[environment.id]?.isActive == true) return
             if (!manual && !visible) return
+            if (savedEnvironments.none { it.id == environment.id }) return
             val now = clockMillis()
             if (!manual && !shouldAutoRefreshInboxMachine(
                     isCurrent = environment.id == liveState.environment?.id,
@@ -262,33 +280,35 @@ class MultiMachineInboxController(
             lastAttemptAt[environment.id] = now
             refreshingIds += environment.id
             machineErrors.remove(environment.id)
+            scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                try {
+                    refreshSemaphore.withPermit {
+                        fetchOneMachineShell(environment)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    synchronized(lock) {
+                        if (savedEnvironments.any { it.id == environment.id }) {
+                            machineErrors[environment.id] = e.message?.take(120) ?: "Refresh failed"
+                        }
+                    }
+                } finally {
+                    val self = coroutineContext[Job]
+                    synchronized(lock) {
+                        if (activeRefreshJobs[environment.id] === self) {
+                            activeRefreshJobs.remove(environment.id)
+                            refreshingIds.remove(environment.id)
+                        } else if (activeRefreshJobs[environment.id]?.isActive != true) {
+                            refreshingIds.remove(environment.id)
+                        }
+                    }
+                    recompute()
+                }
+            }.also { activeRefreshJobs[environment.id] = it }
         }
         recompute()
-
-        val job = scope.launch(Dispatchers.IO) {
-            try {
-                refreshSemaphore.withPermit {
-                    fetchOneMachineShell(environment)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                synchronized(lock) {
-                    machineErrors[environment.id] = e.message?.take(120) ?: "Refresh failed"
-                }
-            } finally {
-                synchronized(lock) {
-                    refreshingIds.remove(environment.id)
-                    if (activeRefreshJobs[environment.id]?.isActive != true) {
-                        activeRefreshJobs.remove(environment.id)
-                    }
-                }
-                recompute()
-            }
-        }
-        synchronized(lock) {
-            activeRefreshJobs[environment.id] = job
-        }
+        job.start()
     }
 
     private suspend fun fetchOneMachineShell(environment: SavedEnvironment) {
@@ -332,14 +352,25 @@ class MultiMachineInboxController(
             result ?: throw (lastError ?: IllegalStateException("Could not connect"))
         }
 
+        // Verify the environment is still saved before persisting to disk or memory.
+        val stillSavedBeforeWrite = synchronized(lock) { savedEnvironments.any { it.id == environment.id } }
+        if (!stillSavedBeforeWrite) return
+
         // Persist updated shell snapshot back to local encrypted cache.
         val ticket = shellCache.ticket(environment.id)
-        runCatching { shellCache.write(cached, ticket) }
+        try {
+            shellCache.write(cached, ticket)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+        }
 
         synchronized(lock) {
-            cachedShells[environment.id] = cached
-            machineErrors.remove(environment.id)
-            lastAttemptAt[environment.id] = cached.savedAtMillis
+            if (savedEnvironments.any { it.id == environment.id }) {
+                cachedShells[environment.id] = cached
+                machineErrors.remove(environment.id)
+                lastAttemptAt[environment.id] = cached.savedAtMillis
+            }
         }
     }
 
@@ -417,10 +448,12 @@ class MultiMachineInboxController(
     }
 
     private fun recompute(refreshLiveTimestamp: Boolean = false) {
+        val seq: Long
         val snapshots: List<InboxMachineSnapshot>
         val anyRefreshing: Boolean
         val now = clockMillis()
         synchronized(lock) {
+            seq = ++snapshotSeq
             val state = liveState
             val currentEnv = state.environment
             val machines = buildList {
@@ -478,8 +511,14 @@ class MultiMachineInboxController(
             }
             anyRefreshing = refreshingIds.isNotEmpty()
         }
-        _isRefreshingAny.value = anyRefreshing
-        _result.value = aggregateInbox(snapshots, nowMillis = now)
+        val aggregated = aggregateInbox(snapshots, nowMillis = now)
+        synchronized(lock) {
+            if (seq > publishedSeq) {
+                publishedSeq = seq
+                _isRefreshingAny.value = anyRefreshing
+                _result.value = aggregated
+            }
+        }
     }
 
     companion object {

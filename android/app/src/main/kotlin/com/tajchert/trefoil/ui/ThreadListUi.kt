@@ -40,6 +40,15 @@ internal data class ThreadIndicator(val label: String, val kind: String)
 /** Indicator kinds [threadConnectionIndicator] produces. */
 internal val ThreadConnectionKinds = setOf("connecting", "reconnecting", "offline")
 
+private val ActiveConnectionStatuses = setOf("preparing", "queued", "starting", "running", "waiting")
+private val AwaitingInputStatuses = setOf("waiting_for_input", "awaiting_input")
+internal val WorkingRunStatuses = setOf("preparing", "queued", "starting", "running", "waiting", "working", "streaming")
+private val ErrorRunStatuses = setOf("failed", "error", "interrupted")
+private val LiveSubagentStatuses = setOf("preparing", "starting", "running", "waiting")
+private val FailedRunStatuses = setOf("failed", "error")
+internal val NeedsYouIndicatorKinds = setOf("attention", "input")
+private val ActiveConnections = setOf(ConnectionStatus.Connecting, ConnectionStatus.Reconnecting, ConnectionStatus.Connected)
+
 /**
  * T3 `resolveThreadConnectionStatus`: a thread the agent is still running (or idle on background work holding its
  * completion) shows the environment's connection instead, since its status can no longer be trusted. Null when the
@@ -48,7 +57,7 @@ internal val ThreadConnectionKinds = setOf("connecting", "reconnecting", "offlin
 internal fun threadConnectionIndicator(thread: ThreadSummary, connection: ConnectionStatus): ThreadIndicator? {
     val held = thread.completionHeldBackgroundWork && thread.status != "failed"
     val status = (thread.activityRunStatus ?: thread.status).lowercase(Locale.ROOT)
-    if (!held && status !in setOf("preparing", "queued", "starting", "running", "waiting")) return null
+    if (!held && status !in ActiveConnectionStatuses) return null
     return when (connection) {
         ConnectionStatus.Connected -> null
         ConnectionStatus.Connecting -> ThreadIndicator(l10n("Connecting", "连接中"), "connecting")
@@ -71,11 +80,11 @@ internal fun threadIndicator(thread: ThreadSummary, connection: ConnectionStatus
         child != null && child != "auth_refresh" -> ThreadIndicator(l10n("Needs approval", "需要批准"), "attention")
         own != null || child != null -> ThreadIndicator(l10n("Needs attention", "需要处理"), "attention")
         status.contains("approval") -> ThreadIndicator(l10n("Needs approval", "需要批准"), "attention")
-        status in setOf("waiting_for_input", "awaiting_input") -> ThreadIndicator(l10n("Needs input", "需要输入"), "input")
+        status in AwaitingInputStatuses -> ThreadIndicator(l10n("Needs input", "需要输入"), "input")
         offline != null -> offline
         thread.blockedOnThreadWait == true -> ThreadIndicator(l10n("Waiting", "等待中"), "waiting")
-        status in setOf("preparing", "queued", "starting", "running", "waiting", "working", "streaming") -> ThreadIndicator(if (status == "queued") l10n("Queued", "排队中") else l10n("Working", "处理中"), "working")
-        status in setOf("failed", "error", "interrupted") -> ThreadIndicator(if (status == "interrupted") l10n("Interrupted", "已中断") else l10n("Failed", "失败"), "error")
+        status in WorkingRunStatuses -> ThreadIndicator(if (status == "queued") l10n("Queued", "排队中") else l10n("Working", "处理中"), "working")
+        status in ErrorRunStatuses -> ThreadIndicator(if (status == "interrupted") l10n("Interrupted", "已中断") else l10n("Failed", "失败"), "error")
         status == "idle" -> ThreadIndicator(l10n("Waiting", "等待中"), "waiting")
         else -> ThreadIndicator(l10n("Ready", "就绪"), "ready")
     }
@@ -114,7 +123,7 @@ internal fun threadListRows(threads: List<ThreadSummary>, environmentId: String?
         }
         if (child.relationshipToParent != "subagent" || child.isProviderNativeSubagentThread()) return@forEach
         val live = if (child.activityRunStatusPresent) child.activityRunStatus != null
-            else child.status in setOf("preparing", "starting", "running", "waiting")
+            else child.status in LiveSubagentStatuses
         val liveRequest = if (live) ownRequest else null
         val request = liveRequest ?: if (child.backgroundWorkNeedsUserAction) "user_input" else null
         val rollsUp = when (request) {
@@ -132,7 +141,7 @@ internal fun threadListRows(threads: List<ThreadSummary>, environmentId: String?
         }
     }
     val movedCopies = movedThreadCopyIds(threads, environmentId)
-    return threads.filter { it.deletedAt == null && it.relationshipToParent != "subagent" && !it.sideChat && it.id !in movedCopies }.map {
+    return threads.filter { it.deletedAt == null && it.relationshipToParent != "subagent" && !it.sideChat && !it.workflowStep && it.id !in movedCopies }.map {
         val request = requests[it.id] ?: it.pendingChildRequestKind
         if (request == it.pendingChildRequestKind) it else it.copy(pendingChildRequestKind = request)
     }
@@ -169,7 +178,7 @@ private fun threadIsSnoozed(
     }
     if (thread.pendingChildRequestKind != null || thread.pendingGuestMessageCount > 0) return false
     val runtimeStatus = if (thread.completionHeldBackgroundWork && thread.status != "failed") "idle" else thread.activityRunStatus ?: thread.status
-    if (runtimeStatus in setOf("failed", "error")) {
+    if (runtimeStatus in FailedRunStatuses) {
         val failed = if (thread.latestRunId != null && thread.status == "failed") parse(thread.latestRunCompletedAt) else parse(thread.updatedAt)
         val snoozed = parse(thread.snoozedAt)
         if (snoozed == null || failed != null && failed > snoozed) return false
@@ -180,17 +189,17 @@ private fun threadIsSnoozed(
 internal fun threadIsWorking(thread: ThreadSummary): Boolean {
     if (thread.pendingRequestKind != null && thread.pendingRequestKind != "auth_refresh" || thread.backgroundWorkNeedsUserAction || thread.pendingChildRequestKind != null) return false
     val status = if (thread.completionHeldBackgroundWork && thread.status != "failed") "idle" else thread.activityRunStatus ?: thread.status
-    val active = status in setOf("preparing", "queued", "starting", "running", "waiting", "working", "streaming")
+    val active = status in WorkingRunStatuses
     val idle = status == "idle" && (thread.latestRunId != null || thread.activeProviderThreadId != null || thread.completionHeldBackgroundWork)
     if (!active && !idle) return false
-    val terminalRun = thread.latestRunId != null && thread.status !in setOf("preparing", "queued", "starting", "running", "waiting") && thread.activeRunId != thread.latestRunId
+    val terminalRun = thread.latestRunId != null && thread.status !in ActiveConnectionStatuses && thread.activeRunId != thread.latestRunId
     return !(thread.interactionMode == "plan" && thread.hasActionableProposedPlan && terminalRun)
 }
 
 private fun threadHasFailure(thread: ThreadSummary): Boolean {
     val status = (if (thread.completionHeldBackgroundWork && thread.status != "failed") "idle" else thread.activityRunStatus ?: thread.status)
         .lowercase(Locale.ROOT)
-    return status in setOf("failed", "error")
+    return status in FailedRunStatuses
 }
 
 private fun threadNeedsGroupAttention(thread: ThreadSummary): Boolean =
@@ -305,7 +314,7 @@ internal enum class ThreadFilter { All, NeedsYou, Working }
 /** A presentation group of the list. [folded] groups render as a single expandable row (Settled, Archived). */
 internal data class ThreadSection(val title: String, val threads: List<ThreadSummary>, val folded: Boolean = false)
 
-internal fun threadNeedsYou(thread: ThreadSummary): Boolean = threadIndicator(thread).kind in setOf("attention", "input")
+internal fun threadNeedsYou(thread: ThreadSummary): Boolean = threadIndicator(thread).kind in NeedsYouIndicatorKinds
 
 /**
  * Maps T3's shelves onto the design's grouping without changing membership rules: open threads that need a
@@ -346,28 +355,30 @@ private val defaultExpanded = listOf("Drafts", "Needs you", "Pinned", "Working",
  * Unsent new-thread prompts to list for [environmentId], newest first: only drafts with text whose project is in [projects]
  * (a draft of a missing project stays stored but hidden), narrowed by the project filter and the search query.
  */
-internal fun threadDraftRows(drafts: Map<ComposerDraftKey, ComposerDraft>, environmentId: String?, projects: Map<String, Project>, projectId: String?, query: String = ""): List<Pair<ComposerDraft, Project>> =
-    drafts.values.mapNotNull { draft ->
+internal fun threadDraftRows(drafts: Map<ComposerDraftKey, ComposerDraft>, environmentId: String?, projects: Map<String, Project>, projectId: String?, query: String = ""): List<Pair<ComposerDraft, Project>> {
+    val trimmedQuery = query.trim()
+    return drafts.values.mapNotNull { draft ->
         val key = draft.key as? ComposerDraftKey.NewThread ?: return@mapNotNull null
         if (key.environmentId != environmentId || !draft.hasContent() || (projectId != null && key.projectId != projectId)) return@mapNotNull null
         val project = projects[key.projectId] ?: return@mapNotNull null
-        if (query.isNotBlank() && !draft.text.contains(query.trim(), ignoreCase = true) && !project.title.contains(query.trim(), ignoreCase = true)) return@mapNotNull null
+        if (trimmedQuery.isNotEmpty() && !draft.text.contains(trimmedQuery, ignoreCase = true) && !project.title.contains(trimmedQuery, ignoreCase = true)) return@mapNotNull null
         draft to project
     }.sortedByDescending { it.first.updatedAtMillis }
+}
 
 /**
  * The machine has no shell snapshot yet ([ClientState.shellLoaded]) while a connection is being made or is live: the
  * list shows placeholder rows, never "no threads", until the first snapshot arrives.
  */
 internal fun threadListLoading(state: ClientState): Boolean = !state.hasShellRows() &&
-    state.connection in setOf(ConnectionStatus.Connecting, ConnectionStatus.Reconnecting, ConnectionStatus.Connected)
+    state.connection in ActiveConnections
 
 /**
  * Rows on screen are not live yet: kept from an earlier connection or restored from the on-device cache while the
  * connection is made, or resuming before its `synchronized` marker. The list shows them under the progress bar.
  */
 internal fun threadListUpdating(state: ClientState): Boolean = state.shellLoaded && !state.shellLive && state.threads.isNotEmpty() &&
-    state.connection in setOf(ConnectionStatus.Connecting, ConnectionStatus.Reconnecting, ConnectionStatus.Connected)
+    state.connection in ActiveConnections
 
 /** "No threads" is a fact only about a loaded shell; while it is loading or never loaded the list stays blank. */
 internal fun threadListShowsEmpty(state: ClientState): Boolean = state.hasShellRows() && !state.busy
@@ -418,7 +429,8 @@ internal fun bulkSelectableThreadIds(threads: List<ThreadSummary>): List<String>
                 !it.archived &&
                 it.archivedAt == null &&
                 it.relationshipToParent != "subagent" &&
-                !it.sideChat
+                !it.sideChat &&
+                !it.workflowStep
         }
         .map { it.id }
         .distinct()
@@ -460,8 +472,15 @@ internal fun ThreadList(
     LaunchedEffect(projects, projectId) { if (projectId != null && projectId !in projects) projectId = null }
     val listed = remember(state.threads, state.environment?.id) { threadListRows(state.threads, state.environment?.id) }
     val inProject = remember(listed, projectId) { listed.filter { projectId == null || it.projectId == projectId } }
-    val filtered = remember(query, inProject, projects) {
-        inProject.filter { thread -> query.isBlank() || listOf(thread.title, thread.latestMessage, projects[thread.projectId]?.title.orEmpty(), thread.branch.orEmpty()).any { it.contains(query.trim(), ignoreCase = true) } }
+    val trimmedQuery = query.trim()
+    val filtered = remember(trimmedQuery, inProject, projects) {
+        if (trimmedQuery.isEmpty()) inProject
+        else inProject.filter { thread ->
+            thread.title.contains(trimmedQuery, ignoreCase = true) ||
+                thread.latestMessage.contains(trimmedQuery, ignoreCase = true) ||
+                projects[thread.projectId]?.title?.contains(trimmedQuery, ignoreCase = true) == true ||
+                thread.branch?.contains(trimmedQuery, ignoreCase = true) == true
+        }
     }
     var expanded by rememberSaveable(state.environment?.id) { mutableStateOf(defaultExpanded) }
     val fixedClock = LocalFixedClock.current
@@ -532,10 +551,30 @@ internal fun ThreadList(
     val canCreate = state.canLaunchThreads && state.models.isNotEmpty()
     val c = Tf.colors
     val readUi = LocalThreadReadUi.current
-    val unreadNow = fixedClock ?: System.currentTimeMillis()
     val envId = state.environment?.id
+    val forceExpanded = trimmedQuery.isNotEmpty() || filter != ThreadFilter.All
+    val recentSection = remember(sections) { sections.firstOrNull { it.title == "Recent" } }
+    val recentUnreadIds = remember(recentSection, envId, readUi.readWatermarks, fixedClock) {
+        val now = fixedClock ?: System.currentTimeMillis()
+        recentSection?.threads
+            ?.filter { isThreadUnreadInRecent(envId, it, readUi.readWatermarks, now) }
+            ?.mapTo(HashSet()) { it.id }
+            ?: emptySet()
+    }
+    val recentUnreadCount = recentUnreadIds.size
+    val sectionOutlines = remember(sections) {
+        sections.associate { it.title to threadGroupRows(it.threads) }
+    }
+    val hasActiveSpinner = remember(visibleThreads, state.connection) {
+        visibleThreads.any { thread ->
+            val mark = threadRowMark(thread, state.connection)
+            mark == RowMark.Working || mark == RowMark.Waiting
+        }
+    }
+    val sharedSpinnerAngle = rememberSharedWorkingSpinnerAngle(hasActiveSpinner)
     // A rail beside the list already has the New action, so the list shows neither a FAB nor a button.
     val railBeside = chrome.railPresent
+    CompositionLocalProvider(LocalSharedWorkingSpinnerAngle provides sharedSpinnerAngle) {
     Column(Modifier.fillMaxSize().background(c.bg)) {
         if (bulkSelection.active) {
             ThreadBulkSelectionHeader(
@@ -572,34 +611,38 @@ internal fun ThreadList(
                 if (sections.isEmpty() && draftRows.isEmpty()) {
                     if (loading) item(key = "loading") { ThreadListLoading() }
                     else if (threadListShowsEmpty(state)) item(key = "empty") {
-                        ThreadListEmpty(searching = query.isNotBlank() || filter != ThreadFilter.All || projectId != null)
+                        ThreadListEmpty(searching = trimmedQuery.isNotEmpty() || filter != ThreadFilter.All || projectId != null)
                     }
                 }
                 if (draftRows.isNotEmpty()) {
-                    val draftsOpen = query.isNotBlank() || "Drafts" in expanded
+                    val draftsOpen = forceExpanded || "Drafts" in expanded
                     item(key = "shelf:Drafts", contentType = "shelf") {
-                        ShelfLabel("Drafts", draftRows.size, draftsOpen, dot = null) { expanded = if ("Drafts" in expanded) expanded - "Drafts" else expanded + "Drafts" }
+                        ShelfLabel("Drafts", draftRows.size, draftsOpen, dot = null, enabled = !forceExpanded) {
+                            if (!forceExpanded) expanded = if ("Drafts" in expanded) expanded - "Drafts" else expanded + "Drafts"
+                        }
                     }
                     if (draftsOpen) items(draftRows, key = { (draft, _) -> "draft:${(draft.key as ComposerDraftKey.NewThread).projectId}" }, contentType = { "draft" }) { (draft, project) ->
                         DraftRowItem(draft, project, { onOpenDraft(project.id) }, tabletChrome = chrome != ThreadListChrome()) { onDiscardDraft(draft) }
                     }
                 }
                 sections.forEach { section ->
-                    val open = query.isNotBlank() || filter != ThreadFilter.All || section.title in expanded
-                    val toggle = { expanded = if (section.title in expanded) expanded - section.title else expanded + section.title }
+                    val open = forceExpanded || section.title in expanded
+                    val toggle = {
+                        if (!forceExpanded) {
+                            expanded = if (section.title in expanded) expanded - section.title else expanded + section.title
+                        }
+                    }
                     val isRecentSection = section.title == "Recent"
-                    val recentUnreadCount = if (isRecentSection) {
-                        section.threads.count { isThreadUnreadInRecent(envId, it, readUi.readWatermarks, unreadNow) }
-                    } else 0
+                    val sectionUnreadCount = if (isRecentSection) recentUnreadCount else 0
                     item(key = "shelf:${section.title}", contentType = "shelf") {
-                        if (section.folded) FoldedShelfRow(section.title, section.threads.size, open, toggle)
-                        else ShelfLabel(section.title, section.threads.size, open, dot = if (section.title == "Needs you") c.amber else null, unreadCount = recentUnreadCount, toggle = toggle)
+                        if (section.folded) FoldedShelfRow(section.title, section.threads.size, open, toggle, enabled = !forceExpanded)
+                        else ShelfLabel(section.title, section.threads.size, open, dot = if (section.title == "Needs you") c.amber else null, unreadCount = sectionUnreadCount, enabled = !forceExpanded, toggle = toggle)
                     }
                     if (open) {
-                        val outlines = threadGroupRows(section.threads)
+                        val outlines = sectionOutlines[section.title].orEmpty()
                         items(section.threads, key = { "thread:${section.title}:${it.id}" }, contentType = { "thread" }) { thread ->
                             val rowSelectable = thread.id in selectableIdSet
-                            val rowUnread = isRecentSection && isThreadUnreadInRecent(envId, thread, readUi.readWatermarks, unreadNow)
+                            val rowUnread = isRecentSection && thread.id in recentUnreadIds
                             ThreadRowItem(
                                 state = state,
                                 thread = thread,
@@ -647,6 +690,7 @@ internal fun ThreadList(
                 onArchive = { executeBulkAction(selectedThreads, ThreadAction.Archive) },
             )
         }
+    }
     }
 }
 

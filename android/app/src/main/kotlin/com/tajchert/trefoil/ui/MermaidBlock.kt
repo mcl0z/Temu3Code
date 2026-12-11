@@ -58,9 +58,11 @@ import java.util.UUID
 internal const val MERMAID_MIN_INLINE_HEIGHT_DP = 180f
 internal const val MERMAID_MAX_INLINE_HEIGHT_DP = 520f
 
+private val mermaidWhitespaceRegex = Regex("\\s+")
+
 /** Returns true when a fenced code block language declares a Mermaid diagram. */
 internal fun isMermaidLanguage(rawInfo: String): Boolean {
-    val first = rawInfo.trim().split(Regex("\\s+")).firstOrNull().orEmpty().substringBefore(':')
+    val first = rawInfo.trim().split(mermaidWhitespaceRegex).firstOrNull().orEmpty().substringBefore(':')
     return first.equals("mermaid", ignoreCase = true)
 }
 
@@ -98,7 +100,7 @@ internal fun summarizeMermaid(source: String): MermaidSummary {
         .map { it.trim() }
         .firstOrNull { it.isNotEmpty() && !it.startsWith("%%") }
         .orEmpty()
-        .split(Regex("\\s+"))
+        .split(mermaidWhitespaceRegex)
         .firstOrNull()
         .orEmpty()
         .lowercase()

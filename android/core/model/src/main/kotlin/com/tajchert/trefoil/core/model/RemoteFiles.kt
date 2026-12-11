@@ -30,14 +30,20 @@ data class DownloadedFile(val fileName: String, val mimeType: String, val sizeBy
 
 /** Conservative file-shaped absolute paths: directories and shortened or executable expressions fail. */
 internal fun absoluteFile(value: String): String? {
-    val path = value.trim().replace(Regex(":\\d+(?::\\d+)?$"), "")
+    val path = value.trim().replace(trailingLineColRegex, "")
     if (path.length !in 2..1024 || !path.startsWith('/') || path.startsWith("//") || path.endsWith('/')) return null
     if (path.any { it.isISOControl() || it in "`$*?<>|;{}\\\"" }) return null
-    if (path.split('/').any { it in setOf("..", ".", "...", "…") }) return null
+    if (path.split('/').any { it in ambiguousPathSegments }) return null
     val name = path.substringAfterLast('/')
-    if (!Regex(".+\\.[\\p{L}\\p{N}_-]+").matches(name) && name !in extensionlessFiles) return null
+    if (!fileExtensionRegex.matches(name) && name !in extensionlessFiles) return null
     return path
 }
+private val trailingLineColRegex = Regex(":\\d+(?::\\d+)?$")
+private val ambiguousPathSegments = setOf("..", ".", "...", "…")
+private val fileExtensionRegex = Regex(".+\\.[\\p{L}\\p{N}_-]+")
+private val markdownLinkRegex = Regex("!?\\[[^\\]\\n]{0,1024}]$MARKDOWN_DESTINATION")
+private val inlineCodeRegex = Regex("`+[^`\\n]*`+")
+private val plainPathRegex = Regex("(?<![^\\s(\\[])\\/[^\\s`<>\\\"']+")
 private val extensionlessFiles = setOf("Makefile", "Dockerfile", "Containerfile", "Justfile", "Rakefile", "Gemfile", "Procfile", "Brewfile", "Caddyfile", "Vagrantfile", "Jenkinsfile", "Podfile", "Fastfile", "BUILD", "WORKSPACE", "LICENSE", "LICENCE", "COPYING", "NOTICE", "AUTHORS", "CONTRIBUTORS", "CHANGELOG", "README", "CODEOWNERS")
 private val commandLine = Regex("^(?:[$>]\\s*|(?:adb|cat|ls|cp|mv|rm|chmod|chown|curl|wget|sh|bash|zsh|sudo|find|stat|open|install|echo|printf|cd|export|python\\d*|node|java|git|gradle|\\./gradlew)\\s)")
 
@@ -48,15 +54,24 @@ fun ConversationMessage.remoteFiles(): List<RemoteFileReference> {
     // Keep offsets while masking code fences, inline code and destinations from the plain-text pass.
     val visible = maskedProse(text)
     fun mask(start: Int, end: Int) { for (i in start until end) if (visible[i] != '\n') visible[i] = ' ' }
-    Regex("!?\\[[^\\]\\n]{0,1024}]$MARKDOWN_DESTINATION").findAll(String(visible)).forEach { match ->
+    var snapshot = String(visible)
+    var dirty = false
+    markdownLinkRegex.findAll(snapshot).forEach { match ->
         markdownImageHostPath(markdownDestination(match))?.let { candidates += match.range.first to it }
         mask(match.range.first, match.range.last + 1)
+        dirty = true
     }
-    Regex("`+[^`\\n]*`+").findAll(String(visible)).forEach { match ->
+    if (dirty) {
+        snapshot = String(visible)
+        dirty = false
+    }
+    inlineCodeRegex.findAll(snapshot).forEach { match ->
         absoluteFile(match.value.trim('`'))?.let { candidates += match.range.first to it }
         mask(match.range.first, match.range.last + 1)
+        dirty = true
     }
-    Regex("(?<![^\\s(\\[])\\/[^\\s`<>\\\"']+").findAll(String(visible)).forEach { match ->
+    if (dirty) snapshot = String(visible)
+    plainPathRegex.findAll(snapshot).forEach { match ->
         absoluteFile(match.value.trimEnd('.', ',', '!', ')', ']'))?.let { candidates += match.range.first to it }
     }
     return (attachments + candidates.sortedBy { it.first }.map { (_, path) -> RemoteFileReference(path = path, fileName = path.substringAfterLast('/')) }).distinctBy { it.identity }
@@ -64,21 +79,57 @@ fun ConversationMessage.remoteFiles(): List<RemoteFileReference> {
 
 /** Prose with fenced code, indented code and command lines blanked out; offsets match [text]. */
 private fun maskedProse(text: String): CharArray {
-    val source = text.take(256_000)
-    val visible = source.toCharArray()
-    fun mask(start: Int, end: Int) { for (i in start until end) if (visible[i] != '\n') visible[i] = ' ' }
-    var fence: String? = null
-    var offset = 0
-    source.split('\n').forEach { line ->
-        val trimmed = line.trimStart()
-        val marker = Regex("^(`{3,}|~{3,})").find(trimmed)?.value
-        if (fence != null || marker != null) {
-            mask(offset, offset + line.length)
+    val len = minOf(text.length, 256_000)
+    val visible = CharArray(len)
+    text.toCharArray(visible, 0, 0, len)
+    var fenceChar = '\u0000'
+    var fenceLen = 0
+    var lineStart = 0
+    while (lineStart < len) {
+        var lineEnd = text.indexOf('\n', lineStart)
+        if (lineEnd < 0 || lineEnd > len) lineEnd = len
+        var trimStart = lineStart
+        while (trimStart < lineEnd && visible[trimStart].isWhitespace()) trimStart++
+        var markerChar = '\u0000'
+        var markerLen = 0
+        if (trimStart < lineEnd) {
+            val ch = visible[trimStart]
+            if (ch == '`' || ch == '~') {
+                var pos = trimStart + 1
+                while (pos < lineEnd && visible[pos] == ch) pos++
+                val run = pos - trimStart
+                if (run >= 3) {
+                    markerChar = ch
+                    markerLen = run
+                }
+            }
+        }
+        if (fenceLen > 0 || markerLen > 0) {
             // A closer is the fence run alone on its line, as markdownBlocks reads it.
-            if (fence == null) fence = marker
-            else if (marker != null && marker.first() == fence.first() && marker.length >= fence.length && trimmed.substring(marker.length).isBlank()) fence = null
-        } else if (line.startsWith("    ") || line.startsWith('\t') || commandLine.containsMatchIn(trimmed)) mask(offset, offset + line.length)
-        offset += line.length + 1
+            if (fenceLen == 0) {
+                fenceChar = markerChar
+                fenceLen = markerLen
+            } else if (markerLen > 0 && markerChar == fenceChar && markerLen >= fenceLen) {
+                var rest = trimStart + markerLen
+                while (rest < lineEnd && visible[rest].isWhitespace()) rest++
+                if (rest == lineEnd) {
+                    fenceChar = '\u0000'
+                    fenceLen = 0
+                }
+            }
+            visible.fill(' ', lineStart, lineEnd)
+        } else {
+            val indented = (lineStart < lineEnd && visible[lineStart] == '\t') ||
+                (lineEnd - lineStart >= 4 &&
+                    visible[lineStart] == ' ' &&
+                    visible[lineStart + 1] == ' ' &&
+                    visible[lineStart + 2] == ' ' &&
+                    visible[lineStart + 3] == ' ')
+            if (indented || (trimStart < lineEnd && commandLine.containsMatchIn(java.nio.CharBuffer.wrap(visible, trimStart, lineEnd - trimStart)))) {
+                visible.fill(' ', lineStart, lineEnd)
+            }
+        }
+        lineStart = lineEnd + 1
     }
     return visible
 }

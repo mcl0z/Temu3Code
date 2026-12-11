@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -35,12 +36,20 @@ private val hexAccentColorRegex = Regex("#[0-9a-fA-F]{6}")
 @Composable
 internal fun ProviderMark(driver: String, description: String?, modifier: Modifier = Modifier) {
     val color = platformProviderColorPainter(driver)
+    if (color != null) {
+        Image(color, description, modifier)
+        return
+    }
     val mono = platformProviderMonoPainter(driver)
-    when {
-        color != null -> Image(color, description, modifier)
-        mono != null -> Icon(mono, description, modifier,
-            tint = if (driver == "claudeAgent") Color(0xFFD97757) else MaterialTheme.colorScheme.onSurface)
-        else -> Icon(Icons.Default.SmartToy, description, modifier, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    if (mono != null) {
+        Icon(
+            mono,
+            description,
+            modifier,
+            tint = if (driver == "claudeAgent") Color(0xFFD97757) else MaterialTheme.colorScheme.onSurface,
+        )
+    } else {
+        Icon(Icons.Default.SmartToy, description, modifier, tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -54,6 +63,8 @@ internal fun providerAccountBadgeText(provider: ProviderInstance): String {
         "claudeAgent" -> "Claude"
         "opencode" -> "OpenCode"
         "cursor" -> "Grok Build"
+        "antigravity" -> "Antigravity"
+        "gemini" -> "Gemini"
         else -> provider.driver
     }
     val strippedDisplay = if (display.startsWith(driverBase, ignoreCase = true) && display.length > driverBase.length) {
@@ -105,9 +116,12 @@ internal fun ProviderAccountMark(
         c.text
     }
     val tag = providerAccountBadgeText(provider)
+    val density = LocalDensity.current
+    val badgeFontSize = with(density) { minOf(7.5.sp.toDp(), 9.dp).toSp() }
+    val badgeLineHeight = with(density) { minOf(9.sp.toDp(), 10.5.dp).toSp() }
     val slotW = iconSize + 6.dp
     val slotH = iconSize + 2.dp
-    Box(modifier.size(width = slotW, height = slotH)) {
+    Box(modifier.widthIn(min = slotW).heightIn(min = slotH)) {
         ProviderMark(driver, null, Modifier.size(iconSize).align(Alignment.CenterStart))
         Box(
             modifier = Modifier
@@ -119,8 +133,8 @@ internal fun ProviderAccountMark(
         ) {
             Text(
                 text = tag,
-                fontSize = 7.5.sp,
-                lineHeight = 9.sp,
+                fontSize = badgeFontSize,
+                lineHeight = badgeLineHeight,
                 fontWeight = FontWeight.Bold,
                 color = badgeFg,
                 maxLines = 1,

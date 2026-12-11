@@ -21,7 +21,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.geometry.Offset
@@ -29,6 +29,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
@@ -52,6 +53,7 @@ import com.tajchert.trefoil.core.model.MARKDOWN_IMAGE
 import com.tajchert.trefoil.core.model.RemoteFileReference
 import com.tajchert.trefoil.core.model.markdownDestination
 import com.tajchert.trefoil.core.model.markdownImageHostPath
+import com.tajchert.trefoil.downloads.isInlineImage
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
@@ -301,7 +303,10 @@ internal fun imageLabel(alt: String, destination: String): String = alt.trim().i
 }
 
 /** Whether [MdImage] draws this image: a host file and a loader to fetch it. Dedup and rendered text follow the same rule. */
-internal fun drawsImageInline(node: MdNode.Image, hasLoader: Boolean): Boolean = hasLoader && markdownImageHostPath(node.destination) != null
+internal fun drawsImageInline(node: MdNode.Image, hasLoader: Boolean): Boolean =
+    hasLoader && markdownImageHostPath(node.destination)?.let {
+        RemoteFileReference(path = it, fileName = it.substringAfterLast('/')).isInlineImage()
+    } == true
 
 /** The single line an image shows when it is not drawn. */
 internal fun imageLabelLine(node: MdNode.Image): String = l10n("Image: ", "图片：") + imageLabel(node.alt, node.destination)
@@ -313,6 +318,7 @@ internal fun inlineImageReferences(markdown: String): List<RemoteFileReference> 
         .filterIsInstance<MdNode.Image>()
         .mapNotNull { markdownImageHostPath(it.destination) }
         .map { RemoteFileReference(path = it, fileName = it.substringAfterLast('/')) }
+        .filter { it.isInlineImage() }
         .distinctBy { it.identity }
 }
 
@@ -737,11 +743,20 @@ internal fun tableMaxColumnPx(wide: Boolean, availablePx: Int, density: Float): 
  * Draws a [width]-wide fade to [color] at each end of the scrolling viewport that can still scroll towards that end.
  * Apply it OUTSIDE the scrolling modifier so the fade sits on the viewport edge, not on the scrolled content.
  */
-internal fun Modifier.scrollEdgeFades(state: ScrollState, color: Color, width: Dp): Modifier = drawWithContent {
-    drawContent()
+internal fun Modifier.scrollEdgeFades(state: ScrollState, color: Color, width: Dp): Modifier = drawWithCache {
     val w = width.toPx().coerceAtMost(size.width / 2f)
-    if (state.canScrollBackward) drawRect(Brush.horizontalGradient(listOf(color, Color.Transparent), startX = 0f, endX = w), size = Size(w, size.height))
-    if (state.canScrollForward) drawRect(Brush.horizontalGradient(listOf(Color.Transparent, color), startX = size.width - w, endX = size.width), topLeft = Offset(size.width - w, 0f), size = Size(w, size.height))
+    if (w <= 0f) {
+        return@drawWithCache onDrawWithContent { drawContent() }
+    }
+    val leftBrush = Brush.horizontalGradient(listOf(color, Color.Transparent), startX = 0f, endX = w)
+    val rightBrush = Brush.horizontalGradient(listOf(Color.Transparent, color), startX = size.width - w, endX = size.width)
+    val fadeSize = Size(w, size.height)
+    val rightTopLeft = Offset(size.width - w, 0f)
+    onDrawWithContent {
+        drawContent()
+        if (state.canScrollBackward) drawRect(leftBrush, size = fadeSize)
+        if (state.canScrollForward) drawRect(rightBrush, topLeft = rightTopLeft, size = fadeSize)
+    }
 }
 
 @Composable
@@ -915,11 +930,19 @@ private fun MarkdownSegmentItem(
     )
 }
 
+private const val TABLE_SKIP_MIN_INTRINSIC_CELLS = 60
+
+private class TableMeasureCache {
+    var widths: IntArray? = null
+    var heights: IntArray? = null
+}
+
 @Composable
 private fun MdTable(table: MdNode.Table) {
     val c = Tf.colors
     val clipboard = LocalClipboardManager.current
     val cols = table.header.size
+    if (cols == 0) return
     val shape = RoundedCornerShape(10.dp)
     val cellStyle = TrefoilType.message.copy(fontSize = 13.5.sp, lineHeight = 19.sp)
     val rowCount = table.rows.size + 1
@@ -983,6 +1006,10 @@ private fun MdTable(table: MdNode.Table) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
         BoxWithConstraints {
             val available = constraints.maxWidth
+            val currentDensity = LocalDensity.current
+            val codeFont = LocalCodeFontFamily.current
+            val codeFontSizeSp = LocalCodeFontSizeSp.current
+            val measureCache = remember(table, wide, available, currentDensity, codeFont, codeFontSizeSp) { TableMeasureCache() }
             Box(Modifier.horizontalScroll(rememberScrollState())) {
                 Layout(content = {
                     for (r in 0 until rowCount) for (col in 0 until cols) {
@@ -1003,16 +1030,31 @@ private fun MdTable(table: MdNode.Table) {
                         }
                     }
                 }) { measurables, _ ->
-                    val minW = TableMinColumn.roundToPx(); val maxW = tableMaxColumnPx(wide, available, density).coerceAtLeast(minW)
-                    val natural = IntArray(cols) { col ->
-                        (0 until rowCount).maxOf { r -> measurables[r * cols + col].maxIntrinsicWidth(Int.MAX_VALUE) }.coerceIn(minW, maxW)
+                    val widths = measureCache.widths ?: run {
+                        val minW = TableMinColumn.roundToPx()
+                        val maxW = tableMaxColumnPx(wide, available, density).coerceAtLeast(minW)
+                        val natural = IntArray(cols) { col ->
+                            (0 until rowCount).maxOf { r -> measurables[r * cols + col].maxIntrinsicWidth(Int.MAX_VALUE) }.coerceIn(minW, maxW)
+                        }
+                        val computed = if (available == Constraints.Infinity || natural.sum() <= available) {
+                            natural
+                        } else {
+                            // Large tables skip expensive per-cell minIntrinsicWidth scans and shrink down to minW.
+                            val tightest = if (rowCount * cols > TABLE_SKIP_MIN_INTRINSIC_CELLS) {
+                                IntArray(cols) { col -> minW.coerceAtMost(natural[col]) }
+                            } else {
+                                IntArray(cols) { col ->
+                                    (0 until rowCount).maxOf { r -> measurables[r * cols + col].minIntrinsicWidth(Int.MAX_VALUE) }.coerceIn(minW, natural[col])
+                                }
+                            }
+                            tableColumnWidths(natural, tightest, available)
+                        }
+                        measureCache.widths = computed
+                        computed
                     }
-                    // Longest unbreakable word per column: below this a cell can't wrap any narrower.
-                    val tightest = IntArray(cols) { col ->
-                        (0 until rowCount).maxOf { r -> measurables[r * cols + col].minIntrinsicWidth(Int.MAX_VALUE) }.coerceIn(minW, natural[col])
-                    }
-                    val widths = tableColumnWidths(natural, tightest, available)
-                    val heights = IntArray(rowCount) { r -> (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(widths[col]) } }
+                    val heights = measureCache.heights ?: IntArray(rowCount) { r ->
+                        (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(widths[col]) }
+                    }.also { measureCache.heights = it }
                     val placeables = measurables.mapIndexed { index, m -> m.measure(Constraints.fixed(widths[index % cols], heights[index / cols])) }
                     layout(widths.sum(), heights.sum()) {
                         var y = 0

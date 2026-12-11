@@ -35,6 +35,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshots.SnapshotStateMap
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -165,9 +166,16 @@ internal fun ModelPickerContent(
     showFast: Boolean = true, initialQuery: String = "", startOnFavourites: Boolean = false, loading: Boolean = false,
 ) {
     val c = Tf.colors
-    // A pick on a thread lands asynchronously: keep showing the picked model's options until the selection catches up.
+    // A pick on a thread lands asynchronously: keep showing the picked model's options until the selection catches up,
+    // with a 6s safety timeout so a rejected/dropped request never leaves the dock locked spinning.
     var picked by remember { mutableStateOf<ModelOption?>(null) }
     LaunchedEffect(current?.instanceId, current?.model) { picked = null }
+    LaunchedEffect(picked) {
+        if (picked != null) {
+            delay(6_000L)
+            picked = null
+        }
+    }
     val highlighted = catalogModel(picked ?: current, models)
     val applied = highlighted != null && highlighted.sameModelAs(current)
     val values = if (applied) explicit else emptyMap()
@@ -183,7 +191,7 @@ internal fun ModelPickerContent(
 
     // Opens on favourites when they hold the current model (or nothing is current), else on the current model's provider. Recomputed once
     // when the catalog first arrives (loading skeleton), then kept; a tab the user picked wins while it still exists.
-    val initialTab = remember(catalog.sections.isEmpty()) {
+    val initialTab = remember(catalog.sections.isEmpty(), catalog.sections.size, current?.instanceId, current?.model, startOnFavourites) {
         val favouriteHit = catalog.favorites.isNotEmpty() && (highlighted == null || catalog.favorites.any { it.sameModelAs(highlighted) })
         when {
             favouriteHit || startOnFavourites -> FAVOURITES_TAB
@@ -657,11 +665,19 @@ private fun ControlsDock(
             var positioned by remember(model.instanceId, model.model) { mutableStateOf(false) }
             LaunchedEffect(model.instanceId, model.model, activeIndex) {
                 if (activeIndex < 0) return@LaunchedEffect
-                if (!positioned) { listState.scrollToItem(0); positioned = true }
+                if (!positioned) {
+                    listState.scrollToItem(0)
+                    positioned = true
+                    withFrameNanos { }
+                }
                 var item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == activeIndex }
-                if (item == null) { listState.scrollToItem(activeIndex); item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == activeIndex } }
+                if (item == null) {
+                    listState.scrollToItem(activeIndex)
+                    withFrameNanos { }
+                    item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == activeIndex }
+                }
                 val viewport = listState.layoutInfo.viewportSize.width
-                if (item != null && (item.offset < fadePx && listState.canScrollBackward || item.offset + item.size > viewport - fadePx && listState.canScrollForward)) {
+                if (item != null && viewport > 0 && (item.offset < fadePx && listState.canScrollBackward || item.offset + item.size > viewport - fadePx && listState.canScrollForward)) {
                     listState.scrollBy(item.offset - (viewport - item.size) / 2f)
                 }
             }

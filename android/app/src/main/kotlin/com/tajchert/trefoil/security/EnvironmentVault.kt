@@ -50,8 +50,12 @@ class EnvironmentVault(context: Context) : EnvironmentStore {
         (readEncrypted(file)?.let { json.decodeFromString(serializer, it) } ?: emptyList()).also { lastRead = it }
     }
     override val lastKnown: List<SavedEnvironment>? get() = synchronized(LOCK) { lastRead }
-    @Synchronized override fun readHostKeys(): List<SshHostKey> = readEncrypted(hostKeysFile)?.let { json.decodeFromString(hostKeysSerializer, it) } ?: emptyList()
-    @Synchronized override fun writeHostKeys(keys: List<SshHostKey>) = writeEncrypted(hostKeysFile, json.encodeToString(hostKeysSerializer, keys))
+    override fun readHostKeys(): List<SshHostKey> = synchronized(LOCK) {
+        readEncrypted(hostKeysFile)?.let { json.decodeFromString(hostKeysSerializer, it) } ?: emptyList()
+    }
+    override fun writeHostKeys(keys: List<SshHostKey>) = synchronized(LOCK) {
+        writeEncrypted(hostKeysFile, json.encodeToString(hostKeysSerializer, keys))
+    }
     private fun readEncrypted(source: AtomicFile): String? {
         if (!source.baseFile.exists()) return null
         val (nonce, encrypted) = SecretEnvelope.decode(source.readFully())

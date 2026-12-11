@@ -180,6 +180,8 @@ class MainActivity : ComponentActivity() {
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Synchronize watch mode before onStart()/model.resume() runs so cold-start skips phone-only probes/caches.
+        model.setWatchMode(com.tajchert.trefoil.watch.shouldUseWatchUi(this, model.appearance.value.watchUiMode))
         // Only a fresh launch consumes the widget intent; recreation (rotation) must not reopen Usage.
         if (savedInstanceState == null) { handleUsageIntent(intent); handlePairLinkIntent(intent); handleOpenThreadIntent(intent) }
         enableEdgeToEdge()
@@ -332,17 +334,11 @@ class MainActivity : ComponentActivity() {
             )
         }
         var threadVisibleOnScreen by remember { mutableStateOf(false) }
-        val activeThreadReadAnchor = remember(state.environment?.id, state.selectedThreadId, state.threads) {
-            val envId = state.environment?.id
-            val tid = state.selectedThreadId
-            val thread = if (envId != null && tid != null) state.threads.firstOrNull { it.id == tid } else null
-            if (envId != null && thread != null) Triple(envId, thread.id, com.tajchert.trefoil.ui.threadReadMarkTimestamp(thread)) else null
-        }
-        LaunchedEffect(threadVisibleOnScreen, activeThreadReadAnchor) {
-            if (threadVisibleOnScreen && activeThreadReadAnchor != null) {
-                model.markThreadRead(activeThreadReadAnchor.first, activeThreadReadAnchor.second, activeThreadReadAnchor.third)
-            }
-        }
+        ActiveThreadReadTracker(
+            state = state,
+            threadVisibleOnScreen = threadVisibleOnScreen,
+            onMarkRead = model::markThreadRead,
+        )
         val pendingAnswerUi = remember(answersPending, model) {
             com.tajchert.trefoil.ui.PendingAnswerUi(
                 onAnswer = model::answer,
@@ -432,20 +428,10 @@ class MainActivity : ComponentActivity() {
                 },
             )
         }
-        val watchCacheStorage = remember {
-            val cacheFile = java.io.File(this@MainActivity.filesDir, "watch_home_cache_v1.json")
-            val writeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val watchCacheStorage = remember(model) {
             com.tajchert.trefoil.ui.watch.WatchCacheStorage(
-                readJson = { runCatching { if (cacheFile.exists()) cacheFile.readText(Charsets.UTF_8) else null }.getOrNull() },
-                writeJson = { payload ->
-                    writeExecutor.execute {
-                        runCatching {
-                            val tmp = java.io.File(this@MainActivity.filesDir, "watch_home_cache_v1.json.tmp")
-                            tmp.writeText(payload, Charsets.UTF_8)
-                            tmp.renameTo(cacheFile)
-                        }
-                    }
-                },
+                readJson = model::readWatchCacheJson,
+                writeJson = model::writeWatchCacheJson,
             )
         }
         val canDownload = state.connection == com.tajchert.trefoil.core.model.ConnectionStatus.Connected && (state.canRead || state.canWrite)
@@ -504,8 +490,19 @@ class MainActivity : ComponentActivity() {
         val watchAppearance = remember(appearance) {
             appearance.copy(fontScale = (appearance.fontScale * 0.84f).coerceIn(0.68f, 1.25f))
         }
+        val threadIcons by model.threadIcons.collectAsStateWithLifecycle()
+        val openedThread by model.openedThread.collectAsStateWithLifecycle()
+        val threadIconStore = remember(threadIcons, model) {
+            ThreadIconStoreUi(
+                icons = threadIcons,
+                onSave = model::saveThreadIcon,
+                onClear = model::clearThreadIcon,
+                onImportImage = model::importThreadIconImage,
+            )
+        }
         CompositionLocalProvider(
             LocalConversationExtras provides conversationExtrasUi,
+            LocalThreadIcons provides threadIconStore,
             LocalPromptTemplates provides promptTemplatesUi,
             com.tajchert.trefoil.ui.LocalMachineExtras provides machineExtrasUi,
             com.tajchert.trefoil.ui.LocalPendingAnswerUi provides pendingAnswerUi,
@@ -579,6 +576,9 @@ class MainActivity : ComponentActivity() {
                         onOpenUsage = model.usageController::open,
                         onRefreshUsage = model.usageController::refresh,
                         onStopSubagent = model::stopSubagent,
+                        openedThread = openedThread,
+                        onOpenedThreadShown = model::consumeOpenedThread,
+                        onSendWithAttachments = model::sendWithAttachments,
                     )
                 }
             }
@@ -735,17 +735,11 @@ class MainActivity : ComponentActivity() {
             )
         }
         var threadVisibleOnScreen by remember { mutableStateOf(false) }
-        val activeThreadReadAnchor = remember(state.environment?.id, state.selectedThreadId, state.threads) {
-            val envId = state.environment?.id
-            val tid = state.selectedThreadId
-            val thread = if (envId != null && tid != null) state.threads.firstOrNull { it.id == tid } else null
-            if (envId != null && thread != null) Triple(envId, thread.id, com.tajchert.trefoil.ui.threadReadMarkTimestamp(thread)) else null
-        }
-        LaunchedEffect(threadVisibleOnScreen, activeThreadReadAnchor) {
-            if (threadVisibleOnScreen && activeThreadReadAnchor != null) {
-                model.markThreadRead(activeThreadReadAnchor.first, activeThreadReadAnchor.second, activeThreadReadAnchor.third)
-            }
-        }
+        ActiveThreadReadTracker(
+            state = state,
+            threadVisibleOnScreen = threadVisibleOnScreen,
+            onMarkRead = model::markThreadRead,
+        )
         val threadBrowserUi = remember(pinnedBrowserHeaderThreads, hiddenBrowserHeaderThreads, model) {
             com.tajchert.trefoil.ui.screens.ThreadBrowserUi(
                 pinnedThreadIds = pinnedBrowserHeaderThreads,
@@ -828,7 +822,7 @@ class MainActivity : ComponentActivity() {
                 onRunStorageCleanup = model::runStorageCleanup,
                 providerActionBusy = providerActionBusy,
                 settingsNotice = settingsNotice,
-                appVersionLabel = "v0.35.4",
+                appVersionLabel = "v0.35.5",
             )
         }
         val canDownload = state.connection == com.tajchert.trefoil.core.model.ConnectionStatus.Connected && (state.canRead || state.canWrite)
@@ -1050,3 +1044,33 @@ internal fun NetworkCapabilities.isPlainCellular(): Boolean =
         listOf(NetworkCapabilities.TRANSPORT_WIFI, NetworkCapabilities.TRANSPORT_ETHERNET, NetworkCapabilities.TRANSPORT_BLUETOOTH,
             NetworkCapabilities.TRANSPORT_VPN, NetworkCapabilities.TRANSPORT_WIFI_AWARE, NetworkCapabilities.TRANSPORT_LOWPAN).none(::hasTransport) &&
         (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !hasTransport(NetworkCapabilities.TRANSPORT_USB))
+
+
+@Composable
+private fun ActiveThreadReadTracker(
+    state: com.tajchert.trefoil.core.model.ClientState,
+    threadVisibleOnScreen: Boolean,
+    onMarkRead: (String, String, Long) -> Unit,
+) {
+    val envId = state.environment?.id
+    val tid = state.selectedThreadId
+    val activeThread = remember(tid, state.threads) {
+        if (tid != null) state.threads.firstOrNull { it.id == tid } else null
+    }
+    val completedAt = activeThread?.latestRunCompletedAt
+    val updatedAt = activeThread?.updatedAt
+    val anchor = remember(envId, tid, completedAt, updatedAt) {
+        if (envId != null && tid != null && activeThread != null) {
+            val serverTs = maxOf(
+                com.tajchert.trefoil.ui.parseThreadTimestampMillis(completedAt),
+                com.tajchert.trefoil.ui.parseThreadTimestampMillis(updatedAt),
+            )
+            if (serverTs > 0L) Triple(envId, tid, serverTs) else null
+        } else null
+    }
+    LaunchedEffect(threadVisibleOnScreen, anchor) {
+        if (threadVisibleOnScreen && anchor != null) {
+            onMarkRead(anchor.first, anchor.second, anchor.third)
+        }
+    }
+}

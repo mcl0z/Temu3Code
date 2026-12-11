@@ -63,7 +63,7 @@ internal data class ThreadBrowserUi(
     fun isHeaderPinned(threadId: String?): Boolean = !threadId.isNullOrBlank() && threadId in pinnedThreadIds
 }
 
-internal val LocalThreadBrowserUi = staticCompositionLocalOf { ThreadBrowserUi() }
+internal val LocalThreadBrowserUi = compositionLocalOf { ThreadBrowserUi() }
 
 internal fun browserLivePhase(browser: ScreenTarget.Browser): BrowserLivePhase = when (browser.navState.lowercase()) {
     "loading", "navigating", "pending" -> BrowserLivePhase.Loading

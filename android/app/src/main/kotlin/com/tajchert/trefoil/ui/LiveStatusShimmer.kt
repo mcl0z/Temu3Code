@@ -34,6 +34,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -340,6 +341,7 @@ internal fun LiveStatusShimmerRow(
                 val band = shimmerBandWidthPx(w, minBandWidthPx)
                 onDrawWithContent {
                     drawContent()
+                    if (w <= 0f || band <= 1f) return@onDrawWithContent
                     val progress = if (hasPrevious) {
                         readWipeProgress()
                     } else {
@@ -347,9 +349,19 @@ internal fun LiveStatusShimmerRow(
                         if (ambient >= SHIMMER_ACTIVE_FRACTION) return@onDrawWithContent
                         (ambient / SHIMMER_ACTIVE_FRACTION).coerceIn(0f, 1f)
                     }
-                    val brush = brushCache.getOrCreate(w, h, band, progress)
+                    val halfBand = band * 0.5f
+                    val centerX = shimmerSweepCenterX(w, band, progress)
+                    if (centerX + halfBand <= 0f || centerX - halfBand >= w) return@onDrawWithContent
+                    val brush = brushCache.getOrCreate(band, h)
                     if (brush != null) {
-                        drawRect(brush = brush, blendMode = BlendMode.SrcAtop)
+                        translate(left = centerX) {
+                            drawRect(
+                                brush = brush,
+                                topLeft = Offset(-centerX, 0f),
+                                size = size,
+                                blendMode = BlendMode.SrcAtop,
+                            )
+                        }
                     }
                 }
             },
@@ -417,36 +429,28 @@ private fun buildShimmerColorStops(highlightColor: Color): Array<Pair<Float, Col
 }
 
 private class ShimmerBrushCache(private val colorStops: Array<Pair<Float, Color>>) {
-    private var lastStartX = Float.NaN
-    private var lastEndX = Float.NaN
-    private var lastEndY = Float.NaN
+    private var lastBandWidthPx = Float.NaN
+    private var lastContentHeightPx = Float.NaN
     private var lastBrush: Brush? = null
 
     fun getOrCreate(
-        contentWidthPx: Float,
-        contentHeightPx: Float,
         bandWidthPx: Float,
-        progress: Float,
+        contentHeightPx: Float,
     ): Brush? {
-        if (contentWidthPx <= 0f || bandWidthPx <= 1f) return null
-        val halfBand = bandWidthPx * 0.5f
-        val centerX = shimmerSweepCenterX(contentWidthPx, bandWidthPx, progress)
-        val startX = centerX - halfBand
-        val endX = centerX + halfBand
-        if (endX <= 0f || startX >= contentWidthPx) return null
-        val endY = contentHeightPx * 0.18f
+        if (bandWidthPx <= 1f) return null
         val cached = lastBrush
-        if (cached != null && startX == lastStartX && endX == lastEndX && endY == lastEndY) {
+        if (cached != null && bandWidthPx == lastBandWidthPx && contentHeightPx == lastContentHeightPx) {
             return cached
         }
+        val halfBand = bandWidthPx * 0.5f
+        val endY = contentHeightPx * 0.18f
         return Brush.linearGradient(
             *colorStops,
-            start = Offset(startX, 0f),
-            end = Offset(endX, endY),
+            start = Offset(-halfBand, 0f),
+            end = Offset(halfBand, endY),
         ).also {
-            lastStartX = startX
-            lastEndX = endX
-            lastEndY = endY
+            lastBandWidthPx = bandWidthPx
+            lastContentHeightPx = contentHeightPx
             lastBrush = it
         }
     }

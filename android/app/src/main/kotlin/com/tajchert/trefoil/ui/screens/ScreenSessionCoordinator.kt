@@ -56,6 +56,7 @@ class ScreenSessionCoordinator(private val scope: CoroutineScope, private val cl
         if (paused) return
         val environmentId = client.state.value.environment?.id ?: return
         val epoch = ++revision
+        catalogRequest?.cancel()
         request?.cancel()
         mutable.value = ScreenViewerState(environmentId, target, loading = true)
         request = scope.launch {

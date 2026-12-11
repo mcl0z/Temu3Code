@@ -37,6 +37,7 @@ import java.util.EnumSet
 import java.util.Properties
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -643,31 +644,63 @@ class DesktopPrefs(
         props.getProperty(key) ?: default
     }
 
-    fun setString(key: String, value: String?) = synchronized(lock) {
-        if (value == null) props.remove(key) else props.setProperty(key, value)
-        flushLocked()
+    fun setString(key: String, value: String?) {
+        synchronized(lock) {
+            if (props.getProperty(key) == value) return
+            if (value == null) props.remove(key) else props.setProperty(key, value)
+            flushLocked()
+        }
     }
 
     fun getBoolean(key: String, default: Boolean = false): Boolean = synchronized(lock) {
         props.getProperty(key)?.toBooleanStrictOrNull() ?: default
     }
 
-    fun setBoolean(key: String, value: Boolean) = synchronized(lock) {
-        props.setProperty(key, value.toString())
-        flushLocked()
+    fun setBoolean(key: String, value: Boolean) {
+        synchronized(lock) {
+            val encoded = value.toString()
+            if (props.getProperty(key) == encoded) return
+            props.setProperty(key, encoded)
+            flushLocked()
+        }
     }
 
     fun getLong(key: String, default: Long = 0L): Long = synchronized(lock) {
         props.getProperty(key)?.toLongOrNull() ?: default
     }
 
-    fun setLong(key: String, value: Long) = synchronized(lock) {
-        props.setProperty(key, value.toString())
-        flushLocked()
+    fun setLong(key: String, value: Long) {
+        synchronized(lock) {
+            val encoded = value.toString()
+            if (props.getProperty(key) == encoded) return
+            props.setProperty(key, encoded)
+            flushLocked()
+        }
+    }
+
+    fun edit(block: (MutableMap<String, String>) -> Unit) {
+        synchronized(lock) {
+            val snapshot = LinkedHashMap<String, String>(props.size)
+            for (name in props.stringPropertyNames()) {
+                props.getProperty(name)?.let { snapshot[name] = it }
+            }
+            val edited = LinkedHashMap(snapshot)
+            block(edited)
+            if (edited == snapshot) return
+            props.clear()
+            edited.forEach { (k, v) -> props.setProperty(k, v) }
+            flushLocked()
+        }
     }
 
     fun remove(key: String) = synchronized(lock) {
         if (props.remove(key) != null) flushLocked()
+    }
+
+    fun flushSync(timeoutMs: Long = 1_500L) {
+        runCatching {
+            writerExecutor.submit {}.get(timeoutMs, TimeUnit.MILLISECONDS)
+        }
     }
 
     private fun flushLocked() {
@@ -675,7 +708,10 @@ class DesktopPrefs(
         out.writer(Charsets.UTF_8).use { writer ->
             props.store(writer, "Trefoil Desktop Preferences")
         }
-        atomicWriteBytes(file, out.toByteArray(), ownerOnly = true)
+        val bytes = out.toByteArray()
+        writerExecutor.execute {
+            runCatching { atomicWriteBytes(file, bytes, ownerOnly = true) }
+        }
     }
 
     companion object {
@@ -684,6 +720,12 @@ class DesktopPrefs(
         private const val KEY_CLIENT_ACTIVITY_ID = "client_activity_id"
         private const val KEY_HIDE_TEST_FILES = "hideTestFiles"
         private const val KEY_HIDE_VIEWED_FILES = "prHideViewedFiles"
+
+        private val writerExecutor by lazy {
+            Executors.newSingleThreadExecutor { task ->
+                Thread(task, "trefoil-desktop-prefs-writer").apply { isDaemon = true }
+            }
+        }
     }
 }
 

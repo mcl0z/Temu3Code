@@ -30,6 +30,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Properties
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import javax.imageio.ImageIO
 import kotlinx.coroutines.*
@@ -106,7 +107,11 @@ internal class DesktopAppModel(
     private val _threadReadWatermarks = MutableStateFlow(loadThreadReadWatermarks())
     val threadReadWatermarks: StateFlow<Map<String, Long>> = _threadReadWatermarks.asStateFlow()
     private val answerSubmissions = AnswerSubmissions().also { guard ->
-        scope.launch { client.state.collect { st -> guard.reconcile(st.selectedThreadId, st.requests.mapTo(HashSet()) { it.id }) } }
+        scope.launch {
+            client.state
+                .distinctUntilChangedBy { it.selectedThreadId to it.requests }
+                .collect { st -> guard.reconcile(st.selectedThreadId, st.requests.mapTo(HashSet()) { it.id }) }
+        }
     }
     val answersPending: StateFlow<Set<String>> = answerSubmissions.pending
     private val _openedThread = MutableStateFlow<OpenThreadRequest?>(null)
@@ -143,7 +148,7 @@ internal class DesktopAppModel(
     val serverUpdate: StateFlow<com.tajchert.trefoil.ui.ServerUpdateUiState> = _serverUpdate.asStateFlow()
 
     private fun loadAppearanceSettings(): ClientAppearanceSettings {
-        val keys = listOf("themeMode", "language", "uiFont", "codeFont", "fontScale", "codeFontSizeSp", "chatWidth", "timestampFormat", "sideThreadOpenMode", "todoBarTucked")
+        val keys = ClientAppearanceSettings().toWireMap().keys
         val map = buildMap {
             for (k in keys) prefs.getString("appearance_$k")?.let { put(k, it) }
         }
@@ -152,7 +157,10 @@ internal class DesktopAppModel(
 
     fun updateAppearance(next: ClientAppearanceSettings) {
         _appearance.value = next
-        next.toWireMap().forEach { (k, v) -> prefs.setString("appearance_$k", v) }
+        val wire = next.toWireMap()
+        prefs.edit { map ->
+            wire.forEach { (k, v) -> map["appearance_$k"] = v }
+        }
     }
 
     fun resetAppearance() = updateAppearance(ClientAppearanceSettings())
@@ -206,8 +214,10 @@ internal class DesktopAppModel(
         val nextHidden = if (visible) _hiddenBrowserHeaderThreads.value - threadId else _hiddenBrowserHeaderThreads.value + threadId
         _pinnedBrowserHeaderThreads.value = nextPinned
         _hiddenBrowserHeaderThreads.value = nextHidden
-        prefs.setString("pinned_browser_header_threads", nextPinned.joinToString(","))
-        prefs.setString("hidden_browser_header_threads", nextHidden.joinToString(","))
+        prefs.edit { map ->
+            map["pinned_browser_header_threads"] = nextPinned.joinToString(",")
+            map["hidden_browser_header_threads"] = nextHidden.joinToString(",")
+        }
     }
 
     private fun loadThreadReadWatermarks(): Map<String, Long> {
@@ -287,19 +297,31 @@ internal class DesktopAppModel(
         return InboxSshEndpoint(opened.baseUrl) { runCatching { opened.close() } }
     }
 
-    fun openInboxThread(environmentId: String, threadId: String) {
+    fun openInboxThread(environmentId: String, threadId: String) =
+        openMachineThread(environmentId, threadId, trackInboxStatus = true)
+
+    private fun openMachineThread(environmentId: String, threadId: String, trackInboxStatus: Boolean) {
         val request = OpenThreadRequest(environmentId, threadId)
         dropPendingOpen()
         pendingOpen = request
-        _inboxOpening.value = request
-        _inboxOpenError.value = null
+        if (trackInboxStatus) {
+            _inboxOpening.value = request
+            _inboxOpenError.value = null
+        } else {
+            _notice.value = null
+        }
         pendingOpenJob = scope.launch {
             initialized.await()
             val machine = _environments.value.firstOrNull { it.id == environmentId }
             if (machine == null) {
                 if (pendingOpen === request) pendingOpen = null
-                _inboxOpening.value = null
-                _inboxOpenError.value = l10n("This machine is no longer saved.", "该机器已不存在。")
+                val err = l10n("This machine is no longer saved.", "该机器已不存在。")
+                if (trackInboxStatus) {
+                    _inboxOpening.value = null
+                    _inboxOpenError.value = err
+                } else {
+                    _notice.value = err
+                }
                 return@launch
             }
             val current = state.value
@@ -325,25 +347,33 @@ internal class DesktopAppModel(
             }.distinctUntilChanged().first { snap ->
                 if (snap.working) sawWorking = true
                 if (snap.awaitingSshPrompt) {
-                    if (_inboxOpening.value == request) _inboxOpening.value = null
+                    if (trackInboxStatus && _inboxOpening.value == request) _inboxOpening.value = null
                     return@first false
                 }
                 if (snap.envId != null && snap.envId != seen && snap.envId != environmentId) return@first true
                 seen = snap.envId
                 if (snap.envId == environmentId && snap.fresh) {
                     if (!snap.listed) {
-                        _inboxOpenError.value = l10n(
+                        val err = l10n(
                             "This thread is no longer available on ${machine.name}.",
                             "该对话在 ${machine.name} 上已不存在或已归档。",
                         )
+                        if (trackInboxStatus) _inboxOpenError.value = err else _notice.value = err
                         return@first true
                     }
                     drafts.clear()
-                    val opened = runCatching { client.selectThreadIn(environmentId, threadId) }.getOrDefault(false)
+                    val opened = try {
+                        client.selectThreadIn(environmentId, threadId)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        false
+                    }
                     if (opened) {
                         _openedThread.value = request
                     } else {
-                        _inboxOpenError.value = l10n("Could not open thread on ${machine.name}.", "无法在 ${machine.name} 上打开该对话。")
+                        val err = l10n("Could not open thread on ${machine.name}.", "无法在 ${machine.name} 上打开该对话。")
+                        if (trackInboxStatus) _inboxOpenError.value = err else _notice.value = err
                     }
                     return@first true
                 }
@@ -352,15 +382,16 @@ internal class DesktopAppModel(
                         (sawWorking && (snap.connection == ConnectionStatus.Disconnected || snap.connection == ConnectionStatus.Error))
                     )
                 if (failed) {
-                    _inboxOpenError.value = snap.attemptMessage.ifBlank {
+                    val err = snap.attemptMessage.ifBlank {
                         l10n("Could not connect to ${machine.name}.", "无法连接到 ${machine.name}。")
                     }
+                    if (trackInboxStatus) _inboxOpenError.value = err else _notice.value = err
                     return@first true
                 }
                 false
             }
             if (pendingOpen === request) pendingOpen = null
-            if (_inboxOpening.value == request) _inboxOpening.value = null
+            if (trackInboxStatus && _inboxOpening.value == request) _inboxOpening.value = null
         }
     }
 
@@ -434,7 +465,7 @@ internal class DesktopAppModel(
     }
 
     suspend fun importThreadIconImage(sourcePath: String): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val trimmed = sourcePath.trim().removeSurrounding("\"").removeSurrounding("'")
             require(trimmed.isNotEmpty()) { l10n("Please choose an image file.", "请选择图片文件。") }
             val file = if (trimmed.startsWith("file://", ignoreCase = true)) {
@@ -478,22 +509,31 @@ internal class DesktopAppModel(
             require(ok && dest.isFile && dest.length() > 0L) {
                 l10n("Could not save icon image.", "无法保存图标图片。")
             }
-            dest.absolutePath
+            Result.success(dest.absolutePath)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
     fun refreshProviders() {
         val busyKey = "refresh_all"
         if (busyKey in _providerActionBusy.value) return
+        val startEnvId = state.value.environment?.id
         scope.launch {
             _settingsNotice.value = null
             _providerActionBusy.update { it + busyKey }
             try {
                 client.refreshProviders(refreshModels = true, reloadSecrets = true)
-                _settingsNotice.value = l10n("Provider status refreshed.", "提供方状态已刷新。")
+                if (state.value.environment?.id == startEnvId) {
+                    _settingsNotice.value = l10n("Provider status refreshed.", "提供方状态已刷新。")
+                }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                _settingsNotice.value = e.message ?: l10n("Could not refresh providers.", "刷新提供方状态失败。")
+                if (state.value.environment?.id == startEnvId) {
+                    _settingsNotice.value = e.message ?: l10n("Could not refresh providers.", "刷新提供方状态失败。")
+                }
             } finally {
                 _providerActionBusy.update { it - busyKey }
             }
@@ -515,6 +555,7 @@ internal class DesktopAppModel(
             )
             try {
                 val release = client.checkServerUpdate(spec)
+                if (state.value.environment?.id != envId) return@launch
                 val hasNew = currentVersion.isNullOrBlank() || release.version != currentVersion
                 _serverUpdate.value = com.tajchert.trefoil.ui.ServerUpdateUiState(
                     environmentId = envId,
@@ -528,11 +569,15 @@ internal class DesktopAppModel(
                 )
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                _serverUpdate.value = _serverUpdate.value.copy(
-                    environmentId = envId,
-                    checking = false,
-                    notice = e.message ?: l10n("Could not check for updates.", "检查更新失败。"),
-                )
+                if (state.value.environment?.id == envId) {
+                    _serverUpdate.value = _serverUpdate.value.copy(
+                        environmentId = envId,
+                        checking = false,
+                        notice = e.message ?: l10n("Could not check for updates.", "检查更新失败。"),
+                    )
+                } else if (_serverUpdate.value.environmentId == envId) {
+                    _serverUpdate.value = _serverUpdate.value.copy(checking = false)
+                }
             }
         }
     }
@@ -553,47 +598,61 @@ internal class DesktopAppModel(
                 val res = mutationsInFlight.tracked {
                     client.updateServer(release.version, release.databaseMigration)
                 }
-                _serverUpdate.value = com.tajchert.trefoil.ui.ServerUpdateUiState(
-                    environmentId = envId,
-                    updating = false,
-                    availableRelease = null,
-                    notice = when (res.method) {
-                        "desktop-app" -> l10n("Update staged for ${res.targetVersion}. Restart T3 Code Desktop to finish.", "已准备更新至 ${res.targetVersion}，重启桌面端后生效。")
-                        else -> l10n("Updating server to ${res.targetVersion}. Reconnecting shortly…", "已触发更新至 ${res.targetVersion}，服务端正在重启…")
-                    },
-                )
+                if (state.value.environment?.id == envId) {
+                    _serverUpdate.value = com.tajchert.trefoil.ui.ServerUpdateUiState(
+                        environmentId = envId,
+                        updating = false,
+                        availableRelease = null,
+                        notice = when (res.method) {
+                            "desktop-app" -> l10n("Update staged for ${res.targetVersion}. Restart T3 Code Desktop to finish.", "已准备更新至 ${res.targetVersion}，重启桌面端后生效。")
+                            else -> l10n("Updating server to ${res.targetVersion}. Reconnecting shortly…", "已触发更新至 ${res.targetVersion}，服务端正在重启…")
+                        },
+                    )
+                } else if (_serverUpdate.value.environmentId == envId) {
+                    _serverUpdate.value = _serverUpdate.value.copy(updating = false)
+                }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                _serverUpdate.value = _serverUpdate.value.copy(
-                    environmentId = envId,
-                    updating = false,
-                    notice = e.message ?: l10n("Server update failed.", "更新服务端失败。"),
-                )
+                if (state.value.environment?.id == envId) {
+                    _serverUpdate.value = _serverUpdate.value.copy(
+                        environmentId = envId,
+                        updating = false,
+                        notice = e.message ?: l10n("Server update failed.", "更新服务端失败。"),
+                    )
+                } else if (_serverUpdate.value.environmentId == envId) {
+                    _serverUpdate.value = _serverUpdate.value.copy(updating = false)
+                }
             }
         }
     }
 
     fun updateProvider(driver: String, instanceId: String?, targetVersion: String?) {
-        val busyKey = instanceId ?: driver
-        if (busyKey in _providerActionBusy.value) return
+        val busyKey = instanceId?.takeIf { it.isNotBlank() } ?: driver
+        val activeBusy = _providerActionBusy.value
+        if (PROVIDER_UPDATE_ALL_KEY in activeBusy || busyKey in activeBusy) return
+        val startEnvId = state.value.environment?.id
         scope.launch {
             _settingsNotice.value = null
             _providerActionBusy.update { it + busyKey }
             try {
                 mutationsInFlight.tracked { client.updateProvider(driver, instanceId, targetVersion) }
-                val updated = state.value.providers.firstOrNull {
-                    if (!instanceId.isNullOrBlank()) it.instanceId == instanceId else it.driver == driver
-                }
-                _settingsNotice.value = when {
-                    updated?.updateStatus.equals("unchanged", ignoreCase = true) ->
-                        updated?.updateMessage?.takeIf { it.isNotBlank() }
-                            ?: l10n("Provider is already up to date.", "该提供方已是最新版本。")
-                    !updated?.updateMessage.isNullOrBlank() -> updated?.updateMessage
-                    else -> l10n("Provider updated.", "提供方更新完成。")
+                if (state.value.environment?.id == startEnvId) {
+                    val updated = state.value.providers.firstOrNull {
+                        if (!instanceId.isNullOrBlank()) it.instanceId == instanceId else it.driver == driver
+                    }
+                    _settingsNotice.value = when {
+                        updated?.updateStatus.equals("unchanged", ignoreCase = true) ->
+                            updated?.updateMessage?.takeIf { it.isNotBlank() }
+                                ?: l10n("Provider is already up to date.", "该提供方已是最新版本。")
+                        !updated?.updateMessage.isNullOrBlank() -> updated?.updateMessage
+                        else -> l10n("Provider updated.", "提供方更新完成。")
+                    }
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                _settingsNotice.value = e.message ?: l10n("Could not update provider.", "更新供应商失败。")
+                if (state.value.environment?.id == startEnvId) {
+                    _settingsNotice.value = e.message ?: l10n("Could not update provider.", "更新供应商失败。")
+                }
             } finally {
                 _providerActionBusy.update { it - busyKey }
             }
@@ -603,17 +662,21 @@ internal class DesktopAppModel(
     fun updateAllProviders() {
         val updatable = state.value.providers.filter { it.updateAvailable && it.enabled }
         if (updatable.isEmpty()) return
-        val busyKey = "update_all"
-        if (busyKey in _providerActionBusy.value) return
+        val itemKeys = updatable.map { it.instanceId.ifBlank { it.driver } }
+        val activeBusy = _providerActionBusy.value
+        if (PROVIDER_UPDATE_ALL_KEY in activeBusy || itemKeys.any { it in activeBusy }) return
+        val startEnvId = state.value.environment?.id
+        val reservedKeys = itemKeys.toSet() + PROVIDER_UPDATE_ALL_KEY
+        _providerActionBusy.update { it + reservedKeys }
         scope.launch {
             _settingsNotice.value = null
-            _providerActionBusy.update { it + busyKey }
             var failures = 0
+            var completed = 0
             var lastError: String? = null
             try {
                 for (provider in updatable) {
+                    if (state.value.environment?.id != startEnvId) break
                     val key = provider.instanceId.ifBlank { provider.driver }
-                    _providerActionBusy.update { it + key }
                     try {
                         mutationsInFlight.tracked {
                             client.updateProvider(
@@ -622,35 +685,44 @@ internal class DesktopAppModel(
                                 provider.recommendedInstallVersion,
                             )
                         }
+                        completed++
                     } catch (e: CancellationException) { throw e }
                     catch (e: Exception) {
                         failures++
                         lastError = e.message
+                    } finally {
+                        _providerActionBusy.update { it - key }
                     }
-                    finally { _providerActionBusy.update { it - key } }
                 }
-                _settingsNotice.value = if (failures == 0) {
-                    l10n("Updated ${updatable.size} providers.", "已更新 ${updatable.size} 个供应商。")
-                } else {
-                    lastError?.takeIf { failures == 1 }
-                        ?: l10n("Updated with $failures failure(s).", "更新完成，其中 $failures 项失败。")
+                if (state.value.environment?.id == startEnvId) {
+                    _settingsNotice.value = if (failures == 0) {
+                        l10n("Updated $completed providers.", "已更新 $completed 个供应商。")
+                    } else {
+                        lastError?.takeIf { failures == 1 }
+                            ?: l10n("Updated with $failures failure(s).", "更新完成，其中 $failures 项失败。")
+                    }
                 }
             } finally {
-                _providerActionBusy.update { it - busyKey }
+                _providerActionBusy.update { it - reservedKeys }
             }
         }
     }
 
     fun updateProviderInstance(instanceId: String, displayName: String?, accentColor: String?, enabled: Boolean?) {
+        val startEnvId = state.value.environment?.id
         scope.launch {
             _settingsNotice.value = null
             _providerActionBusy.update { it + instanceId }
             try {
                 mutationsInFlight.tracked { client.updateProviderInstance(instanceId, displayName, accentColor, enabled) }
-                _settingsNotice.value = l10n("Provider settings saved.", "供应商配置已保存。")
+                if (state.value.environment?.id == startEnvId) {
+                    _settingsNotice.value = l10n("Provider settings saved.", "供应商配置已保存。")
+                }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                _settingsNotice.value = e.message ?: l10n("Could not update provider.", "保存供应商配置失败。")
+                if (state.value.environment?.id == startEnvId) {
+                    _settingsNotice.value = e.message ?: l10n("Could not update provider.", "保存供应商配置失败。")
+                }
             } finally {
                 _providerActionBusy.update { it - instanceId }
             }
@@ -658,26 +730,34 @@ internal class DesktopAppModel(
     }
 
     fun setModelHidden(key: ModelKey, hidden: Boolean) {
+        val startEnvId = state.value.environment?.id
         scope.launch {
             _settingsNotice.value = null
             try {
                 mutationsInFlight.tracked { client.setModelHidden(key, hidden) }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                _settingsNotice.value = e.message ?: l10n("Could not update model visibility.", "更新模型显隐失败。")
+                if (state.value.environment?.id == startEnvId) {
+                    _settingsNotice.value = e.message ?: l10n("Could not update model visibility.", "更新模型显隐失败。")
+                }
             }
         }
     }
 
     fun updateServerSettings(patch: Map<String, Any?>) {
+        val startEnvId = state.value.environment?.id
         scope.launch {
             _settingsNotice.value = null
             try {
                 mutationsInFlight.tracked { client.updateServerSettings(patch) }
-                _settingsNotice.value = l10n("Server settings updated.", "服务端设置已同步。")
+                if (state.value.environment?.id == startEnvId) {
+                    _settingsNotice.value = l10n("Server settings updated.", "服务端设置已同步。")
+                }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                _settingsNotice.value = e.message ?: l10n("Could not update server settings.", "更新服务端设置失败。")
+                if (state.value.environment?.id == startEnvId) {
+                    _settingsNotice.value = e.message ?: l10n("Could not update server settings.", "更新服务端设置失败。")
+                }
             }
         }
     }
@@ -687,15 +767,20 @@ internal class DesktopAppModel(
     fun runStorageCleanup() {
         val busyKey = "storage_cleanup"
         if (busyKey in _providerActionBusy.value) return
+        val startEnvId = state.value.environment?.id
         scope.launch {
             _settingsNotice.value = null
             _providerActionBusy.update { it + busyKey }
             try {
                 val summary = mutationsInFlight.tracked { client.runStorageCleanup() }
-                _settingsNotice.value = summary ?: l10n("Storage cleanup complete.", "服务端存储清理完成。")
+                if (state.value.environment?.id == startEnvId) {
+                    _settingsNotice.value = summary ?: l10n("Storage cleanup complete.", "服务端存储清理完成。")
+                }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                _settingsNotice.value = e.message ?: l10n("Storage cleanup failed.", "存储清理失败。")
+                if (state.value.environment?.id == startEnvId) {
+                    _settingsNotice.value = e.message ?: l10n("Storage cleanup failed.", "存储清理失败。")
+                }
             } finally {
                 _providerActionBusy.update { it - busyKey }
             }
@@ -736,10 +821,33 @@ internal class DesktopAppModel(
     val workspaceMoves = WorkspaceMoveController(scope, client, track = { block -> mutationsInFlight.tracked { block() } }, notify = { _notice.value = it })
     val mcpSignIn = McpSignInController(scope, client, track = { block -> mutationsInFlight.tracked { block() } })
 
-    private val drafts = ThreadDraftController(scope, client) { _notice.value = it }
+    private val pendingDraftAttachmentKeys = ConcurrentHashMap<String, String>()
+    @Volatile private var draftLaunchInFlight = false
+    private val composerClient = DesktopComposerDraftSettlingClient(
+        inner = DesktopMutationTrackingClient(client, mutationsInFlight),
+        store = composerDraftStore,
+        onLaunchActiveChanged = { draftLaunchInFlight = it },
+        onLaunchAttachmentsSucceeded = { uploaded ->
+            uploaded.firstOrNull()?.id?.let { id ->
+                pendingDraftAttachmentKeys.remove(id)?.let { key ->
+                    _composerAttachments.update { it - key }
+                }
+            }
+        },
+        onLaunchAttachmentsFailed = { envId, uploaded, discardRemote ->
+            uploaded.firstOrNull()?.id?.let { pendingDraftAttachmentKeys.remove(it) }
+            if (discardRemote && envId != null && uploaded.isNotEmpty()) {
+                withContext(NonCancellable) {
+                    uploaded.forEach { client.discardAttachment(it.id, envId) }
+                }
+            }
+        },
+    )
+    private val drafts = ThreadDraftController(scope, composerClient) { _notice.value = it }
     val draft: StateFlow<ThreadDraft?> = drafts.draft
     val issueLinkNotice: StateFlow<IssueLinkNotice?> = drafts.issueLinkNotice
-    val sendFailed: SharedFlow<Unit> = drafts.sendFailed
+    private val _sendFailed = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
+    val sendFailed: SharedFlow<Unit> = _sendFailed.asSharedFlow()
 
     private val _sendOutcomes = MutableStateFlow<Map<String, SendOutcome>>(emptyMap())
     val sendOutcomes: StateFlow<Map<String, SendOutcome>> = _sendOutcomes.asStateFlow()
@@ -811,6 +919,17 @@ internal class DesktopAppModel(
 
     init {
         client.setAppForeground(true)
+        scope.launch { drafts.sendFailed.collect { _sendFailed.tryEmit(Unit) } }
+        scope.launch {
+            client.state.map(::desktopLaunchEvidence)
+                .distinctUntilChanged()
+                .combine(composerDraftStore.drafts) { snapshot, _ -> snapshot }
+                .collect { snapshot ->
+                    snapshot?.let { (environmentId, threadIds) ->
+                        composerDraftStore.reconcileLaunches(environmentId, threadIds)
+                    }
+                }
+        }
         scope.launch { client.state.collect(inboxController::onClientState) }
         scope.launch { _environments.collect(inboxController::onEnvironmentsChanged) }
         scope.launch {
@@ -832,6 +951,7 @@ internal class DesktopAppModel(
         }
         scope.launch {
             client.state.map { it.environment?.id }.distinctUntilChanged().collect {
+                _settingsNotice.value = null
                 usageController.reset()
                 issuesController.reset()
                 issueDetailController.reset()
@@ -857,7 +977,9 @@ internal class DesktopAppModel(
         scope.launch {
             client.threadSnapshotUpdated.collect { (envId, threadId) ->
                 if (_environments.value.none { it.id == envId }) return@collect
-                prefs.setLastThreadId(envId, threadId)
+                if (prefs.getLastThreadId(envId) != threadId) {
+                    prefs.setLastThreadId(envId, threadId)
+                }
                 threadSnapshotSaveJob?.cancel()
                 threadSnapshotSaveJob = scope.launch(Dispatchers.Default) {
                     delay(1_500L)
@@ -875,7 +997,11 @@ internal class DesktopAppModel(
         }
         scope.launch {
             portForwards.externalUrls.collect { req ->
-                if (!platformOpenExternalUrl(req.url)) _notice.value = l10n("No browser found to open the dev server.", "未找到可用浏览器打开开发服务器。")
+                if (platformOpenExternalUrl(req.url)) {
+                    portForwards.externalOpened(req)
+                } else {
+                    _notice.value = l10n("No browser found to open the dev server.", "未找到可用浏览器打开开发服务器。")
+                }
             }
         }
         scope.launch {
@@ -904,7 +1030,13 @@ internal class DesktopAppModel(
         if (!shellCacheRead.add(environmentId)) return
         val ticket = shellCache.ticket(environmentId)
         scope.launch {
-            val cached = runCatching { shellCache.read(environmentId) }.getOrNull() ?: return@launch
+            val cached = try {
+                shellCache.read(environmentId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            } ?: return@launch
             initialized.await()
             if (_environments.value.none { it.id == environmentId }) return@launch
             if (!shellCache.valid(environmentId, ticket)) return@launch
@@ -916,9 +1048,13 @@ internal class DesktopAppModel(
     private fun restoreThreadSnapshotInBackground(environmentId: String, threadId: String) {
         if (!restoredThreadSnapshots.add(environmentId to threadId)) return
         scope.launch {
-            runCatching {
+            try {
                 val payload = withContext(Dispatchers.IO) { threadSnapshotStore.read(environmentId, threadId) } ?: return@launch
                 withContext(Dispatchers.Default) { client.restoreThreadSnapshot(environmentId, threadId, payload) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Best-effort local snapshot restore.
             }
         }
     }
@@ -952,7 +1088,7 @@ internal class DesktopAppModel(
     }
 
     private suspend fun learnRoutes(hints: RouteHints) {
-        runCatching {
+        try {
             initialized.await()
             vaultMutex.withLock {
                 val id = hints.environmentId
@@ -970,6 +1106,10 @@ internal class DesktopAppModel(
                 selectedEnvironment?.takeIf { it.id == id }?.let { selectedEnvironment = it.copy(routes = routes) }
                 liveEnvironment?.takeIf { it.id == id }?.let { liveEnvironment = it.copy(routes = routes) }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Route hint learning is best effort.
         }
     }
 
@@ -984,9 +1124,17 @@ internal class DesktopAppModel(
 
     private fun mutation(failure: String, block: suspend () -> Unit) = action(failure) { mutationsInFlight.tracked { block() } }
 
-    private fun connectionAction(failure: String, kind: ConnectionKind = ConnectionKind.Saved, block: suspend () -> Unit): Job {
+    private fun connectionAction(
+        failure: String,
+        kind: ConnectionKind = ConnectionKind.Saved,
+        cancelAutoReconnect: Boolean = true,
+        block: suspend () -> Unit,
+    ): Job {
         val epoch = ++connectionEpoch
-        autoReconnectJob?.cancel(); autoReconnectJob = null
+        if (cancelAutoReconnect) {
+            autoReconnectJob?.cancel()
+            autoReconnectJob = null
+        }
         connectionJob?.cancel()
         _sshHostKey.value = null
         if (kind != ConnectionKind.Ssh) _sshLogin.value = null
@@ -1015,6 +1163,8 @@ internal class DesktopAppModel(
                     } catch (e: CancellationException) {
                         coroutineContext.ensureActive()
                         if (epoch == connectionEpoch) { pendingInput = null; connectionFailed(epoch, kind, failure) }
+                    } catch (_: DesktopMachineRemovedException) {
+                        if (epoch == connectionEpoch) { pendingInput = null; _connectionAttempt.value = ConnectionAttempt() }
                     } catch (e: SshHostKeyException) {
                         if (epoch == connectionEpoch) {
                             if (e.changed) {
@@ -1058,12 +1208,13 @@ internal class DesktopAppModel(
 
     private class DesktopSshLoginRequired(val input: SshConnectionInput) : Exception()
 
-    private suspend fun connectThroughPlan(environment: SavedEnvironment, interactive: Boolean = true) {
+    private suspend fun connectThroughPlan(requested: SavedEnvironment, interactive: Boolean = true) {
         portForwards.releaseAll()
         disconnectCurrent()
+        val environment = _environments.value.firstOrNull { it.id == requested.id } ?: throw DesktopMachineRemovedException()
         restoreShellCacheInBackground(environment.id)
         prefs.getLastThreadId(environment.id)?.let { restoreThreadSnapshotInBackground(environment.id, it) }
-        selectedEnvironment = environment
+        selectedEnvironment = environment.forStorage()
         val plan = environment.candidateRoutes()
         val directRoutes = plan.filter { it.kind != RouteKind.Ssh }
         val input = environment.ssh?.let { environment.sshInput() }
@@ -1072,8 +1223,13 @@ internal class DesktopAppModel(
             try {
                 connectionStage(l10n("Connecting…", "正在连接…"))
                 client.connect(environment, directRoutes)
+                if (_environments.value.none { it.id == environment.id }) {
+                    client.disconnect()
+                    throw DesktopMachineRemovedException()
+                }
                 return
             } catch (e: CancellationException) { throw e }
+            catch (e: DesktopMachineRemovedException) { throw e }
             catch (e: Exception) { failure = e }
         }
         if (input != null) {
@@ -1093,7 +1249,11 @@ internal class DesktopAppModel(
         disconnectCurrent()
         val normalized = input.copy(host = input.host.trim(), username = input.username.trim())
         initialized.await()
-        val saved = normalized.savedEnvironmentId?.let { id -> _environments.value.firstOrNull { it.id == id && it.ssh != null } }
+        val savedId = normalized.savedEnvironmentId
+        if (savedId != null && _environments.value.none { it.id == savedId }) {
+            throw DesktopMachineRemovedException()
+        }
+        val saved = savedId?.let { id -> _environments.value.firstOrNull { it.id == id && it.ssh != null } }
         saved?.let { restoreShellCacheInBackground(it.id) }
         val currentKeys = awaitHostKeys()
         val expected = currentKeys.firstOrNull { it.host.equals(normalized.host, ignoreCase = true) && it.port == normalized.port }?.fingerprint
@@ -1118,12 +1278,20 @@ internal class DesktopAppModel(
             check(opened.active.value) { "SSH tunnel closed" }
             vaultMutex.withLock {
                 save(newPairing = saved == null) { stored ->
-                    val merged = stored.firstOrNull { it.id == configured.id }?.let { prev ->
-                        if (configured.routes.isEmpty()) configured.copy(routes = prev.routes) else configured
-                    } ?: configured
-                    stored.filterNot { it.id == merged.id } + merged
+                    if (saved == null) {
+                        val merged = stored.firstOrNull { it.id == configured.id }?.let { prev ->
+                            if (configured.routes.isEmpty()) configured.copy(routes = prev.routes) else configured
+                        } ?: configured
+                        stored.filterNot { it.id == merged.id } + merged
+                    } else {
+                        // Reconnecting an existing machine: never resurrect a forgotten machine, and preserve renewed DPoP token/routes/LAN consent from the latest vault copy.
+                        val latest = stored.firstOrNull { it.id == configured.id } ?: return@save stored
+                        val merged = latest.copy(name = configured.name, ssh = configured.ssh)
+                        stored.map { if (it.id == merged.id) merged else it }
+                    }
                 }
             }
+            if (_environments.value.none { it.id == configured.id }) throw DesktopMachineRemovedException()
             selectedEnvironment = _environments.value.firstOrNull { it.id == configured.id } ?: configured.forStorage()
             tunnel = opened; adopted = true
             tunnelMonitor = scope.launch {
@@ -1150,10 +1318,14 @@ internal class DesktopAppModel(
             var epoch = connectionEpoch
             for (wait in listOf(300L, 2_000L, 5_000L, 15_000L)) {
                 delay(wait)
-                if (epoch != connectionEpoch || _environments.value.none { it.id == live.id }) return@launch
-                val attempt = connectionAction(l10n("Connection lost.", "连接已断开。")) { connectThroughPlan(live, interactive = false) }
+                if (epoch != connectionEpoch || _sshLogin.value != null || _environments.value.none { it.id == live.id }) return@launch
+                val attempt = connectionAction(
+                    failure = l10n("Connection lost.", "连接已断开。"),
+                    cancelAutoReconnect = false,
+                ) { connectThroughPlan(live, interactive = false) }
                 epoch = connectionEpoch
                 attempt.join()
+                if (epoch != connectionEpoch) return@launch
                 if (state.value.connection == ConnectionStatus.Connected && state.value.environment?.id == live.id) return@launch
             }
         }
@@ -1170,9 +1342,13 @@ internal class DesktopAppModel(
             supervisorScope {
                 targets.forEach { env ->
                     launch {
-                        val result = runCatching {
+                        val result = try {
                             probe.probe(env, env.candidateRoutes()).result
-                        }.getOrDefault(MachineProbe.Unknown)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            MachineProbe.Unknown
+                        }
                         _machineProbes.update { it + (env.id to result) }
                     }
                 }
@@ -1242,7 +1418,9 @@ internal class DesktopAppModel(
         dropPendingOpen()
         drafts.clear()
         state.value.environment?.id?.let { envId ->
-            prefs.setLastThreadId(envId, id)
+            if (prefs.getLastThreadId(envId) != id) {
+                prefs.setLastThreadId(envId, id)
+            }
             restoreThreadSnapshotInBackground(envId, id)
         }
         action(l10n("Could not open the thread.", "无法打开该会话。")) { client.selectThread(id) }
@@ -1251,13 +1429,30 @@ internal class DesktopAppModel(
     suspend fun openIssueThread(environmentId: String, threadId: String): Boolean {
         dropPendingOpen()
         drafts.clear()
-        return runCatching { client.selectThreadIn(environmentId, threadId) }.getOrDefault(false)
+        return try {
+            client.selectThreadIn(environmentId, threadId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun openHandoffThread(environmentId: String, threadId: String) {
-        dropPendingOpen()
-        drafts.clear()
-        action(l10n("Could not open thread.", "无法打开会话。")) { client.selectThreadIn(environmentId, threadId) }
+        val current = state.value
+        if (current.environment?.id == environmentId && current.connection == ConnectionStatus.Connected && shellFresh(current)) {
+            dropPendingOpen()
+            drafts.clear()
+            action(l10n("Could not open thread.", "无法打开会话。")) {
+                if (client.selectThreadIn(environmentId, threadId)) {
+                    _openedThread.value = OpenThreadRequest(environmentId, threadId)
+                } else {
+                    _notice.value = l10n("Could not open thread.", "无法打开会话。")
+                }
+            }
+        } else {
+            openMachineThread(environmentId, threadId, trackInboxStatus = false)
+        }
     }
 
     fun send(text: String) = drafts.send(text)
@@ -1401,30 +1596,73 @@ internal class DesktopAppModel(
 
     fun sendWithAttachments(text: String, attachments: List<PendingComposerAttachment>, attachmentKey: String?) {
         if (attachments.isEmpty()) { drafts.send(text); return }
-        if (_attachmentUploading.value) return
+        val expectedDraft = draft.value
+        if (_attachmentUploading.value || (expectedDraft != null && draftLaunchInFlight)) {
+            _notice.value = l10n("Wait for the current upload or launch to finish.", "请等待当前上传或发送完成。")
+            _sendFailed.tryEmit(Unit)
+            return
+        }
         scope.launch {
             _notice.value = null; _attachmentError.value = null
             val current = client.state.value
             val environmentId = current.environment?.id ?: run {
                 _notice.value = l10n("Connect before sending attachments.", "请先连接后再发送附件。")
+                _sendFailed.tryEmit(Unit)
                 return@launch
             }
+            val expectedDraftId = expectedDraft?.threadId
+            val expectedThreadId = if (expectedDraftId == null) current.selectedThreadId else null
             val uploaded = try {
-                uploadPendingAttachments(environmentId, if (draft.value != null) null else current.selectedThreadId, attachments)
+                uploadPendingAttachments(environmentId, expectedThreadId, attachments)
             } catch (e: CancellationException) {
-                coroutineContext.ensureActive(); _notice.value = l10n("File upload was cancelled.", "文件上传已取消。"); return@launch
+                coroutineContext.ensureActive()
+                _notice.value = l10n("File upload was cancelled.", "文件上传已取消。")
+                _sendFailed.tryEmit(Unit)
+                return@launch
             } catch (e: Exception) {
-                _attachmentError.value = e.message ?: l10n("Upload failed.", "上传失败。"); return@launch
+                _attachmentError.value = e.message ?: l10n("Upload failed.", "上传失败。")
+                _sendFailed.tryEmit(Unit)
+                return@launch
             }
-            if (draft.value != null) {
+            val afterUpload = client.state.value
+            val targetMatches = if (expectedDraftId != null) {
+                afterUpload.environment?.id == environmentId && draft.value?.threadId == expectedDraftId
+            } else {
+                draft.value == null && afterUpload.environment?.id == environmentId && afterUpload.selectedThreadId == expectedThreadId
+            }
+            if (!targetMatches) {
+                if (uploaded.isNotEmpty()) {
+                    withContext(NonCancellable) { uploaded.forEach { client.discardAttachment(it.id, environmentId) } }
+                }
+                _notice.value = l10n(
+                    "The conversation changed while uploading attachments. Send it again.",
+                    "上传附件期间会话已切换，已取消发送，请重新发送。",
+                )
+                _sendFailed.tryEmit(Unit)
+                return@launch
+            }
+            if (expectedDraftId != null) {
+                if (attachmentKey != null && uploaded.isNotEmpty()) {
+                    pendingDraftAttachmentKeys[uploaded.first().id] = attachmentKey
+                }
                 drafts.send(text, uploaded)
-                if (attachmentKey != null) _composerAttachments.update { it - attachmentKey }
             } else {
                 try {
-                    mutationsInFlight.tracked { client.sendMessage(text, uploaded) }
+                    composerClient.sendMessage(text, uploaded)
                     if (attachmentKey != null) _composerAttachments.update { it - attachmentKey }
+                } catch (e: CancellationException) {
+                    coroutineContext.ensureActive()
+                    _notice.value = UNCERTAIN_MESSAGE
+                    _sendFailed.tryEmit(Unit)
+                } catch (_: UncertainOutcomeException) {
+                    _notice.value = UNCERTAIN_MESSAGE
+                    _sendFailed.tryEmit(Unit)
                 } catch (e: Exception) {
+                    if (uploaded.isNotEmpty()) {
+                        withContext(NonCancellable) { uploaded.forEach { client.discardAttachment(it.id, environmentId) } }
+                    }
                     _notice.value = e.message ?: l10n("Send failed.", "发送失败。")
+                    _sendFailed.tryEmit(Unit)
                 }
             }
         }
@@ -1432,29 +1670,59 @@ internal class DesktopAppModel(
 
     fun submitMessage(submission: ComposerSubmission, mode: FollowUpMode?, freshContext: Boolean = false) {
         val attachments = submission.attachments
-        if (attachments.isNotEmpty() && _attachmentUploading.value) return
+        if (attachments.isNotEmpty() && _attachmentUploading.value) {
+            _notice.value = l10n("Wait for the current attachment upload to finish.", "请等待当前附件上传完成。")
+            _sendOutcomes.update { it + (submission.id to SendOutcome.Failed) }
+            return
+        }
         _sendsInFlight.update { it + submission.id }
         scope.launch {
+            _notice.value = null
+            _attachmentError.value = null
+            var uploaded = emptyList<UploadedAttachment>()
+            val envId = submission.environmentId
+            val threadId = submission.threadId
             var outcome: SendOutcome = SendOutcome.Failed
             try {
-                val current = client.state.value
-                val envId = submission.environmentId ?: current.environment?.id
-                val uploaded = if (attachments.isNotEmpty() && envId != null) {
-                    uploadPendingAttachments(envId, submission.threadId ?: current.selectedThreadId, attachments)
-                } else emptyList()
-                val isFreshContext = freshContext || submission.freshContext
-                mutationsInFlight.tracked {
-                    if (mode == null) client.sendMessage(submission.text, uploaded, isFreshContext)
-                    else client.sendMessage(submission.text, mode, uploaded, isFreshContext)
+                val initial = client.state.value
+                if (initial.environment?.id != envId || initial.selectedThreadId != threadId) {
+                    _notice.value = l10n(
+                        "The conversation changed before the message was sent. Send it again.",
+                        "消息发送前会话已切换，请重新发送。",
+                    )
+                } else {
+                    if (attachments.isNotEmpty() && envId != null) {
+                        uploaded = uploadPendingAttachments(envId, threadId, attachments)
+                    }
+                    val afterUpload = client.state.value
+                    if (afterUpload.environment?.id != envId || afterUpload.selectedThreadId != threadId) {
+                        if (uploaded.isNotEmpty() && envId != null) {
+                            withContext(NonCancellable) { uploaded.forEach { client.discardAttachment(it.id, envId) } }
+                        }
+                        _notice.value = l10n(
+                            "The conversation changed while uploading attachments. Send it again.",
+                            "上传附件期间会话已切换，已取消发送，请重新发送。",
+                        )
+                    } else {
+                        val isFreshContext = freshContext || submission.freshContext
+                        if (mode == null) composerClient.sendMessage(submission.text, uploaded, isFreshContext)
+                        else composerClient.sendMessage(submission.text, mode, uploaded, isFreshContext)
+                        submission.attachmentKey?.let { key -> _composerAttachments.update { it - key } }
+                        outcome = SendOutcome.Accepted
+                    }
                 }
-                submission.attachmentKey?.let { key -> _composerAttachments.update { it - key } }
-                composerDraftStore.clear(ComposerDraftKey.Reply(envId.orEmpty(), submission.threadId.orEmpty()))
-                outcome = SendOutcome.Accepted
             } catch (e: CancellationException) {
                 coroutineContext.ensureActive()
+                _notice.value = UNCERTAIN_MESSAGE
+            } catch (_: UncertainOutcomeException) {
+                _notice.value = UNCERTAIN_MESSAGE
             } catch (e: Exception) {
+                if (uploaded.isNotEmpty() && envId != null) {
+                    withContext(NonCancellable) { uploaded.forEach { client.discardAttachment(it.id, envId) } }
+                }
                 _notice.value = e.message ?: l10n("Message delivery failed.", "发送消息失败。")
             } finally {
+                // Outcome first, so there is never a moment when the id is in neither set.
                 _sendOutcomes.update { it + (submission.id to outcome) }
                 _sendsInFlight.update { it - submission.id }
             }
@@ -1568,13 +1836,31 @@ internal class DesktopAppModel(
             Result.failure(error)
         }
     fun resolveRollbackTarget(message: ConversationMessage): RollbackTarget? = client.resolveRollbackTargetFor(message)
-    suspend fun rollbackCheckpoint(target: RollbackTarget, restoreFiles: Boolean): Result<Unit> = runCatching {
-        mutationsInFlight.tracked { client.rollbackCheckpoint(target, restoreFiles) }
-    }
+    suspend fun rollbackCheckpoint(target: RollbackTarget, restoreFiles: Boolean): Result<Unit> =
+        try {
+            mutationsInFlight.tracked { client.rollbackCheckpoint(target, restoreFiles) }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     suspend fun searchProjectEntries(cwd: String, query: String): List<ProjectEntryMatch> =
-        runCatching { client.searchProjectEntries(cwd, query) }.getOrDefault(emptyList())
+        try {
+            client.searchProjectEntries(cwd, query)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
     suspend fun searchThreadMessages(threadId: String, query: String): List<ThreadSearchHit> =
-        runCatching { client.searchThreadMessages(threadId, query) }.getOrDefault(emptyList())
+        try {
+            client.searchThreadMessages(threadId, query)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
     suspend fun browseFilesystem(partialPath: String, cwd: String? = null): Result<FilesystemBrowseResult> =
         client.browseFilesystem(partialPath, cwd)
     suspend fun ensureProjectForDirectory(workspaceRoot: String, createIfMissing: Boolean = false): Result<Project> =
@@ -1598,7 +1884,11 @@ internal class DesktopAppModel(
     }
     fun startDraft(draft: ThreadDraft) {
         dropPendingOpen()
-        drafts.start(draft)
+        val launch = state.value.environment?.id?.let {
+            composerDraftStore.get(ComposerDraftKey.NewThread(it, draft.projectId))?.pendingLaunch
+        }
+        val ids = if (launch == null) draft else draft.copy(threadId = launch.threadId, commandId = launch.commandId)
+        drafts.start(issueStartController.take(state.value.environment?.id)?.let { ids.copy(issueLink = it) } ?: ids)
     }
     fun cancelDraft() = drafts.clear()
     fun composerDraft(key: ComposerDraftKey): ComposerDraft? = composerDraftStore.get(key)
@@ -1632,7 +1922,8 @@ internal class DesktopAppModel(
     suspend fun refreshPullRequest(key: PullRequestKey) = client.refreshPullRequest(key)
     suspend fun loadPullRequestDiff(key: PullRequestKey, cursor: String?): PrDiffPage = client.loadPullRequestDiff(key, cursor)
     suspend fun loadPullRequestFilesViewed(key: PullRequestKey): PrFilesViewed = client.pullRequestFilesViewed(key)
-    suspend fun setPullRequestFileViewed(key: PullRequestKey, path: String, viewed: Boolean) = client.setPullRequestFileViewed(key, path, viewed)
+    suspend fun setPullRequestFileViewed(key: PullRequestKey, path: String, viewed: Boolean) =
+        scope.async { client.setPullRequestFileViewed(key, path, viewed) }.await()
     fun runPullRequestAction(key: PullRequestKey, action: PrAction, method: PrMergeMethod?) = pullRequestSender.run(key, action, method)
     fun commentOnPullRequest(key: PullRequestKey, body: String) = pullRequestSender.comment(key, body)
     fun dismissPullRequestError(key: PullRequestKey) = pullRequestSender.dismissError(key)
@@ -1649,6 +1940,7 @@ internal class DesktopAppModel(
         scope.launch {
             _isRefreshing.value = true
             try { client.refreshThreads() }
+            catch (e: CancellationException) { throw e }
             catch (_: Exception) {}
             finally { _isRefreshing.value = false }
         }
@@ -1680,12 +1972,32 @@ internal class DesktopAppModel(
     }
 
     fun forget(environment: SavedEnvironment) = action(l10n("Could not remove machine.", "无法移除机器。")) {
-        initialized.await()
-        if (pendingOpen?.environmentId == environment.id) dropPendingOpen()
-        if (state.value.environment?.id == environment.id) disconnect()
-        vaultMutex.withLock { save { saved -> saved.filterNot { it.id == environment.id } } }
-        if (prefs.lastEnvironmentId == environment.id) prefs.lastEnvironmentId = null
-        if (environment.id in _pinnedEnvironmentIds.value) persistPinnedEnvironmentIds(_pinnedEnvironmentIds.value - environment.id)
+        val id = environment.id
+        shellCacheRead += id
+        if (pendingOpen?.environmentId == id) dropPendingOpen()
+        composerDraftStore.clearEnvironment(id)
+        if (drafts.environmentId == id || state.value.environment?.id == id) drafts.clear()
+        if (selectedEnvironment?.id == id || state.value.environment?.id == id) cancelSsh()
+        _machineProbes.update { it - id }
+        _composerAttachments.update { map -> map.filterKeys { !it.startsWith("$id:") } }
+        restoredThreadSnapshots.removeAll { it.first == id }
+        if (prefs.lastEnvironmentId == id) prefs.lastEnvironmentId = null
+        if (id in _pinnedEnvironmentIds.value) persistPinnedEnvironmentIds(_pinnedEnvironmentIds.value - id)
+        connectionMutex.withLock {
+            if (selectedEnvironment?.id == id || liveEnvironment?.id == id || state.value.environment?.id == id) {
+                autoReconnectJob?.cancel()
+                autoReconnectJob = null
+                portForwards.releaseAll()
+                disconnectCurrent()
+                if (selectedEnvironment?.id == id) selectedEnvironment = null
+                if (liveEnvironment?.id == id) liveEnvironment = null
+            }
+            client.forgetEnvironment(id)
+            shellCacheWriter.wipe(id)
+            fileDownloads.htmlRenders.evictEnvironment(id)
+            initialized.await()
+            vaultMutex.withLock { save { saved -> saved.filterNot { it.id == id } } }
+        }
     }
 
     fun openDownloaded(completed: CompletedDownload) {
@@ -1700,6 +2012,7 @@ internal class DesktopAppModel(
 
     fun close() {
         runCatching { runBlocking { withTimeoutOrNull(1_500L) { composerDraftStore.flush() } } }
+        prefs.flushSync()
         probeJob?.cancel()
         pendingOpenJob?.cancel()
         inboxController.close()
@@ -1712,6 +2025,132 @@ internal class DesktopAppModel(
         client.close()
         scope.cancel()
     }
+
+    private companion object {
+        const val PROVIDER_UPDATE_ALL_KEY = "update_all"
+    }
+}
+
+private class DesktopMachineRemovedException : Exception("This machine was removed while connecting")
+
+private fun desktopLaunchEvidence(state: ClientState): Pair<String, Set<String>>? =
+    state.environment?.id?.takeIf { state.connection == ConnectionStatus.Connected && state.shellLive }
+        ?.let { it to state.threads.mapTo(HashSet()) { t -> t.id } }
+
+/**
+ * Mirrors Android's `ComposerDraftSettlingClient`: clears Reply drafts only if unchanged since the send started
+ * (by revision), persists and settles NewThread launch identities, and settles/discards draft attachments cleanly.
+ */
+private class DesktopComposerDraftSettlingClient(
+    private val inner: TrefoilClient,
+    private val store: ComposerDraftStore,
+    private val onLaunchActiveChanged: (Boolean) -> Unit = {},
+    private val onLaunchAttachmentsSucceeded: (List<UploadedAttachment>) -> Unit = {},
+    private val onLaunchAttachmentsFailed: suspend (environmentId: String?, attachments: List<UploadedAttachment>, discardRemote: Boolean) -> Unit = { _, _, _ -> },
+) : TrefoilClient by inner {
+    override suspend fun sendMessage(text: String) = settling(text) { inner.sendMessage(text) }
+    override suspend fun sendMessage(text: String, attachments: List<UploadedAttachment>, freshContext: Boolean) =
+        settling(text) { inner.sendMessage(text, attachments, freshContext) }
+    override suspend fun sendMessage(text: String, mode: FollowUpMode) = settling(text) { inner.sendMessage(text, mode) }
+    override suspend fun sendMessage(text: String, mode: FollowUpMode, attachments: List<UploadedAttachment>, freshContext: Boolean) =
+        settling(text) { inner.sendMessage(text, mode, attachments, freshContext) }
+
+    private suspend fun settling(text: String, send: suspend () -> Unit) {
+        val state = inner.state.value
+        val key = state.environment?.id?.let { environment -> state.selectedThreadId?.let { ComposerDraftKey.Reply(environment, it) } }
+        val revision = key?.let { store.revisionIfText(it, text) }
+        send()
+        if (key != null && revision != null) store.clearIfUnchanged(key, revision)
+    }
+
+    override suspend fun launchThread(draft: ThreadDraft, firstMessage: String): String =
+        launchThread(draft, firstMessage, emptyList())
+
+    override suspend fun launchThread(draft: ThreadDraft, firstMessage: String, attachments: List<UploadedAttachment>): String {
+        onLaunchActiveChanged(true)
+        val environment = inner.state.value.environment?.id
+        try {
+            if (environment == null) {
+                val id = try {
+                    inner.launchThread(draft, firstMessage, attachments)
+                } catch (e: CancellationException) {
+                    onLaunchAttachmentsFailed(null, attachments, false)
+                    throw e
+                } catch (e: UncertainOutcomeException) {
+                    onLaunchAttachmentsFailed(null, attachments, false)
+                    throw e
+                } catch (e: Exception) {
+                    onLaunchAttachmentsFailed(null, attachments, true)
+                    throw e
+                }
+                onLaunchAttachmentsSucceeded(attachments)
+                return id
+            }
+            val key = ComposerDraftKey.NewThread(environment, draft.projectId)
+            store.awaitLoaded()
+            var launch = draft
+            var resend = false
+            val pending = store.get(key)?.pendingLaunch
+            if (pending != null && ComposerDraftStore.sameSubmission(pending.text, firstMessage)) {
+                launch = draft.copy(threadId = pending.threadId, commandId = pending.commandId)
+                resend = true
+            } else if (pending != null) {
+                val state = inner.state.value
+                if (state.connection != ConnectionStatus.Connected || !state.shellLive || state.environment?.id != environment || state.threads.none { it.id == pending.threadId }) {
+                    onLaunchAttachmentsFailed(environment, attachments, true)
+                    throw IllegalStateException(UNCONFIRMED_LAUNCH)
+                }
+                store.settleLaunched(environment, pending.threadId)
+                if (draft.threadId == pending.threadId || draft.commandId == pending.commandId) {
+                    launch = draft.copy(threadId = UUID.randomUUID().toString(), commandId = UUID.randomUUID().toString())
+                }
+            }
+            store.recordLaunch(key, launch.threadId, launch.commandId, firstMessage)
+            val id = try {
+                inner.launchThread(launch, firstMessage, attachments)
+            } catch (e: CancellationException) {
+                onLaunchAttachmentsFailed(environment, attachments, false)
+                throw e
+            } catch (e: UncertainOutcomeException) {
+                onLaunchAttachmentsFailed(environment, attachments, false)
+                throw e
+            } catch (e: Exception) {
+                if (!resend) store.dropLaunch(key, launch.commandId)
+                onLaunchAttachmentsFailed(environment, attachments, true)
+                throw e
+            }
+            store.settleLaunched(environment, launch.threadId)
+            onLaunchAttachmentsSucceeded(attachments)
+            return id
+        } finally {
+            onLaunchActiveChanged(false)
+        }
+    }
+
+    private companion object {
+        const val UNCONFIRMED_LAUNCH = "An earlier start of this draft is not confirmed yet. Reconnect so it can be checked, send the original prompt again, or discard the draft."
+    }
+}
+
+private class DesktopMutationTrackingClient(
+    private val inner: TrefoilClient,
+    private val inFlight: AtomicInteger,
+) : TrefoilClient by inner {
+    override suspend fun sendMessage(text: String) = inFlight.tracked { inner.sendMessage(text) }
+    override suspend fun sendMessage(text: String, attachments: List<UploadedAttachment>, freshContext: Boolean) =
+        inFlight.tracked { inner.sendMessage(text, attachments, freshContext) }
+    override suspend fun sendMessage(text: String, mode: FollowUpMode) = inFlight.tracked { inner.sendMessage(text, mode) }
+    override suspend fun sendMessage(text: String, mode: FollowUpMode, attachments: List<UploadedAttachment>, freshContext: Boolean) =
+        inFlight.tracked { inner.sendMessage(text, mode, attachments, freshContext) }
+    override suspend fun launchThread(draft: ThreadDraft, firstMessage: String) = inFlight.tracked { inner.launchThread(draft, firstMessage) }
+    override suspend fun launchThread(draft: ThreadDraft, firstMessage: String, attachments: List<UploadedAttachment>) =
+        inFlight.tracked { inner.launchThread(draft, firstMessage, attachments) }
+    override suspend fun setRuntimeMode(mode: RuntimeMode) = inFlight.tracked { inner.setRuntimeMode(mode) }
+    override suspend fun answer(requestId: String, answers: Map<String, List<String>>, customAnswers: Map<String, String>) =
+        inFlight.tracked { inner.answer(requestId, answers, customAnswers) }
+    override suspend fun setModel(model: ModelOption) = inFlight.tracked { inner.setModel(model) }
+    override suspend fun setModelOption(id: String, value: Any) = inFlight.tracked { inner.setModelOption(id, value) }
+    override suspend fun setModelFavorite(key: ModelKey, favorite: Boolean) = inFlight.tracked { inner.setModelFavorite(key, favorite) }
 }
 
 private suspend inline fun <T> AtomicInteger.tracked(block: suspend () -> T): T {

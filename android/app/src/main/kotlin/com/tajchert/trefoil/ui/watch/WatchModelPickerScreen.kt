@@ -47,13 +47,15 @@ internal fun WatchModelPickerScreen(
     currentOverride: ModelOption? = null,
     explicitOptionsOverride: ModelOptionValues? = null,
     isDraft: Boolean = false,
+    draft: ThreadDraft? = null,
 ) {
     val c = Tf.colors
     val listState = rememberLazyListState()
-    val current = currentOverride ?: state.selectedModel
-    val explicit = explicitOptionsOverride ?: state.selectedModelOptions
-    val offered = remember(state.models, current, state.selectedProviderLocked, isDraft) {
-        pickerModels(state.models, current, state.selectedProviderLocked, isDraft)
+    val effectiveIsDraft = isDraft || draft != null
+    val current = currentOverride ?: draft?.model ?: state.selectedModel
+    val explicit = explicitOptionsOverride ?: draft?.modelOptions ?: state.selectedModelOptions
+    val offered = remember(state.models, current, state.selectedProviderLocked, effectiveIsDraft) {
+        pickerModels(state.models, current, state.selectedProviderLocked, effectiveIsDraft)
     }
 
     var picked by remember { mutableStateOf<ModelOption?>(null) }
@@ -119,12 +121,13 @@ internal fun WatchModelPickerScreen(
         // 1. Active model options card (Thinking effort with effort bars + Fast mode + Done)
         if (highlighted != null && hasModelOptions(highlighted, showFast = true)) {
             item(key = "wm-active-options") {
+                val canEditOptions = if (effectiveIsDraft) state.canLaunchThreads else state.canWrite
                 WatchModelOptionsCard(
                     model = highlighted,
                     providers = state.providers,
                     values = values,
-                    enabled = true,
-                    threadSelection = !isDraft,
+                    enabled = applied && canEditOptions && !state.busy,
+                    threadSelection = !effectiveIsDraft,
                     onSetOption = onSetModelOption,
                     onDone = onBack,
                 )
@@ -226,7 +229,7 @@ internal fun WatchModelPickerScreen(
                     ) {
                         ProviderMark(only.driver, null, Modifier.size(14.dp))
                         Text(only.title, style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold), color = c.text)
-                        if (!isDraft && state.selectedProviderLocked) {
+                        if (!effectiveIsDraft && state.selectedProviderLocked) {
                             Text(tr("· Locked", "· 已锁定"), style = TrefoilType.meta.copy(fontSize = 10.sp), color = c.muted)
                         }
                     }

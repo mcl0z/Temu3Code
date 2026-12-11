@@ -48,6 +48,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.ui.adaptive.handPointer
+import com.tajchert.trefoil.ui.platform.platformScreenWidthDp
+import com.tajchert.trefoil.ui.watch.LocalWatchConversationChrome
+import com.tajchert.trefoil.ui.watch.LocalWatchEnv
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -88,6 +91,7 @@ internal data class CodeFenceMeta(
 private val keyValueFileRegex = Regex("""(?i)(?:title|file|path|filename)\s*=\s*["']?([^\s"']+)["']?""")
 private val fileNameLikeRegex = Regex("""^[A-Za-z0-9_.\-@/]+(?:/[A-Za-z0-9_.\-@]+)*\.[A-Za-z0-9]{1,10}$""")
 private val firstLineCommentFileRegex = Regex("""^\s*(?://|#|/\*|--)\s*([A-Za-z0-9_.\-@/]+\.[A-Za-z0-9]{1,10})\s*(?:\*/)?\s*$""")
+private val fenceWhitespaceSplitRegex = Regex("\\s+")
 
 /** Extracts language badge and optional inferred filename from a fence info string or first-line comment. */
 internal fun parseCodeFenceMeta(rawInfo: String, code: String): CodeFenceMeta {
@@ -97,7 +101,7 @@ internal fun parseCodeFenceMeta(rawInfo: String, code: String): CodeFenceMeta {
     }
     var language = ""
     var fileName: String? = null
-    val tokens = trimmed.split(Regex("\\s+")).filter { it.isNotEmpty() }
+    val tokens = trimmed.split(fenceWhitespaceSplitRegex).filter { it.isNotEmpty() }
     val first = tokens.first()
     val colonIndex = first.indexOf(':')
     if (colonIndex > 0 && colonIndex < first.lastIndex) {
@@ -202,9 +206,9 @@ internal fun computeCodeCollapsePlan(
 /** Streaming unclosed fences stay plain monospace text until the fence closes or streaming stops. */
 internal fun shouldHighlightCodeBlock(streaming: Boolean, closed: Boolean): Boolean = !streaming || closed
 
-/** Bounded thread-safe LRU cache keyed by `(code, normalizedLanguage, isDark)`. */
+/** Bounded thread-safe LRU cache keyed by `(code, normalizedLanguage, paletteKey)`. */
 internal object CodeHighlightCache {
-    internal data class Key(val code: String, val language: String, val isDark: Boolean)
+    internal data class Key(val code: String, val language: String, val paletteKey: Int)
 
     private val lock = Any()
     private val map = object : LinkedHashMap<Key, AnnotatedString>(CODE_HIGHLIGHT_CACHE_CAPACITY, 0.75f, true) {
@@ -212,17 +216,33 @@ internal object CodeHighlightCache {
             size > CODE_HIGHLIGHT_CACHE_CAPACITY
     }
 
+    fun get(code: String, language: String, paletteKey: Int): AnnotatedString? =
+        synchronized(lock) { map[Key(code, language.lowercase(), paletteKey)] }
+
+    fun get(code: String, language: String, colors: TrefoilColors): AnnotatedString? =
+        get(code, language, colors.hashCode())
+
+    /** Compatibility overload for callers querying the default light/dark palettes. */
     fun get(code: String, language: String, isDark: Boolean): AnnotatedString? =
-        synchronized(lock) { map[Key(code, language.lowercase(), isDark)] }
+        get(code, language, if (isDark) TrefoilDark.hashCode() else TrefoilLight.hashCode())
+
+    fun put(code: String, language: String, paletteKey: Int, value: AnnotatedString) {
+        synchronized(lock) { map[Key(code, language.lowercase(), paletteKey)] = value }
+    }
+
+    fun put(code: String, language: String, colors: TrefoilColors, value: AnnotatedString) {
+        put(code, language, colors.hashCode(), value)
+    }
 
     fun put(code: String, language: String, isDark: Boolean, value: AnnotatedString) {
-        synchronized(lock) { map[Key(code, language.lowercase(), isDark)] = value }
+        put(code, language, if (isDark) TrefoilDark.hashCode() else TrefoilLight.hashCode(), value)
     }
 
     fun getOrCompute(code: String, language: String, colors: TrefoilColors): AnnotatedString {
-        get(code, language, colors.isDark)?.let { return it }
+        val paletteKey = colors.hashCode()
+        get(code, language, paletteKey)?.let { return it }
         val computed = highlightCodeBlock(code, language, colors)
-        put(code, language, colors.isDark, computed)
+        put(code, language, paletteKey, computed)
         return computed
     }
 
@@ -234,7 +254,7 @@ internal object CodeHighlightCache {
 /**
  * Highlights [code] following the performance budget:
  * - Unclosed streaming fence -> plain [AnnotatedString] immediately.
- * - Cached `(code, language, isDark)` -> immediate hit.
+ * - Cached `(code, language, paletteKey)` -> immediate hit.
  * - `<= 2000` chars -> synchronous highlight + cache.
  * - `> 2000` chars -> immediate plain monospace text, then highlighted on [Dispatchers.Default] + cached.
  */
@@ -248,21 +268,22 @@ internal fun rememberHighlightedCode(
     if (!highlightEnabled) {
         return remember(code) { AnnotatedString(code) }
     }
-    val cached = remember(code, language, colors.isDark) {
-        CodeHighlightCache.get(code, language, colors.isDark)
+    val paletteKey = colors.hashCode()
+    val cached = remember(code, language, paletteKey) {
+        CodeHighlightCache.get(code, language, paletteKey)
     }
     if (cached != null) return cached
 
     if (code.length <= CODE_HIGHLIGHT_ASYNC_THRESHOLD) {
-        return remember(code, language, colors) {
+        return remember(code, language, paletteKey) {
             CodeHighlightCache.getOrCompute(code, language, colors)
         }
     }
 
-    var highlighted by remember(code, language, colors.isDark) {
+    var highlighted by remember(code, language, paletteKey) {
         mutableStateOf(AnnotatedString(code))
     }
-    LaunchedEffect(code, language, colors.isDark) {
+    LaunchedEffect(code, language, paletteKey) {
         val result = withContext(Dispatchers.Default) {
             CodeHighlightCache.getOrCompute(code, language, colors)
         }
@@ -298,6 +319,10 @@ internal fun CodeBlockCard(
         }
     }
 
+    val compactHeader = LocalWatchEnv.current.isWatchHardware ||
+        LocalWatchConversationChrome.current != null ||
+        platformScreenWidthDp() < 220
+
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
@@ -311,14 +336,14 @@ internal fun CodeBlockCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(c.s2.copy(alpha = 0.55f))
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                    .padding(horizontal = if (compactHeader) 8.dp else 12.dp, vertical = if (compactHeader) 6.dp else 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (compactHeader) 5.dp else 8.dp),
             ) {
                 Row(
                     modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (compactHeader) 5.dp else 8.dp),
                 ) {
                     val langLabel = meta.language.ifBlank { tr("Code", "代码") }
                     Text(
@@ -354,6 +379,7 @@ internal fun CodeBlockCard(
                     icon = if (copied) TfIcons.Check else Icons.Default.ContentCopy,
                     label = if (copied) tr("Copied", "已复制") else tr("Copy", "复制"),
                     selected = copied,
+                    compact = compactHeader,
                     onClick = {
                         clipboard.setText(AnnotatedString(code))
                         copied = true
@@ -363,6 +389,7 @@ internal fun CodeBlockCard(
                     icon = CodeBlockIcons.WrapText,
                     label = tr("Wrap", "换行"),
                     selected = wrapLines,
+                    compact = compactHeader,
                     onClick = { wrapLines = !wrapLines },
                 )
             }
@@ -389,6 +416,7 @@ internal fun CodeHeaderActionButton(
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    compact: Boolean = false,
 ) {
     val c = Tf.colors
     val shape = RoundedCornerShape(7.dp)
@@ -402,12 +430,14 @@ internal fun CodeHeaderActionButton(
             .border(1.dp, borderColor, shape)
             .handPointer()
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .padding(horizontal = if (compact) 6.dp else 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Icon(icon, contentDescription = null, modifier = Modifier.size(13.dp), tint = fg)
-        Text(label, style = TrefoilType.meta.copy(fontSize = 11.sp), color = fg, maxLines = 1)
+        Icon(icon, contentDescription = if (compact) label else null, modifier = Modifier.size(13.dp), tint = fg)
+        if (!compact) {
+            Text(label, style = TrefoilType.meta.copy(fontSize = 11.sp), color = fg, maxLines = 1)
+        }
     }
 }
 
@@ -434,7 +464,7 @@ internal fun CodeBlockBody(
         colors = c,
         highlightEnabled = highlightEnabled,
     )
-    val displayText = if (trackTail && !showCollapsed) {
+    val displayText = if (trackTail && !showCollapsed && !highlightEnabled) {
         rememberStreamingAnnotatedString(highlighted, active = tailFadeActive, textColor = c.text)
     } else {
         highlighted

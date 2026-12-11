@@ -63,6 +63,7 @@ import com.tajchert.trefoil.ui.platform.rememberPlatformMultiFilePicker
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.launch
 
 @Immutable
 internal data class WatchLiveStatusOverlay(
@@ -93,6 +94,15 @@ internal enum class WatchChatStatusKind {
     Disconnected,
 }
 
+@Immutable
+internal data class WatchChatChromeState(
+    val statusKind: WatchChatStatusKind = WatchChatStatusKind.Idle,
+    val canWrite: Boolean = false,
+    val stopPending: Boolean = false,
+)
+
+private val LocalWatchChatChromeState = compositionLocalOf { WatchChatChromeState() }
+
 /**
  * Watch-specific chrome controller injected into the untouched native [Conversation] screen via
  * [LocalWatchConversationChrome]. Keeps state & overlay layout outside `Conversation()`.
@@ -108,10 +118,6 @@ internal class WatchConversationChrome(
     var barsVisible by mutableStateOf(false)
     var bottomEdgeRevealed by mutableStateOf(false)
     var overlayOpen by mutableStateOf(false)
-    var statusKind by mutableStateOf(WatchChatStatusKind.Idle)
-    var statusLabel by mutableStateOf("")
-    var canWrite by mutableStateOf(false)
-    var stopPending by mutableStateOf(false)
 
     fun hideBars() {
         barsVisible = false
@@ -204,6 +210,7 @@ internal fun ConversationChromeScaffold(
 
     val c = Tf.colors
     val density = LocalDensity.current
+    val chromeState = LocalWatchChatChromeState.current
 
     val scrollConnection = remember(density, watchChrome) {
         WatchChromeScrollConnection(
@@ -219,10 +226,10 @@ internal fun ConversationChromeScaffold(
     val timelineModifier = remember(scrollConnection) { Modifier.fillMaxSize().nestedScroll(scrollConnection) }
 
     val effectiveKind = when {
-        watchChrome.statusKind == WatchChatStatusKind.NeedsApproval -> WatchChatStatusKind.NeedsApproval
-        watchChrome.statusKind == WatchChatStatusKind.NeedsQuestion -> WatchChatStatusKind.NeedsQuestion
-        watchChrome.statusKind == WatchChatStatusKind.Disconnected -> WatchChatStatusKind.Disconnected
-        working || watchChrome.statusKind == WatchChatStatusKind.Working -> WatchChatStatusKind.Working
+        chromeState.statusKind == WatchChatStatusKind.NeedsApproval -> WatchChatStatusKind.NeedsApproval
+        chromeState.statusKind == WatchChatStatusKind.NeedsQuestion -> WatchChatStatusKind.NeedsQuestion
+        chromeState.statusKind == WatchChatStatusKind.Disconnected -> WatchChatStatusKind.Disconnected
+        working || chromeState.statusKind == WatchChatStatusKind.Working -> WatchChatStatusKind.Working
         else -> WatchChatStatusKind.Idle
     }
     val statusColor = when (effectiveKind) {
@@ -329,6 +336,7 @@ private fun BoxScope.WatchTopBarsOverlay(
     }
 
     // Swipe-down (or tap top status) compact navigation/action header
+    val chromeState = LocalWatchChatChromeState.current
     AnimatedVisibility(
         visible = watchChrome.barsVisible,
         modifier = Modifier.align(Alignment.TopCenter),
@@ -339,6 +347,7 @@ private fun BoxScope.WatchTopBarsOverlay(
             title = title,
             working = working,
             startingLabel = startingLabel,
+            canWrite = chromeState.canWrite,
             onBack = watchChrome.onBack,
             onDismiss = onDismissBars,
             onOpenReply = onOpenReply,
@@ -355,6 +364,7 @@ private fun BoxScope.WatchBottomBarHost(
 ) {
     val c = Tf.colors
     val env = LocalWatchEnv.current
+    val chromeState = LocalWatchChatChromeState.current
     val liveStatus = LocalWatchLiveStatus.current
     val currentLiveStatus by rememberUpdatedState(liveStatus)
     var todoSheetOpen by remember(watchChrome) { mutableStateOf(false) }
@@ -368,7 +378,7 @@ private fun BoxScope.WatchBottomBarHost(
     }
 
     val showBottomAction = (watchChrome.barsVisible || watchChrome.bottomEdgeRevealed || forceShowBottomDock) &&
-        (isWorking || watchChrome.canWrite)
+        (isWorking || chromeState.canWrite)
     val activeWorkStart = if (isWorking) liveStatus.workStartedAt else null
     val todoList = liveStatus.todoList
     val hasTodo = todoList != null && todoList.steps.isNotEmpty()
@@ -384,8 +394,15 @@ private fun BoxScope.WatchBottomBarHost(
         (if (hasTodo) 1 else 0) +
         (if (showSubagentPill) 1 else 0) +
         (if (showBottomAction && isWorking) 1 else 0) +
-        (if (showBottomAction && watchChrome.canWrite) 1 else 0)
+        (if (showBottomAction && chromeState.canWrite) 1 else 0)
     val crowded = pillCount >= 3
+
+    LaunchedEffect(todoList == null) {
+        if (todoList == null && todoSheetOpen) todoSheetOpen = false
+    }
+    LaunchedEffect(subagentRoster == null) {
+        if (subagentRoster == null && subagentsSheetOpen) subagentsSheetOpen = false
+    }
 
     val anyOverlayOpen = (todoSheetOpen && todoList != null) ||
         queueSheetOpen ||
@@ -456,8 +473,8 @@ private fun BoxScope.WatchBottomBarHost(
                 ) {
                     WatchBottomActionPill(
                         isWorking = isWorking,
-                        canWrite = watchChrome.canWrite,
-                        stopPending = watchChrome.stopPending,
+                        canWrite = chromeState.canWrite,
+                        stopPending = chromeState.stopPending,
                         iconOnlyReply = crowded,
                         onStop = onStop,
                         onOpenReply = onOpenReply,
@@ -507,7 +524,7 @@ private fun BoxScope.WatchBottomBarHost(
     }
 
     // Watch-friendly full-screen Todo checklist overlay when tapping the `1/5` pill
-    PlatformBackHandler(enabled = todoSheetOpen, onBack = closeTodoSheet)
+    PlatformBackHandler(enabled = todoSheetOpen && todoList != null, onBack = closeTodoSheet)
     AnimatedVisibility(
         visible = todoSheetOpen && todoList != null,
         modifier = Modifier.fillMaxSize(),
@@ -523,7 +540,7 @@ private fun BoxScope.WatchBottomBarHost(
     }
 
     // Watch-friendly full-screen Subagents status overlay when tapping the subagent pill
-    PlatformBackHandler(enabled = subagentsSheetOpen, onBack = closeSubagentsSheet)
+    PlatformBackHandler(enabled = subagentsSheetOpen && subagentRoster != null, onBack = closeSubagentsSheet)
     AnimatedVisibility(
         visible = subagentsSheetOpen && subagentRoster != null,
         modifier = Modifier.fillMaxSize(),
@@ -648,6 +665,7 @@ private fun WatchBottomLiveProgressPills(
     onOpenSubagents: () -> Unit = {},
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val pillH = 26.dp
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -760,7 +778,7 @@ private fun WatchBottomLiveProgressPills(
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
                     if (isLive) {
-                        WorkingSpinner(size = 9.dp)
+                        WorkingSpinner(size = 9.dp, animated = !animationsOff)
                     } else {
                         Icon(
                             imageVector = TfIcons.Agents,
@@ -799,9 +817,18 @@ private fun WatchSubagentsOverlay(
     onClose: () -> Unit,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
+    val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val hasLive = roster.liveCount > 0
     var stoppingIds by remember { mutableStateOf(emptySet<String>()) }
+    LaunchedEffect(roster.subagents) {
+        if (stoppingIds.isNotEmpty()) {
+            val activeIds = roster.subagents.filter { it.isActive }.mapTo(HashSet()) { it.id }
+            val next = stoppingIds.intersect(activeIds)
+            if (next.size != stoppingIds.size) stoppingIds = next
+        }
+    }
     val anyFailed = roster.subagents.any { it.status == "failed" }
     val subtitle = if (hasLive) {
         tr("${roster.liveCount}/${roster.subagents.size} running", "${roster.liveCount}/${roster.subagents.size} 运行中")
@@ -881,7 +908,7 @@ private fun WatchSubagentsOverlay(
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
                             when (tone) {
-                                SubagentTone.Working -> WorkingSpinner(size = 11.dp)
+                                SubagentTone.Working -> WorkingSpinner(size = 11.dp, animated = !animationsOff)
                                 SubagentTone.Completed -> Icon(TfIcons.Check, null, Modifier.size(12.dp), tint = c.accent)
                                 SubagentTone.Failed -> Icon(TfIcons.Close, null, Modifier.size(12.dp), tint = c.red)
                                 SubagentTone.Stopped -> Box(Modifier.size(7.dp).background(c.muted.copy(alpha = 0.6f), CircleShape))
@@ -901,10 +928,16 @@ private fun WatchSubagentsOverlay(
                                 WatchCompactStopSubagentButton(
                                     title = title,
                                     stopping = isStopping,
+                                    animationsOff = animationsOff,
                                     onStop = {
                                         if (canStop) {
-                                            stoppingIds = stoppingIds + subagent.id
-                                            onStopSubagent?.invoke(subagent.id)
+                                            val targetId = subagent.id
+                                            stoppingIds = stoppingIds + targetId
+                                            onStopSubagent?.invoke(targetId)
+                                            scope.launch {
+                                                delay(10_000L)
+                                                stoppingIds = stoppingIds - targetId
+                                            }
                                         }
                                     },
                                 )
@@ -998,13 +1031,13 @@ private fun WatchSubagentMetaLine(
 }
 
 /**
- * Compact 24dp circular red Stop button for Watch subagent cards. Avoids Material IconButton's
- * 48dp minimum target padding so narrow circular watch rows never clip or squeeze titles.
+ * Compact red Stop button for Watch subagent cards with a 36dp touch target around a 24dp visual circle.
  */
 @Composable
 private fun WatchCompactStopSubagentButton(
     title: String,
     stopping: Boolean,
+    animationsOff: Boolean = false,
     onStop: () -> Unit,
 ) {
     val c = Tf.colors
@@ -1012,10 +1045,8 @@ private fun WatchCompactStopSubagentButton(
     val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
-            .size(24.dp)
+            .size(36.dp)
             .clip(CircleShape)
-            .background(c.red.copy(alpha = if (stopping) 0.12f else 0.18f), CircleShape)
-            .border(1.dp, c.red.copy(alpha = if (stopping) 0.30f else 0.55f), CircleShape)
             .semantics {
                 contentDescription = label
                 role = Role.Button
@@ -1033,15 +1064,23 @@ private fun WatchCompactStopSubagentButton(
             ),
         contentAlignment = Alignment.Center,
     ) {
-        if (stopping) {
-            WorkingSpinner(size = 10.dp, color = c.red)
-        } else {
-            Icon(
-                imageVector = TfIcons.Stop,
-                contentDescription = null,
-                modifier = Modifier.size(10.dp),
-                tint = c.red,
-            )
+        Box(
+            modifier = Modifier
+                .size(24.dp)
+                .background(c.red.copy(alpha = if (stopping) 0.12f else 0.18f), CircleShape)
+                .border(1.dp, c.red.copy(alpha = if (stopping) 0.30f else 0.55f), CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (stopping) {
+                WorkingSpinner(size = 10.dp, color = c.red, animated = !animationsOff)
+            } else {
+                Icon(
+                    imageVector = TfIcons.Stop,
+                    contentDescription = null,
+                    modifier = Modifier.size(10.dp),
+                    tint = c.red,
+                )
+            }
         }
     }
 }
@@ -1058,6 +1097,7 @@ private fun WatchWorkflowMembersTree(
     onOpenSubagentThread: ((String) -> Unit)?,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val activeLineColor = c.blue.copy(alpha = 0.45f)
     val inactiveLineColor = c.line
     val density = LocalDensity.current
@@ -1118,7 +1158,7 @@ private fun WatchWorkflowMembersTree(
                     if (!isLast) {
                         drawLine(
                             color = if (nextSiblingsActive) activeLineColor else inactiveLineColor,
-                            start = Offset(parentX, 0f),
+                            start = Offset(parentX, nodeY),
                             end = Offset(parentX, size.height),
                             strokeWidth = strokePx,
                             cap = StrokeCap.Butt,
@@ -1145,7 +1185,7 @@ private fun WatchWorkflowMembersTree(
                 ) {
                     Box(Modifier.size(10.dp), contentAlignment = Alignment.Center) {
                         when (tone) {
-                            SubagentTone.Working -> WorkingSpinner(size = 8.dp)
+                            SubagentTone.Working -> WorkingSpinner(size = 8.dp, animated = !animationsOff)
                             SubagentTone.Completed -> Icon(TfIcons.Check, null, Modifier.size(9.dp), tint = c.accent)
                             SubagentTone.Failed -> Icon(TfIcons.Close, null, Modifier.size(9.dp), tint = c.red)
                             SubagentTone.Stopped -> Box(Modifier.size(5.dp).background(c.muted.copy(alpha = 0.6f), CircleShape))
@@ -1190,6 +1230,7 @@ private fun WatchTodoChecklistOverlay(
     onClose: () -> Unit,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val listState = rememberLazyListState()
     val doneCount = todoList.steps.count { it.status == "completed" }
     WatchPageScaffold(
@@ -1222,7 +1263,7 @@ private fun WatchTodoChecklistOverlay(
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
                     when {
-                        isRunning -> WorkingSpinner(size = 12.dp)
+                        isRunning -> WorkingSpinner(size = 12.dp, animated = !animationsOff)
                         isDone -> Icon(TfIcons.Check, null, Modifier.size(13.dp), tint = c.accent)
                         else -> Box(Modifier.size(7.dp).background(c.muted.copy(alpha = 0.5f), CircleShape))
                     }
@@ -1256,6 +1297,9 @@ private fun WatchTopStatusArcBar(
 ) {
     val c = Tf.colors
     val env = LocalWatchEnv.current
+    val animationsOff = rememberAnimationsOff()
+    val screenW = LocalWatchScreenMetrics.current.widthDp
+    val hPad = if (env.isRound) maxOf(28.dp, screenW * 0.16f) else 8.dp
     val topGradient = remember(c.bg) {
         Brush.verticalGradient(
             colors = listOf(c.bg.copy(alpha = 0.94f), c.bg.copy(alpha = 0.72f), Color.Transparent),
@@ -1268,7 +1312,12 @@ private fun WatchTopStatusArcBar(
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
             .clickable(onClick = onClick)
             .heightIn(min = if (env.isRound) 34.dp else 28.dp)
-            .padding(top = if (env.isRound) 6.dp else 3.dp, bottom = 10.dp),
+            .padding(
+                start = hPad,
+                end = hPad,
+                top = if (env.isRound) 12.dp else 3.dp,
+                bottom = 10.dp,
+            ),
         contentAlignment = Alignment.TopCenter,
     ) {
         Row(
@@ -1276,7 +1325,7 @@ private fun WatchTopStatusArcBar(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             if (working) {
-                WorkingSpinner(size = 10.dp)
+                WorkingSpinner(size = 10.dp, animated = !animationsOff)
             } else {
                 Box(Modifier.size(6.dp).background(dotColor, CircleShape))
             }
@@ -1285,6 +1334,8 @@ private fun WatchTopStatusArcBar(
                 style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
                 color = dotColor,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
             )
             Text(
                 text = "·",
@@ -1314,6 +1365,7 @@ private fun WatchBottomActionPill(
     onOpenReply: () -> Unit,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val pillH = 26.dp
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -1486,7 +1538,7 @@ private fun WatchQueuedMessageCard(
     val c = Tf.colors
     val displayText = remember(queued.text) { assistantCitationsToPlainText(queued.text) }
     var editing by remember(queued.runId) { mutableStateOf(false) }
-    var draftText by remember(queued.runId, queued.text) { mutableStateOf(queued.text) }
+    var draftText by remember(queued.runId) { mutableStateOf(queued.text) }
     val enabled = canWrite && !queueBusy
 
     Surface(
@@ -1784,21 +1836,33 @@ internal fun WatchConversationScreen(
         )
     }
 
-    SideEffect {
-        chrome.canWrite = canWrite
-        chrome.stopPending = isStopPending
-        chrome.statusKind = when {
-            state.connection != ConnectionStatus.Connected -> WatchChatStatusKind.Disconnected
-            pendingRequest != null && pendingRequest.questions.isNotEmpty() -> WatchChatStatusKind.NeedsQuestion
-            pendingRequest != null -> WatchChatStatusKind.NeedsApproval
-            isWorking -> WatchChatStatusKind.Working
-            else -> WatchChatStatusKind.Idle
-        }
+    val animationsOff = rememberAnimationsOff()
+    val hasRunningTodo = remember(dockedTodoList) {
+        dockedTodoList?.steps?.any { it.status == "running" } == true
+    }
+    val hasLiveSubagent = subagentRoster != null && subagentRoster.liveCount > 0
+    val hasActiveSpinners = !animationsOff && (isWorking || hasRunningTodo || hasLiveSubagent)
+    val sharedSpinnerAngle = rememberSharedWorkingSpinnerAngle(hasActiveSpinners)
+    val statusKind = when {
+        state.connection != ConnectionStatus.Connected -> WatchChatStatusKind.Disconnected
+        pendingRequest != null && pendingRequest.questions.isNotEmpty() -> WatchChatStatusKind.NeedsQuestion
+        pendingRequest != null -> WatchChatStatusKind.NeedsApproval
+        isWorking -> WatchChatStatusKind.Working
+        else -> WatchChatStatusKind.Idle
+    }
+    val chromeState = remember(statusKind, canWrite, isStopPending) {
+        WatchChatChromeState(
+            statusKind = statusKind,
+            canWrite = canWrite,
+            stopPending = isStopPending,
+        )
     }
 
     CompositionLocalProvider(
         LocalWatchConversationChrome provides chrome,
+        LocalWatchChatChromeState provides chromeState,
         LocalWatchLiveStatus provides liveStatus,
+        LocalSharedWorkingSpinnerAngle provides sharedSpinnerAngle,
         LocalCompactHeight provides true,
     ) {
         Conversation(
@@ -1844,6 +1908,7 @@ internal fun WatchCompactChatHeader(
     title: String,
     working: Boolean,
     startingLabel: String?,
+    canWrite: Boolean = true,
     onBack: () -> Unit,
     onDismiss: () -> Unit = {},
     onOpenReply: () -> Unit,
@@ -1852,7 +1917,7 @@ internal fun WatchCompactChatHeader(
     val c = Tf.colors
     val env = LocalWatchEnv.current
     val screenW = LocalWatchScreenMetrics.current.widthDp
-    val sidePad = if (env.isRound) maxOf(38.dp, screenW * 0.19f) else 8.dp
+    val sidePad = if (env.isRound) maxOf(24.dp, screenW * 0.13f) else 8.dp
     val topPad = if (env.isRound) 22.dp else 4.dp
     Box(
         Modifier
@@ -1886,15 +1951,17 @@ internal fun WatchCompactChatHeader(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f).clickable(onClick = onDismiss),
                 )
-                Box(
-                    Modifier
-                        .size(26.dp)
-                        .clip(CircleShape)
-                        .background(c.accent.copy(alpha = 0.20f))
-                        .clickable(onClick = onOpenReply),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(TfIcons.Edit, tr("Reply", "回复"), Modifier.size(13.dp), tint = c.accent)
+                if (canWrite) {
+                    Box(
+                        Modifier
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .background(c.accent.copy(alpha = 0.20f))
+                            .clickable(onClick = onOpenReply),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(TfIcons.Edit, tr("Reply", "回复"), Modifier.size(13.dp), tint = c.accent)
+                    }
                 }
                 Box(
                     Modifier
@@ -1920,8 +1987,14 @@ internal fun WatchCompactChatHeader(
 internal fun WatchReplyScreen(
     state: ClientState,
     threadId: String,
+    draft: ThreadDraft? = null,
     composerAttachments: ComposerAttachmentUi = ComposerAttachmentUi(),
     submitMessage: (ComposerSubmission, FollowUpMode?) -> Unit = { _, _ -> },
+    sendOutcomes: Map<String, SendOutcome> = emptyMap(),
+    sendsInFlight: Set<String> = emptySet(),
+    onConsumeSendOutcome: (String) -> Unit = {},
+    sendFailed: Flow<Unit> = emptyFlow(),
+    onSendDraftWithAttachments: ((String, List<PendingComposerAttachment>, String?) -> Unit)? = null,
     queueOperationKeys: Set<String> = emptySet(),
     onCancelQueued: (String) -> Unit = {},
     onSteerQueued: (String) -> Unit = {},
@@ -1932,28 +2005,99 @@ internal fun WatchReplyScreen(
     val c = Tf.colors
     val listState = rememberLazyListState()
     val templates = LocalPromptTemplates.current.templates
+    val isDraft = draft != null
     val thread = remember(state.threads, threadId) { state.threads.firstOrNull { it.id == threadId } }
+    val draftProjectTitle = remember(state.projects, draft?.projectId) {
+        draft?.projectId?.let { pid -> state.projects.firstOrNull { it.id == pid }?.title }
+    }
     var text by rememberSaveable(threadId) { mutableStateOf("") }
-    val canSend = state.connection == ConnectionStatus.Connected && state.canWrite
-    val isRunningFollowUp = state.runningFollowUp(isDraft = false)
+    var pendingSubmissionId by rememberSaveable(threadId) { mutableStateOf<String?>(null) }
+    var pendingDraftSend by remember(threadId) { mutableStateOf(false) }
+    var pendingWasQuickPhrase by remember(threadId) { mutableStateOf(false) }
+    var localSendError by remember(threadId) { mutableStateOf<String?>(null) }
+    val latestOnBack by rememberUpdatedState(onBack)
+    val latestOnConsumeSendOutcome by rememberUpdatedState(onConsumeSendOutcome)
+    val latestStateError by rememberUpdatedState(state.error)
+
+    val canSend = state.connection == ConnectionStatus.Connected &&
+        (if (isDraft) state.canLaunchThreads else state.canWrite)
+    val isRunningFollowUp = !isDraft && state.runningFollowUp(isDraft = false)
     val canSteerNow = isRunningFollowUp && state.canSteer
+    val canAttach = !isDraft || onSendDraftWithAttachments != null
     val queueBusy = stopKey(state.environment?.id, threadId) in queueOperationKeys
     val onEditQueued = LocalConversationExtras.current.onEditQueuedMessage
     var quickPhraseQueue by rememberSaveable(threadId) { mutableStateOf(false) }
 
+    val sending = pendingDraftSend ||
+        (pendingSubmissionId != null && (pendingSubmissionId in sendsInFlight || pendingSubmissionId !in sendOutcomes))
+
+    LaunchedEffect(pendingSubmissionId, sendOutcomes) {
+        val id = pendingSubmissionId ?: return@LaunchedEffect
+        val outcome = sendOutcomes[id] ?: return@LaunchedEffect
+        latestOnConsumeSendOutcome(id)
+        pendingSubmissionId = null
+        when (outcome) {
+            SendOutcome.Accepted -> {
+                if (!pendingWasQuickPhrase) text = ""
+                pendingWasQuickPhrase = false
+                localSendError = null
+                latestOnBack()
+            }
+            SendOutcome.Failed -> {
+                pendingWasQuickPhrase = false
+                localSendError = latestStateError?.takeIf { it.isNotBlank() }
+                    ?: l10n("Message could not be sent. Please try again.", "消息发送失败，请重试。")
+            }
+        }
+    }
+
+    LaunchedEffect(sendFailed) {
+        sendFailed.collect {
+            if (pendingDraftSend) {
+                pendingDraftSend = false
+                pendingWasQuickPhrase = false
+                localSendError = latestStateError?.takeIf { it.isNotBlank() }
+                    ?: l10n("Message could not be sent. Please try again.", "消息发送失败，请重试。")
+            }
+        }
+    }
+
+    LaunchedEffect(draft, pendingDraftSend) {
+        if (pendingDraftSend && draft == null) {
+            if (!pendingWasQuickPhrase) text = ""
+            pendingDraftSend = false
+            pendingWasQuickPhrase = false
+            localSendError = null
+            latestOnBack()
+        }
+    }
+
     val attachmentKey = remember(state.environment?.id, threadId) {
         state.environment?.id?.let { "$it:$threadId" } ?: threadId
     }
-    val pendingAttachments = composerAttachments.pendingForKey(attachmentKey)
+    val pendingAttachments = if (canAttach) composerAttachments.pendingForKey(attachmentKey) else emptyList()
     val pickFiles = rememberPlatformMultiFilePicker { uris ->
         if (uris.isNotEmpty()) composerAttachments.onAddUris(attachmentKey, uris)
     }
 
-    fun dispatchMessage(rawText: String, attachments: List<PendingComposerAttachment>, mode: FollowUpMode?) {
+    fun dispatchMessage(
+        rawText: String,
+        attachments: List<PendingComposerAttachment>,
+        mode: FollowUpMode?,
+        isQuickPhrase: Boolean = false,
+    ) {
         val trimmed = rawText.trim()
         if (trimmed.isEmpty() && attachments.isEmpty()) return
-        if (mode == null && attachments.isEmpty()) {
-            onSend(trimmed)
+        if (sending) return
+        localSendError = null
+        pendingWasQuickPhrase = isQuickPhrase
+        if (isDraft) {
+            pendingDraftSend = true
+            if (attachments.isNotEmpty() && onSendDraftWithAttachments != null) {
+                onSendDraftWithAttachments(trimmed, attachments, attachmentKey)
+            } else {
+                onSend(trimmed)
+            }
         } else {
             val submission = newSubmission(
                 state = state.copy(selectedThreadId = threadId),
@@ -1961,18 +2105,45 @@ internal fun WatchReplyScreen(
                 attachments = attachments,
                 attachmentKey = attachmentKey,
             )
+            pendingSubmissionId = submission.id
             submitMessage(submission, mode)
         }
     }
 
     WatchPageScaffold(
         title = tr("Reply", "回复"),
-        subtitle = thread?.title?.takeIf { it.isNotBlank() },
-        statusDotColor = if (isRunningFollowUp) c.blue else c.accent,
+        subtitle = thread?.title?.takeIf { it.isNotBlank() } ?: draftProjectTitle,
+        statusDotColor = when {
+            sending -> c.amber
+            isRunningFollowUp -> c.blue
+            else -> c.accent
+        },
         onBack = onBack,
         listState = listState,
         itemSpacing = 8.dp,
     ) {
+        if (sending) {
+            item(key = "reply-sending-bar", contentType = "progress") {
+                LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp), color = c.accent, trackColor = c.s2)
+            }
+        }
+        localSendError?.let { err ->
+            item(key = "reply-send-err", contentType = "error") {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = c.red.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, c.red.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = err,
+                        style = TrefoilType.meta.copy(fontSize = 11.sp),
+                        color = c.red,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    )
+                }
+            }
+        }
         item(key = "reply-input", contentType = "input") {
             Surface(
                 shape = RoundedCornerShape(16.dp),
@@ -1983,15 +2154,18 @@ internal fun WatchReplyScreen(
                 Box(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), contentAlignment = Alignment.CenterStart) {
                     if (text.isEmpty()) {
                         Text(
-                            text = composerPlaceholder(state, isDraft = false),
+                            text = composerPlaceholder(state, isDraft = isDraft),
                             style = TrefoilType.meta.copy(fontSize = 12.5.sp),
                             color = c.muted,
                         )
                     }
                     BasicTextField(
                         value = text,
-                        onValueChange = { text = it },
-                        enabled = canSend && !composerAttachments.uploading,
+                        onValueChange = {
+                            text = it
+                            if (localSendError != null) localSendError = null
+                        },
+                        enabled = canSend && !sending && !composerAttachments.uploading,
                         maxLines = 4,
                         textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, color = c.text),
                         cursorBrush = SolidColor(c.accent),
@@ -2000,13 +2174,15 @@ internal fun WatchReplyScreen(
                 }
             }
         }
-        item(key = "reply-attach", contentType = "action") {
-            WatchActionPill(
-                label = if (pendingAttachments.isEmpty()) tr("Add attachment", "添加附件 / 图片") else tr("Add more (${pendingAttachments.size})", "继续添加附件（已选 ${pendingAttachments.size}）"),
-                icon = TfIcons.Attach,
-                enabled = canSend && !composerAttachments.uploading,
-                onClick = pickFiles,
-            )
+        if (canAttach) {
+            item(key = "reply-attach", contentType = "action") {
+                WatchActionPill(
+                    label = if (pendingAttachments.isEmpty()) tr("Add attachment", "添加附件 / 图片") else tr("Add more (${pendingAttachments.size})", "继续添加附件（已选 ${pendingAttachments.size}）"),
+                    icon = TfIcons.Attach,
+                    enabled = canSend && !sending && !composerAttachments.uploading,
+                    onClick = pickFiles,
+                )
+            }
         }
         if (composerAttachments.uploading) {
             val progress = composerAttachments.uploadProgress
@@ -2067,7 +2243,7 @@ internal fun WatchReplyScreen(
                                 .size(24.dp)
                                 .clip(CircleShape)
                                 .background(c.s2)
-                                .clickable(enabled = !composerAttachments.uploading) {
+                                .clickable(enabled = !sending && !composerAttachments.uploading) {
                                     composerAttachments.onRemove(attachmentKey, att.localId)
                                 },
                             contentAlignment = Alignment.Center,
@@ -2080,60 +2256,60 @@ internal fun WatchReplyScreen(
         }
 
         val hasPayload = text.isNotBlank() || pendingAttachments.isNotEmpty()
-        val sendEnabled = canSend && !composerAttachments.uploading && hasPayload
+        val sendEnabled = canSend && !sending && !composerAttachments.uploading && hasPayload
         if (isRunningFollowUp) {
             if (canSteerNow) {
                 item(key = "reply-send-steer", contentType = "send") {
                     WatchActionPill(
-                        label = if (pendingAttachments.isNotEmpty()) tr("Send now (${pendingAttachments.size} files)", "直接发送（含 ${pendingAttachments.size} 附件）") else tr("Send now (Steer)", "直接发送（转向）"),
+                        label = when {
+                            sending -> tr("Sending…", "发送中…")
+                            pendingAttachments.isNotEmpty() -> tr("Send now (${pendingAttachments.size} files)", "直接发送（含 ${pendingAttachments.size} 附件）")
+                            else -> tr("Send now (Steer)", "直接发送（转向）")
+                        },
                         subtitle = tr("Insert into current run", "立即插入当前运行中"),
                         icon = TfIcons.Steer,
                         containerColor = c.accent,
                         contentColor = c.onAccent,
                         enabled = sendEnabled,
-                        onClick = {
-                            dispatchMessage(text, pendingAttachments, FollowUpMode.Steer)
-                            text = ""
-                            onBack()
-                        },
+                        onClick = { dispatchMessage(text, pendingAttachments, FollowUpMode.Steer) },
                     )
                 }
             }
             item(key = "reply-send-queue", contentType = "send") {
                 val primaryQueue = !canSteerNow
                 WatchActionPill(
-                    label = if (pendingAttachments.isNotEmpty()) tr("Add to queue (${pendingAttachments.size} files)", "发到待发列表（含 ${pendingAttachments.size} 附件）") else tr("Add to queue", "发到待发列表"),
+                    label = when {
+                        sending -> tr("Sending…", "发送中…")
+                        pendingAttachments.isNotEmpty() -> tr("Add to queue (${pendingAttachments.size} files)", "发到待发列表（含 ${pendingAttachments.size} 附件）")
+                        else -> tr("Add to queue", "发到待发列表")
+                    },
                     subtitle = tr("Send after current turn", "等当前轮次完成后自动发送"),
                     icon = TfIcons.Queue,
                     containerColor = if (primaryQueue) c.accent else c.blue.copy(alpha = 0.20f),
                     contentColor = if (primaryQueue) c.onAccent else c.blue,
                     borderColor = if (primaryQueue) null else c.blue.copy(alpha = 0.6f),
                     enabled = sendEnabled,
-                    onClick = {
-                        dispatchMessage(text, pendingAttachments, FollowUpMode.Queue)
-                        text = ""
-                        onBack()
-                    },
+                    onClick = { dispatchMessage(text, pendingAttachments, FollowUpMode.Queue) },
                 )
             }
         } else {
             item(key = "reply-send", contentType = "send") {
                 WatchActionPill(
-                    label = if (pendingAttachments.isNotEmpty()) tr("Send with ${pendingAttachments.size} file(s)", "发送（含 ${pendingAttachments.size} 个附件）") else tr("Send", "发送"),
+                    label = when {
+                        sending -> tr("Sending…", "发送中…")
+                        pendingAttachments.isNotEmpty() -> tr("Send with ${pendingAttachments.size} file(s)", "发送（含 ${pendingAttachments.size} 个附件）")
+                        else -> tr("Send", "发送")
+                    },
                     icon = TfIcons.Send,
                     containerColor = c.accent,
                     contentColor = c.onAccent,
                     enabled = sendEnabled,
-                    onClick = {
-                        dispatchMessage(text, pendingAttachments, null)
-                        text = ""
-                        onBack()
-                    },
+                    onClick = { dispatchMessage(text, pendingAttachments, null) },
                 )
             }
         }
 
-        if (state.queuedMessages.isNotEmpty() || state.queueHeld) {
+        if (!isDraft && (state.queuedMessages.isNotEmpty() || state.queueHeld)) {
             item(key = "reply-queued-header", contentType = "section") {
                 WatchSectionTitle(
                     if (state.queueHeld) tr("Queued (paused · ${state.queuedMessages.size})", "待发送消息（已暂停 · ${state.queuedMessages.size}）")
@@ -2229,11 +2405,10 @@ internal fun WatchReplyScreen(
                     icon = if (tpl.sendImmediately) {
                         if (quickFollowUp == FollowUpMode.Queue) TfIcons.Queue else TfIcons.Bolt
                     } else TfIcons.Insert,
-                    enabled = canSend && !composerAttachments.uploading,
+                    enabled = canSend && !sending && !composerAttachments.uploading,
                     onClick = {
                         if (tpl.sendImmediately) {
-                            dispatchMessage(tpl.body, emptyList(), quickFollowUp)
-                            onBack()
+                            dispatchMessage(tpl.body, emptyList(), quickFollowUp, isQuickPhrase = true)
                         } else {
                             text = if (text.isBlank()) tpl.body else "$text\n${tpl.body}"
                         }

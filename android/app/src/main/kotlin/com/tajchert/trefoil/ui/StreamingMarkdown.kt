@@ -130,8 +130,7 @@ private class IncrementalMarkdownParser {
             return emptyList()
         }
 
-        val canUseIncremental = streaming &&
-            stablePrefixLength > 0 &&
+        val canUseIncremental = stablePrefixLength > 0 &&
             text.length >= stablePrefixLength &&
             text.startsWith(stablePrefixText)
 

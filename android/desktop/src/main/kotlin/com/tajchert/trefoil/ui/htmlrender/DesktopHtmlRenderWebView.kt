@@ -31,7 +31,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.core.model.HTML_RENDER_MAX_FIT_HEIGHT
@@ -183,7 +182,7 @@ internal class HtmlRenderThemeSync(private val loaded: HtmlRenderTheme) {
 
 /**
  * Desktop replacement for the Android WebView-based HTML render surface.
- * Presents a dark preview card with document metadata and opens the generated HTML in the system browser via [platformOpenLocalHtml].
+ * Presents a themed preview card with document metadata and opens the generated HTML in the system browser via [platformOpenLocalHtml].
  */
 @Composable
 internal fun HtmlRenderWebView(
@@ -214,25 +213,19 @@ internal fun HtmlRenderWebView(
     }
     val docTitle = remember(html) { extractHtmlTitle(html) }
 
-    val cardBg = if (c.isDark) c.s1 else Color(0xFF161919)
-    val cardText = if (c.isDark) c.text else Color(0xFFECEFEE)
-    val cardMuted = if (c.isDark) c.muted else Color(0xFF9CA4A2)
-    val cardLine = if (c.isDark) c.line else Color(0xFF272C2C)
-    val badgeBg = if (c.isDark) c.s2 else Color(0xFF1F2323)
-
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(if (c.isDark) c.bg else Color(0xFF0F1111))
+            .background(c.bg)
             .padding(if (fullScreen) 24.dp else 12.dp),
         contentAlignment = Alignment.Center,
     ) {
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
-            color = cardBg,
-            contentColor = cardText,
-            border = BorderStroke(1.dp, cardLine),
+            color = c.s1,
+            contentColor = c.text,
+            border = BorderStroke(1.dp, c.line),
         ) {
             Column(
                 modifier = Modifier.padding(18.dp),
@@ -245,7 +238,7 @@ internal fun HtmlRenderWebView(
                     Box(
                         modifier = Modifier
                             .size(38.dp)
-                            .background(badgeBg, CircleShape),
+                            .background(c.s2, CircleShape),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -259,7 +252,7 @@ internal fun HtmlRenderWebView(
                         Text(
                             text = docTitle ?: tr("Interactive HTML Preview", "交互式 HTML 预览"),
                             style = TrefoilType.rowTitle,
-                            color = cardText,
+                            color = c.text,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -269,7 +262,7 @@ internal fun HtmlRenderWebView(
                                 "HTML 文档 · $sizeLabel · 可在系统浏览器中完整预览",
                             ),
                             style = TrefoilType.meta,
-                            color = cardMuted,
+                            color = c.muted,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )

@@ -279,7 +279,7 @@ private fun SinglePaneLayout(
             Surface(color = c.s1) {
                 Column {
                     if (!compact) Row(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.size(6.dp).background(if (v.status.phase == StreamPhase.Streaming) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape))
+                        Box(Modifier.size(6.dp).background(if (viewerStatusIsLive(v.connected, v.status)) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape))
                         Text(v.statusText, Modifier.padding(start = 8.dp).weight(1f), style = MaterialTheme.typography.labelSmall)
                         if (v.access != null) TfIconButton(Icons.Default.Refresh, tr("Reconnect stream", "重新连接串流"), v.reconnect, enabled = v.canReconnect)
                     }
@@ -351,7 +351,7 @@ private fun TabletopLayout(state: ClientState, v: ViewerContext, stage: @Composa
             stage(v)
             Surface(Modifier.align(Alignment.TopStart).padding(12.dp), shape = CircleShape, color = Color.Black.copy(alpha = .72f)) {
                 Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                    Box(Modifier.size(7.dp).background(if (v.status.phase == StreamPhase.Streaming) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape))
+                    Box(Modifier.size(7.dp).background(if (viewerStatusIsLive(v.connected, v.status)) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape))
                     Text(v.statusText, color = Color.White, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
@@ -368,7 +368,7 @@ private fun TabletopLayout(state: ClientState, v: ViewerContext, stage: @Composa
         Spacer(Modifier.fillMaxWidth().height(split.band.dp).background(Color.Black))
         Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Box(Modifier.size(8.dp).background(if (v.status.phase == StreamPhase.Streaming) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape))
+                Box(Modifier.size(8.dp).background(if (viewerStatusIsLive(v.connected, v.status)) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape))
                 Column(Modifier.weight(1f)) {
                     Text(target.title, style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text("${v.statusText} · ${target.subtitle}", style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -441,7 +441,7 @@ private fun FoldedFullscreenLayout(state: ClientState, v: ViewerContext, stage: 
             CompositionLocalProvider(LocalLayoutDirection provides direction) {
                 Column(Modifier.width(split.first.dp).fillMaxHeight().background(c.bg).verticalScroll(rememberScrollState()).padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(Modifier.padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Box(Modifier.size(8.dp).background(if (v.status.phase == StreamPhase.Streaming) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape))
+                        Box(Modifier.size(8.dp).background(if (viewerStatusIsLive(v.connected, v.status)) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape))
                         Column(Modifier.weight(1f)) {
                             Text(target.title, style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(v.statusText, style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -488,7 +488,7 @@ private fun ViewerTopBar(v: ViewerContext, height: Dp) {
     val c = Tf.colors
     val target = v.target ?: return
     Row(Modifier.fillMaxWidth().height(height).background(c.s1).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(Modifier.size(8.dp).background(if (v.status.phase == StreamPhase.Streaming) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape))
+        Box(Modifier.size(8.dp).background(if (viewerStatusIsLive(v.connected, v.status)) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape))
         Column(Modifier.weight(1f)) {
             Text(target.title, style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(v.statusText, style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)

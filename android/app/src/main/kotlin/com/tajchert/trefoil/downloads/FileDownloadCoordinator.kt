@@ -17,11 +17,17 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /** One explicit attempt per tap; reconnecting never replays a failed or cancelled download. */
-class FileDownloadCoordinator(private val scope: CoroutineScope, private val client: TrefoilClient, private val store: DownloadStore) {
+class FileDownloadCoordinator(
+    private val scope: CoroutineScope,
+    private val client: TrefoilClient,
+    private val store: DownloadStore,
+    imageMaxEdgePx: Int = InlineImageLoader.MAX_EDGE_PX,
+    imageCacheBytes: Int = 32 * 1024 * 1024,
+) {
     private val mutable = MutableStateFlow<Map<DownloadKey, FileDownloadState>>(emptyMap())
     val state = mutable.asStateFlow()
     /** In-memory inline image previews; separate from explicit saves to Downloads. */
-    val images = InlineImageLoader(client)
+    val images = InlineImageLoader(client, maxEdgePx = imageMaxEdgePx, cacheBytes = imageCacheBytes)
     /** In-memory `html_render` pages for inline thread previews; never written to disk. */
     val htmlRenders = HtmlRenderLoader(client)
     private val jobs = mutableMapOf<DownloadKey, Job>()
@@ -33,7 +39,11 @@ class FileDownloadCoordinator(private val scope: CoroutineScope, private val cli
     }
 
     init {
-        scope.launch { runCatching { store.cleanupPendingDownloads() } }
+        scope.launch {
+            try { store.cleanupPendingDownloads() }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) {}
+        }
         scope.launch {
             client.state.map { ContextKey(it.environment?.id, it.selectedThreadId,
                 it.connection == ConnectionStatus.Connected) }.distinctUntilChanged().collect { current ->

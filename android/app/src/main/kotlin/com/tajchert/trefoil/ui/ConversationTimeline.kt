@@ -1,6 +1,7 @@
 /* Presentation patterns adapted from T3 Code (MIT). See licenses/T3-Code-MIT.txt. */
 package com.tajchert.trefoil.ui
 
+import androidx.compose.runtime.Immutable
 import com.tajchert.trefoil.core.model.remoteFiles
 import com.tajchert.trefoil.core.model.ConversationRun
 import com.tajchert.trefoil.core.model.ConversationMessage
@@ -10,8 +11,10 @@ import java.time.Instant
 import java.time.Duration
 import kotlin.math.roundToLong
 
+@Immutable
 internal sealed interface ConversationEntry {
     val key: String
+    @Immutable
     data class Message(val message: ConversationMessage, val stacked: Boolean = false) : ConversationEntry {
         override val key = "message:${message.id}"
     }
@@ -20,6 +23,7 @@ internal sealed interface ConversationEntry {
      * ([workingHeaderKey]), so a settling turn swaps rows in place instead of jumping. Later parts of a run that a visible
      * entry split apart carry their first entry's key.
      */
+    @Immutable
     data class Work(
         val runId: String,
         val entries: List<ConversationEntry>,
@@ -29,10 +33,12 @@ internal sealed interface ConversationEntry {
     ) : ConversationEntry {
         override val key = keyOverride ?: if (part == 0) "run:$runId" else "run:$runId:${entries.first().key}"
     }
+    @Immutable
     data class Activities(val activities: List<ToolActivity>) : ConversationEntry {
         override val key = "activity:${activities.first().id}"
     }
     /** An agent HTML render: always visible at its ordinal position, never part of an activity stack or collapsed work. */
+    @Immutable
     data class HtmlRender(val activity: ToolActivity) : ConversationEntry {
         override val key = "html-render:${activity.id}"
     }
@@ -83,26 +89,38 @@ internal fun conversationTimeline(messages: List<ConversationMessage>, activitie
     } else if (all.all { it.time != null }) all.sortedBy { it.time }
     else all // Legacy snapshots retain server message order; don't fabricate timestamps.
     val result = mutableListOf<ConversationEntry>()
+    var pendingActivities: MutableList<ToolActivity>? = null
+    fun flushActivities() {
+        val current = pendingActivities ?: return
+        result += ConversationEntry.Activities(current.toList())
+        pendingActivities = null
+    }
     for (item in ordered) {
         if (item.message != null) {
+            flushActivities()
             val previous = (result.lastOrNull() as? ConversationEntry.Message)?.message
             result += ConversationEntry.Message(item.message, previous?.role == "user" && item.message.role == "user")
         } else if (item.activity?.htmlRender != null) {
+            flushActivities()
             result += ConversationEntry.HtmlRender(item.activity)
         } else if (item.activity != null) {
             // T3 groups consecutive work of one run attempt regardless of kind (reasoning, commands, edits, tools together).
             // Messages, HTML renders, standalone kinds (incl. `error`) and subagent turn boundaries break a group.
-            val previous = result.lastOrNull() as? ConversationEntry.Activities
             val activity = item.activity
-            val previousActivity = previous?.activities?.lastOrNull()
-            if (previous != null && previousActivity != null && !activity.standalone && !previousActivity.standalone &&
+            val current = pendingActivities
+            val previousActivity = current?.lastOrNull()
+            if (current != null && previousActivity != null && !activity.standalone && !previousActivity.standalone &&
                 activity.runId != null && previousActivity.runId == activity.runId &&
                 (previousActivity.kind == "subagent") == (activity.kind == "subagent") &&
                 (activity.kind == "subagent" || previousActivity.runAttemptId == activity.runAttemptId)) {
-                result[result.lastIndex] = previous.copy(activities = previous.activities + activity)
-            } else result += ConversationEntry.Activities(listOf(activity))
+                current += activity
+            } else {
+                flushActivities()
+                pendingActivities = mutableListOf(activity)
+            }
         }
     }
+    flushActivities()
     return result
 }
 
@@ -118,13 +136,17 @@ private fun isSubagentDelegationTool(activity: ToolActivity): Boolean {
         title.contains("invoke_subagent", ignoreCase = true)
 }
 
+private val attentionStatuses = setOf("error", "failed", "failure", "interrupted", "cancelled", "canceled", "stopped", "declined")
+private val runningStatuses = setOf("running", "in_progress", "inProgress", "started", "pending", "waiting", "starting", "preparing")
+private val successStatuses = setOf("completed", "succeeded", "success", "done")
+private val standaloneKinds = setOf("compaction", "handoff", "notification", "user_input_request", "approval_request", "run_interrupt_request", "run_interrupt_result", "error", "proposed_plan", "system_notice", "fork", "thread_created", "secret_request", "link_request", "feedback_request", "handoff_request", "todo_list")
+
 /** Legacy attention flag (includes interruptions); grouping and folding no longer use it. Prefer [displayFailure]. */
 internal val ToolActivity.needsAttention: Boolean get() =
-    status in setOf("error", "failed", "failure", "interrupted", "cancelled", "canceled", "stopped", "declined") ||
+    status in attentionStatuses ||
         (exitCode != null && exitCode != 0) || outputIndicatesFailure == true || !failure.isNullOrBlank()
-internal val ToolActivity.isRunning: Boolean get() = status in setOf("running", "in_progress", "inProgress", "started", "pending", "waiting", "starting", "preparing")
-private val successStatuses = setOf("completed", "succeeded", "success", "done")
-internal val ToolActivity.standalone: Boolean get() = kind in setOf("compaction", "handoff", "notification", "user_input_request", "approval_request", "run_interrupt_request", "run_interrupt_result", "error", "proposed_plan", "system_notice", "fork", "thread_created", "secret_request", "link_request", "feedback_request", "handoff_request", "todo_list")
+internal val ToolActivity.isRunning: Boolean get() = status in runningStatuses
+internal val ToolActivity.standalone: Boolean get() = kind in standaloneKinds
 private val ConversationEntry.runId: String? get() = when (this) {
     is ConversationEntry.Message -> message.runId
     is ConversationEntry.Activities -> activities.first().runId
@@ -150,8 +172,17 @@ internal fun foldConversationTimeline(
     val activeSubagentIds = subagents.asSequence().filter { it.isActive }.map { it.id }.toSet()
     val runById = runs.associateBy { it.id }
     val entriesByRun = entries.filter { it.runId != null }.groupBy { it.runId!! }
-    val finalByRun = entries.filterIsInstance<ConversationEntry.Message>()
-        .filter { it.message.role == "assistant" && it.message.runId != null }.associateBy { it.message.runId }
+    val finalByRun = HashMap<String, ConversationEntry.Message>()
+    val terminalIndex = HashMap<String, Int>()
+    for ((index, entry) in entries.withIndex()) {
+        if (entry is ConversationEntry.Message && entry.message.role == "assistant") {
+            val runId = entry.message.runId
+            if (runId != null) {
+                finalByRun[runId] = entry
+                terminalIndex[runId] = index
+            }
+        }
+    }
     val foldable = entriesByRun.filter { (runId, runEntries) ->
         val run = runById[runId]
         val work = runEntries.filterIsInstance<ConversationEntry.Activities>().flatMap { it.activities }
@@ -186,7 +217,7 @@ internal fun foldConversationTimeline(
             status !in failedToolStatuses &&
             (kind != "subagent" || subagentId == null || subagentId !in activeSubagentIds)
     fun hidden(entry: ConversationEntry): Boolean = entry.runId in foldable && when (entry) {
-        is ConversationEntry.Message -> entry.message.role == "assistant" && entry.message.remoteFiles().isEmpty() && entry.key != finalByRun[entry.runId]?.key
+        is ConversationEntry.Message -> entry.message.role == "assistant" && entry.key != entry.runId?.let { finalByRun[it] }?.key && entry.message.remoteFiles().isEmpty()
         is ConversationEntry.Activities -> entry.activities.none { it.standalone } && !entry.containsActiveSubagent()
         is ConversationEntry.HtmlRender, is ConversationEntry.Work -> false
     }
@@ -284,8 +315,7 @@ internal fun foldConversationTimeline(
     // T3 folds a turn into one row that also hides settled work after the final reply, per entry: failed trailing items stay
     // visible. Standalone kinds keep their own rows, as in T3, where they are not fold-group work (plans, handoffs, resource
     // cards, notices, notifications) or always failures (errors); approval and input requests never become activities here.
-    val terminalIndex = finalByRun.mapValues { (_, final) -> entries.indexOf(final) }
-    fun trailing(index: Int, entry: ConversationEntry) = index > (terminalIndex[entry.runId] ?: Int.MAX_VALUE)
+    fun trailing(index: Int, entry: ConversationEntry) = index > (entry.runId?.let { terminalIndex[it] } ?: Int.MAX_VALUE)
     val result = mutableListOf<ConversationEntry>()
     var pending = mutableListOf<ConversationEntry>()
     var failedPending = mutableListOf<ConversationEntry>()

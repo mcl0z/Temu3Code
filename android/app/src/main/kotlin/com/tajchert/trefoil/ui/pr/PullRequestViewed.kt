@@ -65,11 +65,11 @@ internal data class PrViewedState(
     /** The host listed only part of the viewed files. */
     val truncated: Boolean = false,
 ) {
-    /** The mark the reader sees: a mark in flight counts as already applied. */
-    fun isViewed(path: String): Boolean = pending[path] ?: (path in viewed)
+    /** The mark the reader sees: a mark in flight counts as already applied; dismissed files are never treated as viewed. */
+    fun isViewed(path: String): Boolean = pending[path] ?: (path in viewed && path !in dismissed)
     /** True when the host reported the file changed after it was viewed and no toggle is in flight for it. */
     fun isDismissed(path: String): Boolean = path !in pending && path in dismissed
-    val shown: Set<String> get() = viewed.filterTo(HashSet()) { it !in pending } + pending.filterValues { it }.keys
+    val shown: Set<String> get() = viewed.filterTo(HashSet()) { it !in pending && it !in dismissed } + pending.filterValues { it }.keys
     /** Controls are offered once the host answered; a failed first read leaves them off with a notice. */
     val available: Boolean get() = supported && loaded
 }

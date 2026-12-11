@@ -76,7 +76,18 @@ internal class AgentAlertDriver(
     fun setThreadShown(shown: Boolean) { presence.value = presence.value.copy(threadShown = shown) }
 
     /** The user disconnected, the machine was forgotten or the app's model ended: nothing of it stays in the shade. */
-    fun cancelAll() = sink.cancelAll()
+    fun cancelAll() {
+        sink.cancelAll()
+        scope.launch {
+            mutex.withLock {
+                recheck?.cancel()
+                recheck = null
+                track = AgentAlertTrack()
+                holds.clear()
+                lastShown = null
+            }
+        }
+    }
 
     private suspend fun observeLatest(tick: Job? = null): Unit = mutex.withLock {
         // A tick that a newer observation replaced has nothing left to do.

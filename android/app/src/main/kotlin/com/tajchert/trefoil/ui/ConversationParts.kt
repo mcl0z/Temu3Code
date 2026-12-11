@@ -34,6 +34,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import kotlin.math.roundToInt
 import androidx.compose.ui.semantics.Role
@@ -41,6 +42,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -200,6 +202,12 @@ internal fun TelegramDeliveryTicks(
     } else {
         tr("Sent to T3 server, waiting for model", "已发送到 T3 服务端，等待模型读取")
     }
+    val density = LocalDensity.current
+    val stroke = remember(density) {
+        Stroke(width = with(density) { 1.45.dp.toPx() }, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    }
+    val firstPath = remember { Path() }
+    val secondPath = remember { Path() }
     TfTooltip(description) {
         Canvas(
             modifier = modifier
@@ -207,29 +215,24 @@ internal fun TelegramDeliveryTicks(
                 .testTag(if (delivered) "msg-delivery-double-check" else "msg-delivery-single-check")
                 .semantics { contentDescription = description },
         ) {
-            val strokePx = 1.45.dp.toPx()
-            val stroke = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
             val h = size.height
             if (!delivered) {
-                val p = Path().apply {
-                    moveTo(size.width * 0.14f, h * 0.56f)
-                    lineTo(size.width * 0.42f, h * 0.84f)
-                    lineTo(size.width * 0.88f, h * 0.20f)
-                }
-                drawPath(p, color = tint, style = stroke)
+                firstPath.reset()
+                firstPath.moveTo(size.width * 0.14f, h * 0.56f)
+                firstPath.lineTo(size.width * 0.42f, h * 0.84f)
+                firstPath.lineTo(size.width * 0.88f, h * 0.20f)
+                drawPath(firstPath, color = tint, style = stroke)
             } else {
-                val first = Path().apply {
-                    moveTo(size.width * 0.08f, h * 0.56f)
-                    lineTo(size.width * 0.29f, h * 0.84f)
-                    lineTo(size.width * 0.64f, h * 0.20f)
-                }
-                val second = Path().apply {
-                    moveTo(size.width * 0.42f, h * 0.66f)
-                    lineTo(size.width * 0.55f, h * 0.84f)
-                    lineTo(size.width * 0.92f, h * 0.20f)
-                }
-                drawPath(first, color = tint, style = stroke)
-                drawPath(second, color = tint, style = stroke)
+                firstPath.reset()
+                firstPath.moveTo(size.width * 0.08f, h * 0.56f)
+                firstPath.lineTo(size.width * 0.29f, h * 0.84f)
+                firstPath.lineTo(size.width * 0.64f, h * 0.20f)
+                secondPath.reset()
+                secondPath.moveTo(size.width * 0.42f, h * 0.66f)
+                secondPath.lineTo(size.width * 0.55f, h * 0.84f)
+                secondPath.lineTo(size.width * 0.92f, h * 0.20f)
+                drawPath(firstPath, color = tint, style = stroke)
+                drawPath(secondPath, color = tint, style = stroke)
             }
         }
     }
@@ -250,13 +253,9 @@ internal fun MessageRow(
     val layout = LocalConversationLayout.current
     // Both phone and wide columns shrink-wrap user bubbles up to their cap at the column's end; files sit under it (user) or at prose width.
     val cardWidth = if (!layout.wide) Modifier.fillMaxWidth(if (user) .86f else 1f) else Modifier.widthIn(max = (if (user) layout.bubbleMax else layout.proseMax).dp).fillMaxWidth()
-    val imageMarkerCount = if (!user && message.streaming) countImageMarkers(message.text) else 0
-    val inlineImagePaths = remember(
-        if (user || message.streaming) imageMarkerCount else message.text,
-        user,
-        message.streaming,
-    ) {
-        if (user) emptySet() else inlineMarkdownImagePaths(message.text)
+    val hasImageMarker = !user && message.text.contains("![")
+    val inlineImagePaths = remember(if (hasImageMarker) message.text else "", user) {
+        if (hasImageMarker) inlineMarkdownImagePaths(message.text) else emptySet()
     }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = if (user) Alignment.End else Alignment.Start) {
         if (user && message.freshContext) {
@@ -280,7 +279,7 @@ internal fun MessageRow(
         } else {
             MarkdownContent(message.text, Modifier.fillMaxWidth(), streaming = message.streaming, streamingId = message.id)
         }
-        MessageFileCards(message, cardWidth, excludePaths = inlineImagePaths)
+        MessageFileCards(message, cardWidth, excludePaths = inlineImagePaths, excludePathsResolved = true)
         if (message.streaming && showStreamingIndicator) {
             val animationsOff = rememberAnimationsOff()
             LiveStatusShimmerRow(
@@ -307,7 +306,8 @@ internal fun MessageRow(
                         )
                     }
                 }
-                val time = if (showMetadata) messageTime(message.updatedAt ?: message.createdAt) else null
+                val timestampFormat = LocalTimestampFormat.current
+                val time = if (showMetadata) messageTime(message.updatedAt ?: message.createdAt, timestampFormat) else null
                 time?.let { Text((if (!user) "T3 · " else "") + it, Modifier.padding(top = 6.dp, end = if (user) 4.dp else 0.dp), style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.muted) }
                 if (user && deliveryStatus != null) {
                     TelegramDeliveryTicks(
@@ -325,17 +325,6 @@ internal fun MessageRow(
                 }
             }
         }
-    }
-}
-
-private fun countImageMarkers(text: String): Int {
-    var count = 0
-    var index = 0
-    while (true) {
-        val found = text.indexOf("![", startIndex = index)
-        if (found < 0) return count
-        count++
-        index = found + 2
     }
 }
 
@@ -443,9 +432,22 @@ private fun AssistantMessageActionBar(
     }
 }
 
-private val messageTimeFormatter: DateTimeFormatter = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT)
+private val messageTimeFormatterSystem: DateTimeFormatter = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT)
+private val messageTimeFormatter24: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+private val messageTimeFormatter12: DateTimeFormatter = DateTimeFormatter.ofPattern("h:mm a")
 
-private fun messageTime(value: String?): String? = timelineInstant(value)?.let { messageTimeFormatter.withZone(ZoneId.systemDefault()).format(it) }
+private fun messageTime(
+    value: String?,
+    format: com.tajchert.trefoil.ui.settings.TimestampFormatMode = com.tajchert.trefoil.ui.settings.TimestampFormatMode.System,
+): String? {
+    val instant = timelineInstant(value) ?: return null
+    val formatter = when (format) {
+        com.tajchert.trefoil.ui.settings.TimestampFormatMode.System -> messageTimeFormatterSystem
+        com.tajchert.trefoil.ui.settings.TimestampFormatMode.H24 -> messageTimeFormatter24
+        com.tajchert.trefoil.ui.settings.TimestampFormatMode.H12 -> messageTimeFormatter12
+    }
+    return formatter.withZone(ZoneId.systemDefault()).format(instant)
+}
 
 /** Caps maximum width to [fraction] of the incoming maxWidth while letting the child shrink-wrap narrower content. */
 private fun Modifier.maxWidthFraction(fraction: Float): Modifier = layout { measurable, constraints ->
@@ -671,8 +673,28 @@ private fun WorkEntry(activity: ToolActivity, single: Boolean, live: Boolean, ca
         if (expanded && hasDetail) {
             // With checkpoints the turn's diff has its own screen: the row keeps its +/- and opens Changes instead of dumping the raw diff.
             val changes = LocalChangesEntry.current
-            if (changes != null && activity.kind == "file_change") OpenInChangesButton({ changes.open(activity.runId) }, Modifier.padding(start = 16.dp))
-            else WorkEntryDetail(activity, live = live, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity)
+            if (changes != null && activity.kind == "file_change") {
+                Column(Modifier.padding(start = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OpenInChangesButton({ changes.open(activity.runId) })
+                    activity.failure?.takeIf { it.isNotBlank() }?.let { err ->
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = c.red.copy(alpha = 0.10f),
+                            border = BorderStroke(1.dp, c.red.copy(alpha = 0.30f)),
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                        ) {
+                            SelectionContainer {
+                                Text(
+                                    text = err,
+                                    style = TrefoilType.meta.copy(fontSize = 12.sp),
+                                    color = c.red,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            } else WorkEntryDetail(activity, live = live, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity)
         }
     }
 }
@@ -689,7 +711,13 @@ internal fun entryDescription(label: String, failed: Boolean, stale: Boolean, st
 
 /** Detail worth expanding an entry for. Images are not part of it: they render once under the group. */
 internal fun ToolActivity.hasExpandableDetail(): Boolean =
-    listOf(input, output, diffStr, oldStr, newStr, searchResults, failure).any { !it.isNullOrBlank() } ||
+    !input.isNullOrBlank() ||
+        !output.isNullOrBlank() ||
+        !diffStr.isNullOrBlank() ||
+        !oldStr.isNullOrBlank() ||
+        !newStr.isNullOrBlank() ||
+        !searchResults.isNullOrBlank() ||
+        !failure.isNullOrBlank() ||
         images.isNotEmpty() ||
         (detail.isNotBlank() && !((kind == "checkpoint" || title.equals("checkpoint", true)) && detail.trim().equals("completed", true))) ||
         outputOmitted || detailsOmitted || detailTruncated || (exitCode != null && exitCode != 0)
@@ -1072,6 +1100,7 @@ private data class CollapsedUserMessageSummary(
     val referenceLabel: String?,
     val preview: String,
     val lineCount: Int,
+    val previewFromCitation: Boolean = false,
 )
 
 private const val LONG_USER_MESSAGE_CHARS = 220
@@ -1099,9 +1128,12 @@ private fun summarizeCollapsibleUserMessage(
         }
         if (cursor < displayUser.text.length) append(displayUser.text, cursor, displayUser.text.length)
     }.trim()
+    val citationComment = citations.firstOrNull()?.citation?.comment?.trim().orEmpty()
+    val citationQuote = citations.firstOrNull()?.citation?.text?.trim().orEmpty()
+    val previewFromCitation = stripped.isBlank() && citationComment.isBlank() && citationQuote.isNotBlank()
     val effectiveText = stripped
-        .ifBlank { citations.firstOrNull()?.citation?.comment?.trim().orEmpty() }
-        .ifBlank { citations.firstOrNull()?.citation?.text?.trim().orEmpty() }
+        .ifBlank { citationComment }
+        .ifBlank { citationQuote }
         .ifBlank { referenceLabel.orEmpty() }
     val lines = effectiveText.lines()
     val lineCount = lines.size
@@ -1123,6 +1155,7 @@ private fun summarizeCollapsibleUserMessage(
         referenceLabel = referenceLabel,
         preview = preview,
         lineCount = lineCount,
+        previewFromCitation = previewFromCitation,
     )
 }
 
@@ -1199,14 +1232,36 @@ private fun UserMessageBubble(
                     )
                 }
                 if (summary.preview.isNotBlank()) {
-                    Text(
-                        text = summary.preview,
-                        modifier = Modifier.weight(1f, fill = false),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = c.text,
-                        maxLines = if (hasReference) 1 else 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    if (summary.previewFromCitation) {
+                        Row(
+                            modifier = Modifier.weight(1f, fill = false).height(IntrinsicSize.Min),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                Modifier
+                                    .width(3.dp)
+                                    .fillMaxHeight()
+                                    .background(c.accent, RoundedCornerShape(2.dp)),
+                            )
+                            Text(
+                                text = summary.preview,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontStyle = FontStyle.Italic),
+                                color = c.muted,
+                                maxLines = if (hasReference) 1 else 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = summary.preview,
+                            modifier = Modifier.weight(1f, fill = false),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = c.text,
+                            maxLines = if (hasReference) 1 else 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 Icon(
                     imageVector = TfIcons.ChevronDown,

@@ -46,6 +46,7 @@ object ConnectionKeepAlive {
                 ConnectionKeepAliveService.updateNotification(context, machineName, reconnecting)
                 return true
             }
+            stopRequested = false
             pendingStarts++; _starting.value = true
         }
         val accepted = try {
@@ -54,8 +55,11 @@ object ConnectionKeepAlive {
         } catch (e: IllegalStateException) { false } // includes ForegroundServiceStartNotAllowedException (API 31+)
         catch (e: SecurityException) { false }
         synchronized(lock) {
-            if (accepted) stopRequested = false
-            else { pendingStarts--; _starting.value = pendingStarts > 0 }
+            if (!accepted) {
+                pendingStarts = (pendingStarts - 1).coerceAtLeast(0)
+                _starting.value = pendingStarts > 0
+                if (pendingStarts == 0) stopRequested = false
+            }
         }
         return accepted
     }
@@ -83,7 +87,12 @@ object ConnectionKeepAlive {
         (stopRequested && pendingStarts == 0).also { if (it) { stopRequested = false; _running.value = false } }
     }
 
-    internal fun serviceDestroyed() = synchronized(lock) { _running.value = false }
+    internal fun serviceDestroyed() = synchronized(lock) {
+        pendingStarts = 0
+        stopRequested = false
+        _starting.value = false
+        _running.value = false
+    }
 
     @VisibleForTesting
     internal fun reset() = synchronized(lock) {

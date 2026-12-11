@@ -259,15 +259,12 @@ private fun markVector(c1: Color, c2: Color, c3: Color): ImageVector =
         }
     }.build()
 
-/** Temu3Code tri-blade mark. With [color] it uses tonal shades of [color]; otherwise the brand mint greens. */
+/** Temu3Code tri-blade mark. Defaults to tonal shades of [Tf.colors.accent] so it stays legible on both light and dark surfaces. */
 @Composable
 fun TrefoilMark(modifier: Modifier = Modifier.size(24.dp), color: Color? = null) {
-    val vector = remember(color) {
-        if (color != null) {
-            markVector(color, color.copy(alpha = color.alpha * 0.80f), color.copy(alpha = color.alpha * 0.60f))
-        } else {
-            markVector(Color(0xFFBCEFC3), Color(0xFF79DB95), Color(0xFF46B56A))
-        }
+    val tint = color ?: Tf.colors.accent
+    val vector = remember(tint) {
+        markVector(tint, tint.copy(alpha = tint.alpha * 0.80f), tint.copy(alpha = tint.alpha * 0.60f))
     }
     Image(vector, contentDescription = null, modifier = modifier)
 }
@@ -305,12 +302,14 @@ internal fun projectPaletteIndex(key: String): Int = abs(key.hashCode() % tileDa
  */
 @Composable
 fun ProjectTile(title: String, modifier: Modifier = Modifier, size: Dp = 40.dp, key: String = title, capFontScale: Boolean = false) {
-    val (bg, fg) = (if (Tf.colors.isDark) tileDark else tileLight)[projectPaletteIndex(key)]
+    val paletteIndex = remember(key) { projectPaletteIndex(key) }
+    val initials = remember(title) { projectInitials(title) }
+    val (bg, fg) = (if (Tf.colors.isDark) tileDark else tileLight)[paletteIndex]
     val radius = when { size >= 36.dp -> 12.dp; size >= 24.dp -> 7.dp; else -> 6.dp }
     val base = when { size >= 36.dp -> 13.sp; size >= 24.dp -> 10.sp; else -> 9.sp }
     val fontSize = if (capFontScale) with(LocalDensity.current) { minOf(base.toDp(), 14.dp).toSp() } else base
     Box(modifier.size(size).background(Color(bg), RoundedCornerShape(radius)), contentAlignment = Alignment.Center) {
-        Text(projectInitials(title), color = Color(fg), fontSize = fontSize, fontWeight = FontWeight.Bold, fontFamily = TrefoilType.uiFontFamily, letterSpacing = 0.02.sp, maxLines = 1, softWrap = !capFontScale)
+        Text(initials, color = Color(fg), fontSize = fontSize, fontWeight = FontWeight.Bold, fontFamily = TrefoilType.uiFontFamily, letterSpacing = 0.02.sp, maxLines = 1, softWrap = !capFontScale)
     }
 }
 

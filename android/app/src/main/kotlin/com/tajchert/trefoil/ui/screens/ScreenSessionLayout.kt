@@ -14,6 +14,7 @@ import com.tajchert.trefoil.core.model.ScreenTarget
 import com.tajchert.trefoil.ui.adaptive.AdaptiveSpec
 import com.tajchert.trefoil.ui.adaptive.Fold
 import com.tajchert.trefoil.ui.adaptive.FoldOrientation
+import com.tajchert.trefoil.ui.l10n
 
 /** Layout-only decisions for the screen sessions screen. Pure functions, no state and no remote I/O. */
 
@@ -63,23 +64,47 @@ private fun hingeSplit(fold: Fold, from: Float, to: Float): HingeSplit? {
     return if (first >= MinSplitPartDp && second >= MinSplitPartDp) HingeSplit(first, fold.end - fold.start, second) else null
 }
 
+/** Whether the viewer top-bar indicator should show live green: requires both connection and active streaming. */
+internal fun viewerStatusIsLive(connected: Boolean, status: StreamViewerStatus): Boolean =
+    connected && status.phase == StreamPhase.Streaming
+
 /** What the viewer's status line says today; the same text in every layout. */
-internal fun viewerStatusText(connected: Boolean, canInput: Boolean, status: StreamViewerStatus): String =
-    if (!connected) "Disconnected" else if (canInput) "Live · controls connected" else if (status.phase == StreamPhase.Streaming) "Live · view only" else "${status.phase}"
+internal fun viewerStatusText(connected: Boolean, canInput: Boolean, status: StreamViewerStatus): String = when {
+    !connected -> l10n("Disconnected", "已断开")
+    canInput -> l10n("Live · controls connected", "实时 · 已连接控制")
+    status.phase == StreamPhase.Streaming -> l10n("Live · view only", "实时 · 仅查看")
+    else -> when (status.phase) {
+        StreamPhase.Connecting -> l10n("Connecting", "连接中")
+        StreamPhase.Streaming -> l10n("Streaming", "传输中")
+        StreamPhase.Error -> l10n("Error", "出错")
+        StreamPhase.Unauthorized -> l10n("Unauthorized", "未授权")
+        StreamPhase.Gone -> l10n("Gone", "已失效")
+        StreamPhase.Stopped -> l10n("Stopped", "已停止")
+    }
+}
 
 /** Every control the screen shows for a target, in order. [description] is the accessibility label, [label] the short caption. */
-internal enum class ScreenControl(val description: String, val label: String, val icon: ImageVector?) {
-    DeviceBack("Device back", "Back", Icons.AutoMirrored.Filled.ArrowBack),
-    DeviceHome("Device home", "Home", Icons.Default.Home),
-    DeviceAppSwitcher("Device app switcher", "App switcher", Icons.Default.Apps),
-    DeviceRotate("Rotate remote device", "Rotate", Icons.Default.ScreenRotation),
-    DeviceType("Type on remote device", "Type", Icons.Default.Keyboard),
-    BrowserBack("Browser back", "Back", Icons.AutoMirrored.Filled.ArrowBack),
-    BrowserForward("Browser forward", "Forward", Icons.AutoMirrored.Filled.ArrowForward),
-    BrowserReload("Reload remote page", "Reload", Icons.Default.Refresh),
-    BrowserType("Type on remote browser", "Type", Icons.Default.Keyboard),
-    Release("Release", "Release", null),
-    TakeControl("Take control", "Take control", null);
+internal enum class ScreenControl(
+    private val enDescription: String,
+    private val zhDescription: String,
+    private val enLabel: String,
+    private val zhLabel: String,
+    val icon: ImageVector?,
+) {
+    DeviceBack("Device back", "设备返回", "Back", "返回", Icons.AutoMirrored.Filled.ArrowBack),
+    DeviceHome("Device home", "设备主屏", "Home", "主屏", Icons.Default.Home),
+    DeviceAppSwitcher("Device app switcher", "应用切换器", "App switcher", "最近任务", Icons.Default.Apps),
+    DeviceRotate("Rotate remote device", "旋转远程设备", "Rotate", "旋转", Icons.Default.ScreenRotation),
+    DeviceType("Type on remote device", "在远程设备上输入", "Type", "输入", Icons.Default.Keyboard),
+    BrowserBack("Browser back", "浏览器后退", "Back", "后退", Icons.AutoMirrored.Filled.ArrowBack),
+    BrowserForward("Browser forward", "浏览器前进", "Forward", "前进", Icons.AutoMirrored.Filled.ArrowForward),
+    BrowserReload("Reload remote page", "刷新远程页面", "Reload", "刷新", Icons.Default.Refresh),
+    BrowserType("Type on remote browser", "在远程浏览器中输入", "Type", "输入", Icons.Default.Keyboard),
+    Release("Release", "释放控制", "Release", "释放", null),
+    TakeControl("Take control", "接管控制", "Take control", "接管控制", null);
+
+    val description: String get() = l10n(enDescription, zhDescription)
+    val label: String get() = l10n(enLabel, zhLabel)
 
     val isType: Boolean get() = this == DeviceType || this == BrowserType
 

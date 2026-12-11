@@ -208,7 +208,9 @@ internal fun agentRows(
     return orderedRoots.map { buildSubagentNode(it.id, HashSet()) }
 }
 
-private fun markRowsStopping(rows: List<AgentRowUi>, requested: Set<String>): List<AgentRowUi> {
+internal const val AGENT_STOP_REQUEST_TIMEOUT_MS = 10_000L
+
+internal fun markRowsStopping(rows: List<AgentRowUi>, requested: Set<String>): List<AgentRowUi> {
     if (requested.isEmpty()) return rows
     return rows.map { row ->
         val nextChildren = if (row.children.isEmpty()) row.children else markRowsStopping(row.children, requested)
@@ -249,8 +251,10 @@ internal fun ThreadAgentsSheet(
     onOpen: (String) -> Unit,
     onStop: (String) -> Unit,
     threads: List<ThreadSummary> = emptyList(),
+    threadId: String? = null,
 ) {
     val c = Tf.colors
+    val effectiveThreadId = threadId ?: roster.subagents.firstOrNull()?.threadId
     val fixedClock = LocalFixedClock.current
     val anyActive = remember(roster, threads) {
         effectiveSubagents(roster.subagents, threads).any { sub ->
@@ -262,23 +266,32 @@ internal fun ThreadAgentsSheet(
         now = fixedClock ?: System.currentTimeMillis()
         while (anyActive) { delay(1000); now = fixedClock ?: System.currentTimeMillis() }
     }
-    // One stop per agent while the sheet is open: shows a compact stopping spinner until settled.
-    var requested by remember { mutableStateOf(emptySet<String>()) }
-    val rows = remember(roster, providers, models, now, canWrite, requested, threads) {
-        markRowsStopping(agentRows(roster, providers, models, now, canWrite, threads), requested)
+    // One stop per agent scoped to the active thread; auto-unlocks after 10s if the host never settles the stop.
+    var requestedDeadlines by remember(effectiveThreadId) { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    LaunchedEffect(requestedDeadlines) {
+        val nextExpiry = requestedDeadlines.values.minOrNull() ?: return@LaunchedEffect
+        delay((nextExpiry - System.currentTimeMillis()).coerceAtLeast(1L))
+        val currentMs = System.currentTimeMillis()
+        requestedDeadlines = requestedDeadlines.filterValues { it > currentMs }
     }
-    val onStopRow = { id: String -> requested = requested + id; onStop(id) }
+    val rows = remember(roster, providers, models, now, canWrite, requestedDeadlines.keys, threads) {
+        markRowsStopping(agentRows(roster, providers, models, now, canWrite, threads), requestedDeadlines.keys)
+    }
+    val onStopRow = { id: String ->
+        requestedDeadlines = requestedDeadlines + (id to (System.currentTimeMillis() + AGENT_STOP_REQUEST_TIMEOUT_MS))
+        onStop(id)
+    }
     if (usesDialog(windowSizeDp().width.value)) {
         // From 600dp: a trailing modal side sheet; in a short window (phone landscape) a 480dp centred dialog instead.
         if (LocalCompactHeight.current) {
             // No drag handle in either, so the heading gets its own top gap.
             // The centred dialog has no side-sheet close button, so the header carries one (a short window may not show the scrim to tap).
             TfAdaptiveSheet(onDismiss = dismiss, dialogMaxWidth = AGENTS_COMPACT_DIALOG_WIDTH, insetContent = false) {
-                ThreadAgentsSheetContent(rows, onOpen, onStopRow, Modifier.padding(top = 4.dp), onClose = dismiss)
+                ThreadAgentsSheetContent(rows, onOpen, onStopRow, Modifier.padding(top = 4.dp), onClose = dismiss, threadId = effectiveThreadId)
             }
         } else {
             TfModalSideSheet(onDismiss = dismiss, title = tr("Agents", "代理")) {
-                ThreadAgentsSheetContent(rows, onOpen, onStopRow, Modifier.padding(top = 16.dp))
+                ThreadAgentsSheetContent(rows, onOpen, onStopRow, Modifier.padding(top = 16.dp), threadId = effectiveThreadId)
             }
         }
         return
@@ -294,7 +307,7 @@ internal fun ThreadAgentsSheet(
         contentWindowInsets = { WindowInsets(0) },
         dragHandle = { Box(Modifier.padding(top = 12.dp, bottom = 8.dp).size(36.dp, 4.dp).background(c.s3, RoundedCornerShape(2.dp))) },
     ) {
-        ThreadAgentsSheetContent(rows, onOpen, onStopRow, Modifier.navigationBarsPadding())
+        ThreadAgentsSheetContent(rows, onOpen, onStopRow, Modifier.navigationBarsPadding(), threadId = effectiveThreadId)
     }
 }
 
@@ -312,12 +325,19 @@ internal fun ThreadAgentsSheetContent(
     modifier: Modifier = Modifier,
     showHeading: Boolean = true,
     onClose: (() -> Unit)? = null,
+    threadId: String? = null,
 ) {
     val c = Tf.colors
-    var stoppingId by remember { mutableStateOf<String?>(null) }
-    // Local fallback so callers like SidePanel that only clear canStop still display the stopping spinner.
-    var localStoppingRequested by remember { mutableStateOf(emptySet<String>()) }
-    val displayRows = remember(rows, localStoppingRequested) { markRowsStopping(rows, localStoppingRequested) }
+    var stoppingId by remember(threadId) { mutableStateOf<String?>(null) }
+    // Local fallback scoped to the active thread so callers still show the stopping spinner, with a 10s unlock guard.
+    var localStoppingDeadlines by remember(threadId) { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    LaunchedEffect(localStoppingDeadlines) {
+        val nextExpiry = localStoppingDeadlines.values.minOrNull() ?: return@LaunchedEffect
+        delay((nextExpiry - System.currentTimeMillis()).coerceAtLeast(1L))
+        val currentMs = System.currentTimeMillis()
+        localStoppingDeadlines = localStoppingDeadlines.filterValues { it > currentMs }
+    }
+    val displayRows = remember(rows, localStoppingDeadlines.keys) { markRowsStopping(rows, localStoppingDeadlines.keys) }
     // Re-resolve the pending stop target from live rows so a settled agent cannot be stopped from a stale dialog.
     val stopping = stoppingId?.let { id -> findStoppableRow(displayRows, id) }
     val liveCount = remember(displayRows) { countLiveRows(displayRows) }
@@ -404,7 +424,7 @@ internal fun ThreadAgentsSheetContent(
                 TextButton(
                     onClick = {
                         stoppingId = null
-                        localStoppingRequested = localStoppingRequested + target.id
+                        localStoppingDeadlines = localStoppingDeadlines + (target.id to (System.currentTimeMillis() + AGENT_STOP_REQUEST_TIMEOUT_MS))
                         onStop(target.id)
                     },
                 ) {
@@ -546,20 +566,7 @@ private fun TreeRow(
         Modifier
             .fillMaxWidth()
             .height(IntrinsicSize.Min)
-            .testTag("agent-row-${row.id}")
-            .then(
-                if (openId != null) {
-                    Modifier
-                        .focusRing()
-                        .handPointer()
-                        .clickable(
-                            role = Role.Button,
-                            onClickLabel = tr("Open ${row.title}", "打开 ${row.title}"),
-                        ) { onOpen(openId) }
-                } else {
-                    Modifier
-                },
-            ),
+            .testTag("agent-row-${row.id}"),
     ) {
         if (drawConnectors) {
             Canvas(Modifier.matchParentSize()) {
@@ -597,22 +604,34 @@ private fun TreeRow(
                     val parentX = mapX(parentRawX)
                     val curveEndX = mapX(parentRawX + r)
                     val endX = mapX(targetRawX)
+                    val cornerStartY = (nodeY - r).coerceAtLeast(0f)
 
-                    // For non-last siblings, continue the parent trunk down to the next sibling.
-                    if (!isLast) {
+                    // Draw upper trunk (0 -> cornerStartY) once so semi-transparent active lines never double-blend.
+                    if (cornerStartY > 0f) {
+                        val upperActive = branchActive || (!isLast && nextSiblingsActive)
+                        drawLine(
+                            color = if (upperActive) activeLineColor else inactiveLineColor,
+                            start = Offset(parentX, 0f),
+                            end = Offset(parentX, cornerStartY),
+                            strokeWidth = strokePx,
+                            cap = StrokeCap.Butt,
+                        )
+                    }
+
+                    // For non-last siblings, continue only the lower half of the parent trunk below the bend.
+                    if (!isLast && cornerStartY < size.height) {
                         drawLine(
                             color = if (nextSiblingsActive) activeLineColor else inactiveLineColor,
-                            start = Offset(parentX, 0f),
+                            start = Offset(parentX, cornerStartY),
                             end = Offset(parentX, size.height),
                             strokeWidth = strokePx,
                             cap = StrokeCap.Butt,
                         )
                     }
 
-                    // Rounded L-shape elbow from top of row (or above corner) into this node.
+                    // Rounded L-shape elbow from cornerStartY into this node.
                     val elbowPath = Path().apply {
-                        moveTo(parentX, 0f)
-                        lineTo(parentX, (nodeY - r).coerceAtLeast(0f))
+                        moveTo(parentX, cornerStartY)
                         quadraticTo(parentX, nodeY, curveEndX, nodeY)
                         lineTo(endX, nodeY)
                     }
@@ -641,108 +660,134 @@ private fun TreeRow(
         }
 
         Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(start = rowIndent, end = TREE_PAD_END, top = TREE_PAD_Y, bottom = TREE_PAD_Y),
+            Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.Top,
-            horizontalArrangement = Arrangement.spacedBy(TREE_MARK_GAP),
         ) {
-            Box(
+            Row(
                 Modifier
-                    .width(TREE_MARK_SIZE)
-                    .height(TREE_FIRST_LINE_HEIGHT),
-                contentAlignment = Alignment.Center,
+                    .weight(1f)
+                    .then(
+                        if (openId != null) {
+                            Modifier
+                                .focusRing()
+                                .handPointer()
+                                .clickable(
+                                    role = Role.Button,
+                                    onClickLabel = tr("Open ${row.title}", "打开 ${row.title}"),
+                                ) { onOpen(openId) }
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .padding(
+                        start = rowIndent,
+                        end = if (showStopControl) 4.dp else TREE_PAD_END,
+                        top = TREE_PAD_Y,
+                        bottom = TREE_PAD_Y,
+                    ),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(TREE_MARK_GAP),
             ) {
-                SubagentTreeStatusDot(tone = row.tone, isWorkflow = row.isWorkflow)
-            }
-
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                Box(
+                    Modifier
+                        .width(TREE_MARK_SIZE)
+                        .height(TREE_FIRST_LINE_HEIGHT),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = row.title,
-                            modifier = Modifier.fillMaxWidth(),
-                            style = TrefoilType.rowTitle,
-                            color = c.text,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
+                    SubagentTreeStatusDot(tone = row.tone, isWorkflow = row.isWorkflow)
+                }
+
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                text = row.statusLabel,
-                                style = TrefoilType.meta,
-                                color = toneColor,
+                                text = row.title,
+                                modifier = Modifier.fillMaxWidth(),
+                                style = TrefoilType.rowTitle,
+                                color = c.text,
                                 maxLines = 1,
-                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                             )
-                            if (row.elapsed != null) {
-                                Text("·", style = TrefoilType.meta, color = c.muted, maxLines = 1, softWrap = false)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
                                 Text(
-                                    text = row.elapsed,
-                                    style = TrefoilType.meta.copy(fontFeatureSettings = "tnum"),
-                                    color = c.muted,
+                                    text = row.statusLabel,
+                                    style = TrefoilType.meta,
+                                    color = toneColor,
                                     maxLines = 1,
                                     softWrap = false,
                                 )
-                            }
-                            if (row.modelLine != null) {
-                                Text("·", style = TrefoilType.meta, color = c.muted, maxLines = 1, softWrap = false)
-                                if (row.driver.isNotBlank()) {
-                                    ProviderMark(row.driver, null, Modifier.size(12.dp))
+                                if (row.elapsed != null) {
+                                    Text("·", style = TrefoilType.meta, color = c.muted, maxLines = 1, softWrap = false)
+                                    Text(
+                                        text = row.elapsed,
+                                        style = TrefoilType.meta.copy(fontFeatureSettings = "tnum"),
+                                        color = c.muted,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
                                 }
-                                Text(
-                                    text = row.modelLine,
-                                    modifier = Modifier.weight(1f, fill = false),
-                                    style = TrefoilType.meta,
-                                    color = c.muted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                if (row.modelLine != null) {
+                                    Text("·", style = TrefoilType.meta, color = c.muted, maxLines = 1, softWrap = false)
+                                    if (row.driver.isNotBlank()) {
+                                        ProviderMark(row.driver, null, Modifier.size(12.dp))
+                                    }
+                                    Text(
+                                        text = row.modelLine,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                        style = TrefoilType.meta,
+                                        color = c.muted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
+                        }
+
+                        if (openId != null) {
+                            Icon(
+                                imageVector = TfIcons.ChevronRight,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = c.muted,
+                            )
                         }
                     }
 
-                    if (showStopControl) {
-                        CompactAgentStopButton(
-                            title = row.title,
-                            stopping = row.stopping,
-                            onStop = onRequestStop,
+                    if (row.detail != null) {
+                        Text(
+                            text = row.detail,
+                            modifier = Modifier.padding(top = 2.dp),
+                            style = TrefoilType.preview,
+                            color = if (row.tone == SubagentTone.Failed) c.red else c.muted,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (openId != null) {
-                        Icon(
-                            imageVector = TfIcons.ChevronRight,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                            tint = c.muted,
+                    if (row.runsOn != null) {
+                        Text(
+                            text = tr("on ${row.runsOn}", "运行于 ${row.runsOn}"),
+                            style = TrefoilType.meta,
+                            color = c.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
+            }
 
-                if (row.detail != null) {
-                    Text(
-                        text = row.detail,
-                        modifier = Modifier.padding(top = 2.dp),
-                        style = TrefoilType.preview,
-                        color = if (row.tone == SubagentTone.Failed) c.red else c.muted,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (row.runsOn != null) {
-                    Text(
-                        text = tr("on ${row.runsOn}", "运行于 ${row.runsOn}"),
-                        style = TrefoilType.meta,
-                        color = c.muted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+            if (showStopControl) {
+                Box(Modifier.padding(end = TREE_PAD_END, top = 4.dp)) {
+                    CompactAgentStopButton(
+                        title = row.title,
+                        stopping = row.stopping,
+                        onStop = onRequestStop,
                     )
                 }
             }
@@ -792,8 +837,8 @@ private fun SubagentTreeStatusDot(tone: SubagentTone, isWorkflow: Boolean) {
 }
 
 /**
- * Compact circular stop control sitting inline beside the title/meta band without pushing title width
- * or triggering Material's 48dp minimum target inflation. Shows a subtle red tint + [TfIcons.Stop],
+ * Independent circular stop control (>=40dp touch target) sitting beside the row content without
+ * nesting inside the row's open-thread clickable. Shows a 28dp red circle + [TfIcons.Stop],
  * transitioning into a red [WorkingSpinner] while the stop request settles.
  */
 @Composable
@@ -807,19 +852,16 @@ private fun CompactAgentStopButton(
     val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
-            .size(28.dp)
+            .size(40.dp)
             .clip(CircleShape)
-            .background(c.red.copy(alpha = if (stopping) 0.10f else 0.14f), CircleShape)
-            .border(1.dp, c.red.copy(alpha = if (stopping) 0.24f else 0.36f), CircleShape)
             .semantics {
                 contentDescription = label
                 role = Role.Button
             }
-            // Keep intercepting taps even while stopping so a disabled button never falls through to open the row.
             .then(
                 if (!stopping) {
                     Modifier
-                        .focusRing()
+                        .focusRing(CircleShape)
                         .handPointer()
                         .clickable(role = Role.Button, onClickLabel = label, onClick = onStop)
                 } else {
@@ -832,15 +874,24 @@ private fun CompactAgentStopButton(
             ),
         contentAlignment = Alignment.Center,
     ) {
-        if (stopping) {
-            WorkingSpinner(size = 12.dp, color = c.red)
-        } else {
-            Icon(
-                imageVector = TfIcons.Stop,
-                contentDescription = null,
-                modifier = Modifier.size(11.dp),
-                tint = c.red,
-            )
+        Box(
+            modifier = Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .background(c.red.copy(alpha = if (stopping) 0.10f else 0.14f), CircleShape)
+                .border(1.dp, c.red.copy(alpha = if (stopping) 0.24f else 0.36f), CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (stopping) {
+                WorkingSpinner(size = 12.dp, color = c.red)
+            } else {
+                Icon(
+                    imageVector = TfIcons.Stop,
+                    contentDescription = null,
+                    modifier = Modifier.size(11.dp),
+                    tint = c.red,
+                )
+            }
         }
     }
 }

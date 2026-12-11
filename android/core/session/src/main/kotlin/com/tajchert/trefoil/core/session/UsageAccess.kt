@@ -5,13 +5,13 @@ import com.tajchert.trefoil.core.model.UsageAccessAnswer
 import kotlinx.serialization.json.*
 
 /**
- * `settings.providerInstances` of a server settings object, keyed by instance id; null when [settings] is absent (not
- * loaded). A server that predates the map has none, which reads as no entries. Entries may carry driver `config`: keep
- * them in memory only and never log them.
+ * `settings.providerInstances` of a server settings object, keyed by instance id; null when [settings] is absent or
+ * does not contain a `providerInstances` object (not loaded or partial settings update). Entries may carry driver
+ * `config`: keep them in memory only and never log them.
  */
 internal fun providerInstanceSettings(settings: JsonObject?): Map<String, JsonObject>? {
-    if (settings == null) return null
-    val instances = settings["providerInstances"] as? JsonObject ?: return emptyMap()
+    if (settings == null || "providerInstances" !in settings) return null
+    val instances = settings["providerInstances"] as? JsonObject ?: return null
     return instances.mapNotNull { (id, value) -> (value as? JsonObject)?.let { id to it } }.toMap()
 }
 

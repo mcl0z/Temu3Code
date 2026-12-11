@@ -493,12 +493,12 @@ private fun shelfDisplayTitle(title: String): String = when (title) {
 
 /** Uppercase section label; tapping folds the section. Count + chevron only appear while folded. */
 @Composable
-internal fun ShelfLabel(title: String, count: Int, open: Boolean, dot: Color?, unreadCount: Int = 0, toggle: () -> Unit) {
+internal fun ShelfLabel(title: String, count: Int, open: Boolean, dot: Color?, unreadCount: Int = 0, enabled: Boolean = true, toggle: () -> Unit) {
     val c = Tf.colors
     val displayTitle = shelfDisplayTitle(title)
     val shelfDescription = tr("$title shelf", "${displayTitle}分组")
     val expandedState = if (open) tr("Expanded", "已展开") else tr("Collapsed", "已折叠")
-    Row(Modifier.fillMaxWidth().focusRing().handPointer().clickable(onClick = toggle).semantics { contentDescription = shelfDescription; stateDescription = expandedState; heading() }
+    Row(Modifier.fillMaxWidth().focusRing().handPointer(enabled).clickable(enabled = enabled, onClick = toggle).semantics { contentDescription = shelfDescription; stateDescription = expandedState; heading() }
         .padding(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             Modifier.weight(1f),
@@ -517,13 +517,13 @@ internal fun ShelfLabel(title: String, count: Int, open: Boolean, dot: Color?, u
 
 /** Settled / Archived: one quiet row with a count that expands in place. */
 @Composable
-internal fun FoldedShelfRow(title: String, count: Int, open: Boolean, toggle: () -> Unit) {
+internal fun FoldedShelfRow(title: String, count: Int, open: Boolean, toggle: () -> Unit, enabled: Boolean = true) {
     val c = Tf.colors
     val displayTitle = shelfDisplayTitle(title)
     val shelfDescription = tr("$title shelf", "${displayTitle}分组")
     val expandedState = if (open) tr("Expanded", "已展开") else tr("Collapsed", "已折叠")
     val angle by animateFloatAsState(if (open) 90f else 0f, label = "fold")
-    Row(Modifier.fillMaxWidth().focusRing().handPointer().clickable(onClick = toggle).semantics { contentDescription = shelfDescription; stateDescription = expandedState }
+    Row(Modifier.fillMaxWidth().focusRing().handPointer(enabled).clickable(enabled = enabled, onClick = toggle).semantics { contentDescription = shelfDescription; stateDescription = expandedState }
         .padding(horizontal = 12.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Icon(TfIcons.Settled, null, Modifier.size(18.dp), tint = c.muted)
         Text(displayTitle, fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = c.muted)
@@ -547,8 +547,7 @@ internal enum class RowMark { None, Working, Waiting, Done, Error }
  */
 internal fun threadAwaitsWork(thread: ThreadSummary): Boolean =
     thread.completionHeldBackgroundWork && thread.status != "failed" ||
-        thread.blockedOnThreadWait == true && (thread.activityRunStatus ?: thread.status).lowercase(java.util.Locale.ROOT) in
-            setOf("preparing", "queued", "starting", "running", "waiting", "working", "streaming")
+        thread.blockedOnThreadWait == true && (thread.activityRunStatus ?: thread.status).lowercase(java.util.Locale.ROOT) in WorkingRunStatuses
 
 internal fun threadRowMark(thread: ThreadSummary, connection: ConnectionStatus = ConnectionStatus.Connected): RowMark = when (threadIndicator(thread, connection).kind) {
     "working" -> RowMark.Working
@@ -687,8 +686,10 @@ internal fun ThreadRow(
                             hostPressureThreadNote(state, thread)?.let { HostPressureRowIcon(it) }
                             RowTime(thread, indicator, mark, now, state.connection, unread = unread, hideDoneDot = inRecentShelf && !unread)
                         }
-                        val preview = thread.latestMessage.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
-                        val needs = indicator.kind in setOf("attention", "input")
+                        val preview = remember(thread.latestMessage) {
+                            thread.latestMessage.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
+                        }
+                        val needs = indicator.kind in NeedsYouIndicatorKinds
                         // An unsent reply replaces the latest message unless the thread is open (its composer shows the text).
                         val draftLine = replyDraft?.takeIf { !selected }?.let(::draftFirstLine)
                         when {

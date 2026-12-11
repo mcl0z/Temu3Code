@@ -18,6 +18,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -208,6 +210,13 @@ internal fun WatchPageScaffold(
         Modifier
             .fillMaxSize()
             .background(c.bg)
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        awaitPointerEvent(PointerEventPass.Main)
+                    }
+                }
+            }
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical)),
         contentAlignment = Alignment.TopCenter,
     ) {
@@ -286,7 +295,7 @@ internal fun WatchPageScaffold(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                            } else if (!env.isRound) {
+                            } else if (!env.isRound && (onBack == null || trailing != null)) {
                                 WatchClockText(
                                     style = TrefoilType.meta.copy(fontSize = 10.sp),
                                     color = c.muted,

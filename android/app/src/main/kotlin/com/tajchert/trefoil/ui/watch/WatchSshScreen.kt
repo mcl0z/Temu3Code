@@ -38,17 +38,34 @@ internal fun WatchSshConnectScreen(
     val env = LocalWatchEnv.current
     val listState = rememberLazyListState()
 
-    var host by rememberSaveable(initial?.savedEnvironmentId) { mutableStateOf(initial?.host.orEmpty()) }
-    var port by rememberSaveable(initial?.savedEnvironmentId) { mutableStateOf((initial?.port ?: 22).toString()) }
-    var username by rememberSaveable(initial?.savedEnvironmentId) { mutableStateOf(initial?.username.orEmpty()) }
-    var method by rememberSaveable(initial?.savedEnvironmentId) { mutableStateOf(initial?.authMethod ?: SshAuthMethod.Password) }
-    var password by remember(initial?.savedEnvironmentId) { mutableStateOf("") }
-    var privateKey by remember(initial?.savedEnvironmentId) { mutableStateOf("") }
-    var passphrase by remember(initial?.savedEnvironmentId) { mutableStateOf("") }
-    var rememberCreds by rememberSaveable(initial?.savedEnvironmentId) { mutableStateOf(initial?.rememberCredentials ?: true) }
-    var name by rememberSaveable(initial?.savedEnvironmentId) { mutableStateOf(initial?.name.orEmpty()) }
-    var t3Home by rememberSaveable(initial?.savedEnvironmentId) { mutableStateOf(initial?.t3Home?.ifBlank { "~/.t3" } ?: "~/.t3") }
-    var localError by remember { mutableStateOf<String?>(null) }
+    val formKey = Triple(initial?.savedEnvironmentId, initial?.host, initial?.username)
+    var host by rememberSaveable(formKey) { mutableStateOf(initial?.host.orEmpty()) }
+    var port by rememberSaveable(formKey) { mutableStateOf((initial?.port ?: 22).toString()) }
+    var username by rememberSaveable(formKey) { mutableStateOf(initial?.username.orEmpty()) }
+    var method by rememberSaveable(formKey) { mutableStateOf(initial?.authMethod ?: SshAuthMethod.Password) }
+    var password by remember(formKey) { mutableStateOf("") }
+    var privateKey by remember(formKey) { mutableStateOf("") }
+    var passphrase by remember(formKey) { mutableStateOf("") }
+    var rememberCreds by rememberSaveable(formKey) { mutableStateOf(initial?.rememberCredentials ?: true) }
+    var name by rememberSaveable(formKey) { mutableStateOf(initial?.name.orEmpty()) }
+    var t3Home by rememberSaveable(formKey) { mutableStateOf(initial?.t3Home?.ifBlank { "~/.t3" } ?: "~/.t3") }
+    var localError by remember(formKey) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(initial) {
+        if (initial != null) {
+            host = initial.host
+            port = initial.port.takeIf { it > 0 }?.toString() ?: "22"
+            username = initial.username
+            method = initial.authMethod
+            rememberCreds = initial.rememberCredentials
+            name = initial.name
+            t3Home = initial.t3Home.ifBlank { "~/.t3" }
+            password = ""
+            privateKey = ""
+            passphrase = ""
+            localError = null
+        }
+    }
 
     val enabled = !busy
     val statusError = localError ?: attempt.message.takeIf { attempt.phase == ConnectionPhase.Failed && it.isNotBlank() }

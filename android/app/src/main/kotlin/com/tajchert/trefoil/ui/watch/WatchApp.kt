@@ -6,20 +6,44 @@ import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.notifications.OpenThreadRequest
 import com.tajchert.trefoil.ui.*
 import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import com.tajchert.trefoil.ui.screens.ScreenViewerState
@@ -30,7 +54,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.roundToInt
 
 private enum class WatchTransitionMotion { Instant, Push, Pop, Replace }
@@ -148,6 +174,9 @@ fun WatchApp(
     onOpenUsage: () -> Unit = {},
     onRefreshUsage: () -> Unit = {},
     onStopSubagent: ((String) -> Unit)? = null,
+    openedThread: OpenThreadRequest? = null,
+    onOpenedThreadShown: () -> Unit = {},
+    onSendWithAttachments: ((String, List<PendingComposerAttachment>, String?) -> Unit)? = null,
 ) {
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
@@ -165,9 +194,25 @@ fun WatchApp(
     val cacheStorage = LocalWatchCacheStorage.current
     val cache = remember(cacheStorage) { WatchStateCache(storage = cacheStorage) }
     var diskCacheRevision by remember(cache) { mutableIntStateOf(0) }
+    var diskCacheReady by remember(cache) { mutableStateOf(false) }
     LaunchedEffect(cache) {
         val loaded = withContext(Dispatchers.IO) { cache.loadFromDiskIfNeeded() }
         if (loaded) diskCacheRevision++
+        diskCacheReady = true
+    }
+    var knownEnvironmentIds by remember(cache) { mutableStateOf<Set<String>>(emptySet()) }
+    LaunchedEffect(savedEnvironments, diskCacheReady) {
+        val currentIds = savedEnvironments.mapTo(HashSet()) { it.id }
+        val removedIds = knownEnvironmentIds - currentIds
+        if (removedIds.isNotEmpty()) {
+            withContext(Dispatchers.Default) {
+                removedIds.forEach { cache.forgetEnvironment(it) }
+            }
+            diskCacheRevision++
+        }
+        if (currentIds.isNotEmpty() || knownEnvironmentIds.isNotEmpty()) {
+            knownEnvironmentIds = currentIds
+        }
     }
     val activeThreadRouteId = when (current) {
         is WatchRoute.Thread -> current.threadId
@@ -185,14 +230,20 @@ fun WatchApp(
         state.projects,
         state.models,
         state.providers,
+        state.shellLive,
+        state.shellLoaded,
         state.selectedThreadId,
         state.messages,
         state.activities,
+        state.runs,
+        state.selectedModel,
+        state.selectedModelOptions,
+        state.selectedRuntimeMode,
     ) {
         persistSig = cache.record(state)
     }
-    LaunchedEffect(persistSig) {
-        if (persistSig.isNotEmpty()) {
+    LaunchedEffect(persistSig, diskCacheReady) {
+        if (diskCacheReady && persistSig.isNotEmpty()) {
             delay(1200L)
             withContext(Dispatchers.Default) {
                 cache.flushPendingToDisk()
@@ -203,27 +254,58 @@ fun WatchApp(
         cache.merge(state, activeThreadRouteId, savedEnvironments)
     }
 
+    val latestState by rememberUpdatedState(state)
     val latestEffectiveState by rememberUpdatedState(effectiveState)
     val latestDraft by rememberUpdatedState(draft)
+    val latestConnectionAttempt by rememberUpdatedState(connectionAttempt)
     val latestOnClearDraft by rememberUpdatedState(onClearDraft)
     val latestOnSelectThread by rememberUpdatedState(onSelectThread)
     val latestOnOpenUsage by rememberUpdatedState(onOpenUsage)
-    val latestOnRefreshScreens by rememberUpdatedState(onRefreshScreens)
     val latestOnCloseScreen by rememberUpdatedState(onCloseScreen)
     val latestOnCancelSsh by rememberUpdatedState(onCancelSsh)
     val latestOnSshConnect by rememberUpdatedState(onSshConnect)
     val latestOnStartDraft by rememberUpdatedState(onStartDraft)
     val latestOnSend by rememberUpdatedState(onSend)
+    val latestOnOpenedThreadShown by rememberUpdatedState(onOpenedThreadShown)
 
-    // When a newly launched draft thread settles into a real server threadId, update the watch route stack
-    // seamlessly with no transition flash so Thread Info / Model Picker / Reply resolve the real thread.
-    LaunchedEffect(state.selectedThreadId, draft) {
+    var pendingDraftThreadId by remember { mutableStateOf<String?>(null) }
+
+    fun cleanupRemovedRoutes(previous: List<WatchRoute>, next: List<WatchRoute>) {
+        val remainingKeys = next.mapTo(HashSet(next.size)) { watchRouteSlotKey(it) }
+        previous.forEach { route ->
+            val key = watchRouteSlotKey(route)
+            if (key !in remainingKeys) {
+                stateHolder.removeState(key)
+            }
+        }
+    }
+
+    // Track only genuine newly launched draft threads so async thread switching never bounces back to an old thread.
+    LaunchedEffect(state.selectedThreadId, draft, pendingDraftThreadId) {
+        val draftId = pendingDraftThreadId ?: return@LaunchedEffect
         val realId = state.selectedThreadId
-        val top = stack.lastOrNull()
-        if (draft == null && !realId.isNullOrBlank() && top is WatchRoute.Thread && top.threadId != realId) {
-            transitionMotion = WatchTransitionMotion.Instant
-            exitSnapshot = top to effectiveState
-            stack = stack.dropLast(1) + WatchRoute.Thread(realId)
+        if (draft == null && !realId.isNullOrBlank()) {
+            if (realId != draftId) {
+                val prevStack = stack
+                val updated = prevStack.map { route ->
+                    when (route) {
+                        is WatchRoute.Thread -> if (route.threadId == draftId) WatchRoute.Thread(realId) else route
+                        is WatchRoute.Reply -> if (route.threadId == draftId) WatchRoute.Reply(realId) else route
+                        is WatchRoute.ModelPicker -> if (route.threadId == draftId) WatchRoute.ModelPicker(realId) else route
+                        is WatchRoute.ThreadInfo -> if (route.threadId == draftId) WatchRoute.ThreadInfo(realId) else route
+                        is WatchRoute.RuntimeModePicker -> if (route.threadId == draftId) WatchRoute.RuntimeModePicker(realId) else route
+                        else -> route
+                    }
+                }
+                if (updated != prevStack) {
+                    val leaving = prevStack.lastOrNull()
+                    if (leaving != null) exitSnapshot = leaving to latestEffectiveState
+                    transitionMotion = WatchTransitionMotion.Instant
+                    stack = updated
+                    cleanupRemovedRoutes(prevStack, updated)
+                }
+            }
+            pendingDraftThreadId = null
         }
     }
 
@@ -238,34 +320,72 @@ fun WatchApp(
 
     fun pop() {
         if (stack.size > 1) {
-            val leaving = stack.lastOrNull()
+            val prevStack = stack
+            val leaving = prevStack.lastOrNull()
             if (leaving != null) exitSnapshot = leaving to latestEffectiveState
             transitionMotion = WatchTransitionMotion.Pop
-            stack = stack.dropLast(1)
-            if (leaving is WatchRoute.Thread && stack.lastOrNull() == WatchRoute.Home && latestDraft != null) {
+            val nextStack = prevStack.dropLast(1)
+            stack = nextStack
+            cleanupRemovedRoutes(prevStack, nextStack)
+            val newTop = nextStack.lastOrNull()
+            if (leaving is WatchRoute.Thread && newTop == WatchRoute.Home && latestDraft != null) {
+                pendingDraftThreadId = null
                 latestOnClearDraft()
+            }
+            if (newTop is WatchRoute.Thread &&
+                newTop.threadId != latestEffectiveState.selectedThreadId &&
+                newTop.threadId != latestDraft?.threadId &&
+                newTop.threadId != pendingDraftThreadId
+            ) {
+                latestOnSelectThread(newTop.threadId)
             }
         }
     }
 
     fun popToHome() {
+        pendingDraftThreadId = null
         if (latestDraft != null) latestOnClearDraft()
-        val leaving = stack.lastOrNull()
+        val prevStack = stack
+        val leaving = prevStack.lastOrNull()
         if (leaving != null && leaving != WatchRoute.Home) {
             exitSnapshot = leaving to latestEffectiveState
             transitionMotion = WatchTransitionMotion.Pop
         }
-        stack = listOf(WatchRoute.Home)
+        val nextStack = listOf(WatchRoute.Home)
+        stack = nextStack
+        cleanupRemovedRoutes(prevStack, nextStack)
     }
 
     fun replaceWithThread(threadId: String) {
-        val leaving = stack.lastOrNull()
+        if (pendingDraftThreadId != null && pendingDraftThreadId != threadId) {
+            pendingDraftThreadId = null
+        }
+        val prevStack = stack
+        val leaving = prevStack.lastOrNull()
         if (leaving != null) exitSnapshot = leaving to latestEffectiveState
         transitionMotion = WatchTransitionMotion.Replace
-        stack = listOf(WatchRoute.Home, WatchRoute.Thread(threadId))
+        val nextStack = listOf(WatchRoute.Home, WatchRoute.Thread(threadId))
+        stack = nextStack
+        cleanupRemovedRoutes(prevStack, nextStack)
     }
 
-    var submittedSsh by remember { mutableStateOf(false) }
+    // Handle notification / deep-link open-thread requests once the target environment & thread are selected.
+    LaunchedEffect(openedThread) {
+        val opened = openedThread ?: return@LaunchedEffect
+        val selected = withTimeoutOrNull(15_000L) {
+            snapshotFlow {
+                val cur = latestState
+                cur.environment?.id == opened.environmentId && cur.selectedThreadId == opened.threadId
+            }.first { it }
+        } != null
+        if (selected) {
+            replaceWithThread(opened.threadId)
+        }
+        latestOnOpenedThreadShown()
+    }
+
+    var submittedSshAttemptId by remember { mutableStateOf<Long?>(null) }
+    var seenSshConnectingOrFresh by remember { mutableStateOf(false) }
 
     val onPop = remember { { pop() } }
     val onPopToHome = remember { { popToHome() } }
@@ -279,12 +399,7 @@ fun WatchApp(
     }
     val onOpenSsh = remember { { push(WatchRoute.Ssh) } }
     val onOpenFontSettings = remember { { push(WatchRoute.FontSettings) } }
-    val onOpenBrowserRoot = remember {
-        {
-            latestOnRefreshScreens()
-            push(WatchRoute.Browser(null))
-        }
-    }
+    val onOpenBrowserRoot = remember { { push(WatchRoute.Browser(null)) } }
     val onOpenThreadFromHome = remember {
         { thread: ThreadSummary ->
             latestOnSelectThread(thread.id)
@@ -312,6 +427,7 @@ fun WatchApp(
     }
     val onStartThreadFromNew = remember {
         { newDraft: ThreadDraft, prompt: String ->
+            pendingDraftThreadId = newDraft.threadId
             latestOnStartDraft(newDraft)
             if (prompt.isNotBlank()) latestOnSend(prompt)
             replaceWithThread(newDraft.threadId)
@@ -319,28 +435,65 @@ fun WatchApp(
     }
     val onCancelSshAndPop = remember {
         {
-            submittedSsh = false
+            submittedSshAttemptId = null
+            seenSshConnectingOrFresh = false
             latestOnCancelSsh()
             pop()
         }
     }
     val onCancelSshOverlay = remember {
         {
-            submittedSsh = false
+            submittedSshAttemptId = null
+            seenSshConnectingOrFresh = false
             latestOnCancelSsh()
         }
     }
     val onSubmitSsh = remember {
         { input: SshConnectionInput ->
-            submittedSsh = true
+            submittedSshAttemptId = latestConnectionAttempt.id
+            seenSshConnectingOrFresh = false
             latestOnSshConnect(input)
         }
     }
 
-    // Automatically return to Home once an SSH connection initiated from the Watch succeeds.
-    LaunchedEffect(state.connection, state.environment?.id, connectionAttempt.kind, submittedSsh) {
-        if (submittedSsh && state.connection == ConnectionStatus.Connected && connectionAttempt.kind == ConnectionKind.Ssh) {
-            submittedSsh = false
+    // Automatically return to Home only after observing the new SSH attempt progress and succeed.
+    LaunchedEffect(
+        state.connection,
+        state.busy,
+        state.environment?.id,
+        connectionAttempt.id,
+        connectionAttempt.kind,
+        connectionAttempt.phase,
+        submittedSshAttemptId,
+    ) {
+        val baselineId = submittedSshAttemptId ?: return@LaunchedEffect
+        val isFreshAttempt = connectionAttempt.id != baselineId && connectionAttempt.kind == ConnectionKind.Ssh
+        val enteredConnecting = state.connection != ConnectionStatus.Connected ||
+            state.busy ||
+            connectionAttempt.phase == ConnectionPhase.Testing ||
+            connectionAttempt.phase == ConnectionPhase.AwaitingTrust
+        if (isFreshAttempt || enteredConnecting) {
+            seenSshConnectingOrFresh = true
+        }
+        if (seenSshConnectingOrFresh &&
+            connectionAttempt.kind == ConnectionKind.Ssh &&
+            connectionAttempt.phase == ConnectionPhase.Failed &&
+            !state.busy
+        ) {
+            submittedSshAttemptId = null
+            seenSshConnectingOrFresh = false
+            return@LaunchedEffect
+        }
+        if (seenSshConnectingOrFresh &&
+            state.connection == ConnectionStatus.Connected &&
+            !state.busy &&
+            connectionAttempt.kind == ConnectionKind.Ssh &&
+            connectionAttempt.phase != ConnectionPhase.Testing &&
+            connectionAttempt.phase != ConnectionPhase.AwaitingTrust &&
+            connectionAttempt.phase != ConnectionPhase.Failed
+        ) {
+            submittedSshAttemptId = null
+            seenSshConnectingOrFresh = false
             popToHome()
         }
     }
@@ -356,20 +509,20 @@ fun WatchApp(
 
     PlatformBackHandler(enabled = stack.size > 1 || sshHostKey != null || sshLogin != null || screenViewer.target != null) {
         when {
-            sshHostKey != null || sshLogin != null -> { submittedSsh = false; onCancelSsh() }
+            sshHostKey != null || sshLogin != null -> {
+                submittedSshAttemptId = null
+                seenSshConnectingOrFresh = false
+                onCancelSsh()
+            }
             current is WatchRoute.Browser && screenViewer.target != null -> onCloseScreen()
-            current is WatchRoute.Ssh -> { submittedSsh = false; onCancelSsh(); pop() }
+            current is WatchRoute.Ssh -> {
+                submittedSshAttemptId = null
+                seenSshConnectingOrFresh = false
+                onCancelSsh()
+                pop()
+            }
             else -> pop()
         }
-    }
-
-    val otherNeedsYou = remember(current is WatchRoute.Thread, effectiveState.threads, effectiveState.selectedThreadId, effectiveState.environment?.id) {
-        if (current !is WatchRoute.Thread) 0
-        else countOtherNeedsYouThreads(
-            threads = effectiveState.threads,
-            environmentId = effectiveState.environment?.id,
-            currentThreadId = effectiveState.selectedThreadId,
-        )
     }
 
     val sshOverlayVisible = sshHostKey != null || (sshLogin != null && current !is WatchRoute.Ssh)
@@ -382,25 +535,52 @@ fun WatchApp(
         else fadeOut(tween(140, easing = EmphasizedAccelerate)) + scaleOut(tween(140, easing = EmphasizedAccelerate), targetScale = 0.95f)
     }
 
+    var dismissedError by remember { mutableStateOf<String?>(null) }
+    val activeError = state.error?.takeIf { it.isNotBlank() }
+    LaunchedEffect(activeError) {
+        if (activeError == null) dismissedError = null
+    }
+    val showErrorBanner = activeError != null &&
+        activeError != dismissedError &&
+        current !is WatchRoute.Ssh &&
+        !sshOverlayVisible
+
+    val routeTransition = updateTransition(targetState = current, label = "watchRouteTransition")
+    LaunchedEffect(routeTransition.currentState, routeTransition.targetState, routeTransition.isRunning) {
+        if (!routeTransition.isRunning && routeTransition.currentState == routeTransition.targetState) {
+            exitSnapshot = null
+        }
+    }
+
     // Measure watch viewport once at root so every child scaffold and floating header avoids SubcomposeLayout overhead.
     BoxWithConstraints(Modifier.fillMaxSize().background(c.bg)) {
         val screenMetrics = remember(maxWidth, maxHeight) { WatchScreenMetrics(maxWidth, maxHeight) }
+        val env = LocalWatchEnv.current
         CompositionLocalProvider(
             LocalWatchScreenMetrics provides screenMetrics,
             LocalWatchRotaryFocusEpoch provides rotaryFocusEpoch,
         ) {
-            AnimatedContent(
-                targetState = current,
+            routeTransition.AnimatedContent(
                 modifier = Modifier.fillMaxSize(),
                 transitionSpec = { watchRouteTransform(transitionMotion, animationsOff) },
                 contentKey = { watchRouteSlotKey(it) },
-                label = "watchRouteTransition",
             ) { route ->
                 val isCurrent = route == current
                 val routeState = if (isCurrent) effectiveState else exitSnapshot?.takeIf { it.first == route }?.second ?: effectiveState
                 val pauseRotary = !isCurrent || sshOverlayVisible
+                val blockExitingInput = if (!isCurrent) {
+                    Modifier.pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                            }
+                        }
+                    }
+                } else {
+                    Modifier
+                }
                 CompositionLocalProvider(LocalWatchRotaryPaused provides pauseRotary) {
-                    Box(Modifier.fillMaxSize().background(c.bg)) {
+                    Box(Modifier.fillMaxSize().background(c.bg).then(blockExitingInput)) {
                         stateHolder.SaveableStateProvider(watchRouteSlotKey(route)) {
                             when (route) {
                                 WatchRoute.Home -> WatchThreadListScreen(
@@ -423,7 +603,7 @@ fun WatchApp(
                                     WatchConversationScreen(
                                         state = routeState,
                                         threadId = route.threadId,
-                                        draft = if (isCurrent) draft else null,
+                                        draft = matchingWatchDraft(draft, route.threadId),
                                         onSend = onSend,
                                         onStop = onStop,
                                         onRespond = onRespond,
@@ -436,7 +616,7 @@ fun WatchApp(
                                         onSetModelOption = onSetModelOption,
                                         onSetModelFavorite = onSetModelFavorite,
                                         sendFailed = sendFailed,
-                                        otherNeedsYou = otherNeedsYou,
+                                        otherNeedsYou = 0,
                                         composerDrafts = composerDrafts,
                                         composerAttachments = composerAttachments,
                                         submitMessage = submitMessage,
@@ -458,31 +638,39 @@ fun WatchApp(
                                     )
                                 }
 
-                                is WatchRoute.Reply -> WatchReplyScreen(
-                                    state = routeState,
-                                    threadId = route.threadId,
-                                    composerAttachments = composerAttachments,
-                                    submitMessage = submitMessage,
-                                    queueOperationKeys = queueOperationKeys,
-                                    onCancelQueued = onCancelQueued,
-                                    onSteerQueued = onSteerQueued,
-                                    onResumeQueue = onResumeQueue,
-                                    onBack = onPop,
-                                    onSend = onSend,
-                                )
+                                is WatchRoute.Reply -> {
+                                    val routeDraft = matchingWatchDraft(draft, route.threadId)
+                                    WatchReplyScreen(
+                                        state = routeState,
+                                        threadId = route.threadId,
+                                        draft = routeDraft,
+                                        composerAttachments = composerAttachments,
+                                        submitMessage = submitMessage,
+                                        sendOutcomes = sendOutcomes,
+                                        sendsInFlight = sendsInFlight,
+                                        onConsumeSendOutcome = onConsumeSendOutcome,
+                                        sendFailed = sendFailed,
+                                        onSendDraftWithAttachments = onSendWithAttachments,
+                                        queueOperationKeys = queueOperationKeys,
+                                        onCancelQueued = onCancelQueued,
+                                        onSteerQueued = onSteerQueued,
+                                        onResumeQueue = onResumeQueue,
+                                        onBack = onPop,
+                                        onSend = onSend,
+                                    )
+                                }
 
                                 is WatchRoute.ThreadInfo -> {
+                                    val routeDraft = matchingWatchDraft(draft, route.threadId)
                                     val onOpenModelPicker = remember(route.threadId) { { push(WatchRoute.ModelPicker(route.threadId)) } }
                                     val onOpenRuntimeModePicker = remember(route.threadId) { { push(WatchRoute.RuntimeModePicker(route.threadId)) } }
                                     val onOpenBrowserForThread = remember(route.threadId) {
-                                        {
-                                            latestOnRefreshScreens()
-                                            push(WatchRoute.Browser(route.threadId))
-                                        }
+                                        { push(WatchRoute.Browser(route.threadId)) }
                                     }
                                     WatchThreadInfoScreen(
                                         state = routeState,
                                         threadId = route.threadId,
+                                        draft = routeDraft,
                                         onBack = onPop,
                                         onOpenModelPicker = onOpenModelPicker,
                                         onOpenRuntimeModePicker = onOpenRuntimeModePicker,
@@ -492,20 +680,28 @@ fun WatchApp(
                                     )
                                 }
 
-                                is WatchRoute.ModelPicker -> WatchModelPickerScreen(
-                                    state = routeState,
-                                    onBack = onPop,
-                                    onSelectModel = onSetModel,
-                                    onSetModelOption = onSetModelOption,
-                                    onSetModelFavorite = onSetModelFavorite,
-                                    onOpenUsage = onOpenUsageRoute,
-                                )
+                                is WatchRoute.ModelPicker -> {
+                                    val routeDraft = matchingWatchDraft(draft, route.threadId)
+                                    WatchModelPickerScreen(
+                                        state = routeState,
+                                        draft = routeDraft,
+                                        onBack = onPop,
+                                        onSelectModel = onSetModel,
+                                        onSetModelOption = onSetModelOption,
+                                        onSetModelFavorite = onSetModelFavorite,
+                                        onOpenUsage = onOpenUsageRoute,
+                                    )
+                                }
 
-                                is WatchRoute.RuntimeModePicker -> WatchRuntimeModePickerScreen(
-                                    state = routeState,
-                                    onBack = onPop,
-                                    onSelectMode = onSetRuntimeMode,
-                                )
+                                is WatchRoute.RuntimeModePicker -> {
+                                    val routeDraft = matchingWatchDraft(draft, route.threadId)
+                                    WatchRuntimeModePickerScreen(
+                                        state = routeState,
+                                        draft = routeDraft,
+                                        onBack = onPop,
+                                        onSelectMode = onSetRuntimeMode,
+                                    )
+                                }
 
                                 is WatchRoute.Browser -> WatchBrowserScreen(
                                     state = routeState,
@@ -539,6 +735,7 @@ fun WatchApp(
                                     onSetThemeMode = onSetThemeMode,
                                     rawAppearance = rawAppearance,
                                     onUpdateAppearance = onUpdateAppearance,
+                                    connectionAttempt = connectionAttempt,
                                 )
 
                                 WatchRoute.Usage -> WatchUsageScreen(
@@ -565,6 +762,52 @@ fun WatchApp(
 
                                 is WatchRoute.Request -> LaunchedEffect(route) { pop() }
                             }
+                        }
+                    }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = showErrorBanner,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+                    .padding(
+                        horizontal = watchHorizontalPadding(env.isRound, screenMetrics.widthDp),
+                        vertical = if (env.isRound) 16.dp else 8.dp,
+                    ),
+                enter = overlayEnter,
+                exit = overlayExit,
+            ) {
+                activeError?.let { errorText ->
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = c.s1.copy(alpha = 0.96f),
+                        border = BorderStroke(1.dp, c.red.copy(alpha = 0.65f)),
+                        shadowElevation = 3.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { dismissedError = errorText },
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = errorText,
+                                style = TrefoilType.meta.copy(fontSize = 10.5.sp),
+                                color = c.red,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Icon(
+                                imageVector = TfIcons.Close,
+                                contentDescription = tr("Dismiss", "关闭"),
+                                modifier = Modifier.size(12.dp),
+                                tint = c.red,
+                            )
                         }
                     }
                 }
@@ -603,116 +846,6 @@ fun WatchApp(
     }
 }
 
-private val LiveSubagentStatuses = setOf("preparing", "starting", "running", "waiting")
 
-private fun countOtherNeedsYouThreads(
-    threads: List<ThreadSummary>,
-    environmentId: String?,
-    currentThreadId: String?,
-): Int {
-    if (threads.isEmpty()) return 0
-    var hasPotentialChildRollup = false
-    var hasDepartedHandoff = false
-    for (i in threads.indices) {
-        val t = threads[i]
-        if (t.deletedAt != null) continue
-        if (!t.archived && t.archivedAt == null && t.parentThreadId != null &&
-            ((t.pendingRequestKind != null && t.pendingRequestKind != "auth_refresh") || t.backgroundWorkNeedsUserAction)
-        ) {
-            hasPotentialChildRollup = true
-        }
-        val handoff = t.handoff
-        if (t.relationshipToParent != "subagent" && !t.sideChat &&
-            handoff != null && handoff.state == HandoffState.Departed && handoff.threadId != null
-        ) {
-            hasDepartedHandoff = true
-        }
-        if (hasPotentialChildRollup && hasDepartedHandoff) break
-    }
-
-    if (!hasPotentialChildRollup && !hasDepartedHandoff) {
-        var count = 0
-        for (i in threads.indices) {
-            val t = threads[i]
-            if (t.id != currentThreadId &&
-                t.deletedAt == null &&
-                !t.archived &&
-                t.archivedAt == null &&
-                t.relationshipToParent != "subagent" &&
-                !t.sideChat &&
-                threadNeedsYou(t)
-            ) {
-                count++
-            }
-        }
-        return count
-    }
-
-    val movedCopies = if (hasDepartedHandoff) movedThreadCopyIds(threads, environmentId) else emptySet()
-    val rolledUpRequests: Map<String, String> = if (hasPotentialChildRollup) {
-        val byId = HashMap<String, ThreadSummary>(threads.size)
-        for (i in threads.indices) {
-            val t = threads[i]
-            if (!t.archived && t.archivedAt == null && t.deletedAt == null) {
-                byId[t.id] = t
-            }
-        }
-        val requests = HashMap<String, String>()
-        fun flag(id: String, kind: String) {
-            if (requests[id] != "approval") requests[id] = kind
-        }
-        for (i in threads.indices) {
-            val child = threads[i]
-            if (child.archived || child.archivedAt != null || child.deletedAt != null) continue
-            val parentId = child.parentThreadId ?: continue
-            val ownRequest = child.pendingRequestKind?.takeIf { it != "auth_refresh" }?.let {
-                if (it == "user_input") "user_input" else "approval"
-            }
-            if (child.sideChat) {
-                val request = ownRequest ?: if (child.backgroundWorkNeedsUserAction) "user_input" else null
-                if (request != null) flag(parentId, request)
-                continue
-            }
-            if (child.relationshipToParent != "subagent" || child.isProviderNativeSubagentThread()) continue
-            val live = if (child.activityRunStatusPresent) child.activityRunStatus != null
-                else child.status in LiveSubagentStatuses
-            val liveRequest = if (live) ownRequest else null
-            val request = liveRequest ?: if (child.backgroundWorkNeedsUserAction) "user_input" else null
-            val rollsUp = when (request) {
-                "approval" -> true
-                "user_input" -> child.pendingRequestUserOnly || child.backgroundWorkNeedsUserAction
-                else -> false
-            }
-            if (request == null || !rollsUp) continue
-            var parent: String? = parentId
-            val seen = hashSetOf(child.id)
-            while (parent != null && seen.add(parent)) {
-                flag(parent, request)
-                val row = byId[parent]
-                parent = if (row?.relationshipToParent == "subagent" || row?.sideChat == true) row.parentThreadId else null
-            }
-        }
-        requests
-    } else {
-        emptyMap()
-    }
-
-    var count = 0
-    for (i in threads.indices) {
-        val t = threads[i]
-        if (t.id == currentThreadId ||
-            t.deletedAt != null ||
-            t.archived ||
-            t.archivedAt != null ||
-            t.relationshipToParent == "subagent" ||
-            t.sideChat ||
-            t.id in movedCopies
-        ) {
-            continue
-        }
-        val request = rolledUpRequests[t.id] ?: t.pendingChildRequestKind
-        val effective = if (request == t.pendingChildRequestKind) t else t.copy(pendingChildRequestKind = request)
-        if (threadNeedsYou(effective)) count++
-    }
-    return count
-}
+private fun matchingWatchDraft(draft: ThreadDraft?, threadId: String): ThreadDraft? =
+    if (draft != null && draft.threadId == threadId) draft else null

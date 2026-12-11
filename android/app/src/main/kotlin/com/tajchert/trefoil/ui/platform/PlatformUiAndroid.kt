@@ -180,7 +180,43 @@ private fun openAndroidImageStream(context: Context?, uriString: String): java.i
         context?.contentResolver?.openInputStream(Uri.parse(uriString))
     }
 
+private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+    val matrix = android.graphics.Matrix()
+    when (orientation) {
+        android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
+        android.media.ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
+        android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+            matrix.setRotate(180f)
+            matrix.postScale(-1f, 1f)
+        }
+        android.media.ExifInterface.ORIENTATION_TRANSPOSE -> {
+            matrix.setRotate(90f)
+            matrix.postScale(-1f, 1f)
+        }
+        android.media.ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+        android.media.ExifInterface.ORIENTATION_TRANSVERSE -> {
+            matrix.setRotate(-90f)
+            matrix.postScale(-1f, 1f)
+        }
+        android.media.ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(-90f)
+        else -> return bitmap
+    }
+    val rotated = runCatching {
+        Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    }.getOrNull() ?: return bitmap
+    if (rotated !== bitmap) bitmap.recycle()
+    return rotated
+}
+
 private fun decodeScaledAndroidBitmap(context: Context?, uriString: String, maxEdgePx: Int): Bitmap? {
+    val orientation = runCatching {
+        openAndroidImageStream(context, uriString)?.use { stream ->
+            android.media.ExifInterface(stream).getAttributeInt(
+                android.media.ExifInterface.TAG_ORIENTATION,
+                android.media.ExifInterface.ORIENTATION_NORMAL,
+            )
+        }
+    }.getOrNull() ?: android.media.ExifInterface.ORIENTATION_NORMAL
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     openAndroidImageStream(context, uriString)?.use { BitmapFactory.decodeStream(it, null, bounds) }
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
@@ -188,13 +224,14 @@ private fun decodeScaledAndroidBitmap(context: Context?, uriString: String, maxE
     while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxEdgePx) sample *= 2
     val opts = BitmapFactory.Options().apply { inSampleSize = sample }
     val decoded = openAndroidImageStream(context, uriString)?.use { BitmapFactory.decodeStream(it, null, opts) } ?: return null
-    val edge = maxOf(decoded.width, decoded.height)
-    if (edge <= maxEdgePx) return decoded
+    val oriented = applyExifOrientation(decoded, orientation)
+    val edge = maxOf(oriented.width, oriented.height)
+    if (edge <= maxEdgePx) return oriented
     val scale = maxEdgePx.toFloat() / edge.toFloat()
-    val targetW = (decoded.width * scale).toInt().coerceAtLeast(1)
-    val targetH = (decoded.height * scale).toInt().coerceAtLeast(1)
-    return Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also {
-        if (it !== decoded) decoded.recycle()
+    val targetW = (oriented.width * scale).toInt().coerceAtLeast(1)
+    val targetH = (oriented.height * scale).toInt().coerceAtLeast(1)
+    return Bitmap.createScaledBitmap(oriented, targetW, targetH, true).also {
+        if (it !== oriented) oriented.recycle()
     }
 }
 
@@ -384,10 +421,20 @@ internal fun rememberPlatformCameraCapture(onCaptured: (String) -> Unit): (() ->
                 pendingUriString = null
                 pendingFilePath = null
                 runCatching { createdFile?.delete() }
+                android.widget.Toast.makeText(
+                    context,
+                    com.tajchert.trefoil.ui.l10n("No camera app available.", "未找到可用的相机应用。"),
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
             } catch (_: Exception) {
                 pendingUriString = null
                 pendingFilePath = null
                 runCatching { createdFile?.delete() }
+                android.widget.Toast.makeText(
+                    context,
+                    com.tajchert.trefoil.ui.l10n("Could not start camera.", "无法启动相机拍照。"),
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
             }
         }
     }

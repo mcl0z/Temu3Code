@@ -45,6 +45,7 @@ import com.tajchert.trefoil.core.model.ProviderInstance
 import com.tajchert.trefoil.core.model.ThreadSummary
 import com.tajchert.trefoil.ui.effectiveSubagents
 import com.tajchert.trefoil.core.model.SideThreadKind
+import com.tajchert.trefoil.ui.AGENT_STOP_REQUEST_TIMEOUT_MS
 import com.tajchert.trefoil.ui.LocalFixedClock
 import com.tajchert.trefoil.ui.SubagentRoster
 import com.tajchert.trefoil.ui.Tf
@@ -56,6 +57,7 @@ import com.tajchert.trefoil.ui.adaptive.ShellPolicy
 import com.tajchert.trefoil.ui.adaptive.SidePanelMode
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.agentRows
+import com.tajchert.trefoil.ui.markRowsStopping
 import com.tajchert.trefoil.ui.rememberAnimationsOff
 import com.tajchert.trefoil.ui.sidePanelTabTransform
 import kotlinx.coroutines.delay
@@ -230,7 +232,9 @@ internal fun SidePanelAgents(
     roster: SubagentRoster, providers: List<ProviderInstance>, models: List<ModelOption>, canWrite: Boolean,
     onOpen: (String) -> Unit, onStop: (String) -> Unit, modifier: Modifier = Modifier,
     threads: List<ThreadSummary> = emptyList(),
+    threadId: String? = null,
 ) {
+    val effectiveThreadId = threadId ?: roster.subagents.firstOrNull()?.threadId
     val fixedClock = LocalFixedClock.current
     val anyActive = remember(roster, threads) {
         effectiveSubagents(roster.subagents, threads).any { it.isActive }
@@ -240,10 +244,26 @@ internal fun SidePanelAgents(
         now = fixedClock ?: System.currentTimeMillis()
         while (anyActive) { delay(1000); now = fixedClock ?: System.currentTimeMillis() }
     }
-    var requested by remember { mutableStateOf(emptySet<String>()) }
-    val rows = remember(roster, providers, models, now, canWrite, requested, threads) {
-        agentRows(roster, providers, models, now, canWrite, threads).map { if (it.id in requested) it.copy(canStop = false) else it }
+    var requestedDeadlines by remember(effectiveThreadId) { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    LaunchedEffect(requestedDeadlines) {
+        val nextExpiry = requestedDeadlines.values.minOrNull() ?: return@LaunchedEffect
+        delay((nextExpiry - System.currentTimeMillis()).coerceAtLeast(1L))
+        val currentMs = System.currentTimeMillis()
+        requestedDeadlines = requestedDeadlines.filterValues { it > currentMs }
+    }
+    val rows = remember(roster, providers, models, now, canWrite, requestedDeadlines.keys, threads) {
+        markRowsStopping(agentRows(roster, providers, models, now, canWrite, threads), requestedDeadlines.keys)
     }
     // The tab names the list already: no second "Agents" heading, and the first row starts 8dp under the tab bar.
-    ThreadAgentsSheetContent(rows, onOpen, { id -> requested = requested + id; onStop(id) }, modifier.padding(top = 8.dp), showHeading = false)
+    ThreadAgentsSheetContent(
+        rows = rows,
+        onOpen = onOpen,
+        onStop = { id ->
+            requestedDeadlines = requestedDeadlines + (id to (System.currentTimeMillis() + AGENT_STOP_REQUEST_TIMEOUT_MS))
+            onStop(id)
+        },
+        modifier = modifier.padding(top = 8.dp),
+        showHeading = false,
+        threadId = effectiveThreadId,
+    )
 }

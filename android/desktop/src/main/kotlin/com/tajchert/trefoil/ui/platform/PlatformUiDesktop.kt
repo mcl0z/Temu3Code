@@ -57,19 +57,68 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 import org.jetbrains.skia.EncodedImageFormat
 import org.jetbrains.skia.Image as SkiaImage
+import org.jetbrains.skia.Rect as SkiaRect
+import org.jetbrains.skia.SamplingMode
+import org.jetbrains.skia.Surface as SkiaSurface
 import org.xml.sax.InputSource
 
 private val processStartNanos = System.nanoTime()
 
 internal fun platformElapsedRealtime(): Long = (System.nanoTime() - processStartNanos) / 1_000_000L
 
+/**
+ * LIFO back-press callback stack for Desktop, mirroring Android's `OnBackPressedDispatcher` so
+ * `PlatformBackHandler` and `Esc` (`ShortcutId.Dismiss`) unwind overlays, panels, and routes in order.
+ */
+internal class DesktopBackDispatcher {
+    internal class Entry(
+        var enabled: Boolean,
+        val onBack: () -> Unit,
+    )
+
+    private val entries = ArrayDeque<Entry>()
+
+    fun register(entry: Entry) {
+        entries.addLast(entry)
+    }
+
+    fun unregister(entry: Entry) {
+        entries.remove(entry)
+    }
+
+    fun dispatch(): Boolean {
+        for (index in entries.indices.reversed()) {
+            val entry = entries[index]
+            if (entry.enabled) {
+                entry.onBack()
+                return true
+            }
+        }
+        return false
+    }
+}
+
+internal val LocalDesktopBackDispatcher = staticCompositionLocalOf<DesktopBackDispatcher?> { null }
+
 @Composable
 internal fun PlatformBackHandler(enabled: Boolean = true, onBack: () -> Unit) {
-    // Desktop navigation uses Escape key handling in TrefoilApp and window chrome.
+    val dispatcher = LocalDesktopBackDispatcher.current ?: return
+    val currentOnBack by rememberUpdatedState(onBack)
+    val entry = remember(dispatcher) { DesktopBackDispatcher.Entry(enabled = enabled, onBack = { currentOnBack() }) }
+    SideEffect {
+        entry.enabled = enabled
+    }
+    DisposableEffect(dispatcher, entry) {
+        dispatcher.register(entry)
+        onDispose { dispatcher.unregister(entry) }
+    }
 }
 
 @Composable
-internal fun rememberPlatformBackAction(): (() -> Unit)? = null
+internal fun rememberPlatformBackAction(): (() -> Unit)? {
+    val dispatcher = LocalDesktopBackDispatcher.current ?: return null
+    return remember(dispatcher) { { dispatcher.dispatch() } }
+}
 
 @Composable
 internal fun platformIsChineseLocale(): Boolean =
@@ -179,9 +228,32 @@ internal fun platformFullScreenDialogProperties(): DialogProperties =
     DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false)
 
 internal fun platformDecodeImageBitmap(bytes: ByteArray, maxEdgePx: Int): ImageBitmap? = runCatching {
-    val skia = SkiaImage.makeFromEncoded(bytes)
-    // Skia decodes directly to GPU-ready ImageBitmap; Compose scales cleanly during draw.
-    skia.toComposeImageBitmap()
+    SkiaImage.makeFromEncoded(bytes).use { skia ->
+        val srcW = skia.width
+        val srcH = skia.height
+        if (srcW <= 0 || srcH <= 0) return@runCatching null
+        val edge = maxOf(srcW, srcH)
+        if (maxEdgePx <= 0 || edge <= maxEdgePx) {
+            skia.toComposeImageBitmap()
+        } else {
+            val scale = maxEdgePx.toDouble() / edge.toDouble()
+            val targetW = (srcW * scale).toInt().coerceAtLeast(1)
+            val targetH = (srcH * scale).toInt().coerceAtLeast(1)
+            SkiaSurface.makeRasterN32Premul(targetW, targetH).use { surface ->
+                surface.canvas.drawImageRect(
+                    image = skia,
+                    src = SkiaRect.makeWH(srcW.toFloat(), srcH.toFloat()),
+                    dst = SkiaRect.makeWH(targetW.toFloat(), targetH.toFloat()),
+                    samplingMode = SamplingMode.MITCHELL,
+                    paint = null,
+                    strict = true,
+                )
+                surface.makeImageSnapshot().use { resized ->
+                    resized.toComposeImageBitmap()
+                }
+            }
+        }
+    }
 }.getOrNull()
 
 private fun resolveDesktopFile(uriString: String): File =
@@ -254,7 +326,7 @@ internal fun rememberPlatformLocalImageBitmap(uriString: String, maxEdgePx: Int)
                     }
                     scaled.toComposeImageBitmap()
                 } else {
-                    SkiaImage.makeFromEncoded(file.readBytes()).toComposeImageBitmap()
+                    platformDecodeImageBitmap(file.readBytes(), maxEdgePx)
                 }
             }.getOrNull()
         }
@@ -597,7 +669,7 @@ private fun loadDesktopProviderBitmap(path: String): ImageBitmap? {
     desktopProviderBitmapCache[path]?.let { return it }
     val loaded = runCatching {
         openDesktopResource(path)?.use { stream ->
-            SkiaImage.makeFromEncoded(stream.readBytes()).toComposeImageBitmap()
+            SkiaImage.makeFromEncoded(stream.readBytes()).use { it.toComposeImageBitmap() }
         }
     }.onFailure { err ->
         System.err.println("[Trefoil] Failed to load bitmap resource '$path': ${err.message}")

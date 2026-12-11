@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.core.model.DiffDocument
 import com.tajchert.trefoil.core.model.DIFF_MAX_ROWS
 import com.tajchert.trefoil.core.model.PrDiffPage
+import com.tajchert.trefoil.core.model.PullRequestKey
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.diff.DiffViewer
@@ -141,6 +142,7 @@ internal fun PullRequestFiles(
     onLoadMore: () -> Unit, onRetry: () -> Unit, modifier: Modifier = Modifier,
     viewed: PrViewedState = PrViewedState(), hideViewed: Boolean = false, onHideViewedChange: (Boolean) -> Unit = {}, onToggleViewed: (String) -> Unit = {},
     canMarkViewed: Boolean = true, initialViewedListOpen: Boolean = false,
+    prKey: PullRequestKey? = null, headSha: String? = null,
 ) {
     val c = Tf.colors
     val document = files.document
@@ -181,8 +183,9 @@ internal fun PullRequestFiles(
                 modifier = Modifier.fillMaxWidth().background(c.s2).padding(horizontal = 12.dp, vertical = 8.dp),
             )
             // Keep files toggled while Hide viewed is already on so marking one never pulls it out from under the reader.
-            var keptWhileHiding by remember { mutableStateOf(emptySet<String>()) }
-            LaunchedEffect(hideViewed) { if (!hideViewed) keptWhileHiding = emptySet() }
+            // Keyed by PR and head commit so toggling in one PR/commit never leaks into another.
+            var keptWhileHiding by remember(prKey, headSha) { mutableStateOf(emptySet<String>()) }
+            LaunchedEffect(hideViewed, prKey, headSha) { if (!hideViewed) keptWhileHiding = emptySet() }
             val filter = remember(document, viewed, keptWhileHiding) { filterViewedFilePaths(document, viewed, keptWhileHiding) }
             val toggleAndKeep: (String) -> Unit = { path ->
                 if (hideViewed) keptWhileHiding = keptWhileHiding + path

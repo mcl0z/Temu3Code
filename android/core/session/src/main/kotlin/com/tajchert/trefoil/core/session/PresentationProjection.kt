@@ -20,6 +20,25 @@ private fun providerAuthLabel(auth: JsonObject?): String? {
     return email ?: label ?: type
 }
 
+private val COMPAT_ACTION_STATUSES = setOf("graceful", "unsupported", "broken")
+private val TERMINAL_THREAD_STATUSES = setOf("idle", "completed", "interrupted", "failed", "cancelled", "rolled_back")
+private val NON_HOLDING_BACKGROUND_KINDS = setOf("command", "monitor")
+private val HYDRATE_METADATA_KEYS = setOf(
+    "id", "threadId", "runId", "nodeId", "providerThreadId", "providerTurnId", "nativeItemRef",
+    "parentItemId", "ordinal", "status", "title", "startedAt", "completedAt", "updatedAt", "sourceThreadId", "sourceItemId",
+)
+private val HYDRATE_IDENTITY_KEYS = listOf(
+    "type", "sourceThreadId", "sourceItemId", "runId", "nodeId", "providerTurnId", "status",
+    "startedAt", "completedAt", "updatedAt", "input", "fileName", "outputRevision", "revision", "viewedImagePath", "toolName",
+)
+private val FILE_DETAIL_KEYS = listOf("diffStr", "oldStr", "newStr")
+private val MESSAGE_ITEM_TYPES = setOf("user_message", "assistant_message")
+private val TOOL_IMAGE_REVISION_FIELDS = listOf(
+    "status", "startedAt", "completedAt", "updatedAt", "input", "viewedImagePath", "output", "outputRevision", "revision",
+)
+private val TOOL_PRIMARY_KEYS = listOf("input", "text", "markdown", "fileName", "pattern", "patterns", "message", "reason")
+private val NOTIFICATION_PRIMARY_KEYS = TOOL_PRIMARY_KEYS + "detail"
+
 internal fun providerInstances(config: JsonObject): List<ProviderInstance> = providerInstances(config.objects("providers"))
 
 internal fun providerInstances(providers: List<JsonObject>): List<ProviderInstance> = providers.map { provider ->
@@ -40,7 +59,7 @@ internal fun providerInstances(providers: List<JsonObject>): List<ProviderInstan
     val latestCompatStatus = compatibilityAdvisory?.optionalText("latestVersionStatus")
     val latestIsIncompatible = latestCompatStatus == "broken" || latestCompatStatus == "unsupported"
     val recommendedVersion = compatibilityAdvisory?.optionalText("recommendedVersion")
-    val compatNeedsAction = compatStatus in setOf("graceful", "unsupported", "broken")
+    val compatNeedsAction = compatStatus in COMPAT_ACTION_STATUSES
 
     // Align with T3 Code's EnvironmentSections.canUpdateProvider & providerMaintenanceRunner:
     // regular latest updates require installed && available && behind_latest && canUpdate (no targetVersion);
@@ -117,55 +136,71 @@ internal fun conversationRuns(projection: JsonObject): List<ConversationRun> {
     val threadId = projection.obj("thread").optionalText("id")
     val runs = projection.objects("runs")
     val presentedLatestId = usageLimitRunPresentedAsLatest(runs, turnItems, providerSessionError(projection))?.string("id")
+
+    // Pre-index turns by runAttemptId (matching maxByOrNull tie-breaking: first max ordinal wins).
+    val latestTurnByAttempt = HashMap<String, Pair<Int, String?>>(turns.size * 2)
+    for (turn in turns) {
+        val attemptId = turn.string("runAttemptId")
+        val ord = turn.ordinal() ?: 0
+        val existing = latestTurnByAttempt[attemptId]
+        if (existing == null || ord > existing.first) {
+            latestTurnByAttempt[attemptId] = ord to turn.optionalText("status")
+        }
+    }
+    // Pre-index sessions by providerInstanceId (matching lastOrNull: last wins).
+    val lastSessionByInstanceId = HashMap<String, JsonObject>(sessions.size * 2)
+    for (session in sessions) {
+        val instanceId = session.optionalText("providerInstanceId") ?: continue
+        lastSessionByInstanceId[instanceId] = session
+    }
+    // Pre-index runs that already emitted a non-user provider turn item.
+    val runsWithNonUserTurnItem = HashSet<String>(runs.size * 2)
+    for (item in turnItems) {
+        val runId = item.optionalText("runId") ?: continue
+        if (item.optionalText("providerTurnId") != null && item.string("type") != "user_message") {
+            runsWithNonUserTurnItem.add(runId)
+        }
+    }
+
     return runs.map { run ->
-        conversationRun(run, turns, sessions, turnItems, threadId)
+        conversationRun(run, latestTurnByAttempt, lastSessionByInstanceId, runsWithNonUserTurnItem, threadId)
             .copy(presentedAsLatest = run.string("id") == presentedLatestId)
     }
 }
 
-/** T3 `latestProviderTurnForAttempt`: the active attempt's latest provider turn status. */
-private fun latestRunTurnStatus(run: JsonObject, turns: List<JsonObject>): String? {
-    if (run.string("status") !in ACTIVITY_RUN_STATUSES) return null
-    val attemptId = run.optionalText("activeAttemptId") ?: return null
-    return turns.filter { it.string("runAttemptId") == attemptId }.maxByOrNull { it.ordinal() ?: 0 }?.optionalText("status")
-}
-
 private fun conversationRun(
     run: JsonObject,
-    turns: List<JsonObject>,
-    sessions: List<JsonObject>,
-    turnItems: List<JsonObject>,
+    latestTurnByAttempt: Map<String, Pair<Int, String?>>,
+    lastSessionByInstanceId: Map<String, JsonObject>,
+    runsWithNonUserTurnItem: Set<String>,
     threadId: String?,
 ): ConversationRun {
     val runId = run.string("id")
     val runStatus = run.string("status")
     val providerInstanceId = run.optionalText("providerInstanceId")
-    val turnStatus = latestRunTurnStatus(run, turns)
+    val turnStatus = if (runStatus in ACTIVITY_RUN_STATUSES) {
+        run.optionalText("activeAttemptId")?.let { latestTurnByAttempt[it]?.second }
+    } else null
     val turnEnded = turnStatus != null && turnStatus != "pending" && turnStatus != "running"
-    val session = providerInstanceId?.let { instanceId ->
-        sessions.lastOrNull { it.optionalText("providerInstanceId") == instanceId }
-    }
+    val session = providerInstanceId?.let { lastSessionByInstanceId[it] }
     val startupPhase = session?.let { candidate ->
         val phaseThreadId = candidate.optionalText("startupPhaseThreadId")
         if (phaseThreadId == null || phaseThreadId == threadId) candidate.optionalText("startupPhase") else null
     }
     val isProviderStarting = when {
         turnStatus == null -> runStatus in PROVIDER_STARTING_RUN_STATUSES
-        turnStatus == "pending" || turnStatus == "running" -> startupPhase != null && turnItems.none { item ->
-            item.optionalText("runId") == runId &&
-                item.optionalText("providerTurnId") != null &&
-                item.string("type") != "user_message"
-        }
+        turnStatus == "pending" || turnStatus == "running" -> startupPhase != null && runId !in runsWithNonUserTurnItem
         else -> false
     }
+    val modelSelection = run.obj("modelSelection")
     return ConversationRun(
         id = runId, status = runStatus, ordinal = run.ordinal(),
         requestedAt = run.optionalText("requestedAt"), startedAt = run.optionalText("startedAt"),
         completedAt = run.optionalText("completedAt"), workStartedAt = run.optionalText("workStartedAt"),
         activeAttemptId = run.optionalText("activeAttemptId"), userMessageId = run.optionalText("userMessageId"),
         providerInstanceId = providerInstanceId,
-        modelInstanceId = run.obj("modelSelection").optionalText("instanceId") ?: run.obj("modelSelection").optionalText("provider"),
-        model = run.obj("modelSelection").optionalText("model"),
+        modelInstanceId = modelSelection.optionalText("instanceId") ?: modelSelection.optionalText("provider"),
+        model = modelSelection.optionalText("model"),
         turnEnded = turnEnded,
         queueHeld = (run["queueHeld"] as? JsonPrimitive)?.booleanOrNull == true,
         providerStarting = isProviderStarting,
@@ -250,7 +285,7 @@ internal fun threadSummary(value: JsonObject, archived: Boolean = false): Thread
         latestRunCompletedAt = if ("latestRunCompletedAt" in value) value.optionalText("latestRunCompletedAt")
             else value.optionalText("updatedAt")?.takeIf {
                 value.optionalText("latestRunId") != null &&
-                    value.string("status") in setOf("idle", "completed", "interrupted", "failed", "cancelled", "rolled_back")
+                    value.string("status") in TERMINAL_THREAD_STATUSES
             },
         lastVisitedAt = value.optionalText("lastVisitedAt") ?: value.optionalText("visitedAt"),
         latestRunStartedAt = value.optionalText("latestRunStartedAt"),
@@ -427,7 +462,7 @@ private fun pendingMonitorHoldsWake(task: JsonObject): Boolean {
 /** T3's contract decodes absent and unknown kinds as background_task before checking completion. */
 private fun pendingBackgroundWorkHoldsCompletion(tasks: List<JsonObject>): Boolean = tasks.any { task ->
     (task["awaited"] as? JsonPrimitive)?.booleanOrNull == true ||
-        task.optionalText("kind") !in setOf("command", "monitor")
+        task.optionalText("kind") !in NON_HOLDING_BACKGROUND_KINDS
 }
 
 /** Projected position spans inherited and local items; native ordinals do not. */
@@ -469,31 +504,30 @@ private val truncatedCommandSummary = Regex("""^Command "(.+)…" (?:finished|fa
 internal fun activityDetailsOmitted(item: JsonObject): Boolean =
     (item["outputOmitted"] as? JsonPrimitive)?.booleanOrNull == true || fileDetailsOmitted(item) || notificationDetailTruncated(item)
 
+private fun hydrateActivityItem(item: JsonObject, fullItem: JsonObject): JsonObject {
+    // Detail reads expand summarized input; retain its wire identity, including absent vs null.
+    val compactInput = item["_trefoilCompactInput"] as? JsonObject ?: JsonObject(item.filterKeys { it == "input" })
+    // The full read is untruncated; drop the snapshot's flag unless the reply repeats it.
+    return JsonObject(item.filterKeys { it != "detailTruncated" } + fullItem.filterKeys { it !in HYDRATE_METADATA_KEYS } + mapOf(
+        "outputOmitted" to JsonPrimitive(false), "_trefoilDetailsLoaded" to JsonPrimitive(true),
+        "_trefoilCompactInput" to compactInput,
+    ))
+}
+
 /** Replace only the fetched body; position, execution identity and current lifecycle remain authoritative. */
 internal fun hydrateActivityProjection(projection: JsonObject, itemId: String, fullItem: JsonObject): JsonObject {
-    val metadata = setOf("id", "threadId", "runId", "nodeId", "providerThreadId", "providerTurnId", "nativeItemRef",
-        "parentItemId", "ordinal", "status", "title", "startedAt", "completedAt", "updatedAt", "sourceThreadId", "sourceItemId")
-    fun hydrate(item: JsonObject): JsonObject {
-        // Detail reads expand summarized input; retain its wire identity, including absent vs null.
-        val compactInput = item["_trefoilCompactInput"] as? JsonObject ?: JsonObject(item.filterKeys { it == "input" })
-        // The full read is untruncated; drop the snapshot's flag unless the reply repeats it.
-        return JsonObject(item.filterKeys { it != "detailTruncated" } + fullItem.filterKeys { it !in metadata } + mapOf(
-            "outputOmitted" to JsonPrimitive(false), "_trefoilDetailsLoaded" to JsonPrimitive(true),
-            "_trefoilCompactInput" to compactInput,
-        ))
-    }
     return JsonObject(projection + buildMap {
         (projection["visibleTurnItems"] as? JsonArray)?.let { rows ->
             put("visibleTurnItems", JsonArray(rows.map { element ->
                 val row = element as? JsonObject ?: return@map element
                 val item = row["item"] as? JsonObject ?: return@map row
-                if (item.string("id") == itemId) JsonObject(row + ("item" to hydrate(item))) else row
+                if (item.string("id") == itemId) JsonObject(row + ("item" to hydrateActivityItem(item, fullItem))) else row
             }))
         }
         (projection["turnItems"] as? JsonArray)?.let { items ->
             put("turnItems", JsonArray(items.map { element ->
                 val item = element as? JsonObject ?: return@map element
-                if (item.string("id") == itemId) hydrate(item) else item
+                if (item.string("id") == itemId) hydrateActivityItem(item, fullItem) else item
             }))
         }
     })
@@ -502,55 +536,152 @@ internal fun hydrateActivityProjection(projection: JsonObject, itemId: String, f
 /** File bodies are stripped without a wire omission flag; a local marker remembers explicit reads. */
 internal fun fileDetailsOmitted(item: JsonObject): Boolean = item.string("type") == "file_change" &&
     (item["_trefoilDetailsLoaded"] as? JsonPrimitive)?.booleanOrNull != true &&
-    listOf("diffStr", "oldStr", "newStr").none { item[it] is JsonPrimitive && item[it] != JsonNull } &&
-    item.objects("changes").none { change -> listOf("diffStr", "oldStr", "newStr").any { change[it] is JsonPrimitive && change[it] != JsonNull } }
+    FILE_DETAIL_KEYS.none { item[it] is JsonPrimitive && item[it] != JsonNull } &&
+    item.objects("changes").none { change -> FILE_DETAIL_KEYS.any { change[it] is JsonPrimitive && change[it] != JsonNull } }
 
 /** Keep fetched bodies while the server repeats the same stripped revision, never after an update. */
 internal fun retainHydratedActivities(incoming: JsonObject, previous: JsonObject): JsonObject {
-    var next = incoming
     // Most refreshes have no fetched bodies to keep: a raw scan skips rebuilding either projection's rows then.
     val rawRows = (previous["visibleTurnItems"] as? JsonArray)?.mapNotNull { (it as? JsonObject)?.get("item") as? JsonObject } ?: previous.objects("turnItems")
     if (rawRows.none { it.detailsLoaded() }) return incoming
     val loaded = presentationItems(previous).filter { it.detailsLoaded() }
+    if (loaded.isEmpty()) return incoming
     val incomingItems = presentationItems(incoming).associateBy { it.string("id") }
-    val identity = listOf("type", "sourceThreadId", "sourceItemId", "runId", "nodeId", "providerTurnId", "status", "startedAt", "completedAt", "updatedAt", "input", "fileName", "outputRevision", "revision", "viewedImagePath", "toolName")
-    loaded.forEach { old ->
-        val current = incomingItems[old.string("id")]
+    val hydratedById = HashMap<String, JsonObject>(loaded.size * 2)
+    for (old in loaded) {
+        val id = old.string("id")
+        val current = incomingItems[id] ?: continue
         val compactInput = old["_trefoilCompactInput"] as? JsonObject ?: old
-        if (current != null && identity.all { (if (it == "input") compactInput else old)[it] == current[it] } &&
+        if (HYDRATE_IDENTITY_KEYS.all { (if (it == "input") compactInput else old)[it] == current[it] } &&
             activityDetailsOmitted(current)) {
-            next = hydrateActivityProjection(next, current.string("id"), old)
+            hydratedById[id] = old
         }
     }
-    return next
+    if (hydratedById.isEmpty()) return incoming
+    val updates = buildMap<String, JsonElement> {
+        (incoming["visibleTurnItems"] as? JsonArray)?.let { rows ->
+            var changed = false
+            val mapped = rows.map { element ->
+                val row = element as? JsonObject ?: return@map element
+                val item = row["item"] as? JsonObject ?: return@map row
+                val fullItem = hydratedById[item.string("id")] ?: return@map row
+                changed = true
+                JsonObject(row + ("item" to hydrateActivityItem(item, fullItem)))
+            }
+            if (changed) put("visibleTurnItems", JsonArray(mapped))
+        }
+        (incoming["turnItems"] as? JsonArray)?.let { items ->
+            var changed = false
+            val mapped = items.map { element ->
+                val item = element as? JsonObject ?: return@map element
+                val fullItem = hydratedById[item.string("id")] ?: return@map item
+                changed = true
+                hydrateActivityItem(item, fullItem)
+            }
+            if (changed) put("turnItems", JsonArray(mapped))
+        }
+    }
+    return if (updates.isEmpty()) incoming else JsonObject(incoming + updates)
 }
 
-/** Match mobile's node ancestry resolution; native provider turns also carry an explicit attempt link. */
-private fun attemptResolver(projection: JsonObject): (JsonObject) -> String? {
-    val attempts = projection.objects("attempts")
-    val byRootNode = attempts.filter { it.optionalText("rootNodeId") != null }.associateBy { it.string("rootNodeId") }
-    val byId = attempts.associateBy { it.string("id") }
-    val nodes = projection.objects("nodes").associateBy { it.string("id") }
-    val turns = projection.objects("providerTurns").associateBy { it.string("id") }
-    return resolve@{ item ->
-        val runId = item.optionalText("runId") ?: return@resolve null
-        var nodeId = item.optionalText("nodeId")
-        val visited = mutableSetOf<String>()
-        while (nodeId != null && visited.add(nodeId)) {
-            byRootNode[nodeId]?.takeIf { it.string("runId") == runId }?.let { return@resolve it.optionalText("id") }
-            val node = nodes[nodeId] ?: break
-            byRootNode[node.string("rootNodeId")]?.takeIf { it.string("runId") == runId }
-                ?.let { return@resolve it.optionalText("id") }
-            nodeId = node.optionalText("parentNodeId")
+private data class NodeAncestry(val rootNodeId: String, val parentNodeId: String?)
+
+/**
+ * Indexed attempt ancestry lookup for one projection. Holds only extracted string ids (no [JsonObject] references)
+ * so [attemptResolver] can safely reuse one instance across [conversationMessages] and [toolActivities].
+ */
+internal class AttemptResolver(projection: JsonObject) {
+    private val byRootNode: Map<String, Pair<String, String>>
+    private val runIdByAttemptId: Map<String, String>
+    private val nodesById: Map<String, NodeAncestry>
+    private val attemptByTurnId: Map<String, String>
+
+    init {
+        val attempts = projection.objects("attempts")
+        val rootMap = HashMap<String, Pair<String, String>>(attempts.size * 2)
+        val idMap = HashMap<String, String>(attempts.size * 2)
+        for (attempt in attempts) {
+            val id = attempt.string("id")
+            val runId = attempt.string("runId")
+            idMap[id] = runId
+            val rootNodeId = attempt.optionalText("rootNodeId")
+            if (rootNodeId != null) {
+                val optionalId = attempt.optionalText("id")
+                if (optionalId != null) rootMap[rootNodeId] = runId to optionalId
+                else rootMap.remove(rootNodeId)
+            }
         }
-        val attemptId = turns[item.string("providerTurnId")]?.optionalText("runAttemptId")
-        attemptId?.takeIf { byId[it]?.string("runId") == runId }
+        byRootNode = rootMap
+        runIdByAttemptId = idMap
+
+        val nodes = projection.objects("nodes")
+        val nodeMap = HashMap<String, NodeAncestry>(nodes.size * 2)
+        for (node in nodes) {
+            nodeMap[node.string("id")] = NodeAncestry(
+                rootNodeId = node.string("rootNodeId"),
+                parentNodeId = node.optionalText("parentNodeId"),
+            )
+        }
+        nodesById = nodeMap
+
+        val turns = projection.objects("providerTurns")
+        val turnMap = HashMap<String, String>(turns.size * 2)
+        for (turn in turns) {
+            val id = turn.string("id")
+            val runAttemptId = turn.optionalText("runAttemptId")
+            if (runAttemptId != null) turnMap[id] = runAttemptId else turnMap.remove(id)
+        }
+        attemptByTurnId = turnMap
     }
+
+    fun resolve(item: JsonObject): String? {
+        val runId = item.optionalText("runId") ?: return null
+        var nodeId = item.optionalText("nodeId")
+        var firstVisited: String? = null
+        var visited: HashSet<String>? = null
+        while (nodeId != null) {
+            if (firstVisited == null) {
+                firstVisited = nodeId
+            } else if (visited == null) {
+                if (nodeId == firstVisited) break
+                visited = HashSet<String>(4).apply { add(firstVisited); add(nodeId) }
+            } else if (!visited.add(nodeId)) {
+                break
+            }
+            byRootNode[nodeId]?.takeIf { it.first == runId }?.let { return it.second }
+            val node = nodesById[nodeId] ?: break
+            byRootNode[node.rootNodeId]?.takeIf { it.first == runId }?.let { return it.second }
+            nodeId = node.parentNodeId
+        }
+        val attemptId = attemptByTurnId[item.string("providerTurnId")] ?: return null
+        return attemptId.takeIf { runIdByAttemptId[it] == runId }
+    }
+}
+
+private class CachedAttemptResolver(
+    val projectionRef: java.lang.ref.WeakReference<JsonObject>,
+    val resolver: AttemptResolver,
+)
+
+private val lastAttemptResolver = ThreadLocal<CachedAttemptResolver>()
+
+/** Match mobile's node ancestry resolution; shares one indexed [AttemptResolver] per projection instance on the current thread. */
+internal fun attemptResolver(projection: JsonObject): AttemptResolver {
+    val cached = lastAttemptResolver.get()
+    if (cached != null && cached.projectionRef.get() === projection) {
+        return cached.resolver
+    }
+    val resolver = AttemptResolver(projection)
+    lastAttemptResolver.set(CachedAttemptResolver(java.lang.ref.WeakReference(projection), resolver))
+    return resolver
 }
 
 /** [items] is [presentationItems] of [projection], passed in when the caller already built it. */
-internal fun conversationMessages(projection: JsonObject, items: List<JsonObject> = presentationItems(projection)): List<ConversationMessage> {
-    val resolveAttempt = attemptResolver(projection)
+internal fun conversationMessages(
+    projection: JsonObject,
+    items: List<JsonObject> = presentationItems(projection),
+    resolver: AttemptResolver = attemptResolver(projection),
+): List<ConversationMessage> {
     val messageItems = items.filter { it.optionalText("messageId") != null }.associateBy { it.string("messageId") }
     val runs = projection.objects("runs")
     val runsById = runs.associateBy { it.string("id") }
@@ -558,7 +689,7 @@ internal fun conversationMessages(projection: JsonObject, items: List<JsonObject
     val messages = projection.objects("messages")
     val orderedMessages = if (projection["visibleTurnItems"] is JsonArray) {
         val byId = messages.associateBy { it.string("id") }
-        items.filter { it.string("type") in setOf("user_message", "assistant_message") }.map { item ->
+        items.filter { it.string("type") in MESSAGE_ITEM_TYPES }.map { item ->
             byId[item.string("messageId")] ?: buildJsonObject {
                 put("id", item.string("messageId").ifBlank { item.string("id") })
                 put("role", if (item.string("type") == "user_message") "user" else "assistant")
@@ -601,7 +732,7 @@ internal fun conversationMessages(projection: JsonObject, items: List<JsonObject
             createdAt = message.optionalText("createdAt"), updatedAt = message.optionalText("updatedAt"),
             runId = runId, ordinal = item?.ordinal(),
             nodeId = item?.optionalText("nodeId"), providerTurnId = item?.optionalText("providerTurnId"),
-            runAttemptId = item?.let(resolveAttempt),
+            runAttemptId = item?.let(resolver::resolve),
             inputIntent = message.optionalText("inputIntent") ?: item?.optionalText("inputIntent"),
             status = item?.optionalText("status") ?: message.optionalText("status"),
             linkedSender = message["linkedSender"] is JsonObject || item?.get("linkedSender") is JsonObject,
@@ -620,20 +751,54 @@ internal fun conversationMessages(projection: JsonObject, items: List<JsonObject
     }
 }
 
-/** Dynamic tools permit arbitrary JSON values instead of strings. */
-private fun JsonObject.detailText(key: String): String? = when (val value = get(key)?.let(::withoutImageData)) {
+/** Reads an already image-stripped JSON field as display text without re-walking [withoutImageData]. */
+private fun JsonObject.normalizedDetailText(key: String): String? = when (val value = get(key)) {
     null, JsonNull -> null
     is JsonPrimitive -> value.contentOrNull?.takeIf { it.isNotBlank() }
     else -> value.toString()
 }
 
+/** Strips inline image payloads from each field of [item], returning [item] unchanged with zero allocation when none exist. */
+private fun withoutImageDataFields(item: JsonObject): JsonObject {
+    var changed = false
+    var result: LinkedHashMap<String, JsonElement>? = null
+    for ((k, v) in item) {
+        val stripped = withoutImageData(v)
+        if (!changed && stripped !== v) {
+            changed = true
+            result = LinkedHashMap<String, JsonElement>(item.size * 2)
+            for ((pk, pv) in item) {
+                if (pk == k) break
+                result[pk] = pv
+            }
+        }
+        if (changed) result!![k] = stripped
+    }
+    return if (changed) JsonObject(result!!) else item
+}
+
 /** Image bytes are fetched only through assets, including when a provider sends full raw output. */
 private fun withoutImageData(value: JsonElement): JsonElement = when (value) {
-    is JsonArray -> JsonArray(value.map(::withoutImageData))
+    is JsonArray -> {
+        var changed = false
+        var result: ArrayList<JsonElement>? = null
+        for (i in value.indices) {
+            val elem = value[i]
+            val stripped = withoutImageData(elem)
+            if (!changed && stripped !== elem) {
+                changed = true
+                result = ArrayList<JsonElement>(value.size).apply {
+                    for (j in 0 until i) add(value[j])
+                }
+            }
+            if (changed) result!!.add(stripped)
+        }
+        if (changed) JsonArray(result!!) else value
+    }
     is JsonObject -> if (value.string("type") == "image") buildJsonObject {
         put("type", "image")
         imageBlockMime(value)?.let { put("mimeType", it) }
-    } else JsonObject(value.mapValues { withoutImageData(it.value) })
+    } else withoutImageDataFields(value)
     else -> value
 }
 
@@ -663,14 +828,19 @@ private fun toolImageMimes(value: JsonElement?): List<String> {
 
 /** Timestamps are the normal wire revision; hashing the body also handles unversioned updates. */
 private fun toolImageRevision(item: JsonObject): String {
-    val fields = listOf("status", "startedAt", "completedAt", "updatedAt", "input", "viewedImagePath", "output", "outputRevision", "revision")
-    val body = JsonObject(fields.mapNotNull { key -> item[key]?.let { key to it } }.toMap()).toString()
+    val body = JsonObject(TOOL_IMAGE_REVISION_FIELDS.mapNotNull { key -> item[key]?.let { key to it } }.toMap()).toString()
     return java.security.MessageDigest.getInstance("SHA-256").digest(body.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
 }
 
 /** [items] is [presentationItems] of [projection], passed in when the caller already built it. */
-internal fun toolActivities(projection: JsonObject, items: List<JsonObject> = presentationItems(projection)): List<ToolActivity> {
-    val resolveAttempt = attemptResolver(projection)
+internal fun toolActivities(
+    projection: JsonObject,
+    items: List<JsonObject> = presentationItems(projection),
+    resolver: AttemptResolver = attemptResolver(projection),
+): List<ToolActivity> {
+    val threadObj = projection.obj("thread")
+    val threadIdOpt = threadObj.optionalText("id")
+    val threadIdStr = threadObj.string("id")
     return items
     .filter { item ->
         val type = item.string("type")
@@ -682,18 +852,20 @@ internal fun toolActivities(projection: JsonObject, items: List<JsonObject> = pr
     }
     .map { item ->
         val kind = item.string("type")
+        // Normalize image payloads at most once per item (zero-copy fast path when no image block is present).
+        // Raw [item] stays intact for htmlRender, toolImageMimes, toolImageRevision and fileDetailsOmitted.
+        val normalized = withoutImageDataFields(item)
         // A rendered page is shown by its own card; its input (the HTML) and output envelope never become text.
         val htmlRender = htmlRenderFromToolItem(kind, item.string("status"), item.optionalText("toolName"), item["output"])
         // T3 notifications carry their body as `detail` (the label is `summary`).
-        val primary = if (htmlRender != null) "" else (listOf("input", "text", "markdown", "fileName", "pattern", "patterns", "message", "reason") +
-            if (kind == "notification") listOf("detail") else emptyList())
-            .firstNotNullOfOrNull { item.detailText(it) }.orEmpty()
+        val primaryKeys = if (kind == "notification") NOTIFICATION_PRIMARY_KEYS else TOOL_PRIMARY_KEYS
+        val primary = if (htmlRender != null) "" else primaryKeys.firstNotNullOfOrNull { normalized.normalizedDetailText(it) }.orEmpty()
         val output = when {
             htmlRender != null -> null
-            kind == "subagent" -> item.detailText("output") ?: item.detailText("result") ?: item.detailText("progress")
-            else -> item.detailText("output")
+            kind == "subagent" -> normalized.normalizedDetailText("output") ?: normalized.normalizedDetailText("result") ?: normalized.normalizedDetailText("progress")
+            else -> normalized.normalizedDetailText("output")
         }
-        val sourceThreadId = item.optionalText("sourceThreadId") ?: projection.obj("thread").optionalText("id")
+        val sourceThreadId = item.optionalText("sourceThreadId") ?: threadIdOpt
         val sourceItemId = item.optionalText("sourceItemId") ?: item.optionalText("id")
         val imageMimes = if (kind == "dynamic_tool") toolImageMimes(item["output"]) else emptyList()
         val viewedPath = if (kind == "dynamic_tool") (item["viewedImagePath"] as? JsonPrimitive)?.contentOrNull?.let(::normalizeViewedImagePath) else null
@@ -705,10 +877,14 @@ internal fun toolActivities(projection: JsonObject, items: List<JsonObject> = pr
                 toolOutputItemId = sourceItemId, toolOutputIndex = index, revision = imageRevision, sourceThreadId = sourceThreadId,
             )) }
         }
-        val failure = (item["failure"] as? JsonObject)?.optionalText("message") ?: item.detailText("failure")
-        val diff = item.detailText("diffStr") ?: listOfNotNull(item.detailText("oldStr"), item.detailText("newStr"))
+        val failure = (normalized["failure"] as? JsonObject)?.optionalText("message") ?: normalized.normalizedDetailText("failure")
+        val diffStrDirect = normalized.normalizedDetailText("diffStr")
+        val oldStrText = normalized.normalizedDetailText("oldStr")
+        val newStrText = normalized.normalizedDetailText("newStr")
+        val resultsText = normalized.normalizedDetailText("results")
+        val diff = diffStrDirect ?: listOfNotNull(oldStrText, newStrText)
             .joinToString("\n\n").takeIf { it.isNotBlank() }
-        val compactionInfo = if (kind == "compaction") parseCompactionInfo(item) else null
+        val compactionInfo = if (kind == "compaction") parseCompactionInfo(normalized) else null
         ToolActivity(
             id = item.string("id"), title = item.optionalText("title") ?: item.optionalText("toolName")
                 ?: (if (kind == "notification") item.optionalText("summary") else null)
@@ -716,24 +892,24 @@ internal fun toolActivities(projection: JsonObject, items: List<JsonObject> = pr
                 ?: (if (kind == "link_request") item.optionalText("label") ?: item.optionalText("url") else null)
                 ?: (if (kind == "feedback_request") (item["preview"] as? JsonObject)?.optionalText("subject") else null)
                 ?: kind.replace('_', ' '),
-            detail = listOfNotNull(primary.takeIf { it.isNotBlank() }, output, diff, item.detailText("changes"),
-                item.detailText("results"), failure).distinct().joinToString("\n\n"),
+            detail = listOfNotNull(primary.takeIf { it.isNotBlank() }, output, diff, normalized.normalizedDetailText("changes"),
+                resultsText, failure).distinct().joinToString("\n\n"),
             kind = kind, status = compactionInfo?.status ?: item.string("status"), startedAt = item.optionalText("startedAt"),
             completedAt = item.optionalText("completedAt"), runId = item.optionalText("runId"), ordinal = item.ordinal(),
-            runAttemptId = resolveAttempt(item), nodeId = item.optionalText("nodeId"), providerTurnId = item.optionalText("providerTurnId"),
+            runAttemptId = resolver.resolve(item), nodeId = item.optionalText("nodeId"), providerTurnId = item.optionalText("providerTurnId"),
             parentItemId = item.optionalText("parentItemId"),
             input = when {
                 htmlRender != null -> null
-                kind == "subagent" -> item.detailText("input") ?: item.detailText("prompt")
-                else -> item.detailText("input") ?: item.detailText("pattern") ?: item.detailText("patterns")
+                kind == "subagent" -> normalized.normalizedDetailText("input") ?: normalized.normalizedDetailText("prompt")
+                else -> normalized.normalizedDetailText("input") ?: normalized.normalizedDetailText("pattern") ?: normalized.normalizedDetailText("patterns")
             },
             output = output, exitCode = (item["exitCode"] as? JsonPrimitive)?.intOrNull,
             outputIndicatesFailure = (item["outputIndicatesFailure"] as? JsonPrimitive)?.booleanOrNull,
             outputOmitted = (item["outputOmitted"] as? JsonPrimitive)?.booleanOrNull == true,
             detailsOmitted = fileDetailsOmitted(item),
-            fileName = item.optionalText("fileName"), diffStr = item.detailText("diffStr") ?: item.objects("changes").mapNotNull { it.detailText("diffStr") }.takeIf { it.isNotEmpty() }?.joinToString("\n\n"),
-            oldStr = item.detailText("oldStr"), newStr = item.detailText("newStr"),
-            searchResults = item.detailText("results"), failure = failure,
+            fileName = item.optionalText("fileName"), diffStr = diffStrDirect ?: normalized.objects("changes").mapNotNull { it.normalizedDetailText("diffStr") }.takeIf { it.isNotEmpty() }?.joinToString("\n\n"),
+            oldStr = oldStrText, newStr = newStrText,
+            searchResults = resultsText, failure = failure,
             sourceThreadId = item.optionalText("sourceThreadId"), sourceItemId = item.optionalText("sourceItemId"),
             images = images, htmlRender = htmlRender,
             subagentId = if (kind == "subagent") item.optionalText("subagentId") else null,
@@ -742,11 +918,11 @@ internal fun toolActivities(projection: JsonObject, items: List<JsonObject> = pr
             updatedAt = item.optionalText("updatedAt"),
             noticeLevel = if (kind == "system_notice") item.optionalText("level") else null,
             detailTruncated = notificationDetailTruncated(item),
-            mcpSignIn = mcpSignInTarget(kind, item, projection.obj("thread").optionalText("id")),
-            handoffRequest = if (kind == "handoff_request") handoffRequest(item, projection.obj("thread").string("id"), item.optionalText("_trefoilVisibility")) else null,
-            secretRequest = if (kind == "secret_request") secretRequest(item, projection.obj("thread").string("id"), item.optionalText("_trefoilVisibility")) else null,
-            linkRequest = if (kind == "link_request") linkRequest(item, projection.obj("thread").string("id"), item.optionalText("_trefoilVisibility")) else null,
-            feedbackRequest = if (kind == "feedback_request") feedbackRequest(item, projection.obj("thread").string("id"), item.optionalText("_trefoilVisibility")) else null,
+            mcpSignIn = mcpSignInTarget(kind, item, threadIdOpt),
+            handoffRequest = if (kind == "handoff_request") handoffRequest(item, threadIdStr, item.optionalText("_trefoilVisibility")) else null,
+            secretRequest = if (kind == "secret_request") secretRequest(item, threadIdStr, item.optionalText("_trefoilVisibility")) else null,
+            linkRequest = if (kind == "link_request") linkRequest(item, threadIdStr, item.optionalText("_trefoilVisibility")) else null,
+            feedbackRequest = if (kind == "feedback_request") feedbackRequest(item, threadIdStr, item.optionalText("_trefoilVisibility")) else null,
             answeredUserInput = if (kind == "user_input_request") answeredUserInput(item) else null,
             todoList = if (kind == "todo_list") parseTodoListItem(item) else null,
             structuredFailure = if (kind == "error") parseStructuredFailure(item) else null,
@@ -805,10 +981,10 @@ private fun parseCompactionInfo(item: JsonObject): CompactionInfo {
     val summary = item.optionalText("summary")
         ?: item.optionalText("detail")
         ?: (item["error"] as? JsonObject)?.optionalText("message")
-        ?: item.detailText("error")
+        ?: item.normalizedDetailText("error")
         ?: item.optionalText("message")
         ?: (item["failure"] as? JsonObject)?.optionalText("message")
-        ?: item.detailText("failure")
+        ?: item.normalizedDetailText("failure")
     return CompactionInfo(
         driver = item.optionalText("driver"),
         summary = summary,

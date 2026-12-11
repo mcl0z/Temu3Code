@@ -175,8 +175,47 @@ private class DiffPalette(c: TrefoilColors) {
     val hunkBg = c.blue.copy(alpha = if (c.isDark) .12f else .10f)
 }
 
+private fun isWideDiffChar(ch: Char): Boolean {
+    val code = ch.code
+    return code >= 0x1100 && (
+        code in 0x1100..0x115F ||
+            code in 0x2E80..0xA4CF ||
+            code in 0xAC00..0xD7A3 ||
+            code in 0xF900..0xFAFF ||
+            code in 0xFE10..0xFE19 ||
+            code in 0xFE30..0xFE6F ||
+            code in 0xFF00..0xFF60 ||
+            code in 0xFFE0..0xFFE6
+        )
+}
+
+/** Estimates maximum visual column width across lines, accounting for tab expansion and full-width CJK glyphs. */
+private fun maxDiffDisplayColumns(document: DiffDocument): Float {
+    var best = 0f
+    for (row in document.rows) {
+        if (row !is DiffRow.Line) continue
+        val text = row.text
+        var cols = 0f
+        var rendered = 0
+        for (i in text.indices) {
+            if (rendered >= DIFF_MAX_RENDER_CHARS) break
+            val ch = text[i]
+            if (ch == '\t') {
+                val add = minOf(DIFF_TAB_WIDTH, DIFF_MAX_RENDER_CHARS - rendered)
+                cols += add
+                rendered += add
+            } else {
+                cols += if (isWideDiffChar(ch)) 2f else 1f
+                rendered++
+            }
+        }
+        if (cols > best) best = cols
+    }
+    return best
+}
+
 @Immutable
-private class DiffDims(density: Density, metrics: DiffMetrics) {
+private class DiffDims(density: Density, metrics: DiffMetrics, maxDisplayColumns: Float) {
     val numberWidth: Dp
     val gutterWidth: Dp
     val markerWidth: Dp
@@ -192,9 +231,9 @@ private class DiffDims(density: Density, metrics: DiffMetrics) {
             gutterWidth = EdgePad + numberWidth + GutterGap + numberWidth + GutterGap + markerWidth + GutterGap
             gutterPx = gutterWidth.toPx()
             sideGutterPx = (EdgePad + numberWidth + GutterGap).toPx()
-            // The ellipsis of a clipped line and a few tab expansions are covered by the extra characters.
-            val chars = minOf(metrics.maxChars, DIFF_MAX_RENDER_CHARS) + 8
-            contentPx = chars * CodeSp.toPx() * MonoAdvance + EdgePad.toPx()
+            // Account for tab expansion, full-width CJK glyphs, and non-monospace code fonts.
+            val cols = minOf(maxOf(metrics.maxChars.toFloat(), maxDisplayColumns), DIFF_MAX_RENDER_CHARS.toFloat())
+            contentPx = (cols * 1.05f + 8f) * CodeSp.toPx() * MonoAdvance + EdgePad.toPx()
         }
     }
 }
@@ -211,8 +250,9 @@ fun DiffViewer(
     val c = Tf.colors
     val palette = remember(c) { DiffPalette(c) }
     val metrics = remember(document) { DiffMetrics.of(document) }
+    val maxDisplayColumns = remember(document) { maxDiffDisplayColumns(document) }
     val density = LocalDensity.current
-    val dims = remember(density.density, density.fontScale, metrics) { DiffDims(density, metrics) }
+    val dims = remember(density.density, density.fontScale, metrics, maxDisplayColumns) { DiffDims(density, metrics, maxDisplayColumns) }
     val visible by remember(document, collapseState) { derivedStateOf { buildVisibleDiffRows(document, collapseState::isCollapsed) } }
     val hScroll = remember(document) { DiffHorizontalScroll() }
     var viewportPx by remember { mutableIntStateOf(0) }
@@ -288,7 +328,7 @@ fun DiffViewer(
                 LazyColumn(
                     state = state,
                     modifier = Modifier.weight(1f).fillMaxWidth().onSizeChanged { viewportPx = it.width }
-                        .then(if (wrap) Modifier else Modifier.scrollable(hScroll.scrollable, Orientation.Horizontal)),
+                        .then(if (wrap) Modifier else Modifier.scrollable(hScroll.scrollable, Orientation.Horizontal, reverseDirection = true)),
                 ) {
                     if (diffBannerCount(document) > 0) {
                         item(key = "banner", contentType = "banner") { DiffBanner(document) }
@@ -410,9 +450,10 @@ private fun LazyListScope.diffUnifiedItems(
 private fun DiffBanner(document: DiffDocument) {
     val c = Tf.colors
     Column(Modifier.fillMaxWidth().background(c.amberSoft).padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (document.truncated) Text("This diff was cut off by the server. Changes after this point are not shown.", style = TrefoilType.meta, color = c.amber)
+        if (document.truncated) Text(tr("This diff was cut off by the server. Changes after this point are not shown.", "此差异已被服务端截断，后续变更未显示。"), style = TrefoilType.meta, color = c.amber)
         if (document.rowCapHit) {
-            Text("Only the first ${"%,d".format(Locale.US, DIFF_MAX_ROWS)} rows are shown. Later changes are not shown.", style = TrefoilType.meta, color = c.amber)
+            val formattedMax = "%,d".format(Locale.US, DIFF_MAX_ROWS)
+            Text(tr("Only the first $formattedMax rows are shown. Later changes are not shown.", "仅显示前 $formattedMax 行，后续变更未显示。"), style = TrefoilType.meta, color = c.amber)
         }
     }
 }
@@ -421,13 +462,15 @@ private fun DiffBanner(document: DiffDocument) {
 private fun DiffFileHeader(file: DiffFile, collapsed: Boolean, onToggle: () -> Unit) {
     val c = Tf.colors
     val collapsible = file.isCollapsible()
+    val toggleLabel = if (collapsed) tr("Expand file", "展开文件") else tr("Collapse file", "折叠文件")
+    val stateDesc = if (collapsed) tr("Collapsed", "已折叠") else tr("Expanded", "已展开")
     Column(Modifier.fillMaxWidth().background(c.s2)) {
         Row(
             Modifier.fillMaxWidth().heightIn(min = 48.dp)
                 .then(
                     if (collapsible) Modifier
-                        .clickable(onClickLabel = if (collapsed) "Expand file" else "Collapse file", role = Role.Button, onClick = onToggle)
-                        .semantics { stateDescription = if (collapsed) "Collapsed" else "Expanded" }
+                        .clickable(onClickLabel = toggleLabel, role = Role.Button, onClick = onToggle)
+                        .semantics { stateDescription = stateDesc }
                     else Modifier,
                 )
                 .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -463,11 +506,11 @@ private fun DiffFileHeader(file: DiffFile, collapsed: Boolean, onToggle: () -> U
 private fun ChangeBadge(change: DiffChange) {
     val c = Tf.colors
     val (label, fg, bg) = when (change) {
-        DiffChange.Added -> Triple("Added", c.green, c.green.copy(alpha = .16f))
-        DiffChange.Deleted -> Triple("Deleted", c.red, c.red.copy(alpha = .16f))
-        DiffChange.Modified -> Triple("Modified", c.blue, c.blueSoft)
-        DiffChange.Renamed -> Triple("Renamed", c.amber, c.amberSoft)
-        DiffChange.Binary -> Triple("Binary", c.muted, c.s3)
+        DiffChange.Added -> Triple(tr("Added", "新增"), c.green, c.green.copy(alpha = .16f))
+        DiffChange.Deleted -> Triple(tr("Deleted", "删除"), c.red, c.red.copy(alpha = .16f))
+        DiffChange.Modified -> Triple(tr("Modified", "修改"), c.blue, c.blueSoft)
+        DiffChange.Renamed -> Triple(tr("Renamed", "重命名"), c.amber, c.amberSoft)
+        DiffChange.Binary -> Triple(tr("Binary", "二进制"), c.muted, c.s3)
     }
     Text(
         label.uppercase(Locale.ROOT), style = TrefoilType.section.copy(fontSize = 10.sp, lineHeight = 14.sp), color = fg,
@@ -494,7 +537,7 @@ private fun DiffNoticeRow(row: DiffRow.Notice) {
 @Composable
 private fun DiffCollapsedRow(lineCount: Int, onShow: () -> Unit) {
     val c = Tf.colors
-    val label = if (lineCount > 0) "Show $lineCount ${if (lineCount == 1) "line" else "lines"}" else "Show changes"
+    val label = if (lineCount > 0) tr("Show $lineCount ${if (lineCount == 1) "line" else "lines"}", "显示 $lineCount 行") else tr("Show changes", "显示变更")
     Row(
         Modifier.fillMaxWidth().heightIn(min = 44.dp).background(c.s1).clickable(role = Role.Button, onClick = onShow).padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,

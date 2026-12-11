@@ -29,7 +29,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,6 +44,7 @@ import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.adaptive.LocalCompactHeight
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
+import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import com.tajchert.trefoil.ui.platform.platformOpenExternalUrl
 import com.tajchert.trefoil.ui.tr
 import java.net.URI
@@ -86,8 +86,8 @@ private fun isLoopbackName(host: String): Boolean {
 
 /**
  * Desktop replacement for the Android WebView tunnel browser.
- * Automatically opens [url] once in the default system browser via [platformOpenExternalUrl] and provides status,
- * one-click reopen, and back/stop controls.
+ * Shows the forwarded local URL with explicit controls to open in the system browser, go back,
+ * or stop the forward (when [onStop] is provided), without auto-launching duplicate browser tabs on revisit.
  */
 @Composable
 fun TunnelBrowserScreen(
@@ -99,6 +99,7 @@ fun TunnelBrowserScreen(
     singleToolbar: Boolean = false,
     browserActions: (@Composable RowScope.() -> Unit)? = null,
     panelToolbar: Boolean = false,
+    onStop: (() -> Unit)? = null,
 ) {
     val c = Tf.colors
     val compactHeight = LocalCompactHeight.current
@@ -106,16 +107,10 @@ fun TunnelBrowserScreen(
     val addressLabel = tr("Address", "地址")
     var opened by remember(url) { mutableStateOf<Boolean?>(null) }
 
-    val openBrowser: () -> Unit = {
-        val launched = platformOpenExternalUrl(url)
-        opened = launched
-        onOpenExternal()
-    }
+    PlatformBackHandler(enabled = true, onBack = onBack)
 
-    LaunchedEffect(url) {
-        if (opened == null) {
-            opened = platformOpenExternalUrl(url)
-        }
+    val openBrowser: () -> Unit = {
+        opened = platformOpenExternalUrl(url)
     }
 
     Column(modifier.fillMaxSize().background(c.bg)) {
@@ -195,8 +190,8 @@ fun TunnelBrowserScreen(
                             Text(resolvedTitle, style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             val statusText = when (opened) {
                                 true -> tr("Opened in your system browser", "已在系统默认浏览器中打开")
-                                false -> tr("Tunnel ready · Unable to auto-launch browser", "隧道已就绪 · 未能自动拉起浏览器")
-                                null -> tr("Tunnel ready", "隧道已就绪")
+                                false -> tr("Tunnel ready · Unable to launch browser", "隧道已就绪 · 未能拉起系统浏览器")
+                                null -> tr("Tunnel ready · Click below to open in browser", "隧道已就绪 · 点击下方按钮在浏览器中打开")
                             }
                             Text(
                                 text = statusText,
@@ -228,7 +223,16 @@ fun TunnelBrowserScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         OutlinedButton(onClick = onBack) {
-                            Text(tr("Back / Stop", "返回 / 停止"))
+                            Text(tr("Back", "返回"))
+                        }
+                        if (onStop != null) {
+                            OutlinedButton(
+                                onClick = onStop,
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = c.red),
+                                border = BorderStroke(1.dp, c.red.copy(alpha = 0.5f)),
+                            ) {
+                                Text(tr("Stop forward", "停止转发"))
+                            }
                         }
                         Button(
                             onClick = openBrowser,

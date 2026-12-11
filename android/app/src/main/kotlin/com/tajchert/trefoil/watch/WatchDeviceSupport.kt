@@ -92,9 +92,11 @@ internal fun Modifier.androidWatchRotaryScroll(scrollableState: ScrollableState)
 
     LaunchedEffect(focusRequester) {
         resumeSignals.collect {
-            if (currentWindowFocused && !currentRotaryPaused) {
+            if (!focusHolder[0] && currentWindowFocused && !currentRotaryPaused) {
                 withFrameNanos { }
-                runCatching { focusRequester.requestFocus() }
+                if (!focusHolder[0] && currentWindowFocused && !currentRotaryPaused) {
+                    runCatching { focusRequester.requestFocus() }
+                }
                 delay(240L)
                 if (!focusHolder[0] && currentWindowFocused && !currentRotaryPaused) {
                     runCatching { focusRequester.requestFocus() }
@@ -104,9 +106,11 @@ internal fun Modifier.androidWatchRotaryScroll(scrollableState: ScrollableState)
     }
 
     LaunchedEffect(windowFocused, focusEpoch, rotaryPaused) {
-        if (windowFocused && !rotaryPaused) {
+        if (!focusHolder[0] && windowFocused && !rotaryPaused) {
             withFrameNanos { }
-            runCatching { focusRequester.requestFocus() }
+            if (!focusHolder[0] && windowFocused && !rotaryPaused) {
+                runCatching { focusRequester.requestFocus() }
+            }
             delay(240L)
             if (!focusHolder[0] && windowFocused && !rotaryPaused) {
                 runCatching { focusRequester.requestFocus() }
@@ -115,12 +119,12 @@ internal fun Modifier.androidWatchRotaryScroll(scrollableState: ScrollableState)
     }
 
     this
-        .onFocusChanged { focusHolder[0] = it.isFocused }
+        .onFocusChanged { focusHolder[0] = it.hasFocus }
         .pointerInput(focusRequester) {
             awaitPointerEventScope {
                 while (true) {
-                    val event = awaitPointerEvent(PointerEventPass.Initial)
-                    if (!currentRotaryPaused && !focusHolder[0] && event.changes.any { it.pressed }) {
+                    val event = awaitPointerEvent(PointerEventPass.Final)
+                    if (!currentRotaryPaused && !focusHolder[0] && event.changes.any { it.pressed && !it.isConsumed }) {
                         runCatching { focusRequester.requestFocus() }
                     }
                 }
