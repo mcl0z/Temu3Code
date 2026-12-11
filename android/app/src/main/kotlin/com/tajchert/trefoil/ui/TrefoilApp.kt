@@ -359,12 +359,32 @@ fun TrefoilApp(
         LaunchedEffect(portsAvailable) { if (!portsAvailable && savedDestination == ShellDestination.Servers) savedDestination = ShellDestination.Threads }
         // Leaving for the machine list drops the browser page; the forward itself stays open until stopped or disconnected.
         LaunchedEffect(choosingEnvironment) { if (choosingEnvironment) onClosePortBrowser() }
-        val portsUi = PortsUiState(
-            servers = state.localServers.servers, forwards = state.portForwards,
-            threadTitles = remember(state.threads) { state.threads.associate { it.id to it.title } },
-            live = state.localServers.live, supported = state.localServers.supported, tunnelsDisabled = state.previewTunnelDisabled,
-            canWrite = state.canWrite && state.connection == ConnectionStatus.Connected, selectedThreadId = state.selectedThreadId,
-            stoppedNotice = state.environment?.id?.let { stoppedForwards[it] }?.message)
+        val currentStoppedNotice = remember(environmentId, stoppedForwards) {
+            environmentId?.let { stoppedForwards[it] }?.message
+        }
+        val portThreadTitles = remember(state.threads) { state.threads.associate { it.id to it.title } }
+        val portsCanWrite = state.canWrite && state.connection == ConnectionStatus.Connected
+        val portsUi = remember(
+            state.localServers,
+            state.portForwards,
+            portThreadTitles,
+            state.previewTunnelDisabled,
+            portsCanWrite,
+            state.selectedThreadId,
+            currentStoppedNotice,
+        ) {
+            PortsUiState(
+                servers = if (state.localServers.live) state.localServers.servers else emptyList(),
+                forwards = state.portForwards,
+                threadTitles = portThreadTitles,
+                live = state.localServers.live,
+                supported = state.localServers.supported,
+                tunnelsDisabled = state.previewTunnelDisabled,
+                canWrite = portsCanWrite,
+                selectedThreadId = state.selectedThreadId,
+                stoppedNotice = currentStoppedNotice,
+            )
+        }
         // "Back to conversations" can sit beside an open page (a wide window without a rail), so leaving closes the page too.
         val portsActions = PortsActions({ if (portBrowser != null) onClosePortBrowser(); navigate(ShellDestination.Threads) }, onOpenPortInApp, onOpenPortExternal, onStopPortForward, onForwardPort) { state.environment?.id?.let(onDismissStoppedForwards) }
         LaunchedEffect(state.environment?.id, screenViewer.target) { if (screenViewer.target == null) screenFullscreen = false }
@@ -411,17 +431,6 @@ fun TrefoilApp(
                 if (canDock) { panelIssueOpen = true; openPanel(SidePanelTab.Issue) } else { issueDetailOpen = true; navigate(ShellDestination.Issues) }
             }
         }
-        // A tapped chat link naming an issue the server already knows opens its detail; null (not supported, no thread) leaves links to the platform.
-        val openIssueLink: (Boolean) -> ((String) -> Boolean)? = { canDock ->
-            if (!issuesAvailable || environmentId == null || draft != null) null else { url ->
-                val target = issues.onResolveLink(environmentId, url, issueLinks)
-                if (target != null) {
-                    val key = target.key
-                    openIssueDetail(ThreadIssueLink(key, target.ref.projectId, url, displayKey = key.key, title = ""), canDock)
-                }
-                target != null
-            }
-        }
         // A thread linked from an issue opens inside the issue's own machine; an archived one says so instead of failing.
         val archivedThreadMsg by rememberUpdatedState(tr("That thread is archived", "该对话已归档"))
         val openThreadErrorMsg by rememberUpdatedState(tr("Could not open that thread", "无法打开该对话"))
@@ -451,8 +460,10 @@ fun TrefoilApp(
         // Thread events briefly clear canWrite; the steady value keeps Stop and its dialog from flickering.
         val steadyWrite = rememberSteadyCanWrite(state)
         val connected = state.environment != null
-        val threadServers = remember(state.localServers.servers, state.selectedThreadId) {
-            state.selectedThreadId?.let { id -> state.localServers.servers.filter { it.threadId == id } }.orEmpty()
+        val threadServers = remember(state.localServers, state.selectedThreadId) {
+            val selectedId = state.selectedThreadId
+            if (!state.localServers.live || selectedId == null) emptyList()
+            else state.localServers.servers.filter { it.belongsToThread(selectedId) }
         }
         val inboxUi = LocalInboxUi.current
         val shell = ShellActions(
@@ -487,7 +498,9 @@ fun TrefoilApp(
         LaunchedEffect(openThreadId != null) { onThreadShown(openThreadId != null) }
         DisposableEffect(Unit) { onDispose { onThreadShown(false) } }
         HtmlPreviewThemeEffect(onHtmlPreviewTheme)
-        val otherNeedsYou = if (state.connection == ConnectionStatus.Connected) needsYouThreads.count { it.id != openThreadId } else 0
+        val otherNeedsYou = remember(state.connection, needsYouThreads, openThreadId) {
+            if (state.connection == ConnectionStatus.Connected) needsYouThreads.count { it.id != openThreadId } else 0
+        }
         // A thread that enters Needs you while another screen is open surfaces as a snackbar. Detection only queues the
         // message; one long-lived collector shows them in turn so a state update never dismisses a snackbar on screen.
         val attention = remember { Channel<AttentionMessage>(Channel.UNLIMITED) }
@@ -808,6 +821,29 @@ fun TrefoilApp(
                                 exitSnapshot = previous
                             }
                             latestSnapshot[0] = routeKey to state
+                            val latestSelect by rememberUpdatedState(select)
+                            val latestCancelDraft by rememberUpdatedState(cancelDraft)
+                            val latestOpenAgents by rememberUpdatedState(openAgents)
+                            val latestOpenSideThread by rememberUpdatedState(openSideThread)
+                            val latestIssueLinks by rememberUpdatedState(issueLinks)
+                            val latestOpenIssueDetail by rememberUpdatedState(openIssueDetail)
+                            val latestIssues by rememberUpdatedState(issues)
+                            val clearReferenceInsert = remember { { referenceInsert = null } }
+                            val consumeSeedPrompt = remember { { seedPrompt = null } }
+                            val closeConversationToList = remember { { latestCancelDraft(); showThread = false } }
+                            val stableOpenAgents = remember { { latestOpenAgents() } }
+                            val stableOpenSideThread = remember { { id: String -> latestOpenSideThread(id) } }
+                            val conversationOpenIssueLink: ((String) -> Boolean)? = remember(issuesAvailable, environmentId, draft != null, canDock) {
+                                if (!issuesAvailable || environmentId == null || draft != null) null
+                                else { url ->
+                                    val target = latestIssues.onResolveLink(environmentId, url, latestIssueLinks)
+                                    if (target != null) {
+                                        val key = target.key
+                                        latestOpenIssueDetail(ThreadIssueLink(key, target.ref.projectId, url, displayKey = key.key, title = ""), canDock)
+                                    }
+                                    target != null
+                                }
+                            }
                             val sendMoveOnUi = rememberSendMoveOnUi(
                                 needsYouThreads = needsYouThreads,
                                 openThreadId = openThreadId,
@@ -840,10 +876,44 @@ fun TrefoilApp(
                                     val isCurrent = target == routeKey
                                     val targetState = if (isCurrent) state else exitSnapshot?.takeIf { it.first == target }?.second ?: state
                                     val targetDraft = if (isCurrent) draft else null
-                                    val targetThread = targetState.threads.firstOrNull { it.id == target.threadId }
-                                    val targetParent = if (targetDraft != null || targetThread == null || (targetThread.relationshipToParent != "subagent" && !targetThread.sideChat)) null
+                                    val targetThread = remember(targetState.threads, target.threadId) {
+                                        target.threadId?.let { tid -> targetState.threads.firstOrNull { it.id == tid } }
+                                    }
+                                    val targetParent = remember(targetDraft != null, targetThread, targetState.threads) {
+                                        if (targetDraft != null || targetThread == null || (targetThread.relationshipToParent != "subagent" && !targetThread.sideChat)) null
                                         else targetThread.parentThreadId?.let { id -> targetState.threads.firstOrNull { it.id == id } }
+                                    }
                                     val targetBackParent = targetParent?.takeIf { targetState.connection == ConnectionStatus.Connected }
+                                    val conversationHandoff = rememberConversationHandoffUi(handoff, targetState, target.threadId)
+                                    val onConversationBack: (() -> Unit)? = remember(targetBackParent?.id, twoPane) {
+                                        when {
+                                            targetBackParent != null -> {
+                                                val parentId = targetBackParent.id
+                                                { latestSelect(parentId) }
+                                            }
+                                            twoPane -> null
+                                            else -> closeConversationToList
+                                        }
+                                    }
+                                    val onConversationOpenParent: (() -> Unit)? = remember(targetParent?.id) {
+                                        targetParent?.id?.let { parentId -> { latestSelect(parentId) } }
+                                    }
+                                    val sideChatLabel = tr("Side chat", "旁支对话")
+                                    val subagentLabel = tr("Subagent", "子代理")
+                                    val targetSubtitle = remember(
+                                        targetThread?.id,
+                                        targetThread?.relationshipToParent,
+                                        targetThread?.sideChat,
+                                        targetParent?.title,
+                                        targetDraft != null,
+                                        sideChatLabel,
+                                        subagentLabel,
+                                    ) {
+                                        targetThread?.takeIf { targetDraft == null && (it.relationshipToParent == "subagent" || it.sideChat) }?.let { t ->
+                                            val label = if (t.sideChat) sideChatLabel else subagentLabel
+                                            targetParent?.let { l10n("$label of ${it.title}", "${it.title} 的$label") } ?: label
+                                        }
+                                    }
                                     val slotKey = "${target.environmentId}:${target.draftKey ?: target.threadId}"
                                     Box(Modifier.fillMaxSize().background(c.bg)) {
                                         conversationState.SaveableStateProvider(slotKey) {
@@ -852,18 +922,15 @@ fun TrefoilApp(
                                                 newThreadEnabled = navModel.entries.newThreadEnabled, onOpenThread = select, onNewThread = { creatingProject = null; creating = true },
                                                 leading = if (listHidden) ({ ShowThreadListButton(otherNeedsYou, showList) }) else null,
                                             ) else Conversation(targetState, onSend, onStop, onRespond, submitMessage = onSubmitMessage, sendOutcomes = sendOutcomes, sendsInFlight = sendsInFlight, onConsumeSendOutcome = onConsumeSendOutcome, stopPendingKeys = stopPendingKeys, queueOperationKeys = queueOperationKeys, onCancelQueued = onCancelQueued, onSteerQueued = onSteerQueued, onResumeQueue = onResumeQueue, onLoadActivity = onLoadActivity, history = history, onLoadEarlierHistory = onLoadEarlierHistory, composerDrafts = composerDrafts, composerAttachments = composerAttachments, sendWithAttachments = onSendWithAttachments, promptSuggestions = promptSuggestions, fileDownloadUi = fileDownloadUi,
-                                                sideChat = sideChat, handoff = handoff, workspace = workspace, threadReferenceInsert = if (isCurrent) referenceInsert else null, onThreadReferenceInserted = { referenceInsert = null },
-                                                onOpenIssueLink = openIssueLink(canDock),
+                                                sideChat = sideChat, handoff = conversationHandoff, workspace = workspace, threadReferenceInsert = if (isCurrent) referenceInsert else null, onThreadReferenceInserted = clearReferenceInsert,
+                                                onOpenIssueLink = conversationOpenIssueLink,
                                                 draft = targetDraft, onSetRuntimeMode = onSetRuntimeMode, onSetModel = onSetModel, onSetModelOption = onSetModelOption, onSetModelFavorite = onSetModelFavorite, sendFailed = sendFailed,
-                                                onBack = if (targetBackParent != null) ({ select(targetBackParent.id) }) else if (twoPane) null else ({ cancelDraft(); showThread = false }),
-                                                onOpenParent = targetParent?.let { p -> { select(p.id) } },
-                                                onOpenAgents = if (roster != null) openAgents else null,
-                                                onOpenThread = openSideThread,
+                                                onBack = onConversationBack,
+                                                onOpenParent = onConversationOpenParent,
+                                                onOpenAgents = if (roster != null) stableOpenAgents else null,
+                                                onOpenThread = stableOpenSideThread,
                                                 otherNeedsYou = otherNeedsYou,
-                                                subtitle = targetThread?.takeIf { targetDraft == null && (it.relationshipToParent == "subagent" || it.sideChat) }?.let { t ->
-                                                    val label = if (t.sideChat) tr("Side chat", "旁支对话") else tr("Subagent", "子代理")
-                                                    targetParent?.let { tr("$label of ${it.title}", "${it.title} 的$label") } ?: label
-                                                },
+                                                subtitle = targetSubtitle,
                                                 actions = {
                                                     if (isCurrent && selectedThreadActionsVisible(twoPane, showThread, draft, state.selectedThreadId)) {
                                                         ThreadBrowserHeaderAction(
@@ -900,7 +967,7 @@ fun TrefoilApp(
                                                         }) }
                                                     }
                                                 },
-                                                seedPrompt = seedPrompt.takeIf { targetDraft != null }, onSeedConsumed = { seedPrompt = null },
+                                                seedPrompt = seedPrompt.takeIf { targetDraft != null }, onSeedConsumed = consumeSeedPrompt,
                                                 // A collapsed list: "Show thread list" first, then the parent arrow of a subagent child.
                                                 navigationIcon = if (listHidden) ({ Row(verticalAlignment = Alignment.CenterVertically) {
                                                     ShowThreadListButton(otherNeedsYou, showList)
@@ -1286,6 +1353,93 @@ internal fun AgentsChip(pill: SubagentPill, onClick: () -> Unit) {
     }
 }
 
+/**
+ * Projects [HandoffUi] down to the currently open thread and the environment ids it actually references
+ * (T3 Code #53004): unrelated hosts' renames, connection churn, or other threads' handoff state never produce
+ * a new [HandoffUi] instance for [Conversation], preventing unnecessary recomposition of open messages.
+ */
+@Composable
+private fun rememberConversationHandoffUi(
+    handoff: HandoffUi,
+    state: ClientState,
+    threadId: String?,
+): HandoffUi {
+    val latestHandoff by rememberUpdatedState(handoff)
+    val sheetOpenForThread = threadId != null && handoff.sheetThreadId == threadId
+    val hasHandoffRequest = remember(state.activities) { state.activities.any { it.handoffRequest != null } }
+    val selectedHandoff = state.selectedHandoff
+    val threadAdoption = handoff.adoption?.takeIf { it.threadId == threadId }
+    val threadOptions = remember(handoff.options, threadId) {
+        if (threadId == null) emptyMap()
+        else handoff.options[threadId]?.let { mapOf(threadId to it) }.orEmpty()
+    }
+    val threadBusy = remember(handoff.busy, threadId) {
+        if (threadId == null) emptySet()
+        else handoff.busy.filterTo(HashSet()) { it == "thread:$threadId" || it.startsWith("request:$threadId:") }
+    }
+    val referencedEnvIds = remember(state.messages, selectedHandoff, threadAdoption, sheetOpenForThread, hasHandoffRequest) {
+        if (sheetOpenForThread || hasHandoffRequest) null
+        else buildSet<String> {
+            selectedHandoff?.environmentId?.let(::add)
+            threadAdoption?.environmentId?.let(::add)
+            for (msg in state.messages) {
+                if (msg.role == "user" && isThreadMoveMessage(msg.id, msg.linkedSender)) {
+                    msg.linkedSenderEnvironmentId?.let(::add)
+                }
+            }
+        }
+    }
+    val relevantMachineNames = remember(handoff.machineNames, referencedEnvIds) {
+        when {
+            referencedEnvIds == null -> handoff.machineNames
+            referencedEnvIds.isEmpty() -> emptyMap()
+            else -> buildMap {
+                for (id in referencedEnvIds) {
+                    handoff.machineNames[id]?.let { put(id, it) }
+                }
+            }
+        }
+    }
+    val canMove = handoff.canMove
+    val blockedReason = handoff.blockedReason
+    val sheetThreadId = if (sheetOpenForThread) threadId else null
+    val sheetError = if (sheetOpenForThread) handoff.sheetError else null
+    val canAdopt = if (threadAdoption != null) handoff.canAdopt else false
+    val adoptBlockedReason = if (threadAdoption != null) handoff.adoptBlockedReason else null
+    return remember(
+        canMove,
+        blockedReason,
+        threadOptions,
+        threadBusy,
+        relevantMachineNames,
+        sheetThreadId,
+        sheetError,
+        threadAdoption,
+        canAdopt,
+        adoptBlockedReason,
+    ) {
+        HandoffUi(
+            canMove = canMove,
+            blockedReason = blockedReason,
+            options = threadOptions,
+            busy = threadBusy,
+            machineNames = relevantMachineNames,
+            onLoadOptions = { id -> latestHandoff.onLoadOptions(id) },
+            onStart = { tid, envId, projId, itemId -> latestHandoff.onStart(tid, envId, projId, itemId) },
+            onCancel = { tid, itemId -> latestHandoff.onCancel(tid, itemId) },
+            onOpenThere = { envId, tid -> latestHandoff.onOpenThere(envId, tid) },
+            onContinueElsewhere = { latestHandoff.onContinueElsewhere() },
+            sheetThreadId = sheetThreadId,
+            sheetError = sheetError,
+            onCloseSheet = { latestHandoff.onCloseSheet() },
+            adoption = threadAdoption,
+            canAdopt = canAdopt,
+            adoptBlockedReason = adoptBlockedReason,
+            onAdopt = { envId, tid -> latestHandoff.onAdopt(envId, tid) },
+        )
+    }
+}
+
 @Composable
 private fun rememberSendMoveOnUi(
     needsYouThreads: List<ThreadSummary>,
@@ -1296,32 +1450,39 @@ private fun rememberSendMoveOnUi(
     openRemoteEntry: (String, String) -> Unit,
     uiScope: kotlinx.coroutines.CoroutineScope,
     snackbar: SnackbarHostState,
-): SendMoveOnUi = remember(needsYouThreads, openThreadId, aggregation, currentEnvironmentId) {
-    SendMoveOnUi(
-        hasNext = hasNextNeedsYouTarget(needsYouThreads, openThreadId, aggregation, currentEnvironmentId),
-        onMoveNext = {
+): SendMoveOnUi {
+    // Isolate open messages from unrelated host inbox refreshes (T3 Code #53004):
+    // LocalSendMoveOn is a staticCompositionLocalOf, so keep the provided instance stable unless `hasNext` flips.
+    val hasLocalNext = remember(needsYouThreads, openThreadId) {
+        nextNeedsYouId(needsYouThreads.map { it.id }, openThreadId) != null
+    }
+    val hasRemoteNext = remember(aggregation, currentEnvironmentId) {
+        aggregation.entriesFor(InboxFilter.NeedsYou).any { it.environmentId != currentEnvironmentId }
+    }
+    val hasNext = hasLocalNext || hasRemoteNext
+    val latestNeedsYouThreads by rememberUpdatedState(needsYouThreads)
+    val latestOpenThreadId by rememberUpdatedState(openThreadId)
+    val latestAggregation by rememberUpdatedState(aggregation)
+    val latestCurrentEnvironmentId by rememberUpdatedState(currentEnvironmentId)
+    val latestOpenAttention by rememberUpdatedState(openAttention)
+    val latestOpenRemoteEntry by rememberUpdatedState(openRemoteEntry)
+    val onMoveNext = remember(uiScope, snackbar) {
+        {
             handleMoveToNextNeedsYou(
-                needsYouThreads = needsYouThreads,
-                openThreadId = openThreadId,
-                aggregation = aggregation,
-                currentEnvironmentId = currentEnvironmentId,
-                openAttention = openAttention,
-                openRemoteEntry = openRemoteEntry,
+                needsYouThreads = latestNeedsYouThreads,
+                openThreadId = latestOpenThreadId,
+                aggregation = latestAggregation,
+                currentEnvironmentId = latestCurrentEnvironmentId,
+                openAttention = latestOpenAttention,
+                openRemoteEntry = latestOpenRemoteEntry,
                 uiScope = uiScope,
                 snackbar = snackbar,
             )
-        },
-    )
-}
-
-private fun hasNextNeedsYouTarget(
-    needsYouThreads: List<ThreadSummary>,
-    openThreadId: String?,
-    aggregation: InboxAggregationResult,
-    currentEnvironmentId: String?,
-): Boolean {
-    if (nextNeedsYouId(needsYouThreads.map { it.id }, openThreadId) != null) return true
-    return aggregation.entriesFor(InboxFilter.NeedsYou).any { it.environmentId != currentEnvironmentId }
+        }
+    }
+    return remember(hasNext, onMoveNext) {
+        SendMoveOnUi(hasNext = hasNext, onMoveNext = onMoveNext)
+    }
 }
 
 private fun handleMoveToNextNeedsYou(

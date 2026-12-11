@@ -166,8 +166,70 @@ object TfIcons {
     val PanelLeft by lazy { strokeIcon("panelLeft", rect(3f, 5f, 18f, 14f, 2.5f), "M9 5v14") }
     /** Toggle the side panel docked beside the conversation. */
     val PanelRight by lazy { strokeIcon("panelRight", rect(3f, 5f, 18f, 14f, 2.5f), "M15 5v14") }
-    /** Work-log glyphs: reasoning (bulb), generic tool (wrench), mixed group (hammer), severe failure (alert). */
-    val Reasoning by lazy { strokeIcon("reasoning", "M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0 0 12 3z") }
+    /** Work-log glyphs aligned with T3 Code's TimelineToolActivityIcon (Lucide + custom BrowserAppIcon). */
+    val Reasoning by lazy {
+        strokeIcon(
+            "reasoning",
+            "M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z",
+            "M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z",
+            "M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4",
+            "M17.599 6.5a3 3 0 0 0 .399-1.375",
+            "M6.003 5.125A3 3 0 0 0 6.401 6.5",
+            "M3.477 10.896a4 4 0 0 1 .585-.396",
+            "M19.938 10.5a4 4 0 0 1 .585.396",
+            "M6 18a4 4 0 0 1-1.967-.516",
+            "M19.967 17.484A4 4 0 0 1 18 18",
+        )
+    }
+    val SquarePen by lazy {
+        strokeIcon(
+            "squarePen",
+            "M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7",
+            "M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z",
+        )
+    }
+    val Browser by lazy {
+        strokeIcon(
+            "browser",
+            "M8.5 19H7.2C4.4 19 3 17.5 3 14.6V7.4C3 4.5 4.5 3 7.4 3h8.2C18.5 3 20 4.5 20 7.4v2.4",
+            "M11.2 7.2h4.3",
+            filled = listOf(
+                circle(7.4f, 7.2f, 0.85f),
+                "M12.4 11.4l7.5 2.6-3.4 1.6-1.5 3.6z",
+            ),
+        )
+    }
+    val Smartphone by lazy {
+        strokeIcon("smartphone", rect(5f, 2f, 14f, 20f, 2f), "M12 18h.01")
+    }
+    val Bot by lazy {
+        strokeIcon(
+            "bot",
+            "M12 8V4H8",
+            rect(4f, 8f, 16f, 12f, 2f),
+            "M2 14h2",
+            "M20 14h2",
+            "M15 13v2",
+            "M9 13v2",
+        )
+    }
+    val Code by lazy {
+        strokeIcon("code", "M18 16l4-4-4-4", "M6 8l-4 4 4 4", "M14.5 4l-5 16")
+    }
+    val CircleAlert by lazy {
+        strokeIcon("circleAlert", circle(12f, 12f, 9f), "M12 8v4", "M12 16h.01")
+    }
+    val PullRequest by lazy {
+        strokeIcon(
+            "pullRequest",
+            circle(6f, 6f, 2.5f),
+            circle(6f, 18f, 2.5f),
+            circle(18f, 18f, 2.5f),
+            "M6 8.5v7",
+            "M13 6h3a2 2 0 0 1 2 2v7.5",
+            "M15 4l-2 2 2 2",
+        )
+    }
     val Wrench by lazy { strokeIcon("wrench", "M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z") }
     val Hammer by lazy { strokeIcon("hammer", "M14 10L4.5 19.5a2.1 2.1 0 0 0 3 3L17 13M13 5l5-2 3 3-2 5-3-1-4-4z") }
     val Alert by lazy { strokeIcon("alert", "M12 4l9 16H3z", "M12 10v4M12 17h.01") }

@@ -33,20 +33,21 @@ class ShellCacheTest {
             "ThreadSummary" to ThreadSummary.serializer().descriptor.elementNames.toList(),
             "CachedShellCursor" to CachedShellCursor.serializer().descriptor.elementNames.toList(),
         )
-        assertEquals("Bump ShellCacheCodec.VERSION when the persisted fields change", 6, ShellCacheCodec.VERSION)
+        assertEquals("Bump ShellCacheCodec.VERSION when the persisted fields change", 9, ShellCacheCodec.VERSION)
         assertEquals("Persisted fields changed: bump ShellCacheCodec.VERSION, then update this list", mapOf(
             "Project" to listOf("id", "title", "path", "isScratch"),
             "ThreadSummary" to listOf("id", "projectId", "title", "status", "createdAt", "updatedAt", "latestUserMessageAt",
                 "latestUserAuthoredMessageAt", "archivedAt", "archived", "pinnedAt", "settledAt", "settledOverride", "activeOrderKey",
                 "pinOrderKey", "pendingRequestKind", "latestMessage", "branch", "model", "blockedOnThreadWait", "activityRunStatus",
-                "snoozedUntil", "unsettledAt", "latestRunRequestedAt", "latestRunCompletedAt", "latestRunStartedAt",
+                "snoozedUntil", "unsettledAt", "latestRunRequestedAt", "latestRunCompletedAt", "lastVisitedAt", "latestRunStartedAt",
                 "activityRunStartedAt", "activityRunStartedAtPresent", "latestRunId", "activeRunId", "providerInstanceId",
                 "modelInstanceId", "providerInstanceHistory", "parentThreadId", "relationshipToParent", "sideChat", "creationSource",
                 "deletedAt", "activeProviderThreadId", "activityRunStatusPresent", "snoozedAt", "pendingRequestId",
                 "pendingRequestCreatedAt", "pendingRequestBlocking", "pendingGuestMessageCount", "interactionMode",
                 "hasActionableProposedPlan", "latestUserAuthoredMessageAtPresent", "completionHeldBackgroundWork",
                 "latestRunStopRequested", "latestRunBackgroundWake", "pendingRequestUserOnly", "workflowStep", "monitorHoldsWakeCompletion", "issues", "handoff",
-                "worktreePath", "lastError", "linkOrigin", "delegatedFrom"),
+                "worktreePath", "lastError", "linkOrigin", "delegatedFrom",
+                "backgroundWorkNeedsUserAction", "backgroundWorkUserActionAt", "backgroundWorkUserWaitId", "hasPendingMonitor", "group"),
             "CachedShellCursor" to listOf("serverVersion", "databaseMigration", "sequence", "snapshotAtMillis"),
         ), persisted)
     }

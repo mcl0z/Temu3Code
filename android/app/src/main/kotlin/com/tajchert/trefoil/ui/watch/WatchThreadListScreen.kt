@@ -16,6 +16,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -82,14 +84,15 @@ internal fun WatchThreadListScreen(
         val shelves = threadShelves(state.threads, now)
         val allSections = threadSections(shelves, ThreadFilter.All)
         val sectionMap = allSections.associateBy { it.title }
+        val needsChipThreads = threadSections(shelves, ThreadFilter.NeedsYou).flatMap { it.threads }
         val workingThreads = threadSections(shelves, ThreadFilter.Working).flatMap { it.threads }
-        Triple(allSections, sectionMap, workingThreads)
+        WatchDerivedShelves(allSections, sectionMap, needsChipThreads, workingThreads)
     }
-    val allSections = derivedShelves.first
-    val sectionMap = derivedShelves.second
-    val workingThreads = derivedShelves.third
+    val allSections = derivedShelves.allSections
+    val sectionMap = derivedShelves.sectionMap
+    val needsThreads = derivedShelves.needsThreads
+    val workingThreads = derivedShelves.workingThreads
 
-    val needsThreads = sectionMap["Needs you"]?.threads.orEmpty()
     val recentThreads = sectionMap["Recent"]?.threads.orEmpty()
     val settledThreads = sectionMap["Settled"]?.threads.orEmpty()
     val archivedThreads = sectionMap["Archived"]?.threads.orEmpty()
@@ -373,6 +376,7 @@ internal fun WatchThreadListScreen(
                 if (isOpen) {
                     val limit = if (section.title in setOf("Recent", "Settled", "Archived")) 25 else section.threads.size
                     val shownThreads = section.threads.take(limit)
+                    val outlines = threadGroupRows(shownThreads)
                     itemsIndexed(
                         items = shownThreads,
                         key = { _, it -> "watch-row:${section.title}:${it.id}" },
@@ -384,6 +388,11 @@ internal fun WatchThreadListScreen(
                             instanceId?.let { providerDriverById[it] } ?: resolveDriverForThread(thread, state.providers)
                         }
                         val threadBrowsers = browserCountByThread[thread.id] ?: 0
+                        val rowOutline = outlines[thread]
+                        val nextOutline = shownThreads.getOrNull(index + 1)?.let { outlines[it] }
+                        val showDivider = index < shownThreads.lastIndex &&
+                            rowOutline?.isLast != true &&
+                            nextOutline?.heading == null
                         WatchPhoneStyleThreadRow(
                             environmentId = envId,
                             thread = thread,
@@ -393,7 +402,8 @@ internal fun WatchThreadListScreen(
                             connection = state.connection,
                             unread = isUnread,
                             isArchived = section.title == "Archived" || thread.archived || thread.archivedAt != null,
-                            showBottomDivider = index < shownThreads.lastIndex,
+                            showBottomDivider = showDivider,
+                            outline = rowOutline,
                             now = now,
                             onClick = {
                                 if (envId != null) readUi.onMarkRead(envId, thread.id, threadReadMarkTimestamp(thread))
@@ -467,6 +477,13 @@ internal fun WatchThreadListScreen(
         }
     }
 }
+
+private data class WatchDerivedShelves(
+    val allSections: List<ThreadSection>,
+    val sectionMap: Map<String, ThreadSection>,
+    val needsThreads: List<ThreadSummary>,
+    val workingThreads: List<ThreadSummary>,
+)
 
 private fun watchSectionDisplayTitle(title: String): String = when (title) {
     "Needs you" -> l10n("Needs you", "需要处理")
@@ -581,6 +598,7 @@ private fun WatchPhoneStyleThreadRow(
     unread: Boolean,
     isArchived: Boolean,
     showBottomDivider: Boolean,
+    outline: ThreadGroupRow? = null,
     now: Long,
     onClick: () -> Unit,
 ) {
@@ -589,7 +607,7 @@ private fun WatchPhoneStyleThreadRow(
     val needsYou = indicator.kind == "attention" || indicator.kind == "input"
     val working = indicator.kind == "working"
     val offlineKind = indicator.kind in ThreadConnectionKinds
-    val time = remember(thread.updatedAt, thread.status, thread.activityRunStatus, now, connection) {
+    val time = remember(thread, now, connection) {
         threadRowTime(thread, now, connection)
     }
     val title = thread.title.ifBlank { tr("Untitled thread", "未命名对话") }
@@ -615,10 +633,43 @@ private fun WatchPhoneStyleThreadRow(
         TrefoilType.meta.copy(fontSize = 9.8.sp)
     }
 
+    val grouped = outline != null
     Column(Modifier.fillMaxWidth()) {
+        outline?.heading?.let { headingText ->
+            Text(
+                text = headingText,
+                style = TrefoilType.meta.copy(
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Medium,
+                ),
+                color = c.text.copy(alpha = 0.85f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 6.dp, end = 6.dp, top = 5.dp, bottom = 3.dp),
+            )
+        }
         Box(
             Modifier
                 .fillMaxWidth()
+                .then(
+                    if (grouped) {
+                        Modifier.drawBehind {
+                            val strokeWidth = 1.dp.toPx()
+                            val x = 5.dp.toPx() + strokeWidth / 2f
+                            drawLine(
+                                color = c.line.copy(alpha = 0.85f),
+                                start = Offset(x, 0f),
+                                end = Offset(x, size.height),
+                                strokeWidth = strokeWidth,
+                            )
+                        }
+                    } else {
+                        Modifier
+                    },
+                )
+                .padding(start = if (grouped) 8.dp else 0.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .clickable(onClick = onClick),
         ) {
@@ -801,10 +852,13 @@ private fun WatchPhoneStyleThreadRow(
         }
         if (showBottomDivider) {
             HorizontalDivider(
-                modifier = Modifier.padding(start = 40.dp, end = 4.dp),
+                modifier = Modifier.padding(start = if (grouped) 48.dp else 40.dp, end = 4.dp),
                 thickness = 0.5.dp,
                 color = c.line.copy(alpha = 0.55f),
             )
+        }
+        if (outline?.isLast == true) {
+            Spacer(Modifier.height(3.dp))
         }
     }
 }

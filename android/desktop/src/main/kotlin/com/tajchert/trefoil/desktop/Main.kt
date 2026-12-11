@@ -328,7 +328,7 @@ private fun DesktopAppContent(model: DesktopAppModel) {
             onRunStorageCleanup = model::runStorageCleanup,
             providerActionBusy = providerActionBusy,
             settingsNotice = settingsNotice,
-            appVersionLabel = "v0.34.12",
+            appVersionLabel = "v0.35.0",
         )
     }
 
@@ -348,6 +348,7 @@ private fun DesktopAppContent(model: DesktopAppModel) {
             model::prPanel, model::refreshPullRequest, model::loadPullRequestDiff, model::runPullRequestAction, model::commentOnPullRequest,
             model.pullRequestBusy, model.pullRequestErrors, model::dismissPullRequestError,
             loadFilesViewed = model::loadPullRequestFilesViewed, setFileViewed = model::setPullRequestFileViewed,
+            hideViewed = model.hideViewedFiles, onHideViewedChange = model::setHideViewedFiles,
         )
     }
     val composerDraftUi = remember(newThreadDrafts, replyPreviews, draftsLoaded) {
@@ -373,7 +374,8 @@ private fun DesktopAppContent(model: DesktopAppModel) {
         SideChatUi(sideChatState.inFlight, sideChatState.result, model::startSideChat, model::consumeSideChatResult, model::deleteSideChat)
     }
     val adoption = threadAdoption(handoffState, state)
-    val handoffUi = remember(handoffState, environments, state.threadHandoffSupported, state.canWriteThreads, state.connection, state.shellLive, adoption) {
+    val environmentIdentities = remember(environments) { environments.associate { it.id to it.name } }
+    val handoffUi = remember(handoffState, environmentIdentities, state.threadHandoffSupported, state.canWriteThreads, state.connection, state.shellLive, adoption) {
         handoffUi(handoffState, environments, state, model.handoff, model::openHandoffThread)
     }
     val canMoveWorkspace = workspaceMoves.allows(state)

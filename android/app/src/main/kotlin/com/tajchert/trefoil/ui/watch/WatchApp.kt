@@ -147,6 +147,7 @@ fun WatchApp(
     usage: UsageUiState = UsageUiState(),
     onOpenUsage: () -> Unit = {},
     onRefreshUsage: () -> Unit = {},
+    onStopSubagent: ((String) -> Unit)? = null,
 ) {
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
@@ -365,6 +366,7 @@ fun WatchApp(
                                     onOpenReply = { push(WatchRoute.Reply(route.threadId)) },
                                     onOpenThreadInfo = { push(WatchRoute.ThreadInfo(route.threadId)) },
                                     onOpenModelPicker = { push(WatchRoute.ModelPicker(route.threadId)) },
+                                    onStopSubagent = onStopSubagent,
                                 )
 
                                 is WatchRoute.Reply -> WatchReplyScreen(
@@ -457,6 +459,7 @@ fun WatchApp(
                                     onSwitchToStandardUi = onSwitchToStandardUi,
                                     onSetThemeMode = onSetThemeMode,
                                     rawAppearance = rawAppearance,
+                                    onUpdateAppearance = onUpdateAppearance,
                                 )
 
                                 WatchRoute.Usage -> WatchUsageScreen(

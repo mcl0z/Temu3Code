@@ -4,6 +4,7 @@ package com.tajchert.trefoil.ui.screens
 import android.annotation.SuppressLint
 import android.net.Uri
 import android.os.Looper
+import android.view.ViewGroup
 import android.webkit.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -21,9 +22,12 @@ import java.util.UUID
 import kotlinx.serialization.json.*
 
 /**
- * Keep this composable at one stable composition location when entering fullscreen. Access is
- * fresh for one attempt; resuming a paused viewer requires freshly minted access from the parent.
- * [connected] must come from TrefoilClient.isScreenAccessCurrent(access), not network reachability.
+ * Keep this composable at one stable composition location when entering fullscreen or resizing
+ * (e.g. split-screen / foldable unfold). Container size changes keep the WebView and WebSocket
+ * alive and sync viewport/frame-cap updates in place via `preview-stream.js` without dropping
+ * browser control. Access is fresh for one attempt; resuming a paused viewer requires freshly
+ * minted access from the parent. [connected] must come from TrefoilClient.isScreenAccessCurrent(access),
+ * not network reachability.
  */
 @Composable
 fun StreamWebView(
@@ -122,6 +126,7 @@ private class NativeStreamViewer(
     init {
         runCatching { WebView.setWebContentsDebuggingEnabled(false) }
         webView.tag = this
+        webView.layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         webView.isSaveEnabled = false
         webView.setBackgroundColor(android.graphics.Color.rgb(16, 16, 20))
         webView.isVerticalScrollBarEnabled = false

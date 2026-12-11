@@ -621,6 +621,10 @@ class DesktopPrefs(
         get() = getBoolean(KEY_HIDE_TEST_FILES, false)
         set(value) = setBoolean(KEY_HIDE_TEST_FILES, value)
 
+    var hideViewedFiles: Boolean
+        get() = getBoolean(KEY_HIDE_VIEWED_FILES, false)
+        set(value) = setBoolean(KEY_HIDE_VIEWED_FILES, value)
+
     val clientActivityId: String
         get() = synchronized(lock) {
             props.getProperty(KEY_CLIENT_ACTIVITY_ID)?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString().also {
@@ -679,6 +683,7 @@ class DesktopPrefs(
         private const val KEY_LAST_THREAD_PREFIX = "lastThreadId_"
         private const val KEY_CLIENT_ACTIVITY_ID = "client_activity_id"
         private const val KEY_HIDE_TEST_FILES = "hideTestFiles"
+        private const val KEY_HIDE_VIEWED_FILES = "prHideViewedFiles"
     }
 }
 

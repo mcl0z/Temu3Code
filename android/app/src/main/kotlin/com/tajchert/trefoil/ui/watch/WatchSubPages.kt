@@ -29,6 +29,7 @@ import com.tajchert.trefoil.ui.screens.color
 import com.tajchert.trefoil.ui.screens.label
 import com.tajchert.trefoil.ui.screens.shortBrowserHost
 import com.tajchert.trefoil.ui.settings.AppCodeFont
+import com.tajchert.trefoil.ui.settings.AppColorPalette
 import com.tajchert.trefoil.ui.settings.AppThemeMode
 import com.tajchert.trefoil.ui.settings.AppUiFont
 import com.tajchert.trefoil.ui.settings.ClientAppearanceSettings
@@ -287,6 +288,7 @@ internal fun WatchMachinesScreen(
     onSwitchToStandardUi: () -> Unit,
     onSetThemeMode: (AppThemeMode) -> Unit = {},
     rawAppearance: ClientAppearanceSettings = LocalClientAppearance.current,
+    onUpdateAppearance: (ClientAppearanceSettings) -> Unit = {},
 ) {
     val c = Tf.colors
     val env = LocalWatchEnv.current
@@ -572,6 +574,23 @@ internal fun WatchMachinesScreen(
                     borderColor = if (selected) c.accent else null,
                     onClick = { onSetThemeMode(AppThemeMode.System) },
                 )
+            }
+
+            item(key = "watch-palette-header") { WatchSectionTitle(tr("Color palette", "配色方案")) }
+            AppColorPalette.entries.forEach { palette ->
+                item(key = "watch-palette-${palette.wire}") {
+                    val selected = rawAppearance.colorPalette == palette
+                    val preview = resolveTrefoilColors(palette, c.isDark)
+                    WatchActionPill(
+                        label = appColorPaletteLabel(palette),
+                        subtitle = if (selected) tr("Active", "当前使用") else null,
+                        icon = if (selected) TfIcons.Check else TfIcons.Sparkle,
+                        containerColor = if (selected) preview.accent.copy(alpha = 0.22f) else c.s2,
+                        contentColor = if (selected) preview.accent else c.text,
+                        borderColor = if (selected) preview.accent else preview.accent.copy(alpha = 0.35f),
+                        onClick = { onUpdateAppearance(rawAppearance.copy(colorPalette = palette)) },
+                    )
+                }
             }
 
             // Always allow switching back to Standard UI in one tap

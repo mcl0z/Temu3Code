@@ -24,6 +24,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -193,31 +195,12 @@ internal fun MessageRow(
                     script = displayUser.text,
                     modifier = if (layout.wide) Modifier.widthIn(max = layout.bubbleMax.dp) else Modifier.maxWidthFraction(.86f),
                 )
-            } else if (displayUser.text.isNotBlank()) Surface(shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp), color = c.s2, contentColor = c.text,
-                modifier = (if (layout.wide) Modifier.widthIn(max = layout.bubbleMax.dp) else Modifier.maxWidthFraction(.86f)).testTag("user-message-bubble")) {
-                // A message that quotes an assistant response shows the quote as a block, never the raw `t3-citation://` link.
-                val citations = remember(displayUser.text) { collectAssistantCitations(displayUser.text) }
-                Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (displayUser.isSystemEnvelope) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            Icon(TfIcons.Agents, contentDescription = null, modifier = Modifier.size(13.dp), tint = c.muted)
-                            Text(
-                                text = tr("System message", "系统消息"),
-                                style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
-                                color = c.muted,
-                                maxLines = 1,
-                            )
-                        }
-                    }
-                    SelectionContainer {
-                        // A thread reference shows as a chip with its label, never the `t3-context:` link (see UserWords).
-                        if (citations.isEmpty()) UserWords(displayUser.text, Modifier)
-                        else CitedUserText(displayUser.text, citations, Modifier)
-                    }
-                }
+            } else if (displayUser.text.isNotBlank()) {
+                UserMessageBubble(
+                    messageId = message.id,
+                    displayUser = displayUser,
+                    modifier = if (layout.wide) Modifier.widthIn(max = layout.bubbleMax.dp) else Modifier.maxWidthFraction(.86f),
+                )
             }
         } else {
             MarkdownContent(message.text, Modifier.fillMaxWidth(), streaming = message.streaming, streamingId = message.id)
@@ -389,20 +372,26 @@ private fun Modifier.maxWidthFraction(fraction: Float): Modifier = layout { meas
 
 internal val WorkRowText: androidx.compose.ui.text.TextStyle get() = TrefoilType.meta.copy(fontSize = 14.sp, fontWeight = FontWeight.Normal)
 
-private val WorkIcon.vector: ImageVector get() = when (this) {
-    WorkIcon.Read -> TfIcons.File
-    WorkIcon.Edit -> TfIcons.Edit
+internal fun WorkIcon.toImageVector(): ImageVector = when (this) {
+    WorkIcon.Read -> TfIcons.Eye
+    WorkIcon.Edit -> TfIcons.SquarePen
     WorkIcon.Command -> TfIcons.Terminal
     WorkIcon.CodeSearch -> TfIcons.Search
-    WorkIcon.WebSearch, WorkIcon.Browser -> TfIcons.Globe
-    WorkIcon.Device -> TfIcons.Screens
-    WorkIcon.Agent -> TfIcons.Agents
-    WorkIcon.Html -> TfIcons.Scan
+    WorkIcon.WebSearch -> TfIcons.Globe
+    WorkIcon.Browser -> TfIcons.Browser
+    WorkIcon.Device -> TfIcons.Smartphone
+    WorkIcon.Agent -> TfIcons.Bot
+    WorkIcon.Html -> TfIcons.Code
+    WorkIcon.PullRequest -> TfIcons.PullRequest
+    WorkIcon.Todo -> TfIcons.Checklist
+    WorkIcon.Notice -> TfIcons.Bolt
     WorkIcon.Other -> TfIcons.Wrench
     WorkIcon.Mixed -> TfIcons.Hammer
     WorkIcon.Reasoning -> TfIcons.Reasoning
-    WorkIcon.Error -> TfIcons.Alert
+    WorkIcon.Error -> TfIcons.CircleAlert
 }
+
+private val WorkIcon.vector: ImageVector get() = toImageVector()
 
 /** One 26dp row: icon (or spinner) + single-line label + optional trailing content + small chevron when it toggles something. */
 @Composable
@@ -1030,5 +1019,221 @@ private fun WorkflowScriptMessageBubble(
                 }
             }
         }
+    }
+}
+
+private data class CollapsedUserMessageSummary(
+    val collapsible: Boolean,
+    val referenceLabel: String?,
+    val preview: String,
+    val lineCount: Int,
+)
+
+private const val LONG_USER_MESSAGE_CHARS = 220
+private const val LONG_USER_MESSAGE_LINES = 5
+private const val SYSTEM_USER_MESSAGE_CHARS = 100
+private const val SYSTEM_USER_MESSAGE_LINES = 3
+private const val REFERENCED_USER_MESSAGE_CHARS = 120
+
+private fun summarizeCollapsibleUserMessage(
+    displayUser: DisplayUserMessage,
+    citations: List<AssistantCitationMatch>,
+): CollapsedUserMessageSummary {
+    val contextMatches = collectContextLinkMatches(displayUser.text)
+    val referenceLabel = contextMatches.firstOrNull()?.label?.trim()?.takeIf { it.isNotEmpty() }
+    val stripped = buildString(displayUser.text.length) {
+        val excluded = buildList {
+            contextMatches.forEach { add(it.start until it.end) }
+            citations.forEach { add(it.start until it.end) }
+        }.sortedBy { it.first }
+        var cursor = 0
+        for (range in excluded) {
+            if (range.first > cursor) append(displayUser.text, cursor, range.first)
+            if (range.last + 1 > cursor) cursor = range.last + 1
+        }
+        if (cursor < displayUser.text.length) append(displayUser.text, cursor, displayUser.text.length)
+    }.trim()
+    val effectiveText = stripped
+        .ifBlank { citations.firstOrNull()?.citation?.comment?.trim().orEmpty() }
+        .ifBlank { citations.firstOrNull()?.citation?.text?.trim().orEmpty() }
+        .ifBlank { referenceLabel.orEmpty() }
+    val lines = effectiveText.lines()
+    val lineCount = lines.size
+    val charCount = effectiveText.length
+    val collapsible = charCount >= LONG_USER_MESSAGE_CHARS ||
+        lineCount >= LONG_USER_MESSAGE_LINES ||
+        (displayUser.isSystemEnvelope && (charCount >= SYSTEM_USER_MESSAGE_CHARS || lineCount >= SYSTEM_USER_MESSAGE_LINES)) ||
+        (referenceLabel != null && charCount >= REFERENCED_USER_MESSAGE_CHARS)
+    val preview = lines
+        .asSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .take(3)
+        .joinToString(" ")
+        .replace(Regex("\\s+"), " ")
+        .take(180)
+    return CollapsedUserMessageSummary(
+        collapsible = collapsible,
+        referenceLabel = referenceLabel,
+        preview = preview,
+        lineCount = lineCount,
+    )
+}
+
+@Composable
+private fun UserMessageBubble(
+    messageId: String,
+    displayUser: DisplayUserMessage,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    // A message that quotes an assistant response shows the quote as a block, never the raw `t3-citation://` link.
+    val citations = remember(displayUser.text) { collectAssistantCitations(displayUser.text) }
+    val summary = remember(displayUser, citations) { summarizeCollapsibleUserMessage(displayUser, citations) }
+
+    if (!summary.collapsible) {
+        Surface(
+            shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp),
+            color = c.s2,
+            contentColor = c.text,
+            modifier = modifier.testTag("user-message-bubble"),
+        ) {
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (displayUser.isSystemEnvelope) {
+                    SystemEnvelopeTag()
+                }
+                SelectionContainer {
+                    // A thread reference shows as a chip with its label, never the `t3-context:` link (see UserWords).
+                    if (citations.isEmpty()) UserWords(displayUser.text, Modifier)
+                    else CitedUserText(displayUser.text, citations, Modifier)
+                }
+            }
+        }
+        return
+    }
+
+    var expanded by rememberSaveable("user-message-expanded:$messageId") { mutableStateOf(false) }
+    val bubbleShape = if (expanded) RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp) else RoundedCornerShape(20.dp)
+    val toggleLabel = if (expanded) tr("Collapse message", "收起长消息") else tr("Expand message", "展开长消息")
+
+    Surface(
+        shape = bubbleShape,
+        color = c.s2,
+        contentColor = c.text,
+        modifier = modifier.testTag("user-message-bubble"),
+    ) {
+        if (!expanded) {
+            val hasReference = !summary.referenceLabel.isNullOrBlank()
+            Row(
+                modifier = Modifier
+                    .clip(bubbleShape)
+                    .focusRing(bubbleShape)
+                    .handPointer()
+                    .clickable(role = Role.Button, onClickLabel = toggleLabel) { expanded = true }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (displayUser.isSystemEnvelope || hasReference) {
+                    Icon(
+                        imageVector = if (displayUser.isSystemEnvelope) TfIcons.Agents else TfIcons.Link,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp),
+                        tint = c.muted,
+                    )
+                }
+                if (hasReference) {
+                    Text(
+                        text = summary.referenceLabel.orEmpty(),
+                        modifier = Modifier.weight(0.45f, fill = false),
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                        color = c.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (summary.preview.isNotBlank()) {
+                    Text(
+                        text = summary.preview,
+                        modifier = Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = c.text,
+                        maxLines = if (hasReference) 1 else 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Icon(
+                    imageVector = TfIcons.ChevronDown,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                    tint = c.muted,
+                )
+            }
+        } else {
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                val headerShape = RoundedCornerShape(10.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(headerShape)
+                        .focusRing(headerShape)
+                        .handPointer()
+                        .clickable(role = Role.Button, onClickLabel = toggleLabel) { expanded = false }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (displayUser.isSystemEnvelope) {
+                        SystemEnvelopeTag(Modifier.weight(1f))
+                    } else {
+                        Text(
+                            text = if (summary.lineCount > 1) {
+                                tr("${summary.lineCount} lines", "${summary.lineCount} 行")
+                            } else {
+                                tr("Long message", "长消息")
+                            },
+                            modifier = Modifier.weight(1f),
+                            style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                            color = c.muted,
+                            maxLines = 1,
+                        )
+                    }
+                    Text(
+                        text = tr("Collapse", "收起"),
+                        style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                        color = c.muted,
+                        maxLines = 1,
+                    )
+                    Icon(
+                        imageVector = TfIcons.ChevronDown,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp).rotate(180f),
+                        tint = c.muted,
+                    )
+                }
+                SelectionContainer {
+                    if (citations.isEmpty()) UserWords(displayUser.text, Modifier)
+                    else CitedUserText(displayUser.text, citations, Modifier)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SystemEnvelopeTag(modifier: Modifier = Modifier) {
+    val c = Tf.colors
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Icon(TfIcons.Agents, contentDescription = null, modifier = Modifier.size(13.dp), tint = c.muted)
+        Text(
+            text = tr("System message", "系统消息"),
+            style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+            color = c.muted,
+            maxLines = 1,
+        )
     }
 }

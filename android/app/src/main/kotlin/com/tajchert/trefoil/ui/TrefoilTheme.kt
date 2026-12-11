@@ -33,6 +33,7 @@ import com.tajchert.trefoil.ui.platform.platformInterFontFamily
 import com.tajchert.trefoil.ui.platform.platformMonoFontFamily
 import com.tajchert.trefoil.ui.platform.platformSystemSansFontFamily
 import com.tajchert.trefoil.ui.settings.AppCodeFont
+import com.tajchert.trefoil.ui.settings.AppColorPalette
 import com.tajchert.trefoil.ui.settings.AppThemeMode
 import com.tajchert.trefoil.ui.settings.AppUiFont
 import com.tajchert.trefoil.ui.settings.ClientAppearanceSettings
@@ -80,6 +81,132 @@ val TrefoilLight = TrefoilColors(
     green = Color(0xFF1E7A3A), red = Color(0xFFB3261E),
     sheet = Color(0xFFFFFFFF), rail = Color(0xFFEDF0EE), scrim = Color(0x61111514),
 )
+
+val OceanDark = TrefoilDark.copy(
+    bg = Color(0xFF0C1118), s1 = Color(0xFF121923), s2 = Color(0xFF1A2433), s3 = Color(0xFF233044), line = Color(0xFF223045),
+    text = Color(0xFFEBF2FA), muted = Color(0xFF93A5BC),
+    accent = Color(0xFF66B2FF), accentSoft = Color(0xFF162C46), onAccent = Color(0xFF061B33),
+    sheet = Color(0xFF141C27), rail = Color(0xFF090D13),
+)
+
+val OceanLight = TrefoilLight.copy(
+    bg = Color(0xFFF4F7FB), s1 = Color(0xFFFFFFFF), s2 = Color(0xFFE8EFF7), s3 = Color(0xFFDCE6F2), line = Color(0xFFD5E0EC),
+    text = Color(0xFF0F1722), muted = Color(0xFF526278),
+    accent = Color(0xFF1766C2), accentSoft = Color(0xFFD9EAFC), onAccent = Color(0xFFFFFFFF),
+    sheet = Color(0xFFFFFFFF), rail = Color(0xFFEAF0F7),
+)
+
+val VioletDark = TrefoilDark.copy(
+    bg = Color(0xFF100E16), s1 = Color(0xFF171420), s2 = Color(0xFF211D2D), s3 = Color(0xFF2D273D), line = Color(0xFF2B253A),
+    text = Color(0xFFF0EDF7), muted = Color(0xFFA29AB5),
+    accent = Color(0xFFB69DF8), accentSoft = Color(0xFF2A2145), onAccent = Color(0xFF1D1038),
+    sheet = Color(0xFF191623), rail = Color(0xFF0C0A11),
+)
+
+val VioletLight = TrefoilLight.copy(
+    bg = Color(0xFFF7F5FB), s1 = Color(0xFFFFFFFF), s2 = Color(0xFFEEEAF6), s3 = Color(0xFFE3DDF0), line = Color(0xFFDDD6EB),
+    text = Color(0xFF181424), muted = Color(0xFF605975),
+    accent = Color(0xFF6A48C8), accentSoft = Color(0xFFE9E1FC), onAccent = Color(0xFFFFFFFF),
+    sheet = Color(0xFFFFFFFF), rail = Color(0xFFEFECF6),
+)
+
+val AmberDark = TrefoilDark.copy(
+    bg = Color(0xFF13110E), s1 = Color(0xFF1B1814), s2 = Color(0xFF25211B), s3 = Color(0xFF322C24), line = Color(0xFF302A22),
+    text = Color(0xFFF4EFE8), muted = Color(0xFFABA091),
+    accent = Color(0xFFF5B85C), accentSoft = Color(0xFF392912), onAccent = Color(0xFF291A04),
+    sheet = Color(0xFF1E1A15), rail = Color(0xFF0E0C0A),
+)
+
+val AmberLight = TrefoilLight.copy(
+    bg = Color(0xFFFAF7F2), s1 = Color(0xFFFFFFFF), s2 = Color(0xFFF1EAE0), s3 = Color(0xFFE7DDD0), line = Color(0xFFE2D8CA),
+    text = Color(0xFF1D1811), muted = Color(0xFF6B5F50),
+    accent = Color(0xFFB86609), accentSoft = Color(0xFFFCEBD2), onAccent = Color(0xFFFFFFFF),
+    sheet = Color(0xFFFFFFFF), rail = Color(0xFFF3ECE2),
+)
+
+val RoseDark = TrefoilDark.copy(
+    bg = Color(0xFF140F12), s1 = Color(0xFF1C1519), s2 = Color(0xFF271E23), s3 = Color(0xFF35282F), line = Color(0xFF33262D),
+    text = Color(0xFFF6EEF2), muted = Color(0xFFB09AA5),
+    accent = Color(0xFFF291B4), accentSoft = Color(0xFF3E1E2B), onAccent = Color(0xFF300B19),
+    sheet = Color(0xFF1F171B), rail = Color(0xFF0F0B0D),
+)
+
+val RoseLight = TrefoilLight.copy(
+    bg = Color(0xFFFBF6F8), s1 = Color(0xFFFFFFFF), s2 = Color(0xFFF3E9EE), s3 = Color(0xFFEADCE3), line = Color(0xFFE5D5DD),
+    text = Color(0xFF201319), muted = Color(0xFF705864),
+    accent = Color(0xFFB9386B), accentSoft = Color(0xFFFCE1EB), onAccent = Color(0xFFFFFFFF),
+    sheet = Color(0xFFFFFFFF), rail = Color(0xFFF5EBF0),
+)
+
+val OledDark = TrefoilDark.copy(
+    bg = Color(0xFF000000), s1 = Color(0xFF0E1010), s2 = Color(0xFF171A1A), s3 = Color(0xFF232727), line = Color(0xFF1F2323),
+    text = Color(0xFFF4F6F5), muted = Color(0xFF969F9D),
+    accent = Color(0xFF8EDB9B), accentSoft = Color(0xFF162B1C), onAccent = Color(0xFF071E0D),
+    sheet = Color(0xFF101212), rail = Color(0xFF000000),
+)
+
+val OledLight = TrefoilLight.copy(
+    bg = Color(0xFFFFFFFF), s1 = Color(0xFFFAFAFA), s2 = Color(0xFFF0F1F1), s3 = Color(0xFFE4E6E6), line = Color(0xFFE2E4E4),
+    text = Color(0xFF0D0F0F), muted = Color(0xFF5A6260),
+    accent = Color(0xFF181B1A), accentSoft = Color(0xFFE6E9E8), onAccent = Color(0xFFFFFFFF),
+    sheet = Color(0xFFFFFFFF), rail = Color(0xFFF5F6F6),
+)
+
+val NordDark = TrefoilDark.copy(
+    bg = Color(0xFF1C212B), s1 = Color(0xFF242A36), s2 = Color(0xFF2E3544), s3 = Color(0xFF394254), line = Color(0xFF353E4F),
+    text = Color(0xFFECEFF4), muted = Color(0xFFA0AEC0),
+    accent = Color(0xFF88C0D0), accentSoft = Color(0xFF223742), onAccent = Color(0xFF0B1F26),
+    sheet = Color(0xFF262D3A), rail = Color(0xFF171B24),
+)
+
+val NordLight = TrefoilLight.copy(
+    bg = Color(0xFFF2F5F9), s1 = Color(0xFFFFFFFF), s2 = Color(0xFFE5ECF3), s3 = Color(0xFFD8E2EC), line = Color(0xFFD3DDE7),
+    text = Color(0xFF242933), muted = Color(0xFF5C6A7E),
+    accent = Color(0xFF3B7A9E), accentSoft = Color(0xFFD8ECF5), onAccent = Color(0xFFFFFFFF),
+    sheet = Color(0xFFFFFFFF), rail = Color(0xFFE8EEF5),
+)
+
+val CatppuccinDark = TrefoilDark.copy(
+    bg = Color(0xFF181825), s1 = Color(0xFF1E1E2E), s2 = Color(0xFF28283C), s3 = Color(0xFF34344D), line = Color(0xFF313244),
+    text = Color(0xFFCDD6F4), muted = Color(0xFFA6ADC8),
+    accent = Color(0xFFCBA6F7), accentSoft = Color(0xFF312647), onAccent = Color(0xFF1E1233),
+    amber = Color(0xFFF9E2AF), amberSoft = Color(0xFF3A3222),
+    blue = Color(0xFF89B4FA), blueSoft = Color(0xFF1E2B44),
+    green = Color(0xFFA6E3A1), red = Color(0xFFF38BA8),
+    sheet = Color(0xFF212133), rail = Color(0xFF141420),
+)
+
+val CatppuccinLight = TrefoilLight.copy(
+    bg = Color(0xFFEFF1F5), s1 = Color(0xFFFFFFFF), s2 = Color(0xFFE6E9EF), s3 = Color(0xFFDCE0E8), line = Color(0xFFD5DAE4),
+    text = Color(0xFF4C4F69), muted = Color(0xFF6C6F85),
+    accent = Color(0xFF8839EF), accentSoft = Color(0xFFEAE0FB), onAccent = Color(0xFFFFFFFF),
+    amber = Color(0xFFDF8E1D), amberSoft = Color(0xFFFAECD6),
+    blue = Color(0xFF1E66F5), blueSoft = Color(0xFFDCE7FC),
+    green = Color(0xFF40A02B), red = Color(0xFFD20F39),
+    sheet = Color(0xFFFFFFFF), rail = Color(0xFFE6E9EF),
+)
+
+fun resolveTrefoilColors(palette: AppColorPalette, dark: Boolean): TrefoilColors = when (palette) {
+    AppColorPalette.Trefoil -> if (dark) TrefoilDark else TrefoilLight
+    AppColorPalette.Ocean -> if (dark) OceanDark else OceanLight
+    AppColorPalette.Violet -> if (dark) VioletDark else VioletLight
+    AppColorPalette.Amber -> if (dark) AmberDark else AmberLight
+    AppColorPalette.Rose -> if (dark) RoseDark else RoseLight
+    AppColorPalette.Oled -> if (dark) OledDark else OledLight
+    AppColorPalette.Nord -> if (dark) NordDark else NordLight
+    AppColorPalette.Catppuccin -> if (dark) CatppuccinDark else CatppuccinLight
+}
+
+fun appColorPaletteLabel(palette: AppColorPalette): String = when (palette) {
+    AppColorPalette.Trefoil -> l10n("Mint (Default)", "薄荷绿（默认）")
+    AppColorPalette.Ocean -> l10n("Ocean Blue", "深海蓝")
+    AppColorPalette.Violet -> l10n("Aurora Violet", "极光紫")
+    AppColorPalette.Amber -> l10n("Warm Amber", "琥珀金")
+    AppColorPalette.Rose -> l10n("Sakura Rose", "绯樱粉")
+    AppColorPalette.Oled -> l10n("Pure Black OLED", "纯黑极简")
+    AppColorPalette.Nord -> l10n("Nord Frost", "北欧青岚")
+    AppColorPalette.Catppuccin -> l10n("Catppuccin", "摩卡紫韵")
+}
 
 val LocalTrefoilColors = staticCompositionLocalOf { TrefoilDark }
 
@@ -204,7 +331,7 @@ fun TrefoilTheme(
         AppThemeMode.Light -> false
         AppThemeMode.System -> darkTheme
     }
-    val tokens = if (useDark) TrefoilDark else TrefoilLight
+    val tokens = resolveTrefoilColors(appearance.colorPalette, useDark)
     val uiFontFamily = resolveUiFontFamily(appearance.uiFont)
     val codeFontFamily = resolveCodeFontFamily(appearance.codeFont)
     val codeFontSize = appearance.codeFontSizeSp.coerceIn(MIN_CODE_FONT_SIZE_SP, MAX_CODE_FONT_SIZE_SP)

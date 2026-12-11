@@ -66,18 +66,22 @@ class ThreadHandoffTest {
     }
 
     @Test fun supportNeedsLinksThreadImportAndLinkingOn() {
-        fun config(peerLinks: String?, threadImport: String?, enabled: String?) = json(buildString {
+        fun config(peerLinks: String?, threadImport: String?, enabled: String?, policyLinked: String? = null) = json(buildString {
             append("""{"environment":{"capabilities":{""")
             append(listOfNotNull(peerLinks?.let { "\"peerLinks\":$it" }, threadImport?.let { "\"threadImport\":$it" }).joinToString(","))
             append("""}},"settings":{""")
             enabled?.let { append("\"linkedEnvironmentsEnabled\":$it") }
-            append("}}")
+            append("}")
+            policyLinked?.let { append(""","managedPolicy":{"limits":{"linkedEnvironments":$it}}""") }
+            append("}")
         })
         assertTrue(threadHandoffSupported(config("true", "true", "true")))
         assertFalse("Older servers advertise neither", threadHandoffSupported(config(null, null, null)))
         assertFalse(threadHandoffSupported(config("true", null, "true")))
         assertFalse(threadHandoffSupported(config("true", "true", "false")))
-        assertFalse(threadHandoffSupported(config("true", "true", null)))
+        assertTrue("T3 #52140 omits linkedEnvironmentsEnabled when always-on", threadHandoffSupported(config("true", "true", null)))
+        assertFalse("Managed policy can disable linked environments", threadHandoffSupported(config("true", "true", null, policyLinked = "false")))
+        assertTrue(threadHandoffSupported(config("true", "true", null, policyLinked = "true")))
         assertFalse(threadHandoffSupported(config("\"true\"", "true", "true")))
     }
 

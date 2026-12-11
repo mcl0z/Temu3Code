@@ -97,6 +97,8 @@ import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.TrefoilMark
 import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.WorkingSpinner
+import com.tajchert.trefoil.ui.appColorPaletteLabel
+import com.tajchert.trefoil.ui.resolveTrefoilColors
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.handPointer
@@ -881,6 +883,62 @@ private fun AppearanceSettingsSection(
                 selected = appearance.themeMode,
                 onSelect = { actions.onUpdateAppearance(appearance.copy(themeMode = it)) },
             )
+        }
+        HorizontalDivider(color = c.line)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(tr("Color palette", "配色方案"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                AppColorPalette.entries.chunked(2).forEach { rowPalettes ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        rowPalettes.forEach { palette ->
+                            val isSelected = appearance.colorPalette == palette
+                            val preview = resolveTrefoilColors(palette, c.isDark)
+                            Surface(
+                                onClick = { actions.onUpdateAppearance(appearance.copy(colorPalette = palette)) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isSelected) c.accentSoft else c.s2,
+                                border = BorderStroke(1.dp, if (isSelected) c.accent else c.line),
+                                modifier = Modifier.weight(1f).focusRing(RoundedCornerShape(12.dp)).handPointer(),
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Box(
+                                            Modifier.size(12.dp).clip(CircleShape)
+                                                .background(preview.bg)
+                                                .border(BorderStroke(1.dp, preview.line), CircleShape),
+                                        )
+                                        Box(
+                                            Modifier.size(12.dp).clip(CircleShape)
+                                                .background(preview.s2)
+                                                .border(BorderStroke(1.dp, preview.line), CircleShape),
+                                        )
+                                        Box(
+                                            Modifier.size(12.dp).clip(CircleShape)
+                                                .background(preview.accent),
+                                        )
+                                    }
+                                    Text(
+                                        appColorPaletteLabel(palette),
+                                        modifier = Modifier.weight(1f),
+                                        style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold, fontSize = 13.sp),
+                                        color = c.text,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (isSelected) {
+                                        Icon(TfIcons.Check, null, Modifier.size(15.dp), tint = c.accent)
+                                    }
+                                }
+                            }
+                        }
+                        if (rowPalettes.size == 1) Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
         }
         HorizontalDivider(color = c.line)
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

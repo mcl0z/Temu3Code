@@ -676,7 +676,7 @@ internal fun BackgroundWorkRow(
                             }
                         } else {
                             val badgeIcon = when (item.kind) {
-                                "subagent" -> TfIcons.Agents
+                                "subagent" -> TfIcons.Bot
                                 "command" -> TfIcons.Terminal
                                 else -> TfIcons.Reasoning
                             }

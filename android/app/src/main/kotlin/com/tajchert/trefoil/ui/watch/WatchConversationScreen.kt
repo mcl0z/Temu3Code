@@ -13,9 +13,12 @@ import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -33,13 +36,22 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
@@ -59,6 +71,7 @@ internal data class WatchLiveStatusOverlay(
     val providers: List<ProviderInstance> = emptyList(),
     val models: List<ModelOption> = emptyList(),
     val onOpenSubagentThread: ((String) -> Unit)? = null,
+    val onStopSubagent: ((String) -> Unit)? = null,
     val queuedMessages: List<QueuedMessage> = emptyList(),
     val queueHeld: Boolean = false,
     val queueBusy: Boolean = false,
@@ -448,12 +461,14 @@ private fun BoxScope.WatchBottomBarHost(
                 roster = roster,
                 providers = liveStatus.providers,
                 models = liveStatus.models,
+                canWrite = liveStatus.canWrite,
                 onOpenSubagentThread = liveStatus.onOpenSubagentThread?.let { openThread ->
                     { childId ->
                         subagentsSheetOpen = false
                         openThread(childId)
                     }
                 },
+                onStopSubagent = liveStatus.onStopSubagent,
                 onClose = { subagentsSheetOpen = false },
             )
         }
@@ -713,13 +728,16 @@ private fun WatchSubagentsOverlay(
     roster: SubagentRoster,
     providers: List<ProviderInstance>,
     models: List<ModelOption>,
+    canWrite: Boolean,
     onOpenSubagentThread: ((String) -> Unit)?,
+    onStopSubagent: ((String) -> Unit)?,
     onClose: () -> Unit,
 ) {
     val c = Tf.colors
     val listState = rememberLazyListState()
     val hasLive = roster.liveCount > 0
     var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    var stoppingIds by remember { mutableStateOf(emptySet<String>()) }
     LaunchedEffect(hasLive) {
         if (!hasLive) return@LaunchedEffect
         while (true) {
@@ -757,17 +775,19 @@ private fun WatchSubagentsOverlay(
             val title = remember(subagent.id, subagent.title, subagent.prompt) { subagentRowTitle(subagent) }
             val statusLabel = subagentStatusLabel(subagent.status)
             val elapsedText = subagentElapsedMs(subagent, nowMs)?.let(::formatSubagentDuration)
-            val workflowText = remember(subagent.workflow) { subagentWorkflowSummary(subagent) }
+            val workflowText = remember(subagent.workflow) { localizedSubagentWorkflowSummary(subagent) }
             val modelLine = remember(subagent.providerInstanceId, subagent.selectionInstanceId, subagent.model, subagent.selectionModel, subagent.selectionOptions, providers, models) {
                 subagentModelLine(subagent, providers, models)
             }
             val detail = remember(subagent.status, subagent.progress, subagent.result) { subagentDetail(subagent) }
             val openThreadId = remember(subagent.childThreadId) { subagentOpenThreadId(subagent) }
             val canOpen = openThreadId != null && onOpenSubagentThread != null
+            val isStopping = subagent.id in stoppingIds && subagent.isActive
+            val canStop = subagent.canStop && canWrite && onStopSubagent != null && !isStopping
+            val showStop = canStop || isStopping
+            val workflowAgents = subagent.workflow?.agents.orEmpty()
 
             Surface(
-                onClick = { if (openThreadId != null) onOpenSubagentThread?.invoke(openThreadId) },
-                enabled = canOpen,
                 shape = RoundedCornerShape(16.dp),
                 color = c.s1,
                 border = BorderStroke(
@@ -781,66 +801,283 @@ private fun WatchSubagentsOverlay(
                 ),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(
-                    Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                Column(Modifier.fillMaxWidth()) {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .then(
+                                if (canOpen) {
+                                    Modifier.clickable { onOpenSubagentThread?.invoke(openThreadId!!) }
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .padding(
+                                start = 10.dp,
+                                end = 10.dp,
+                                top = 8.dp,
+                                bottom = if (workflowAgents.isEmpty()) 8.dp else 5.dp,
+                            ),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        when (tone) {
-                            SubagentTone.Working -> WorkingSpinner(size = 11.dp)
-                            SubagentTone.Completed -> Icon(TfIcons.Check, null, Modifier.size(12.dp), tint = c.accent)
-                            SubagentTone.Failed -> Icon(TfIcons.Close, null, Modifier.size(12.dp), tint = c.red)
-                            SubagentTone.Stopped -> Box(Modifier.size(7.dp).background(c.muted.copy(alpha = 0.6f), CircleShape))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            when (tone) {
+                                SubagentTone.Working -> WorkingSpinner(size = 11.dp)
+                                SubagentTone.Completed -> Icon(TfIcons.Check, null, Modifier.size(12.dp), tint = c.accent)
+                                SubagentTone.Failed -> Icon(TfIcons.Close, null, Modifier.size(12.dp), tint = c.red)
+                                SubagentTone.Stopped -> Box(Modifier.size(7.dp).background(c.muted.copy(alpha = 0.6f), CircleShape))
+                            }
+                            Text(
+                                text = title,
+                                style = TrefoilType.meta.copy(
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                color = c.text,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (showStop) {
+                                WatchCompactStopSubagentButton(
+                                    title = title,
+                                    stopping = isStopping,
+                                    onStop = {
+                                        if (canStop) {
+                                            stoppingIds = stoppingIds + subagent.id
+                                            onStopSubagent?.invoke(subagent.id)
+                                        }
+                                    },
+                                )
+                            }
+                            if (canOpen) {
+                                Icon(TfIcons.ChevronRight, null, Modifier.size(13.dp), tint = c.muted)
+                            }
                         }
+                        val metaLine = listOfNotNull(statusLabel, elapsedText, workflowText).joinToString(" · ")
+                        if (metaLine.isNotEmpty()) {
+                            Text(
+                                text = metaLine,
+                                style = TrefoilType.meta.copy(
+                                    fontSize = 10.sp,
+                                    fontWeight = if (tone == SubagentTone.Working) FontWeight.SemiBold else FontWeight.Normal,
+                                    fontFeatureSettings = "tnum",
+                                ),
+                                color = accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (!modelLine.isNullOrBlank()) {
+                            Text(
+                                text = modelLine,
+                                style = TrefoilType.meta.copy(fontSize = 10.sp),
+                                color = c.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (!detail.isNullOrBlank()) {
+                            Text(
+                                text = detail,
+                                style = TrefoilType.meta.copy(fontSize = 10.5.sp),
+                                color = c.text.copy(alpha = 0.82f),
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (workflowAgents.isNotEmpty()) {
+                        WatchWorkflowMembersTree(
+                            agents = workflowAgents,
+                            providerInstanceId = subagent.providerInstanceId ?: subagent.selectionInstanceId,
+                            models = models,
+                            onOpenSubagentThread = onOpenSubagentThread,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Compact 24dp circular red Stop button for Watch subagent cards. Avoids Material IconButton's
+ * 48dp minimum target padding so narrow circular watch rows never clip or squeeze titles.
+ */
+@Composable
+private fun WatchCompactStopSubagentButton(
+    title: String,
+    stopping: Boolean,
+    onStop: () -> Unit,
+) {
+    val c = Tf.colors
+    val label = if (stopping) tr("Stopping $title", "正在停止 $title") else tr("Stop $title", "停止 $title")
+    val interaction = remember { MutableInteractionSource() }
+    Box(
+        modifier = Modifier
+            .size(24.dp)
+            .clip(CircleShape)
+            .background(c.red.copy(alpha = if (stopping) 0.12f else 0.18f), CircleShape)
+            .border(1.dp, c.red.copy(alpha = if (stopping) 0.30f else 0.55f), CircleShape)
+            .semantics {
+                contentDescription = label
+                role = Role.Button
+            }
+            .then(
+                if (!stopping) {
+                    Modifier.clickable(role = Role.Button, onClickLabel = label, onClick = onStop)
+                } else {
+                    Modifier.clickable(
+                        interactionSource = interaction,
+                        indication = null,
+                        onClick = {},
+                    )
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (stopping) {
+            WorkingSpinner(size = 10.dp, color = c.red)
+        } else {
+            Icon(
+                imageVector = TfIcons.Stop,
+                contentDescription = null,
+                modifier = Modifier.size(10.dp),
+                tint = c.red,
+            )
+        }
+    }
+}
+
+/**
+ * Compact pure-Compose Canvas tree of workflow member agents nested beneath a workflow card on Watch:
+ * draws vertical trunk + rounded-L branches and terminates cleanly at the last member.
+ */
+@Composable
+private fun WatchWorkflowMembersTree(
+    agents: List<SubagentWorkflowAgent>,
+    providerInstanceId: String?,
+    models: List<ModelOption>,
+    onOpenSubagentThread: ((String) -> Unit)?,
+) {
+    val c = Tf.colors
+    val activeLineColor = c.blue.copy(alpha = 0.45f)
+    val inactiveLineColor = c.line
+    Column(Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
+        agents.forEachIndexed { index, member ->
+            val isLast = index == agents.lastIndex
+            val tone = workflowAgentTone(member.state)
+            val branchActive = tone == SubagentTone.Working
+            val nextSiblingsActive = agents.drop(index + 1).any { workflowAgentTone(it.state) == SubagentTone.Working }
+            val memberAccent = when (tone) {
+                SubagentTone.Working -> c.blue
+                SubagentTone.Completed -> c.accent
+                SubagentTone.Failed -> c.red
+                SubagentTone.Stopped -> c.muted
+            }
+            val memberTitle = remember(member.index, member.label) {
+                formatSubagentDisplayTitle(member.label.trim().ifEmpty { l10n("Agent ${member.index + 1}", "代理 ${member.index + 1}") })
+            }
+            val memberStatus = workflowAgentStatusLabel(member.state)
+            val memberModel = remember(member.model, providerInstanceId, models) {
+                workflowAgentModelLabel(member.model, providerInstanceId, models)
+            }
+            val memberThreadId = member.childThreadId?.takeIf { it.isNotBlank() }
+            val canOpenMember = memberThreadId != null && onOpenSubagentThread != null
+
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min)
+                    .then(
+                        if (canOpenMember) {
+                            Modifier.clickable { onOpenSubagentThread?.invoke(memberThreadId!!) }
+                        } else {
+                            Modifier
+                        },
+                    ),
+            ) {
+                Canvas(Modifier.matchParentSize()) {
+                    val strokePx = 1.dp.toPx()
+                    val strokeStyle = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    val parentRawX = 15.dp.toPx()
+                    val endRawX = 24.dp.toPx()
+                    val nodeY = 12.dp.toPx().coerceAtMost(size.height / 2f)
+                    val r = minOf(5.dp.toPx(), (endRawX - parentRawX).coerceAtLeast(0f), nodeY)
+                    val isRtl = layoutDirection == LayoutDirection.Rtl
+                    fun mapX(rawX: Float): Float = if (isRtl) size.width - rawX else rawX
+
+                    val parentX = mapX(parentRawX)
+                    val curveEndX = mapX(parentRawX + r)
+                    val endX = mapX(endRawX)
+
+                    if (!isLast) {
+                        drawLine(
+                            color = if (nextSiblingsActive) activeLineColor else inactiveLineColor,
+                            start = Offset(parentX, 0f),
+                            end = Offset(parentX, size.height),
+                            strokeWidth = strokePx,
+                            cap = StrokeCap.Butt,
+                        )
+                    }
+                    val elbow = Path().apply {
+                        moveTo(parentX, 0f)
+                        lineTo(parentX, (nodeY - r).coerceAtLeast(0f))
+                        quadraticTo(parentX, nodeY, curveEndX, nodeY)
+                        lineTo(endX, nodeY)
+                    }
+                    drawPath(
+                        path = elbow,
+                        color = if (branchActive) activeLineColor else inactiveLineColor,
+                        style = strokeStyle,
+                    )
+                }
+
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(start = 26.dp, end = 10.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Box(Modifier.size(10.dp), contentAlignment = Alignment.Center) {
+                        when (tone) {
+                            SubagentTone.Working -> WorkingSpinner(size = 8.dp)
+                            SubagentTone.Completed -> Icon(TfIcons.Check, null, Modifier.size(9.dp), tint = c.accent)
+                            SubagentTone.Failed -> Icon(TfIcons.Close, null, Modifier.size(9.dp), tint = c.red)
+                            SubagentTone.Stopped -> Box(Modifier.size(5.dp).background(c.muted.copy(alpha = 0.6f), CircleShape))
+                        }
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                         Text(
-                            text = title,
+                            text = memberTitle,
                             style = TrefoilType.meta.copy(
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 10.5.sp,
+                                fontWeight = if (branchActive) FontWeight.SemiBold else FontWeight.Medium,
                             ),
                             color = c.text,
-                            maxLines = 2,
+                            maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
                         )
-                        if (canOpen) {
-                            Icon(TfIcons.ChevronRight, null, Modifier.size(13.dp), tint = c.muted)
-                        }
-                    }
-                    val metaLine = listOfNotNull(statusLabel, elapsedText, workflowText).joinToString(" · ")
-                    if (metaLine.isNotEmpty()) {
+                        val memberMeta = listOfNotNull(
+                            memberStatus,
+                            memberModel,
+                            member.phaseTitle?.trim()?.takeIf { it.isNotEmpty() },
+                        ).joinToString(" · ")
                         Text(
-                            text = metaLine,
-                            style = TrefoilType.meta.copy(
-                                fontSize = 10.sp,
-                                fontWeight = if (tone == SubagentTone.Working) FontWeight.SemiBold else FontWeight.Normal,
-                                fontFeatureSettings = "tnum",
-                            ),
-                            color = accent,
+                            text = memberMeta,
+                            style = TrefoilType.meta.copy(fontSize = 9.5.sp),
+                            color = if (branchActive || tone == SubagentTone.Failed) memberAccent else c.muted,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (!modelLine.isNullOrBlank()) {
-                        Text(
-                            text = modelLine,
-                            style = TrefoilType.meta.copy(fontSize = 10.sp),
-                            color = c.muted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (!detail.isNullOrBlank()) {
-                        Text(
-                            text = detail,
-                            style = TrefoilType.meta.copy(fontSize = 10.5.sp),
-                            color = c.text.copy(alpha = 0.82f),
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                    if (canOpenMember) {
+                        Icon(TfIcons.ChevronRight, null, Modifier.size(11.dp), tint = c.muted)
                     }
                 }
             }
@@ -1379,6 +1616,7 @@ internal fun WatchConversationScreen(
     onOpenReply: () -> Unit,
     onOpenThreadInfo: () -> Unit,
     onOpenModelPicker: () -> Unit,
+    onStopSubagent: ((String) -> Unit)? = null,
 ) {
     val chrome = remember(threadId, onOpenReply, onOpenModelPicker, onOpenThreadInfo, onBack, onStop) {
         WatchConversationChrome(
@@ -1418,6 +1656,7 @@ internal fun WatchConversationScreen(
         state.providers,
         state.models,
         onOpenThread,
+        onStopSubagent,
         state.queuedMessages,
         state.queueHeld,
         queueBusy,
@@ -1434,6 +1673,7 @@ internal fun WatchConversationScreen(
             providers = state.providers,
             models = state.models,
             onOpenSubagentThread = onOpenThread,
+            onStopSubagent = onStopSubagent,
             queuedMessages = state.queuedMessages,
             queueHeld = state.queueHeld,
             queueBusy = queueBusy,

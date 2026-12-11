@@ -78,6 +78,16 @@ data class ThreadSummary(
     val linkOrigin: ThreadLinkOrigin? = null,
     /** T3 `delegatedFrom`: a linked environment's thread delegated this one, so its outcome reaches the user through that parent. */
     val delegatedFrom: ThreadDelegatedFrom? = null,
+    /** T3 `pendingBackgroundTasks[]` has an entry with `needsUserAction: true`. */
+    val backgroundWorkNeedsUserAction: Boolean = false,
+    /** Newest `needsUserActionAt` among `pendingBackgroundTasks[]` entries with `needsUserAction: true`. */
+    val backgroundWorkUserActionAt: String? = null,
+    /** T3 `subagentUserWait` id for the winning `needsUserAction` background task (`background:<taskId>[@<at>]`). */
+    val backgroundWorkUserWaitId: String? = null,
+    /** Whether `pendingBackgroundTasks[]` holds a non-pull-request-watch monitor (needed for sparse `latestRunBackgroundWake` patches). */
+    val hasPendingMonitor: Boolean = false,
+    /** T3 shell `group`: optional group `{id, name}` this thread belongs to; blanked while [ClientState.threadGroupsEnabled] is off. */
+    val group: ThreadGroup? = null,
     /** Derived from child shells for presentation; never supplied by a shell row, so never cached. */
     @Transient val pendingChildRequestKind: String? = null,
 )
@@ -491,6 +501,10 @@ data class ClientState(
     val hostPressure: HostPressure? = null,
     /** Server-paged older history of the selected thread; see [ThreadHistoryState] and [TrefoilClient.loadEarlierHistory]. */
     val threadHistory: ThreadHistoryState = ThreadHistoryState(),
+    /** Server `environment.capabilities.threadGroups` (JSON `true` only). */
+    val threadGroupsSupported: Boolean = false,
+    /** Server `settings.threadGroupsEnabled` (JSON `true` only); off until config loads and on disconnect. */
+    val threadGroupsEnabled: Boolean = false,
     /** Session grants `access:write` scope. */
     val canWriteAccess: Boolean = false,
     /** Live server settings mirrored from config snapshot and `settingsUpdated`. */

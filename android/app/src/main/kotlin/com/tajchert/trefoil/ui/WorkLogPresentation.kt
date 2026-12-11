@@ -26,7 +26,7 @@ import kotlinx.serialization.json.contentOrNull
  */
 
 /** Glyph for a work row; mapped to an icon by the UI. Mirrors T3 `toolGroupSummaryIconName`/`workEntryIconName`. */
-internal enum class WorkIcon { Read, Edit, Command, CodeSearch, WebSearch, Browser, Device, Agent, Html, Other, Mixed, Reasoning, Error }
+internal enum class WorkIcon { Read, Edit, Command, CodeSearch, WebSearch, Browser, Device, Agent, Html, PullRequest, Todo, Notice, Other, Mixed, Reasoning, Error }
 
 /** Header for a multi-entry tool group ("Ran 1 command and read 2 files"). [hasFailure] is for accessibility only. */
 internal data class WorkGroupSummary(val label: String, val icon: WorkIcon, val hasFailure: Boolean)
@@ -135,11 +135,34 @@ internal val ToolActivity.noticeMessage: String get() = detail.trim().ifBlank { 
 /** T3 shows every `system_notice` except `level: "info"` as a `runtime.warning`: amber alert icon and amber label. */
 internal val ToolActivity.isWarningNotice: Boolean get() = kind == "system_notice" && noticeLevel != "info"
 
-internal fun workEntryIcon(activity: ToolActivity): WorkIcon = when (activity.kind) {
-    "error" -> WorkIcon.Error
-    "reasoning" -> WorkIcon.Reasoning
-    "subagent" -> WorkIcon.Agent
-    else -> activity.workAction.icon
+private val pullRequestToolNames = setOf(
+    "link_pull_request", "link_pull_requests", "unlink_pull_request", "unlink_pull_requests",
+    "list_thread_pull_requests", "watch_pull_request", "unwatch_pull_request",
+    "write_pull_request_guides", "read_pull_request_guide",
+    "pull_request_read", "pull_request_list", "pull_request_create", "pull_request_update",
+    "pull_request_respond", "pull_request_review", "pull_request_merge",
+)
+
+private val agentToolNames = setOf(
+    "delegate_task", "task_status", "task_cancel", "t3_workflow", "t3_workflow_stop",
+)
+
+internal fun workEntryIcon(activity: ToolActivity): WorkIcon {
+    when (activity.kind) {
+        "error" -> return WorkIcon.Error
+        "reasoning" -> return WorkIcon.Reasoning
+        "subagent" -> return WorkIcon.Agent
+        "todo_list" -> return WorkIcon.Todo
+        "system_notice" -> return if (activity.isWarningNotice) WorkIcon.Error else WorkIcon.Notice
+    }
+    val toolName = activity.t3ToolName
+    if (toolName != null) {
+        when (toolName) {
+            in pullRequestToolNames -> return WorkIcon.PullRequest
+            in agentToolNames -> return WorkIcon.Agent
+        }
+    }
+    return activity.workAction.icon
 }
 
 /**
@@ -206,6 +229,9 @@ internal fun conciseLiveToolStatusLabel(activity: ToolActivity): String {
         WorkIcon.Device -> l10n("Checking device…", "操作设备中…")
         WorkIcon.Agent -> l10n("Running agent…", "运行子代理中…")
         WorkIcon.Html -> l10n("Rendering preview…", "渲染预览中…")
+        WorkIcon.PullRequest -> l10n("Updating pull request…", "处理 PR 中…")
+        WorkIcon.Todo -> l10n("Updating tasks…", "更新任务中…")
+        WorkIcon.Notice -> l10n("Working…", "处理中…")
         WorkIcon.Reasoning -> l10n("Thinking", "思考中")
         WorkIcon.Other, WorkIcon.Mixed, WorkIcon.Error -> l10n("Running tool…", "运行工具中…")
     }
@@ -440,17 +466,18 @@ private fun resolveT3ActionToolName(name: String, action: String): String? = whe
     else -> null
 }
 
-/** T3 `parseT3McpToolName` on the title (Trefoil keeps the raw tool name there when the item has no title). */
-private val ToolActivity.t3Tool: T3Tool? get() {
+private val ToolActivity.t3ToolName: String? get() {
     if (kind != "dynamic_tool" && kind != "mcp_tool_call" && kind != "tool") return null
     val label = normalizeCompactToolLabel(title)
     val name = mcpToolName.find(label)?.let { match -> match.groupValues[2].takeIf { match.groupValues[1].lowercase() in t3ServerAliases } }
         ?: namespacedToolName.find(label)?.groupValues?.get(1)
         ?: label.lowercase().replace(toolNameSeparators, "_")
     val action = input?.let { toolActionRegex.find(it)?.groupValues?.get(1) }
-    val actionTool = action?.let { resolveT3ActionToolName(name, it) }?.let { t3Tools[it] }
-    return actionTool ?: t3Tools[name]
+    return action?.let { resolveT3ActionToolName(name, it) }?.takeIf { it in t3Tools } ?: name.takeIf { it in t3Tools }
 }
+
+/** T3 `parseT3McpToolName` on the title (Trefoil keeps the raw tool name there when the item has no title). */
+private val ToolActivity.t3Tool: T3Tool? get() = t3ToolName?.let { t3Tools[it] }
 
 /** T3 `resolveT3McpToolPresentation` display name for a status; unknown statuses read as settled. */
 private fun t3ToolDisplayName(activity: ToolActivity, status: Lifecycle): String? {

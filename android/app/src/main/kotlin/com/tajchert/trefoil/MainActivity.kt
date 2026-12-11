@@ -253,6 +253,7 @@ class MainActivity : ComponentActivity() {
                     model::prPanel, model::refreshPullRequest, model::loadPullRequestDiff, model::runPullRequestAction, model::commentOnPullRequest,
                     model.pullRequestBusy, model.pullRequestErrors, model::dismissPullRequestError,
                     loadFilesViewed = model::loadPullRequestFilesViewed, setFileViewed = model::setPullRequestFileViewed,
+                    hideViewed = model.hideViewedFiles, onHideViewedChange = model::setHideViewedFiles,
                 )
             }
             val agentNotifications by model.agentNotifications.collectAsStateWithLifecycle()
@@ -291,7 +292,8 @@ class MainActivity : ComponentActivity() {
             val handoffState by model.handoff.state.collectAsStateWithLifecycle()
             // The take-over card follows the current selection and its shell row on every recomposition.
             val adoption = threadAdoption(handoffState, state)
-            val handoffUi = remember(handoffState, environments, state.threadHandoffSupported, state.canWriteThreads, state.connection, state.shellLive, adoption) {
+            val environmentIdentities = remember(environments) { environments.associate { it.id to it.name } }
+            val handoffUi = remember(handoffState, environmentIdentities, state.threadHandoffSupported, state.canWriteThreads, state.connection, state.shellLive, adoption) {
                 handoffUi(handoffState, environments, state, model.handoff, model::openHandoffThread)
             }
             val workspaceMissing by model.workspaceRecovery.state.collectAsStateWithLifecycle()
@@ -454,7 +456,7 @@ class MainActivity : ComponentActivity() {
                     onRunStorageCleanup = model::runStorageCleanup,
                     providerActionBusy = providerActionBusy,
                     settingsNotice = settingsNotice,
-                    appVersionLabel = "v0.34.12",
+                    appVersionLabel = "v0.35.0",
                 )
             }
             val watchHardware = remember { com.tajchert.trefoil.watch.isWatchHardware(this@MainActivity) }
@@ -628,6 +630,7 @@ class MainActivity : ComponentActivity() {
                         usage = usage,
                         onOpenUsage = model.usageController::open,
                         onRefreshUsage = model.usageController::refresh,
+                        onStopSubagent = model::stopSubagent,
                     )
                     }
                     }

@@ -27,11 +27,13 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
@@ -40,6 +42,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -1621,19 +1624,49 @@ internal fun ConversationComposer(
             animationSpec = tween(if (reducedMotion) 0 else 180, easing = ComposerEmphasizedDecelerate),
             label = "work-timer-overhang",
         )
+        var composerFocused by remember { mutableStateOf(false) }
+        val composerExpanded = layout.wide ||
+            composerFocused ||
+            modelOpen ||
+            fullText.isNotEmpty() ||
+            hasAttachments ||
+            draft != null ||
+            slashMenuVisible ||
+            activeMentionTrigger != null
+        val composerCorner by animateDpAsState(
+            targetValue = if (composerExpanded) 24.dp else 28.dp,
+            animationSpec = tween(if (reducedMotion) 0 else 200, easing = ComposerEmphasizedDecelerate),
+            label = "composer-corner",
+        )
         val hasTopChips = split.citations.isNotEmpty() || split.references.isNotEmpty() || pendingAttachments.isNotEmpty()
         val fieldTopPadding by animateDpAsState(
             targetValue = when {
+                !composerExpanded -> if (showAnyBorderPill && !hasTopChips) 12.dp else 10.dp
                 compactHeight -> if (showAnyBorderPill && !hasTopChips) 12.dp else 10.dp
                 else -> if (showAnyBorderPill && !hasTopChips) 16.dp else 14.dp
             },
             animationSpec = tween(if (reducedMotion) 0 else 180, easing = ComposerEmphasizedDecelerate),
             label = "composer-field-top-padding",
         )
+        val fieldBottomPadding by animateDpAsState(
+            targetValue = if (composerExpanded) 2.dp else 10.dp,
+            animationSpec = tween(if (reducedMotion) 0 else 180, easing = ComposerEmphasizedDecelerate),
+            label = "composer-field-bottom-padding",
+        )
+        val fieldStartPadding by animateDpAsState(
+            targetValue = if (composerExpanded) 16.dp else 4.dp,
+            animationSpec = tween(if (reducedMotion) 0 else 180, easing = ComposerEmphasizedDecelerate),
+            label = "composer-field-start-padding",
+        )
+        val fieldEndPadding by animateDpAsState(
+            targetValue = if (composerExpanded) 16.dp else 4.dp,
+            animationSpec = tween(if (reducedMotion) 0 else 180, easing = ComposerEmphasizedDecelerate),
+            label = "composer-field-end-padding",
+        )
         Box(Modifier.fillMaxWidth()) {
             Surface(
                 Modifier.fillMaxWidth().padding(top = pillTopOverhang),
-                shape = RoundedCornerShape(24.dp),
+                shape = RoundedCornerShape(composerCorner),
                 color = c.s1,
                 contentColor = c.text,
                 border = BorderStroke(1.dp, c.line),
@@ -1648,43 +1681,102 @@ internal fun ConversationComposer(
                         uploadProgress = uploadProgress,
                         onReplace = onReplaceAttachment,
                     )
-                    BasicTextField(
-                        value = value, onValueChange = ::edited, maxLines = if (compactHeight) 2 else 6,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = fieldColor), cursorBrush = SolidColor(c.accent),
-                        modifier = pasteAttachmentKeys.then(slashKeys).then(suggestionKeys).then(enterKeys).then(suggestionSwipe).focusRequester(focus)
-                            // The size animation is only for the hint wrapping onto a second line; typed text must grow the field as before.
-                            // It clips, so it wraps the field's padding, which has the room the 28dp accept pill overflows a line into.
-                            .then(if (text.isEmpty() && !reducedMotion) Modifier.animateContentSize(tween(180)) else Modifier)
-                            .fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = fieldTopPadding, bottom = 2.dp),
-                        decorationBox = { inner ->
-                            Box {
-                                if (text.isEmpty()) Text(composerPlaceholder(state, draft != null, compacting = compacting), Modifier.graphicsLayer { alpha = placeholderAlpha }.then(if (ghostOn) Modifier.clearAndSetSemantics {} else Modifier),
-                                    style = MaterialTheme.typography.bodyLarge, color = c.muted)
-                                PromptSuggestionPresence(ghostOn, reducedMotion) {
-                                    hint.display?.let { PromptSuggestionGhost(it, promptSuggestionMaxLines(compactHeight), ::acceptSuggestion, ::dismissSuggestion, offset = { dragX }) }
-                                }
-                                Box(Modifier.padding(start = fieldIndent)) { inner() }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(
+                                start = if (composerExpanded) 0.dp else 8.dp,
+                                end = if (composerExpanded) 0.dp else 6.dp,
+                            ),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AnimatedVisibility(
+                            visible = !composerExpanded,
+                            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(160)) + expandHorizontally(tween(200, easing = ComposerEmphasizedDecelerate)),
+                            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(110)) + shrinkHorizontally(tween(160, easing = ComposerEmphasizedAccelerate)),
+                        ) {
+                            Box(Modifier.padding(top = if (showAnyBorderPill && !hasTopChips) 4.dp else 0.dp, end = 2.dp)) {
+                                ComposerAttachButton(
+                                    onAddUris = onAddAttachmentUris,
+                                    enabled = state.canWrite && !state.busy && !waiting,
+                                    modifier = Modifier.size(36.dp),
+                                    onPickFiles = pickAttachments,
+                                )
                             }
-                        },
-                    )
+                        }
+                        BasicTextField(
+                            value = value, onValueChange = ::edited, maxLines = if (!composerExpanded) 1 else if (compactHeight) 2 else 6,
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = fieldColor), cursorBrush = SolidColor(c.accent),
+                            modifier = pasteAttachmentKeys.then(slashKeys).then(suggestionKeys).then(enterKeys).then(suggestionSwipe)
+                                .focusRequester(focus)
+                                .onFocusChanged { composerFocused = it.isFocused }
+                                // The size animation is only for the hint wrapping onto a second line; typed text must grow the field as before.
+                                // It clips, so it wraps the field's padding, which has the room the 28dp accept pill overflows a line into.
+                                .then(if (text.isEmpty() && !reducedMotion) Modifier.animateContentSize(tween(180)) else Modifier)
+                                .weight(1f)
+                                .padding(start = fieldStartPadding, end = fieldEndPadding, top = fieldTopPadding, bottom = fieldBottomPadding),
+                            decorationBox = { inner ->
+                                Box {
+                                    if (text.isEmpty()) Text(
+                                        composerPlaceholder(state, draft != null, compacting = compacting),
+                                        Modifier.graphicsLayer { alpha = placeholderAlpha }.then(if (ghostOn) Modifier.clearAndSetSemantics {} else Modifier),
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = c.muted,
+                                        maxLines = if (composerExpanded) 2 else 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    PromptSuggestionPresence(ghostOn, reducedMotion) {
+                                        hint.display?.let { PromptSuggestionGhost(it, promptSuggestionMaxLines(compactHeight), ::acceptSuggestion, ::dismissSuggestion, offset = { dragX }) }
+                                    }
+                                    Box(Modifier.padding(start = fieldIndent)) { inner() }
+                                }
+                            },
+                        )
+                        AnimatedVisibility(
+                            visible = !composerExpanded,
+                            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(160)) + expandHorizontally(tween(200, easing = ComposerEmphasizedDecelerate)),
+                            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(110)) + shrinkHorizontally(tween(160, easing = ComposerEmphasizedAccelerate)),
+                        ) {
+                            Box(Modifier.padding(top = if (showAnyBorderPill && !hasTopChips) 4.dp else 0.dp, start = 4.dp)) {
+                                PrimaryComposerButton(
+                                    button = button,
+                                    canSteer = state.canSteer,
+                                    stop = stop,
+                                    onSend = send,
+                                    onSendAndMoveOn = if (sideQuestion == null || hasAttachments) onSendAndMoveOn else null,
+                                    compactSize = 38.dp,
+                                    onExpandFocus = {
+                                        composerFocused = true
+                                        runCatching { focus.requestFocus() }
+                                    },
+                                )
+                            }
+                        }
+                    }
                     // Wide pane: the 48dp button and pill targets are paid for out of this row's own top and bottom padding, so the composer keeps its height.
-                    Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 6.dp, top = if (layout.wide) 2.dp else 4.dp, bottom = if (layout.wide) 4.dp else 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        ComposerAttachButton(
-                            onAddUris = onAddAttachmentUris,
-                            enabled = state.canWrite && !state.busy && !waiting,
-                            modifier = Modifier.size(if (layout.wide) 40.dp else 36.dp),
-                            onPickFiles = pickAttachments,
-                        )
-                        ComposerPickers(state, draft, onSetRuntimeMode, onSetModel, onSetModelOption, onSetModelFavorite, modelOpen = modelOpen, onModelOpenChange = { modelOpen = it }, modifier = Modifier.weight(1f))
-                        // Wide: the two follow-up deliveries are visible next to the button instead of behind its long press.
-                        if (layout.wide && button.offersAlternate && (fullText.isNotBlank() || hasAttachments)) FollowUpChoice(button.action, state.canSteer && !compacting, button.enabled, send)
-                        PrimaryComposerButton(
-                            button = button,
-                            canSteer = state.canSteer,
-                            stop = stop,
-                            onSend = send,
-                            onSendAndMoveOn = if (sideQuestion == null || hasAttachments) onSendAndMoveOn else null,
-                        )
+                    AnimatedVisibility(
+                        visible = composerExpanded,
+                        enter = if (reducedMotion) EnterTransition.None else expandVertically(tween(220, easing = ComposerEmphasizedDecelerate)) + fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)),
+                        exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(180, easing = ComposerEmphasizedAccelerate)) + fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)),
+                    ) {
+                        Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 6.dp, top = if (layout.wide) 2.dp else 4.dp, bottom = if (layout.wide) 4.dp else 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            ComposerAttachButton(
+                                onAddUris = onAddAttachmentUris,
+                                enabled = state.canWrite && !state.busy && !waiting,
+                                modifier = Modifier.size(if (layout.wide) 40.dp else 36.dp),
+                                onPickFiles = pickAttachments,
+                            )
+                            ComposerPickers(state, draft, onSetRuntimeMode, onSetModel, onSetModelOption, onSetModelFavorite, modelOpen = modelOpen, onModelOpenChange = { modelOpen = it }, modifier = Modifier.weight(1f))
+                            // Wide: the two follow-up deliveries are visible next to the button instead of behind its long press.
+                            if (layout.wide && button.offersAlternate && (fullText.isNotBlank() || hasAttachments)) FollowUpChoice(button.action, state.canSteer && !compacting, button.enabled, send)
+                            PrimaryComposerButton(
+                                button = button,
+                                canSteer = state.canSteer,
+                                stop = stop,
+                                onSend = send,
+                                onSendAndMoveOn = if (sideQuestion == null || hasAttachments) onSendAndMoveOn else null,
+                            )
+                        }
                     }
                 }
             }
@@ -1803,6 +1895,8 @@ private fun PrimaryComposerButton(
     stop: () -> Unit,
     onSend: (FollowUpMode?) -> Unit,
     onSendAndMoveOn: ((FollowUpMode?) -> Unit)? = null,
+    compactSize: androidx.compose.ui.unit.Dp? = null,
+    onExpandFocus: (() -> Unit)? = null,
 ) {
     val c = Tf.colors
     val reducedMotion = rememberAnimationsOff()
@@ -1834,17 +1928,24 @@ private fun PrimaryComposerButton(
         canMoveOn -> tr("Send and open next", "发送并处理下一个")
         else -> null
     }
+    val expandOnTap = !button.enabled && button.action != ComposerPrimary.Stop && onExpandFocus != null
+    val expandDescription = tr("Expand input", "展开输入框")
+    val buttonSize = compactSize ?: if (LocalConversationLayout.current.wide) 48.dp else 44.dp
     Box {
         Surface(shape = CircleShape, color = animatedContainer, contentColor = animatedContent,
-            modifier = Modifier.size(if (LocalConversationLayout.current.wide) 48.dp else 44.dp)
+            modifier = Modifier.size(buttonSize)
                 .graphicsLayer { scaleX = pressScale.value; scaleY = pressScale.value }
-                .alpha(if (button.enabled) 1f else .4f)
-                .semantics { contentDescription = actionDescription; role = Role.Button }
+                .alpha(if (button.enabled) 1f else if (expandOnTap) .65f else .4f)
+                .semantics { contentDescription = if (expandOnTap) expandDescription else actionDescription; role = Role.Button }
                 .focusRing().handPointer().combinedClickable(
-                    enabled = button.enabled,
+                    enabled = button.enabled || expandOnTap,
                     onLongClickLabel = longClickLabel,
                     onLongClick = if (hasLongPressMenu) ({ menu = true }) else null,
                     onClick = {
+                        if (expandOnTap) {
+                            onExpandFocus?.invoke()
+                            return@combinedClickable
+                        }
                         if (!reducedMotion && button.action != ComposerPrimary.Stop) {
                             scope.launch {
                                 pressScale.snapTo(0.82f)
@@ -2297,20 +2398,7 @@ private fun isWorkGroupLive(
     (activeRunId != null && activities.firstOrNull()?.runId == activeRunId) ||
         (providerSubagent && activities.any { it.isRunning })
 
-private fun workIconVector(kind: WorkIcon): ImageVector = when (kind) {
-    WorkIcon.Read -> TfIcons.File
-    WorkIcon.Edit -> TfIcons.Edit
-    WorkIcon.Command -> TfIcons.Terminal
-    WorkIcon.CodeSearch -> TfIcons.Search
-    WorkIcon.WebSearch, WorkIcon.Browser -> TfIcons.Globe
-    WorkIcon.Device -> TfIcons.Screens
-    WorkIcon.Agent -> TfIcons.Agents
-    WorkIcon.Html -> TfIcons.Scan
-    WorkIcon.Other -> TfIcons.Wrench
-    WorkIcon.Mixed -> TfIcons.Hammer
-    WorkIcon.Reasoning -> TfIcons.Reasoning
-    WorkIcon.Error -> TfIcons.Alert
-}
+private fun workIconVector(kind: WorkIcon): ImageVector = kind.toImageVector()
 
 private fun resolveConversationLiveStatus(
     compacting: Boolean,

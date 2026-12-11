@@ -59,13 +59,19 @@ internal fun threadConnectionIndicator(thread: ThreadSummary, connection: Connec
 
 /** [connection] defaults to live, which leaves the indicator on the thread's own status. */
 internal fun threadIndicator(thread: ThreadSummary, connection: ConnectionStatus = ConnectionStatus.Connected): ThreadIndicator {
-    val requests = listOfNotNull(thread.pendingRequestKind, thread.pendingChildRequestKind).map { it.lowercase(Locale.ROOT) }
+    val own = thread.pendingRequestKind?.lowercase(Locale.ROOT)
+    val child = thread.pendingChildRequestKind?.lowercase(Locale.ROOT)
     val status = (if (thread.completionHeldBackgroundWork && thread.status != "failed") "idle" else thread.activityRunStatus ?: thread.status).lowercase(Locale.ROOT)
     val offline = threadConnectionIndicator(thread, connection)
     return when {
-        requests.any { it.contains("approval") } || status.contains("approval") -> ThreadIndicator(l10n("Needs approval", "需要批准"), "attention")
-        requests.any { it.contains("input") } || status in setOf("waiting_for_input", "awaiting_input") -> ThreadIndicator(l10n("Needs input", "需要输入"), "input")
-        requests.isNotEmpty() -> ThreadIndicator(l10n("Needs attention", "需要处理"), "attention")
+        own == "user_input" -> ThreadIndicator(l10n("Needs input", "需要输入"), "input")
+        own != null && own != "auth_refresh" -> ThreadIndicator(l10n("Needs approval", "需要批准"), "attention")
+        thread.backgroundWorkNeedsUserAction -> ThreadIndicator(l10n("Needs input", "需要输入"), "input")
+        child == "user_input" -> ThreadIndicator(l10n("Needs input", "需要输入"), "input")
+        child != null && child != "auth_refresh" -> ThreadIndicator(l10n("Needs approval", "需要批准"), "attention")
+        own != null || child != null -> ThreadIndicator(l10n("Needs attention", "需要处理"), "attention")
+        status.contains("approval") -> ThreadIndicator(l10n("Needs approval", "需要批准"), "attention")
+        status in setOf("waiting_for_input", "awaiting_input") -> ThreadIndicator(l10n("Needs input", "需要输入"), "input")
         offline != null -> offline
         thread.blockedOnThreadWait == true -> ThreadIndicator(l10n("Waiting", "等待中"), "waiting")
         status in setOf("preparing", "queued", "starting", "running", "waiting", "working", "streaming") -> ThreadIndicator(if (status == "queued") l10n("Queued", "排队中") else l10n("Working", "处理中"), "working")
@@ -97,14 +103,26 @@ internal fun threadListRows(threads: List<ThreadSummary>, environmentId: String?
     val requests = mutableMapOf<String, String>()
     fun flag(id: String, kind: String) { if (requests[id] != "approval") requests[id] = kind }
     active.forEach { child ->
-        val kind = child.pendingRequestKind?.takeIf { it != "auth_refresh" } ?: return@forEach
         val parentId = child.parentThreadId ?: return@forEach
-        val request = if (kind == "user_input") "user_input" else "approval"
-        if (child.sideChat) { flag(parentId, request); return@forEach }
-        if (child.relationshipToParent != "subagent" || child.creationSource == "provider" || request == "user_input") return@forEach
+        val ownRequest = child.pendingRequestKind?.takeIf { it != "auth_refresh" }?.let {
+            if (it == "user_input") "user_input" else "approval"
+        }
+        if (child.sideChat) {
+            val request = ownRequest ?: if (child.backgroundWorkNeedsUserAction) "user_input" else null
+            if (request != null) flag(parentId, request)
+            return@forEach
+        }
+        if (child.relationshipToParent != "subagent" || child.isProviderNativeSubagentThread()) return@forEach
         val live = if (child.activityRunStatusPresent) child.activityRunStatus != null
             else child.status in setOf("preparing", "starting", "running", "waiting")
-        if (!live) return@forEach
+        val liveRequest = if (live) ownRequest else null
+        val request = liveRequest ?: if (child.backgroundWorkNeedsUserAction) "user_input" else null
+        val rollsUp = when (request) {
+            "approval" -> true
+            "user_input" -> child.pendingRequestUserOnly || child.backgroundWorkNeedsUserAction
+            else -> false
+        }
+        if (request == null || !rollsUp) return@forEach
         var parent: String? = parentId
         val seen = mutableSetOf(child.id)
         while (parent != null && seen.add(parent)) {
@@ -121,6 +139,21 @@ internal fun threadListRows(threads: List<ThreadSummary>, environmentId: String?
 }
 
 private fun parsedTimestamp(value: String?): Long? = runCatching { Instant.parse(value).toEpochMilli() }.getOrNull()
+private fun newestPendingUserInputAt(
+    thread: ThreadSummary,
+    parse: (String?) -> Long? = ::parsedTimestamp,
+): Long? {
+    var newest: Long? = null
+    if (thread.pendingRequestKind == "user_input") {
+        newest = parse(thread.pendingRequestCreatedAt) ?: return null
+    }
+    if (thread.backgroundWorkNeedsUserAction && thread.backgroundWorkUserActionAt != null) {
+        val marked = parse(thread.backgroundWorkUserActionAt) ?: return null
+        if (newest == null || marked > newest) newest = marked
+    }
+    return newest
+}
+
 private fun threadIsSnoozed(
     thread: ThreadSummary,
     now: Long,
@@ -129,8 +162,8 @@ private fun threadIsSnoozed(
     if ((parse(thread.snoozedUntil) ?: return false) <= now) return false
     val request = thread.pendingRequestKind
     if (request != null && request != "user_input") return false
-    if (request == "user_input") {
-        val question = parse(thread.pendingRequestCreatedAt)
+    if (request == "user_input" || thread.backgroundWorkNeedsUserAction) {
+        val question = newestPendingUserInputAt(thread, parse)
         val snoozed = parse(thread.snoozedAt)
         if (question == null || snoozed == null || question > snoozed) return false
     }
@@ -145,13 +178,60 @@ private fun threadIsSnoozed(
 }
 
 internal fun threadIsWorking(thread: ThreadSummary): Boolean {
-    if (thread.pendingRequestKind != null && thread.pendingRequestKind != "auth_refresh" || thread.pendingChildRequestKind != null) return false
+    if (thread.pendingRequestKind != null && thread.pendingRequestKind != "auth_refresh" || thread.backgroundWorkNeedsUserAction || thread.pendingChildRequestKind != null) return false
     val status = if (thread.completionHeldBackgroundWork && thread.status != "failed") "idle" else thread.activityRunStatus ?: thread.status
     val active = status in setOf("preparing", "queued", "starting", "running", "waiting", "working", "streaming")
     val idle = status == "idle" && (thread.latestRunId != null || thread.activeProviderThreadId != null || thread.completionHeldBackgroundWork)
     if (!active && !idle) return false
     val terminalRun = thread.latestRunId != null && thread.status !in setOf("preparing", "queued", "starting", "running", "waiting") && thread.activeRunId != thread.latestRunId
     return !(thread.interactionMode == "plan" && thread.hasActionableProposedPlan && terminalRun)
+}
+
+private fun threadHasFailure(thread: ThreadSummary): Boolean {
+    val status = (if (thread.completionHeldBackgroundWork && thread.status != "failed") "idle" else thread.activityRunStatus ?: thread.status)
+        .lowercase(Locale.ROOT)
+    return status in setOf("failed", "error")
+}
+
+private fun threadNeedsGroupAttention(thread: ThreadSummary): Boolean =
+    threadNeedsYou(thread) ||
+        thread.pendingGuestMessageCount > 0 ||
+        threadHasFailure(thread) ||
+        (thread.interactionMode == "plan" && thread.hasActionableProposedPlan)
+
+/**
+ * Keeps each inbox group in one shelf (T3 `placeInboxGroups`): a pinned member keeps the group in
+ * Pinned; otherwise a working member puts it in Working until any member needs attention. Snoozed,
+ * settled and archived decisions stay per thread.
+ */
+private fun placeInboxGroups(groups: MutableMap<String, MutableList<ThreadSummary>>) {
+    val pinned = groups["Pinned"] ?: mutableListOf()
+    val active = groups["Threads"] ?: mutableListOf()
+    val working = groups["Working"] ?: mutableListOf()
+    val pinnedGroups = pinned.mapNotNullTo(HashSet()) { it.group?.id }
+    val workingGroups = working.mapNotNullTo(HashSet()) { it.group?.id?.takeIf { id -> id !in pinnedGroups } }
+    if (pinnedGroups.isEmpty() && workingGroups.isEmpty()) return
+    for (thread in active + working) {
+        val groupId = thread.group?.id ?: continue
+        if (threadNeedsGroupAttention(thread)) workingGroups.remove(groupId)
+    }
+    val buckets = listOf(pinned, active, working)
+    val snapshot = buckets.map { it.toList().also { _ -> it.clear() } }
+    snapshot.forEachIndexed { index, rows ->
+        for (thread in rows) {
+            val id = thread.group?.id
+            val target = when {
+                id == null -> buckets[index]
+                id in pinnedGroups -> pinned
+                id in workingGroups -> working
+                else -> active
+            }
+            target.add(thread)
+        }
+    }
+    if (pinned.isNotEmpty()) groups["Pinned"] = pinned else groups.remove("Pinned")
+    if (active.isNotEmpty()) groups["Threads"] = active else groups.remove("Threads")
+    if (working.isNotEmpty()) groups["Working"] = working else groups.remove("Working")
 }
 
 internal fun threadShelves(threads: List<ThreadSummary>, now: Long = System.currentTimeMillis()): List<ThreadShelf> {
@@ -171,7 +251,8 @@ internal fun threadShelves(threads: List<ThreadSummary>, now: Long = System.curr
             threadIsWorking(it) -> "Working"
             else -> "Threads"
         }
-    }
+    }.mapValuesTo(LinkedHashMap()) { it.value.toMutableList() }
+    placeInboxGroups(groups)
     return listOf("Pinned", "Threads", "Working", "Snoozed", "Settled", "Archived").mapNotNull { title ->
         val rows = groups[title] ?: return@mapNotNull null
         val sorted = if (title == "Pinned") {
@@ -213,7 +294,7 @@ internal fun threadShelves(threads: List<ThreadSummary>, now: Long = System.curr
                     .thenBy { it.first.id },
             ).map { it.first }
         }
-        ThreadShelf(title, sorted)
+        ThreadShelf(title, adjacentGroupMembers(sorted))
     }
 }
 
@@ -236,15 +317,18 @@ internal fun threadSections(shelves: List<ThreadShelf>, filter: ThreadFilter = T
     val pinned = shelf["Pinned"].orEmpty()
     val working = shelf["Working"].orEmpty()
     val inbox = shelf["Threads"].orEmpty()
-    val needs = (pinned + inbox + working).filter(::threadNeedsYou)
+    val needs = adjacentGroupMembers((pinned + inbox + working).filter(::threadNeedsYou))
     val needIds = needs.mapTo(HashSet()) { it.id }
-    fun open(rows: List<ThreadSummary>) = rows.filter { it.id !in needIds }
+    val needsGroupIds = needs.mapNotNullTo(HashSet()) { it.group?.id }
+    val allNeeds = if (needsGroupIds.isEmpty()) needs else adjacentGroupMembers((pinned + inbox + working).filter { it.id in needIds || it.group?.id in needsGroupIds })
+    val allNeedIds = allNeeds.mapTo(HashSet()) { it.id }
+    fun open(rows: List<ThreadSummary>, excludedIds: Set<String>) = adjacentGroupMembers(rows.filter { it.id !in excludedIds })
     val sections = when (filter) {
         ThreadFilter.NeedsYou -> listOf(ThreadSection("Needs you", needs))
-        ThreadFilter.Working -> listOf(ThreadSection("Working", open(pinned).filter(::threadIsWorking) + open(working)))
+        ThreadFilter.Working -> listOf(ThreadSection("Working", adjacentGroupMembers((open(pinned, needIds) + open(working, needIds)).filter(::threadIsWorking))))
         ThreadFilter.All -> listOf(
-            ThreadSection("Needs you", needs), ThreadSection("Pinned", open(pinned)), ThreadSection("Working", open(working)),
-            ThreadSection("Recent", open(inbox)), ThreadSection("Snoozed", shelf["Snoozed"].orEmpty()),
+            ThreadSection("Needs you", allNeeds), ThreadSection("Pinned", open(pinned, allNeedIds)), ThreadSection("Working", open(working, allNeedIds)),
+            ThreadSection("Recent", open(inbox, allNeedIds)), ThreadSection("Snoozed", shelf["Snoozed"].orEmpty()),
             ThreadSection("Settled", shelf["Settled"].orEmpty(), folded = true), ThreadSection("Archived", shelf["Archived"].orEmpty(), folded = true))
     }
     return sections.filter { it.threads.isNotEmpty() }
@@ -511,28 +595,32 @@ internal fun ThreadList(
                         if (section.folded) FoldedShelfRow(section.title, section.threads.size, open, toggle)
                         else ShelfLabel(section.title, section.threads.size, open, dot = if (section.title == "Needs you") c.amber else null, unreadCount = recentUnreadCount, toggle = toggle)
                     }
-                    if (open) items(section.threads, key = { "thread:${section.title}:${it.id}" }, contentType = { "thread" }) { thread ->
-                        val rowSelectable = thread.id in selectableIdSet
-                        val rowUnread = isRecentSection && isThreadUnreadInRecent(envId, thread, readUi.readWatermarks, unreadNow)
-                        ThreadRowItem(
-                            state = state,
-                            thread = thread,
-                            project = projects[thread.projectId],
-                            selected = thread.id == selectedId,
-                            onAction = onAction,
-                            replyDraft = composerDrafts.drafts[ComposerDraftKey.Reply(state.environment?.id.orEmpty(), thread.id)]?.takeIf { it.hasContent() },
-                            tabletChrome = chrome != ThreadListChrome(),
-                            selectionMode = bulkSelection.active,
-                            checked = thread.id in bulkSelection.selectedIds,
-                            selectable = rowSelectable,
-                            unread = rowUnread,
-                            inRecentShelf = isRecentSection,
-                            onMarkRead = if (rowUnread && envId != null) ({ readUi.onMarkRead(envId, thread.id, threadReadMarkTimestamp(thread)) }) else null,
-                        ) {
-                            if (bulkSelection.active) bulkSelection = bulkSelection.toggle(thread.id, selectableIdSet)
-                            else {
-                                if (envId != null) readUi.onMarkRead(envId, thread.id, threadReadMarkTimestamp(thread))
-                                select(thread.id)
+                    if (open) {
+                        val outlines = threadGroupRows(section.threads)
+                        items(section.threads, key = { "thread:${section.title}:${it.id}" }, contentType = { "thread" }) { thread ->
+                            val rowSelectable = thread.id in selectableIdSet
+                            val rowUnread = isRecentSection && isThreadUnreadInRecent(envId, thread, readUi.readWatermarks, unreadNow)
+                            ThreadRowItem(
+                                state = state,
+                                thread = thread,
+                                project = projects[thread.projectId],
+                                selected = thread.id == selectedId,
+                                onAction = onAction,
+                                replyDraft = composerDrafts.drafts[ComposerDraftKey.Reply(state.environment?.id.orEmpty(), thread.id)]?.takeIf { it.hasContent() },
+                                tabletChrome = chrome != ThreadListChrome(),
+                                outline = outlines[thread],
+                                selectionMode = bulkSelection.active,
+                                checked = thread.id in bulkSelection.selectedIds,
+                                selectable = rowSelectable,
+                                unread = rowUnread,
+                                inRecentShelf = isRecentSection,
+                                onMarkRead = if (rowUnread && envId != null) ({ readUi.onMarkRead(envId, thread.id, threadReadMarkTimestamp(thread)) }) else null,
+                            ) {
+                                if (bulkSelection.active) bulkSelection = bulkSelection.toggle(thread.id, selectableIdSet)
+                                else {
+                                    if (envId != null) readUi.onMarkRead(envId, thread.id, threadReadMarkTimestamp(thread))
+                                    select(thread.id)
+                                }
                             }
                         }
                     }
@@ -628,6 +716,7 @@ private fun ThreadRowItem(
     onAction: (ThreadTarget, ThreadAction, String?) -> Unit,
     replyDraft: ComposerDraft?,
     tabletChrome: Boolean,
+    outline: ThreadGroupRow? = null,
     selectionMode: Boolean = false,
     checked: Boolean = false,
     selectable: Boolean = true,
@@ -673,6 +762,7 @@ private fun ThreadRowItem(
         onAction = onAction,
         replyDraft = replyDraft,
         tabletChrome = tabletChrome,
+        outline = outline,
         selectionMode = selectionMode,
         checked = checked,
         selectable = selectable,

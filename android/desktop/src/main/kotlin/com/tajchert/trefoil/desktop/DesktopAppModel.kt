@@ -89,6 +89,8 @@ internal class DesktopAppModel(
     val sshLogin: StateFlow<SshConnectionInput?> = _sshLogin.asStateFlow()
     private val _hideTestFiles = MutableStateFlow(prefs.hideTestFiles)
     val hideTestFiles: StateFlow<Boolean> = _hideTestFiles.asStateFlow()
+    private val _hideViewedFiles = MutableStateFlow(prefs.hideViewedFiles)
+    val hideViewedFiles: StateFlow<Boolean> = _hideViewedFiles.asStateFlow()
     private val _appearance = MutableStateFlow(loadAppearanceSettings())
     val appearance: StateFlow<ClientAppearanceSettings> = _appearance.asStateFlow()
     private val _promptTemplates = MutableStateFlow(loadPromptTemplates())
@@ -1606,6 +1608,7 @@ internal class DesktopAppModel(
     fun dismissIssueLinkNotice() = drafts.dismissIssueLinkNotice()
     fun dismissStoppedForwards(environmentId: String) { portForwards.dismissStoppedNotice(environmentId) }
     fun setHideTestFiles(hidden: Boolean) { _hideTestFiles.value = hidden; prefs.hideTestFiles = hidden }
+    fun setHideViewedFiles(hidden: Boolean) { _hideViewedFiles.value = hidden; prefs.hideViewedFiles = hidden }
     suspend fun loadTurnDiff(turnCount: Int): DiffDocument = client.loadTurnDiff(turnCount)
     fun prPanel(key: PullRequestKey): StateFlow<PrPanelState> = client.prPanel(key)
     suspend fun refreshPullRequest(key: PullRequestKey) = client.refreshPullRequest(key)

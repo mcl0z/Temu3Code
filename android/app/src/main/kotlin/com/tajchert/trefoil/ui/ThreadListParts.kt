@@ -23,10 +23,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
@@ -569,6 +571,7 @@ internal fun threadRowTime(thread: ThreadSummary, now: Long, connection: Connect
 internal fun ThreadRow(
     state: ClientState, thread: ThreadSummary, project: Project?, now: Long, selected: Boolean,
     onAction: (ThreadTarget, ThreadAction, String?) -> Unit, replyDraft: ComposerDraft? = null, tabletChrome: Boolean = false,
+    outline: ThreadGroupRow? = null,
     selectionMode: Boolean = false, checked: Boolean = false, selectable: Boolean = true,
     unread: Boolean = false, inRecentShelf: Boolean = false, onMarkRead: (() -> Unit)? = null,
     select: () -> Unit,
@@ -585,131 +588,165 @@ internal fun ThreadRow(
     val hovered by hover.collectIsHoveredAsState()
     val density = LocalDensity.current
     fun openMenu(offset: DpOffset = RowMenuOffset) { menuOffset = offset; menu = true }
-    Box {
-        val actionLabel = tr("Thread actions for ${thread.title}", "${thread.title} 的对话操作")
-        val openLabel = if (selectionMode) {
-            if (checked) tr("Deselect thread", "取消选择对话") else tr("Select thread", "选择对话")
-        } else {
-            tr("Open thread", "打开对话")
-        }
-        val actionsLabel = tr("Thread actions", "对话操作")
-        val rowEnabled = !selectionMode || selectable
-        // Selected and hovered rows are a 12dp container inset 8dp from the list edges; the content keeps its 20dp inset.
-        Box(Modifier.fillMaxWidth()
-            .semantics {
-                this.selected = if (selectionMode) checked else selected
-                if (hasMenu) customActions = listOf(CustomAccessibilityAction(actionLabel) { openMenu(); true })
-            }
-            .hoverable(hover)
-            .then(if (hasMenu) Modifier.pointerInput(density) { openMenuOnSecondaryPress(density) { offset -> openMenu(offset) } } else Modifier)
-            .focusRing().handPointer(rowEnabled).combinedClickable(
-                enabled = rowEnabled,
-                interactionSource = hover,
-                indication = LocalIndication.current,
-                onClickLabel = openLabel,
-                onLongClickLabel = if (hasMenu) actionsLabel else null,
-                onLongClick = if (hasMenu) ({ openMenu() }) else null,
-                onClick = select,
-            )) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = if (tabletChrome) 4.dp else 8.dp)
-                .background(
-                    when {
-                        selectionMode && checked -> c.accent.copy(alpha = 0.12f)
-                        !selectionMode && selected -> c.s2
-                        hovered && rowEnabled -> c.s2.copy(alpha = .55f)
-                        else -> Color.Transparent
-                    },
-                    RoundedCornerShape(12.dp),
-                )
-                .padding(horizontal = if (tabletChrome) 8.dp else 12.dp, vertical = if (compact) 8.dp else if (tabletChrome) 10.dp else 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(if (tabletChrome) 10.dp else 14.dp), verticalAlignment = Alignment.Top) {
-                if (selectionMode) {
-                    BulkSelectionCheckCircle(
-                        checked = checked,
-                        enabled = selectable,
-                        modifier = Modifier.padding(top = if (compact) 5.dp else 9.dp),
+    val edgeInset = if (tabletChrome) 4.dp else 8.dp
+    val startInset = if (outline != null) (if (tabletChrome) 22.dp else 28.dp) else edgeInset
+    val lineX = if (tabletChrome) 16.dp else 22.dp
+    Column(Modifier.fillMaxWidth()) {
+        outline?.heading?.let { headingText ->
+            Text(
+                headingText,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = if (tabletChrome) 14.dp else 20.dp,
+                        end = if (tabletChrome) 14.dp else 20.dp,
+                        top = if (compact) 8.dp else 10.dp,
+                        bottom = 6.dp,
                     )
+                    .semantics { heading() },
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
+                color = c.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Box(
+            Modifier.fillMaxWidth().then(
+                if (outline != null) {
+                    Modifier.drawBehind {
+                        val strokeWidth = 1.dp.toPx()
+                        val x = lineX.toPx() + strokeWidth / 2f
+                        drawLine(color = c.line, start = Offset(x, 0f), end = Offset(x, size.height), strokeWidth = strokeWidth)
+                    }
+                } else Modifier,
+            ),
+        ) {
+            val actionLabel = tr("Thread actions for ${thread.title}", "${thread.title} 的对话操作")
+            val openLabel = if (selectionMode) {
+                if (checked) tr("Deselect thread", "取消选择对话") else tr("Select thread", "选择对话")
+            } else {
+                tr("Open thread", "打开对话")
+            }
+            val actionsLabel = tr("Thread actions", "对话操作")
+            val rowEnabled = !selectionMode || selectable
+            // Selected and hovered rows are a 12dp container inset 8dp from the list edges (28dp when grouped under a connector line).
+            Box(Modifier.fillMaxWidth()
+                .semantics {
+                    this.selected = if (selectionMode) checked else selected
+                    if (hasMenu) customActions = listOf(CustomAccessibilityAction(actionLabel) { openMenu(); true })
                 }
-                ThreadAvatarTile(
-                    environmentId = state.environment?.id,
-                    threadId = thread.id,
-                    fallbackTitle = project?.title ?: "?",
-                    size = if (compact) 32.dp else 40.dp,
-                    key = project?.id ?: thread.projectId,
-                    capFontScale = tabletChrome,
-                )
-                Column(Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            title,
-                            Modifier.weight(1f),
-                            style = if (unread) TrefoilType.rowTitle.copy(fontWeight = FontWeight.SemiBold) else TrefoilType.rowTitle,
-                            color = c.text,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                .hoverable(hover)
+                .then(if (hasMenu) Modifier.pointerInput(density) { openMenuOnSecondaryPress(density) { offset -> openMenu(offset) } } else Modifier)
+                .focusRing().handPointer(rowEnabled).combinedClickable(
+                    enabled = rowEnabled,
+                    interactionSource = hover,
+                    indication = LocalIndication.current,
+                    onClickLabel = openLabel,
+                    onLongClickLabel = if (hasMenu) actionsLabel else null,
+                    onLongClick = if (hasMenu) ({ openMenu() }) else null,
+                    onClick = select,
+                )) {
+                Row(Modifier.fillMaxWidth().padding(start = startInset, end = edgeInset)
+                    .background(
+                        when {
+                            selectionMode && checked -> c.accent.copy(alpha = 0.12f)
+                            !selectionMode && selected -> c.s2
+                            hovered && rowEnabled -> c.s2.copy(alpha = .55f)
+                            else -> Color.Transparent
+                        },
+                        RoundedCornerShape(12.dp),
+                    )
+                    .padding(horizontal = if (tabletChrome) 8.dp else 12.dp, vertical = if (compact) 8.dp else if (tabletChrome) 10.dp else 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (tabletChrome) 10.dp else 14.dp), verticalAlignment = Alignment.Top) {
+                    if (selectionMode) {
+                        BulkSelectionCheckCircle(
+                            checked = checked,
+                            enabled = selectable,
+                            modifier = Modifier.padding(top = if (compact) 5.dp else 9.dp),
                         )
-                        SnoozeTimeBadge(thread.snoozedUntil, java.time.Instant.ofEpochMilli(now))
-                        hostPressureThreadNote(state, thread)?.let { HostPressureRowIcon(it) }
-                        RowTime(thread, indicator, mark, now, state.connection, unread = unread, hideDoneDot = inRecentShelf && !unread)
                     }
-                    val preview = thread.latestMessage.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
-                    val needs = indicator.kind in setOf("attention", "input")
-                    // An unsent reply replaces the latest message unless the thread is open (its composer shows the text).
-                    val draftLine = replyDraft?.takeIf { !selected }?.let(::draftFirstLine)
-                    when {
-                        draftLine != null && needs -> Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(indicator.label, style = TrefoilType.preview, color = c.amber, maxLines = 1, softWrap = false)
-                            Text(" · ", style = TrefoilType.preview, color = c.muted, maxLines = 1)
-                            DraftPreview(draftLine, Modifier.weight(1f, fill = false))
-                        }
-                        draftLine != null -> DraftPreview(draftLine)
-                        // The agent's status is unknown while the environment is not live: say so, keep the preview beside it.
-                        indicator.kind in ThreadConnectionKinds -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Icon(TfIcons.WifiOff, null, Modifier.size(14.dp), tint = c.muted)
-                            Text(indicator.label, style = TrefoilType.preview, color = c.muted, maxLines = 1, softWrap = false)
-                            if (preview != null) Text("· $preview", Modifier.weight(1f, fill = false), style = TrefoilType.preview, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        // A waiting thread always names what it wants; the label keeps its width and the preview gives way.
-                        needs -> Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(indicator.label, style = TrefoilType.preview, color = c.amber, maxLines = 1, softWrap = false)
-                            if (preview != null) Text(" · $preview", Modifier.weight(1f, fill = false), style = TrefoilType.preview, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        preview != null -> Text(preview, style = TrefoilType.preview, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        indicator.kind == "error" -> Text(indicator.label, style = TrefoilType.preview, color = c.red, maxLines = 1)
-                    }
-                    // Project name keeps its full width; only the branch gives way. The agent mark sits in a fixed slot at the row's bottom-right.
-                    // Compact height drops this meta row: two lines per thread.
-                    if (!compact) Row(Modifier.padding(top = 6.dp).heightIn(min = 24.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(project?.title ?: tr("Project", "项目"), style = TrefoilType.meta, color = c.muted, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-                            thread.branch?.takeIf { it.isNotBlank() }?.let { branch ->
-                                Icon(TfIcons.Branch, null, Modifier.size(14.dp), tint = c.muted)
-                                Text(branch, Modifier.weight(1f, fill = false), style = TrefoilType.mono, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                        ThreadProviderStack(threadProviders(thread, state.providers), state.providers)
-                    }
-                }
-            }
-            // Round-3a item 15: the bar sits beside the project tile (row padding 12dp + tile 40dp or 32dp), not at the row's vertical centre.
-            if (selected && !selectionMode) {
-                val bar = tileBarTop(compact)
-                Box(Modifier.align(Alignment.TopStart).padding(start = if (tabletChrome) 4.dp else 8.dp, top = bar.top).size(width = 3.dp, height = bar.height)
-                    .background(c.accent, RoundedCornerShape(topEnd = 2.dp, bottomEnd = 2.dp)))
-            }
-        }
-        if (hasMenu) {
-            val markReadLeading: (@Composable ColumnScope.(close: () -> Unit) -> Unit)? = onMarkRead?.let { markRead ->
-                { close ->
-                    DropdownMenuItem(
-                        text = { Text(tr("Mark as read", "标为已读")) },
-                        leadingIcon = { Icon(TfIcons.Check, null, Modifier.size(18.dp)) },
-                        onClick = { close(); markRead() },
+                    ThreadAvatarTile(
+                        environmentId = state.environment?.id,
+                        threadId = thread.id,
+                        fallbackTitle = project?.title ?: "?",
+                        size = if (compact) 32.dp else 40.dp,
+                        key = project?.id ?: thread.projectId,
+                        capFontScale = tabletChrome,
                     )
+                    Column(Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                title,
+                                Modifier.weight(1f),
+                                style = if (unread) TrefoilType.rowTitle.copy(fontWeight = FontWeight.SemiBold) else TrefoilType.rowTitle,
+                                color = c.text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            SnoozeTimeBadge(thread.snoozedUntil, java.time.Instant.ofEpochMilli(now))
+                            hostPressureThreadNote(state, thread)?.let { HostPressureRowIcon(it) }
+                            RowTime(thread, indicator, mark, now, state.connection, unread = unread, hideDoneDot = inRecentShelf && !unread)
+                        }
+                        val preview = thread.latestMessage.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
+                        val needs = indicator.kind in setOf("attention", "input")
+                        // An unsent reply replaces the latest message unless the thread is open (its composer shows the text).
+                        val draftLine = replyDraft?.takeIf { !selected }?.let(::draftFirstLine)
+                        when {
+                            draftLine != null && needs -> Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(indicator.label, style = TrefoilType.preview, color = c.amber, maxLines = 1, softWrap = false)
+                                Text(" · ", style = TrefoilType.preview, color = c.muted, maxLines = 1)
+                                DraftPreview(draftLine, Modifier.weight(1f, fill = false))
+                            }
+                            draftLine != null -> DraftPreview(draftLine)
+                            // The agent's status is unknown while the environment is not live: say so, keep the preview beside it.
+                            indicator.kind in ThreadConnectionKinds -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Icon(TfIcons.WifiOff, null, Modifier.size(14.dp), tint = c.muted)
+                                Text(indicator.label, style = TrefoilType.preview, color = c.muted, maxLines = 1, softWrap = false)
+                                if (preview != null) Text("· $preview", Modifier.weight(1f, fill = false), style = TrefoilType.preview, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            // A waiting thread always names what it wants; the label keeps its width and the preview gives way.
+                            needs -> Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(indicator.label, style = TrefoilType.preview, color = c.amber, maxLines = 1, softWrap = false)
+                                if (preview != null) Text(" · $preview", Modifier.weight(1f, fill = false), style = TrefoilType.preview, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            preview != null -> Text(preview, style = TrefoilType.preview, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            indicator.kind == "error" -> Text(indicator.label, style = TrefoilType.preview, color = c.red, maxLines = 1)
+                        }
+                        // Project name keeps its full width; only the branch gives way. The agent mark sits in a fixed slot at the row's bottom-right.
+                        // Compact height drops this meta row: two lines per thread.
+                        if (!compact) Row(Modifier.padding(top = 6.dp).heightIn(min = 24.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(project?.title ?: tr("Project", "项目"), style = TrefoilType.meta, color = c.muted, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                thread.branch?.takeIf { it.isNotBlank() }?.let { branch ->
+                                    Icon(TfIcons.Branch, null, Modifier.size(14.dp), tint = c.muted)
+                                    Text(branch, Modifier.weight(1f, fill = false), style = TrefoilType.mono, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                            ThreadProviderStack(threadProviders(thread, state.providers), state.providers)
+                        }
+                    }
+                }
+                // Round-3a item 15: the bar sits beside the project tile (row padding 12dp + tile 40dp or 32dp), not at the row's vertical centre.
+                if (selected && !selectionMode) {
+                    val bar = tileBarTop(compact)
+                    Box(Modifier.align(Alignment.TopStart).padding(start = startInset, top = bar.top).size(width = 3.dp, height = bar.height)
+                        .background(c.accent, RoundedCornerShape(topEnd = 2.dp, bottomEnd = 2.dp)))
                 }
             }
-            ThreadActionsDropdown(state, thread, onAction, menu, { menu = it }, offset = menuOffset, leadingItems = markReadLeading)
+            if (hasMenu) {
+                val markReadLeading: (@Composable ColumnScope.(close: () -> Unit) -> Unit)? = onMarkRead?.let { markRead ->
+                    { close ->
+                        DropdownMenuItem(
+                            text = { Text(tr("Mark as read", "标为已读")) },
+                            leadingIcon = { Icon(TfIcons.Check, null, Modifier.size(18.dp)) },
+                            onClick = { close(); markRead() },
+                        )
+                    }
+                }
+                ThreadActionsDropdown(state, thread, onAction, menu, { menu = it }, offset = menuOffset, leadingItems = markReadLeading)
+            }
         }
+        if (outline?.isLast == true) Spacer(Modifier.height(4.dp))
     }
 }
 

@@ -269,6 +269,44 @@ internal fun subagentWorkflowSummary(subagent: Subagent): String? {
     return "${agents.count { it.state == "completed" }}/${agents.size} agents done"
 }
 
+/** Localized workflow progress summary for UI rows; null for plain subagents. */
+internal fun localizedSubagentWorkflowSummary(subagent: Subagent): String? {
+    val agents = subagent.workflow?.agents ?: return null
+    val done = agents.count { it.state == "completed" }
+    return l10n("$done/${agents.size} agents done", "已完成 $done/${agents.size} 个代理")
+}
+
+/** Tone for a workflow member (`queued|running|completed|failed` plus standard subagent statuses). */
+internal fun workflowAgentTone(state: String): SubagentTone = when (state.lowercase(Locale.ROOT)) {
+    "pending", "running", "waiting" -> SubagentTone.Working
+    "completed" -> SubagentTone.Completed
+    "failed", "error" -> SubagentTone.Failed
+    else -> SubagentTone.Stopped
+}
+
+/** Localized status label for a workflow member (`queued` -> Queued / 排队中, else [subagentStatusLabel]). */
+internal fun workflowAgentStatusLabel(state: String): String = when (val normalized = state.lowercase(Locale.ROOT)) {
+    "queued" -> l10n("Queued", "排队中")
+    "error" -> l10n("Failed", "失败")
+    else -> subagentStatusLabel(normalized)
+}
+
+/** Resolves a workflow member's model slug against catalog [models], falling back to the raw slug. */
+internal fun workflowAgentModelLabel(
+    model: String?,
+    providerInstanceId: String?,
+    models: List<ModelOption>,
+): String? {
+    val slug = model?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val matched = if (providerInstanceId != null) {
+        models.firstOrNull { it.instanceId == providerInstanceId && it.model == slug }
+            ?: models.firstOrNull { it.model == slug }
+    } else {
+        models.firstOrNull { it.model == slug }
+    }
+    return matched?.label?.takeIf { it.isNotBlank() } ?: slug
+}
+
 /**
  * The local child thread a row opens, or null when the row is not tappable. Remote tasks
  * (`remoteChild` without `childThreadId`) are never openable in v1.

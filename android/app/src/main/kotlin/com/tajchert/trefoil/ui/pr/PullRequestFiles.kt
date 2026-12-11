@@ -12,7 +12,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
@@ -27,6 +29,7 @@ import com.tajchert.trefoil.core.model.PrDiffPage
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.diff.DiffViewer
+import com.tajchert.trefoil.ui.tr
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -137,53 +140,103 @@ internal fun PullRequestFiles(
     files: PrFilesState, live: Boolean, available: Boolean, wrap: Boolean, onWrapChange: (Boolean) -> Unit,
     onLoadMore: () -> Unit, onRetry: () -> Unit, modifier: Modifier = Modifier,
     viewed: PrViewedState = PrViewedState(), hideViewed: Boolean = false, onHideViewedChange: (Boolean) -> Unit = {}, onToggleViewed: (String) -> Unit = {},
-    canMarkViewed: Boolean = true,
+    canMarkViewed: Boolean = true, initialViewedListOpen: Boolean = false,
 ) {
     val c = Tf.colors
     val document = files.document
     Column(modifier.fillMaxSize().background(c.bg)) {
         if (document == null) when {
-            !available -> Message("Diff unavailable", "The server cannot show the diff of this pull request.")
+            !available -> Message(
+                tr("Diff unavailable", "差异不可用"),
+                tr("The server cannot show the diff of this pull request.", "服务器无法显示此拉取请求的差异。"),
+            )
             files.error != null -> Column(Modifier.weight(1f).fillMaxWidth()) {
-                Message("Could not load the diff", files.error)
+                val errorText = if (files.error == PR_FILES_FALLBACK_ERROR) {
+                    tr(PR_FILES_FALLBACK_ERROR, "无法加载拉取请求差异。")
+                } else {
+                    files.error
+                }
+                Message(tr("Could not load the diff", "无法加载差异"), errorText)
                 Retry(live, onRetry)
             }
-            !live -> Message("Offline", "Reconnect to load the files of this pull request.")
+            !live -> Message(
+                tr("Offline", "当前离线"),
+                tr("Reconnect to load the files of this pull request.", "重新连接后可加载此拉取请求的文件。"),
+            )
             else -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.padding(2.dp), color = c.accent, strokeWidth = 2.dp)
-                    Text("Loading files…", style = TrefoilType.meta, color = c.muted)
+                    Text(tr("Loading files…", "正在加载文件…"), style = TrefoilType.meta, color = c.muted)
                 }
             }
         } else if (document.files.isEmpty() && document.rows.isEmpty()) {
-            Message("No file changes", "This pull request has no changes to show.")
+            Message(
+                tr("No file changes", "没有文件变更"),
+                tr("This pull request has no changes to show.", "此拉取请求没有可显示的变更。"),
+            )
         } else {
             if (!live) Text(
-                "Offline. Showing the loaded files; loading more is unavailable.", style = TrefoilType.meta, color = c.muted,
+                tr("Offline. Showing the loaded files; loading more is unavailable.", "当前离线，仅显示已加载的文件，暂无法加载更多。"),
+                style = TrefoilType.meta, color = c.muted,
                 modifier = Modifier.fillMaxWidth().background(c.s2).padding(horizontal = 12.dp, vertical = 8.dp),
             )
-            if (viewed.available) ViewedFilesBar(document, viewed, files.nextCursor != null, live && canMarkViewed, hideViewed, onHideViewedChange, onToggleViewed)
-            val shown = if (viewed.available && hideViewed) remember(document, viewed.shown) { hideViewedFiles(document, viewed.shown) } else document
-            if (shown.files.isEmpty() && shown.rows.isEmpty()) Message("All files viewed", "Turn off Hide viewed to see them again.", Modifier.weight(1f))
-            else DiffViewer(shown, Modifier.weight(1f).fillMaxWidth(), wrap = wrap, onWrapChange = onWrapChange)
+            // Keep files toggled while Hide viewed is already on so marking one never pulls it out from under the reader.
+            var keptWhileHiding by remember { mutableStateOf(emptySet<String>()) }
+            LaunchedEffect(hideViewed) { if (!hideViewed) keptWhileHiding = emptySet() }
+            val filter = remember(document, viewed, keptWhileHiding) { filterViewedFilePaths(document, viewed, keptWhileHiding) }
+            val toggleAndKeep: (String) -> Unit = { path ->
+                if (hideViewed) keptWhileHiding = keptWhileHiding + path
+                onToggleViewed(path)
+            }
+            val shown = if (viewed.available && hideViewed) remember(document, filter.hiddenPaths) { hideViewedFiles(document, filter.hiddenPaths) } else document
+            when {
+                viewed.available -> ViewedFilesBar(
+                    document, viewed, files.nextCursor != null, live && canMarkViewed, hideViewed, onHideViewedChange, toggleAndKeep,
+                    hiddenCount = if (hideViewed) filter.hiddenPaths.size else 0, initialListOpen = initialViewedListOpen,
+                )
+                viewed.supported && viewed.error != null -> Text(
+                    viewedErrorText(viewed.error), style = TrefoilType.meta, color = c.red,
+                    modifier = Modifier.fillMaxWidth().background(c.s1).padding(horizontal = 12.dp, vertical = 6.dp),
+                )
+            }
+            if (shown.files.isEmpty()) {
+                val canLoadMore = files.nextCursor != null && !files.rowCapHit
+                val title = if (canLoadMore) {
+                    tr("No unviewed files loaded yet", "已加载文件中暂无未查看文件")
+                } else {
+                    tr("All files viewed", "所有文件均已查看")
+                }
+                val body = if (canLoadMore) {
+                    tr("Viewed files are hidden. Load more files or turn off Hide viewed.", "已隐藏已查看的文件。请加载更多文件或关闭“隐藏已查看”。")
+                } else {
+                    tr("Viewed files are hidden from this review.", "本次审核已隐藏所有已查看的文件。")
+                }
+                Message(
+                    title, body, Modifier.weight(1f),
+                    action = { TextButton(onClick = { onHideViewedChange(false) }) { Text(tr("Show viewed files", "显示已查看文件")) } },
+                )
+            } else {
+                DiffViewer(shown, Modifier.weight(1f).fillMaxWidth(), wrap = wrap, onWrapChange = onWrapChange)
+            }
             Footer(files, live, onLoadMore, onRetry)
         }
     }
 }
 
 @Composable
-private fun Message(title: String, body: String, modifier: Modifier = Modifier) {
+private fun Message(title: String, body: String, modifier: Modifier = Modifier, action: (@Composable () -> Unit)? = null) {
     val c = Tf.colors
     Column(modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(title, style = TrefoilType.rowTitle, color = c.text, textAlign = TextAlign.Center)
         Text(body, style = TrefoilType.preview, color = c.muted, textAlign = TextAlign.Center)
+        if (action != null) action()
     }
 }
 
 @Composable
 private fun Retry(live: Boolean, onRetry: () -> Unit) {
     Box(Modifier.fillMaxWidth().padding(bottom = 12.dp), contentAlignment = Alignment.Center) {
-        OutlinedButton(onClick = onRetry, enabled = live, modifier = Modifier.heightIn(min = 48.dp)) { Text("Try again") }
+        OutlinedButton(onClick = onRetry, enabled = live, modifier = Modifier.heightIn(min = 48.dp)) { Text(tr("Try again", "重试")) }
     }
 }
 
@@ -196,15 +249,25 @@ private fun Footer(files: PrFilesState, live: Boolean, onLoadMore: () -> Unit, o
         Modifier.fillMaxWidth().background(c.s1).padding(horizontal = 12.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        if (files.error != null) Text(files.error, style = TrefoilType.meta, color = c.red, textAlign = TextAlign.Center)
+        if (files.error != null) {
+            val errorText = if (files.error == PR_FILES_FALLBACK_ERROR) {
+                tr(PR_FILES_FALLBACK_ERROR, "无法加载拉取请求差异。")
+            } else {
+                files.error
+            }
+            Text(errorText, style = TrefoilType.meta, color = c.red, textAlign = TextAlign.Center)
+        }
         when {
             files.loading -> Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 48.dp)) {
                 CircularProgressIndicator(Modifier.padding(2.dp), color = c.accent, strokeWidth = 2.dp)
-                Text("Loading more files…", style = TrefoilType.meta, color = c.muted)
+                Text(tr("Loading more files…", "正在加载更多文件…"), style = TrefoilType.meta, color = c.muted)
             }
-            files.rowCapHit -> Text("This pull request is too large to show in full here. Open it on the code host to see the rest.", style = TrefoilType.meta, color = c.muted, textAlign = TextAlign.Center)
-            files.error != null -> OutlinedButton(onClick = onRetry, enabled = live, modifier = Modifier.heightIn(min = 48.dp)) { Text("Try again") }
-            files.nextCursor != null -> OutlinedButton(onClick = onLoadMore, enabled = live, modifier = Modifier.heightIn(min = 48.dp)) { Text("Load more files") }
+            files.rowCapHit -> Text(
+                tr("This pull request is too large to show in full here. Open it on the code host to see the rest.", "此拉取请求过大，无法在此完整显示。请在代码托管平台打开查看其余内容。"),
+                style = TrefoilType.meta, color = c.muted, textAlign = TextAlign.Center,
+            )
+            files.error != null -> OutlinedButton(onClick = onRetry, enabled = live, modifier = Modifier.heightIn(min = 48.dp)) { Text(tr("Try again", "重试")) }
+            files.nextCursor != null -> OutlinedButton(onClick = onLoadMore, enabled = live, modifier = Modifier.heightIn(min = 48.dp)) { Text(tr("Load more files", "加载更多文件")) }
         }
     }
 }

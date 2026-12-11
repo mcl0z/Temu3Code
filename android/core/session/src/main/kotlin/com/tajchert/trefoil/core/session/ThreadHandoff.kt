@@ -9,6 +9,7 @@ import kotlinx.serialization.json.*
 
 private fun JsonObject.text(key: String): String? = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
 private fun JsonObject.literalTrue(key: String): Boolean = (get(key) as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull == true
+private fun JsonObject.literalFalse(key: String): Boolean = (get(key) as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull == false
 
 /**
  * The thread/shell `handoff` (T3 `OrchestrationV2ThreadHandoff`). Absent, malformed or an unknown state reads as no move,
@@ -56,13 +57,16 @@ internal fun handoffRequest(item: JsonObject, threadId: String, visibility: Stri
 }
 
 /**
- * T3 `offersLinkedEnvironments` plus `threadImport`: the server links environments, has linking on, and can move threads.
- * Any of them absent (older servers) hides every handoff action.
+ * T3 `offersLinkedEnvironments` plus `threadImport`: the server links environments, allows linking, and can move threads.
+ * Since T3 Code #52140 linked environments are always on (out of Labs) unless turned off by `managedPolicy.limits.linkedEnvironments`,
+ * while older servers still gate via `settings.linkedEnvironmentsEnabled: false`. Omitting `linkedEnvironmentsEnabled` is therefore treated as enabled.
  */
 internal fun threadHandoffSupported(config: JsonObject): Boolean {
     val capabilities = config.obj("environment").obj("capabilities")
-    return capabilities.literalTrue("peerLinks") && capabilities.literalTrue("threadImport") &&
-        config.obj("settings").literalTrue("linkedEnvironmentsEnabled")
+    if (!capabilities.literalTrue("peerLinks") || !capabilities.literalTrue("threadImport")) return false
+    if (config.obj("settings").literalFalse("linkedEnvironmentsEnabled")) return false
+    if (config.obj("managedPolicy").obj("limits").literalFalse("linkedEnvironments")) return false
+    return true
 }
 
 /** `threadHandoff.options` success. Malformed rows are skipped. */

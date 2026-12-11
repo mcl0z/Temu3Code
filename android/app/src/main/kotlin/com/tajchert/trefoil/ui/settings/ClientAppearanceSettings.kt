@@ -15,6 +15,22 @@ enum class AppThemeMode(val wire: String) {
     }
 }
 
+enum class AppColorPalette(val wire: String) {
+    Trefoil("trefoil"),
+    Ocean("ocean"),
+    Violet("violet"),
+    Amber("amber"),
+    Rose("rose"),
+    Oled("oled"),
+    Nord("nord"),
+    Catppuccin("catppuccin");
+
+    companion object {
+        fun fromWire(value: String?): AppColorPalette =
+            entries.firstOrNull { it.wire == value } ?: Trefoil
+    }
+}
+
 enum class AppLanguageMode(val wire: String) {
     System("system"),
     Chinese("zh"),
@@ -106,6 +122,7 @@ enum class WatchUiMode(val wire: String) {
 @Immutable
 data class ClientAppearanceSettings(
     val themeMode: AppThemeMode = AppThemeMode.System,
+    val colorPalette: AppColorPalette = AppColorPalette.Trefoil,
     val language: AppLanguageMode = AppLanguageMode.System,
     val uiFont: AppUiFont = AppUiFont.Inter,
     val codeFont: AppCodeFont = AppCodeFont.JetBrainsMono,
@@ -119,6 +136,7 @@ data class ClientAppearanceSettings(
 ) {
     fun toWireMap(): Map<String, String> = mapOf(
         KEY_THEME_MODE to themeMode.wire,
+        KEY_COLOR_PALETTE to colorPalette.wire,
         KEY_LANGUAGE to language.wire,
         KEY_UI_FONT to uiFont.wire,
         KEY_CODE_FONT to codeFont.wire,
@@ -133,6 +151,7 @@ data class ClientAppearanceSettings(
 
     companion object {
         private const val KEY_THEME_MODE = "themeMode"
+        private const val KEY_COLOR_PALETTE = "colorPalette"
         private const val KEY_LANGUAGE = "language"
         private const val KEY_UI_FONT = "uiFont"
         private const val KEY_CODE_FONT = "codeFont"
@@ -148,6 +167,7 @@ data class ClientAppearanceSettings(
             val defaults = ClientAppearanceSettings()
             return ClientAppearanceSettings(
                 themeMode = AppThemeMode.fromWire(map[KEY_THEME_MODE]),
+                colorPalette = AppColorPalette.fromWire(map[KEY_COLOR_PALETTE]),
                 language = AppLanguageMode.fromWire(map[KEY_LANGUAGE]),
                 uiFont = AppUiFont.fromWire(map[KEY_UI_FONT]),
                 codeFont = AppCodeFont.fromWire(map[KEY_CODE_FONT]),

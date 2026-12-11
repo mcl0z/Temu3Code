@@ -35,23 +35,31 @@ import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.tr
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /*
  * Viewed files of the PR Files tab. "Viewed" is server state (`pullRequests.filesViewed` / `setFilesViewed`, advertised as
- * `capabilities.viewedFiles`), so nothing is stored on the device: an older server that does not advertise it never shows these
- * controls. Paths are repository content: never log them. A mark is sent once; a failure reverts the checkbox and shows a notice.
+ * `capabilities.viewedFiles`), so marks are never stored on the device (only the UI "Hide viewed" filter preference is saved locally):
+ * an older server that does not advertise the capability never shows these controls. Paths are repository content: never log them.
+ * A mark is sent once; a failure reverts the checkbox and shows a notice.
  */
 
 internal const val PR_VIEWED_FALLBACK_ERROR = "Could not update the viewed mark."
 internal const val PR_VIEWED_READ_ERROR = "Could not load which files you viewed."
 
-/** The viewed marks of one pull request: the host's [viewed] set plus the marks still being sent ([pending], path to wanted state). */
+/**
+ * The viewed marks of one pull request: the host's [viewed] and [dismissed] (changed since viewed) sets plus the marks still being
+ * sent ([pending], path to wanted state).
+ */
 internal data class PrViewedState(
     /** The detail reports `capabilities.viewedFiles`. */
     val supported: Boolean = false,
     val loaded: Boolean = false,
     val viewed: Set<String> = emptySet(),
+    /** Files the host marked `"dismissed"` because new changes arrived after they were viewed; never treated as viewed. */
+    val dismissed: Set<String> = emptySet(),
     val pending: Map<String, Boolean> = emptyMap(),
     val error: String? = null,
     /** The host listed only part of the viewed files. */
@@ -59,12 +67,14 @@ internal data class PrViewedState(
 ) {
     /** The mark the reader sees: a mark in flight counts as already applied. */
     fun isViewed(path: String): Boolean = pending[path] ?: (path in viewed)
+    /** True when the host reported the file changed after it was viewed and no toggle is in flight for it. */
+    fun isDismissed(path: String): Boolean = path !in pending && path in dismissed
     val shown: Set<String> get() = viewed.filterTo(HashSet()) { it !in pending } + pending.filterValues { it }.keys
     /** Controls are offered once the host answered; a failed first read leaves them off with a notice. */
     val available: Boolean get() = supported && loaded
 }
 
-/** Reads and writes the viewed marks of one pull request head. Created with the files loader; the screen cancels its scope when it leaves. */
+/** Reads and writes the viewed marks of one pull request head. Created with the files loader; the screen cancels it when it leaves. */
 internal class PrViewedLoader(
     private val scope: CoroutineScope,
     private val supported: Boolean,
@@ -73,51 +83,100 @@ internal class PrViewedLoader(
 ) {
     var state by mutableStateOf(PrViewedState(supported = supported))
         private set
-    private var reading = false
+    private var readJob: Job? = null
+    private val writeJobs = HashSet<Job>()
+    private var cancelled = false
+    private var eventSeq = 0L
+    private val writtenSeqByPath = HashMap<String, Long>()
+    private var needsReconcileAfterRead = false
 
     /** Reads the marks once; a failed read is repeated by [ensure] on the next call. */
-    fun ensure() { if (supported && !state.loaded && !reading) read() }
+    fun ensure() { if (!cancelled && supported && !state.loaded && readJob?.isActive != true) read() }
 
     /** Reads the marks again after a reconnect, since another client may have changed them; a failure keeps the marks shown. */
-    fun refresh() { if (supported && state.loaded && !reading) read(keepNotice = true) }
+    fun refresh() { if (!cancelled && supported && state.loaded && readJob?.isActive != true) read(keepNotice = true) }
+
+    fun cancel() {
+        cancelled = true
+        needsReconcileAfterRead = false
+        readJob?.cancel()
+        readJob = null
+        writeJobs.toList().forEach { it.cancel() }
+        writeJobs.clear()
+    }
 
     private fun read(keepNotice: Boolean = false) {
-        reading = true
-        scope.launch {
+        if (cancelled) return
+        val seqAtStart = ++eventSeq
+        lateinit var currentJob: Job
+        currentJob = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val answer = load()
-                state = state.copy(loaded = true, viewed = answer.viewed, truncated = answer.truncated, error = state.error.takeIf { keepNotice })
+                mergeReadAnswer(answer, seqAtStart, keepNotice)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (!keepNotice) state = state.copy(error = PR_VIEWED_READ_ERROR)
             } finally {
-                reading = false
+                if (readJob === currentJob) readJob = null
+                if (!cancelled && needsReconcileAfterRead) {
+                    needsReconcileAfterRead = false
+                    read(keepNotice = true)
+                }
             }
         }
+        readJob = currentJob
+        currentJob.start()
+    }
+
+    private fun mergeReadAnswer(answer: PrFilesViewed, seqAtStart: Long, keepNotice: Boolean) {
+        val current = state
+        val nextViewed = answer.viewed.toMutableSet()
+        val nextDismissed = answer.dismissed.toMutableSet()
+        val protectedPaths = current.pending.keys + writtenSeqByPath.filterValues { it > seqAtStart }.keys
+        for (path in protectedPaths) {
+            if (path in current.viewed) nextViewed += path else nextViewed -= path
+            if (path in current.dismissed) nextDismissed += path else nextDismissed -= path
+        }
+        writtenSeqByPath.entries.removeAll { it.value <= seqAtStart }
+        state = current.copy(
+            loaded = true,
+            viewed = nextViewed,
+            dismissed = nextDismissed,
+            truncated = answer.truncated,
+            error = current.error.takeIf { keepNotice },
+        )
     }
 
     /** Flips [path]. Sent once; a second tap on a path still in flight is dropped, never queued or resent. */
     fun toggle(path: String) {
         val current = state
-        if (!current.available || path in current.pending) return
+        if (cancelled || !current.available || path in current.pending) return
         val wanted = !current.isViewed(path)
         state = current.copy(pending = current.pending + (path to wanted), error = null)
-        scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 set(path, wanted)
+                writtenSeqByPath[path] = ++eventSeq
                 state = state.copy(
                     viewed = if (wanted) state.viewed + path else state.viewed - path,
+                    dismissed = state.dismissed - path,
                     pending = state.pending - path,
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 state = state.copy(pending = state.pending - path, error = e.message?.takeIf { it.isNotBlank() } ?: PR_VIEWED_FALLBACK_ERROR)
-                // The outcome may be unknown: read the host's answer again instead of resending.
-                if (!reading) read(keepNotice = true)
+                // The outcome may be unknown: reconcile with a read that starts after this failure, never resending.
+                if (!cancelled) {
+                    if (readJob?.isActive == true) needsReconcileAfterRead = true
+                    else read(keepNotice = true)
+                }
             }
         }
+        writeJobs += job
+        job.invokeOnCompletion { writeJobs -= job }
+        job.start()
     }
 }
 
@@ -127,6 +186,26 @@ internal class PrViewedLoader(
  */
 internal fun canMarkViewedFiles(client: ClientState): Boolean =
     client.connection == ConnectionStatus.Connected && client.pullRequestsSupported && client.canWrite && client.canWriteSourceControl
+
+internal data class ViewedFileFilter(val viewedCount: Int, val hiddenPaths: Set<String>)
+
+/**
+ * Loaded files marked viewed, and the subset hidden when "Hide viewed" is on. Dismissed files (changed since viewed) and files
+ * in [keptPaths] stay visible.
+ */
+internal fun filterViewedFilePaths(
+    document: DiffDocument, viewed: PrViewedState, keptPaths: Set<String> = emptySet(),
+): ViewedFileFilter {
+    var count = 0
+    val hidden = HashSet<String>()
+    for (file in document.files) {
+        if (viewed.isViewed(file.path)) {
+            count++
+            if (file.path !in keptPaths) hidden += file.path
+        }
+    }
+    return ViewedFileFilter(viewedCount = count, hiddenPaths = hidden)
+}
 
 /** [document] without the files whose path is in [viewed]; file and row indexes are renumbered, row ids stay. */
 internal fun hideViewedFiles(document: DiffDocument, viewed: Set<String>): DiffDocument {
@@ -155,6 +234,13 @@ internal fun hideViewedFiles(document: DiffDocument, viewed: Set<String>): DiffD
     return document.copy(files = files, rows = rows)
 }
 
+@Composable
+internal fun viewedErrorText(error: String): String = when (error) {
+    PR_VIEWED_FALLBACK_ERROR -> tr(PR_VIEWED_FALLBACK_ERROR, "无法更新已查看标记。")
+    PR_VIEWED_READ_ERROR -> tr(PR_VIEWED_READ_ERROR, "无法加载已查看的文件状态。")
+    else -> error
+}
+
 /**
  * Header of the Files tab when the host keeps viewed marks: "N of M viewed", a "Hide viewed" switch, and a list to mark files
  * one by one (the diff viewer has no per-file control of its own). [moreFiles] is true while more pages of the diff are unread.
@@ -163,24 +249,31 @@ internal fun hideViewedFiles(document: DiffDocument, viewed: Set<String>): DiffD
 internal fun ViewedFilesBar(
     document: DiffDocument, viewed: PrViewedState, moreFiles: Boolean, live: Boolean, hideViewed: Boolean,
     onHideViewedChange: (Boolean) -> Unit, onToggle: (String) -> Unit, modifier: Modifier = Modifier,
+    hiddenCount: Int = 0, initialListOpen: Boolean = false,
 ) {
     val c = Tf.colors
-    var listOpen by rememberSaveable { mutableStateOf(false) }
+    var listOpen by rememberSaveable { mutableStateOf(initialListOpen) }
     val paths = document.files.map { it.path }
     val count = paths.count { viewed.isViewed(it) }
+    val viewedSuffix = if (viewed.truncated) "+" else ""
+    val totalSuffix = if (moreFiles) "+" else ""
+    val countText = tr(
+        "$count$viewedSuffix of ${paths.size}$totalSuffix viewed",
+        "已查看 $count$viewedSuffix / ${paths.size}$totalSuffix 个文件",
+    )
+    val summary = if (hideViewed && hiddenCount > 0) {
+        tr("$countText · $hiddenCount hidden", "$countText · 已隐藏 $hiddenCount 个")
+    } else {
+        countText
+    }
     Column(modifier.fillMaxWidth().background(c.s1)) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            val viewedSuffix = if (viewed.truncated) "+" else ""
-            val totalSuffix = if (moreFiles) "+" else ""
             Text(
                 // A truncated host list may omit viewed files, so the count is a lower bound.
-                tr(
-                    "$count$viewedSuffix of ${paths.size}$totalSuffix viewed",
-                    "已查看 $count$viewedSuffix / ${paths.size}$totalSuffix 个文件",
-                ),
+                summary,
                 style = TrefoilType.meta, color = c.muted,
                 modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
@@ -188,17 +281,17 @@ internal fun ViewedFilesBar(
             TfChip(tr("Mark files", "标记文件"), onClick = { listOpen = !listOpen }, selected = listOpen, dense = true)
         }
         if (viewed.error != null) {
-            val errorText = when (viewed.error) {
-                PR_VIEWED_FALLBACK_ERROR -> tr(PR_VIEWED_FALLBACK_ERROR, "无法更新已查看标记。")
-                PR_VIEWED_READ_ERROR -> tr(PR_VIEWED_READ_ERROR, "无法加载已查看的文件状态。")
-                else -> viewed.error
-            }
-            Text(errorText, style = TrefoilType.meta, color = c.red, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
+            Text(viewedErrorText(viewed.error), style = TrefoilType.meta, color = c.red, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
         }
         if (listOpen) Column(Modifier.fillMaxWidth().heightIn(max = 240.dp).verticalScroll(rememberScrollState())) {
             for (path in paths) {
                 val checked = viewed.isViewed(path)
-                val stateDesc = if (checked) tr("Viewed", "已查看") else tr("Not viewed", "未查看")
+                val changed = viewed.isDismissed(path)
+                val stateDesc = when {
+                    checked -> tr("Viewed", "已查看")
+                    changed -> tr("Changed since viewed", "查看后已变更")
+                    else -> tr("Not viewed", "未查看")
+                }
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 48.dp)
                         .toggleable(value = checked, enabled = live && path !in viewed.pending, role = Role.Checkbox) { onToggle(path) }
@@ -207,7 +300,8 @@ internal fun ViewedFilesBar(
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Checkbox(checked = checked, onCheckedChange = null, enabled = live && path !in viewed.pending)
-                    Text(path, style = TrefoilType.mono, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(path, style = TrefoilType.mono, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    if (changed) Text(tr("Changed", "已变更"), style = TrefoilType.meta, color = c.amber, maxLines = 1)
                 }
             }
         }
