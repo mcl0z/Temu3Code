@@ -71,6 +71,74 @@ internal enum class UserMessageDeliveryStatus {
     ReceivedByModel,
 }
 
+private val PENDING_RUN_STATUSES = setOf("queued", "preparing", "starting")
+
+internal fun resolveUserMessageDeliveryStatuses(
+    messages: List<ConversationMessage>,
+    runs: List<ConversationRun>,
+    activeRunId: String? = null,
+    activities: List<ToolActivity> = emptyList(),
+): Map<String, UserMessageDeliveryStatus> {
+    if (messages.isEmpty()) return emptyMap()
+    val runById = if (runs.isEmpty()) emptyMap() else runs.associateBy { it.id }
+    val runByUserMsgId = if (runs.isEmpty()) emptyMap() else buildMap(runs.size) {
+        for (run in runs) {
+            val uid = run.userMessageId
+            if (uid != null && uid !in this) put(uid, run)
+        }
+    }
+    var maxActiveModelOrdinal = Int.MIN_VALUE
+    var lastNonUserMsgIdx = -1
+    if (activeRunId != null) {
+        for (i in messages.indices) {
+            val msg = messages[i]
+            if (msg.role != "user") {
+                lastNonUserMsgIdx = i
+                if (msg.runId == activeRunId || msg.runId == null) {
+                    val ord = msg.ordinal
+                    if (ord != null && ord > maxActiveModelOrdinal) maxActiveModelOrdinal = ord
+                }
+            }
+        }
+        for (activity in activities) {
+            if ((activity.runId == activeRunId || activity.runId == null) &&
+                activity.kind != "user_message" &&
+                activity.kind != "notification"
+            ) {
+                val ord = activity.ordinal
+                if (ord != null && ord > maxActiveModelOrdinal) maxActiveModelOrdinal = ord
+            }
+        }
+    }
+    return buildMap {
+        for (i in messages.indices) {
+            val message = messages[i]
+            if (message.role != "user") continue
+            val status = when {
+                message.status == "pending" || message.status == "waiting" -> UserMessageDeliveryStatus.SentToServer
+                message.inputIntent == "queued_turn" && message.status != "completed" -> UserMessageDeliveryStatus.SentToServer
+                else -> {
+                    val run = message.runId?.let { runById[it] } ?: runByUserMsgId[message.id]
+                    if (run != null && (run.status in PENDING_RUN_STATUSES || run.providerStarting)) {
+                        UserMessageDeliveryStatus.SentToServer
+                    } else if (activeRunId != null && (message.runId == activeRunId || run?.id == activeRunId)) {
+                        val msgOrdinal = message.ordinal
+                        val hasModelResponseAfter = if (msgOrdinal != null) {
+                            maxActiveModelOrdinal > msgOrdinal
+                        } else {
+                            lastNonUserMsgIdx > i
+                        }
+                        if (hasModelResponseAfter) UserMessageDeliveryStatus.ReceivedByModel else UserMessageDeliveryStatus.SentToServer
+                    } else {
+                        UserMessageDeliveryStatus.ReceivedByModel
+                    }
+                }
+            }
+            put(message.id, status)
+        }
+    }
+}
+
 internal fun resolveUserMessageDeliveryStatus(
     message: ConversationMessage,
     runs: List<ConversationRun>,
@@ -88,7 +156,7 @@ internal fun resolveUserMessageDeliveryStatus(
         (message.runId != null && candidate.id == message.runId) ||
             candidate.userMessageId == message.id
     }
-    if (run != null && (run.status in setOf("queued", "preparing", "starting") || run.providerStarting)) {
+    if (run != null && (run.status in PENDING_RUN_STATUSES || run.providerStarting)) {
         return UserMessageDeliveryStatus.SentToServer
     }
     // While the message's run is still active (e.g. mid-turn steer on Antigravity/Codex where the server
@@ -1034,6 +1102,7 @@ private const val LONG_USER_MESSAGE_LINES = 5
 private const val SYSTEM_USER_MESSAGE_CHARS = 100
 private const val SYSTEM_USER_MESSAGE_LINES = 3
 private const val REFERENCED_USER_MESSAGE_CHARS = 120
+private val WHITESPACE_COLLAPSE_REGEX = Regex("\\s+")
 
 private fun summarizeCollapsibleUserMessage(
     displayUser: DisplayUserMessage,
@@ -1070,7 +1139,7 @@ private fun summarizeCollapsibleUserMessage(
         .filter { it.isNotEmpty() }
         .take(3)
         .joinToString(" ")
-        .replace(Regex("\\s+"), " ")
+        .replace(WHITESPACE_COLLAPSE_REGEX, " ")
         .take(180)
     return CollapsedUserMessageSummary(
         collapsible = collapsible,

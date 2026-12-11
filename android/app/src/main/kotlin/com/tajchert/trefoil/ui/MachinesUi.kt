@@ -832,7 +832,16 @@ private fun MachineProvidersSection(
     val card = RoundedCornerShape(16.dp)
     val refreshing = "refresh_all" in busyKeys || "refresh" in busyKeys || "all" in busyKeys
     val updatingAll = "update_all" in busyKeys || "updateAll" in busyKeys
-    val updatableCount = remember(state.providers) { state.providers.count { it.updateAvailable } }
+    val updatableCount = remember(state.providers) { state.providers.count { it.enabled && it.updateAvailable } }
+    val anyProviderUpdating = remember(state.providers, busyKeys) {
+        state.providers.any {
+            it.instanceId in busyKeys ||
+                it.driver in busyKeys ||
+                it.updateStatus.equals("queued", ignoreCase = true) ||
+                it.updateStatus.equals("running", ignoreCase = true) ||
+                it.updateStatus.equals("updating", ignoreCase = true)
+        }
+    }
 
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
@@ -849,11 +858,12 @@ private fun MachineProvidersSection(
                 .border(1.dp, c.line, card),
         ) {
             if (onRefreshProviders != null) {
+                val canRefreshNow = !refreshing && !anyProviderUpdating
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .handPointer(!refreshing)
-                        .clickable(enabled = !refreshing, role = Role.Button, onClick = onRefreshProviders)
+                        .handPointer(canRefreshNow)
+                        .clickable(enabled = canRefreshNow, role = Role.Button, onClick = onRefreshProviders)
                         .padding(horizontal = 18.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -861,12 +871,12 @@ private fun MachineProvidersSection(
                     if (refreshing) {
                         WorkingSpinner(size = 18.dp, color = c.accent)
                     } else {
-                        Icon(TfIcons.Refresh, null, Modifier.size(18.dp), tint = c.text)
+                        Icon(TfIcons.Refresh, null, Modifier.size(18.dp), tint = if (canRefreshNow) c.text else c.muted)
                     }
                     Text(
                         text = if (refreshing) tr("Refreshing providers…", "正在刷新提供方…") else tr("Refresh providers", "刷新提供方"),
                         style = TrefoilType.rowTitle.copy(fontSize = 14.5.sp),
-                        color = if (refreshing) c.muted else c.text,
+                        color = if (canRefreshNow) c.text else c.muted,
                         modifier = Modifier.weight(1f),
                         maxLines = 1,
                     )
@@ -910,13 +920,17 @@ private fun MachineProvidersSection(
                     val displayName = providerDisplayName(provider)
                     val updating = provider.instanceId in busyKeys ||
                         provider.driver in busyKeys ||
+                        provider.updateStatus.equals("queued", ignoreCase = true) ||
                         provider.updateStatus.equals("updating", ignoreCase = true) ||
                         provider.updateStatus.equals("running", ignoreCase = true)
+                    val isFailed = provider.updateStatus.equals("failed", ignoreCase = true)
                     val versionPart = provider.version?.takeIf { it.isNotBlank() }
-                    val latestPart = provider.latestVersion?.takeIf { it.isNotBlank() && provider.updateAvailable }
+                    val latestPart = provider.latestVersion?.takeIf { it.isNotBlank() && (provider.updateAvailable || provider.manualUpdateRequired) }
                     val statusPart = when {
-                        updating -> tr("Updating…", "正在更新…")
+                        updating -> provider.updateMessage?.takeIf { it.isNotBlank() }
+                            ?: if (provider.updateStatus.equals("queued", ignoreCase = true)) tr("Update queued", "等待更新中…") else tr("Updating…", "正在更新…")
                         !provider.enabled -> tr("Disabled", "已停用")
+                        provider.installed == false -> tr("Not installed", "未安装")
                         provider.status.equals("ready", ignoreCase = true) -> tr("Ready", "就绪")
                         provider.status.equals("unauthenticated", ignoreCase = true) -> tr("Sign in required", "需要登录")
                         provider.status.equals("error", ignoreCase = true) -> tr("Error", "异常")
@@ -943,7 +957,6 @@ private fun MachineProvidersSection(
                                 if (versionPart != null) add(versionPart)
                                 if (latestPart != null) add(tr("Latest $latestPart", "最新 $latestPart"))
                                 else if (versionPart == null && statusPart != null) add(statusPart)
-                                else if (updating) add(tr("Updating…", "正在更新…"))
                             }.joinToString(" · ")
                             if (detailLine.isNotEmpty()) {
                                 Text(
@@ -951,6 +964,27 @@ private fun MachineProvidersSection(
                                     style = TrefoilType.meta,
                                     color = if (latestPart != null) c.accent else c.muted,
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            val subNotice = when {
+                                updating -> provider.updateMessage?.takeIf { it.isNotBlank() }
+                                    ?: if (provider.updateStatus.equals("queued", ignoreCase = true)) tr("Update queued", "等待其他更新完成…") else tr("Updating…", "正在更新…")
+                                isFailed -> provider.updateMessage?.takeIf { it.isNotBlank() } ?: tr("Update failed", "更新失败")
+                                provider.manualUpdateRequired -> tr("Update this provider on the host machine.", "请在该环境所在机器上手动更新此提供方。")
+                                !provider.compatibilityMessage.isNullOrBlank() -> provider.compatibilityMessage
+                                else -> null
+                            }
+                            if (!subNotice.isNullOrBlank()) {
+                                Text(
+                                    text = subNotice,
+                                    style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                                    color = when {
+                                        isFailed -> c.red
+                                        updating -> c.accent
+                                        else -> c.muted
+                                    },
+                                    maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
@@ -963,9 +997,10 @@ private fun MachineProvidersSection(
                                     onUpdateProvider(
                                         provider.driver,
                                         provider.instanceId.takeIf { it.isNotBlank() },
-                                        provider.latestVersion,
+                                        provider.recommendedInstallVersion,
                                     )
                                 },
+                                enabled = !refreshing,
                                 shape = RoundedCornerShape(999.dp),
                                 border = BorderStroke(1.dp, c.accent.copy(alpha = 0.55f)),
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = c.accent),
@@ -973,7 +1008,7 @@ private fun MachineProvidersSection(
                                 modifier = Modifier.height(30.dp),
                             ) {
                                 Text(
-                                    text = tr("Update", "更新"),
+                                    text = if (provider.recommendedInstallVersion != null) tr("Install", "安装") else tr("Update", "更新"),
                                     style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
                                     maxLines = 1,
                                 )

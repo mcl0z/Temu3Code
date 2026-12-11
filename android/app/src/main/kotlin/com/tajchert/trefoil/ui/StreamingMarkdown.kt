@@ -209,10 +209,37 @@ private class IncrementalMarkdownParser {
     }
 }
 
+private const val SETTLED_MARKDOWN_CACHE_LIMIT = 96
+private const val SETTLED_MARKDOWN_CACHE_MAX_CHARS = 65_536
+
+private object SettledMarkdownCache {
+    private val lock = Any()
+    private val entries = object : LinkedHashMap<String, List<MdNode>>(SETTLED_MARKDOWN_CACHE_LIMIT, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<MdNode>>?): Boolean =
+            size > SETTLED_MARKDOWN_CACHE_LIMIT
+    }
+
+    fun get(text: String): List<MdNode>? = synchronized(lock) { entries[text] }
+
+    fun put(text: String, nodes: List<MdNode>) {
+        if (text.isEmpty() || text.length > SETTLED_MARKDOWN_CACHE_MAX_CHARS) return
+        synchronized(lock) { entries[text] = nodes }
+    }
+}
+
 @Composable
 internal fun rememberStreamingMarkdownNodes(text: String, streaming: Boolean): List<MdNode> {
     val parser = remember { IncrementalMarkdownParser() }
-    return remember(text, streaming) { parser.parse(text, streaming) }
+    return remember(text, streaming) {
+        if (!streaming) {
+            SettledMarkdownCache.get(text)?.let { return@remember it }
+        }
+        val parsed = parser.parse(text, streaming)
+        if (!streaming) {
+            SettledMarkdownCache.put(text, parsed)
+        }
+        parsed
+    }
 }
 
 /**

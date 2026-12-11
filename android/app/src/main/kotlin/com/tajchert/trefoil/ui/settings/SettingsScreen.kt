@@ -1415,6 +1415,7 @@ private fun ProviderInstanceCard(
 
     val isUpdating = provider.instanceId in actions.providerActionBusy ||
         provider.driver in actions.providerActionBusy ||
+        pUpdateStatus.equals("queued", ignoreCase = true) ||
         pUpdateStatus.equals("updating", ignoreCase = true) ||
         pUpdateStatus.equals("running", ignoreCase = true)
 
@@ -1438,7 +1439,7 @@ private fun ProviderInstanceCard(
         pUpdateMessage.equals("Provider updated.", ignoreCase = true) -> tr("Provider updated.", "供应商已更新完成")
         else -> pUpdateMessage
     }
-    val showUpdateBar = pUpdateAvailable == true || isUpdating || !localizedUpdateMessage.isNullOrBlank() ||
+    val showUpdateBar = pUpdateAvailable == true || provider.manualUpdateRequired || isUpdating || !localizedUpdateMessage.isNullOrBlank() ||
         (!pUpdateStatus.isNullOrBlank() && !pUpdateStatus.equals("idle", ignoreCase = true))
 
     SettingsCard {
@@ -1536,9 +1537,14 @@ private fun ProviderInstanceCard(
                 pUpdateMessage.equals("Provider updated.", ignoreCase = true)
             val isFailed = pUpdateStatus.equals("failed", ignoreCase = true)
             val barText = when {
-                isUpdating -> tr("Updating provider…", "正在更新供应商…")
-                !localizedUpdateMessage.isNullOrBlank() && pUpdateAvailable != true -> localizedUpdateMessage
-                !pLatestVersion.isNullOrBlank() -> tr("Update available · $pLatestVersion", "可更新至 $pLatestVersion")
+                isUpdating -> localizedUpdateMessage
+                    ?: if (pUpdateStatus.equals("queued", ignoreCase = true)) tr("Update queued…", "等待其他更新完成…") else tr("Updating provider…", "正在更新供应商…")
+                isFailed -> localizedUpdateMessage ?: tr("Update failed", "更新失败")
+                !localizedUpdateMessage.isNullOrBlank() && pUpdateAvailable != true && !provider.manualUpdateRequired -> localizedUpdateMessage
+                provider.recommendedInstallVersion != null -> tr("Recommended version · ${provider.recommendedInstallVersion}", "建议安装兼容版本 · ${provider.recommendedInstallVersion}")
+                pUpdateAvailable == true && !pLatestVersion.isNullOrBlank() -> tr("Update available · $pLatestVersion", "可更新至 $pLatestVersion")
+                provider.manualUpdateRequired && !pLatestVersion.isNullOrBlank() -> tr("Latest $pLatestVersion · Update on host machine", "最新 $pLatestVersion · 请在宿主机手动更新")
+                provider.manualUpdateRequired -> tr("Update this provider on the host machine.", "请在该环境所在机器上手动更新此提供方。")
                 !localizedUpdateMessage.isNullOrBlank() -> localizedUpdateMessage
                 else -> tr("Update available", "有可用更新")
             }
@@ -1551,7 +1557,7 @@ private fun ProviderInstanceCard(
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = c.s2,
-                border = BorderStroke(1.dp, if (pUpdateAvailable == true) c.accent.copy(alpha = 0.28f) else c.line),
+                border = BorderStroke(1.dp, if (isFailed) c.red.copy(alpha = 0.35f) else if (pUpdateAvailable == true) c.accent.copy(alpha = 0.28f) else c.line),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
@@ -1564,7 +1570,7 @@ private fun ProviderInstanceCard(
                     } else if (isSuccess && pUpdateAvailable != true) {
                         Icon(TfIcons.Check, null, Modifier.size(14.dp), tint = c.green)
                     } else {
-                        StatusDot(if (isFailed) c.red else c.accent, size = 7.dp)
+                        StatusDot(if (isFailed) c.red else if (provider.manualUpdateRequired) c.amber else c.accent, size = 7.dp)
                     }
                     Text(
                         text = barText,
@@ -1576,7 +1582,7 @@ private fun ProviderInstanceCard(
                     )
                     if (pUpdateAvailable == true || isUpdating) {
                         OutlinedButton(
-                            onClick = { actions.onUpdateProvider(provider.driver, provider.instanceId, pLatestVersion) },
+                            onClick = { actions.onUpdateProvider(provider.driver, provider.instanceId, provider.recommendedInstallVersion) },
                             enabled = connected && state.canManageProviders && !isUpdating,
                             shape = RoundedCornerShape(8.dp),
                             border = BorderStroke(1.dp, c.accent.copy(alpha = 0.6f)),
@@ -1584,7 +1590,11 @@ private fun ProviderInstanceCard(
                             modifier = Modifier.height(28.dp),
                         ) {
                             Text(
-                                text = if (isUpdating) tr("Updating", "更新中") else tr("Update", "立即更新"),
+                                text = when {
+                                    isUpdating -> tr("Updating", "更新中")
+                                    provider.recommendedInstallVersion != null -> tr("Install", "安装")
+                                    else -> tr("Update", "立即更新")
+                                },
                                 style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
                                 color = c.accent,
                                 maxLines = 1,

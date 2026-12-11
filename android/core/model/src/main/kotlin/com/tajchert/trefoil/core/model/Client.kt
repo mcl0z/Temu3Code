@@ -223,11 +223,16 @@ data class ProviderInstance(
     val message: String? = null,
     val checkedAt: String? = null,
     val updateAvailable: Boolean = false,
+    val canUpdate: Boolean = false,
+    val recommendedInstallVersion: String? = null,
+    val manualUpdateRequired: Boolean = false,
     val latestVersion: String? = null,
     val updateActionLabel: String? = null,
     val updateCommand: String? = null,
     val updateStatus: String? = null,
     val updateMessage: String? = null,
+    val updateOutput: String? = null,
+    val compatibilityMessage: String? = null,
     val isDefault: Boolean = false,
 )
 /** [allowCustomAnswer] is T3 `allowCustomAnswer != false` (a typed answer is accepted); [minSelections] the fewest options a required multi-select needs. */

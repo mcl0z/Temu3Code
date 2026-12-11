@@ -581,7 +581,16 @@ internal class DesktopAppModel(
             _providerActionBusy.update { it + busyKey }
             try {
                 mutationsInFlight.tracked { client.updateProvider(driver, instanceId, targetVersion) }
-                _settingsNotice.value = l10n("Provider update triggered.", "已触发供应商更新。")
+                val updated = state.value.providers.firstOrNull {
+                    if (!instanceId.isNullOrBlank()) it.instanceId == instanceId else it.driver == driver
+                }
+                _settingsNotice.value = when {
+                    updated?.updateStatus.equals("unchanged", ignoreCase = true) ->
+                        updated?.updateMessage?.takeIf { it.isNotBlank() }
+                            ?: l10n("Provider is already up to date.", "该提供方已是最新版本。")
+                    !updated?.updateMessage.isNullOrBlank() -> updated?.updateMessage
+                    else -> l10n("Provider updated.", "提供方更新完成。")
+                }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 _settingsNotice.value = e.message ?: l10n("Could not update provider.", "更新供应商失败。")
@@ -592,7 +601,7 @@ internal class DesktopAppModel(
     }
 
     fun updateAllProviders() {
-        val updatable = state.value.providers.filter { it.updateAvailable }
+        val updatable = state.value.providers.filter { it.updateAvailable && it.enabled }
         if (updatable.isEmpty()) return
         val busyKey = "update_all"
         if (busyKey in _providerActionBusy.value) return
@@ -600,22 +609,31 @@ internal class DesktopAppModel(
             _settingsNotice.value = null
             _providerActionBusy.update { it + busyKey }
             var failures = 0
+            var lastError: String? = null
             try {
                 for (provider in updatable) {
                     val key = provider.instanceId.ifBlank { provider.driver }
                     _providerActionBusy.update { it + key }
                     try {
                         mutationsInFlight.tracked {
-                            client.updateProvider(provider.driver, provider.instanceId.takeIf { it.isNotBlank() }, provider.latestVersion)
+                            client.updateProvider(
+                                provider.driver,
+                                provider.instanceId.takeIf { it.isNotBlank() },
+                                provider.recommendedInstallVersion,
+                            )
                         }
                     } catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { failures++ }
+                    catch (e: Exception) {
+                        failures++
+                        lastError = e.message
+                    }
                     finally { _providerActionBusy.update { it - key } }
                 }
                 _settingsNotice.value = if (failures == 0) {
                     l10n("Updated ${updatable.size} providers.", "已更新 ${updatable.size} 个供应商。")
                 } else {
-                    l10n("Updated with $failures failure(s).", "更新完成，其中 $failures 项失败。")
+                    lastError?.takeIf { failures == 1 }
+                        ?: l10n("Updated with $failures failure(s).", "更新完成，其中 $failures 项失败。")
                 }
             } finally {
                 _providerActionBusy.update { it - busyKey }

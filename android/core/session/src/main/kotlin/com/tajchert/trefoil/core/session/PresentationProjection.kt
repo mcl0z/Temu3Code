@@ -30,9 +30,11 @@ internal fun providerInstances(providers: List<JsonObject>): List<ProviderInstan
     val compatibilityAdvisory = provider["compatibilityAdvisory"] as? JsonObject
     val updateState = provider["updateState"] as? JsonObject
 
+    val installed = provider.optionalBoolean("installed")
+    val availability = provider.optionalText("availability")
     val versionStatus = versionAdvisory?.optionalText("status")
     val latestVersion = versionAdvisory?.optionalText("latestVersion")
-    val canUpdate = versionAdvisory?.optionalBoolean("canUpdate") == true
+    val advisoryCanUpdate = versionAdvisory?.optionalBoolean("canUpdate") == true
     val canInstallVersion = versionAdvisory?.optionalBoolean("canInstallVersion") == true
     val compatStatus = compatibilityAdvisory?.optionalText("status")
     val latestCompatStatus = compatibilityAdvisory?.optionalText("latestVersionStatus")
@@ -40,20 +42,37 @@ internal fun providerInstances(providers: List<JsonObject>): List<ProviderInstan
     val recommendedVersion = compatibilityAdvisory?.optionalText("recommendedVersion")
     val compatNeedsAction = compatStatus in setOf("graceful", "unsupported", "broken")
 
-    val updateAvailable =
-        (versionStatus == "behind_latest" && !latestIsIncompatible &&
-            (canUpdate || latestVersion != null || versionAdvisory?.optionalText("updateCommand") != null)) ||
-            (compatNeedsAction && recommendedVersion != null && canInstallVersion)
+    // Align with T3 Code's EnvironmentSections.canUpdateProvider & providerMaintenanceRunner:
+    // regular latest updates require installed && available && behind_latest && canUpdate (no targetVersion);
+    // targeted version install is only valid when compatibilityAdvisory recommends a version and canInstallVersion is true.
+    val isAvailableHost = installed != false && availability != "unavailable"
+    val canOneClickLatest =
+        isAvailableHost &&
+            versionStatus == "behind_latest" &&
+            !latestIsIncompatible &&
+            advisoryCanUpdate &&
+            latestVersion != null
+    val recommendedInstallVersion =
+        if (isAvailableHost && compatNeedsAction && recommendedVersion != null && canInstallVersion) {
+            recommendedVersion
+        } else {
+            null
+        }
+    val updateAvailable = canOneClickLatest || recommendedInstallVersion != null
+    val manualUpdateRequired =
+        isAvailableHost &&
+            versionStatus == "behind_latest" &&
+            !latestIsIncompatible &&
+            !canOneClickLatest &&
+            recommendedInstallVersion == null
 
     val updateActionLabel = when {
-        compatNeedsAction && recommendedVersion != null && canInstallVersion ->
-            "Install $recommendedVersion"
-        versionStatus == "behind_latest" && !latestIsIncompatible && canUpdate ->
-            latestVersion?.let { "Update to $it" } ?: "Update now"
+        recommendedInstallVersion != null -> "Install $recommendedInstallVersion"
+        canOneClickLatest -> latestVersion?.let { "Update to $it" } ?: "Update now"
         else -> null
     }
 
-    val updateCommand = if (latestIsIncompatible || versionStatus == "current" || (compatNeedsAction && recommendedVersion != null)) {
+    val updateCommand = if (latestIsIncompatible || versionStatus == "current" || recommendedInstallVersion != null) {
         null
     } else {
         versionAdvisory?.optionalText("updateCommand")
@@ -67,18 +86,23 @@ internal fun providerInstances(providers: List<JsonObject>): List<ProviderInstan
         enabled = provider.optionalBoolean("enabled") != false,
         usageLimits = (provider["usageLimits"] as? JsonObject)?.let(::providerUsageLimits),
         status = provider.optionalText("status"),
-        installed = provider.optionalBoolean("installed"),
+        installed = installed,
         version = provider.optionalText("installedVersion") ?: provider.optionalText("version"),
         authStatus = auth?.optionalText("status"),
         authLabel = providerAuthLabel(auth),
-        message = provider.optionalText("message") ?: provider.optionalText("unavailableReason"),
+        message = provider.optionalText("unavailableReason") ?: provider.optionalText("message"),
         checkedAt = provider.optionalText("checkedAt"),
         updateAvailable = updateAvailable,
+        canUpdate = canOneClickLatest,
+        recommendedInstallVersion = recommendedInstallVersion,
+        manualUpdateRequired = manualUpdateRequired,
         latestVersion = latestVersion,
         updateActionLabel = updateActionLabel,
         updateCommand = updateCommand,
         updateStatus = updateState?.optionalText("status"),
         updateMessage = updateState?.optionalText("message") ?: updateState?.optionalText("error"),
+        updateOutput = updateState?.optionalText("output"),
+        compatibilityMessage = compatibilityAdvisory?.optionalText("message"),
         isDefault = instanceId.isNotBlank() && instanceId == driver,
     )
 }

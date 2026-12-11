@@ -307,11 +307,14 @@ internal fun drawsImageInline(node: MdNode.Image, hasLoader: Boolean): Boolean =
 internal fun imageLabelLine(node: MdNode.Image): String = l10n("Image: ", "图片：") + imageLabel(node.alt, node.destination)
 
 /** Host images the markdown draws in place, shaped exactly like [remoteFiles] references so identities match. */
-internal fun inlineImageReferences(markdown: String): List<RemoteFileReference> = parseMarkdown(markdown)
-    .filterIsInstance<MdNode.Image>()
-    .mapNotNull { markdownImageHostPath(it.destination) }
-    .map { RemoteFileReference(path = it, fileName = it.substringAfterLast('/')) }
-    .distinctBy { it.identity }
+internal fun inlineImageReferences(markdown: String): List<RemoteFileReference> {
+    if (!markdown.contains("![")) return emptyList()
+    return parseMarkdown(markdown)
+        .filterIsInstance<MdNode.Image>()
+        .mapNotNull { markdownImageHostPath(it.destination) }
+        .map { RemoteFileReference(path = it, fileName = it.substringAfterLast('/')) }
+        .distinctBy { it.identity }
+}
 
 internal fun parseMarkdown(text: String): List<MdNode> = markdownBlocks(text).flatMap { it.toMdNodes() }
 

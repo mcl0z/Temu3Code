@@ -3703,10 +3703,13 @@ class T3Client(
             check(state.value.canManageProviders) { "This session cannot manage providers" }
             generation
         }
+        val cleanTargetVersion = targetVersion?.trim()?.takeIf { it.isNotEmpty() }
         val payload = buildJsonObject {
             put("provider", driver)
-            if (instanceId != null) put("instanceId", instanceId)
-            if (targetVersion != null) put("targetVersion", targetVersion)
+            if (!instanceId.isNullOrBlank()) put("instanceId", instanceId)
+            // Only send targetVersion for explicit compatibility-recommended targeted installs;
+            // omitting it lets the server run managedUpdate / resolveLatestProviderUpdateAction.
+            if (cleanTargetVersion != null) put("targetVersion", cleanTargetVersion)
         }
         val reply = try {
             rpc(
@@ -3714,7 +3717,9 @@ class T3Client(
                 payload,
                 epoch,
                 guard = { state.value.canManageProviders && state.value.connection == ConnectionStatus.Connected },
-                timeoutMillis = maxOf(requestTimeoutMillis, 120_000L),
+                // Provider binary installers (npm/brew/native self-updaters) can run for several minutes;
+                // match T3 Code's non-aborting semantics by giving a generous 10-minute ceiling.
+                timeoutMillis = maxOf(requestTimeoutMillis, 600_000L),
             ).jsonObject
         } catch (error: ServerRejected) {
             val reason = error.error?.string("reason")?.takeIf { it.isNotBlank() }
@@ -3727,6 +3732,19 @@ class T3Client(
             if (epoch == generation && returned.isNotEmpty()) {
                 applyConfigProviders(mergeProviders(configProviders, returned))
             }
+        }
+        val targetEntry = returned.firstOrNull { candidate ->
+            if (!instanceId.isNullOrBlank()) candidate.string("instanceId") == instanceId
+            else candidate.string("driver") == driver
+        }
+        val updateState = targetEntry?.get("updateState") as? JsonObject
+        val status = updateState?.string("status")?.trim()
+        if (status.equals("failed", ignoreCase = true)) {
+            val message = updateState?.string("message")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: updateState?.string("error")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: updateState?.string("output")?.lineSequence()?.map { it.trim() }?.lastOrNull { it.isNotEmpty() }
+                ?: "Provider update failed"
+            throw IllegalStateException(message)
         }
     }
 

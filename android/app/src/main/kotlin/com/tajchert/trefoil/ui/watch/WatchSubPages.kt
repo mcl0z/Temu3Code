@@ -401,18 +401,27 @@ internal fun WatchMachinesScreen(
                             onClick = { machineExtras.onRefreshProviders.invoke() },
                         )
                     }
-                    val updatableProviders = state.providers.filter { it.updateAvailable }
+                    val updatableProviders = state.providers.filter {
+                        it.enabled && (it.updateAvailable ||
+                            it.updateStatus.equals("queued", ignoreCase = true) ||
+                            it.updateStatus.equals("running", ignoreCase = true))
+                    }
                     if (updatableProviders.isNotEmpty()) {
                         items(updatableProviders, key = { "watch-prov-upd:${it.instanceId}:${it.driver}" }) { provider ->
-                            val isUpd = provider.instanceId in busyKeys || provider.driver in busyKeys
+                            val isUpd = provider.instanceId in busyKeys ||
+                                provider.driver in busyKeys ||
+                                provider.updateStatus.equals("queued", ignoreCase = true) ||
+                                provider.updateStatus.equals("running", ignoreCase = true)
                             val verLine = buildList {
                                 provider.version?.takeIf { it.isNotBlank() }?.let(::add)
                                 provider.latestVersion?.takeIf { it.isNotBlank() }?.let { add(tr("Latest $it", "最新 $it")) }
                             }.joinToString(" · ")
+                            val sub = if (isUpd) provider.updateMessage?.takeIf { it.isNotBlank() } ?: verLine.ifEmpty { null }
+                            else verLine.ifEmpty { null }
                             WatchActionPill(
                                 label = if (isUpd) tr("Updating ${providerDisplayName(provider)}…", "正在更新 ${providerDisplayName(provider)}…")
                                 else tr("Update ${providerDisplayName(provider)}", "更新 ${providerDisplayName(provider)}"),
-                                subtitle = verLine.ifEmpty { null },
+                                subtitle = sub,
                                 icon = TfIcons.Refresh,
                                 containerColor = c.accent.copy(alpha = 0.16f),
                                 contentColor = c.accent,
@@ -422,7 +431,7 @@ internal fun WatchMachinesScreen(
                                     machineExtras.onUpdateProvider?.invoke(
                                         provider.driver,
                                         provider.instanceId.takeIf { it.isNotBlank() },
-                                        provider.latestVersion,
+                                        provider.recommendedInstallVersion,
                                     )
                                 },
                             )

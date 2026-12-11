@@ -42,7 +42,6 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -763,9 +762,58 @@ internal fun Conversation(
                     val listModifier = if (watchChrome != null) Modifier.fillMaxSize().then(watchEnv.rotaryScroll(list)) else Modifier.fillMaxSize().nestedScroll(autoHideConnection)
                     val listTopPad = if (watchChrome != null) (if (watchEnv.isRound) 34.dp else 26.dp) else (if (compactHeight) 8.dp else 16.dp)
                     val listBottomPad = if (watchChrome != null) (if (watchEnv.isRound) 50.dp else 42.dp) else 8.dp
+                    val unifiedLiveStatus = remember(
+                        compactionUi.isCompacting,
+                        turnEnded,
+                        state.requests.isNotEmpty(),
+                        state.activeRunId,
+                        streaming,
+                        providerStartingUi,
+                        entries,
+                        liveTurn.thinkingLabel,
+                        providerSubagent,
+                    ) {
+                        resolveConversationLiveStatus(
+                            compacting = compactionUi.isCompacting,
+                            turnEnded = turnEnded,
+                            hasRequests = state.requests.isNotEmpty(),
+                            activeRunId = state.activeRunId,
+                            streaming = streaming,
+                            providerStartingUi = providerStartingUi,
+                            entries = entries,
+                            thinkingLabel = liveTurn.thinkingLabel,
+                            providerSubagent = providerSubagent,
+                        )
+                    }
+                    val userDeliveryStatuses = remember(state.messages, state.runs, state.activeRunId, state.activities) {
+                        resolveUserMessageDeliveryStatuses(
+                            messages = state.messages,
+                            runs = state.runs,
+                            activeRunId = state.activeRunId,
+                            activities = state.activities,
+                        )
+                    }
+                    val threadShareTitle = remember(thread) { threadTitleOf(thread) }
+                    val headerAt = remember(liveTurn.headerIndex, window.hiddenCount, shown.size) {
+                        liveTurn.headerIndex?.minus(window.hiddenCount)?.coerceIn(0, shown.size)
+                    }
+                    val shownBefore = remember(shown, headerAt) {
+                        if (headerAt == null) shown else shown.subList(0, headerAt)
+                    }
+                    val shownAfter = remember(shown, headerAt) {
+                        if (headerAt != null) shown.subList(headerAt, shown.size) else emptyList()
+                    }
+                    val beforeSpacings = remember(shownBefore) { computeTimelineTopSpacings(shownBefore) }
+                    val afterSpacings = remember(shownAfter) { computeTimelineTopSpacings(shownAfter) }
+                    val hasVisibleBefore = remember(shownBefore) { shownBefore.any { !it.isInvisibleEmptyWorkGroup() } }
+                    val hasVisibleAfter = remember(shownAfter) { shownAfter.any { !it.isInvisibleEmptyWorkGroup() } }
+                    val hasVisibleEntries = hasVisibleBefore || hasVisibleAfter
+                    val showStreamingIndicator = unifiedLiveStatus == null
+                    val canInteractRequests = !readOnly && rawState.canWriteThreads
+                    val connectedNow = state.connection == ConnectionStatus.Connected
                     LazyColumn(listModifier, state = list, contentPadding = PaddingValues(start = sidePadding, end = sidePadding, top = listTopPad, bottom = listBottomPad)) {
-                        if (state.busy && entries.isEmpty()) item { LinearProgressIndicator(Modifier.fillMaxWidth(), color = c.accent, trackColor = c.s2) }
-                        if (!state.busy && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null) item {
+                        if (state.busy && entries.isEmpty()) item(key = "loading-bar", contentType = "loading-bar") { LinearProgressIndicator(Modifier.fillMaxWidth(), color = c.accent, trackColor = c.s2) }
+                        if (!state.busy && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null) item(key = "empty-state", contentType = "empty-state") {
                             Column(Modifier.fillMaxWidth().padding(vertical = 56.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                 TrefoilMark(Modifier.size(40.dp))
                                 Text(
@@ -787,118 +835,62 @@ internal fun Conversation(
                                 )
                             }
                         }
-                        val unifiedLiveStatus = resolveConversationLiveStatus(
-                            compacting = compactionUi.isCompacting,
-                            turnEnded = turnEnded,
-                            hasRequests = state.requests.isNotEmpty(),
-                            activeRunId = state.activeRunId,
-                            streaming = streaming,
-                            providerStartingUi = providerStartingUi,
-                            entries = entries,
-                            thinkingLabel = liveTurn.thinkingLabel,
-                            providerSubagent = providerSubagent,
-                        )
-                        val entryRow: @Composable (ConversationEntry, Dp) -> Unit = { entry, topSpacing ->
-                            val spacingModifier = if (topSpacing > 0.dp && !entry.isInvisibleEmptyWorkGroup()) Modifier.padding(top = topSpacing) else Modifier
-                            Box(spacingModifier) {
-                                when (entry) {
-                                    is ConversationEntry.Message -> if (entry.message.role == "user" && isThreadMoveMessage(entry.message.id, entry.message.linkedSender)) ProseBlock { ThreadMovedDivider(entry.message.linkedSenderEnvironmentId?.let(handoff.machineNames::get)) }
-                                        else SentMessageReveal(newlyAppendedStyles[entry.key] ?: animatedMessageStyles[entry.key], reducedMotion) {
-                                            MessageRow(
-                                                entry.message,
-                                                entry.stacked,
-                                                showMetadata = entry.message.id in metadataIds,
-                                                showStreamingIndicator = unifiedLiveStatus == null,
-                                                deliveryStatus = if (entry.message.role == "user") {
-                                                    resolveUserMessageDeliveryStatus(
-                                                        message = entry.message,
-                                                        runs = state.runs,
-                                                        activeRunId = state.activeRunId,
-                                                        messages = state.messages,
-                                                        activities = state.activities,
-                                                    )
-                                                } else null,
-                                                shareTitle = threadTitleOf(thread),
-                                            )
-                                        }
-                                    is ConversationEntry.Activities -> {
-                                        val single = entry.activities.singleOrNull()
-                                        val handoffReq = single?.handoffRequest
-                                        val secretReq = single?.secretRequest
-                                        val linkReq = single?.linkRequest
-                                        val feedbackReq = single?.feedbackRequest
-                                        val answeredInput = single?.answeredUserInput
-                                        val todoList = single?.todoList
-                                        val structuredFailure = single?.structuredFailure
-                                        val compactionInfo = single?.compactionInfo
-                                        val contextHandoff = single?.contextHandoff
-                                        val threadJump = single?.threadJump
-                                        val isInterruptRow = single != null &&
-                                            single.kind == "run_interrupt_request" &&
-                                            (single.unresponsiveAt != null || single.isRunning)
-                                        when {
-                                            handoffReq != null ->
-                                                ProseBlock { HandoffRequestCard(handoffReq, if (readOnly) HandoffUi(machineNames = handoff.machineNames) else handoff) }
-                                            secretReq != null ->
-                                                ProseBlock { SecretRequestCard(secretReq, readOnly = readOnly || !rawState.canWriteThreads) }
-                                            linkReq != null ->
-                                                ProseBlock { LinkRequestCard(linkReq, readOnly = readOnly || !rawState.canWriteThreads) }
-                                            feedbackReq != null ->
-                                                ProseBlock { FeedbackRequestCard(feedbackReq, readOnly = readOnly || !rawState.canWriteThreads) }
-                                            answeredInput != null ->
-                                                ProseBlock { AnsweredUserInputRow(answeredInput) }
-                                            todoList != null ->
-                                                ProseBlock { TodoListCard(todoList) }
-                                            structuredFailure != null ->
-                                                ProseBlock { StructuredErrorCard(structuredFailure) }
-                                            compactionInfo != null ->
-                                                ProseBlock { ContextDividerRow(compactionInfo) }
-                                            contextHandoff != null ->
-                                                ProseBlock { ContextDividerRow(contextHandoff) }
-                                            threadJump != null ->
-                                                ProseBlock { ThreadJumpCardRow(threadJump, onOpenThread) }
-                                            single != null && isInterruptRow ->
-                                                ProseBlock {
-                                                    ForceStopInterruptRow(
-                                                        activity = single,
-                                                        threadId = state.selectedThreadId ?: single.sourceThreadId,
-                                                        enabled = !readOnly && rawState.canWriteThreads && state.connection == ConnectionStatus.Connected,
-                                                    )
-                                                }
-                                            else -> ProseBlock {
-                                                if (entry.isSubagentGroup) SubagentActivityRows(entry.activities, effectiveAgents, onOpenThread, onOpenAgents)
-                                                else WorkGroup(entry.activities, live = isWorkGroupLive(state.activeRunId, entry.activities, providerSubagent), canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity)
-                                            }
-                                        }
-                                    }
-                                    is ConversationEntry.HtmlRender -> HtmlRenderRow(entry.activity)
-                                    is ConversationEntry.Work -> ProseBlock { CompletedWork(entry, canLoadActivity, onLoadActivity, subagents = effectiveAgents, onOpenThread = onOpenThread, onOpenAgents = onOpenAgents) }
-                                }
-                            }
-                        }
-                        if (window.hasEarlier) item(key = LOAD_EARLIER_KEY) { Box(Modifier.padding(bottom = 14.dp)) { ProseBlock { LoadEarlierTurnsRow(onLoadEarlier) } } }
-                        else if (historyRow != null) item(key = LOAD_HISTORY_KEY) { Box(Modifier.padding(bottom = 14.dp)) { ProseBlock { LoadEarlierHistoryRow(historyRow, history.message, onRetryHistory) } } }
-                        // The active turn opens with its "Working for" header, right after the prompt that started it.
-                        // The window always keeps the header's turn, so its index maps into the visible tail.
-                        val headerAt = liveTurn.headerIndex?.minus(window.hiddenCount)?.coerceIn(0, shown.size)
-                        val shownBefore = if (headerAt == null) shown else shown.subList(0, headerAt)
+                        if (window.hasEarlier) item(key = LOAD_EARLIER_KEY, contentType = "load-earlier") { Box(Modifier.padding(bottom = 14.dp)) { ProseBlock { LoadEarlierTurnsRow(onLoadEarlier) } } }
+                        else if (historyRow != null) item(key = LOAD_HISTORY_KEY, contentType = "load-history") { Box(Modifier.padding(bottom = 14.dp)) { ProseBlock { LoadEarlierHistoryRow(historyRow, history.message, onRetryHistory) } } }
                         itemsIndexed(shownBefore, key = { _, it -> it.key }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
-                            val previous = (index - 1 downTo 0).firstNotNullOfOrNull { i -> shownBefore[i].takeUnless { it.isInvisibleEmptyWorkGroup() } }
-                            entryRow(entry, timelineItemTopSpacingDp(previous, entry))
+                            TimelineEntryItem(
+                                entry = entry,
+                                topSpacing = beforeSpacings[index],
+                                entranceStyle = newlyAppendedStyles[entry.key] ?: animatedMessageStyles[entry.key],
+                                reducedMotion = reducedMotion,
+                                metadataIds = metadataIds,
+                                showStreamingIndicator = showStreamingIndicator,
+                                userDeliveryStatuses = userDeliveryStatuses,
+                                shareTitle = threadShareTitle,
+                                handoff = handoff,
+                                readOnly = readOnly,
+                                canInteractRequests = canInteractRequests,
+                                connected = connectedNow,
+                                selectedThreadId = state.selectedThreadId,
+                                activeRunId = state.activeRunId,
+                                providerSubagent = providerSubagent,
+                                effectiveAgents = effectiveAgents,
+                                canLoadActivity = canLoadActivity,
+                                onLoadActivity = onLoadActivity,
+                                onOpenThread = onOpenThread,
+                                onOpenAgents = onOpenAgents,
+                            )
                         }
-                        val shownAfter = if (headerAt != null) shown.subList(headerAt, shown.size) else emptyList()
                         if (headerAt != null) {
                             val headerKey = state.activeRunId?.let(::workingHeaderKey)?.takeIf { key -> entries.none { it.key == key } } ?: "working-header"
-                            val headerTop = if (shownBefore.any { !it.isInvisibleEmptyWorkGroup() }) 14.dp else 0.dp
-                            val headerBottom = if (shownAfter.any { !it.isInvisibleEmptyWorkGroup() } || liveTurn.orphanSubagents.isNotEmpty() || liveTurn.thinkingLabel != null || backgroundWork != null || state.requests.isNotEmpty()) 10.dp else 0.dp
-                            item(key = headerKey) { Box(Modifier.padding(top = headerTop, bottom = headerBottom)) { ProseBlock { WorkingTurnHeader(turnStartedAt, startingLabel = if (compactionUi.isCompacting) tr("Compacting", "压缩中") else providerStartingUi?.label) } } }
+                            val headerTop = if (hasVisibleBefore) 14.dp else 0.dp
+                            val headerBottom = if (hasVisibleAfter || liveTurn.orphanSubagents.isNotEmpty() || liveTurn.thinkingLabel != null || backgroundWork != null || state.requests.isNotEmpty()) 10.dp else 0.dp
+                            item(key = headerKey, contentType = "working-header") { Box(Modifier.padding(top = headerTop, bottom = headerBottom)) { ProseBlock { WorkingTurnHeader(turnStartedAt, startingLabel = if (compactionUi.isCompacting) tr("Compacting", "压缩中") else providerStartingUi?.label) } } }
                             itemsIndexed(shownAfter, key = { _, it -> it.key }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
-                                val previous = (index - 1 downTo 0).firstNotNullOfOrNull { i -> shownAfter[i].takeUnless { it.isInvisibleEmptyWorkGroup() } }
-                                entryRow(entry, timelineItemTopSpacingDp(previous, entry))
+                                TimelineEntryItem(
+                                    entry = entry,
+                                    topSpacing = afterSpacings[index],
+                                    entranceStyle = newlyAppendedStyles[entry.key] ?: animatedMessageStyles[entry.key],
+                                    reducedMotion = reducedMotion,
+                                    metadataIds = metadataIds,
+                                    showStreamingIndicator = showStreamingIndicator,
+                                    userDeliveryStatuses = userDeliveryStatuses,
+                                    shareTitle = threadShareTitle,
+                                    handoff = handoff,
+                                    readOnly = readOnly,
+                                    canInteractRequests = canInteractRequests,
+                                    connected = connectedNow,
+                                    selectedThreadId = state.selectedThreadId,
+                                    activeRunId = state.activeRunId,
+                                    providerSubagent = providerSubagent,
+                                    effectiveAgents = effectiveAgents,
+                                    canLoadActivity = canLoadActivity,
+                                    onLoadActivity = onLoadActivity,
+                                    onOpenThread = onOpenThread,
+                                    onOpenAgents = onOpenAgents,
+                                )
                             }
                         }
-                        val hasVisibleEntries = shown.any { !it.isInvisibleEmptyWorkGroup() }
-                        val hasVisibleAfter = shownAfter.any { !it.isInvisibleEmptyWorkGroup() }
                         if (liveTurn.orphanSubagents.isNotEmpty()) {
                             val orphanTop = when {
                                 hasVisibleAfter -> 10.dp
@@ -906,14 +898,14 @@ internal fun Conversation(
                                 hasVisibleEntries -> 10.dp
                                 else -> 0.dp
                             }
-                            item(key = "orphan-subagents") {
+                            item(key = "orphan-subagents", contentType = "orphan-subagents") {
                                 Box(if (orphanTop > 0.dp) Modifier.padding(top = orphanTop) else Modifier) {
                                     ProseBlock { SubagentGroupRows(liveTurn.orphanSubagents, orphanSubagentGroupKey(state.activeRunId, liveTurn.orphanSubagents), onOpenThread, onOpenAgents) }
                                 }
                             }
                         }
                         if (compactionUi.needsSyntheticDivider) {
-                            item(key = "synthetic-compacting") {
+                            item(key = "synthetic-compacting", contentType = "synthetic-compacting") {
                                 SyntheticCompactionDivider(
                                     hasVisibleEntries = hasVisibleEntries,
                                     hasVisibleAfter = hasVisibleAfter,
@@ -929,7 +921,7 @@ internal fun Conversation(
                                 hasVisibleEntries -> 10.dp
                                 else -> 0.dp
                             }
-                            item(key = "thinking") {
+                            item(key = "thinking", contentType = "thinking") {
                                 Box(if (thinkingTop > 0.dp) Modifier.padding(top = thinkingTop) else Modifier) {
                                     ProseBlock { ThinkingRow(status.label, icon = status.icon ?: TfIcons.Reasoning, accent = streaming, providerDriver = status.providerDriver) }
                                 }
@@ -942,13 +934,13 @@ internal fun Conversation(
                                 hasVisibleEntries -> 14.dp
                                 else -> 0.dp
                             }
-                            item(key = "background-work") {
+                            item(key = "background-work", contentType = "background-work") {
                                 Box(if (bgTop > 0.dp) Modifier.padding(top = bgTop) else Modifier) {
-                                    ProseBlock { BackgroundWorkRow(work, onOpenThread, onOpenAgents, live = state.canRead && state.connection == ConnectionStatus.Connected, subagents = effectiveAgents) }
+                                    ProseBlock { BackgroundWorkRow(work, onOpenThread, onOpenAgents, live = state.canRead && connectedNow, subagents = effectiveAgents) }
                                 }
                             }
                         }
-                        itemsIndexed(state.requests, key = { _, it -> "request:${it.id}" }) { index, request ->
+                        itemsIndexed(state.requests, key = { _, it -> "request:${it.id}" }, contentType = { _, _ -> "request" }) { index, request ->
                             val reqTop = when {
                                 index > 0 || backgroundWork != null || liveTurn.thinkingLabel != null || liveTurn.orphanSubagents.isNotEmpty() || hasVisibleAfter -> 14.dp
                                 headerAt != null -> 4.dp // WorkingTurnHeader bottom (10.dp) + 4.dp = 14.dp
@@ -962,7 +954,7 @@ internal fun Conversation(
                                 }
                             }
                         }
-                        item(key = "bottom") { Spacer(Modifier.height(14.dp)) }
+                        item(key = "bottom", contentType = "bottom") { Spacer(Modifier.height(14.dp)) }
                     }
                     val pillEnter = if (reducedMotion) EnterTransition.None else fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)) +
                         scaleIn(spring(dampingRatio = 0.78f, stiffness = 460f), initialScale = 0.88f) +
@@ -1624,9 +1616,14 @@ internal fun ConversationComposer(
             animationSpec = tween(if (reducedMotion) 0 else 180, easing = ComposerEmphasizedDecelerate),
             label = "work-timer-overhang",
         )
-        var composerFocused by remember { mutableStateOf(false) }
-        val composerExpanded = layout.wide ||
-            composerFocused ||
+        val imeDensity = LocalDensity.current
+        val softwareKeyboard = LocalSoftwareKeyboardController.current
+        val imeVisible = WindowInsets.ime.getBottom(imeDensity) > 0
+        var manualExpand by remember { mutableStateOf(false) }
+        LaunchedEffect(imeVisible) { if (imeVisible) manualExpand = false }
+        LaunchedEffect(fullText.isNotEmpty()) { if (fullText.isNotEmpty()) manualExpand = false }
+        val composerExpanded = imeVisible ||
+            manualExpand ||
             modelOpen ||
             fullText.isNotEmpty() ||
             hasAttachments ||
@@ -1709,7 +1706,6 @@ internal fun ConversationComposer(
                             textStyle = MaterialTheme.typography.bodyLarge.copy(color = fieldColor), cursorBrush = SolidColor(c.accent),
                             modifier = pasteAttachmentKeys.then(slashKeys).then(suggestionKeys).then(enterKeys).then(suggestionSwipe)
                                 .focusRequester(focus)
-                                .onFocusChanged { composerFocused = it.isFocused }
                                 // The size animation is only for the hint wrapping onto a second line; typed text must grow the field as before.
                                 // It clips, so it wraps the field's padding, which has the room the 28dp accept pill overflows a line into.
                                 .then(if (text.isEmpty() && !reducedMotion) Modifier.animateContentSize(tween(180)) else Modifier)
@@ -1746,8 +1742,9 @@ internal fun ConversationComposer(
                                     onSendAndMoveOn = if (sideQuestion == null || hasAttachments) onSendAndMoveOn else null,
                                     compactSize = 38.dp,
                                     onExpandFocus = {
-                                        composerFocused = true
+                                        manualExpand = true
                                         runCatching { focus.requestFocus() }
+                                        softwareKeyboard?.show()
                                     },
                                 )
                             }
@@ -2397,6 +2394,113 @@ private fun isWorkGroupLive(
 ): Boolean =
     (activeRunId != null && activities.firstOrNull()?.runId == activeRunId) ||
         (providerSubagent && activities.any { it.isRunning })
+
+private fun computeTimelineTopSpacings(entries: List<ConversationEntry>): List<Dp> {
+    if (entries.isEmpty()) return emptyList()
+    var lastVisible: ConversationEntry? = null
+    return List(entries.size) { index ->
+        val entry = entries[index]
+        val spacing = timelineItemTopSpacingDp(lastVisible, entry)
+        if (!entry.isInvisibleEmptyWorkGroup()) lastVisible = entry
+        spacing
+    }
+}
+
+@Composable
+private fun TimelineEntryItem(
+    entry: ConversationEntry,
+    topSpacing: Dp,
+    entranceStyle: MessageEntranceStyle?,
+    reducedMotion: Boolean,
+    metadataIds: Set<String>,
+    showStreamingIndicator: Boolean,
+    userDeliveryStatuses: Map<String, UserMessageDeliveryStatus>,
+    shareTitle: String?,
+    handoff: HandoffUi,
+    readOnly: Boolean,
+    canInteractRequests: Boolean,
+    connected: Boolean,
+    selectedThreadId: String?,
+    activeRunId: String?,
+    providerSubagent: Boolean,
+    effectiveAgents: List<Subagent>,
+    canLoadActivity: Boolean,
+    onLoadActivity: (String) -> Unit,
+    onOpenThread: ((String) -> Unit)?,
+    onOpenAgents: (() -> Unit)?,
+) {
+    val spacingModifier = if (topSpacing > 0.dp && !entry.isInvisibleEmptyWorkGroup()) Modifier.padding(top = topSpacing) else Modifier
+    Box(spacingModifier) {
+        when (entry) {
+            is ConversationEntry.Message -> if (entry.message.role == "user" && isThreadMoveMessage(entry.message.id, entry.message.linkedSender)) {
+                ProseBlock { ThreadMovedDivider(entry.message.linkedSenderEnvironmentId?.let(handoff.machineNames::get)) }
+            } else {
+                SentMessageReveal(entranceStyle, reducedMotion) {
+                    MessageRow(
+                        entry.message,
+                        entry.stacked,
+                        showMetadata = entry.message.id in metadataIds,
+                        showStreamingIndicator = showStreamingIndicator,
+                        deliveryStatus = if (entry.message.role == "user") userDeliveryStatuses[entry.message.id] else null,
+                        shareTitle = shareTitle,
+                    )
+                }
+            }
+            is ConversationEntry.Activities -> {
+                val single = entry.activities.singleOrNull()
+                val handoffReq = single?.handoffRequest
+                val secretReq = single?.secretRequest
+                val linkReq = single?.linkRequest
+                val feedbackReq = single?.feedbackRequest
+                val answeredInput = single?.answeredUserInput
+                val todoList = single?.todoList
+                val structuredFailure = single?.structuredFailure
+                val compactionInfo = single?.compactionInfo
+                val contextHandoff = single?.contextHandoff
+                val threadJump = single?.threadJump
+                val isInterruptRow = single != null &&
+                    single.kind == "run_interrupt_request" &&
+                    (single.unresponsiveAt != null || single.isRunning)
+                when {
+                    handoffReq != null ->
+                        ProseBlock { HandoffRequestCard(handoffReq, if (readOnly) HandoffUi(machineNames = handoff.machineNames) else handoff) }
+                    secretReq != null ->
+                        ProseBlock { SecretRequestCard(secretReq, readOnly = !canInteractRequests) }
+                    linkReq != null ->
+                        ProseBlock { LinkRequestCard(linkReq, readOnly = !canInteractRequests) }
+                    feedbackReq != null ->
+                        ProseBlock { FeedbackRequestCard(feedbackReq, readOnly = !canInteractRequests) }
+                    answeredInput != null ->
+                        ProseBlock { AnsweredUserInputRow(answeredInput) }
+                    todoList != null ->
+                        ProseBlock { TodoListCard(todoList) }
+                    structuredFailure != null ->
+                        ProseBlock { StructuredErrorCard(structuredFailure) }
+                    compactionInfo != null ->
+                        ProseBlock { ContextDividerRow(compactionInfo) }
+                    contextHandoff != null ->
+                        ProseBlock { ContextDividerRow(contextHandoff) }
+                    threadJump != null ->
+                        ProseBlock { ThreadJumpCardRow(threadJump, onOpenThread) }
+                    single != null && isInterruptRow ->
+                        ProseBlock {
+                            ForceStopInterruptRow(
+                                activity = single,
+                                threadId = selectedThreadId ?: single.sourceThreadId,
+                                enabled = canInteractRequests && connected,
+                            )
+                        }
+                    else -> ProseBlock {
+                        if (entry.isSubagentGroup) SubagentActivityRows(entry.activities, effectiveAgents, onOpenThread, onOpenAgents)
+                        else WorkGroup(entry.activities, live = isWorkGroupLive(activeRunId, entry.activities, providerSubagent), canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity)
+                    }
+                }
+            }
+            is ConversationEntry.HtmlRender -> HtmlRenderRow(entry.activity)
+            is ConversationEntry.Work -> ProseBlock { CompletedWork(entry, canLoadActivity, onLoadActivity, subagents = effectiveAgents, onOpenThread = onOpenThread, onOpenAgents = onOpenAgents) }
+        }
+    }
+}
 
 private fun workIconVector(kind: WorkIcon): ImageVector = kind.toImageVector()
 
