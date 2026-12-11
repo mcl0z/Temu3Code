@@ -654,77 +654,18 @@ internal fun entryDescription(label: String, failed: Boolean, stale: Boolean, st
 /** Detail worth expanding an entry for. Images are not part of it: they render once under the group. */
 internal fun ToolActivity.hasExpandableDetail(): Boolean =
     listOf(input, output, diffStr, oldStr, newStr, searchResults, failure).any { !it.isNullOrBlank() } ||
+        images.isNotEmpty() ||
         (detail.isNotBlank() && !((kind == "checkpoint" || title.equals("checkpoint", true)) && detail.trim().equals("completed", true))) ||
         outputOmitted || detailsOmitted || detailTruncated || (exitCode != null && exitCode != 0)
 
 @Composable
 private fun WorkEntryDetail(activity: ToolActivity, live: Boolean = false, canLoadActivity: Boolean, onLoadActivity: (String) -> Unit) {
-    val c = Tf.colors
-    val clipboard = LocalClipboardManager.current
-    val activeThreadId = LocalActiveThreadId.current ?: activity.sourceThreadId
-    val liveCommandStreaming = activity.kind == "command_execution" &&
-        live &&
-        activity.isRunning &&
-        activeThreadId != null &&
-        LocalConversationExtras.current.observeCommandOutput != null
-    val structured = listOfNotNull(activity.input, activity.output, activity.diffStr, activity.oldStr, activity.newStr, activity.searchResults, activity.failure).filter { it.isNotBlank() }
-    val fallback = activity.detail.takeIf { it.isNotBlank() && structured.isEmpty() }
-    val copyText = (structured + listOfNotNull(fallback)).distinct().joinToString("\n\n")
-    val code = TrefoilType.code.copy(fontSize = 12.sp, lineHeight = 17.sp)
-    Column(Modifier.fillMaxWidth().padding(start = 24.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (liveCommandStreaming && activeThreadId != null) {
-            val commandInput = activity.input?.takeIf { it.isNotBlank() }
-            if (commandInput != null || copyText.isNotBlank()) {
-                Row(verticalAlignment = Alignment.Top) {
-                    Box(Modifier.weight(1f).padding(top = 4.dp)) {
-                        if (commandInput != null) {
-                            SelectionContainer { Text("$ $commandInput", style = code) }
-                        }
-                    }
-                    if (copyText.isNotBlank()) {
-                        TfIconButton(Icons.Default.ContentCopy, tr("Copy activity", "复制详情"), { clipboard.setText(AnnotatedString(copyText)) }, Modifier.size(32.dp), iconSize = 14.dp, tint = c.muted)
-                    }
-                }
-            }
-            LiveCommandOutputBox(
-                threadId = activeThreadId,
-                itemId = activity.sourceItemId ?: activity.id,
-                fallbackOutput = activity.output,
-            )
-            activity.failure?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = c.red) }
-            activity.exitCode?.takeIf { it != 0 }?.let { Text(tr("exit $it", "退出码 $it"), style = code, color = c.red) }
-        } else {
-            Row(verticalAlignment = Alignment.Top) {
-                Column(Modifier.weight(1f).heightIn(max = 240.dp).verticalScroll(rememberScrollState()).padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    activity.fileName?.takeIf { it.isNotBlank() }?.let { SelectionContainer { Text(it, style = TrefoilType.mono, color = c.muted) } }
-                    if (activity.kind in setOf("reasoning", "proposed_plan")) MarkdownContent(activity.reasoningText)
-                    else SelectionContainer {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            activity.input?.takeIf { it.isNotBlank() }?.let { Text(if (activity.kind == "command_execution") "$ $it" else it, style = code) }
-                            val details = listOfNotNull(activity.output, activity.diffStr,
-                                activity.oldStr?.takeIf { activity.diffStr == null }?.let { "${tr("Before", "修改前")}\n$it" },
-                                activity.newStr?.takeIf { activity.diffStr == null }?.let { "${tr("After", "修改后")}\n$it" },
-                                activity.searchResults, fallback).distinct()
-                            details.forEach { Text(it, style = code, color = c.muted) }
-                            activity.failure?.takeIf { it.isNotBlank() && it !in details }?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = c.red) }
-                            activity.exitCode?.takeIf { it != 0 }?.let { Text(tr("exit $it", "退出码 $it"), style = code, color = c.red) }
-                        }
-                    }
-                }
-                if (copyText.isNotBlank()) TfIconButton(Icons.Default.ContentCopy, tr("Copy activity", "复制详情"), { clipboard.setText(AnnotatedString(copyText)) }, Modifier.size(32.dp), iconSize = 14.dp, tint = c.muted)
-            }
-            if (activity.outputOmitted || activity.detailsOmitted || activity.detailTruncated) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(when {
-                    activity.detailsOmitted -> tr("File details are not included in this snapshot.", "此快照未包含文件详情。")
-                    activity.detailTruncated -> tr("This notification is shortened in this snapshot.", "此通知在该快照中已截断。")
-                    else -> tr("Output is not included in this snapshot.", "此快照未包含输出内容。")
-                }, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = c.muted)
-                TextButton(onClick = { onLoadActivity(activity.id) }, enabled = canLoadActivity) {
-                    Text(when { activity.detailsOmitted -> tr("Load details", "加载详情"); activity.detailTruncated -> tr("Show full text", "显示全文"); else -> tr("Load output", "加载输出") })
-                }
-            }
-        }
-    }
+    ToolActivityDetailCard(
+        activity = activity,
+        live = live,
+        canLoadActivity = canLoadActivity,
+        onLoadActivity = onLoadActivity,
+    )
 }
 
 /** Added/removed line counts from a unified diff, or null when there is no diff to count. */
