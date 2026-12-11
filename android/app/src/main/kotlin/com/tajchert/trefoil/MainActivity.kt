@@ -456,7 +456,7 @@ class MainActivity : ComponentActivity() {
                     onRunStorageCleanup = model::runStorageCleanup,
                     providerActionBusy = providerActionBusy,
                     settingsNotice = settingsNotice,
-                    appVersionLabel = "v0.35.1",
+                    appVersionLabel = "v0.35.2",
                 )
             }
             val watchHardware = remember { com.tajchert.trefoil.watch.isWatchHardware(this@MainActivity) }

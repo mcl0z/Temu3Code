@@ -1733,7 +1733,47 @@ internal fun ConversationComposer(
                             enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(160)) + expandHorizontally(tween(200, easing = ComposerEmphasizedDecelerate)),
                             exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(110)) + shrinkHorizontally(tween(160, easing = ComposerEmphasizedAccelerate)),
                         ) {
-                            Box(Modifier.padding(top = if (showAnyBorderPill && !hasTopChips) 4.dp else 0.dp, start = 4.dp)) {
+                            val compactModel = if (draft != null) draft.model else state.selectedModel
+                            val compactShown = catalogModel(compactModel, state.models)
+                            val compactInstanceId = compactShown?.instanceId ?: compactModel?.instanceId
+                            val compactProvider = remember(compactInstanceId, state.providers) {
+                                compactInstanceId?.let { id -> state.providers.firstOrNull { it.instanceId == id } }
+                            }
+                            val compactDriver = compactProvider?.driver ?: compactInstanceId
+                            val compactPickerLoading = modelPickerLoading(state.models, state.connection)
+                            val compactPickerEnabled = compactPickerLoading || (state.canWrite && !state.busy && state.models.isNotEmpty())
+                            val compactProviderDesc = tr("Select model or provider", "切换模型或供应商账号")
+                            Row(
+                                modifier = Modifier.padding(top = if (showAnyBorderPill && !hasTopChips) 4.dp else 0.dp, start = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .height(36.dp)
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .alpha(if (compactPickerEnabled) 1f else 0.45f)
+                                        .semantics { contentDescription = compactProviderDesc; role = Role.Button }
+                                        .focusRing(RoundedCornerShape(18.dp))
+                                        .handPointer(compactPickerEnabled)
+                                        .clickable(enabled = compactPickerEnabled, role = Role.Button) { modelOpen = true }
+                                        .padding(horizontal = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    if (compactDriver != null) {
+                                        ProviderAccountMark(
+                                            driver = compactDriver,
+                                            provider = compactProvider,
+                                            catalog = state.providers,
+                                            iconSize = 20.dp,
+                                            badgeBorderColor = c.s1,
+                                        )
+                                    } else {
+                                        Icon(TfIcons.Sparkle, null, Modifier.size(16.dp), tint = c.muted)
+                                    }
+                                    Icon(TfIcons.ChevronDown, null, Modifier.size(12.dp), tint = c.muted)
+                                }
                                 PrimaryComposerButton(
                                     button = button,
                                     canSteer = state.canSteer,
@@ -2130,7 +2170,29 @@ private fun ComposerPickers(
             val explicit = if (draft != null) draft.modelOptions else state.selectedModelOptions
             val loading = modelPickerLoading(state.models, state.connection)
             val pillLabel = modelPillLabel(shown, explicit, loading)
-            TfPill(pillLabel, { onModelOpenChange(true) }, icon = TfIcons.Sparkle, enabled = loading || (enabled && state.models.isNotEmpty()), contentDescription = modelPillDescription(shown, explicit, loading))
+            val activeInstanceId = shown?.instanceId ?: model?.instanceId
+            val activeProvider = remember(activeInstanceId, state.providers) {
+                activeInstanceId?.let { id -> state.providers.firstOrNull { it.instanceId == id } }
+            }
+            val activeDriver = activeProvider?.driver ?: activeInstanceId
+            TfPill(
+                label = pillLabel,
+                onClick = { onModelOpenChange(true) },
+                icon = TfIcons.Sparkle,
+                enabled = loading || (enabled && state.models.isNotEmpty()),
+                contentDescription = modelPillDescription(shown, explicit, loading),
+                leading = if (activeDriver != null) {
+                    {
+                        ProviderAccountMark(
+                            driver = activeDriver,
+                            provider = activeProvider,
+                            catalog = state.providers,
+                            iconSize = 16.dp,
+                            badgeBorderColor = c.s2,
+                        )
+                    }
+                } else null,
+            )
             if (modelOpen) ModelPickerSheet(
                 models = pickerModels(state.models, model, state.selectedProviderLocked, draft != null), providers = state.providers,
                 current = shown, explicit = explicit, enabled = enabled, dismiss = { onModelOpenChange(false) },
