@@ -371,6 +371,23 @@ data class ServerSettingsState(
     val snoozeLimitedThreads: Boolean = false,
     val enablePreviewTunnel: Boolean? = null,
 )
+/**
+ * Active thread's latest context window usage snapshot derived from the thread projection
+ * (`providerTurns[].tokenUsage`, `providerThreads[].contextUsage`, completed `compaction` items, or fork transfers).
+ */
+data class ContextWindowUsage(
+    val usedTokens: Long,
+    val maxTokens: Long? = null,
+    val remainingTokens: Long? = null,
+    val usedPercentage: Float? = null,
+    val remainingPercentage: Float? = null,
+    val inputTokens: Long? = null,
+    val cachedInputTokens: Long? = null,
+    val outputTokens: Long? = null,
+    val reasoningOutputTokens: Long? = null,
+    val autoCompactThreshold: Long? = null,
+    val updatedAt: String? = null,
+)
 data class ClientState(
     val environment: SavedEnvironment? = null,
     val connection: ConnectionStatus = ConnectionStatus.Disconnected,
@@ -501,6 +518,8 @@ data class ClientState(
     val threadHandoffSupported: Boolean = false,
     /** Selected thread's projection `thread.handoff`; null when none or not read. Read it through [selectedHandoff]. */
     val selectedThreadHandoff: ThreadHandoff? = null,
+    /** Selected thread's latest context window usage snapshot derived from the thread projection; null when not reported. */
+    val contextWindow: ContextWindowUsage? = null,
     /**
      * Live host pressure from the config stream's `hostPressureUpdated` (opt-in `hostPressure`); null when the server
      * sends none. Never cached: cleared on disconnect and whenever the config stream is not live.

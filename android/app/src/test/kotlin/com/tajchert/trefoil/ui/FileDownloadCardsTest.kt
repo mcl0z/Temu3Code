@@ -79,6 +79,50 @@ class FileDownloadCardsTest {
         assertFalse(shouldDeferMessageArtifacts(activeAssistant, activeRunId = null, runs = listOf(doneRun, activeRun.copy(status = "completed", turnEnded = true)), turnEnded = false))
     }
 
+    @Test fun assistantTurnArtifactsConsolidateToFinalResponseAndWaitForWholeTurn() {
+        val messages = listOf(
+            ConversationMessage("u1", "user", "First turn"),
+            ConversationMessage("a1", "assistant", "Progress `/src/A.kt`", runId = "r1"),
+            ConversationMessage("a2", "assistant", "Done `/src/B.kt` and `/src/A.kt`", runId = "r2"),
+            ConversationMessage("u2", "user", "Second turn"),
+            ConversationMessage("a3", "assistant", "Progress `/src/C.kt`", runId = "r3"),
+            ConversationMessage("a4", "assistant", "More progress `/src/D.kt`", runId = "r4"),
+        )
+        val completedRuns = listOf(
+            ConversationRun("r1", "completed", turnEnded = true),
+            ConversationRun("r2", "completed", turnEnded = true),
+            ConversationRun("r3", "completed", turnEnded = true),
+            ConversationRun("r4", "completed", turnEnded = true),
+        )
+
+        // While the trailing turn is still working (e.g. background-wake loop), earlier completed turn shows once on a2,
+        // while the active trailing turn hides artifacts on both a3 and a4.
+        val whileWorking = resolveAssistantTurnArtifacts(
+            messages = messages,
+            trailingTurnWorking = true,
+            activeRunId = "r5",
+            runs = completedRuns,
+            drawsInline = false,
+        )
+        assertEquals(setOf("a2"), whileWorking.keys)
+        assertEquals(listOf("A.kt", "B.kt"), whileWorking["a2"]?.map { it.fileName })
+        assertNull(whileWorking["a1"])
+        assertNull(whileWorking["a3"])
+        assertNull(whileWorking["a4"])
+
+        // Once the whole trailing turn finishes, a3 stays clean and a4 consolidates C.kt + D.kt.
+        val afterDone = resolveAssistantTurnArtifacts(
+            messages = messages,
+            trailingTurnWorking = false,
+            activeRunId = null,
+            runs = completedRuns,
+            drawsInline = false,
+        )
+        assertEquals(setOf("a2", "a4"), afterDone.keys)
+        assertEquals(listOf("C.kt", "D.kt"), afterDone["a4"]?.map { it.fileName })
+        assertNull(afterDone["a3"])
+    }
+
     @Test fun progressCanBeCancelledAndCompletedApkActionsWorkOffline() {
         val download = androidx.compose.runtime.mutableStateOf(FileDownloadState(apk, DownloadStatus.Downloading, 12_000_000, 24_000_000))
         var cancels = 0; var installs = 0; var shares = 0

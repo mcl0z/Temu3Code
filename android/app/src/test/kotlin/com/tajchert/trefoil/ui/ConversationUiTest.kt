@@ -875,4 +875,52 @@ class ConversationUiTest {
         }
         compose.onNodeWithTag("fork-message-a1", useUnmergedTree = true).assertDoesNotExist()
     }
+
+    @Test fun composerShowsContextWindowRingAndOpensDetailDialogWithCompact() {
+        val sent = mutableListOf<String>()
+        val state = ClientState(
+            connection = ConnectionStatus.Connected,
+            canWrite = true,
+            threads = listOf(ThreadSummary("t1", "p", "Main thread")),
+            selectedThreadId = "t1",
+            messages = listOf(ConversationMessage("u1", "user", "Hi")),
+            contextWindow = ContextWindowUsage(
+                usedTokens = 84_000L,
+                maxTokens = 200_000L,
+                remainingTokens = 116_000L,
+                usedPercentage = 42f,
+                remainingPercentage = 58f,
+                inputTokens = 80_000L,
+                cachedInputTokens = 60_000L,
+                outputTokens = 4_000L,
+                autoCompactThreshold = 160_000L,
+            ),
+        )
+        compose.setContent {
+            MaterialTheme {
+                Conversation(state, { sent += it }, {}, { _, _, _ -> })
+            }
+        }
+        compose.onNodeWithTag("composer-context-ring", useUnmergedTree = true).assertExists().performClick()
+        compose.onNodeWithTag("context-window-detail-dialog", useUnmergedTree = true).assertExists()
+        compose.onNodeWithText("84k / 200k", useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag("context-window-compact-button", useUnmergedTree = true).assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(listOf("/compact"), sent) }
+    }
+
+    @Test fun composerHidesContextWindowRingWhenUnavailable() {
+        val state = ClientState(
+            connection = ConnectionStatus.Connected,
+            canWrite = true,
+            threads = listOf(ThreadSummary("t1", "p", "Main thread")),
+            selectedThreadId = "t1",
+            contextWindow = null,
+        )
+        compose.setContent {
+            MaterialTheme {
+                Conversation(state, {}, {}, { _, _, _ -> })
+            }
+        }
+        compose.onNodeWithTag("composer-context-ring", useUnmergedTree = true).assertDoesNotExist()
+    }
 }

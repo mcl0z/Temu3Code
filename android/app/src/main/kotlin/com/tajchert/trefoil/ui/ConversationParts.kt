@@ -268,6 +268,7 @@ internal fun MessageRow(
     deliveryStatus: UserMessageDeliveryStatus? = null,
     shareTitle: String? = null,
     deferArtifacts: Boolean = false,
+    overrideArtifactFiles: List<RemoteFileReference>? = null,
 ) {
     val c = Tf.colors
     val user = message.role == "user"
@@ -301,7 +302,14 @@ internal fun MessageRow(
         } else {
             MarkdownContent(message.text, Modifier.fillMaxWidth(), streaming = message.streaming, streamingId = message.id)
         }
-        MessageFileCards(message, cardWidth, excludePaths = inlineImagePaths, excludePathsResolved = true, defer = deferArtifacts)
+        MessageFileCards(
+            message = message,
+            modifier = cardWidth,
+            excludePaths = inlineImagePaths,
+            excludePathsResolved = true,
+            defer = deferArtifacts,
+            overrideFiles = overrideArtifactFiles,
+        )
         if (message.streaming && showStreamingIndicator) {
             val animationsOff = rememberAnimationsOff()
             LiveStatusShimmerRow(

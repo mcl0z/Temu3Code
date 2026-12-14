@@ -1873,7 +1873,7 @@ class T3Client(
         syncPromptSuggestion()
         syncHtmlPreviewTheme()
     }
-    private fun showEmptySelection(threadId: String?) { update { projectionLive = false; it.copy(selectedThreadId = threadId, messages = emptyList(), requests = emptyList(), activities = emptyList(), runs = emptyList(), attempts = emptyList(), subagents = emptyList(), backgroundWork = emptyList(), queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, activeRunId = null, canWrite = false, selectedRuntimeMode = null, selectedModel = null, selectedModelOptions = emptyMap(), selectedProviderLocked = false, checkpoints = emptyList(), threadPullRequests = emptyList(), selectedThreadHandoff = null) }; publishHistory() }
+    private fun showEmptySelection(threadId: String?) { update { projectionLive = false; it.copy(selectedThreadId = threadId, messages = emptyList(), requests = emptyList(), activities = emptyList(), runs = emptyList(), attempts = emptyList(), subagents = emptyList(), backgroundWork = emptyList(), queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, activeRunId = null, canWrite = false, selectedRuntimeMode = null, selectedModel = null, selectedModelOptions = emptyMap(), selectedProviderLocked = false, checkpoints = emptyList(), threadPullRequests = emptyList(), selectedThreadHandoff = null, contextWindow = null) }; publishHistory() }
     /** Drops the selection of a thread the synchronized shell no longer lists, without touching the connection. Caller holds [lifecycleLock]. */
     private fun clearThreadSelection() {
         threadSubscription?.let { streams.remove(it); runCatching { send(EffectRpc.signal("Interrupt", it)) } }
@@ -2606,6 +2606,7 @@ class T3Client(
         val projectId = thread.string("projectId").ifBlank { current.threads.firstOrNull { it.id == threadId }?.projectId.orEmpty() }
         val checkpoints = threadCheckpoints(value).let { if (sameThread) stableValue(current.checkpoints, it) else it }
         val pullRequests = threadPullRequestLinks(thread, projectId).let { if (sameThread) stableValue(current.threadPullRequests, it) else it }
+        val contextWindow = deriveContextWindowUsage(value).let { if (sameThread) stableValue(current.contextWindow, it) else it }
         // Steer and Stop are live facts: a projection repainted from memory offers neither, connected or not, until the
         // thread's own stream has answered (a later event only marks it stale, so a running turn keeps its Stop).
         val live = current.connection == ConnectionStatus.Connected && projectionLive
@@ -2619,7 +2620,8 @@ class T3Client(
             selectedModel = selectedModel(shown.modelSelection, it.models),
             selectedModelOptions = shown.modelOptions,
             selectedProviderLocked = shown.providerLocked,
-            checkpoints = checkpoints, threadPullRequests = pullRequests, selectedThreadHandoff = threadHandoff(thread["handoff"])) }
+            checkpoints = checkpoints, threadPullRequests = pullRequests, selectedThreadHandoff = threadHandoff(thread["handoff"]),
+            contextWindow = contextWindow) }
         reconcilePendingModelSelections(threadId)
         publishHistory()
     }

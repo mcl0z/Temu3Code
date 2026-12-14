@@ -775,6 +775,24 @@ internal fun Conversation(
     }
     val conversationTitle = resolveConversationTitleText(draft != null, thread)
     val conversationWorking = conversationIsWorking(state.activeRunId, providerStartingUi, compactionUi.isCompacting, providerSubagentLive)
+    val trailingTurnWorking = conversationWorking || backgroundWork != null || state.backgroundWork.isNotEmpty() ||
+        (roster?.liveCount ?: 0) > 0 || state.requests.isNotEmpty()
+    val drawsInlineArtifacts = fileDownloadUi.imageLoader != null
+    val assistantTurnArtifacts = remember(
+        state.messages,
+        trailingTurnWorking,
+        state.activeRunId,
+        state.runs,
+        drawsInlineArtifacts,
+    ) {
+        resolveAssistantTurnArtifacts(
+            messages = state.messages,
+            trailingTurnWorking = trailingTurnWorking,
+            activeRunId = state.activeRunId,
+            runs = state.runs,
+            drawsInline = drawsInlineArtifacts,
+        )
+    }
     val conversationStartingLabel = resolveStartingLabelText(compactionUi.isCompacting, providerStartingUi)
     val hasActiveSpinners = hasActiveConversationSpinners(isWatchMode, conversationWorking, streaming, historyRow, roster, backgroundWork != null) || forkingRunId != null
     val sharedSpinnerAngle = if (isWatchMode) LocalSharedWorkingSpinnerAngle.current else rememberSharedWorkingSpinnerAngle(hasActiveSpinners)
@@ -1001,6 +1019,7 @@ internal fun Conversation(
                                 onLoadActivity = onLoadActivity,
                                 onOpenThread = onOpenThread,
                                 onOpenAgents = onOpenAgents,
+                                assistantTurnArtifacts = assistantTurnArtifacts,
                             )
                         }
                         if (headerAt != null) {
@@ -1034,6 +1053,7 @@ internal fun Conversation(
                                     onLoadActivity = onLoadActivity,
                                     onOpenThread = onOpenThread,
                                     onOpenAgents = onOpenAgents,
+                                    assistantTurnArtifacts = assistantTurnArtifacts,
                                 )
                             }
                         }
@@ -1562,6 +1582,7 @@ internal fun ConversationComposer(
     val value = if (edit.text == text) edit else TextFieldValue(text, TextRange(text.length))
     // An explicit key: the picker's saved state must not depend on where the composer sits in the (wide or narrow) layout tree.
     var modelOpen by rememberSaveable(envId, composerKey, key = "composer-model-open") { mutableStateOf(false) }
+    var contextDialogOpen by remember(envId, composerKey) { mutableStateOf(false) }
     // Ctrl+Shift+L stays registered even while the composer is collapsed in single-line pill state.
     val modelPickerWriteEnabled = state.canWrite && !state.busy
     RegisterShortcut(
@@ -1980,6 +2001,14 @@ internal fun ConversationComposer(
                                     }
                                     Icon(TfIcons.ChevronDown, null, Modifier.size(12.dp), tint = c.muted)
                                 }
+                                val compactContextUsage = if (draft == null) state.contextWindow else null
+                                if (compactContextUsage != null) {
+                                    ComposerContextRingButton(
+                                        usage = compactContextUsage,
+                                        showLabel = false,
+                                        onClick = { contextDialogOpen = true },
+                                    )
+                                }
                                 val showAuxStopCompact = showsAuxiliaryStopButton(state, draft != null, button.action)
                                 AnimatedVisibility(
                                     visible = showAuxStopCompact,
@@ -2025,6 +2054,14 @@ internal fun ConversationComposer(
                             // Wide: the two follow-up deliveries are visible next to the button instead of behind its long press.
                             if (layout.wide && button.offersAlternate && (fullText.isNotBlank() || hasAttachments)) FollowUpChoice(button.action, state.canSteer && !compacting, button.enabled, send)
                             val showAuxStopExpanded = showsAuxiliaryStopButton(state, draft != null, button.action)
+                            val contextUsage = if (draft == null) state.contextWindow else null
+                            if (contextUsage != null) {
+                                ComposerContextRingButton(
+                                    usage = contextUsage,
+                                    showLabel = layout.wide || !showAuxStopExpanded,
+                                    onClick = { contextDialogOpen = true },
+                                )
+                            }
                             AnimatedVisibility(
                                 visible = showAuxStopExpanded,
                                 enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(140)) + scaleIn(tween(140), initialScale = 0.85f),
@@ -2060,6 +2097,16 @@ internal fun ConversationComposer(
                 lastTuckedTodo = lastTuckedTodo,
                 onUntuckTodo = onUntuckTodo,
             )
+            val dialogContextUsage = if (draft == null) state.contextWindow else null
+            if (contextDialogOpen && dialogContextUsage != null) {
+                ContextWindowDetailDialog(
+                    usage = dialogContextUsage,
+                    canCompact = contextWindowCompactAvailable(state, draft, waiting, compacting),
+                    compacting = compacting,
+                    onCompact = { onSendDirect("/compact") },
+                    onDismiss = { contextDialogOpen = false },
+                )
+            }
         }
     }
 }
@@ -2765,6 +2812,7 @@ private fun TimelineEntryItem(
     onLoadActivity: (String) -> Unit,
     onOpenThread: ((String) -> Unit)?,
     onOpenAgents: (() -> Unit)?,
+    assistantTurnArtifacts: Map<String, List<RemoteFileReference>> = emptyMap(),
 ) {
     val spacingModifier = if (topSpacing > 0.dp && !entry.isInvisibleEmptyWorkGroup()) Modifier.padding(top = topSpacing) else Modifier
     Box(spacingModifier) {
@@ -2772,6 +2820,8 @@ private fun TimelineEntryItem(
             is ConversationEntry.Message -> if (entry.message.role == "user" && isThreadMoveMessage(entry.message.id, entry.message.linkedSender)) {
                 ProseBlock { ThreadMovedDivider(entry.message.linkedSenderEnvironmentId?.let(handoff.machineNames::get)) }
             } else {
+                val isAssistant = entry.message.role == "assistant"
+                val aggregatedFiles = if (isAssistant) assistantTurnArtifacts[entry.message.id].orEmpty() else null
                 SentMessageReveal(entranceStyle, reducedMotion) {
                     MessageRow(
                         entry.message,
@@ -2780,14 +2830,19 @@ private fun TimelineEntryItem(
                         showStreamingIndicator = showStreamingIndicator,
                         deliveryStatus = deliveryStatus,
                         shareTitle = shareTitle,
-                        deferArtifacts = shouldDeferMessageArtifacts(
-                            message = entry.message,
-                            activeRunId = activeRunId,
-                            runs = runs,
-                            turnEnded = turnEnded,
-                            activeRunStartOrdinal = activeRunStartOrdinal,
-                            isTrailingMessage = entry.message.id == lastMessageId,
-                        ),
+                        deferArtifacts = if (isAssistant) {
+                            aggregatedFiles.isNullOrEmpty()
+                        } else {
+                            shouldDeferMessageArtifacts(
+                                message = entry.message,
+                                activeRunId = activeRunId,
+                                runs = runs,
+                                turnEnded = turnEnded,
+                                activeRunStartOrdinal = activeRunStartOrdinal,
+                                isTrailingMessage = entry.message.id == lastMessageId,
+                            )
+                        },
+                        overrideArtifactFiles = aggregatedFiles,
                     )
                 }
             }

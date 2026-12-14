@@ -137,6 +137,74 @@ internal fun shouldDeferMessageArtifacts(
     return false
 }
 
+/**
+ * Aggregates assistant deliverables per full user-to-user turn and anchors them strictly to the
+ * final assistant message of each completed turn.
+ *
+ * - Mid-turn progress messages never show their own artifact trays (they map to an empty list).
+ * - While the trailing turn is still active ([trailingTurnWorking], any streaming message, or an
+ *   active run), the entire trailing turn is deferred until it completely finishes.
+ * - Completed turns merge and deduplicate files across every assistant message in that turn.
+ */
+internal fun resolveAssistantTurnArtifacts(
+    messages: List<ConversationMessage>,
+    trailingTurnWorking: Boolean,
+    activeRunId: String?,
+    runs: List<com.tajchert.trefoil.core.model.ConversationRun>,
+    drawsInline: Boolean,
+): Map<String, List<RemoteFileReference>> {
+    if (messages.isEmpty()) return emptyMap()
+    val runsById = runs.associateBy { it.id }
+    val groups = mutableListOf<List<ConversationMessage>>()
+    var current = mutableListOf<ConversationMessage>()
+    for (msg in messages) {
+        if (msg.role == "user") {
+            if (current.isNotEmpty()) {
+                groups += current
+                current = mutableListOf()
+            }
+        } else if (msg.role == "assistant") {
+            current += msg
+        }
+    }
+    if (current.isNotEmpty()) groups += current
+    if (groups.isEmpty()) return emptyMap()
+
+    val hasTrailingUserMessage = messages.lastOrNull()?.role == "user"
+    val result = HashMap<String, List<RemoteFileReference>>(groups.size)
+    groups.forEachIndexed { index, group ->
+        val isTrailingAssistantGroup = index == groups.lastIndex && !hasTrailingUserMessage
+        val groupActive = (isTrailingAssistantGroup && (trailingTurnWorking || activeRunId != null)) ||
+            group.any { msg ->
+                if (msg.streaming) return@any true
+                val run = msg.runId?.let(runsById::get)
+                run != null && !run.turnEnded && run.status in ACTIVE_ARTIFACT_RUN_STATUSES
+            }
+        if (groupActive) return@forEachIndexed
+
+        val aggregated = LinkedHashMap<String, RemoteFileReference>()
+        for (msg in group) {
+            val rawFiles = msg.remoteFiles()
+            if (rawFiles.isEmpty()) continue
+            val excluded = if (drawsInline && msg.text.contains("![")) {
+                inlineMarkdownImagePaths(msg.text)
+            } else emptySet()
+            for (ref in rawFiles) {
+                if (excluded.isNotEmpty() && ref.isInlineImage()) {
+                    val normalizedPath = ref.path?.let { markdownImageHostPath(it) ?: it }
+                    if (normalizedPath != null && normalizedPath in excluded) continue
+                }
+                aggregated.putIfAbsent(ref.identity, ref)
+            }
+        }
+        if (aggregated.isNotEmpty()) {
+            val anchor = group.lastOrNull { it.text.isNotBlank() || it.attachments.isNotEmpty() } ?: group.last()
+            result[anchor.id] = aggregated.values.toList()
+        }
+    }
+    return result
+}
+
 @Composable
 internal fun MessageFileCards(
     message: ConversationMessage,
@@ -144,12 +212,14 @@ internal fun MessageFileCards(
     excludePaths: Set<String> = emptySet(),
     excludePathsResolved: Boolean = false,
     defer: Boolean = false,
+    overrideFiles: List<RemoteFileReference>? = null,
 ) {
     if (defer) return
     // Images the markdown already draws in place (only with a loader, see MdImage) are not repeated in the trailing list.
     val drawsInline = LocalFileDownloadUi.current.imageLoader != null
-    val files = remember(message, drawsInline, excludePaths, excludePathsResolved) {
-        if (message.streaming) emptyList()
+    val files = remember(message, drawsInline, excludePaths, excludePathsResolved, overrideFiles) {
+        if (overrideFiles != null) overrideFiles
+        else if (message.streaming) emptyList()
         else if (!drawsInline || message.role != "assistant") message.remoteFiles()
         else {
             val normalizedExcluded = if (excludePathsResolved) {
