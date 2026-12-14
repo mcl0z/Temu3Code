@@ -70,13 +70,81 @@ internal fun contextWindowCompactAvailable(
         state.messages.isNotEmpty()
 
 /**
- * Compact circular ring indicator placed in the composer toolbar beside Send/Stop.
- * Shows percentage/token text when space allows, automatically shrinking to a bare ring when tight.
+ * Concentric circular context-usage halo wrapped around the primary Send/Stop button in the
+ * collapsed single-line composer stage. Saves horizontal toolbar width while keeping live context
+ * pressure visible at a glance without intercepting button clicks.
+ */
+@Composable
+internal fun ContextRingHalo(
+    usage: ContextWindowUsage?,
+    outerSize: Dp,
+    strokeWidth: Dp = 2.2.dp,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val c = Tf.colors
+    val tone = contextWindowTone(usage?.usedPercentage)
+    val ringColor = when (tone) {
+        ContextWindowTone.Normal -> c.accent
+        ContextWindowTone.Warning -> c.amber
+        ContextWindowTone.Critical -> c.red
+    }
+    val targetFraction = (usage?.usedPercentage?.div(100f) ?: 0.35f).coerceIn(0f, 1f)
+    val animatedFraction by animateFloatAsState(
+        targetValue = targetFraction,
+        animationSpec = tween(durationMillis = 260),
+        label = "context-window-halo",
+    )
+
+    Box(
+        modifier = modifier
+            .size(outerSize)
+            .then(if (usage != null) Modifier.testTag("composer-context-halo") else Modifier),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (usage != null) {
+            Canvas(Modifier.fillMaxSize()) {
+                val strokePx = strokeWidth.toPx()
+                val inset = strokePx / 2f
+                val arcSize = Size(size.width - strokePx, size.height - strokePx)
+                val topLeft = Offset(inset, inset)
+                drawArc(
+                    color = c.line.copy(alpha = 0.85f),
+                    startAngle = 0f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = Stroke(width = strokePx, cap = StrokeCap.Round),
+                )
+                val indeterminate = usage.usedPercentage == null
+                val sweep = if (indeterminate) 110f else (animatedFraction.coerceIn(0f, 1f) * 360f).coerceAtLeast(if (animatedFraction > 0f) 14f else 0f)
+                if (sweep > 0f) {
+                    drawArc(
+                        color = ringColor,
+                        startAngle = -90f,
+                        sweepAngle = sweep,
+                        useCenter = false,
+                        topLeft = topLeft,
+                        size = arcSize,
+                        style = Stroke(width = strokePx, cap = StrokeCap.Round),
+                    )
+                }
+            }
+        }
+        content()
+    }
+}
+
+/**
+ * Circular context-usage dial button placed in the top-right corner of the expanded composer,
+ * matching the exact diameter (`44dp` phone / `48dp` desktop) and trailing alignment of the
+ * primary Send/Stop button below it.
  */
 @Composable
 internal fun ComposerContextRingButton(
     usage: ContextWindowUsage,
-    showLabel: Boolean,
+    buttonSize: Dp,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -88,17 +156,12 @@ internal fun ComposerContextRingButton(
         ContextWindowTone.Critical -> c.red
     }
     val containerColor = when (tone) {
-        ContextWindowTone.Normal -> c.s2.copy(alpha = 0.72f)
+        ContextWindowTone.Normal -> c.s2.copy(alpha = 0.65f)
         ContextWindowTone.Warning -> c.amberSoft
         ContextWindowTone.Critical -> c.red.copy(alpha = 0.14f)
     }
-    val borderColor = when (tone) {
-        ContextWindowTone.Normal -> c.line.copy(alpha = 0.7f)
-        ContextWindowTone.Warning -> c.amber.copy(alpha = 0.45f)
-        ContextWindowTone.Critical -> c.red.copy(alpha = 0.45f)
-    }
     val textColor = when (tone) {
-        ContextWindowTone.Normal -> c.muted
+        ContextWindowTone.Normal -> c.text
         ContextWindowTone.Warning -> c.amber
         ContextWindowTone.Critical -> c.red
     }
@@ -124,97 +187,61 @@ internal fun ComposerContextRingButton(
         label = "context-window-ring",
     )
 
-    val pillShape = if (showLabel) RoundedCornerShape(16.dp) else CircleShape
-    val sizeModifier = if (showLabel) Modifier.height(32.dp) else Modifier.size(32.dp)
-
     TfTooltip(tooltipText) {
         Surface(
-            shape = pillShape,
+            shape = CircleShape,
             color = containerColor,
-            border = BorderStroke(0.75.dp, borderColor),
             modifier = modifier
-                .then(sizeModifier)
-                .clip(pillShape)
+                .size(buttonSize)
+                .clip(CircleShape)
                 .semantics {
                     contentDescription = tooltipText
                     role = Role.Button
                 }
-                .focusRing(pillShape)
+                .focusRing(CircleShape)
                 .handPointer(true)
                 .clickable(role = Role.Button, onClick = onClick)
                 .testTag("composer-context-ring"),
         ) {
-            if (showLabel) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    ContextRingGlyph(
-                        fraction = animatedFraction,
-                        indeterminate = usage.usedPercentage == null,
-                        trackColor = c.line,
-                        progressColor = ringColor,
-                        size = 15.dp,
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Canvas(Modifier.fillMaxSize().padding(2.dp)) {
+                    val strokePx = 2.4.dp.toPx()
+                    val inset = strokePx / 2f
+                    val arcSize = Size(size.width - strokePx, size.height - strokePx)
+                    val topLeft = Offset(inset, inset)
+                    drawArc(
+                        color = c.line.copy(alpha = 0.85f),
+                        startAngle = 0f,
+                        sweepAngle = 360f,
+                        useCenter = false,
+                        topLeft = topLeft,
+                        size = arcSize,
+                        style = Stroke(width = strokePx, cap = StrokeCap.Round),
                     )
-                    Text(
-                        text = summary,
-                        style = TrefoilType.meta.copy(
-                            fontSize = 11.5.sp,
-                            fontWeight = if (tone == ContextWindowTone.Normal) FontWeight.Medium else FontWeight.SemiBold,
-                        ),
-                        color = textColor,
-                        maxLines = 1,
-                    )
+                    val indeterminate = usage.usedPercentage == null
+                    val sweep = if (indeterminate) 110f else (animatedFraction.coerceIn(0f, 1f) * 360f).coerceAtLeast(if (animatedFraction > 0f) 14f else 0f)
+                    if (sweep > 0f) {
+                        drawArc(
+                            color = ringColor,
+                            startAngle = -90f,
+                            sweepAngle = sweep,
+                            useCenter = false,
+                            topLeft = topLeft,
+                            size = arcSize,
+                            style = Stroke(width = strokePx, cap = StrokeCap.Round),
+                        )
+                    }
                 }
-            } else {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    ContextRingGlyph(
-                        fraction = animatedFraction,
-                        indeterminate = usage.usedPercentage == null,
-                        trackColor = c.line,
-                        progressColor = ringColor,
-                        size = 16.dp,
-                    )
-                }
+                Text(
+                    text = summary,
+                    style = TrefoilType.meta.copy(
+                        fontSize = if (buttonSize >= 48.dp) 11.5.sp else 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = textColor,
+                    maxLines = 1,
+                )
             }
-        }
-    }
-}
-
-@Composable
-private fun ContextRingGlyph(
-    fraction: Float,
-    indeterminate: Boolean,
-    trackColor: Color,
-    progressColor: Color,
-    size: Dp,
-) {
-    Canvas(Modifier.size(size)) {
-        val strokePx = 2.dp.toPx()
-        val inset = strokePx / 2f
-        val arcSize = Size(this.size.width - strokePx, this.size.height - strokePx)
-        val topLeft = Offset(inset, inset)
-        drawArc(
-            color = trackColor,
-            startAngle = 0f,
-            sweepAngle = 360f,
-            useCenter = false,
-            topLeft = topLeft,
-            size = arcSize,
-            style = Stroke(width = strokePx, cap = StrokeCap.Round),
-        )
-        val sweep = if (indeterminate) 110f else (fraction.coerceIn(0f, 1f) * 360f).coerceAtLeast(if (fraction > 0f) 14f else 0f)
-        if (sweep > 0f) {
-            drawArc(
-                color = progressColor,
-                startAngle = -90f,
-                sweepAngle = sweep,
-                useCenter = false,
-                topLeft = topLeft,
-                size = arcSize,
-                style = Stroke(width = strokePx, cap = StrokeCap.Round),
-            )
         }
     }
 }

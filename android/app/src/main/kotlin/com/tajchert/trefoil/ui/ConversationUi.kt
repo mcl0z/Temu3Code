@@ -1848,35 +1848,58 @@ internal fun ConversationComposer(
             draft != null ||
             slashMenuVisible ||
             activeMentionTrigger != null
+        val stageDurationMs = if (reducedMotion) 0 else 200
+        val stageEasing = androidx.compose.animation.core.FastOutSlowInEasing
+        val stageDpSpec = remember(stageDurationMs) { tween<Dp>(stageDurationMs, easing = stageEasing) }
         val composerCorner by animateDpAsState(
             targetValue = if (composerExpanded) 24.dp else 28.dp,
-            animationSpec = tween(if (reducedMotion) 0 else 200, easing = ComposerEmphasizedDecelerate),
+            animationSpec = stageDpSpec,
             label = "composer-corner",
         )
         val hasTopChips = split.citations.isNotEmpty() || split.references.isNotEmpty() || pendingAttachments.isNotEmpty()
         val fieldTopPadding by animateDpAsState(
             targetValue = when {
-                !composerExpanded -> if (showAnyBorderPill && !hasTopChips) 12.dp else 10.dp
+                !composerExpanded -> 10.dp
                 compactHeight -> if (showAnyBorderPill && !hasTopChips) 12.dp else 10.dp
                 else -> if (showAnyBorderPill && !hasTopChips) 16.dp else 14.dp
             },
-            animationSpec = tween(if (reducedMotion) 0 else 180, easing = ComposerEmphasizedDecelerate),
+            animationSpec = stageDpSpec,
             label = "composer-field-top-padding",
         )
         val fieldBottomPadding by animateDpAsState(
             targetValue = if (composerExpanded) 2.dp else 10.dp,
-            animationSpec = tween(if (reducedMotion) 0 else 180, easing = ComposerEmphasizedDecelerate),
+            animationSpec = stageDpSpec,
             label = "composer-field-bottom-padding",
         )
         val fieldStartPadding by animateDpAsState(
             targetValue = if (composerExpanded) 16.dp else 4.dp,
-            animationSpec = tween(if (reducedMotion) 0 else 180, easing = ComposerEmphasizedDecelerate),
+            animationSpec = stageDpSpec,
             label = "composer-field-start-padding",
         )
+        val expandedContextUsage = if (draft == null) state.contextWindow else null
         val fieldEndPadding by animateDpAsState(
-            targetValue = if (composerExpanded) 16.dp else 4.dp,
-            animationSpec = tween(if (reducedMotion) 0 else 180, easing = ComposerEmphasizedDecelerate),
+            targetValue = if (composerExpanded) {
+                if (expandedContextUsage != null) 8.dp else 16.dp
+            } else 4.dp,
+            animationSpec = stageDpSpec,
             label = "composer-field-end-padding",
+        )
+        val rowStartPad by animateDpAsState(
+            targetValue = if (composerExpanded) 0.dp else 8.dp,
+            animationSpec = stageDpSpec,
+            label = "composer-row-start-padding",
+        )
+        val rowEndPad by animateDpAsState(
+            targetValue = if (composerExpanded) {
+                if (expandedContextUsage != null) 6.dp else 0.dp
+            } else 4.dp,
+            animationSpec = stageDpSpec,
+            label = "composer-row-end-padding",
+        )
+        val rowVerticalPad by animateDpAsState(
+            targetValue = if (composerExpanded) 0.dp else 3.dp,
+            animationSpec = stageDpSpec,
+            label = "composer-row-vertical-padding",
         )
         Box(Modifier.fillMaxWidth()) {
             Surface(
@@ -1900,17 +1923,19 @@ internal fun ConversationComposer(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(
-                                start = if (composerExpanded) 0.dp else 8.dp,
-                                end = if (composerExpanded) 0.dp else 6.dp,
+                                start = rowStartPad,
+                                end = rowEndPad,
+                                top = rowVerticalPad,
+                                bottom = rowVerticalPad,
                             ),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         AnimatedVisibility(
                             visible = !composerExpanded,
-                            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(160)) + expandHorizontally(tween(200, easing = ComposerEmphasizedDecelerate)),
-                            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(110)) + shrinkHorizontally(tween(160, easing = ComposerEmphasizedAccelerate)),
+                            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(140, delayMillis = 50, easing = stageEasing)) + expandHorizontally(tween(stageDurationMs, easing = stageEasing)),
+                            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(80)) + shrinkHorizontally(tween(stageDurationMs, easing = stageEasing)),
                         ) {
-                            Box(Modifier.padding(top = if (showAnyBorderPill && !hasTopChips) 4.dp else 0.dp, end = 2.dp)) {
+                            Box(Modifier.padding(end = 2.dp)) {
                                 ComposerAttachButton(
                                     onAddUris = onAddAttachmentUris,
                                     enabled = state.canWrite && !state.busy && !waiting,
@@ -1925,9 +1950,8 @@ internal fun ConversationComposer(
                             modifier = pasteAttachmentKeys.then(slashKeys).then(suggestionKeys).then(enterKeys).then(suggestionSwipe)
                                 .focusRequester(focus)
                                 .onFocusChanged { fieldFocused = it.isFocused }
-                                // The size animation is only for the hint wrapping onto a second line; typed text must grow the field as before.
-                                // It clips, so it wraps the field's padding, which has the room the 28dp accept pill overflows a line into.
-                                .then(if (text.isEmpty() && !reducedMotion) Modifier.animateContentSize(tween(180)) else Modifier)
+                                // Keep size animation only for hint line wraps once expanded so it never fights the stage 1<->2 transition.
+                                .then(if (composerExpanded && text.isEmpty() && !reducedMotion) Modifier.animateContentSize(tween(160, easing = stageEasing)) else Modifier)
                                 .weight(1f)
                                 .padding(start = fieldStartPadding, end = fieldEndPadding, top = fieldTopPadding, bottom = fieldBottomPadding),
                             decorationBox = { inner ->
@@ -1956,9 +1980,24 @@ internal fun ConversationComposer(
                             },
                         )
                         AnimatedVisibility(
+                            visible = composerExpanded && expandedContextUsage != null,
+                            modifier = Modifier.align(Alignment.Top),
+                            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(140, delayMillis = 50, easing = stageEasing)) + scaleIn(tween(stageDurationMs, easing = stageEasing), initialScale = 0.88f),
+                            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(80)) + scaleOut(tween(120, easing = stageEasing), targetScale = 0.88f),
+                        ) {
+                            expandedContextUsage?.let { usage ->
+                                ComposerContextRingButton(
+                                    usage = usage,
+                                    buttonSize = if (layout.wide) 48.dp else 44.dp,
+                                    onClick = { contextDialogOpen = true },
+                                    modifier = Modifier.padding(top = if (showAnyBorderPill && !hasTopChips) 10.dp else 6.dp),
+                                )
+                            }
+                        }
+                        AnimatedVisibility(
                             visible = !composerExpanded,
-                            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(160)) + expandHorizontally(tween(200, easing = ComposerEmphasizedDecelerate)),
-                            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(110)) + shrinkHorizontally(tween(160, easing = ComposerEmphasizedAccelerate)),
+                            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(140, delayMillis = 50, easing = stageEasing)) + expandHorizontally(tween(stageDurationMs, easing = stageEasing)),
+                            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(80)) + shrinkHorizontally(tween(stageDurationMs, easing = stageEasing)),
                         ) {
                             val compactModel = if (draft != null) draft.model else state.selectedModel
                             val compactShown = catalogModel(compactModel, state.models)
@@ -1971,7 +2010,7 @@ internal fun ConversationComposer(
                             val compactPickerEnabled = compactPickerLoading || (state.canWrite && !state.busy && state.models.isNotEmpty())
                             val compactProviderDesc = tr("Select model or provider", "切换模型或供应商账号")
                             Row(
-                                modifier = Modifier.padding(top = if (showAnyBorderPill && !hasTopChips) 4.dp else 0.dp, start = 2.dp),
+                                modifier = Modifier.padding(start = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
@@ -2002,13 +2041,6 @@ internal fun ConversationComposer(
                                     Icon(TfIcons.ChevronDown, null, Modifier.size(12.dp), tint = c.muted)
                                 }
                                 val compactContextUsage = if (draft == null) state.contextWindow else null
-                                if (compactContextUsage != null) {
-                                    ComposerContextRingButton(
-                                        usage = compactContextUsage,
-                                        showLabel = false,
-                                        onClick = { contextDialogOpen = true },
-                                    )
-                                }
                                 val showAuxStopCompact = showsAuxiliaryStopButton(state, draft != null, button.action)
                                 AnimatedVisibility(
                                     visible = showAuxStopCompact,
@@ -2017,31 +2049,36 @@ internal fun ConversationComposer(
                                 ) {
                                     AuxiliaryStopButton(
                                         enabled = state.canWrite && !stopPending,
-                                        buttonSize = 38.dp,
+                                        buttonSize = 36.dp,
                                         stop = stop,
                                     )
                                 }
-                                PrimaryComposerButton(
-                                    button = button,
-                                    canSteer = state.canSteer,
-                                    stop = stop,
-                                    onSend = send,
-                                    onSendAndMoveOn = if (sideQuestion == null) onSendAndMoveOn else null,
-                                    compactSize = 38.dp,
-                                    onExpandFocus = {
-                                        manualExpand = true
-                                        runCatching { focus.requestFocus() }
-                                        softwareKeyboard?.show()
-                                    },
-                                )
+                                ContextRingHalo(
+                                    usage = compactContextUsage,
+                                    outerSize = 44.dp,
+                                ) {
+                                    PrimaryComposerButton(
+                                        button = button,
+                                        canSteer = state.canSteer,
+                                        stop = stop,
+                                        onSend = send,
+                                        onSendAndMoveOn = if (sideQuestion == null) onSendAndMoveOn else null,
+                                        compactSize = 36.dp,
+                                        onExpandFocus = {
+                                            manualExpand = true
+                                            runCatching { focus.requestFocus() }
+                                            softwareKeyboard?.show()
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
                     // Wide pane: the 48dp button and pill targets are paid for out of this row's own top and bottom padding, so the composer keeps its height.
                     AnimatedVisibility(
                         visible = composerExpanded,
-                        enter = if (reducedMotion) EnterTransition.None else expandVertically(tween(220, easing = ComposerEmphasizedDecelerate)) + fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)),
-                        exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(180, easing = ComposerEmphasizedAccelerate)) + fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)),
+                        enter = if (reducedMotion) EnterTransition.None else expandVertically(tween(stageDurationMs, easing = stageEasing), expandFrom = Alignment.Top) + fadeIn(tween(140, delayMillis = 50, easing = stageEasing)),
+                        exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(stageDurationMs, easing = stageEasing), shrinkTowards = Alignment.Top) + fadeOut(tween(80)),
                     ) {
                         Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 6.dp, top = if (layout.wide) 2.dp else 4.dp, bottom = if (layout.wide) 4.dp else 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             ComposerAttachButton(
@@ -2054,14 +2091,6 @@ internal fun ConversationComposer(
                             // Wide: the two follow-up deliveries are visible next to the button instead of behind its long press.
                             if (layout.wide && button.offersAlternate && (fullText.isNotBlank() || hasAttachments)) FollowUpChoice(button.action, state.canSteer && !compacting, button.enabled, send)
                             val showAuxStopExpanded = showsAuxiliaryStopButton(state, draft != null, button.action)
-                            val contextUsage = if (draft == null) state.contextWindow else null
-                            if (contextUsage != null) {
-                                ComposerContextRingButton(
-                                    usage = contextUsage,
-                                    showLabel = layout.wide || !showAuxStopExpanded,
-                                    onClick = { contextDialogOpen = true },
-                                )
-                            }
                             AnimatedVisibility(
                                 visible = showAuxStopExpanded,
                                 enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(140)) + scaleIn(tween(140), initialScale = 0.85f),
@@ -2484,10 +2513,10 @@ private fun ComposerPickers(
     // The pills are Material Surfaces with onClick: each already has a 48dp touch area around its 32dp look (see ConversationTargetsTest).
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Box(Modifier.weight(1f, fill = false)) {
-            val shown = catalogModel(model, state.models)
+            val shown = remember(model, state.models) { catalogModel(model, state.models) }
             val explicit = if (draft != null) draft.modelOptions else state.selectedModelOptions
             val loading = modelPickerLoading(state.models, state.connection)
-            val pillLabel = modelPillLabel(shown, explicit, loading)
+            val pillLabel = remember(shown, explicit, loading) { modelPillLabel(shown, explicit, loading) }
             val activeInstanceId = shown?.instanceId ?: model?.instanceId
             val activeProvider = remember(activeInstanceId, state.providers) {
                 activeInstanceId?.let { id -> state.providers.firstOrNull { it.instanceId == id } }
@@ -2519,8 +2548,11 @@ private fun ComposerPickers(
                 loading = loading,
             )
         }
-        val effortShown = catalogModel(model, state.models)
-        val effort = reasoningChoice(effortShown, if (draft != null) draft.modelOptions else state.selectedModelOptions, threadSelection = draft == null)
+        val effortShown = remember(model, state.models) { catalogModel(model, state.models) }
+        val explicitEffortOptions = if (draft != null) draft.modelOptions else state.selectedModelOptions
+        val effort = remember(effortShown, explicitEffortOptions, draft == null) {
+            reasoningChoice(effortShown, explicitEffortOptions, threadSelection = draft == null)
+        }
         val reasoning = effortShown?.reasoning
         if (reasoning != null && effort != null) {
             val choices = reasoning.selectableChoices
