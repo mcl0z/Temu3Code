@@ -288,4 +288,73 @@ class SubagentPresentationTest {
         assertEquals("Tests passed All 12 green", subagentDetail(a.copy(result = taskNotif)))
         assertEquals("Check build", subagentDetail(a.copy(result = "<USER_REQUEST>Check build</USER_REQUEST>")))
     }
+
+    @Test fun effectiveSubagentsAndRosterHighlightPendingSecretAndApprovalRequests() {
+        val secretChild = ThreadSummary(
+            id = "child-secret",
+            projectId = "p",
+            title = "Deploy worker",
+            status = "running",
+            activeRunId = "r1",
+            pendingRequestId = "secret-req-1",
+            pendingRequestKind = "user_input",
+            pendingRequestUserOnly = true,
+        )
+        val linkChild = ThreadSummary(
+            id = "child-link",
+            projectId = "p",
+            title = "Link worker",
+            status = "idle",
+            latestRunId = "r1",
+            pendingRequestId = "link:env-1",
+            pendingRequestKind = "user_input",
+            pendingRequestUserOnly = true,
+        )
+        val approvalChild = ThreadSummary(
+            id = "child-approval",
+            projectId = "p",
+            title = "Shell worker",
+            status = "running",
+            activeRunId = "r2",
+            pendingRequestId = "req-cmd-1",
+            pendingRequestKind = "command_approval",
+        )
+        val runningChild = ThreadSummary("child-normal", "p", "Normal", status = "running", activeRunId = "r3")
+        val approval = ChildPendingApproval(
+            threadId = "child-approval",
+            threadTitle = "Shell worker",
+            request = RuntimeRequest(id = "req-cmd-1", kind = "command_approval", title = "Run deploy script"),
+        )
+        val agents = listOf(
+            agent("normal", "running", startedAt = at(1)).copy(childThreadId = "child-normal", title = "Normal"),
+            agent("secret", "running", startedAt = at(5)).copy(childThreadId = "child-secret", title = "Deploy worker"),
+            agent("link", "idle", startedAt = at(6)).copy(childThreadId = "child-link", title = "Link worker"),
+            agent("approval", "running", startedAt = at(7)).copy(childThreadId = "child-approval", title = "Shell worker"),
+        )
+        val reconciled = effectiveSubagents(agents, listOf(secretChild, linkChild, approvalChild, runningChild), listOf(approval))
+        val byId = reconciled.associateBy { it.id }
+
+        assertEquals(SubagentPendingRequestKind.Secret, subagentPendingRequest(byId.getValue("secret"))?.kind)
+        assertEquals(SubagentTone.NeedsAttention, subagentTone(byId.getValue("secret")))
+        assertEquals(SubagentPendingRequestKind.Link, subagentPendingRequest(byId.getValue("link"))?.kind)
+        assertEquals(SubagentPendingRequestKind.Approval, subagentPendingRequest(byId.getValue("approval"))?.kind)
+        assertEquals("Run deploy script", subagentPendingRequest(byId.getValue("approval"))?.summary)
+        assertNull(subagentPendingRequest(byId.getValue("normal")))
+
+        val roster = subagentRoster(listOf(active), reconciled)!!
+        assertEquals(3, roster.attentionCount)
+        // Pending-request subagents sort ahead of ordinary running ones.
+        assertEquals(listOf("secret", "approval", "link", "normal"), roster.subagents.map { it.id })
+
+        val secretOnlyRoster = subagentRoster(listOf(active), listOf(byId.getValue("normal"), byId.getValue("secret")))!!
+        val pill = subagentPill(secretOnlyRoster)!!
+        assertEquals(1, pill.attentionCount)
+        assertTrue(pill.hasSecretRequest)
+        assertEquals("1 secret \u00B7 2/2", pill.label)
+
+        val rows = agentRows(secretOnlyRoster, emptyList(), emptyList(), 0L, canWrite = true, threads = listOf(secretChild, runningChild))
+        assertEquals(listOf("secret", "normal"), rows.map { it.id })
+        assertEquals(SubagentTone.NeedsAttention, rows[0].tone)
+        assertEquals(SubagentPendingRequestKind.Secret, rows[0].pendingRequest?.kind)
+    }
 }

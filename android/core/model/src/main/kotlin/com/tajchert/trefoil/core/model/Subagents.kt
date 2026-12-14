@@ -42,6 +42,11 @@ data class Subagent(
     val completedAt: String? = null,
     val updatedAt: String? = null,
     val workflow: SubagentWorkflow? = null,
+    /** Pending user-blocking request reconciled from the child thread summary (e.g. secret request, approval, input). */
+    val pendingRequestId: String? = null,
+    val pendingRequestKind: String? = null,
+    val pendingRequestUserOnly: Boolean = false,
+    val pendingRequestSummary: String? = null,
 ) {
     val isProviderNative: Boolean get() = origin == SUBAGENT_ORIGIN_PROVIDER_NATIVE
     val isAppOwned: Boolean get() = origin == SUBAGENT_ORIGIN_APP_OWNED
@@ -49,6 +54,8 @@ data class Subagent(
     val isActive: Boolean get() = isSubagentActiveStatus(status)
     /** Completed, failed, cancelled or interrupted. `idle` is neither active nor terminal. */
     val isTerminal: Boolean get() = isSubagentTerminalStatus(status)
+    /** True when the subagent's child thread currently waits on user input, secret entry, or approval. */
+    val hasPendingRequest: Boolean get() = pendingRequestKind != null && pendingRequestKind != "auth_refresh"
     /**
      * Mobile `resolveSubagentStopTarget`, `kind: "subagent"` only (workflow stop is deferred):
      * active, not a workflow, and either app-owned with a child thread, or Claude-native with a

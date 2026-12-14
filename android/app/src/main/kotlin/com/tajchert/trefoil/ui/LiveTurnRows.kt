@@ -293,8 +293,9 @@ internal fun ComposerAgentsPill(
     modifier: Modifier = Modifier,
 ) {
     val c = Tf.colors
+    val needsAttention = pill.attentionCount > 0
     val animationsOff = rememberAnimationsOff()
-    val dotAlphaState: State<Float>? = if (!running || animationsOff) {
+    val dotAlphaState: State<Float>? = if ((!running && !needsAttention) || animationsOff) {
         null
     } else {
         rememberInfiniteTransition(label = "composer-agents-pulse").animateFloat(
@@ -323,9 +324,9 @@ internal fun ComposerAgentsPill(
                 contentDescription = pill.accessibilityLabel
             },
         shape = CircleShape,
-        color = c.s2,
-        contentColor = c.text,
-        border = BorderStroke(1.dp, c.line),
+        color = if (needsAttention) c.amberSoft else c.s2,
+        contentColor = if (needsAttention) c.amber else c.text,
+        border = BorderStroke(1.dp, if (needsAttention) c.amber.copy(alpha = 0.55f) else c.line),
         shadowElevation = 1.dp,
     ) {
         Row(
@@ -333,7 +334,24 @@ internal fun ComposerAgentsPill(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            if (running) {
+            if (needsAttention) {
+                if (pill.hasSecretRequest) {
+                    Icon(
+                        imageVector = TfIcons.Lock,
+                        contentDescription = null,
+                        modifier = Modifier.size(10.dp),
+                        tint = c.amber,
+                    )
+                } else {
+                    Box(
+                        Modifier
+                            .size(5.dp)
+                            .graphicsLayer { alpha = dotAlphaState?.value ?: 0.9f }
+                            .clip(CircleShape)
+                            .background(c.amber),
+                    )
+                }
+            } else if (running) {
                 Box(
                     Modifier
                         .size(5.dp)
@@ -402,6 +420,8 @@ internal fun BackgroundWorkRow(
         val groupKey = remember(work.items) { "bg:" + work.items.joinToString(",") { it.taskId } }
         var expanded by rememberSaveable(groupKey) { mutableStateOf(false) }
         val anyActive = live && matchedAgents.any { it.isActive }
+        val attentionCount = remember(matchedAgents) { matchedAgents.count { subagentPendingRequest(it) != null } }
+        val secretCount = remember(matchedAgents) { matchedAgents.count { subagentPendingRequest(it)?.isSecret == true } }
         val now = rememberThreadWorkClock(anyActive)
         val countLabel = tr("${matchedAgents.size} subagents", "${matchedAgents.size} 个子代理")
         val statusSummary = remember(matchedAgents, isChineseLocale()) {
@@ -410,6 +430,12 @@ internal fun BackgroundWorkRow(
             val completedCount = matchedAgents.count { subagentTone(it.status) == SubagentTone.Completed }
             val failedCount = matchedAgents.count { subagentTone(it.status) == SubagentTone.Failed }
             buildList {
+                if (attentionCount > 0) {
+                    add(
+                        if (secretCount > 0 && secretCount == attentionCount) l10n("$attentionCount needs secret", "$attentionCount 个请求隐私密钥")
+                        else l10n("$attentionCount needs you", "$attentionCount 个待处理"),
+                    )
+                }
                 if (activeCount > 0) add(l10n("$activeCount running", "$activeCount 个运行中"))
                 if (idleCount > 0) add(l10n("$idleCount idle", "$idleCount 个空闲"))
                 if (completedCount > 0) add(l10n("$completedCount completed", "$completedCount 个已完成"))
@@ -452,8 +478,16 @@ internal fun BackgroundWorkRow(
                     )
                     Text(
                         text = statusSummary,
-                        style = TrefoilType.meta.copy(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Normal),
-                        color = if (anyActive) c.blue else c.muted,
+                        style = TrefoilType.meta.copy(
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            fontWeight = if (attentionCount > 0) FontWeight.SemiBold else FontWeight.Normal,
+                        ),
+                        color = when {
+                            attentionCount > 0 -> c.amber
+                            anyActive -> c.blue
+                            else -> c.muted
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -770,6 +804,8 @@ internal fun SubagentGroupRows(
     val c = Tf.colors
     var expanded by rememberSaveable(groupKey) { mutableStateOf(false) }
     val anyActive = remember(agents) { agents.any { it.isActive } }
+    val attentionCount = remember(agents) { agents.count { subagentPendingRequest(it) != null } }
+    val secretCount = remember(agents) { agents.count { subagentPendingRequest(it)?.isSecret == true } }
     val anyFailed = remember(agents) { agents.any { subagentTone(it.status) == SubagentTone.Failed } }
     val now = rememberThreadWorkClock(anyActive)
     val label = tr("${agents.size} subagents", "${agents.size} 个子代理")
@@ -780,6 +816,12 @@ internal fun SubagentGroupRows(
         val failedCount = agents.count { subagentTone(it.status) == SubagentTone.Failed }
         val stoppedCount = agents.size - activeCount - idleCount - completedCount - failedCount
         buildList {
+            if (attentionCount > 0) {
+                add(
+                    if (secretCount > 0 && secretCount == attentionCount) l10n("$attentionCount needs secret", "$attentionCount 请求隐私密钥")
+                    else l10n("$attentionCount needs you", "$attentionCount 待处理"),
+                )
+            }
             if (activeCount > 0) add(l10n("$activeCount running", "$activeCount 运行中"))
             if (idleCount > 0) add(l10n("$idleCount idle", "$idleCount 空闲"))
             if (completedCount > 0) add(l10n("$completedCount completed", "$completedCount 已完成"))
@@ -792,7 +834,7 @@ internal fun SubagentGroupRows(
         val latest = if (anyActive) now else agents.mapNotNull { validThreadInstant(it.completedAt ?: it.updatedAt) }.maxOrNull() ?: return@remember null
         (latest - earliest).coerceAtLeast(0L).takeIf { it > 0L }?.let(::formatSubagentDuration)
     }
-    val headerAlpha = if (expanded || anyActive) 1f else 0.72f
+    val headerAlpha = if (expanded || anyActive || attentionCount > 0) 1f else 0.72f
     Column(
         Modifier.fillMaxWidth()
             .testTag("subagent-group-$groupKey")
@@ -802,13 +844,22 @@ internal fun SubagentGroupRows(
             Modifier.fillMaxWidth()
                 .heightIn(min = 44.dp)
                 .clip(RoundedCornerShape(12.dp))
+                .then(
+                    if (attentionCount > 0) {
+                        Modifier
+                            .background(c.amberSoft.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                            .border(0.75.dp, c.amber.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                    } else {
+                        Modifier
+                    },
+                )
                 .focusRing(RoundedCornerShape(12.dp))
                 .handPointer()
                 .clickable(
                     role = Role.Button,
                     onClickLabel = if (expanded) tr("Collapse $label", "收起$label") else tr("Expand $label", "展开$label"),
                 ) { expanded = !expanded }
-                .padding(vertical = 6.dp, horizontal = 2.dp),
+                .padding(vertical = 6.dp, horizontal = if (attentionCount > 0) 8.dp else 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -824,8 +875,13 @@ internal fun SubagentGroupRows(
                 if (statusSummary.isNotEmpty()) {
                     Text(
                         text = statusSummary,
-                        style = TrefoilType.meta.copy(fontSize = 11.5.sp, lineHeight = 15.sp, fontWeight = FontWeight.Normal),
+                        style = TrefoilType.meta.copy(
+                            fontSize = 11.5.sp,
+                            lineHeight = 15.sp,
+                            fontWeight = if (attentionCount > 0) FontWeight.SemiBold else FontWeight.Normal,
+                        ),
                         color = when {
+                            attentionCount > 0 -> c.amber
                             anyActive -> c.blue
                             anyFailed -> c.red.copy(alpha = 0.85f)
                             else -> c.muted
@@ -890,14 +946,15 @@ private fun SubagentAvatarStack(agents: List<Subagent>, ringColor: androidx.comp
     val totalWidth = diameter + step * (itemCount - 1).coerceAtLeast(0)
     Box(Modifier.width(totalWidth).height(diameter)) {
         shown.forEachIndexed { index, agent ->
+            val needsAttention = subagentPendingRequest(agent) != null
             Box(
                 Modifier
                     .offset(x = step * index)
                     .size(diameter)
                     .background(ringColor, CircleShape)
                     .padding(2.dp)
-                    .background(c.s2, CircleShape)
-                    .border(1.dp, c.line, CircleShape),
+                    .background(if (needsAttention) c.amberSoft else c.s2, CircleShape)
+                    .border(1.dp, if (needsAttention) c.amber else c.line, CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
                 ProviderMark(agent.driver, null, Modifier.size(13.dp))
@@ -944,27 +1001,53 @@ private fun SubagentTimelineRowWithClock(subagent: Subagent, now: Long, onOpenTh
 @Composable
 internal fun SubagentTimelineRowContent(row: SubagentTimelineRowUi, onClick: (() -> Unit)?) {
     val c = Tf.colors
+    val pending = row.pendingRequest
     val failedColor = c.red.copy(alpha = .85f)
     val trailing = TrefoilType.meta.copy(fontWeight = FontWeight.Normal, fontFeatureSettings = "tnum")
     Row(
         Modifier.fillMaxWidth().heightIn(min = 44.dp).testTag("subagent-row-${row.id}")
+            .then(
+                if (pending != null) {
+                    Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(c.amberSoft.copy(alpha = 0.42f))
+                        .border(0.75.dp, c.amber.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                } else {
+                    Modifier
+                },
+            )
             .then(if (onClick != null) Modifier.focusRing().handPointer().clickable(role = Role.Button, onClickLabel = tr("Open ${row.title}", "打开 ${row.title}"), onClick = onClick) else Modifier)
             .semantics(mergeDescendants = true) { contentDescription = row.accessibilityLabel }
-            .padding(vertical = 6.dp),
+            .padding(vertical = 6.dp, horizontal = if (pending != null) 8.dp else 0.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        SubagentAvatar(row.driver, row.tone)
+        SubagentAvatar(row.driver, row.tone, isSecretRequest = pending?.isSecret == true)
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(row.title, Modifier.weight(1f, fill = false), style = TrefoilType.meta.copy(fontSize = 14.sp), color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (pending != null) {
+                    SubagentPendingRequestBadge(
+                        request = pending,
+                        modifier = Modifier.testTag("subagent-pending-request-${row.id}"),
+                    )
+                }
                 if (row.runsOn != null) Text(tr("on ${row.runsOn}", "运行于 ${row.runsOn}"), style = trailing, color = c.muted, maxLines = 1)
             }
-            Text(row.detail ?: row.statusLabel, style = TrefoilType.meta.copy(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Normal),
-                color = if (row.failed) failedColor else c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                row.detail ?: row.statusLabel,
+                style = TrefoilType.meta.copy(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Normal),
+                color = when {
+                    row.failed -> failedColor
+                    pending != null -> c.text.copy(alpha = 0.85f)
+                    else -> c.muted
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
         if (row.showStatus) Text(row.statusLabel, style = trailing, color = if (row.failed) failedColor else c.muted, maxLines = 1)
         if (row.elapsed != null) Text(row.elapsed, style = trailing, color = c.muted, maxLines = 1)
-        if (onClick != null) Icon(TfIcons.ChevronRight, null, Modifier.size(14.dp), tint = c.muted.copy(alpha = .7f))
+        if (onClick != null) Icon(TfIcons.ChevronRight, null, Modifier.size(14.dp), tint = if (pending != null) c.amber else c.muted.copy(alpha = .7f))
     }
 }
 
@@ -975,24 +1058,49 @@ internal fun SubagentAvatar(
     tone: SubagentTone,
     ringColor: androidx.compose.ui.graphics.Color = Tf.colors.s1,
     provider: ProviderInstance? = null,
+    isSecretRequest: Boolean = false,
 ) {
     val c = Tf.colors
-    val dot = when (tone) { SubagentTone.Working -> c.blue; SubagentTone.Completed -> c.green; SubagentTone.Failed -> c.red; SubagentTone.Stopped -> c.muted.copy(alpha = .6f) }
+    val dot = when (tone) {
+        SubagentTone.Working -> c.blue
+        SubagentTone.NeedsAttention -> c.amber
+        SubagentTone.Completed -> c.green
+        SubagentTone.Failed -> c.red
+        SubagentTone.Stopped -> c.muted.copy(alpha = .6f)
+    }
     val sharedPulse = LocalSharedWorkingPulse.current
-    val dotAlphaState = if (tone == SubagentTone.Working) {
+    val dotAlphaState = if (tone == SubagentTone.Working || tone == SubagentTone.NeedsAttention) {
         sharedPulse ?: rememberWorkingPulseAlphaState(true)
     } else null
     Box(Modifier.size(26.dp)) {
-        Box(Modifier.size(24.dp).background(c.s2, CircleShape).border(1.dp, c.line, CircleShape), contentAlignment = Alignment.Center) {
+        Box(
+            Modifier.size(24.dp)
+                .background(if (tone == SubagentTone.NeedsAttention) c.amberSoft else c.s2, CircleShape)
+                .border(1.dp, if (tone == SubagentTone.NeedsAttention) c.amber.copy(alpha = 0.7f) else c.line, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
             ProviderMark(driver, null, Modifier.size(14.dp))
         }
-        Box(
-            Modifier.align(Alignment.BottomEnd)
-                .size(10.dp)
-                .background(ringColor, CircleShape)
-                .padding(1.5.dp)
-                .graphicsLayer { alpha = dotAlphaState?.value ?: 1f }
-                .background(dot, CircleShape),
-        )
+        if (isSecretRequest && tone == SubagentTone.NeedsAttention) {
+            Box(
+                Modifier.align(Alignment.BottomEnd)
+                    .size(12.dp)
+                    .background(ringColor, CircleShape)
+                    .padding(1.dp)
+                    .background(c.amber, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(TfIcons.Lock, contentDescription = null, modifier = Modifier.size(7.dp), tint = c.bg)
+            }
+        } else {
+            Box(
+                Modifier.align(Alignment.BottomEnd)
+                    .size(10.dp)
+                    .background(ringColor, CircleShape)
+                    .padding(1.5.dp)
+                    .graphicsLayer { alpha = dotAlphaState?.value ?: 1f }
+                    .background(dot, CircleShape),
+            )
+        }
     }
 }

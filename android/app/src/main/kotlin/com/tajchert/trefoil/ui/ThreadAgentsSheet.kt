@@ -30,9 +30,12 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.tajchert.trefoil.core.model.ChildPendingApproval
 import com.tajchert.trefoil.core.model.ModelOption
 import com.tajchert.trefoil.core.model.ProviderInstance
 import com.tajchert.trefoil.core.model.Subagent
@@ -65,10 +68,15 @@ internal data class AgentRowUi(
     val stopping: Boolean = false,
     val isWorkflow: Boolean = false,
     val children: List<AgentRowUi> = emptyList(),
+    val pendingRequest: SubagentPendingRequest? = null,
 ) {
-    /** True when this node or any descendant is actively running (lights up ancestor tree branches). */
+    /** True when this node or any descendant is actively running or awaiting user action (lights up ancestor tree branches). */
     val subtreeActive: Boolean
-        get() = tone == SubagentTone.Working || children.any { it.subtreeActive }
+        get() = tone == SubagentTone.Working || tone == SubagentTone.NeedsAttention || children.any { it.subtreeActive }
+
+    /** True when this node or any descendant currently waits on user input, secret entry, or approval. */
+    val subtreeNeedsAttention: Boolean
+        get() = pendingRequest != null || children.any { it.subtreeNeedsAttention }
 }
 
 private fun workflowMemberRow(
@@ -79,9 +87,12 @@ private fun workflowMemberRow(
     models: List<ModelOption>,
     now: Long,
     threadById: Map<String, ThreadSummary>,
+    approvalByThreadId: Map<String, ChildPendingApproval>,
 ): AgentRowUi {
     val openId = member.childThreadId?.takeIf { it.isNotBlank() }
     val childThread = openId?.let(threadById::get)
+    val childApproval = openId?.let(approvalByThreadId::get)
+    val pending = threadPendingRequest(childThread, childApproval)
     val childWorking = childThread != null && childThreadIsActivelyRunning(childThread)
     val effectiveState = if (childWorking && workflowAgentTone(member.state) != SubagentTone.Working) {
         "running"
@@ -93,22 +104,24 @@ private fun workflowMemberRow(
         ?.let(::validThreadInstant)
         ?.let { (now - it).coerceAtLeast(0L).takeIf { ms -> ms > 0L } }
     val label = member.label.trim().ifEmpty { l10n("Agent ${member.index + 1}", "代理 ${member.index + 1}") }
+    val baseTone = workflowAgentTone(effectiveState)
     return AgentRowUi(
         id = "${parent.id}:wf:${member.index}",
         title = formatSubagentDisplayTitle(label),
-        statusLabel = workflowAgentStatusLabel(effectiveState),
-        tone = workflowAgentTone(effectiveState),
+        statusLabel = pending?.let { subagentPendingRequestLabel(it.kind) } ?: workflowAgentStatusLabel(effectiveState),
+        tone = if (pending != null) SubagentTone.NeedsAttention else baseTone,
         elapsed = elapsedMs?.let(::formatSubagentDuration),
         modelLine = workflowAgentModelLabel(
             model = member.model,
             providerInstanceId = parent.providerInstanceId ?: parent.selectionInstanceId,
             models = models,
         ),
-        detail = member.phaseTitle?.trim()?.takeIf { it.isNotEmpty() },
+        detail = pending?.summary ?: member.phaseTitle?.trim()?.takeIf { it.isNotEmpty() } ?: pending?.let { subagentPendingRequestHint(it.kind) },
         openThreadId = openId,
         canStop = false,
         driver = parentDriver,
         provider = parentProvider,
+        pendingRequest = pending,
     )
 }
 
@@ -124,9 +137,11 @@ internal fun agentRows(
     now: Long,
     canWrite: Boolean,
     threads: List<ThreadSummary> = emptyList(),
+    childApprovals: List<ChildPendingApproval> = emptyList(),
 ): List<AgentRowUi> {
     val threadById = if (threads.isEmpty()) emptyMap() else threads.associateBy { it.id }
-    val reconciled = effectiveSubagents(roster.subagents, threads)
+    val approvalByThreadId = if (childApprovals.isEmpty()) emptyMap() else childApprovals.associateBy { it.threadId }
+    val reconciled = effectiveSubagents(roster.subagents, threads, childApprovals)
     if (reconciled.isEmpty()) return emptyList()
 
     val baseById = LinkedHashMap<String, AgentRowUi>(reconciled.size)
@@ -148,26 +163,31 @@ internal fun agentRows(
         val wfAgents = effectiveSubagent.workflow?.agents.orEmpty()
         val isWorkflow = effectiveSubagent.workflow != null
         val wfRows = wfAgents.map { member ->
-            workflowMemberRow(effectiveSubagent, member, driver, provider, models, now, threadById).also { row ->
+            workflowMemberRow(effectiveSubagent, member, driver, provider, models, now, threadById, approvalByThreadId).also { row ->
                 row.openThreadId?.let { tid -> threadOwnerId.putIfAbsent(tid, row.id) }
             }
         }
         if (wfRows.isNotEmpty()) workflowChildrenByParentId[effectiveSubagent.id] = wfRows
 
+        val pending = subagentPendingRequest(effectiveSubagent)
         val row = AgentRowUi(
             id = effectiveSubagent.id,
             title = subagentRowTitle(effectiveSubagent),
-            statusLabel = subagentStatusLabel(effectiveSubagent.status),
-            tone = subagentTone(effectiveSubagent.status),
+            statusLabel = pending?.let { subagentPendingRequestLabel(it.kind) } ?: subagentStatusLabel(effectiveSubagent.status),
+            tone = subagentTone(effectiveSubagent),
             elapsed = elapsedMs?.let(::formatSubagentDuration),
             modelLine = subagentModelLine(effectiveSubagent, providers, models),
-            detail = localizedSubagentWorkflowSummary(effectiveSubagent) ?: subagentDetail(effectiveSubagent),
+            detail = pending?.summary
+                ?: localizedSubagentWorkflowSummary(effectiveSubagent)
+                ?: subagentDetail(effectiveSubagent)
+                ?: pending?.let { subagentPendingRequestHint(it.kind) },
             runsOn = effectiveSubagent.remoteChild?.let { it.label.ifBlank { it.environmentId } },
             openThreadId = subagentOpenThreadId(effectiveSubagent),
             canStop = effectiveSubagent.canStop && canWrite,
             driver = driver,
             provider = provider,
             isWorkflow = isWorkflow,
+            pendingRequest = pending,
         )
         baseById[row.id] = row
         row.openThreadId?.let { tid -> threadOwnerId.putIfAbsent(tid, row.id) }
@@ -193,19 +213,21 @@ internal fun agentRows(
             val wfNested = nestedChildrenByOwner[wfRow.id].orEmpty()
                 .filter { it !in visiting }
                 .map { buildSubagentNode(it, visiting) }
+                .sortedBy { !it.subtreeNeedsAttention }
             if (wfNested.isEmpty()) wfRow else wfRow.copy(children = wfNested)
         }
         val directNested = nestedChildrenByOwner[id].orEmpty()
             .filter { it !in visiting }
             .map { buildSubagentNode(it, visiting) }
         visiting.remove(id)
-        val allChildren = if (wfChildren.isEmpty()) directNested else wfChildren + directNested
+        val allChildren = (if (wfChildren.isEmpty()) directNested else wfChildren + directNested)
+            .sortedBy { !it.subtreeNeedsAttention }
         return if (allChildren.isEmpty()) base else base.copy(children = allChildren)
     }
 
     val roots = reconciled.filter { it.id !in attachedChildIds }
     val orderedRoots = if (roots.isEmpty()) reconciled else roots
-    return orderedRoots.map { buildSubagentNode(it.id, HashSet()) }
+    return orderedRoots.map { buildSubagentNode(it.id, HashSet()) }.sortedBy { !it.subtreeNeedsAttention }
 }
 
 internal const val AGENT_STOP_REQUEST_TIMEOUT_MS = 10_000L
@@ -218,7 +240,7 @@ internal fun markRowsStopping(rows: List<AgentRowUi>, requested: Set<String>): L
         if (isRequested || nextChildren !== row.children) {
             row.copy(
                 canStop = if (isRequested) false else row.canStop,
-                stopping = if (isRequested) row.tone == SubagentTone.Working else row.stopping,
+                stopping = if (isRequested) (row.tone == SubagentTone.Working || row.tone == SubagentTone.NeedsAttention) else row.stopping,
                 children = nextChildren,
             )
         } else {
@@ -238,7 +260,13 @@ private fun findStoppableRow(rows: List<AgentRowUi>, id: String): AgentRowUi? {
 }
 
 private fun countLiveRows(rows: List<AgentRowUi>): Int =
-    rows.sumOf { row -> (if (row.tone == SubagentTone.Working) 1 else 0) + countLiveRows(row.children) }
+    rows.sumOf { row -> (if (row.tone == SubagentTone.Working || row.tone == SubagentTone.NeedsAttention) 1 else 0) + countLiveRows(row.children) }
+
+private fun countAttentionRows(rows: List<AgentRowUi>): Int =
+    rows.sumOf { row -> (if (row.pendingRequest != null) 1 else 0) + countAttentionRows(row.children) }
+
+private fun hasSecretRequestRow(rows: List<AgentRowUi>): Boolean =
+    rows.any { row -> row.pendingRequest?.isSecret == true || hasSecretRequestRow(row.children) }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -252,12 +280,13 @@ internal fun ThreadAgentsSheet(
     onStop: (String) -> Unit,
     threads: List<ThreadSummary> = emptyList(),
     threadId: String? = null,
+    childApprovals: List<ChildPendingApproval> = emptyList(),
 ) {
     val c = Tf.colors
     val effectiveThreadId = threadId ?: roster.subagents.firstOrNull()?.threadId
     val fixedClock = LocalFixedClock.current
-    val anyActive = remember(roster, threads) {
-        effectiveSubagents(roster.subagents, threads).any { sub ->
+    val anyActive = remember(roster, threads, childApprovals) {
+        effectiveSubagents(roster.subagents, threads, childApprovals).any { sub ->
             sub.isActive || sub.workflow?.agents?.any { workflowAgentTone(it.state) == SubagentTone.Working } == true
         }
     }
@@ -274,8 +303,8 @@ internal fun ThreadAgentsSheet(
         val currentMs = System.currentTimeMillis()
         requestedDeadlines = requestedDeadlines.filterValues { it > currentMs }
     }
-    val rows = remember(roster, providers, models, now, canWrite, requestedDeadlines.keys, threads) {
-        markRowsStopping(agentRows(roster, providers, models, now, canWrite, threads), requestedDeadlines.keys)
+    val rows = remember(roster, providers, models, now, canWrite, requestedDeadlines.keys, threads, childApprovals) {
+        markRowsStopping(agentRows(roster, providers, models, now, canWrite, threads, childApprovals), requestedDeadlines.keys)
     }
     val onStopRow = { id: String ->
         requestedDeadlines = requestedDeadlines + (id to (System.currentTimeMillis() + AGENT_STOP_REQUEST_TIMEOUT_MS))
@@ -341,6 +370,8 @@ internal fun ThreadAgentsSheetContent(
     // Re-resolve the pending stop target from live rows so a settled agent cannot be stopped from a stale dialog.
     val stopping = stoppingId?.let { id -> findStoppableRow(displayRows, id) }
     val liveCount = remember(displayRows) { countLiveRows(displayRows) }
+    val attentionCount = remember(displayRows) { countAttentionRows(displayRows) }
+    val hasSecret = remember(displayRows) { hasSecretRequestRow(displayRows) }
     val scroll = rememberScrollState()
 
     @Composable
@@ -359,7 +390,9 @@ internal fun ThreadAgentsSheetContent(
                 level = 0,
                 isLast = true,
                 branchActive = row.subtreeActive,
+                branchAttention = row.subtreeNeedsAttention,
                 nextSiblingsActive = false,
+                nextSiblingsAttention = false,
                 ancestorGuides = emptyList(),
                 onOpen = onOpen,
                 onRequestStop = { stoppingId = it },
@@ -379,6 +412,9 @@ internal fun ThreadAgentsSheetContent(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(tr("Agents", "代理"), style = MaterialTheme.typography.headlineSmall, color = c.text)
+                    if (attentionCount > 0) {
+                        AgentsAttentionBadge(attentionCount, hasSecret)
+                    }
                     if (liveCount > 0) {
                         AgentsLiveCountBadge(liveCount)
                     }
@@ -395,6 +431,9 @@ internal fun ThreadAgentsSheetContent(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(tr("Agents", "代理"), style = MaterialTheme.typography.headlineSmall, color = c.text, maxLines = 1)
+                    if (attentionCount > 0) {
+                        AgentsAttentionBadge(attentionCount, hasSecret)
+                    }
                     if (liveCount > 0) {
                         AgentsLiveCountBadge(liveCount)
                     }
@@ -441,6 +480,33 @@ internal fun ThreadAgentsSheetContent(
 }
 
 @Composable
+private fun AgentsAttentionBadge(attentionCount: Int, hasSecret: Boolean) {
+    val c = Tf.colors
+    Row(
+        Modifier
+            .testTag("agents-attention-badge")
+            .background(c.amberSoft, CircleShape)
+            .border(0.75.dp, c.amber.copy(alpha = 0.45f), CircleShape)
+            .padding(horizontal = 8.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        if (hasSecret) {
+            Icon(TfIcons.Lock, contentDescription = null, modifier = Modifier.size(11.dp), tint = c.amber)
+        } else {
+            Box(Modifier.size(6.dp).background(c.amber, CircleShape))
+        }
+        Text(
+            text = if (hasSecret) tr("$attentionCount secret", "$attentionCount 个请求密钥") else tr("$attentionCount needs you", "$attentionCount 个待处理"),
+            style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold),
+            color = c.amber,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
 private fun AgentsLiveCountBadge(liveCount: Int) {
     val c = Tf.colors
     Box(
@@ -462,6 +528,7 @@ private data class TreeGuide(
     val level: Int,
     val continues: Boolean,
     val active: Boolean,
+    val attention: Boolean = false,
 )
 
 private const val TREE_WIDE_LEVELS = 4
@@ -490,21 +557,27 @@ private fun AgentTreeSubtree(
     level: Int,
     isLast: Boolean,
     branchActive: Boolean,
+    branchAttention: Boolean,
     nextSiblingsActive: Boolean,
+    nextSiblingsAttention: Boolean,
     ancestorGuides: List<TreeGuide>,
     onOpen: (String) -> Unit,
     onRequestStop: (String) -> Unit,
 ) {
     val hasChildren = row.children.isNotEmpty()
     val stemActive = hasChildren && row.children.any { it.subtreeActive }
+    val stemAttention = hasChildren && row.children.any { it.subtreeNeedsAttention }
     TreeRow(
         row = row,
         level = level,
         isLast = isLast,
         branchActive = branchActive,
+        branchAttention = branchAttention,
         nextSiblingsActive = nextSiblingsActive,
+        nextSiblingsAttention = nextSiblingsAttention,
         hasChildren = hasChildren,
         stemActive = stemActive,
+        stemAttention = stemAttention,
         ancestorGuides = ancestorGuides,
         onOpen = onOpen,
         onRequestStop = { onRequestStop(row.id) },
@@ -513,16 +586,25 @@ private fun AgentTreeSubtree(
         val childGuides = if (level == 0) {
             ancestorGuides
         } else {
-            ancestorGuides + TreeGuide(level = level - 1, continues = !isLast, active = nextSiblingsActive)
+            ancestorGuides + TreeGuide(
+                level = level - 1,
+                continues = !isLast,
+                active = nextSiblingsActive,
+                attention = nextSiblingsAttention,
+            )
         }
         row.children.forEachIndexed { idx, child ->
-            val laterSiblingsActive = row.children.drop(idx + 1).any { it.subtreeActive }
+            val laterSiblings = row.children.drop(idx + 1)
+            val laterSiblingsActive = laterSiblings.any { it.subtreeActive }
+            val laterSiblingsAttention = laterSiblings.any { it.subtreeNeedsAttention }
             AgentTreeSubtree(
                 row = child,
                 level = level + 1,
                 isLast = idx == row.children.lastIndex,
                 branchActive = child.subtreeActive,
+                branchAttention = child.subtreeNeedsAttention,
                 nextSiblingsActive = laterSiblingsActive,
+                nextSiblingsAttention = laterSiblingsAttention,
                 ancestorGuides = childGuides,
                 onOpen = onOpen,
                 onRequestStop = onRequestStop,
@@ -541,22 +623,33 @@ private fun TreeRow(
     level: Int,
     isLast: Boolean,
     branchActive: Boolean,
+    branchAttention: Boolean,
     nextSiblingsActive: Boolean,
+    nextSiblingsAttention: Boolean,
     hasChildren: Boolean,
     stemActive: Boolean,
+    stemAttention: Boolean,
     ancestorGuides: List<TreeGuide>,
     onOpen: (String) -> Unit,
     onRequestStop: () -> Unit,
 ) {
     val c = Tf.colors
+    val pending = row.pendingRequest
     val toneColor = when (row.tone) {
         SubagentTone.Working -> c.blue
+        SubagentTone.NeedsAttention -> c.amber
         SubagentTone.Completed -> c.accent
         SubagentTone.Failed -> c.red
         SubagentTone.Stopped -> c.muted
     }
+    val attentionLineColor = c.amber.copy(alpha = 0.65f)
     val activeLineColor = c.blue.copy(alpha = 0.42f)
     val inactiveLineColor = c.line
+    fun lineColor(active: Boolean, attention: Boolean): Color = when {
+        attention -> attentionLineColor
+        active -> activeLineColor
+        else -> inactiveLineColor
+    }
     val openId = row.openThreadId
     val showStopControl = row.canStop || row.stopping
     val rowIndent = treeIndentOf(level)
@@ -566,6 +659,17 @@ private fun TreeRow(
         Modifier
             .fillMaxWidth()
             .height(IntrinsicSize.Min)
+            .then(
+                if (pending != null) {
+                    Modifier
+                        .padding(vertical = 2.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(c.amberSoft.copy(alpha = 0.45f))
+                        .border(0.75.dp, c.amber.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                } else {
+                    Modifier
+                },
+            )
             .testTag("agent-row-${row.id}"),
     ) {
         if (drawConnectors) {
@@ -587,7 +691,7 @@ private fun TreeRow(
                     if (!guide.continues) continue
                     val x = mapX(centerRawX(guide.level))
                     drawLine(
-                        color = if (guide.active) activeLineColor else inactiveLineColor,
+                        color = lineColor(guide.active, guide.attention),
                         start = Offset(x, 0f),
                         end = Offset(x, size.height),
                         strokeWidth = strokePx,
@@ -609,8 +713,9 @@ private fun TreeRow(
                     // Draw upper trunk (0 -> cornerStartY) once so semi-transparent active lines never double-blend.
                     if (cornerStartY > 0f) {
                         val upperActive = branchActive || (!isLast && nextSiblingsActive)
+                        val upperAttention = branchAttention || (!isLast && nextSiblingsAttention)
                         drawLine(
-                            color = if (upperActive) activeLineColor else inactiveLineColor,
+                            color = lineColor(upperActive, upperAttention),
                             start = Offset(parentX, 0f),
                             end = Offset(parentX, cornerStartY),
                             strokeWidth = strokePx,
@@ -621,7 +726,7 @@ private fun TreeRow(
                     // For non-last siblings, continue only the lower half of the parent trunk below the bend.
                     if (!isLast && cornerStartY < size.height) {
                         drawLine(
-                            color = if (nextSiblingsActive) activeLineColor else inactiveLineColor,
+                            color = lineColor(nextSiblingsActive, nextSiblingsAttention),
                             start = Offset(parentX, cornerStartY),
                             end = Offset(parentX, size.height),
                             strokeWidth = strokePx,
@@ -637,7 +742,7 @@ private fun TreeRow(
                     }
                     drawPath(
                         path = elbowPath,
-                        color = if (branchActive) activeLineColor else inactiveLineColor,
+                        color = lineColor(branchActive, branchAttention),
                         style = strokeStyle,
                     )
                 }
@@ -648,7 +753,7 @@ private fun TreeRow(
                     val stemStartY = (nodeY + clearancePx).coerceAtMost(size.height)
                     if (stemStartY < size.height) {
                         drawLine(
-                            color = if (stemActive) activeLineColor else inactiveLineColor,
+                            color = lineColor(stemActive, stemAttention),
                             start = Offset(stemX, stemStartY),
                             end = Offset(stemX, size.height),
                             strokeWidth = strokePx,
@@ -694,7 +799,7 @@ private fun TreeRow(
                         .height(TREE_FIRST_LINE_HEIGHT),
                     contentAlignment = Alignment.Center,
                 ) {
-                    SubagentTreeStatusDot(tone = row.tone, isWorkflow = row.isWorkflow)
+                    SubagentTreeStatusDot(tone = row.tone, isWorkflow = row.isWorkflow, isSecretRequest = pending?.isSecret == true)
                 }
 
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -703,22 +808,34 @@ private fun TreeRow(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = row.title,
-                                modifier = Modifier.fillMaxWidth(),
-                                style = TrefoilType.rowTitle,
-                                color = c.text,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = row.title,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                    style = TrefoilType.rowTitle,
+                                    color = c.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (pending != null) {
+                                    SubagentPendingRequestBadge(
+                                        request = pending,
+                                        modifier = Modifier.testTag("agent-pending-request-${row.id}"),
+                                    )
+                                }
+                            }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
                                 Text(
                                     text = row.statusLabel,
-                                    style = TrefoilType.meta,
+                                    style = if (pending != null) TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold) else TrefoilType.meta,
                                     color = toneColor,
                                     maxLines = 1,
                                     softWrap = false,
@@ -755,7 +872,7 @@ private fun TreeRow(
                                 imageVector = TfIcons.ChevronRight,
                                 contentDescription = null,
                                 modifier = Modifier.size(16.dp),
-                                tint = c.muted,
+                                tint = if (pending != null) c.amber else c.muted,
                             )
                         }
                     }
@@ -765,7 +882,11 @@ private fun TreeRow(
                             text = row.detail,
                             modifier = Modifier.padding(top = 2.dp),
                             style = TrefoilType.preview,
-                            color = if (row.tone == SubagentTone.Failed) c.red else c.muted,
+                            color = when {
+                                row.tone == SubagentTone.Failed -> c.red
+                                pending != null -> c.text.copy(alpha = 0.86f)
+                                else -> c.muted
+                            },
                             maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -796,8 +917,53 @@ private fun TreeRow(
 }
 
 @Composable
-private fun SubagentTreeStatusDot(tone: SubagentTone, isWorkflow: Boolean) {
+internal fun SubagentPendingRequestBadge(
+    request: SubagentPendingRequest,
+    modifier: Modifier = Modifier,
+) {
     val c = Tf.colors
+    Row(
+        modifier
+            .background(c.amber.copy(alpha = 0.16f), CircleShape)
+            .border(0.75.dp, c.amber.copy(alpha = 0.5f), CircleShape)
+            .padding(horizontal = 6.dp, vertical = 1.5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        if (request.isSecret) {
+            Icon(TfIcons.Lock, contentDescription = null, modifier = Modifier.size(10.dp), tint = c.amber)
+        } else {
+            Box(Modifier.size(5.dp).background(c.amber, CircleShape))
+        }
+        Text(
+            text = subagentPendingRequestLabel(request.kind),
+            style = TrefoilType.meta.copy(fontSize = 10.5.sp, lineHeight = 13.sp, fontWeight = FontWeight.SemiBold),
+            color = c.amber,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
+private fun SubagentTreeStatusDot(tone: SubagentTone, isWorkflow: Boolean, isSecretRequest: Boolean = false) {
+    val c = Tf.colors
+    if (isSecretRequest && tone == SubagentTone.NeedsAttention) {
+        Box(
+            Modifier
+                .size(16.dp)
+                .background(c.amber.copy(alpha = 0.22f), CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = TfIcons.Lock,
+                contentDescription = null,
+                modifier = Modifier.size(10.dp),
+                tint = c.amber,
+            )
+        }
+        return
+    }
     if (isWorkflow) {
         Icon(
             imageVector = TfIcons.Agents,
@@ -805,6 +971,7 @@ private fun SubagentTreeStatusDot(tone: SubagentTone, isWorkflow: Boolean) {
             modifier = Modifier.size(14.dp),
             tint = when (tone) {
                 SubagentTone.Working -> c.blue
+                SubagentTone.NeedsAttention -> c.amber
                 SubagentTone.Completed -> c.accent
                 SubagentTone.Failed -> c.red
                 SubagentTone.Stopped -> c.muted
@@ -814,15 +981,16 @@ private fun SubagentTreeStatusDot(tone: SubagentTone, isWorkflow: Boolean) {
     }
     val dotColor = when (tone) {
         SubagentTone.Working -> c.blue
+        SubagentTone.NeedsAttention -> c.amber
         SubagentTone.Completed -> c.accent
         SubagentTone.Failed -> c.red
         SubagentTone.Stopped -> c.muted.copy(alpha = 0.65f)
     }
-    if (tone == SubagentTone.Working) {
+    if (tone == SubagentTone.Working || tone == SubagentTone.NeedsAttention) {
         Box(
             Modifier
                 .size(14.dp)
-                .background(c.blue.copy(alpha = 0.22f), CircleShape),
+                .background(dotColor.copy(alpha = 0.24f), CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             Box(

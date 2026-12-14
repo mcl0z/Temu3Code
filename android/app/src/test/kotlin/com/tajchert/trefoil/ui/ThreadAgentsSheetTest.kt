@@ -99,4 +99,24 @@ class ThreadAgentsSheetTest {
         assertEquals(live.canStop, on.canStop)
         assertFalse(agentRows(roster, emptyList(), emptyList(), 0L, canWrite = false).single().canStop)
     }
+
+    @Test fun secretRequestRowDisplaysAttentionBadgeAndOpensChildThread() {
+        val secretRow = running.copy(
+            id = "secret-agent",
+            title = "Deploy helper",
+            statusLabel = "Needs secret",
+            tone = SubagentTone.NeedsAttention,
+            pendingRequest = SubagentPendingRequest(SubagentPendingRequestKind.Secret),
+        )
+        var opened: String? = null
+        compose.setContent {
+            MaterialTheme {
+                ThreadAgentsSheetContent(listOf(secretRow, remote), { opened = it }, {})
+            }
+        }
+        compose.onNodeWithTag("agents-attention-badge", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("agent-pending-request-secret-agent", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("agent-row-secret-agent").performClick()
+        assertEquals("child", opened)
+    }
 }

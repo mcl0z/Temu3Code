@@ -40,6 +40,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import com.tajchert.trefoil.core.model.ChildPendingApproval
 import com.tajchert.trefoil.core.model.ModelOption
 import com.tajchert.trefoil.core.model.ProviderInstance
 import com.tajchert.trefoil.core.model.ThreadSummary
@@ -233,11 +234,12 @@ internal fun SidePanelAgents(
     onOpen: (String) -> Unit, onStop: (String) -> Unit, modifier: Modifier = Modifier,
     threads: List<ThreadSummary> = emptyList(),
     threadId: String? = null,
+    childApprovals: List<ChildPendingApproval> = emptyList(),
 ) {
     val effectiveThreadId = threadId ?: roster.subagents.firstOrNull()?.threadId
     val fixedClock = LocalFixedClock.current
-    val anyActive = remember(roster, threads) {
-        effectiveSubagents(roster.subagents, threads).any { it.isActive }
+    val anyActive = remember(roster, threads, childApprovals) {
+        effectiveSubagents(roster.subagents, threads, childApprovals).any { it.isActive }
     }
     var now by remember { mutableLongStateOf(fixedClock ?: System.currentTimeMillis()) }
     LaunchedEffect(anyActive) {
@@ -251,8 +253,8 @@ internal fun SidePanelAgents(
         val currentMs = System.currentTimeMillis()
         requestedDeadlines = requestedDeadlines.filterValues { it > currentMs }
     }
-    val rows = remember(roster, providers, models, now, canWrite, requestedDeadlines.keys, threads) {
-        markRowsStopping(agentRows(roster, providers, models, now, canWrite, threads), requestedDeadlines.keys)
+    val rows = remember(roster, providers, models, now, canWrite, requestedDeadlines.keys, threads, childApprovals) {
+        markRowsStopping(agentRows(roster, providers, models, now, canWrite, threads, childApprovals), requestedDeadlines.keys)
     }
     // The tab names the list already: no second "Agents" heading, and the first row starts 8dp under the tab bar.
     ThreadAgentsSheetContent(

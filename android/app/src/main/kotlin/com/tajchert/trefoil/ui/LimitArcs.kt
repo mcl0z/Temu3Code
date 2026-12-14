@@ -8,9 +8,72 @@ import kotlinx.serialization.json.Json
 /** How fast a limit window is being used up; the color of its arc. */
 internal enum class LimitPace { OnPace, TooFast, Reached }
 
-/** One ring of the thread-list limit indicator: the tightest window of one provider. */
+/** One ring of the thread-list limit indicator: the tightest or explicitly chosen window of one provider. */
 internal data class LimitArc(val instanceId: String, val driver: String, val label: String, val window: UsageLimitWindow, val pace: LimitPace) {
     val remainingPercent: Int get() = window.remainingPercent
+}
+
+/**
+ * User choice for one ring of the concentric header indicator.
+ * [windowId] == null tracks the provider's tightest account-wide window automatically;
+ * non-null pins a specific [UsageLimitWindow.id] (including model-scoped windows).
+ */
+internal data class LimitRingSlot(
+    val instanceId: String,
+    val windowId: String? = null,
+)
+
+/** Selectable option shown in the concentric ring picker. */
+internal data class LimitRingOption(
+    val slot: LimitRingSlot,
+    val providerName: String,
+    val driver: String,
+    val windowLabel: String?,
+    val arc: LimitArc,
+)
+
+private const val LIMIT_RING_CUSTOM_MARKER = "ring:custom"
+private const val LIMIT_RING_ENTRY_PREFIX = "ring:slot:"
+private const val LIMIT_RING_WINDOW_SEP = "::"
+
+internal fun isCustomLimitRingEntry(entry: String): Boolean =
+    entry == LIMIT_RING_CUSTOM_MARKER || entry.startsWith(LIMIT_RING_ENTRY_PREFIX)
+
+internal fun hasCustomLimitRings(order: List<String>): Boolean = LIMIT_RING_CUSTOM_MARKER in order
+
+private fun encodeLimitRingSlot(slot: LimitRingSlot): String {
+    val win = slot.windowId?.trim()?.takeIf { it.isNotEmpty() }
+    return if (win == null) "$LIMIT_RING_ENTRY_PREFIX${slot.instanceId}"
+    else "$LIMIT_RING_ENTRY_PREFIX${slot.instanceId}$LIMIT_RING_WINDOW_SEP$win"
+}
+
+private fun decodeLimitRingSlot(entry: String): LimitRingSlot? {
+    if (!entry.startsWith(LIMIT_RING_ENTRY_PREFIX)) return null
+    val raw = entry.removePrefix(LIMIT_RING_ENTRY_PREFIX)
+    if (raw.isBlank()) return null
+    val parts = raw.split(LIMIT_RING_WINDOW_SEP, limit = 2)
+    val instanceId = parts[0].trim().takeIf { it.isNotEmpty() } ?: return null
+    val windowId = parts.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+    return LimitRingSlot(instanceId = instanceId, windowId = windowId)
+}
+
+/**
+ * Explicit concentric-ring slots stored inside [order], outermost first.
+ * Returns null when the user is on the automatic provider-order mode.
+ */
+internal fun decodeLimitRingSlots(order: List<String>): List<LimitRingSlot>? {
+    if (!hasCustomLimitRings(order)) return null
+    return order.mapNotNull(::decodeLimitRingSlot).distinct().take(MaxLimitRings)
+}
+
+/**
+ * Updates custom concentric-ring slots inside [saved] while keeping the provider card order untouched.
+ * Passing [slots] == null clears custom slots and returns to automatic mode.
+ */
+internal fun withCustomLimitRingSlots(saved: List<String>, slots: List<LimitRingSlot>?): List<String> {
+    val base = saved.filterNot(::isCustomLimitRingEntry)
+    if (slots == null) return base
+    return base + LIMIT_RING_CUSTOM_MARKER + slots.distinct().take(MaxLimitRings).map(::encodeLimitRingSlot)
 }
 
 /**
@@ -58,24 +121,115 @@ internal fun providerLimitArc(provider: ProviderInstance, now: Long): LimitArc? 
     return LimitArc(provider.instanceId, provider.driver, providerDisplayName(provider), window, limitPace(window, now))
 }
 
+/**
+ * Resolves a [LimitArc] for [provider]: [windowId] == null selects the tightest account-wide window,
+ * while a specific [windowId] pins that exact window (including model-scoped windows).
+ */
+internal fun providerWindowLimitArc(provider: ProviderInstance, windowId: String?, now: Long): LimitArc? {
+    if (!provider.enabled) return null
+    if (windowId.isNullOrBlank()) return providerLimitArc(provider, now)
+    val window = provider.usageLimits?.windows.orEmpty()
+        .firstOrNull { it.id == windowId && it.usedPercent.isFinite() }
+        ?: return null
+    val providerName = providerDisplayName(provider)
+    val windowTitle = window.label.trim()
+    val fullLabel = if (windowTitle.isEmpty()) providerName else "$providerName · $windowTitle"
+    return LimitArc(provider.instanceId, provider.driver, fullLabel, window, limitPace(window, now))
+}
+
 /** Providers that report limits: those named in [order] first, the rest in server order. */
 internal fun orderLimitProviders(providers: List<ProviderInstance>, order: List<String>): List<ProviderInstance> {
-    val rank = order.distinct().withIndex().associate { it.value to it.index }
+    val rank = order.filterNot(::isCustomLimitRingEntry).distinct().withIndex().associate { it.value to it.index }
     return providers.filter { it.enabled && it.usageLimits != null }.sortedBy { rank[it.instanceId] ?: Int.MAX_VALUE }
 }
 
 /** Arcs in the user's order; index 0 is the outermost ring. */
-internal fun limitArcs(providers: List<ProviderInstance>, order: List<String>, now: Long): List<LimitArc> =
-    orderLimitProviders(providers, order).mapNotNull { providerLimitArc(it, now) }
+internal fun limitArcs(providers: List<ProviderInstance>, order: List<String>, now: Long): List<LimitArc> {
+    val customSlots = decodeLimitRingSlots(order)
+    if (customSlots == null) {
+        return orderLimitProviders(providers, order).mapNotNull { providerLimitArc(it, now) }
+    }
+    if (customSlots.isEmpty()) return emptyList()
+    val enabledById = providers.filter { it.enabled }.associateBy { it.instanceId }
+    val resolved = customSlots.mapNotNull { slot ->
+        enabledById[slot.instanceId]?.let { provider -> providerWindowLimitArc(provider, slot.windowId, now) }
+    }
+    if (resolved.isEmpty() && customSlots.none { it.instanceId in enabledById }) {
+        return orderLimitProviders(providers, order).mapNotNull { providerLimitArc(it, now) }
+    }
+    return resolved
+}
+
+/**
+ * Effective slot bindings currently displayed by the concentric header indicator, outermost first.
+ * In automatic mode, mirrors the active auto rings as provider-auto slots.
+ */
+internal fun effectiveLimitRingSlots(providers: List<ProviderInstance>, order: List<String>, now: Long): List<LimitRingSlot> {
+    val customSlots = decodeLimitRingSlots(order)
+    if (customSlots != null) {
+        if (customSlots.isEmpty()) return emptyList()
+        val enabledById = providers.filter { it.enabled }.associateBy { it.instanceId }
+        val matching = customSlots.filter { slot ->
+            val provider = enabledById[slot.instanceId] ?: return@filter false
+            providerWindowLimitArc(provider, slot.windowId, now) != null
+        }
+        if (matching.isNotEmpty() || customSlots.any { it.instanceId in enabledById }) {
+            return matching
+        }
+    }
+    return orderLimitProviders(providers, order)
+        .mapNotNull { providerLimitArc(it, now) }
+        .take(MaxLimitRings)
+        .map { LimitRingSlot(instanceId = it.instanceId, windowId = null) }
+}
+
+/**
+ * All quota candidates the user can assign to a ring (auto-tightest when a provider has 2+ windows,
+ * plus every finite reported window of each enabled provider).
+ */
+internal fun availableLimitRingOptions(providers: List<ProviderInstance>, order: List<String>, now: Long): List<LimitRingOption> = buildList {
+    for (provider in orderLimitProviders(providers, order)) {
+        val windows = provider.usageLimits?.windows.orEmpty().filter { it.usedPercent.isFinite() }
+        if (windows.isEmpty()) continue
+        val name = providerDisplayName(provider)
+        if (windows.size >= 2) {
+            providerLimitArc(provider, now)?.let { autoArc ->
+                add(
+                    LimitRingOption(
+                        slot = LimitRingSlot(provider.instanceId, windowId = null),
+                        providerName = name,
+                        driver = provider.driver,
+                        windowLabel = null,
+                        arc = autoArc,
+                    ),
+                )
+            }
+        }
+        for (window in windows) {
+            val arc = providerWindowLimitArc(provider, window.id, now) ?: continue
+            add(
+                LimitRingOption(
+                    slot = LimitRingSlot(provider.instanceId, windowId = window.id),
+                    providerName = name,
+                    driver = provider.driver,
+                    windowLabel = window.label.trim().ifEmpty { window.id },
+                    arc = arc,
+                ),
+            )
+        }
+    }
+}
 
 /**
  * The order to save after dragging `visibleIds[from]` to index [to]. Saved ids that are not on screen (providers of
- * another machine) are kept after the visible ones. An index out of range moves nothing.
+ * another machine) are kept after the visible ones, and any custom ring slot entries are preserved.
  */
 internal fun moveLimitOrder(saved: List<String>, visibleIds: List<String>, from: Int, to: Int): List<String> {
     val moved = visibleIds.toMutableList()
     if (from in moved.indices && to in moved.indices) moved.add(to, moved.removeAt(from))
-    return (moved + saved).distinct()
+    val baseSaved = saved.filterNot(::isCustomLimitRingEntry)
+    val customEntries = saved.filter(::isCustomLimitRingEntry)
+    return (moved + baseSaved).distinct() + customEntries
 }
 
 internal fun encodeLimitOrder(ids: List<String>): String = Json.encodeToString(ids)

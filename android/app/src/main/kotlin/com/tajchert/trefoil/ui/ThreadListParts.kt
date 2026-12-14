@@ -84,6 +84,9 @@ internal fun ThreadListHeader(
     onStartSelection: (() -> Unit)? = null,
 ) {
     val c = Tf.colors
+    var ringPickerOpen by remember { mutableStateOf(false) }
+    val onLimitOrderChange = shell?.onLimitOrderChange
+    val canConfigureRings = onLimitOrderChange != null && state.providers.any { it.enabled && it.usageLimits?.windows?.any { w -> w.usedPercent.isFinite() } == true }
     BoxWithConstraints {
         val minHeight = if (compactHeight) 48.dp else 64.dp
         val listWidth = maxWidth
@@ -108,7 +111,13 @@ internal fun ThreadListHeader(
                     Box(Modifier.weight(1f)) { MachinePill(state, onClick = { shell?.onMachines?.invoke() }, showRoute = listWidth >= RouteIconMinWidth) }
                     shell?.onUsage?.let { openUsage ->
                         val arcs = rememberLimitArcs(state.providers, shell.limitOrder)
-                        TfTooltip(limitArcsTooltip(arcs)) { LimitChip(arcs, openUsage) }
+                        TfTooltip(limitArcsTooltip(arcs)) {
+                            LimitChip(
+                                arcs = arcs,
+                                onClick = openUsage,
+                                onLongClick = if (canConfigureRings) ({ ringPickerOpen = true }) else null,
+                            )
+                        }
                     }
                     TfIconButton(TfIcons.Search, tr("Search", "搜索"), onSearch, iconSize = 22.dp, tint = c.text, tooltip = tooltipWithShortcut(tr("Search threads", "搜索对话"), ShortcutId.SearchThreads))
                     if (onStartSelection != null) TfIconButton(TfIcons.Checklist, selectLabel, onStartSelection, iconSize = 20.dp, tint = c.text, tooltip = selectLabel)
@@ -138,7 +147,13 @@ internal fun ThreadListHeader(
                     shell?.onInbox?.let { openInbox -> InboxHeaderButton(shell.inboxNeedsYou, openInbox, size = if (compactBar) 38.dp else 44.dp) }
                     shell?.onUsage?.let { openUsage ->
                         val arcs = rememberLimitArcs(state.providers, shell.limitOrder)
-                        TfTooltip(limitArcsTooltip(arcs)) { LimitChip(arcs, openUsage) }
+                        TfTooltip(limitArcsTooltip(arcs)) {
+                            LimitChip(
+                                arcs = arcs,
+                                onClick = openUsage,
+                                onLongClick = if (canConfigureRings) ({ ringPickerOpen = true }) else null,
+                            )
+                        }
                     }
                     TfIconButton(
                         TfIcons.Search,
@@ -164,6 +179,15 @@ internal fun ThreadListHeader(
                 }
             }
         }
+    }
+    if (ringPickerOpen && onLimitOrderChange != null) {
+        LimitRingsPickerDialog(
+            providers = state.providers,
+            limitOrder = shell.limitOrder,
+            onLimitOrderChange = onLimitOrderChange,
+            onDismiss = { ringPickerOpen = false },
+            onOpenUsage = shell.onUsage,
+        )
     }
 }
 

@@ -479,11 +479,18 @@ internal fun Conversation(
     val relevantSubagentThreads = if (state.subagents.isEmpty()) {
         emptyList()
     } else {
-        val childIds = remember(state.subagents) { state.subagents.mapNotNullTo(HashSet()) { it.childThreadId } }
+        val childIds = remember(state.subagents) {
+            buildSet {
+                state.subagents.forEach { sub ->
+                    sub.childThreadId?.let(::add)
+                    sub.workflow?.agents?.forEach { it.childThreadId?.let(::add) }
+                }
+            }
+        }
         if (childIds.isEmpty()) emptyList() else state.threads.filter { it.id in childIds }
     }
-    val effectiveAgents = remember(state.subagents, relevantSubagentThreads) {
-        effectiveSubagents(state.subagents, relevantSubagentThreads)
+    val effectiveAgents = remember(state.subagents, relevantSubagentThreads, state.childApprovals) {
+        effectiveSubagents(state.subagents, relevantSubagentThreads, state.childApprovals)
     }
     val entries = remember(state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents) {
         foldConversationWithMemo(foldMemo, state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents)

@@ -448,7 +448,9 @@ fun TrefoilApp(
                 else snackbar.showSnackbar(openThreadErrorMsg)
             }
         }
-        val effectiveAgents = remember(state.subagents, state.threads) { effectiveSubagents(state.subagents, state.threads) }
+        val effectiveAgents = remember(state.subagents, state.threads, state.childApprovals) {
+            effectiveSubagents(state.subagents, state.threads, state.childApprovals)
+        }
         val roster = remember(state.runs, effectiveAgents) { if (effectiveAgents.isEmpty()) null else subagentRoster(state.runs, effectiveAgents) }
         val pill = remember(roster) { roster?.let { subagentPill(it) } }
         // A subagent child or side chat goes back to its parent when that parent is loaded, otherwise to the list.
@@ -480,6 +482,8 @@ fun TrefoilApp(
         val latestOnAgentNotificationsChange by rememberUpdatedState(onAgentNotificationsChange)
         val latestOnAgentNotificationsOnlyWhenNeededChange by rememberUpdatedState(onAgentNotificationsOnlyWhenNeededChange)
         val latestDockBrowserBesideThread by rememberUpdatedState(dockBrowserBesideThread)
+        val latestOnLimitOrderChange by rememberUpdatedState(onLimitOrderChange)
+        val hasLimitOrderChange = onLimitOrderChange != null
         val inboxNeedsYou = inboxUi.aggregation.totalNeedsYou
         val isDesktop = settingsActions.isDesktop
         val effectiveSettingsActions = remember(settingsActions, agentNotificationsOnlyWhenNeeded) {
@@ -498,6 +502,7 @@ fun TrefoilApp(
             agentNotifications,
             agentNotificationsOnlyWhenNeeded,
             limitOrder,
+            hasLimitOrderChange,
             isDesktop,
         ) {
             ShellActions(
@@ -520,6 +525,7 @@ fun TrefoilApp(
                 onAgentNotificationsOnlyWhenNeededChange = if (isDesktop) null else ({ latestOnAgentNotificationsOnlyWhenNeededChange(it) }),
                 onDockBrowserBesideThread = if (portsAvailable) ({ latestDockBrowserBesideThread() }) else null,
                 limitOrder = limitOrder,
+                onLimitOrderChange = if (hasLimitOrderChange) ({ latestOnLimitOrderChange?.invoke(it) }) else null,
                 isDesktop = isDesktop,
             )
         }
@@ -1149,7 +1155,7 @@ fun TrefoilApp(
                                         SidePanelTab.Preview -> devServersSurface(Modifier.fillMaxSize())
                                         SidePanelTab.Screens -> screensSurface(Modifier.fillMaxSize())
                                         // Opening a child keeps the roster beside it; the tab follows the new thread's roster.
-                                        SidePanelTab.Agents -> roster?.let { SidePanelAgents(it, state.providers, state.models, steadyWrite, openSideThread, onStopSubagent, Modifier.fillMaxSize(), threads = state.threads, threadId = state.selectedThreadId) }
+                                        SidePanelTab.Agents -> roster?.let { SidePanelAgents(it, state.providers, state.models, steadyWrite, openSideThread, onStopSubagent, Modifier.fillMaxSize(), threads = state.threads, threadId = state.selectedThreadId, childApprovals = state.childApprovals) }
                                         // The read-only inspector of a subagent or side chat; its header actions are offered to the tab bar while it shows.
                                         SidePanelTab.Thread -> inspectorThreadId?.let { id ->
                                             val addToChat = addToChatReference(state, id)
@@ -1231,7 +1237,7 @@ fun TrefoilApp(
                 // The pull request panel where no panel can dock: an adaptive sheet over the conversation.
                 if (presentation.prSheet && panelTab == SidePanelTab.PullRequest && hasPullRequests && connected) PullRequestSheet(state, pullRequests, closePanel)
                 if ((showAgents || presentation.agentsSheet) && roster != null) ThreadAgentsSheet(roster, state.providers, state.models, steadyWrite,
-                    { showAgents = false; if (presentation.agentsSheet) closePanel() }, { id -> showAgents = false; if (presentation.agentsSheet) closePanel(); openSideThread(id) }, onStopSubagent, threads = state.threads, threadId = state.selectedThreadId)
+                    { showAgents = false; if (presentation.agentsSheet) closePanel() }, { id -> showAgents = false; if (presentation.agentsSheet) closePanel(); openSideThread(id) }, onStopSubagent, threads = state.threads, threadId = state.selectedThreadId, childApprovals = state.childApprovals)
                 if (showIssueLinks && issueLinks.isNotEmpty()) ThreadIssueLinksSheet(issueLinks, onOpen = { showIssueLinks = false; openIssueDetail(it, canDock) }, onDismiss = { showIssueLinks = false },
                     onUnlink = if (state.connection == ConnectionStatus.Connected && state.canWriteThreads && state.issuesSupported) ({ link -> issues.onUnlinkIssue(link.key) }) else null,
                     unlinkEnabled = issues.linkPending == null)
@@ -1408,11 +1414,18 @@ private fun isChildSideThreadOfSelected(state: ClientState, id: String): Boolean
 @Composable
 internal fun AgentsChip(pill: SubagentPill, onClick: () -> Unit) {
     val c = Tf.colors
-    Surface(onClick = onClick, shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp), color = c.s2, contentColor = c.text,
-        modifier = Modifier.padding(end = 2.dp).focusRing(androidx.compose.foundation.shape.RoundedCornerShape(16.dp)).handPointer().semantics { contentDescription = pill.accessibilityLabel; role = Role.Button }) {
+    val needsAttention = pill.attentionCount > 0
+    Surface(
+        onClick = onClick,
+        shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
+        color = if (needsAttention) c.amberSoft else c.s2,
+        contentColor = if (needsAttention) c.amber else c.text,
+        border = if (needsAttention) androidx.compose.foundation.BorderStroke(1.dp, c.amber.copy(alpha = 0.55f)) else null,
+        modifier = Modifier.padding(end = 2.dp).focusRing(androidx.compose.foundation.shape.RoundedCornerShape(16.dp)).handPointer().semantics { contentDescription = pill.accessibilityLabel; role = Role.Button },
+    ) {
         Row(Modifier.height(32.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Icon(TfIcons.Agents, null, Modifier.size(16.dp))
-            Text(localizedSubagentPillLabel(pill.label), style = TrefoilType.meta.copy(color = c.text), maxLines = 1)
+            Icon(if (needsAttention && pill.hasSecretRequest) TfIcons.Lock else TfIcons.Agents, null, Modifier.size(16.dp), tint = if (needsAttention) c.amber else c.text)
+            Text(localizedSubagentPillLabel(pill.label), style = TrefoilType.meta.copy(color = if (needsAttention) c.amber else c.text), maxLines = 1)
         }
     }
 }

@@ -756,14 +756,19 @@ private fun WatchBottomLiveProgressPills(
         if (subagentRoster != null && subagentBadge != null) {
             val liveCount = subagentRoster.liveCount
             val totalCount = subagentRoster.subagents.size
+            val attentionCount = subagentBadge.attentionCount
+            val needsAttention = attentionCount > 0
             val isLive = liveCount > 0
             val anyFailed = subagentRoster.subagents.any { it.status == "failed" }
             val tint = when {
+                needsAttention -> c.amber
                 isLive -> c.blue
                 anyFailed -> c.red
                 else -> c.accent
             }
             val labelText = when {
+                needsAttention && crowded -> if (subagentBadge.hasSecretRequest) tr("Key", "密钥") else "$attentionCount!"
+                needsAttention -> localizedSubagentPillLabel(subagentBadge.label)
                 isLive && crowded -> if (totalCount == 1) "$liveCount" else "$liveCount/$totalCount"
                 isLive -> subagentBadge.label
                 crowded -> totalCount.toString()
@@ -772,9 +777,13 @@ private fun WatchBottomLiveProgressPills(
             Surface(
                 modifier = Modifier.clip(CircleShape).clickable(onClick = onOpenSubagents),
                 shape = CircleShape,
-                color = if (isLive) c.blue.copy(alpha = 0.14f) else c.s2,
+                color = when {
+                    needsAttention -> c.amberSoft
+                    isLive -> c.blue.copy(alpha = 0.14f)
+                    else -> c.s2
+                },
                 contentColor = tint,
-                border = BorderStroke(1.dp, tint.copy(alpha = if (isLive) 0.65f else 0.45f)),
+                border = BorderStroke(1.dp, tint.copy(alpha = if (needsAttention || isLive) 0.65f else 0.45f)),
                 shadowElevation = 1.dp,
             ) {
                 Row(
@@ -782,7 +791,14 @@ private fun WatchBottomLiveProgressPills(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    if (isLive) {
+                    if (needsAttention) {
+                        Icon(
+                            imageVector = if (subagentBadge.hasSecretRequest) TfIcons.Lock else TfIcons.Agents,
+                            contentDescription = tr("Subagent needs attention", "子代理待处理"),
+                            modifier = Modifier.size(11.dp),
+                            tint = tint,
+                        )
+                    } else if (isLive) {
                         WorkingSpinner(size = 9.dp, animated = !animationsOff)
                     } else {
                         Icon(
@@ -835,16 +851,20 @@ private fun WatchSubagentsOverlay(
         }
     }
     val anyFailed = roster.subagents.any { it.status == "failed" }
-    val subtitle = if (hasLive) {
-        tr("${roster.liveCount}/${roster.subagents.size} running", "${roster.liveCount}/${roster.subagents.size} 运行中")
-    } else {
-        subagentPill(roster)?.let { localizedSubagentPillLabel(it.label) }
+    val attentionCount = roster.subagents.count { subagentPendingRequest(it) != null }
+    val hasSecret = roster.subagents.any { subagentPendingRequest(it)?.isSecret == true }
+    val subtitle = when {
+        attentionCount > 0 && hasSecret -> tr("$attentionCount requesting secret", "$attentionCount 个请求隐私密钥")
+        attentionCount > 0 -> tr("$attentionCount need attention", "$attentionCount 个待处理")
+        hasLive -> tr("${roster.liveCount}/${roster.subagents.size} running", "${roster.liveCount}/${roster.subagents.size} 运行中")
+        else -> subagentPill(roster)?.let { localizedSubagentPillLabel(it.label) }
             ?: tr("${roster.subagents.size} agents", "共 ${roster.subagents.size} 个")
     }
     WatchPageScaffold(
         title = tr("Subagents", "子代理"),
         subtitle = subtitle,
         statusDotColor = when {
+            attentionCount > 0 -> c.amber
             hasLive -> c.blue
             anyFailed -> c.red
             else -> c.accent
@@ -854,20 +874,24 @@ private fun WatchSubagentsOverlay(
         itemSpacing = 6.dp,
     ) {
         items(roster.subagents, key = { it.id }, contentType = { "subagent-card" }) { subagent ->
-            val tone = subagentTone(subagent.status)
+            val pending = remember(subagent) { subagentPendingRequest(subagent) }
+            val tone = subagentTone(subagent)
             val accent = when (tone) {
                 SubagentTone.Working -> c.blue
+                SubagentTone.NeedsAttention -> c.amber
                 SubagentTone.Completed -> c.accent
                 SubagentTone.Failed -> c.red
                 SubagentTone.Stopped -> c.muted
             }
             val title = remember(subagent.id, subagent.title, subagent.prompt) { subagentRowTitle(subagent) }
-            val statusLabel = subagentStatusLabel(subagent.status)
+            val statusLabel = pending?.let { subagentPendingRequestLabel(it.kind) } ?: subagentStatusLabel(subagent.status)
             val workflowText = remember(subagent.workflow) { localizedSubagentWorkflowSummary(subagent) }
             val modelLine = remember(subagent.providerInstanceId, subagent.selectionInstanceId, subagent.model, subagent.selectionModel, subagent.selectionOptions, providers, models) {
                 subagentModelLine(subagent, providers, models)
             }
-            val detail = remember(subagent.status, subagent.progress, subagent.result) { subagentDetail(subagent) }
+            val detail = remember(subagent.status, subagent.progress, subagent.result, pending) {
+                pending?.summary ?: subagentDetail(subagent) ?: pending?.let { subagentPendingRequestHint(it.kind) }
+            }
             val openThreadId = remember(subagent.childThreadId) { subagentOpenThreadId(subagent) }
             val canOpen = openThreadId != null && onOpenSubagentThread != null
             val isStopping = subagent.id in stoppingIds && subagent.isActive
@@ -877,11 +901,12 @@ private fun WatchSubagentsOverlay(
 
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = c.s1,
+                color = if (pending != null) c.amberSoft.copy(alpha = 0.45f) else c.s1,
                 border = BorderStroke(
                     1.dp,
                     when (tone) {
                         SubagentTone.Working -> c.blue.copy(alpha = 0.65f)
+                        SubagentTone.NeedsAttention -> c.amber.copy(alpha = 0.85f)
                         SubagentTone.Completed -> c.accent.copy(alpha = 0.42f)
                         SubagentTone.Failed -> c.red.copy(alpha = 0.55f)
                         SubagentTone.Stopped -> c.line
@@ -914,6 +939,12 @@ private fun WatchSubagentsOverlay(
                         ) {
                             when (tone) {
                                 SubagentTone.Working -> WorkingSpinner(size = 11.dp, animated = !animationsOff)
+                                SubagentTone.NeedsAttention -> Icon(
+                                    if (pending?.isSecret == true) TfIcons.Lock else TfIcons.Agents,
+                                    null,
+                                    Modifier.size(12.dp),
+                                    tint = c.amber,
+                                )
                                 SubagentTone.Completed -> Icon(TfIcons.Check, null, Modifier.size(12.dp), tint = c.accent)
                                 SubagentTone.Failed -> Icon(TfIcons.Close, null, Modifier.size(12.dp), tint = c.red)
                                 SubagentTone.Stopped -> Box(Modifier.size(7.dp).background(c.muted.copy(alpha = 0.6f), CircleShape))
@@ -1003,7 +1034,7 @@ private fun WatchSubagentMetaLine(
     tone: SubagentTone,
     accent: Color,
 ) {
-    val isLive = tone == SubagentTone.Working && subagent.isActive
+    val isLive = (tone == SubagentTone.Working || tone == SubagentTone.NeedsAttention) && subagent.isActive
     val hasStarted = remember(subagent.startedAt) { validThreadInstant(subagent.startedAt) != null }
     var nowMs by remember(subagent.id, isLive) { mutableLongStateOf(System.currentTimeMillis()) }
     if (isLive && hasStarted) {
@@ -1025,7 +1056,7 @@ private fun WatchSubagentMetaLine(
             text = metaLine,
             style = TrefoilType.meta.copy(
                 fontSize = 10.sp,
-                fontWeight = if (tone == SubagentTone.Working) FontWeight.SemiBold else FontWeight.Normal,
+                fontWeight = if (tone == SubagentTone.Working || tone == SubagentTone.NeedsAttention) FontWeight.SemiBold else FontWeight.Normal,
                 fontFeatureSettings = "tnum",
             ),
             color = accent,
@@ -1120,6 +1151,7 @@ private fun WatchWorkflowMembersTree(
             val nextSiblingsActive = index < lastActiveIndex
             val memberAccent = when (tone) {
                 SubagentTone.Working -> c.blue
+                SubagentTone.NeedsAttention -> c.amber
                 SubagentTone.Completed -> c.accent
                 SubagentTone.Failed -> c.red
                 SubagentTone.Stopped -> c.muted
@@ -1191,6 +1223,7 @@ private fun WatchWorkflowMembersTree(
                     Box(Modifier.size(10.dp), contentAlignment = Alignment.Center) {
                         when (tone) {
                             SubagentTone.Working -> WorkingSpinner(size = 8.dp, animated = !animationsOff)
+                            SubagentTone.NeedsAttention -> Icon(TfIcons.Lock, null, Modifier.size(9.dp), tint = c.amber)
                             SubagentTone.Completed -> Icon(TfIcons.Check, null, Modifier.size(9.dp), tint = c.accent)
                             SubagentTone.Failed -> Icon(TfIcons.Close, null, Modifier.size(9.dp), tint = c.red)
                             SubagentTone.Stopped -> Box(Modifier.size(5.dp).background(c.muted.copy(alpha = 0.6f), CircleShape))
@@ -1869,8 +1902,8 @@ internal fun WatchConversationScreen(
         val activeRunStart = state.runs.firstOrNull { it.id == state.activeRunId }?.startedAt?.let(::validThreadInstant)
         activeRunStart ?: thread?.let { threadWorkStartedAt(it)?.let(::validThreadInstant) }
     }
-    val subagentRoster = remember(state.subagents, state.threads, state.runs) {
-        val eff = effectiveSubagents(state.subagents, state.threads)
+    val subagentRoster = remember(state.subagents, state.threads, state.runs, state.childApprovals) {
+        val eff = effectiveSubagents(state.subagents, state.threads, state.childApprovals)
         subagentRoster(state.runs, eff)
     }
     val isArchived = thread != null && (thread.archived || thread.archivedAt != null)

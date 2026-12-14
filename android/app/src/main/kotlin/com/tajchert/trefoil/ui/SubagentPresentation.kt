@@ -5,6 +5,7 @@
  */
 package com.tajchert.trefoil.ui
 
+import com.tajchert.trefoil.core.model.ChildPendingApproval
 import com.tajchert.trefoil.core.model.ConversationRun
 import com.tajchert.trefoil.core.model.ModelOption
 import com.tajchert.trefoil.core.model.ProviderInstance
@@ -14,6 +15,17 @@ import com.tajchert.trefoil.core.model.isSubagentActiveStatus
 import com.tajchert.trefoil.core.model.isSubagentTerminalStatus
 import java.util.Locale
 
+/** Category of a user-facing request currently blocking a subagent child thread. */
+internal enum class SubagentPendingRequestKind { Secret, Link, Approval, Input }
+
+/** Pending request details surfaced on subagent rows and lists so users know which subagent is asking. */
+internal data class SubagentPendingRequest(
+    val kind: SubagentPendingRequestKind,
+    val summary: String? = null,
+) {
+    val isSecret: Boolean get() = kind == SubagentPendingRequestKind.Secret
+}
+
 /** T3 `deriveThreadTurnSubagents` result: "this turn's agents". */
 internal data class SubagentRoster(
     val runId: String?,
@@ -22,12 +34,18 @@ internal data class SubagentRoster(
     val subagents: List<Subagent>,
     val liveCount: Int,
     val settledCount: Int,
+    val attentionCount: Int = 0,
 )
 
 /** T3 `resolveSubagentPillSegment`: `"2/5"` while live, else `"5 done"`. */
-internal data class SubagentPill(val label: String, val accessibilityLabel: String)
+internal data class SubagentPill(
+    val label: String,
+    val accessibilityLabel: String,
+    val attentionCount: Int = 0,
+    val hasSecretRequest: Boolean = false,
+)
 
-internal enum class SubagentTone { Working, Completed, Failed, Stopped }
+internal enum class SubagentTone { Working, NeedsAttention, Completed, Failed, Stopped }
 
 private val ACTIVE_RUN_STATUSES = setOf("preparing", "starting", "running", "waiting")
 private val CHILD_TERMINAL_STATUSES = setOf("completed", "failed", "cancelled", "interrupted", "error")
@@ -49,29 +67,138 @@ private fun settledStatusFromChildThread(child: ThreadSummary): String? {
     }
 }
 
+internal fun classifySubagentPendingRequest(
+    pendingRequestKind: String?,
+    pendingRequestId: String? = null,
+    pendingRequestUserOnly: Boolean = false,
+    backgroundWorkNeedsUserAction: Boolean = false,
+    summary: String? = null,
+): SubagentPendingRequest? {
+    val normalizedKind = pendingRequestKind?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() && it != "auth_refresh" }
+    val normalizedId = pendingRequestId?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    val kind = when {
+        normalizedKind == "secret_request" -> SubagentPendingRequestKind.Secret
+        normalizedKind == "link_request" -> SubagentPendingRequestKind.Link
+        normalizedKind == "user_input" -> when {
+            pendingRequestUserOnly -> if ("link" in normalizedId) SubagentPendingRequestKind.Link else SubagentPendingRequestKind.Secret
+            else -> SubagentPendingRequestKind.Input
+        }
+        normalizedKind != null -> SubagentPendingRequestKind.Approval
+        backgroundWorkNeedsUserAction -> SubagentPendingRequestKind.Input
+        else -> return null
+    }
+    return SubagentPendingRequest(kind = kind, summary = summary?.trim()?.takeIf { it.isNotEmpty() })
+}
+
+internal fun threadPendingRequest(
+    thread: ThreadSummary?,
+    childApproval: ChildPendingApproval? = null,
+    allowWhenSettled: Boolean = false,
+): SubagentPendingRequest? {
+    val approvalSummary = childApproval?.request?.let { req ->
+        req.title.trim().takeIf { it.isNotEmpty() }
+            ?: req.detail?.trim()?.takeIf { it.isNotEmpty() }
+    }
+    if (thread == null) {
+        val kind = childApproval?.request?.kind ?: return null
+        return classifySubagentPendingRequest(kind, childApproval.request.id, summary = approvalSummary)
+    }
+    val rawStatus = (thread.activityRunStatus ?: thread.status).lowercase(Locale.ROOT)
+    val settled = rawStatus in CHILD_TERMINAL_STATUSES
+    val userOnly = thread.pendingRequestUserOnly
+    if (settled && !allowWhenSettled && !userOnly && childApproval == null) return null
+    val rawKind = thread.pendingRequestKind?.takeIf { it != "auth_refresh" } ?: childApproval?.request?.kind
+    val rawId = thread.pendingRequestId ?: childApproval?.request?.id
+    return classifySubagentPendingRequest(
+        pendingRequestKind = rawKind,
+        pendingRequestId = rawId,
+        pendingRequestUserOnly = userOnly,
+        backgroundWorkNeedsUserAction = thread.backgroundWorkNeedsUserAction,
+        summary = approvalSummary,
+    )
+}
+
+internal fun subagentPendingRequest(subagent: Subagent): SubagentPendingRequest? {
+    if (subagent.isTerminal && !subagent.pendingRequestUserOnly) return null
+    return classifySubagentPendingRequest(
+        pendingRequestKind = subagent.pendingRequestKind,
+        pendingRequestId = subagent.pendingRequestId,
+        pendingRequestUserOnly = subagent.pendingRequestUserOnly,
+        summary = subagent.pendingRequestSummary,
+    )
+}
+
+internal fun subagentPendingRequestLabel(kind: SubagentPendingRequestKind): String = when (kind) {
+    SubagentPendingRequestKind.Secret -> l10n("Needs secret", "请求隐私密钥")
+    SubagentPendingRequestKind.Link -> l10n("Link device", "请求配对设备")
+    SubagentPendingRequestKind.Approval -> l10n("Needs approval", "待审批")
+    SubagentPendingRequestKind.Input -> l10n("Needs input", "待回答")
+}
+
+internal fun subagentPendingRequestHint(kind: SubagentPendingRequestKind): String = when (kind) {
+    SubagentPendingRequestKind.Secret -> l10n("Waiting for secret · tap to respond", "等待输入隐私密钥 · 点击处理")
+    SubagentPendingRequestKind.Link -> l10n("Waiting to link device · tap to respond", "等待配对设备 · 点击处理")
+    SubagentPendingRequestKind.Approval -> l10n("Waiting for approval · tap to review", "等待审批 · 点击处理")
+    SubagentPendingRequestKind.Input -> l10n("Waiting for your reply · tap to answer", "等待你的回复 · 点击回答")
+}
+
 /**
- * Reconciles parent-projected [subagents] with live child [threads]:
+ * Reconciles parent-projected [subagents] with live child [threads] and optional [childApprovals]:
  * - Upgrades non-active subagents to `"running"` only when their child thread is actively running.
  * - Settles stale active subagents when their child thread is explicitly settled/idle with no active run.
+ * - Mirrors child thread pending user requests (secrets, device links, approvals, questions) onto the subagent.
  * - Preserves server-reported status verbatim when no local child thread exists (e.g. Antigravity native subagents).
  */
-internal fun effectiveSubagents(subagents: List<Subagent>, threads: List<ThreadSummary>): List<Subagent> {
-    if (subagents.isEmpty() || threads.isEmpty()) return subagents
-    val threadById = threads.associateBy { it.id }
+internal fun effectiveSubagents(
+    subagents: List<Subagent>,
+    threads: List<ThreadSummary>,
+    childApprovals: List<ChildPendingApproval> = emptyList(),
+): List<Subagent> {
+    if (subagents.isEmpty() || (threads.isEmpty() && childApprovals.isEmpty())) return subagents
+    val threadById = if (threads.isEmpty()) emptyMap() else threads.associateBy { it.id }
+    val approvalByThreadId = if (childApprovals.isEmpty()) emptyMap() else childApprovals.associateBy { it.threadId }
     var changed = false
     val reconciled = subagents.map { subagent ->
-        val child = subagent.childThreadId?.let(threadById::get) ?: return@map subagent
-        val childRunning = childThreadIsActivelyRunning(child)
+        val childId = subagent.childThreadId
+        val child = childId?.let(threadById::get)
+        val approval = childId?.let(approvalByThreadId::get)
+        if (child == null && approval == null) return@map subagent
+        val childRunning = child != null && childThreadIsActivelyRunning(child)
         val effectiveStatus = when {
+            child == null -> subagent.status
             childRunning && !subagent.isActive -> "running"
             !childRunning && subagent.isActive && child.activeRunId == null && !child.completionHeldBackgroundWork ->
                 settledStatusFromChildThread(child) ?: subagent.status
             else -> subagent.status
         }
-        if (effectiveStatus == subagent.status) subagent
-        else {
+        val allowRequest = !isSubagentTerminalStatus(effectiveStatus) || child?.pendingRequestUserOnly == true || approval != null
+        val pendingKind = if (!allowRequest) null else {
+            child?.pendingRequestKind?.takeIf { it != "auth_refresh" }
+                ?: approval?.request?.kind
+                ?: if (child?.backgroundWorkNeedsUserAction == true) "user_input" else null
+        }
+        val pendingId = if (pendingKind == null) null else child?.pendingRequestId ?: approval?.request?.id
+        val pendingUserOnly = pendingKind != null && (child?.pendingRequestUserOnly == true)
+        val pendingSummary = if (pendingKind == null) null else approval?.request?.let { req ->
+            req.title.trim().takeIf { it.isNotEmpty() }
+                ?: req.detail?.trim()?.takeIf { it.isNotEmpty() }
+        }
+        if (effectiveStatus == subagent.status &&
+            pendingId == subagent.pendingRequestId &&
+            pendingKind == subagent.pendingRequestKind &&
+            pendingUserOnly == subagent.pendingRequestUserOnly &&
+            pendingSummary == subagent.pendingRequestSummary
+        ) {
+            subagent
+        } else {
             changed = true
-            subagent.copy(status = effectiveStatus)
+            subagent.copy(
+                status = effectiveStatus,
+                pendingRequestId = pendingId,
+                pendingRequestKind = pendingKind,
+                pendingRequestUserOnly = pendingUserOnly,
+                pendingRequestSummary = pendingSummary,
+            )
         }
     }
     return if (changed) reconciled else subagents
@@ -96,20 +223,39 @@ internal fun subagentRoster(runs: List<ConversationRun>, subagents: List<Subagen
     }
     val latestStartedRunHasAgents = latestStartedRun != null && eligible.any { it.runId == latestStartedRun.id }
     val runId = activeRun?.id ?: if (latestStartedRunHasAgents) latestStartedRun?.id else latestUpdated.runId
-    val roster = eligible.filter { it.runId == runId || it.isActive || it.workflow != null }
-        .sortedWith(compareBy<Subagent> { !it.isActive }.thenBy { subagentOrderKey(it) }.thenBy { it.id })
+    val roster = eligible.filter { it.runId == runId || it.isActive || it.workflow != null || subagentPendingRequest(it) != null }
+        .sortedWith(
+            compareBy<Subagent> { subagentPendingRequest(it) == null }
+                .thenBy { !it.isActive }
+                .thenBy { subagentOrderKey(it) }
+                .thenBy { it.id },
+        )
     if (roster.isEmpty()) return null
     val live = roster.count { it.isActive }
     val settled = roster.count { !it.isActive && it.isTerminal }
-    return SubagentRoster(runId, activeRun != null, runId == null || latestStartedRun == null || runId == latestStartedRun.id, roster, live, settled)
+    val attention = roster.count { subagentPendingRequest(it) != null }
+    return SubagentRoster(runId, activeRun != null, runId == null || latestStartedRun == null || runId == latestStartedRun.id, roster, live, settled, attention)
 }
 
 /** Port of `resolveSubagentPillSegment`; null when the entry point should be hidden. */
 internal fun subagentPill(roster: SubagentRoster?): SubagentPill? {
     if (roster == null) return null
-    // Finished agents stay reachable until a later turn replaces them; workflows always stay reachable.
-    if (!roster.turnActive && !roster.latestTurn && roster.liveCount == 0 && roster.subagents.none { it.workflow != null }) return null
+    val attention = roster.attentionCount.coerceAtLeast(roster.subagents.count { subagentPendingRequest(it) != null })
+    // Finished agents stay reachable until a later turn replaces them; workflows and pending requests always stay reachable.
+    if (!roster.turnActive && !roster.latestTurn && roster.liveCount == 0 && attention == 0 && roster.subagents.none { it.workflow != null }) return null
     val total = roster.subagents.size
+    if (attention > 0) {
+        val secretCount = roster.subagents.count { subagentPendingRequest(it)?.isSecret == true }
+        val hasSecret = secretCount > 0
+        val attentionTag = if (hasSecret && secretCount == attention) "$attention secret" else "$attention needs you"
+        val label = if (roster.liveCount > 0) "$attentionTag \u00B7 ${roster.liveCount}/$total" else attentionTag
+        val accessibility = if (hasSecret) {
+            "$attention ${if (attention == 1) "agent" else "agents"} requesting a secret"
+        } else {
+            "$attention ${if (attention == 1) "agent" else "agents"} need attention"
+        }
+        return SubagentPill(label, accessibility, attentionCount = attention, hasSecretRequest = hasSecret)
+    }
     if (roster.liveCount > 0) return SubagentPill("${roster.liveCount}/$total", "${roster.liveCount} of $total agents working")
     val idleCount = roster.subagents.count { it.status == "idle" }
     if (idleCount > 0 && roster.settledCount > 0) {
@@ -124,23 +270,21 @@ internal fun subagentPill(roster: SubagentRoster?): SubagentPill? {
     return SubagentPill("${roster.settledCount} done", "${roster.settledCount} ${if (roster.settledCount == 1) "agent" else "agents"} done")
 }
 
-/** Localizes the compact pill label (`"4 done"` -> `"4 已完成"`, `"4 idle"` -> `"4 空闲"`, `"2 idle · 1 done"` -> `"2 空闲 · 1 已完成"`). */
+/** Localizes the compact pill label (`"4 done"` -> `"4 已完成"`, `"1 secret · 2/4"` -> `"1 密钥请求 · 2/4"`). */
 internal fun localizedSubagentPillLabel(label: String): String {
+    fun localizePart(part: String): String = when {
+        part.endsWith(" secret") -> "${part.removeSuffix(" secret")} 密钥请求"
+        part.endsWith(" needs you") -> "${part.removeSuffix(" needs you")} 待处理"
+        part.endsWith(" done") -> "${part.removeSuffix(" done")} 已完成"
+        part.endsWith(" idle") -> "${part.removeSuffix(" idle")} 空闲"
+        else -> part
+    }
     if (" \u00B7 " in label) {
-        val zh = label.split(" \u00B7 ").joinToString(" \u00B7 ") { part ->
-            when {
-                part.endsWith(" done") -> "${part.removeSuffix(" done")} 已完成"
-                part.endsWith(" idle") -> "${part.removeSuffix(" idle")} 空闲"
-                else -> part
-            }
-        }
+        val zh = label.split(" \u00B7 ").joinToString(" \u00B7 ", transform = ::localizePart)
         return l10n(label, zh)
     }
-    return when {
-        label.endsWith(" done") -> l10n(label, "${label.removeSuffix(" done")} 已完成")
-        label.endsWith(" idle") -> l10n(label, "${label.removeSuffix(" idle")} 空闲")
-        else -> label
-    }
+    val zh = localizePart(label)
+    return if (zh == label) label else l10n(label, zh)
 }
 
 private val SUBAGENT_PREFIX = Regex("^Subagent:\\s*", RegexOption.IGNORE_CASE)
@@ -180,6 +324,9 @@ internal fun subagentTone(status: String): SubagentTone = when {
     status == "failed" -> SubagentTone.Failed
     else -> SubagentTone.Stopped
 }
+
+internal fun subagentTone(subagent: Subagent): SubagentTone =
+    if (subagentPendingRequest(subagent) != null) SubagentTone.NeedsAttention else subagentTone(subagent.status)
 
 private val WHITESPACE = Regex("[\\s\\u00A0]+")
 private val MD_LINK = Regex("!?\\[([^\\]]+)\\]\\((?:\\\\.|[^\\\\()]|\\((?:\\\\.|[^\\\\()])*\\))*\\)")

@@ -181,16 +181,26 @@ internal fun subagentTimelineStatusLabel(status: String): String = when (status)
 internal data class SubagentTimelineRowUi(
     val id: String, val title: String, val detail: String?, val statusLabel: String, val elapsed: String?,
     val tone: SubagentTone, val driver: String, val openThreadId: String?, val runsOn: String?,
+    val pendingRequest: SubagentPendingRequest? = null,
 ) {
-    /** The trailing status label; hidden when no detail exists (status fills line 2) or when completed with detail. */
-    val showStatus: Boolean get() = detail != null && tone != SubagentTone.Completed
+    /** The trailing status label; hidden when no detail exists (status fills line 2), completed with detail, or badge already shown. */
+    val showStatus: Boolean get() = detail != null && tone != SubagentTone.Completed && pendingRequest == null
     val failed: Boolean get() = tone == SubagentTone.Failed
     val accessibilityLabel: String get() = listOfNotNull(title, statusLabel, elapsed, detail).joinToString(l10n(", ", "，"))
 }
 
-internal fun subagentTimelineRow(subagent: Subagent, now: Long): SubagentTimelineRowUi = SubagentTimelineRowUi(
-    id = subagent.id, title = subagentRowTitle(subagent), detail = subagentWorkflowSummary(subagent) ?: subagentDetail(subagent),
-    statusLabel = subagentTimelineStatusLabel(subagent.status), elapsed = subagentElapsedMs(subagent, now)?.let(::formatAgentElapsed),
-    tone = subagentTone(subagent.status), driver = subagent.driver, openThreadId = subagentOpenThreadId(subagent),
-    runsOn = subagent.remoteChild?.let { it.label.ifBlank { it.environmentId } },
-)
+internal fun subagentTimelineRow(subagent: Subagent, now: Long): SubagentTimelineRowUi {
+    val pending = subagentPendingRequest(subagent)
+    return SubagentTimelineRowUi(
+        id = subagent.id,
+        title = subagentRowTitle(subagent),
+        detail = pending?.summary ?: subagentWorkflowSummary(subagent) ?: subagentDetail(subagent) ?: pending?.let { subagentPendingRequestHint(it.kind) },
+        statusLabel = pending?.let { subagentPendingRequestLabel(it.kind) } ?: subagentTimelineStatusLabel(subagent.status),
+        elapsed = subagentElapsedMs(subagent, now)?.let(::formatAgentElapsed),
+        tone = subagentTone(subagent),
+        driver = subagent.driver,
+        openThreadId = subagentOpenThreadId(subagent),
+        runsOn = subagent.remoteChild?.let { it.label.ifBlank { it.environmentId } },
+        pendingRequest = pending,
+    )
+}

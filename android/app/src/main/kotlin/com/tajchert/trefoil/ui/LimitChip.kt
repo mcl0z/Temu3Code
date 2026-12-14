@@ -1,8 +1,9 @@
 package com.tajchert.trefoil.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -19,9 +20,12 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.core.model.ProviderInstance
 import com.tajchert.trefoil.ui.adaptive.focusRing
@@ -76,18 +80,44 @@ internal fun rememberLimitArcs(providers: List<ProviderInstance>, order: List<St
 internal data class LimitRing(val percent: Int, val color: Color)
 
 /**
- * Thread-list header entry to Limits & usage: one concentric ring per provider (first is outermost) showing the share
+ * Thread-list header entry to Limits & usage: one concentric ring per chosen quota (first is outermost) showing the share
  * left in its pace color. Without limit data it is the gauge icon alone.
+ * Tap opens Limits & usage; long-press (when [onLongClick] is supplied) opens the per-ring picker directly.
  * The touch target is at least 48dp.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun LimitChip(arcs: List<LimitArc>, onClick: () -> Unit, modifier: Modifier = Modifier) {
+internal fun LimitChip(
+    arcs: List<LimitArc>,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    onLongClick: (() -> Unit)? = null,
+) {
     val c = Tf.colors
     val lang = appLanguageOverride
+    val haptics = LocalHapticFeedback.current
     val shown = remember(arcs) { shownLimitArcs(arcs) }
     val description = remember(arcs, lang) { limitArcsDescription(arcs) }
-    Box(modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).semantics(mergeDescendants = true) { contentDescription = description }
-        .focusRing().handPointer().clickable(role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center) {
+    val longClickLabel = if (onLongClick != null) tr("Choose quotas for each ring", "选择每一圈显示的额度") else null
+    Box(
+        modifier
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .semantics(mergeDescendants = true) { contentDescription = description }
+            .focusRing()
+            .handPointer()
+            .combinedClickable(
+                role = Role.Button,
+                onClick = onClick,
+                onLongClickLabel = longClickLabel,
+                onLongClick = onLongClick?.let { handler ->
+                    {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        handler()
+                    }
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
         Row(Modifier.height(32.dp).background(c.s2, RoundedCornerShape(16.dp)).padding(horizontal = if (shown.isEmpty()) 9.dp else 5.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             if (shown.isEmpty()) Icon(TfIcons.Gauge, null, Modifier.size(18.dp), tint = c.muted)
@@ -111,37 +141,50 @@ internal fun roundCapSweep(sweep: Float, capDegrees: Float): Float? = when {
     else -> null
 }
 
-/** The concentric rings for [arcs] (already limited to [shownLimitArcs]), pace-colored; shared by the header chip and the rail. */
+/** The concentric rings for [arcs] (already limited to [shownLimitArcs]), pace-colored; shared by the header chip, rail, and ring picker. */
 @Composable
-internal fun LimitRings(arcs: List<LimitArc>) {
+internal fun LimitRings(
+    arcs: List<LimitArc>,
+    sizeDp: Dp? = null,
+    highlightIndex: Int? = null,
+) {
     val c = Tf.colors
     val rings = remember(arcs, c) { arcs.map { LimitRing(it.remainingPercent, it.pace.color(c)) } }
-    LimitRingsCanvas(rings)
+    LimitRingsCanvas(rings = rings, sizeDp = sizeDp, highlightIndex = highlightIndex)
 }
 
 @Composable
-private fun LimitRingsCanvas(rings: List<LimitRing>) {
+private fun LimitRingsCanvas(
+    rings: List<LimitRing>,
+    sizeDp: Dp? = null,
+    highlightIndex: Int? = null,
+) {
     val count = rings.size
-    Canvas(Modifier.size(ringsSize(count).dp)) {
-        val width = ringStroke(count).dp.toPx()
-        val step = width + ringGap(count).dp.toPx()
+    val baseSize = ringsSize(count).toFloat()
+    val targetSize = sizeDp?.value ?: baseSize
+    val scale = (targetSize / baseSize).coerceAtLeast(1f)
+    Canvas(Modifier.size(targetSize.dp)) {
+        val width = (ringStroke(count) * scale).dp.toPx()
+        val step = width + (ringGap(count) * scale).dp.toPx()
         val round = Stroke(width = width, cap = StrokeCap.Round)
         rings.forEachIndexed { index, (percent, color) ->
+            val dimmed = highlightIndex != null && highlightIndex != index
+            val drawColor = if (dimmed) color.copy(alpha = 0.28f) else color
             val inset = width / 2 + index * step
             val topLeft = Offset(inset, inset)
             val arc = Size(size.width - inset * 2, size.height - inset * 2)
             // An empty ring has only its track to carry the color, so that track is stronger.
-            drawArc(color.copy(alpha = if (percent <= 0) 0.5f else 0.24f), 0f, 360f, false, topLeft, arc, style = round)
+            drawArc(drawColor.copy(alpha = if (dimmed) 0.12f else if (percent <= 0) 0.5f else 0.24f), 0f, 360f, false, topLeft, arc, style = round)
             val sweep = 360f * percent.coerceIn(0, 100) / 100f
             val cap = Math.toDegrees((width / 2 / (arc.width / 2)).toDouble()).toFloat()
             val capped = roundCapSweep(sweep, cap)
             when {
                 // A reached limit keeps a dot at 12 o'clock, so the ring still reads as a ring that ran out.
-                percent <= 0 -> drawArc(color, -90f, 0.1f, false, topLeft, arc, style = round)
+                percent <= 0 -> drawArc(drawColor, -90f, 0.1f, false, topLeft, arc, style = round)
                 // The caps are part of the length, so the arc starts and ends where the share does.
-                capped != null -> drawArc(color, if (capped >= 360f) -90f else -90f + cap, capped, false, topLeft, arc, style = round)
+                capped != null -> drawArc(drawColor, if (capped >= 360f) -90f else -90f + cap, capped, false, topLeft, arc, style = round)
                 // Too short for two round caps: a flat sliver of the true length.
-                else -> drawArc(color, -90f, sweep, false, topLeft, arc, style = Stroke(width = width, cap = StrokeCap.Butt))
+                else -> drawArc(drawColor, -90f, sweep, false, topLeft, arc, style = Stroke(width = width, cap = StrokeCap.Butt))
             }
         }
     }

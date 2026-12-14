@@ -97,7 +97,10 @@ internal fun UsageScreen(
     onLimitOrderChange: ((List<String>) -> Unit)? = null,
 ) {
     var tab by rememberSaveable(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
+    var ringPickerInitialIndex by remember { mutableStateOf<Int?>(null) }
     val c = Tf.colors
+    val headerArcs = rememberLimitArcs(state.providers, limitOrder)
+    val canConfigureRings = onLimitOrderChange != null && state.providers.any { it.enabled && it.usageLimits?.windows?.any { w -> w.usedPercent.isFinite() } == true }
     val offlineNotice = usageOfflineNotice(state.connection, state.canReadUsage)
     val offline = offlineNotice != null
     // Offline the range chips only switch which cached report is shown; the ViewModel range (and its fetch) is untouched.
@@ -130,6 +133,13 @@ internal fun UsageScreen(
                     else Text(tr("Limits & usage", "额度与用量"), style = TrefoilType.rowTitle, color = c.text)
                     state.environment?.name?.let { Text(it, style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 }
+                if (canConfigureRings) {
+                    LimitRingsHeaderButton(
+                        arcs = headerArcs,
+                        onClick = { ringPickerInitialIndex = 0 },
+                        modifier = Modifier.padding(end = 4.dp),
+                    )
+                }
                 if (!offline) TfIconButton(TfIcons.Refresh, tr("Refresh usage", "刷新用量"), onRefresh, iconSize = 22.dp, tint = c.text)
             }
             if (!offline && (usage.limitsRefreshing || usage.refreshing)) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
@@ -145,16 +155,28 @@ internal fun UsageScreen(
             }
             when (mode) {
                 UsageLayoutMode.TwoColumn -> UsageTwoColumn(state, usage, range, offline, cost = tab != 2, onCost = { tab = if (it) 1 else 2 }, setRange, onRetry, Modifier.weight(1f), accessHeader,
-                    limitOrder, onLimitOrderChange)
+                    limitOrder, onLimitOrderChange, onConfigureRings = if (canConfigureRings) ({ ringPickerInitialIndex = it }) else null)
                 UsageLayoutMode.TabsWide ->
                     if (tab == 0) UsageLimits(state.providers, if (offline) null else usage.limitsError, offline, columns = usageLimitColumns(containerWidth, sidePaddingDp = UsageLayoutSpec.TabsWideSidePadding),
-                        contentPadding = PaddingValues(UsageLayoutSpec.TabsWideSidePadding.dp), header = accessHeader, order = limitOrder, onOrderChange = onLimitOrderChange)
+                        contentPadding = PaddingValues(UsageLayoutSpec.TabsWideSidePadding.dp), header = accessHeader, order = limitOrder, onOrderChange = onLimitOrderChange,
+                        onConfigureRings = if (canConfigureRings) ({ ringPickerInitialIndex = it }) else null)
                     else UsageHistory(usage, range, offline, tab == 1, setRange, onRetry, Modifier.fillMaxHeight().maxContentWidth(UsageLayoutSpec.HistoryColumnMax.dp),
                         wideCards = true, sidePadding = usageHistorySidePadding(containerWidth).dp, header = accessHeader)
                 UsageLayoutMode.Tabs ->
-                    if (tab == 0) UsageLimits(state.providers, if (offline) null else usage.limitsError, offline, header = accessHeader, order = limitOrder, onOrderChange = onLimitOrderChange)
+                    if (tab == 0) UsageLimits(state.providers, if (offline) null else usage.limitsError, offline, header = accessHeader, order = limitOrder, onOrderChange = onLimitOrderChange,
+                        onConfigureRings = if (canConfigureRings) ({ ringPickerInitialIndex = it }) else null)
                     else UsageHistory(usage, range, offline, tab == 1, setRange, onRetry, header = accessHeader)
             }
+        }
+        val initialRing = ringPickerInitialIndex
+        if (initialRing != null && onLimitOrderChange != null) {
+            LimitRingsPickerDialog(
+                providers = state.providers,
+                limitOrder = limitOrder,
+                onLimitOrderChange = onLimitOrderChange,
+                onDismiss = { ringPickerInitialIndex = null },
+                initialRingIndex = initialRing,
+            )
         }
     }
 }
@@ -165,13 +187,15 @@ private fun UsageTwoColumn(
     state: ClientState, usage: UsageUiState, range: UsageRange, offline: Boolean, cost: Boolean, onCost: (Boolean) -> Unit,
     onSelectRange: (UsageRange) -> Unit, onRetry: () -> Unit, modifier: Modifier = Modifier, accessHeader: (@Composable () -> Unit)? = null,
     limitOrder: List<String> = emptyList(), onLimitOrderChange: ((List<String>) -> Unit)? = null,
+    onConfigureRings: ((Int) -> Unit)? = null,
 ) {
     val c = Tf.colors
     Row(modifier.maxContentWidth(UsageLayoutSpec.TwoColumnMaxWidth.dp).padding(horizontal = UsageLayoutSpec.ColumnGap.dp), horizontalArrangement = Arrangement.spacedBy(UsageLayoutSpec.ColumnGap.dp)) {
         // The column heading and the toolbar share one height and the same top and bottom space, so the first card of each column starts on one line.
         val toolbar = UsageLayoutSpec.ToolbarHeight.dp
         UsageLimits(state.providers, if (offline) null else usage.limitsError, offline, Modifier.width(UsageLayoutSpec.LimitsColumnWidth.dp).fillMaxHeight(),
-            contentPadding = PaddingValues(top = 20.dp, bottom = 20.dp), title = tr("Provider limits", "服务商额度"), titleHeight = toolbar, header = accessHeader, order = limitOrder, onOrderChange = onLimitOrderChange)
+            contentPadding = PaddingValues(top = 20.dp, bottom = 20.dp), title = tr("Provider limits", "服务商额度"), titleHeight = toolbar, header = accessHeader, order = limitOrder, onOrderChange = onLimitOrderChange,
+            onConfigureRings = onConfigureRings)
         BoxWithConstraints(Modifier.weight(1f).fillMaxHeight()) {
             val split = usageSplitsBreakdown(maxWidth.value)
             Column(Modifier.fillMaxSize()) {
@@ -222,6 +246,7 @@ private fun UsageLimits(
     header: (@Composable () -> Unit)? = null,
     order: List<String> = emptyList(),
     onOrderChange: ((List<String>) -> Unit)? = null,
+    onConfigureRings: ((Int) -> Unit)? = null,
 ) {
     val titleModifier = Modifier.padding(start = 2.dp).let { if (titleHeight != null) it.height(titleHeight) else it }
     // A drop shows at once and stays until the saved order has caught up with it, so two quick moves do not revert.
@@ -263,9 +288,18 @@ private fun UsageLimits(
         }
     }
     val freshness = usageFreshness(visible.mapNotNull { it.usageLimits }, now)
+    val ringArcs = remember(providers, currentOrder, now) { limitArcs(providers, currentOrder, now) }
+    val customRings = remember(currentOrder) { hasCustomLimitRings(currentOrder) }
+    val showRingsOverviewTop = onConfigureRings != null && visible.isNotEmpty() && title == null
+    val showRingsOverviewBottom = onConfigureRings != null && visible.isNotEmpty() && title != null
     val emptyNotice = if (offline) tr("No limits cached yet.", "暂无缓存的额度数据。") else tr("No provider limits reported.", "暂无服务商上报的额度数据。")
     val leading = listOfNotNull(error, emptyNotice.takeIf { visible.isEmpty() }).map { LimitEntry.Note(it) }
-    val hint = listOfNotNull(LimitEntry.Note(tr("Drag to reorder. The top agent is the outer ring.", "拖动可调整顺序，排在最前的服务商对应最外圈圆环。")).takeIf { reorderable })
+    val hint = listOfNotNull(
+        LimitEntry.Note(
+            if (customRings) tr("Drag cards to reorder. Header rings use your custom per-ring selection.", "拖动可调整卡片顺序，顶部同心圆环当前按自定义各圈显示。")
+            else tr("Drag to reorder. The top agent is the outer ring.", "拖动可调整顺序，排在最前的服务商对应最外圈圆环。"),
+        ).takeIf { reorderable },
+    )
     // Cards fill rows left to right, so the reading order of the grid is the order of the rings.
     val rows = visible.chunked(columns.coerceAtLeast(1)).mapIndexed { index, cards -> LimitEntry.Cards(index, cards) }
     val entries = leading + hint + rows + listOfNotNull((freshness as? UsageFreshness.Shared)?.let { LimitEntry.Note(it.text) })
@@ -274,6 +308,15 @@ private fun UsageLimits(
     LazyColumn(container, listState, contentPadding = contentPadding, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         title?.let { item { SectionLabel(it, titleModifier) } }
         header?.let { item(key = "usage-access") { it() } }
+        if (showRingsOverviewTop) {
+            item(key = "usage-rings-overview") {
+                LimitRingsOverviewCard(
+                    arcs = ringArcs,
+                    custom = customRings,
+                    onConfigure = onConfigureRings!!,
+                )
+            }
+        }
         items(entries, key = entryKey) { entry ->
             when (entry) {
                 is LimitEntry.Note -> UsageNote(entry.text)
@@ -294,6 +337,15 @@ private fun UsageLimits(
                     }
                     repeat(columns - entry.cards.size) { Spacer(Modifier.weight(1f)) }
                 }
+            }
+        }
+        if (showRingsOverviewBottom) {
+            item(key = "usage-rings-overview-bottom") {
+                LimitRingsOverviewCard(
+                    arcs = ringArcs,
+                    custom = customRings,
+                    onConfigure = onConfigureRings!!,
+                )
             }
         }
     }

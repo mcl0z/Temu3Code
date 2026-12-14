@@ -53,8 +53,10 @@ internal data class ShellActions(
      * the Preview tab as the Servers destination, so the call is harmless there; callers offer it only where the panel docks (840dp+).
      */
     val onDockBrowserBesideThread: (() -> Unit)? = null,
-    /** The user's order of the header's limit rings (provider instance ids, outermost first). */
+    /** The user's order of the header's limit rings (provider instance ids and optional custom per-ring slots, outermost first). */
     val limitOrder: List<String> = emptyList(),
+    /** Persists updates to [limitOrder] (used by the header concentric-rings picker). */
+    val onLimitOrderChange: ((List<String>) -> Unit)? = null,
     /** Multi-machine inbox destination; null hides the entry. */
     val onInbox: (() -> Unit)? = null,
     val inboxNeedsYou: Int = 0,
