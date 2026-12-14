@@ -106,13 +106,46 @@ internal fun FileDownloadUi.unsavedFiles(files: List<RemoteFileReference>): List
     status != DownloadStatus.Downloading && status != DownloadStatus.Complete
 }
 
+private val ACTIVE_ARTIFACT_RUN_STATUSES = setOf(
+    "queued", "preparing", "starting", "running", "in_progress", "inProgress", "started", "pending", "waiting",
+)
+
+/**
+ * Defers assistant deliverables/file cards until the message's turn has completely finished so cards do not
+ * jump into the stream mid-turn while tools or subagents are still running. User attachments are never deferred.
+ */
+internal fun shouldDeferMessageArtifacts(
+    message: ConversationMessage,
+    activeRunId: String?,
+    runs: List<com.tajchert.trefoil.core.model.ConversationRun>,
+    turnEnded: Boolean = false,
+    activeRunStartOrdinal: Int? = null,
+    isTrailingMessage: Boolean = false,
+): Boolean {
+    if (message.role != "assistant") return false
+    if (message.streaming) return true
+    val msgRun = message.runId?.let { id -> runs.firstOrNull { it.id == id } }
+    if (msgRun != null && !msgRun.turnEnded && msgRun.status in ACTIVE_ARTIFACT_RUN_STATUSES) return true
+    if (activeRunId != null && !turnEnded) {
+        if (message.runId == activeRunId) return true
+        if (message.runId == null) {
+            val ord = message.ordinal
+            if (ord != null && activeRunStartOrdinal != null && ord >= activeRunStartOrdinal) return true
+            if (isTrailingMessage) return true
+        }
+    }
+    return false
+}
+
 @Composable
 internal fun MessageFileCards(
     message: ConversationMessage,
     modifier: Modifier = Modifier,
     excludePaths: Set<String> = emptySet(),
     excludePathsResolved: Boolean = false,
+    defer: Boolean = false,
 ) {
+    if (defer) return
     // Images the markdown already draws in place (only with a loader, see MdImage) are not repeated in the trailing list.
     val drawsInline = LocalFileDownloadUi.current.imageLoader != null
     val files = remember(message, drawsInline, excludePaths, excludePathsResolved) {

@@ -45,7 +45,8 @@ class LimitChipTest {
     }
 
     @Test fun descriptionNamesTheLowestLimitWhenKnown() {
-        assertEquals("Limits and usage, lowest limit 38% left", limitChipDescription(38))
-        assertEquals("Limits and usage", limitChipDescription(null))
+        val arc = LimitArc("claude", "claudeAgent", "Claude", UsageLimitWindow("w", "five_hour", "5h", usedPercent = 62.0), LimitPace.OnPace)
+        assertEquals("Limits and usage, Claude 38% left, on pace", limitArcsDescription(listOf(arc)))
+        assertEquals("Limits and usage", limitArcsDescription(emptyList()))
     }
 }

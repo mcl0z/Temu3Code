@@ -284,6 +284,8 @@ internal fun Conversation(
     val commandUi = remember(state.environment?.id, composerKey) { ConversationCommandUiState() }
     fun editText(value: String) { text = value; edited = true; editRevision++; sideNotice = null; commandUi.commandNotice = null; if (!isWatchMode && composerDrafts.loaded) editorKey?.let { composerDrafts.updateText(it, value) } }
     var submitted by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
+    var submittedAt by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
+    var submittedFreshContext by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(false) }
     // Every message and queued message present at submission: a confirmation must be something new (an older identical one moving into the timeline is not).
     var idsAtSend by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(arrayListOf<String>()) }
     // Set for sends on the correlated path: only their own outcome settles them. Restored with the composer, so a send that
@@ -303,6 +305,8 @@ internal fun Conversation(
     fun settle(clear: Boolean) {
         if (clear && editRevision == revisionAtSend) text = ""
         submitted = null
+        submittedAt = null
+        submittedFreshContext = false
         submissionId?.let(onConsumeSendOutcome)
         submissionId = null
     }
@@ -349,9 +353,14 @@ internal fun Conversation(
         expectingSentBubble[0] = true
         resetAutoHide()
         idsAtSend = ArrayList(state.messages.map { it.id } + state.queuedMessages.map { it.messageId })
-        revisionAtSend = editRevision
         submitted = value
         sentText = value
+        submittedAt = java.time.Instant.now().toString()
+        submittedFreshContext = useFreshContext
+        // Clear the composer immediately so the outgoing message lives in the timeline instead of stalling in the input box.
+        text = ""
+        if (!isWatchMode && composerDrafts.loaded) editorKey?.let { composerDrafts.updateText(it, "") }
+        revisionAtSend = editRevision
         if (useFreshContext) commandUi.freshSessionArmed = false
         if (draft != null) {
             moveOnState.submissionId = null
@@ -433,7 +442,12 @@ internal fun Conversation(
                 // A matching message may be another client's. A correlated send frees the composer but keeps its submission, so its own
                 // outcome still decides: a later failure brings the text back (unless it was edited meanwhile).
                 if (submissionId == null) settle(clear = true)
-                else { if (editRevision == revisionAtSend) text = ""; submitted = null }
+                else {
+                    if (editRevision == revisionAtSend) text = ""
+                    submitted = null
+                    submittedAt = null
+                    submittedFreshContext = false
+                }
             }
         }
         // The view model's answer for this submission: accepted (done, whether or not the message shows up yet) or failed (text stays).
@@ -448,9 +462,9 @@ internal fun Conversation(
             if (id != null && id !in sendOutcomes && id !in sendsInFlight) failSubmission()
         }
         // Uncorrelated signals only free a send that has no submission of its own (a new-thread launch).
-        LaunchedEffect(state.error) { if (state.error != null && submissionId == null) submitted = null }
+        LaunchedEffect(state.error) { if (state.error != null && submissionId == null && submitted != null) failSubmission() }
         // Identical consecutive errors do not retrigger the effect above, so every failed send also emits here.
-        LaunchedEffect(sendFailed) { sendFailed.collect { if (submissionId == null) submitted = null } }
+        LaunchedEffect(sendFailed) { sendFailed.collect { if (submissionId == null && submitted != null) failSubmission() } }
     }
     val foldMemo = LocalTimelineFoldMemo.current
     val dockedTodo = remember(draft, state.activities, state.messages, state.activeRunId, state.runs) {
@@ -560,7 +574,30 @@ internal fun Conversation(
     val providerStartingUi = remember(activeRun, sendStarting, fallbackInstanceId, state.providers) {
         resolveProviderStartingUi(activeRun, sendStarting, fallbackInstanceId, state.providers)
     }
-    LaunchedEffect(entries, state.requests, state.activeRunId, liveTurn, backgroundWork, providerStartingUi) {
+    val optimisticMessage = remember(submitted, submittedAt, submittedFreshContext, submissionId, state.messages, state.queuedMessages, idsAtSend) {
+        val pending = submitted?.takeIf { it.isNotBlank() } ?: return@remember null
+        if (sendAccepted(pending, state, idsAtSend)) {
+            null
+        } else {
+            ConversationMessage(
+                id = "optimistic:${submissionId ?: "draft"}",
+                role = "user",
+                text = pending,
+                createdAt = submittedAt,
+                freshContext = submittedFreshContext,
+            )
+        }
+    }
+    val activeRunStartOrdinal = remember(state.activeRunId, state.runs, state.messages, state.activities) {
+        val runId = state.activeRunId ?: return@remember null
+        val run = state.runs.firstOrNull { it.id == runId }
+        val userMsgOrd = run?.userMessageId?.let { uid -> state.messages.firstOrNull { it.id == uid }?.ordinal }
+        val firstRunMsgOrd = state.messages.asSequence().filter { it.runId == runId }.mapNotNull { it.ordinal }.minOrNull()
+        val firstRunActOrd = state.activities.asSequence().filter { it.runId == runId }.mapNotNull { it.ordinal }.minOrNull()
+        listOfNotNull(userMsgOrd, firstRunMsgOrd, firstRunActOrd).minOrNull()
+    }
+    val lastMessageId = state.messages.lastOrNull()?.id
+    LaunchedEffect(entries, state.requests, state.activeRunId, liveTurn, backgroundWork, providerStartingUi, optimisticMessage) {
         if (followingState.value) {
             // Let LazyColumn measure new rows before scrolling to the trailing anchor.
             withFrameNanos { }
@@ -890,7 +927,7 @@ internal fun Conversation(
                     val connectedNow = state.connection == ConnectionStatus.Connected
                     LazyColumn(listModifier, state = list, contentPadding = PaddingValues(start = sidePadding, end = sidePadding, top = listTopPad, bottom = listBottomPad)) {
                         if (state.busy && entries.isEmpty()) item(key = "loading-bar", contentType = "loading-bar") { LinearProgressIndicator(Modifier.fillMaxWidth(), color = c.accent, trackColor = c.s2) }
-                        if (!state.busy && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null) item(key = "empty-state", contentType = "empty-state") {
+                        if (!state.busy && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null) item(key = "empty-state", contentType = "empty-state") {
                             Column(Modifier.fillMaxWidth().padding(vertical = 56.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                 TrefoilMark(Modifier.size(40.dp))
                                 Text(
@@ -930,6 +967,10 @@ internal fun Conversation(
                                 connected = connectedNow,
                                 selectedThreadId = state.selectedThreadId,
                                 activeRunId = state.activeRunId,
+                                runs = state.runs,
+                                turnEnded = turnEnded,
+                                activeRunStartOrdinal = activeRunStartOrdinal,
+                                lastMessageId = lastMessageId,
                                 providerSubagent = providerSubagent,
                                 effectiveAgents = effectiveAgents,
                                 canLoadActivity = canLoadActivity,
@@ -959,6 +1000,10 @@ internal fun Conversation(
                                     connected = connectedNow,
                                     selectedThreadId = state.selectedThreadId,
                                     activeRunId = state.activeRunId,
+                                    runs = state.runs,
+                                    turnEnded = turnEnded,
+                                    activeRunStartOrdinal = activeRunStartOrdinal,
+                                    lastMessageId = lastMessageId,
                                     providerSubagent = providerSubagent,
                                     effectiveAgents = effectiveAgents,
                                     canLoadActivity = canLoadActivity,
@@ -966,6 +1011,24 @@ internal fun Conversation(
                                     onOpenThread = onOpenThread,
                                     onOpenAgents = onOpenAgents,
                                 )
+                            }
+                        }
+                        optimisticMessage?.let { pendingMsg ->
+                            item(key = pendingMsg.id, contentType = "optimistic-user") {
+                                val topPad = if (hasVisibleEntries || headerAt != null) 14.dp else 0.dp
+                                Box(Modifier.padding(top = topPad).testTag("optimistic-user-message")) {
+                                    SentMessageReveal(MessageEntranceStyle.UserSend, reducedMotion) {
+                                        MessageRow(
+                                            message = pendingMsg,
+                                            stacked = false,
+                                            showMetadata = true,
+                                            showStreamingIndicator = false,
+                                            deliveryStatus = UserMessageDeliveryStatus.Sending,
+                                            shareTitle = threadShareTitle,
+                                            deferArtifacts = false,
+                                        )
+                                    }
+                                }
                             }
                         }
                         if (liveTurn.orphanSubagents.isNotEmpty()) {
@@ -1659,7 +1722,6 @@ internal fun ConversationComposer(
     }
     ReadingDock(phoneHorizontal = 12.dp, top = if (compactHeight) 2.dp else 4.dp, bottom = if (compactHeight) 8.dp else 16.dp) {
         if (!state.canWrite) Text(tr("Read only · reconnect to continue", "只读 · 重新连接以继续"), Modifier.padding(start = 6.dp, bottom = 6.dp), style = noticeStyle)
-        if (waiting && uploadProgress == null) Text(tr("Waiting for server confirmation…", "正在等待服务端确认…"), Modifier.padding(start = 6.dp, bottom = 6.dp), style = noticeStyle)
         if (sendHeldNotice != null && state.canWrite) Text(sendHeldNotice, Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("send-held-notice"), style = noticeStyle.copy(color = c.amber))
         if (attachmentError != null) Text(attachmentError, Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("attachment-error"), style = noticeStyle.copy(color = c.red))
         if (commandNotice != null) Text(commandNotice, Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("command-notice"), style = noticeStyle.copy(color = c.amber))
@@ -1894,6 +1956,18 @@ internal fun ConversationComposer(
                                     }
                                     Icon(TfIcons.ChevronDown, null, Modifier.size(12.dp), tint = c.muted)
                                 }
+                                val showAuxStopCompact = showsAuxiliaryStopButton(state, draft != null, button.action)
+                                AnimatedVisibility(
+                                    visible = showAuxStopCompact,
+                                    enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(140)) + scaleIn(tween(140), initialScale = 0.85f),
+                                    exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.85f),
+                                ) {
+                                    AuxiliaryStopButton(
+                                        enabled = state.canWrite && !stopPending,
+                                        buttonSize = 36.dp,
+                                        stop = stop,
+                                    )
+                                }
                                 PrimaryComposerButton(
                                     button = button,
                                     canSteer = state.canSteer,
@@ -1926,6 +2000,18 @@ internal fun ConversationComposer(
                             ComposerPickers(state, draft, onSetRuntimeMode, onSetModel, onSetModelOption, onSetModelFavorite, modelOpen = modelOpen, onModelOpenChange = { modelOpen = it }, modifier = Modifier.weight(1f), registerModelPickerShortcut = false)
                             // Wide: the two follow-up deliveries are visible next to the button instead of behind its long press.
                             if (layout.wide && button.offersAlternate && (fullText.isNotBlank() || hasAttachments)) FollowUpChoice(button.action, state.canSteer && !compacting, button.enabled, send)
+                            val showAuxStopExpanded = showsAuxiliaryStopButton(state, draft != null, button.action)
+                            AnimatedVisibility(
+                                visible = showAuxStopExpanded,
+                                enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(140)) + scaleIn(tween(140), initialScale = 0.85f),
+                                exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.85f),
+                            ) {
+                                AuxiliaryStopButton(
+                                    enabled = state.canWrite && !stopPending,
+                                    buttonSize = if (layout.wide) 40.dp else 38.dp,
+                                    stop = stop,
+                                )
+                            }
                             PrimaryComposerButton(
                                 button = button,
                                 canSteer = state.canSteer,
@@ -2039,6 +2125,38 @@ private fun FollowUpSegment(label: String, icon: ImageVector, selected: Boolean,
         Row(Modifier.height(32.dp).clip(shape).background(if (selected) c.text else c.s2).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             Icon(icon, null, Modifier.size(14.dp), tint = if (selected) c.bg else c.muted)
             Text(label, style = TrefoilType.meta, color = if (selected) c.bg else c.text, maxLines = 1)
+        }
+    }
+}
+
+/** Independent Stop button rendered beside Send/Steer/Queue while a run, background task or subagent is active. */
+@Composable
+private fun AuxiliaryStopButton(
+    enabled: Boolean,
+    buttonSize: Dp,
+    stop: () -> Unit,
+) {
+    val c = Tf.colors
+    val stopLabel = tr("Stop", "停止")
+    TfTooltip(stopLabel) {
+        Surface(
+            onClick = stop,
+            enabled = enabled,
+            shape = CircleShape,
+            color = c.red.copy(alpha = 0.14f),
+            contentColor = c.red,
+            border = BorderStroke(1.dp, c.red.copy(alpha = 0.45f)),
+            modifier = Modifier
+                .size(buttonSize)
+                .alpha(if (enabled) 1f else 0.4f)
+                .testTag("composer-auxiliary-stop")
+                .focusRing(CircleShape)
+                .handPointer(enabled)
+                .semantics { contentDescription = stopLabel; role = Role.Button },
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(TfIcons.Stop, null, Modifier.size(18.dp), tint = c.red)
+            }
         }
     }
 }
@@ -2613,6 +2731,10 @@ private fun TimelineEntryItem(
     connected: Boolean,
     selectedThreadId: String?,
     activeRunId: String?,
+    runs: List<ConversationRun>,
+    turnEnded: Boolean,
+    activeRunStartOrdinal: Int?,
+    lastMessageId: String?,
     providerSubagent: Boolean,
     effectiveAgents: List<Subagent>,
     canLoadActivity: Boolean,
@@ -2634,6 +2756,14 @@ private fun TimelineEntryItem(
                         showStreamingIndicator = showStreamingIndicator,
                         deliveryStatus = deliveryStatus,
                         shareTitle = shareTitle,
+                        deferArtifacts = shouldDeferMessageArtifacts(
+                            message = entry.message,
+                            activeRunId = activeRunId,
+                            runs = runs,
+                            turnEnded = turnEnded,
+                            activeRunStartOrdinal = activeRunStartOrdinal,
+                            isTrailingMessage = entry.message.id == lastMessageId,
+                        ),
                     )
                 }
             }

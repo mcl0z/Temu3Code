@@ -9,7 +9,9 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Paint as AndroidPaint
 import android.graphics.Path as AndroidPath
+import android.graphics.Typeface
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.format.DateFormat
@@ -27,6 +29,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -48,9 +51,13 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.tajchert.trefoil.R
+import com.tajchert.trefoil.ui.CUSTOM_FONT_MAX_BYTES
 import com.tajchert.trefoil.ui.ImageAnnotationStroke
 import com.tajchert.trefoil.ui.ImageAnnotationTool
 import com.tajchert.trefoil.ui.computeArrowHeadPoints
+import com.tajchert.trefoil.ui.formatImportedFontDisplayName
+import com.tajchert.trefoil.ui.isSupportedFontMagic
+import com.tajchert.trefoil.ui.l10n
 import com.tajchert.trefoil.ui.shareText
 import java.io.File
 import java.io.FileInputStream
@@ -61,6 +68,7 @@ import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal fun platformElapsedRealtime(): Long = SystemClock.elapsedRealtime()
@@ -553,6 +561,119 @@ internal fun platformComicBoldFontFamily(): FontFamily = FontFamily(
 internal fun platformHuninnFontFamily(): FontFamily = FontFamily(
     Font(R.font.jf_openhuninn, FontWeight.Normal),
 )
+
+internal fun platformNeoXiHeiFontFamily(): FontFamily = FontFamily(
+    Font(R.font.lxgw_neo_xihei, FontWeight.Normal),
+)
+
+private var androidCustomUiFontFamily by mutableStateOf<FontFamily?>(null)
+@Volatile private var androidCustomUiFontLoaded = false
+
+private fun androidCustomFontFile(context: Context): File =
+    File(File(context.applicationContext.filesDir, "custom_fonts"), "ui_custom_font.ttf")
+
+@Composable
+internal fun rememberPlatformEnsureCustomFontLoaded() {
+    val context = LocalContext.current
+    LaunchedEffect(context) {
+        if (androidCustomUiFontLoaded) return@LaunchedEffect
+        androidCustomUiFontLoaded = true
+        val loaded = withContext(Dispatchers.IO) {
+            val file = androidCustomFontFile(context)
+            if (!file.isFile || file.length() <= 4L || file.length() > CUSTOM_FONT_MAX_BYTES) return@withContext null
+            runCatching { FontFamily(Typeface.createFromFile(file)) }.getOrNull()
+        }
+        if (loaded != null && androidCustomUiFontFamily == null) {
+            androidCustomUiFontFamily = loaded
+        }
+    }
+}
+
+internal fun platformCustomUiFontFamily(): FontFamily? = androidCustomUiFontFamily
+
+@Composable
+internal fun rememberPlatformCustomFontPicker(onResult: (Result<String>) -> Unit): () -> Unit {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val latestOnResult by rememberUpdatedState(onResult)
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val imported = withContext(Dispatchers.IO) {
+                runCatching {
+                    val rawName = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst()) cursor.getString(0) else null
+                    } ?: uri.lastPathSegment
+                    val dir = File(context.applicationContext.filesDir, "custom_fonts").apply { mkdirs() }
+                    val tmp = File(dir, "ui_custom_font.tmp")
+                    try {
+                        var total = 0L
+                        val header = ByteArray(4)
+                        var headerRead = 0
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            FileOutputStream(tmp).use { output ->
+                                val buf = ByteArray(16 * 1024)
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    if (headerRead < 4) {
+                                        val take = minOf(4 - headerRead, n)
+                                        System.arraycopy(buf, 0, header, headerRead, take)
+                                        headerRead += take
+                                    }
+                                    total += n
+                                    if (total > CUSTOM_FONT_MAX_BYTES) {
+                                        throw IllegalArgumentException(l10n("Font file exceeds 48 MB limit.", "字体文件超过 48 MB 上限。"))
+                                    }
+                                    output.write(buf, 0, n)
+                                }
+                            }
+                        } ?: throw IllegalStateException(l10n("Unable to read selected file.", "无法读取所选字体文件。"))
+                        if (headerRead < 4 || !isSupportedFontMagic(header)) {
+                            throw IllegalArgumentException(l10n("Unsupported font file. Please choose a .ttf, .otf, or .ttc font.", "不支持的字体格式，请选择 .ttf、.otf 或 .ttc 字体文件。"))
+                        }
+                        val typeface = runCatching { Typeface.createFromFile(tmp) }.getOrNull()
+                            ?: throw IllegalArgumentException(l10n("Android could not parse this font file.", "系统无法解析该字体文件。"))
+                        val dst = androidCustomFontFile(context)
+                        if (dst.exists()) dst.delete()
+                        if (!tmp.renameTo(dst)) {
+                            tmp.copyTo(dst, overwrite = true)
+                            tmp.delete()
+                        }
+                        val family = FontFamily(typeface)
+                        family to formatImportedFontDisplayName(rawName)
+                    } catch (err: Throwable) {
+                        tmp.delete()
+                        throw err
+                    }
+                }
+            }
+            imported.onSuccess { (family, name) ->
+                androidCustomUiFontLoaded = true
+                androidCustomUiFontFamily = family
+                latestOnResult(Result.success(name))
+            }.onFailure { err ->
+                latestOnResult(Result.failure(err))
+            }
+        }
+    }
+    return {
+        launcher.launch(arrayOf("font/*", "application/x-font-ttf", "application/x-font-otf", "application/octet-stream", "*/*"))
+    }
+}
+
+@Composable
+internal fun rememberPlatformClearCustomFont(): () -> Unit {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    return {
+        androidCustomUiFontLoaded = true
+        androidCustomUiFontFamily = null
+        scope.launch(Dispatchers.IO) {
+            runCatching { androidCustomFontFile(context).delete() }
+        }
+    }
+}
 
 @Composable
 internal fun platformProviderColorPainter(driver: String): Painter? = when (driver) {

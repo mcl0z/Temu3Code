@@ -69,6 +69,7 @@ import kotlinx.coroutines.delay
  * - [ReceivedByModel] (double check): delivered to and acknowledged/read by the model.
  */
 internal enum class UserMessageDeliveryStatus {
+    Sending,
     SentToServer,
     ReceivedByModel,
 }
@@ -195,12 +196,22 @@ internal fun TelegramDeliveryTicks(
     modifier: Modifier = Modifier,
 ) {
     val c = Tf.colors
+    val sending = status == UserMessageDeliveryStatus.Sending
     val delivered = status == UserMessageDeliveryStatus.ReceivedByModel
-    val tint = if (delivered) c.blue else c.muted.copy(alpha = 0.85f)
-    val description = if (delivered) {
-        tr("Delivered to model", "已送达模型，模型已知晓")
-    } else {
-        tr("Sent to T3 server, waiting for model", "已发送到 T3 服务端，等待模型读取")
+    val tint = when (status) {
+        UserMessageDeliveryStatus.Sending -> c.muted.copy(alpha = 0.78f)
+        UserMessageDeliveryStatus.SentToServer -> c.muted.copy(alpha = 0.85f)
+        UserMessageDeliveryStatus.ReceivedByModel -> c.blue
+    }
+    val description = when (status) {
+        UserMessageDeliveryStatus.Sending -> tr("Sending to server…", "正在发送至服务端…")
+        UserMessageDeliveryStatus.SentToServer -> tr("Sent to T3 server, waiting for model", "已发送到 T3 服务端，等待模型读取")
+        UserMessageDeliveryStatus.ReceivedByModel -> tr("Delivered to model", "已送达模型，模型已知晓")
+    }
+    val tag = when (status) {
+        UserMessageDeliveryStatus.Sending -> "msg-delivery-sending"
+        UserMessageDeliveryStatus.SentToServer -> "msg-delivery-single-check"
+        UserMessageDeliveryStatus.ReceivedByModel -> "msg-delivery-double-check"
     }
     val density = LocalDensity.current
     val stroke = remember(density) {
@@ -212,11 +223,21 @@ internal fun TelegramDeliveryTicks(
         Canvas(
             modifier = modifier
                 .size(width = if (delivered) 18.dp else 13.dp, height = 11.dp)
-                .testTag(if (delivered) "msg-delivery-double-check" else "msg-delivery-single-check")
+                .testTag(tag)
                 .semantics { contentDescription = description },
         ) {
             val h = size.height
-            if (!delivered) {
+            if (sending) {
+                val r = minOf(size.width, h) * 0.44f
+                val cx = size.width * 0.5f
+                val cy = h * 0.52f
+                drawCircle(color = tint, radius = r, center = androidx.compose.ui.geometry.Offset(cx, cy), style = stroke)
+                firstPath.reset()
+                firstPath.moveTo(cx, cy - r * 0.52f)
+                firstPath.lineTo(cx, cy)
+                firstPath.lineTo(cx + r * 0.48f, cy + r * 0.24f)
+                drawPath(firstPath, color = tint, style = stroke)
+            } else if (!delivered) {
                 firstPath.reset()
                 firstPath.moveTo(size.width * 0.14f, h * 0.56f)
                 firstPath.lineTo(size.width * 0.42f, h * 0.84f)
@@ -246,6 +267,7 @@ internal fun MessageRow(
     showStreamingIndicator: Boolean = true,
     deliveryStatus: UserMessageDeliveryStatus? = null,
     shareTitle: String? = null,
+    deferArtifacts: Boolean = false,
 ) {
     val c = Tf.colors
     val user = message.role == "user"
@@ -279,7 +301,7 @@ internal fun MessageRow(
         } else {
             MarkdownContent(message.text, Modifier.fillMaxWidth(), streaming = message.streaming, streamingId = message.id)
         }
-        MessageFileCards(message, cardWidth, excludePaths = inlineImagePaths, excludePathsResolved = true)
+        MessageFileCards(message, cardWidth, excludePaths = inlineImagePaths, excludePathsResolved = true, defer = deferArtifacts)
         if (message.streaming && showStreamingIndicator) {
             val animationsOff = rememberAnimationsOff()
             LiveStatusShimmerRow(

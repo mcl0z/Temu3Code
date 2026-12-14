@@ -31,10 +31,13 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.ui.platform.platformComicBoldFontFamily
 import com.tajchert.trefoil.ui.platform.platformComicFontFamily
+import com.tajchert.trefoil.ui.platform.platformCustomUiFontFamily
 import com.tajchert.trefoil.ui.platform.platformHuninnFontFamily
 import com.tajchert.trefoil.ui.platform.platformInterFontFamily
 import com.tajchert.trefoil.ui.platform.platformMonoFontFamily
+import com.tajchert.trefoil.ui.platform.platformNeoXiHeiFontFamily
 import com.tajchert.trefoil.ui.platform.platformSystemSansFontFamily
+import com.tajchert.trefoil.ui.platform.rememberPlatformEnsureCustomFontLoaded
 import com.tajchert.trefoil.ui.settings.AppCodeFont
 import com.tajchert.trefoil.ui.settings.AppColorPalette
 import com.tajchert.trefoil.ui.settings.AppThemeMode
@@ -221,6 +224,27 @@ val MonoFamily: FontFamily by lazy(LazyThreadSafetyMode.NONE) { platformMonoFont
 val ComicFamily: FontFamily by lazy(LazyThreadSafetyMode.NONE) { platformComicFontFamily() }
 val ComicBoldFamily: FontFamily by lazy(LazyThreadSafetyMode.NONE) { platformComicBoldFontFamily() }
 val HuninnFamily: FontFamily by lazy(LazyThreadSafetyMode.NONE) { platformHuninnFontFamily() }
+val NeoXiHeiFamily: FontFamily by lazy(LazyThreadSafetyMode.NONE) { platformNeoXiHeiFontFamily() }
+
+internal const val CUSTOM_FONT_MAX_BYTES: Long = 48L * 1024L * 1024L
+
+/** Validates standard SFNT / OpenType / TrueType Collection font file headers. */
+internal fun isSupportedFontMagic(header: ByteArray): Boolean {
+    if (header.size < 4) return false
+    val b0 = header[0].toInt() and 0xFF
+    val b1 = header[1].toInt() and 0xFF
+    val b2 = header[2].toInt() and 0xFF
+    val b3 = header[3].toInt() and 0xFF
+    if (b0 == 0x00 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) return true // TrueType (.ttf)
+    val tag = String(byteArrayOf(header[0], header[1], header[2], header[3]), Charsets.US_ASCII)
+    return tag == "OTTO" || tag == "true" || tag == "typ1" || tag == "ttcf"
+}
+
+internal fun formatImportedFontDisplayName(rawFileName: String?): String {
+    val base = rawFileName?.substringAfterLast('/')?.substringAfterLast('\\')?.trim().orEmpty()
+    val stripped = base.replace(Regex("(?i)\\.(ttf|otf|ttc)$"), "").trim()
+    return stripped.ifBlank { l10n("Custom font", "自定义字体") }.take(40)
+}
 
 val LocalCodeFontFamily = staticCompositionLocalOf { MonoFamily }
 val LocalCodeFontSizeSp = staticCompositionLocalOf { 13 }
@@ -375,6 +399,8 @@ internal fun resolveUiFontFamily(uiFont: AppUiFont): FontFamily = when (uiFont) 
     AppUiFont.ComicSans -> ComicFamily
     AppUiFont.ComicSansBold -> ComicBoldFamily
     AppUiFont.Huninn -> HuninnFamily
+    AppUiFont.NeoXiHei -> NeoXiHeiFamily
+    AppUiFont.Custom -> platformCustomUiFontFamily() ?: NeoXiHeiFamily
 }
 
 internal fun resolveCodeFontFamily(codeFont: AppCodeFont): FontFamily = when (codeFont) {
@@ -383,6 +409,7 @@ internal fun resolveCodeFontFamily(codeFont: AppCodeFont): FontFamily = when (co
     AppCodeFont.ComicSans -> ComicFamily
     AppCodeFont.ComicSansBold -> ComicBoldFamily
     AppCodeFont.Huninn -> HuninnFamily
+    AppCodeFont.NeoXiHei -> NeoXiHeiFamily
 }
 
 @Composable
@@ -391,6 +418,7 @@ fun TrefoilTheme(
     appearance: ClientAppearanceSettings = ClientAppearanceSettings(),
     content: @Composable () -> Unit,
 ) {
+    rememberPlatformEnsureCustomFontLoaded()
     if (appLanguageOverride != appearance.language) {
         appLanguageOverride = appearance.language
     }

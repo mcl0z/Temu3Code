@@ -786,6 +786,8 @@ internal fun watchUiFontLabel(font: AppUiFont): String = when (font) {
     AppUiFont.ComicSans -> "Comic Sans"
     AppUiFont.ComicSansBold -> tr("Comic Sans Bold", "Comic Sans 粗体")
     AppUiFont.Huninn -> tr("Huninn Rounded", "粉圆体 (Huninn)")
+    AppUiFont.NeoXiHei -> tr("Neo XiHei (PingFang)", "新晰黑（苹方风）")
+    AppUiFont.Custom -> tr("Custom Font", "自定义字体")
 }
 
 @Composable
@@ -795,6 +797,7 @@ internal fun watchCodeFontLabel(font: AppCodeFont): String = when (font) {
     AppCodeFont.ComicSans -> "Comic Sans"
     AppCodeFont.ComicSansBold -> tr("Comic Sans Bold", "Comic Sans 粗体")
     AppCodeFont.Huninn -> tr("Huninn Rounded", "粉圆体 (Huninn)")
+    AppCodeFont.NeoXiHei -> tr("Neo XiHei (PingFang)", "新晰黑（苹方风）")
 }
 
 /** Dedicated full-screen watch font family & font scale settings page. */
@@ -957,7 +960,7 @@ internal fun WatchFontSettingsScreen(
         item(key = "ui-font-header", contentType = "section") {
             WatchSectionTitle(tr("UI font", "界面字体"))
         }
-        items(AppUiFont.entries, key = { "uifont:${it.wire}" }, contentType = { "font-option" }) { font ->
+        items(AppUiFont.entries.filter { it != AppUiFont.Custom || appearance.customUiFontName.isNotBlank() }, key = { "uifont:${it.wire}" }, contentType = { "font-option" }) { font ->
             val selected = appearance.uiFont == font
             WatchActionPill(
                 label = watchUiFontLabel(font),

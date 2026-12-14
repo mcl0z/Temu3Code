@@ -480,12 +480,16 @@ class ConversationUiTest {
         compose.setContent { MaterialTheme { Conversation(state.value, {}, {}, { _, _, _ -> }, submitMessage = { s, m -> sent.submissions += s to m }) } }
         compose.onNodeWithText("Steer or queue a message…").performTextInput("Then open the PR.")
         compose.onNodeWithContentDescription("Steer message").performClick()
-        compose.onNodeWithText("Waiting for server confirmation…").assertExists()
+        // Optimistic bubble enters the list immediately while the composer clears without a confirmation banner.
+        compose.onNodeWithText("Waiting for server confirmation…").assertDoesNotExist()
+        compose.onNode(hasSetTextAction()).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("")))
+        compose.onNodeWithTag("optimistic-user-message").assertExists()
+        compose.onNodeWithTag("msg-delivery-sending", useUnmergedTree = true).assertExists()
         compose.runOnIdle {
             assertEquals(listOf("Then open the PR." to FollowUpMode.Steer), sent.submissions.map { it.first.text to it.second })
             state.value = state.value.copy(queuedMessages = listOf(QueuedMessage("q", "qm", "Then open the PR.")))
         }
-        compose.onNodeWithText("Waiting for server confirmation…").assertDoesNotExist()
+        compose.onNodeWithTag("optimistic-user-message").assertDoesNotExist()
         compose.onNode(hasSetTextAction()).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("")))
     }
 
@@ -496,7 +500,7 @@ class ConversationUiTest {
         compose.onNodeWithText("Queue a message…").performTextInput("again")
         compose.onNodeWithContentDescription("Queue message").performClick()
         compose.runOnIdle { state.value = state.value.copy(queuedMessages = emptyList(), messages = state.value.messages + ConversationMessage("qm0", "user", "again")) }
-        compose.onNodeWithText("Waiting for server confirmation…").assertExists()
+        compose.onNodeWithTag("optimistic-user-message").assertExists()
     }
 
     private fun submitAndCapture(outcomes: androidx.compose.runtime.MutableState<Map<String, SendOutcome>>, consumed: MutableList<String> = mutableListOf(), sent: Sent = Sent(), state: ClientState = runningThread, text: String = "later"): Sent {
@@ -510,9 +514,9 @@ class ConversationUiTest {
     @Test fun anAcceptedOutcomeForTheSubmissionClearsTheWaitAndIsConsumed() {
         val outcomes = mutableStateOf<Map<String, SendOutcome>>(emptyMap()); val consumed = mutableListOf<String>()
         val sent = submitAndCapture(outcomes, consumed)
-        compose.onNodeWithText("Waiting for server confirmation…").assertExists()
+        compose.onNodeWithTag("optimistic-user-message").assertExists()
         compose.runOnIdle { outcomes.value = mapOf(sent.submissions.single().first.id to SendOutcome.Accepted) }
-        compose.onNodeWithText("Waiting for server confirmation…").assertDoesNotExist()
+        compose.onNodeWithTag("optimistic-user-message").assertDoesNotExist()
         compose.onNode(hasSetTextAction()).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("")))
         compose.runOnIdle { assertEquals(listOf(sent.submissions.single().first.id), consumed) }
     }
@@ -521,15 +525,15 @@ class ConversationUiTest {
         val outcomes = mutableStateOf<Map<String, SendOutcome>>(emptyMap())
         submitAndCapture(outcomes)
         compose.runOnIdle { outcomes.value = mapOf("env:other:x" to SendOutcome.Accepted, "env:other:y" to SendOutcome.Failed) }
-        compose.onNodeWithText("Waiting for server confirmation…").assertExists()
+        compose.onNodeWithTag("optimistic-user-message").assertExists()
     }
 
     @Test fun aFailedOutcomeFreesTheComposerAndKeepsTheText() {
         val outcomes = mutableStateOf<Map<String, SendOutcome>>(emptyMap())
         val sent = submitAndCapture(outcomes)
         compose.runOnIdle { outcomes.value = mapOf(sent.submissions.single().first.id to SendOutcome.Failed) }
-        compose.onNodeWithText("Waiting for server confirmation…").assertDoesNotExist()
-        compose.onNodeWithText("later").assertExists()
+        compose.onNodeWithTag("optimistic-user-message").assertDoesNotExist()
+        compose.onNode(hasSetTextAction()).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("later")))
     }
 
     @Test fun anOutcomeThatArrivedWhileTheComposerWasGoneSettlesItOnReturn() {
@@ -539,19 +543,19 @@ class ConversationUiTest {
         restoration.setContent { MaterialTheme { Conversation(runningThread, {}, {}, { _, _, _ -> }, submitMessage = { s, m -> sent.submissions += s to m }, sendOutcomes = outcomes.value) } }
         compose.onNodeWithText("Queue a message…").performTextInput("later")
         compose.onNodeWithContentDescription("Queue message").performClick()
-        compose.onNodeWithText("Waiting for server confirmation…").assertExists()
+        compose.onNodeWithTag("optimistic-user-message").assertExists()
         compose.runOnIdle { outcomes.value = mapOf(sent.submissions.single().first.id to SendOutcome.Failed) }
         restoration.emulateSavedInstanceStateRestore()
-        compose.onNodeWithText("Waiting for server confirmation…").assertDoesNotExist()
+        compose.onNodeWithTag("optimistic-user-message").assertDoesNotExist()
     }
 
     @Test fun typingAfterSubmitKeepsTheTextWhenTheSendIsAccepted() {
         val outcomes = mutableStateOf<Map<String, SendOutcome>>(emptyMap())
         val sent = submitAndCapture(outcomes)
-        compose.onNode(hasSetTextAction()).performTextInput(" and more")
+        compose.onNode(hasSetTextAction()).performTextInput("and more")
         compose.runOnIdle { outcomes.value = mapOf(sent.submissions.single().first.id to SendOutcome.Accepted) }
-        compose.onNodeWithText("Waiting for server confirmation…").assertDoesNotExist()
-        compose.onNode(hasSetTextAction()).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("later and more")))
+        compose.onNodeWithTag("optimistic-user-message").assertDoesNotExist()
+        compose.onNode(hasSetTextAction()).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("and more")))
     }
 
     @Test fun anotherClientsIdenticalQueuedMessageDoesNotDiscardTheSubmissionSoALaterFailureRestoresTheText() {
@@ -563,7 +567,7 @@ class ConversationUiTest {
         compose.onNodeWithContentDescription("Queue message").performClick()
         // Someone else queued the same text: the projection looks like a confirmation and frees the composer.
         compose.runOnIdle { state.value = state.value.copy(queuedMessages = listOf(QueuedMessage("other", "other-msg", "later"))) }
-        compose.onNodeWithText("Waiting for server confirmation…").assertDoesNotExist()
+        compose.onNodeWithTag("optimistic-user-message").assertDoesNotExist()
         compose.onNode(hasSetTextAction()).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("")))
         // Our own send then fails: the text comes back.
         compose.runOnIdle { outcomes.value = mapOf(sent.submissions.single().first.id to SendOutcome.Failed) }
@@ -684,11 +688,11 @@ class ConversationUiTest {
         restoration.setContent { MaterialTheme { Conversation(runningThread, {}, {}, { _, _, _ -> }, submitMessage = { s, m -> sent.submissions += s to m }, sendsInFlight = inFlight.value) } }
         compose.onNodeWithText("Queue a message…").performTextInput("later")
         compose.onNodeWithContentDescription("Queue message").performClick()
-        compose.onNodeWithText("Waiting for server confirmation…").assertExists()
+        compose.onNodeWithTag("optimistic-user-message").assertExists()
         // The fresh process knows neither an outcome nor an in-flight record for the restored id.
         restoration.emulateSavedInstanceStateRestore()
-        compose.onNodeWithText("Waiting for server confirmation…").assertDoesNotExist()
-        compose.onNodeWithText("later").assertExists()
+        compose.onNodeWithTag("optimistic-user-message").assertDoesNotExist()
+        compose.onNode(hasSetTextAction()).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("later")))
         compose.onNodeWithContentDescription("Queue message").assertIsEnabled()
     }
 
@@ -701,7 +705,37 @@ class ConversationUiTest {
         compose.onNodeWithContentDescription("Queue message").performClick()
         compose.runOnIdle { inFlight.value = setOf(sent.submissions.single().first.id) }
         restoration.emulateSavedInstanceStateRestore()
-        compose.onNodeWithText("Waiting for server confirmation…").assertExists()
+        compose.onNodeWithTag("optimistic-user-message").assertExists()
+    }
+
+    @Test fun auxiliaryStopButtonRemainsClickableWhileTypingInRunningThread() {
+        var stops = 0
+        compose.setContent { MaterialTheme { Conversation(runningThread, {}, { stops++ }, { _, _, _ -> }) } }
+        compose.onNodeWithTag("composer-auxiliary-stop").assertDoesNotExist()
+        compose.onNodeWithText("Queue a message…").performTextInput("draft follow up")
+        compose.onNodeWithTag("composer-auxiliary-stop").assertExists().assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(1, stops) }
+    }
+
+    @Test fun assistantDeliverablesStayHiddenUntilActiveTurnEnds() {
+        val runningState = runningThread.copy(
+            runs = listOf(ConversationRun("run", "running", turnEnded = false)),
+            messages = listOf(
+                ConversationMessage("u1", "user", "Build apk", runId = "run", ordinal = 0),
+                ConversationMessage("a1", "assistant", "Done: `/fixture/temu3code-release.apk`", runId = "run", ordinal = 1, streaming = false),
+            ),
+        )
+        val state = mutableStateOf(runningState)
+        compose.setContent { TrefoilTheme { Conversation(state.value, {}, {}, { _, _, _ -> }) } }
+        compose.onNodeWithText("temu3code-release.apk").assertDoesNotExist()
+        compose.runOnIdle {
+            state.value = runningState.copy(
+                activeRunId = null,
+                canStop = false,
+                runs = listOf(ConversationRun("run", "completed", turnEnded = true)),
+            )
+        }
+        compose.onNodeWithText("temu3code-release.apk").assertExists()
     }
 
     @Test fun queueActionsFollowTheRawWriteStateNotTheGracePeriod() {
@@ -750,7 +784,7 @@ class ConversationUiTest {
         }
         compose.onNodeWithText("What should the agent do?").performTextInput("First task")
         compose.onNodeWithContentDescription("Send message").performClick()
-        compose.onNodeWithText("Waiting for server confirmation…").assertExists()
+        compose.onNodeWithTag("optimistic-user-message").assertExists()
         // The launch is accepted: the draft clears and its thread opens, so the draft composer never sees the message.
         compose.runOnIdle {
             draft.value = null
@@ -758,7 +792,7 @@ class ConversationUiTest {
                 messages = listOf(ConversationMessage("m1", "user", "First task")))
         }
         compose.runOnIdle { draft.value = ThreadDraft("p", base.models[0]); state.value = base }
-        compose.onNodeWithText("Waiting for server confirmation…").assertDoesNotExist()
+        compose.onNodeWithTag("optimistic-user-message").assertDoesNotExist()
         compose.onNode(hasSetTextAction()).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("")))
         compose.onNodeWithText("What should the agent do?").performTextInput("Second task")
         compose.onNodeWithContentDescription("Send message").performClick()

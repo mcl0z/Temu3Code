@@ -21,9 +21,13 @@ import androidx.compose.ui.text.platform.Font
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
+import com.tajchert.trefoil.desktop.defaultDesktopDataDir
+import com.tajchert.trefoil.ui.CUSTOM_FONT_MAX_BYTES
 import com.tajchert.trefoil.ui.ImageAnnotationStroke
 import com.tajchert.trefoil.ui.ImageAnnotationTool
 import com.tajchert.trefoil.ui.computeArrowHeadPoints
+import com.tajchert.trefoil.ui.formatImportedFontDisplayName
+import com.tajchert.trefoil.ui.isSupportedFontMagic
 import com.tajchert.trefoil.ui.l10n
 import com.tajchert.trefoil.ui.tr
 import java.awt.BasicStroke
@@ -54,6 +58,7 @@ import javax.swing.SwingUtilities
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jetbrains.skia.EncodedImageFormat
 import org.jetbrains.skia.Image as SkiaImage
@@ -650,12 +655,132 @@ private val desktopHuninnFamily: FontFamily by lazy {
     }.getOrDefault(FontFamily.SansSerif)
 }
 
+private val desktopNeoXiHeiFamily: FontFamily by lazy {
+    runCatching {
+        FontFamily(
+            Font("font/lxgw_neo_xihei.ttf", FontWeight.Normal),
+            Font("font/lxgw_neo_xihei.ttf", FontWeight.Medium),
+            Font("font/lxgw_neo_xihei.ttf", FontWeight.SemiBold),
+            Font("font/lxgw_neo_xihei.ttf", FontWeight.Bold),
+        )
+    }.getOrDefault(FontFamily.SansSerif)
+}
+
 internal fun platformSystemSansFontFamily(): FontFamily = desktopSystemSansFamily
 internal fun platformInterFontFamily(): FontFamily = desktopInterFamily
 internal fun platformMonoFontFamily(): FontFamily = desktopMonoFamily
 internal fun platformComicFontFamily(): FontFamily = desktopComicFamily
 internal fun platformComicBoldFontFamily(): FontFamily = desktopComicBoldFamily
 internal fun platformHuninnFontFamily(): FontFamily = desktopHuninnFamily
+internal fun platformNeoXiHeiFontFamily(): FontFamily = desktopNeoXiHeiFamily
+
+private var desktopCustomUiFontFamily by mutableStateOf<FontFamily?>(null)
+@Volatile private var desktopCustomUiFontLoaded = false
+
+private fun desktopCustomFontFile(): File =
+    File(File(defaultDesktopDataDir(), "custom_fonts"), "ui_custom_font.ttf")
+
+private fun loadDesktopCustomFont(file: File): FontFamily? {
+    if (!file.isFile || file.length() <= 4L || file.length() > CUSTOM_FONT_MAX_BYTES) return null
+    val header = ByteArray(4)
+    val read = runCatching { file.inputStream().use { it.read(header) } }.getOrDefault(0)
+    if (read < 4 || !isSupportedFontMagic(header)) return null
+    return runCatching {
+        FontFamily(
+            Font(file, FontWeight.Normal),
+            Font(file, FontWeight.Medium),
+            Font(file, FontWeight.SemiBold),
+            Font(file, FontWeight.Bold),
+        )
+    }.getOrNull()
+}
+
+@Composable
+internal fun rememberPlatformEnsureCustomFontLoaded() {
+    LaunchedEffect(Unit) {
+        if (desktopCustomUiFontLoaded) return@LaunchedEffect
+        desktopCustomUiFontLoaded = true
+        val loaded = withContext(Dispatchers.IO) { loadDesktopCustomFont(desktopCustomFontFile()) }
+        if (loaded != null && desktopCustomUiFontFamily == null) {
+            desktopCustomUiFontFamily = loaded
+        }
+    }
+}
+
+internal fun platformCustomUiFontFamily(): FontFamily? = desktopCustomUiFontFamily
+
+@Composable
+internal fun rememberPlatformCustomFontPicker(onResult: (Result<String>) -> Unit): () -> Unit {
+    val scope = rememberCoroutineScope()
+    val latestOnResult by rememberUpdatedState(onResult)
+    return {
+        SwingUtilities.invokeLater {
+            val dialog = FileDialog(null as Frame?, l10n("Import Font (.ttf / .otf)", "导入自定义字体 (.ttf / .otf)"), FileDialog.LOAD).apply {
+                filenameFilter = FilenameFilter { _, name ->
+                    val lower = name.lowercase(Locale.ROOT)
+                    lower.endsWith(".ttf") || lower.endsWith(".otf") || lower.endsWith(".ttc")
+                }
+                isVisible = true
+            }
+            val dir = dialog.directory
+            val fileName = dialog.file
+            if (dir.isNullOrBlank() || fileName.isNullOrBlank()) return@invokeLater
+            val src = File(dir, fileName)
+            scope.launch {
+                val imported = withContext(Dispatchers.IO) {
+                    runCatching {
+                        if (!src.isFile) throw IllegalArgumentException(l10n("Selected file does not exist.", "所选文件不存在。"))
+                        if (src.length() > CUSTOM_FONT_MAX_BYTES) {
+                            throw IllegalArgumentException(l10n("Font file exceeds 48 MB limit.", "字体文件超过 48 MB 上限。"))
+                        }
+                        val header = ByteArray(4)
+                        val read = src.inputStream().use { it.read(header) }
+                        if (read < 4 || !isSupportedFontMagic(header)) {
+                            throw IllegalArgumentException(l10n("Unsupported font file. Please choose a .ttf, .otf, or .ttc font.", "不支持的字体格式，请选择 .ttf、.otf 或 .ttc 字体文件。"))
+                        }
+                        val targetDir = File(defaultDesktopDataDir(), "custom_fonts").apply { mkdirs() }
+                        val tmp = File(targetDir, "ui_custom_font.tmp")
+                        try {
+                            src.copyTo(tmp, overwrite = true)
+                            val family = loadDesktopCustomFont(tmp)
+                                ?: throw IllegalArgumentException(l10n("Desktop engine could not parse this font file.", "桌面端无法解析该字体文件。"))
+                            val dst = desktopCustomFontFile()
+                            if (dst.exists()) dst.delete()
+                            if (!tmp.renameTo(dst)) {
+                                tmp.copyTo(dst, overwrite = true)
+                                tmp.delete()
+                            }
+                            val finalFamily = loadDesktopCustomFont(dst) ?: family
+                            finalFamily to formatImportedFontDisplayName(src.name)
+                        } catch (err: Throwable) {
+                            tmp.delete()
+                            throw err
+                        }
+                    }
+                }
+                imported.onSuccess { (family, name) ->
+                    desktopCustomUiFontLoaded = true
+                    desktopCustomUiFontFamily = family
+                    latestOnResult(Result.success(name))
+                }.onFailure { err ->
+                    latestOnResult(Result.failure(err))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun rememberPlatformClearCustomFont(): () -> Unit {
+    val scope = rememberCoroutineScope()
+    return {
+        desktopCustomUiFontLoaded = true
+        desktopCustomUiFontFamily = null
+        scope.launch(Dispatchers.IO) {
+            runCatching { desktopCustomFontFile().delete() }
+        }
+    }
+}
 
 private val desktopProviderBitmapCache = ConcurrentHashMap<String, ImageBitmap>()
 private val desktopProviderVectorCache = ConcurrentHashMap<String, ImageVector>()

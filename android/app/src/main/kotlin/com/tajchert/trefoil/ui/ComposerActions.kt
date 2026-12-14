@@ -118,6 +118,16 @@ internal fun resolveComposerButton(
     return ComposerButton(action, canSend && hasContent && !waiting)
 }
 
+/**
+ * Whether an independent Stop button should sit beside Send/Steer/Queue: true whenever the thread has
+ * active work that can be stopped while the primary button is occupied by typed text or attachments.
+ */
+internal fun showsAuxiliaryStopButton(
+    state: ClientState,
+    isDraft: Boolean,
+    primaryAction: ComposerPrimary,
+): Boolean = !isDraft && state.canStop && primaryAction != ComposerPrimary.Stop
+
 internal fun composerPlaceholder(state: ClientState, isDraft: Boolean, compacting: Boolean = false): String = when {
     isDraft -> l10n("What should the agent do?", "需要代理做什么？")
     state.runningFollowUp(isDraft) -> if (state.canSteer && !compacting) {

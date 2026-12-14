@@ -128,4 +128,12 @@ class ComposerActionsTest {
         assertNotEquals(newSubmission(state, "x").id, newSubmission(state, "x").id)
         assertEquals("env:t", stopKey("env", "t"))
     }
+
+    @Test fun auxiliaryStopButtonShowsWhileRunningWithTypedContent() {
+        assertTrue(showsAuxiliaryStopButton(running, isDraft = false, primaryAction = ComposerPrimary.Queue))
+        assertTrue(showsAuxiliaryStopButton(running.copy(canSteer = true), isDraft = false, primaryAction = ComposerPrimary.Steer))
+        assertFalse(showsAuxiliaryStopButton(running, isDraft = false, primaryAction = ComposerPrimary.Stop))
+        assertFalse(showsAuxiliaryStopButton(running, isDraft = true, primaryAction = ComposerPrimary.Send))
+        assertFalse(showsAuxiliaryStopButton(idle, isDraft = false, primaryAction = ComposerPrimary.Send))
+    }
 }

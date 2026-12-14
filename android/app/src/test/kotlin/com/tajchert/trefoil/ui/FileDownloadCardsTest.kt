@@ -64,6 +64,21 @@ class FileDownloadCardsTest {
         compose.onNodeWithText("incomplete.apk").assertDoesNotExist()
     }
 
+    @Test fun assistantArtifactsDeferUntilActiveTurnFinishesWhileUserAttachmentsStayVisible() {
+        val activeRun = com.tajchert.trefoil.core.model.ConversationRun("run-2", "running")
+        val doneRun = com.tajchert.trefoil.core.model.ConversationRun("run-1", "completed", turnEnded = true)
+        val activeAssistant = ConversationMessage("a2", "assistant", "Built `/fixture/app.apk`", runId = "run-2", ordinal = 3)
+        val oldAssistant = ConversationMessage("a1", "assistant", "Built `/fixture/old.apk`", runId = "run-1", ordinal = 1)
+        val userMsg = ConversationMessage("u2", "user", "Check `/fixture/input.apk`", runId = "run-2", ordinal = 2)
+
+        assertTrue(shouldDeferMessageArtifacts(activeAssistant, activeRunId = "run-2", runs = listOf(doneRun, activeRun), turnEnded = false))
+        assertFalse(shouldDeferMessageArtifacts(oldAssistant, activeRunId = "run-2", runs = listOf(doneRun, activeRun), turnEnded = false))
+        assertFalse(shouldDeferMessageArtifacts(userMsg, activeRunId = "run-2", runs = listOf(doneRun, activeRun), turnEnded = false))
+        // Once the active turn ends (either turnEnded = true or activeRunId = null with completed run), artifacts render.
+        assertFalse(shouldDeferMessageArtifacts(activeAssistant, activeRunId = "run-2", runs = listOf(doneRun, activeRun.copy(turnEnded = true)), turnEnded = true))
+        assertFalse(shouldDeferMessageArtifacts(activeAssistant, activeRunId = null, runs = listOf(doneRun, activeRun.copy(status = "completed", turnEnded = true)), turnEnded = false))
+    }
+
     @Test fun progressCanBeCancelledAndCompletedApkActionsWorkOffline() {
         val download = androidx.compose.runtime.mutableStateOf(FileDownloadState(apk, DownloadStatus.Downloading, 12_000_000, 24_000_000))
         var cancels = 0; var installs = 0; var shares = 0

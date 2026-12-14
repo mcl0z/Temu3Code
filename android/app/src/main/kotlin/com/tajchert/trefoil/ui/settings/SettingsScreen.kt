@@ -104,6 +104,9 @@ import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.maxContentWidth
 import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import com.tajchert.trefoil.ui.platform.parsePlatformHexColor
+import com.tajchert.trefoil.ui.platform.platformCustomUiFontFamily
+import com.tajchert.trefoil.ui.platform.rememberPlatformClearCustomFont
+import com.tajchert.trefoil.ui.platform.rememberPlatformCustomFontPicker
 import com.tajchert.trefoil.ui.providerDisplayName
 import com.tajchert.trefoil.ui.resolveCodeFontFamily
 import com.tajchert.trefoil.ui.resolveUiFontFamily
@@ -955,6 +958,7 @@ private fun AppearanceSettingsSection(
             Text(tr("UI font family", "界面字体"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
             val uiFonts = listOf(
                 AppUiFont.Inter to tr("Inter", "Inter"),
+                AppUiFont.NeoXiHei to tr("Neo XiHei (PingFang)", "新晰黑（苹方风）"),
                 AppUiFont.SystemSans to tr("System Sans", "系统无衬线"),
                 AppUiFont.Serif to tr("Serif", "衬线体"),
                 AppUiFont.Monospace to tr("Monospace", "等宽"),
@@ -990,6 +994,7 @@ private fun AppearanceSettingsSection(
                                             color = c.text,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
                                         )
                                         if (isSelected) {
                                             Icon(TfIcons.Check, null, Modifier.size(16.dp), tint = c.accent)
@@ -1010,6 +1015,113 @@ private fun AppearanceSettingsSection(
                     }
                 }
             }
+            var customFontError by remember { mutableStateOf<String?>(null) }
+            val loadedCustomFont = platformCustomUiFontFamily()
+            val hasCustomFont = loadedCustomFont != null
+            val isCustomSelected = appearance.uiFont == AppUiFont.Custom && hasCustomFont
+            val customLabel = appearance.customUiFontName.takeIf { it.isNotBlank() } ?: tr("Custom font", "自定义字体")
+            val importFailFallback = tr("Failed to import font.", "导入字体失败。")
+            val pickCustomFont = rememberPlatformCustomFontPicker { result ->
+                result.onSuccess { importedName ->
+                    customFontError = null
+                    actions.onUpdateAppearance(
+                        appearance.copy(
+                            uiFont = AppUiFont.Custom,
+                            customUiFontName = importedName,
+                        ),
+                    )
+                }.onFailure { err ->
+                    customFontError = err.message ?: importFailFallback
+                }
+            }
+            val clearCustomFont = rememberPlatformClearCustomFont()
+            Surface(
+                onClick = {
+                    if (hasCustomFont) {
+                        actions.onUpdateAppearance(appearance.copy(uiFont = AppUiFont.Custom))
+                    } else {
+                        pickCustomFont()
+                    }
+                },
+                shape = RoundedCornerShape(12.dp),
+                color = if (isCustomSelected) c.accentSoft else c.s2,
+                border = BorderStroke(1.dp, if (isCustomSelected) c.accent else c.line),
+                modifier = Modifier.fillMaxWidth().focusRing(RoundedCornerShape(12.dp)).handPointer(),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = if (hasCustomFont) customLabel else tr("Custom font (.ttf / .otf)", "自定义字体（导入 .ttf / .otf）"),
+                                style = TextStyle(
+                                    fontFamily = loadedCustomFont ?: FontFamily.Default,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp,
+                                ),
+                                color = c.text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (isCustomSelected) {
+                                Icon(TfIcons.Check, null, Modifier.size(16.dp), tint = c.accent)
+                            }
+                        }
+                        Text(
+                            text = if (hasCustomFont) {
+                                tr("AaBbCc · Custom font preview", "AaBb · 已导入本地字体，点击即可切换")
+                            } else {
+                                tr("Import PingFang, WenKai, or any local font file", "支持导入真·苹方、霞鹜文楷等任意本地字体")
+                            },
+                            style = TextStyle(
+                                fontFamily = loadedCustomFont ?: FontFamily.Default,
+                                fontWeight = FontWeight.Normal,
+                                fontSize = 12.sp,
+                            ),
+                            color = c.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedButton(
+                            onClick = pickCustomFont,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(32.dp),
+                        ) {
+                            Text(
+                                if (hasCustomFont) tr("Replace", "更换") else tr("Import", "导入"),
+                                style = TrefoilType.meta,
+                                color = c.text,
+                            )
+                        }
+                        if (hasCustomFont) {
+                            TextButton(
+                                onClick = {
+                                    customFontError = null
+                                    clearCustomFont()
+                                    actions.onUpdateAppearance(
+                                        appearance.copy(
+                                            uiFont = if (appearance.uiFont == AppUiFont.Custom) AppUiFont.Inter else appearance.uiFont,
+                                            customUiFontName = "",
+                                        ),
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.height(32.dp),
+                            ) {
+                                Text(tr("Remove", "移除"), style = TrefoilType.meta, color = c.red)
+                            }
+                        }
+                    }
+                }
+            }
+            customFontError?.let { err ->
+                Text(err, style = TrefoilType.meta, color = c.red, modifier = Modifier.padding(start = 4.dp))
+            }
         }
         HorizontalDivider(color = c.line)
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1017,6 +1129,7 @@ private fun AppearanceSettingsSection(
             val codeFonts = listOf(
                 AppCodeFont.JetBrainsMono to "JetBrains Mono",
                 AppCodeFont.SystemMono to tr("System Mono", "系统等宽"),
+                AppCodeFont.NeoXiHei to tr("Neo XiHei (PingFang)", "新晰黑（苹方风）"),
                 AppCodeFont.ComicSans to "Comic Sans",
                 AppCodeFont.ComicSansBold to tr("Comic Sans Bold", "Comic Sans 粗体"),
                 AppCodeFont.Huninn to tr("Huninn (Rounded)", "粉圆体"),

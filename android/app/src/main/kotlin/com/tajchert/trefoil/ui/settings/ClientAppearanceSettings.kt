@@ -49,7 +49,9 @@ enum class AppUiFont(val wire: String) {
     Monospace("mono"),
     ComicSans("comic_sans"),
     ComicSansBold("comic_sans_bold"),
-    Huninn("huninn");
+    Huninn("huninn"),
+    NeoXiHei("neo_xihei"),
+    Custom("custom");
 
     companion object {
         fun fromWire(value: String?): AppUiFont =
@@ -62,7 +64,8 @@ enum class AppCodeFont(val wire: String) {
     SystemMono("system"),
     ComicSans("comic_sans"),
     ComicSansBold("comic_sans_bold"),
-    Huninn("huninn");
+    Huninn("huninn"),
+    NeoXiHei("neo_xihei");
 
     companion object {
         fun fromWire(value: String?): AppCodeFont =
@@ -133,6 +136,7 @@ data class ClientAppearanceSettings(
     val sideThreadOpenMode: SideThreadOpenMode = SideThreadOpenMode.Auto,
     val todoBarTucked: Boolean = false,
     val watchUiMode: WatchUiMode = WatchUiMode.Auto,
+    val customUiFontName: String = "",
 ) {
     fun toWireMap(): Map<String, String> = mapOf(
         KEY_THEME_MODE to themeMode.wire,
@@ -147,6 +151,7 @@ data class ClientAppearanceSettings(
         KEY_SIDE_THREAD_OPEN_MODE to sideThreadOpenMode.wire,
         KEY_TODO_BAR_TUCKED to todoBarTucked.toString(),
         KEY_WATCH_UI_MODE to watchUiMode.wire,
+        KEY_CUSTOM_UI_FONT_NAME to customUiFontName,
     )
 
     companion object {
@@ -162,6 +167,7 @@ data class ClientAppearanceSettings(
         private const val KEY_SIDE_THREAD_OPEN_MODE = "sideThreadOpenMode"
         private const val KEY_TODO_BAR_TUCKED = "todoBarTucked"
         private const val KEY_WATCH_UI_MODE = "watchUiMode"
+        private const val KEY_CUSTOM_UI_FONT_NAME = "customUiFontName"
 
         fun fromWireMap(map: Map<String, String>): ClientAppearanceSettings {
             val defaults = ClientAppearanceSettings()
@@ -183,6 +189,7 @@ data class ClientAppearanceSettings(
                 sideThreadOpenMode = SideThreadOpenMode.fromWire(map[KEY_SIDE_THREAD_OPEN_MODE]),
                 todoBarTucked = map[KEY_TODO_BAR_TUCKED]?.toBooleanStrictOrNull() ?: defaults.todoBarTucked,
                 watchUiMode = WatchUiMode.fromWire(map[KEY_WATCH_UI_MODE]),
+                customUiFontName = map[KEY_CUSTOM_UI_FONT_NAME]?.trim().orEmpty().take(64),
             )
         }
     }
