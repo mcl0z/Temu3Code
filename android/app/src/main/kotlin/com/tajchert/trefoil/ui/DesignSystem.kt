@@ -89,6 +89,8 @@ object TfIcons {
     val ChevronUp by lazy { strokeIcon("chevronUp", "M6 15l6-6 6 6") }
     val ChevronRight by lazy { strokeIcon("chevronRight", "M9 6l6 6-6 6") }
     val Branch by lazy { strokeIcon("branch", circle(6f, 6f, 2.2f), circle(6f, 18f, 2.2f), circle(18f, 8f, 2.2f), "M6 8.2v7.6M18 10.2c0 4-4 4.5-10.4 6.6") }
+    /** Fork a conversation from a response or the latest stable point (Lucide GitFork geometry). */
+    val Fork by lazy { strokeIcon("fork", circle(6f, 6f, 2.2f), circle(18f, 6f, 2.2f), circle(12f, 18f, 2.2f), "M6 8.2V9a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V8.2M12 12v3.8") }
     val Terminal by lazy { strokeIcon("terminal", "M5 8l4 4-4 4M12 16h7") }
     val Plus by lazy { strokeIcon("plus", "M12 5v14M5 12h14") }
     val More by lazy { strokeIcon("more", filled = listOf(circle(12f, 5f, 1.6f), circle(12f, 12f, 1.6f), circle(12f, 19f, 1.6f))) }

@@ -1766,6 +1766,36 @@ internal class DesktopAppModel(
     fun consumeSideChatResult() { _sideChat.update { it.copy(result = null) } }
     fun deleteSideChat(target: ThreadTarget) = mutation(l10n("Could not delete side chat.", "无法删除子对话。")) { client.deleteSideChat(target) }
 
+    private val forkInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    suspend fun forkThread(runId: String? = null): Result<String> {
+        val current = client.state.value
+        val environmentId = current.environment?.id
+            ?: return Result.failure(IllegalStateException(l10n("No active server.", "当前没有已连接的服务器。")))
+        if (!forkInFlight.compareAndSet(false, true)) {
+            return Result.failure(IllegalStateException(l10n("Already forking this thread.", "正在分叉当前对话，请稍候。")))
+        }
+        return try {
+            _notice.value = null
+            val forkedId = mutationsInFlight.tracked { client.forkThread(runId) }
+            selectThread(forkedId)
+            _openedThread.value = OpenThreadRequest(environmentId, forkedId)
+            Result.success(forkedId)
+        } catch (e: CancellationException) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            _notice.value = UNCERTAIN_MESSAGE
+            Result.failure(IllegalStateException(UNCERTAIN_MESSAGE, e))
+        } catch (_: UncertainOutcomeException) {
+            _notice.value = UNCERTAIN_MESSAGE
+            Result.failure(IllegalStateException(UNCERTAIN_MESSAGE))
+        } catch (e: Exception) {
+            val msg = e.message?.takeIf { it.isNotBlank() } ?: l10n("Could not fork this thread.", "无法分叉此对话。")
+            _notice.value = msg
+            Result.failure(IllegalStateException(msg, e))
+        } finally {
+            forkInFlight.set(false)
+        }
+    }
+
     fun stopThread() {
         val key = stopKey(state.value.environment?.id, state.value.selectedThreadId)
         if (!stopGuard.tryBegin(key)) return

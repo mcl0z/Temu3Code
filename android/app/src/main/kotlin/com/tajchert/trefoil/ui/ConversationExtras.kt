@@ -57,9 +57,18 @@ data class ConversationExtrasUi(
     val onBrowseFilesystem: (suspend (partialPath: String, cwd: String?) -> Result<FilesystemBrowseResult>)? = null,
     val onEnsureProjectForDirectory: (suspend (workspaceRoot: String, createIfMissing: Boolean) -> Result<Project>)? = null,
     val onRefreshProviderWorkspaceCommands: (suspend (instanceId: String, cwd: String, fresh: Boolean) -> Result<ProviderWorkspaceCommandSnapshot?>)? = null,
+    val onForkThread: (suspend (runId: String?) -> Result<String>)? = null,
 )
 
 internal val LocalConversationExtras = staticCompositionLocalOf { ConversationExtrasUi() }
+
+/** Conversation-scoped fork trigger for completed assistant responses (`thread.fork` from `runId`). */
+internal data class AssistantForkingUi(
+    val busyRunId: String? = null,
+    val onForkFromRun: ((String) -> Unit)? = null,
+)
+
+internal val LocalAssistantForking = compositionLocalOf { AssistantForkingUi() }
 
 /**
  * Conversation-scoped callback that opens the rewind/rollback dialog for a user message

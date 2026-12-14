@@ -460,6 +460,7 @@ private fun DesktopAppContent(
             onBrowseFilesystem = model::browseFilesystem,
             onEnsureProjectForDirectory = model::ensureProjectForDirectory,
             onRefreshProviderWorkspaceCommands = model::refreshProviderWorkspaceCommands,
+            onForkThread = model::forkThread,
         )
     }
 

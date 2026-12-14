@@ -3312,6 +3312,60 @@ class T3Client(
         }
         target
     }
+    /**
+     * Forks the selected thread at [runId] (or `latest_stable` when [runId] is null) into a new independent conversation
+     * (`thread.fork` without `sideChat`), waits for the shell to list it, and returns its thread id.
+     */
+    override suspend fun forkThread(runId: String?): String = mutating {
+        awaitFreshThread()
+        val target = UUID.randomUUID().toString()
+        val trimmedRunId = runId?.trim()?.takeIf { it.isNotEmpty() }
+        val (session, fork) = synchronized(lifecycleLock) {
+            requireWrite()
+            val current = state.value
+            val parentId = current.selectedThreadId ?: error("Select a thread")
+            val parent = current.threads.firstOrNull { it.id == parentId } ?: error("Select a thread")
+            check(parent.deletedAt == null) { "Deleted threads cannot be forked" }
+            if (trimmedRunId == null) {
+                check(
+                    parent.latestUserMessageAt != null ||
+                        parent.latestRunId != null ||
+                        current.messages.any { it.role == "user" || it.role == "assistant" },
+                ) { "Send a first message before forking this thread" }
+            }
+            val baseTitle = parent.title.trim().ifBlank { "Conversation" }
+            val forkTitle = "$baseTitle fork".take(120)
+            threadSession() to buildJsonObject {
+                put("type", "thread.fork")
+                put("commandId", UUID.randomUUID().toString())
+                provenance()
+                put("sourceThreadId", parentId)
+                put("targetThreadId", target)
+                put(
+                    "sourcePoint",
+                    buildJsonObject {
+                        if (trimmedRunId != null) {
+                            put("type", "run")
+                            put("runId", trimmedRunId)
+                        } else {
+                            put("type", "latest_stable")
+                        }
+                    },
+                )
+                put("title", forkTitle)
+            }
+        }
+        sendInSession(session, "thread fork", fork)
+        val epoch = session.epoch
+        val listed = withTimeoutOrNull(sideChatShellWaitMillis) {
+            state.first { s -> s.connection != ConnectionStatus.Connected || s.threads.any { it.id == target } }
+        }
+        val present = listed != null && synchronized(lifecycleLock) { epoch == generation && state.value.threads.any { it.id == target } }
+        if (!present) {
+            error("The forked thread was created, but it is not here yet. Check the thread list.")
+        }
+        target
+    }
     /* Thread handoff calls adapted from T3 Code mobile `ThreadHandoffSheet` and `HandoffRequestCard` (MIT).
      * Copyright (c) 2026 T3 Tools Inc. See licenses/T3-Code-MIT.txt.
      */

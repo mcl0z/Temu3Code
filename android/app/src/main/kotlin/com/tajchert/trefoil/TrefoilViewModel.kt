@@ -1969,6 +1969,39 @@ class TrefoilViewModel internal constructor(
             _sideChat.value = SideChatState(inFlight = false, result = result)
         }
     }
+    private val forkInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    /**
+     * Forks the selected thread at [runId] (or its latest stable point when null) into a new independent thread,
+     * then selects and opens it. Never replayed: concurrent taps while one fork is in flight are rejected.
+     */
+    internal suspend fun forkThread(runId: String? = null): Result<String> {
+        val current = client.state.value
+        val environmentId = current.environment?.id
+            ?: return Result.failure(IllegalStateException(l10n("No active server.", "当前没有已连接的服务器。")))
+        if (!forkInFlight.compareAndSet(false, true)) {
+            return Result.failure(IllegalStateException(l10n("Already forking this thread.", "正在分叉当前对话，请稍候。")))
+        }
+        return try {
+            _notice.value = null
+            val forkedId = mutationsInFlight.tracked { client.forkThread(runId) }
+            selectThread(forkedId)
+            _openedThread.value = OpenThreadRequest(environmentId, forkedId)
+            Result.success(forkedId)
+        } catch (e: CancellationException) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            _notice.value = UNCERTAIN_MESSAGE
+            Result.failure(IllegalStateException(UNCERTAIN_MESSAGE, e))
+        } catch (_: UncertainOutcomeException) {
+            _notice.value = UNCERTAIN_MESSAGE
+            Result.failure(IllegalStateException(UNCERTAIN_MESSAGE))
+        } catch (e: Exception) {
+            val msg = e.message?.takeIf { it.isNotBlank() } ?: l10n("Could not fork this thread.", "无法分叉此对话。")
+            _notice.value = msg
+            Result.failure(IllegalStateException(msg, e))
+        } finally {
+            forkInFlight.set(false)
+        }
+    }
     /**
      * Stops the selected thread (run, background work, subagents) and holds its queue. One Stop per thread is in flight at a
      * time, checked here at dispatch: a second tap, or a re-entered conversation, cannot send another.

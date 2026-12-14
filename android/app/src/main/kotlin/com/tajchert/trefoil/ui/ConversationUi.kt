@@ -750,10 +750,33 @@ internal fun Conversation(
             onRevise = if (!readOnly && draft == null && canSend) ({ resetAutoHide(); pendingComposerFocus = true }) else null,
         )
     }
+    var forkingRunId by remember(state.selectedThreadId) { mutableStateOf<String?>(null) }
+    val threadArchived = thread != null && (thread.archived || thread.archivedAt != null)
+    val canForkAssistant = !readOnly && draft == null && thread != null && thread.deletedAt == null && !threadArchived &&
+        state.canWrite && state.connection == ConnectionStatus.Connected && !state.busy && extras.onForkThread != null
+    val assistantForking = remember(canForkAssistant, forkingRunId, extras.onForkThread, scope) {
+        AssistantForkingUi(
+            busyRunId = forkingRunId,
+            onForkFromRun = if (canForkAssistant) {
+                { runId ->
+                    if (forkingRunId == null) {
+                        forkingRunId = runId
+                        scope.launch {
+                            try {
+                                extras.onForkThread?.invoke(runId)
+                            } finally {
+                                if (forkingRunId == runId) forkingRunId = null
+                            }
+                        }
+                    }
+                }
+            } else null,
+        )
+    }
     val conversationTitle = resolveConversationTitleText(draft != null, thread)
     val conversationWorking = conversationIsWorking(state.activeRunId, providerStartingUi, compactionUi.isCompacting, providerSubagentLive)
     val conversationStartingLabel = resolveStartingLabelText(compactionUi.isCompacting, providerStartingUi)
-    val hasActiveSpinners = hasActiveConversationSpinners(isWatchMode, conversationWorking, streaming, historyRow, roster, backgroundWork != null)
+    val hasActiveSpinners = hasActiveConversationSpinners(isWatchMode, conversationWorking, streaming, historyRow, roster, backgroundWork != null) || forkingRunId != null
     val sharedSpinnerAngle = if (isWatchMode) LocalSharedWorkingSpinnerAngle.current else rememberSharedWorkingSpinnerAngle(hasActiveSpinners)
     // The layout follows the width of the pane this conversation is given, never the window: a pane under 600dp is the phone UI.
     val chatWidth = com.tajchert.trefoil.ui.settings.LocalClientAppearance.current.chatWidth
@@ -764,6 +787,7 @@ internal fun Conversation(
             LocalContentColor provides c.text,
             LocalConversationLayout provides layout,
             LocalAssistantCiting provides assistantCiting,
+            LocalAssistantForking provides assistantForking,
             LocalThreadReferenceLinks provides referenceLinks,
             LocalMcpSignIn provides mcpSignIn,
             LocalMessageRewind provides onRequestRewind,

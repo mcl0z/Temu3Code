@@ -308,6 +308,7 @@ class MainActivity : ComponentActivity() {
                 onBrowseFilesystem = model::browseFilesystem,
                 onEnsureProjectForDirectory = model::ensureProjectForDirectory,
                 onRefreshProviderWorkspaceCommands = model::refreshProviderWorkspaceCommands,
+                onForkThread = model::forkThread,
             )
         }
         val promptTemplates by model.promptTemplates.collectAsStateWithLifecycle()
@@ -710,6 +711,7 @@ class MainActivity : ComponentActivity() {
                 onBrowseFilesystem = model::browseFilesystem,
                 onEnsureProjectForDirectory = model::ensureProjectForDirectory,
                 onRefreshProviderWorkspaceCommands = model::refreshProviderWorkspaceCommands,
+                onForkThread = model::forkThread,
             )
         }
         val promptTemplates by model.promptTemplates.collectAsStateWithLifecycle()

@@ -819,4 +819,60 @@ class ConversationUiTest {
         assertTrue("Expected long bubble wider than short, was $longWidth vs $shortWidth", longWidth > 250.dp)
         assertTrue("Expected long bubble capped at 86%, was $longWidth", longWidth <= 312.dp)
     }
+
+    @Test fun assistantActionBarShowsForkButtonAndPassesRunId() {
+        val forkedRunIds = mutableListOf<String?>()
+        val state = ClientState(
+            connection = ConnectionStatus.Connected,
+            canWrite = true,
+            threads = listOf(ThreadSummary("t1", "p", "Main thread", latestUserMessageAt = "2026-12-14T10:00:00Z")),
+            selectedThreadId = "t1",
+            messages = listOf(
+                ConversationMessage("u1", "user", "Build a feature", runId = "run-7"),
+                ConversationMessage("a1", "assistant", "Done building the feature.", runId = "run-7"),
+                ConversationMessage("a2", "assistant", "Legacy answer without run id.", runId = null),
+            ),
+        )
+        compose.setContent {
+            CompositionLocalProvider(
+                LocalConversationExtras provides ConversationExtrasUi(
+                    onForkThread = { runId ->
+                        forkedRunIds += runId
+                        Result.success("forked-thread")
+                    },
+                ),
+            ) {
+                MaterialTheme {
+                    Conversation(state, {}, {}, { _, _, _ -> })
+                }
+            }
+        }
+        compose.onNodeWithTag("fork-message-a1", useUnmergedTree = true).assertExists().performClick()
+        compose.onNodeWithTag("fork-message-a2", useUnmergedTree = true).assertDoesNotExist()
+        compose.runOnIdle { assertEquals(listOf("run-7"), forkedRunIds) }
+    }
+
+    @Test fun assistantActionBarHidesForkButtonWhenNotWritable() {
+        val state = ClientState(
+            connection = ConnectionStatus.Connected,
+            canWrite = false,
+            threads = listOf(ThreadSummary("t1", "p", "Main thread")),
+            selectedThreadId = "t1",
+            messages = listOf(
+                ConversationMessage("a1", "assistant", "Done.", runId = "run-7"),
+            ),
+        )
+        compose.setContent {
+            CompositionLocalProvider(
+                LocalConversationExtras provides ConversationExtrasUi(
+                    onForkThread = { Result.success("forked-thread") },
+                ),
+            ) {
+                MaterialTheme {
+                    Conversation(state, {}, {}, { _, _, _ -> })
+                }
+            }
+        }
+        compose.onNodeWithTag("fork-message-a1", useUnmergedTree = true).assertDoesNotExist()
+    }
 }

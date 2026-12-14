@@ -798,6 +798,12 @@ interface TrefoilClient {
     fun closeInspector() {}
     /** Forks the selected thread into a side chat, sends [question] there, and returns the new thread id. */
     suspend fun startSideChat(question: String): String { error("Side chats are unavailable") }
+    /**
+     * Forks the selected thread at [runId] (or its latest stable point when [runId] is null) into a new independent thread
+     * (`thread.fork` with a client-chosen target id), waits for the shell to list it, and returns its thread id.
+     * Never replayed: an uncertain fork fails the session rather than creating a duplicate.
+     */
+    suspend fun forkThread(runId: String? = null): String { error("Forking threads is unavailable") }
     /** Linked machines [threadId] can move to (`threadHandoff.options`); read-only. Only when [ClientState.threadHandoffSupported]. */
     suspend fun handoffOptions(threadId: String): List<ThreadHandoffOption> { error("Moving threads is unavailable") }
     /** Moves [threadId] to [environmentId] (`threadHandoff.start`), answering the request [turnItemId] when set. Sent once. */

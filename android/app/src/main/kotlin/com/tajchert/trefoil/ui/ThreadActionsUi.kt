@@ -25,6 +25,7 @@ import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.platform.PlatformSnoozeDateTimeDialog
 import java.net.URLEncoder
 import java.time.*
+import kotlinx.coroutines.launch
 
 internal fun threadCopyReference(target: ThreadTarget): String {
     fun segment(value: String) = URLEncoder.encode(value, "UTF-8").replace("+", "%20").replace(".", "%2E").replace("*", "%2A")
@@ -95,6 +96,8 @@ internal fun ThreadActionsDropdown(
         var runtimeModeOpen by rememberSaveable { mutableStateOf(false) }
         var iconEditorOpen by rememberSaveable { mutableStateOf(false) }
         var confirmDelete by rememberSaveable { mutableStateOf(false) }
+        var forking by remember(thread.id) { mutableStateOf(false) }
+        val scope = rememberCoroutineScope()
         val clipboard = LocalClipboardManager.current
         val isArchived = thread.archived || thread.archivedAt != null
         val canManageDeleted = state.canWriteThreads && state.connection == ConnectionStatus.Connected && !state.busy && thread.deletedAt == null
@@ -117,6 +120,24 @@ internal fun ThreadActionsDropdown(
                 DropdownMenuItem(text = { Text(tr("Change project…", "更换项目…")) }, leadingIcon = { Icon(TfIcons.File, null, Modifier.size(18.dp)) }, onClick = { close(); onChangeProject() })
             }
             val extras = LocalConversationExtras.current
+            val onForkThread = extras.onForkThread
+            val hasForkableHistory = thread.latestUserMessageAt != null || thread.latestRunId != null || state.messages.any { it.role == "user" || it.role == "assistant" }
+            val canForkThread = onForkThread != null && thread.id == state.selectedThreadId && writable && state.canWrite && hasForkableHistory
+            if (canForkThread) {
+                DropdownMenuItem(
+                    text = { Text(if (forking) tr("Forking…", "正在分叉…") else tr("Fork conversation", "分叉当前对话")) },
+                    leadingIcon = { Icon(TfIcons.Fork, null, Modifier.size(18.dp), tint = Tf.colors.muted) },
+                    enabled = !forking,
+                    onClick = {
+                        if (forking) return@DropdownMenuItem
+                        close()
+                        forking = true
+                        scope.launch {
+                            try { onForkThread.invoke(null) } finally { forking = false }
+                        }
+                    },
+                )
+            }
             val onSetRuntimeMode = extras.onSetRuntimeMode
             val canSetRuntimeMode = onSetRuntimeMode != null && thread.id == state.selectedThreadId
             if (canSetRuntimeMode) {
