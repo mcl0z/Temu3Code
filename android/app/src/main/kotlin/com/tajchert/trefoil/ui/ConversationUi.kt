@@ -2017,7 +2017,7 @@ internal fun ConversationComposer(
                                 ) {
                                     AuxiliaryStopButton(
                                         enabled = state.canWrite && !stopPending,
-                                        buttonSize = 36.dp,
+                                        buttonSize = 38.dp,
                                         stop = stop,
                                     )
                                 }
@@ -2069,7 +2069,7 @@ internal fun ConversationComposer(
                             ) {
                                 AuxiliaryStopButton(
                                     enabled = state.canWrite && !stopPending,
-                                    buttonSize = if (layout.wide) 40.dp else 38.dp,
+                                    buttonSize = if (layout.wide) 48.dp else 44.dp,
                                     stop = stop,
                                 )
                             }
@@ -2226,7 +2226,7 @@ private fun AuxiliaryStopButton(
                 .semantics { contentDescription = stopLabel; role = Role.Button },
         ) {
             Box(contentAlignment = Alignment.Center) {
-                Icon(TfIcons.Stop, null, Modifier.size(18.dp), tint = c.red)
+                Icon(TfIcons.Stop, null, Modifier.size(if (buttonSize >= 44.dp) 20.dp else 18.dp), tint = c.red)
             }
         }
     }

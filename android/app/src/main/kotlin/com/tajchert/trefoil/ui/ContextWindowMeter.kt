@@ -7,6 +7,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -123,36 +124,39 @@ internal fun ComposerContextRingButton(
         label = "context-window-ring",
     )
 
+    val pillShape = if (showLabel) RoundedCornerShape(16.dp) else CircleShape
+    val sizeModifier = if (showLabel) Modifier.height(32.dp) else Modifier.size(32.dp)
+
     TfTooltip(tooltipText) {
         Surface(
-            shape = RoundedCornerShape(16.dp),
+            shape = pillShape,
             color = containerColor,
             border = BorderStroke(0.75.dp, borderColor),
             modifier = modifier
-                .height(30.dp)
-                .clip(RoundedCornerShape(16.dp))
+                .then(sizeModifier)
+                .clip(pillShape)
                 .semantics {
                     contentDescription = tooltipText
                     role = Role.Button
                 }
-                .focusRing(RoundedCornerShape(16.dp))
+                .focusRing(pillShape)
                 .handPointer(true)
                 .clickable(role = Role.Button, onClick = onClick)
                 .testTag("composer-context-ring"),
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = if (showLabel) 8.dp else 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                ContextRingGlyph(
-                    fraction = animatedFraction,
-                    indeterminate = usage.usedPercentage == null,
-                    trackColor = c.line,
-                    progressColor = ringColor,
-                    size = 14.dp,
-                )
-                if (showLabel) {
+            if (showLabel) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    ContextRingGlyph(
+                        fraction = animatedFraction,
+                        indeterminate = usage.usedPercentage == null,
+                        trackColor = c.line,
+                        progressColor = ringColor,
+                        size = 15.dp,
+                    )
                     Text(
                         text = summary,
                         style = TrefoilType.meta.copy(
@@ -161,6 +165,16 @@ internal fun ComposerContextRingButton(
                         ),
                         color = textColor,
                         maxLines = 1,
+                    )
+                }
+            } else {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    ContextRingGlyph(
+                        fraction = animatedFraction,
+                        indeterminate = usage.usedPercentage == null,
+                        trackColor = c.line,
+                        progressColor = ringColor,
+                        size = 16.dp,
                     )
                 }
             }
