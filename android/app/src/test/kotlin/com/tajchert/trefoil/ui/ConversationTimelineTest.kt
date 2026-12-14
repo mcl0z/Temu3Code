@@ -19,13 +19,23 @@ class ConversationTimelineTest {
         assertFalse(ToolActivity("b", "Checkpoint", detail = "completed").hasExpandableDetail())
         assertTrue(ToolActivity("c", "Checkpoint", diffStr = "+change").hasExpandableDetail())
     }
-    @Test fun filesInCommentaryStayVisibleAfterSuccessfulRunFolds() {
+    @Test fun fileLinkCommentaryFoldsIntoSingleWorkedRowWhileInlineImagesStayVisible() {
         val entries = conversationTimeline(listOf(
-            ConversationMessage("artifact", "assistant", "Path: `/fixture/output.apk`", runId = "r", ordinal = 1),
+            ConversationMessage("artifact", "assistant", "Reading [WatchConversationScreen.kt](file:///src/WatchConversationScreen.kt)", runId = "r", ordinal = 1),
             ConversationMessage("answer", "assistant", "Ready to test", runId = "r", ordinal = 3)),
+            listOf(
+                ToolActivity("think", "Thinking", kind = "reasoning", status = "completed", runId = "r", ordinal = 0),
+                ToolActivity("test", "Test", status = "completed", runId = "r", ordinal = 2),
+            ))
+        val folded = foldConversationTimeline(entries, runs = listOf(ConversationRun("r", "completed", completedAt = "2026-12-14T10:00:00Z")))
+        assertEquals(listOf("run:r", "message:answer"), folded.map { it.key })
+
+        val withInlineImage = conversationTimeline(listOf(
+            ConversationMessage("img", "assistant", "Screenshot:\n![shot](/fixture/shot.png)", runId = "r", ordinal = 1),
+            ConversationMessage("answer", "assistant", "Done", runId = "r", ordinal = 3)),
             listOf(ToolActivity("test", "Test", status = "completed", runId = "r", ordinal = 2)))
-        val folded = foldConversationTimeline(entries, runs = listOf(ConversationRun("r", "completed")))
-        assertTrue(folded.any { it is ConversationEntry.Message && it.message.id == "artifact" })
+        val foldedImg = foldConversationTimeline(withInlineImage, runs = listOf(ConversationRun("r", "completed", completedAt = "2026-12-14T10:00:00Z")))
+        assertTrue(foldedImg.any { it is ConversationEntry.Message && it.message.id == "img" })
     }
     @Test fun prominentPlansAndNoticesNeverJoinOrdinaryWorkOrDisappearIntoSuccessfulFold() {
         val activities = listOf(

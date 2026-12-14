@@ -217,7 +217,9 @@ internal fun foldConversationTimeline(
             status !in failedToolStatuses &&
             (kind != "subagent" || subagentId == null || subagentId !in activeSubagentIds)
     fun hidden(entry: ConversationEntry): Boolean = entry.runId in foldable && when (entry) {
-        is ConversationEntry.Message -> entry.message.role == "assistant" && entry.key != entry.runId?.let { finalByRun[it] }?.key && entry.message.remoteFiles().isEmpty()
+        // Turn deliverables are consolidated under the final response by `resolveAssistantTurnArtifacts`, so intermediate
+        // progress messages that cite file paths fold cleanly into one "Worked for" row (only inline images stay visible).
+        is ConversationEntry.Message -> entry.message.role == "assistant" && entry.key != entry.runId?.let { finalByRun[it] }?.key && inlineMarkdownImagePaths(entry.message.text).isEmpty()
         is ConversationEntry.Activities -> entry.activities.none { it.standalone } && !entry.containsActiveSubagent()
         is ConversationEntry.HtmlRender, is ConversationEntry.Work -> false
     }

@@ -674,6 +674,18 @@ fun WatchApp(
                                     val onOpenBrowserForThread = remember(route.threadId) {
                                         { push(WatchRoute.Browser(route.threadId)) }
                                     }
+                                    val conversationExtras = LocalConversationExtras.current
+                                    val onCompactFromInfo = remember(route.threadId) {
+                                        {
+                                            onSend("/compact")
+                                            onPop()
+                                        }
+                                    }
+                                    val onForkFromInfo: (suspend () -> Result<String>)? = remember(conversationExtras.onForkThread) {
+                                        conversationExtras.onForkThread?.let { fork ->
+                                            { fork(null) }
+                                        }
+                                    }
                                     WatchThreadInfoScreen(
                                         state = routeState,
                                         threadId = route.threadId,
@@ -684,6 +696,8 @@ fun WatchApp(
                                         onOpenBrowser = onOpenBrowserForThread,
                                         onThreadAction = onThreadAction,
                                         onLeaveThread = onPopToHome,
+                                        onCompactContext = onCompactFromInfo,
+                                        onForkThread = onForkFromInfo,
                                     )
                                 }
 

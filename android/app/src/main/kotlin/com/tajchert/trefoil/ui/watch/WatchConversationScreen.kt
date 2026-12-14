@@ -101,6 +101,7 @@ internal data class WatchChatChromeState(
     val statusKind: WatchChatStatusKind = WatchChatStatusKind.Idle,
     val canWrite: Boolean = false,
     val stopPending: Boolean = false,
+    val contextWindow: ContextWindowUsage? = null,
 )
 
 private val LocalWatchChatChromeState = compositionLocalOf { WatchChatChromeState() }
@@ -323,6 +324,7 @@ private fun BoxScope.WatchTopBarsOverlay(
     }
 
     // Top arc-positioned status + clock bar (clock isolated in WatchClockText leaf composable)
+    val chromeState = LocalWatchChatChromeState.current
     AnimatedVisibility(
         visible = !watchChrome.barsVisible,
         modifier = Modifier.align(Alignment.TopCenter),
@@ -333,12 +335,12 @@ private fun BoxScope.WatchTopBarsOverlay(
             statusText = topStatusText,
             dotColor = statusColor,
             working = effectiveKind == WatchChatStatusKind.Working,
+            contextWindow = chromeState.contextWindow,
             onClick = onExpandBars,
         )
     }
 
     // Swipe-down (or tap top status) compact navigation/action header
-    val chromeState = LocalWatchChatChromeState.current
     AnimatedVisibility(
         visible = watchChrome.barsVisible,
         modifier = Modifier.align(Alignment.TopCenter),
@@ -1296,6 +1298,7 @@ private fun WatchTopStatusArcBar(
     statusText: String,
     dotColor: Color,
     working: Boolean,
+    contextWindow: ContextWindowUsage? = null,
     onClick: () -> Unit,
 ) {
     val c = Tf.colors
@@ -1340,6 +1343,28 @@ private fun WatchTopStatusArcBar(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
             )
+            if (contextWindow != null) {
+                val tone = contextWindowTone(contextWindow.usedPercentage)
+                val ctxColor = when (tone) {
+                    ContextWindowTone.Normal -> c.muted
+                    ContextWindowTone.Warning -> c.amber
+                    ContextWindowTone.Critical -> c.red
+                }
+                Text(
+                    text = "·",
+                    style = TrefoilType.meta.copy(fontSize = 11.sp),
+                    color = c.muted,
+                )
+                Text(
+                    text = contextWindowSummaryLabel(contextWindow),
+                    style = TrefoilType.meta.copy(
+                        fontSize = 10.5.sp,
+                        fontWeight = if (tone == ContextWindowTone.Normal) FontWeight.Medium else FontWeight.SemiBold,
+                    ),
+                    color = ctxColor,
+                    maxLines = 1,
+                )
+            }
             Text(
                 text = "·",
                 style = TrefoilType.meta.copy(fontSize = 11.sp),
@@ -1906,11 +1931,13 @@ internal fun WatchConversationScreen(
         isWorking -> WatchChatStatusKind.Working
         else -> WatchChatStatusKind.Idle
     }
-    val chromeState = remember(statusKind, canWrite, isStopPending) {
+    val contextWindow = if (activeDraft == null) state.contextWindow else null
+    val chromeState = remember(statusKind, canWrite, isStopPending, contextWindow) {
         WatchChatChromeState(
             statusKind = statusKind,
             canWrite = canWrite,
             stopPending = isStopPending,
+            contextWindow = contextWindow,
         )
     }
 

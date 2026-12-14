@@ -1,6 +1,7 @@
 package com.tajchert.trefoil.ui.watch
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -17,13 +18,20 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.core.session.formatContextWindowTokens
 import com.tajchert.trefoil.ui.*
+import kotlinx.coroutines.launch
 import com.tajchert.trefoil.ui.screens.aggregateBrowserPhase
 import com.tajchert.trefoil.ui.screens.color
 import com.tajchert.trefoil.ui.screens.label
@@ -53,8 +61,12 @@ internal fun WatchThreadInfoScreen(
     onOpenBrowser: () -> Unit,
     onThreadAction: (ThreadTarget, ThreadAction, String?) -> Unit,
     onLeaveThread: () -> Unit,
+    onCompactContext: (() -> Unit)? = null,
+    onForkThread: (suspend () -> Result<String>)? = null,
 ) {
     val c = Tf.colors
+    val scope = rememberCoroutineScope()
+    var forking by remember(threadId) { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val thread = remember(state.threads, threadId) { state.threads.firstOrNull { it.id == threadId } }
     val effectiveProjectId = draft?.projectId ?: thread?.projectId
@@ -125,6 +137,18 @@ internal fun WatchThreadInfoScreen(
                             )
                         }
                     }
+                }
+            }
+
+            val contextWindow = if (draft == null) state.contextWindow else null
+            if (contextWindow != null) {
+                item(key = "info-context-window") {
+                    WatchContextWindowCard(
+                        usage = contextWindow,
+                        canCompact = onCompactContext != null &&
+                            contextWindowCompactAvailable(state, draft, waiting = false, compacting = false),
+                        onCompact = { onCompactContext?.invoke() },
+                    )
                 }
             }
 
@@ -201,7 +225,38 @@ internal fun WatchThreadInfoScreen(
                 val target = ThreadTarget(envId, thread.id)
                 val pinned = thread.pinnedAt != null
                 val archived = thread.archived || thread.archivedAt != null
+                val hasForkableHistory = thread.latestUserMessageAt != null ||
+                    thread.latestRunId != null ||
+                    state.messages.any { it.role == "user" || it.role == "assistant" }
+                val canFork = draft == null &&
+                    !archived &&
+                    thread.deletedAt == null &&
+                    state.connection == ConnectionStatus.Connected &&
+                    state.canWrite &&
+                    !state.busy &&
+                    onForkThread != null &&
+                    hasForkableHistory
                 item(key = "info-section-actions") { WatchSectionTitle(tr("Thread actions", "对话管理")) }
+                if (canFork) {
+                    item(key = "info-fork") {
+                        WatchActionPill(
+                            label = if (forking) tr("Forking…", "正在分叉…") else tr("Fork conversation", "分叉对话"),
+                            icon = TfIcons.Fork,
+                            enabled = !forking,
+                            onClick = {
+                                if (forking) return@WatchActionPill
+                                forking = true
+                                scope.launch {
+                                    try {
+                                        onForkThread?.invoke()
+                                    } finally {
+                                        forking = false
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
                 item(key = "info-pin") {
                     WatchActionPill(
                         label = if (pinned) tr("Unpin", "取消置顶") else tr("Pin thread", "置顶对话"),
@@ -237,6 +292,147 @@ internal fun WatchThreadInfoScreen(
                     )
                 }
             }
+    }
+}
+
+@Composable
+private fun WatchContextWindowCard(
+    usage: ContextWindowUsage,
+    canCompact: Boolean,
+    onCompact: () -> Unit,
+) {
+    val c = Tf.colors
+    val tone = contextWindowTone(usage.usedPercentage)
+    val accentColor = when (tone) {
+        ContextWindowTone.Normal -> c.accent
+        ContextWindowTone.Warning -> c.amber
+        ContextWindowTone.Critical -> c.red
+    }
+    val badgeBg = when (tone) {
+        ContextWindowTone.Normal -> c.accentSoft
+        ContextWindowTone.Warning -> c.amberSoft
+        ContextWindowTone.Critical -> c.red.copy(alpha = 0.16f)
+    }
+    val summaryLabel = contextWindowSummaryLabel(usage)
+    val usedShort = formatContextWindowTokens(usage.usedTokens)
+    val maxShort = usage.maxTokens?.let(::formatContextWindowTokens)
+    val remainingShort = usage.remainingTokens?.let(::formatContextWindowTokens)
+    val threshold = usage.autoCompactThreshold
+    val thresholdFraction = if (threshold != null && usage.maxTokens != null && usage.maxTokens!! > 0L && threshold < usage.maxTokens!!) {
+        (threshold.toFloat() / usage.maxTokens!!.toFloat()).coerceIn(0.05f, 0.98f)
+    } else null
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = c.s1,
+        border = BorderStroke(1.dp, if (tone == ContextWindowTone.Normal) c.line else accentColor.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("watch-context-window-card"),
+    ) {
+        Column(Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = tr("Context window", "上下文窗口"),
+                    style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+                    color = c.text,
+                )
+                Surface(shape = RoundedCornerShape(8.dp), color = badgeBg) {
+                    Text(
+                        text = summaryLabel,
+                        style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                        color = accentColor,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            if (usage.usedPercentage != null) {
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp),
+                ) {
+                    val barH = 5.dp.toPx()
+                    val topY = (size.height - barH) / 2f
+                    val radius = CornerRadius(barH / 2f, barH / 2f)
+                    drawRoundRect(
+                        color = c.s2,
+                        topLeft = Offset(0f, topY),
+                        size = Size(size.width, barH),
+                        cornerRadius = radius,
+                    )
+                    val fraction = (usage.usedPercentage!! / 100f).coerceIn(0f, 1f)
+                    val fillW = (size.width * fraction).coerceAtLeast(if (fraction > 0f) barH else 0f)
+                    if (fillW > 0f) {
+                        drawRoundRect(
+                            color = accentColor,
+                            topLeft = Offset(0f, topY),
+                            size = Size(fillW, barH),
+                            cornerRadius = radius,
+                        )
+                    }
+                    if (thresholdFraction != null) {
+                        val x = size.width * thresholdFraction
+                        drawLine(
+                            color = c.muted,
+                            start = Offset(x, 0f),
+                            end = Offset(x, size.height),
+                            strokeWidth = 1.5.dp.toPx(),
+                            cap = StrokeCap.Round,
+                        )
+                    }
+                }
+            }
+            val tokenLine = buildString {
+                append(usedShort)
+                if (maxShort != null) append(" / $maxShort") else append(" tokens")
+                if (remainingShort != null) append(" · ").append(tr("$remainingShort left", "余 $remainingShort"))
+            }
+            Text(
+                text = tokenLine,
+                style = TrefoilType.meta.copy(fontSize = 10.5.sp),
+                color = c.muted,
+                maxLines = 2,
+            )
+            if (threshold != null && threshold > 0L) {
+                Text(
+                    text = tr(
+                        "Auto-compact ~${formatContextWindowTokens(threshold)}",
+                        "自动压缩阈值约 ${formatContextWindowTokens(threshold)}",
+                    ),
+                    style = TrefoilType.meta.copy(fontSize = 10.sp),
+                    color = c.muted,
+                    maxLines = 1,
+                )
+            }
+            if (canCompact) {
+                Surface(
+                    onClick = onCompact,
+                    shape = RoundedCornerShape(18.dp),
+                    color = c.accentSoft,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 36.dp)
+                        .testTag("watch-context-compact-button"),
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = tr("Compact (/compact)", "压缩上下文 (/compact)"),
+                            style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+                            color = c.accent,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
