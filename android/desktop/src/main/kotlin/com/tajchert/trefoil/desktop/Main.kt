@@ -228,6 +228,7 @@ private fun DesktopAppContent(
     val issueStart by model.issueStart.collectAsState()
     val issueLinkNotice by model.issueLinkNotice.collectAsState()
     val hideTestFiles by model.hideTestFiles.collectAsState()
+    val limitOrder by model.limitOrder.collectAsState()
     val portBrowser by model.portForwards.browser.collectAsState()
     val stoppedForwards by model.portForwards.stoppedNotices.collectAsState()
     val refreshing by model.isRefreshing.collectAsState()
@@ -376,7 +377,7 @@ private fun DesktopAppContent(
             onRunStorageCleanup = model::runStorageCleanup,
             providerActionBusy = providerActionBusy,
             settingsNotice = settingsNotice,
-            appVersionLabel = "v0.35.6",
+            appVersionLabel = "v0.36.0",
         )
     }
 
@@ -559,11 +560,13 @@ private fun DesktopAppContent(
                 onStop = model::stopThread,
                 onCancelQueued = model::cancelQueued,
                 onSteerQueued = model::steerQueued,
+                onReorderQueued = model::reorderQueued,
                 onResumeQueue = model::resumeQueue,
                 onStopSubagent = model::stopSubagent,
                 onOpenInspector = model::openInspector,
                 onCloseInspector = model::closeInspector,
                 onThreadAction = model::threadAction,
+                onLoadOlderThreads = model::loadOlderSettledThreads,
                 isRefreshing = refreshing,
                 onRefresh = model::refresh,
                 composerDrafts = composerDraftUi,
@@ -616,6 +619,8 @@ private fun DesktopAppContent(
                 onKeepConnectedChange = {},
                 agentNotifications = false,
                 onAgentNotificationsChange = {},
+                limitOrder = limitOrder,
+                onLimitOrderChange = model::setLimitOrder,
                 changes = changesUi,
                 pullRequests = pullRequestUi,
                 appearance = appearance,

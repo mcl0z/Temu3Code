@@ -51,6 +51,7 @@ internal fun WatchThreadListScreen(
     onOpenUsage: () -> Unit = {},
     onOpenSsh: () -> Unit,
     onOpenBrowser: () -> Unit,
+    onLoadOlderThreads: (String?) -> Unit = {},
 ) {
     val c = Tf.colors
     val readUi = LocalThreadReadUi.current
@@ -91,9 +92,30 @@ internal fun WatchThreadListScreen(
         }
     }
 
-    val derivedShelves = remember(state.threads, envId, now) {
+    val older = state.olderSettled
+    val olderUnloaded = remember(older, state.threads) { older?.unloaded(null, state.threads) ?: 0 }
+    val olderHidden = remember(older, state.threads) { older?.hidden(null, state.threads) ?: 0 }
+    val olderCanLoadMore = remember(older, state.threads) { older?.canLoadMore(null, state.threads) == true }
+    val olderStatus = older?.pages?.get(null)?.status ?: OlderSettledStatus.Ready
+    val olderLoadedCount = older?.pages?.get(null)?.loaded ?: 0
+
+    val derivedShelves = remember(state.threads, older, olderCanLoadMore, envId, now) {
         val shelves = threadShelves(state.threads, now)
-        val allSections = threadSections(shelves, ThreadFilter.All)
+        val rawAllSections = threadSections(shelves, ThreadFilter.All)
+        val allSections = if (older == null) {
+            rawAllSections
+        } else {
+            val fitted = rawAllSections.map { section ->
+                if (section.title == "Settled") section.copy(threads = section.threads.filter { older.listsSettled(it, null) }) else section
+            }
+            val withSettled = if (olderCanLoadMore && fitted.none { it.title == "Settled" }) {
+                val at = fitted.indexOfFirst { it.title == "Archived" }.takeIf { it >= 0 } ?: fitted.size
+                fitted.toMutableList().apply { add(at, ThreadSection("Settled", emptyList(), folded = true)) }
+            } else {
+                fitted
+            }
+            withSettled.filter { it.threads.isNotEmpty() || (it.title == "Settled" && olderCanLoadMore) }
+        }
         val sectionMap = allSections.associateBy { it.title }
         val needsChipThreads = threadSections(shelves, ThreadFilter.NeedsYou).flatMap { it.threads }
         val workingThreads = threadSections(shelves, ThreadFilter.Working).flatMap { it.threads }
@@ -107,8 +129,8 @@ internal fun WatchThreadListScreen(
     val recentThreads = sectionMap["Recent"]?.threads.orEmpty()
     val settledThreads = sectionMap["Settled"]?.threads.orEmpty()
     val archivedThreads = sectionMap["Archived"]?.threads.orEmpty()
-    val totalActiveCount = remember(allSections) {
-        allSections.filterNot { it.title == "Archived" }.sumOf { it.threads.size }
+    val totalActiveCount = remember(allSections, olderUnloaded, olderHidden) {
+        allSections.filterNot { it.title == "Archived" }.sumOf { it.threads.size } + olderUnloaded + olderHidden
     }
 
     val unreadIds = remember(recentThreads, envId, readUi.readWatermarks, now) {
@@ -137,14 +159,14 @@ internal fun WatchThreadListScreen(
     }
 
     val visibleSections: List<ThreadSection> = remember(
-        filter, allSections, needsThreads, workingThreads, recentThreads, unreadIds, settledThreads, archivedThreads,
+        filter, allSections, needsThreads, workingThreads, recentThreads, unreadIds, settledThreads, archivedThreads, olderCanLoadMore,
     ) {
         when (filter) {
             WatchListFilter.All -> allSections
             WatchListFilter.NeedsYou -> listOf(ThreadSection("Needs you", needsThreads)).filter { it.threads.isNotEmpty() }
             WatchListFilter.Working -> listOf(ThreadSection("Working", workingThreads)).filter { it.threads.isNotEmpty() }
             WatchListFilter.Unread -> listOf(ThreadSection("Unread", recentThreads.filter { it.id in unreadIds })).filter { it.threads.isNotEmpty() }
-            WatchListFilter.Settled -> listOf(ThreadSection("Settled", settledThreads, folded = false)).filter { it.threads.isNotEmpty() }
+            WatchListFilter.Settled -> listOf(ThreadSection("Settled", settledThreads, folded = false)).filter { it.threads.isNotEmpty() || olderCanLoadMore }
             WatchListFilter.Archived -> listOf(ThreadSection("Archived", archivedThreads, folded = false)).filter { it.threads.isNotEmpty() }
         }
     }
@@ -154,9 +176,14 @@ internal fun WatchThreadListScreen(
     val providers = state.providers
     val connection = state.connection
 
-    val shownThreadsBySection = remember(visibleSections, filter) {
+    val shownThreadsBySection = remember(visibleSections, filter, olderLoadedCount) {
         visibleSections.associate { section ->
-            val limit = if (filter == WatchListFilter.All && section.title in CAPPED_WATCH_SECTIONS) 25 else section.threads.size
+            val limit = when {
+                filter != WatchListFilter.All -> section.threads.size
+                section.title == "Settled" && olderLoadedCount > 0 -> section.threads.size
+                section.title in CAPPED_WATCH_SECTIONS -> 25
+                else -> section.threads.size
+            }
             section.title to if (section.threads.size <= limit) section.threads else section.threads.take(limit)
         }
     }
@@ -375,10 +402,10 @@ internal fun WatchThreadListScreen(
                     selected = filter == WatchListFilter.Unread,
                     onClick = { filter = if (filter == WatchListFilter.Unread) WatchListFilter.All else WatchListFilter.Unread },
                 )
-                if (settledThreads.isNotEmpty()) {
+                if (settledThreads.isNotEmpty() || olderCanLoadMore) {
                     WatchMetricChip(
                         label = tr("Settled", "已结束"),
-                        count = settledThreads.size,
+                        count = settledThreads.size + olderUnloaded + olderHidden,
                         dotColor = c.muted,
                         selected = filter == WatchListFilter.Settled,
                         onClick = { filter = if (filter == WatchListFilter.Settled) WatchListFilter.All else WatchListFilter.Settled },
@@ -435,12 +462,13 @@ internal fun WatchThreadListScreen(
                 }
                 val displayTitle = watchSectionDisplayTitle(section.title)
                 val shelfUnread = if (section.title == "Recent") unreadIds.size else 0
+                val shelfCount = section.threads.size + if (section.title == "Settled") olderUnloaded + olderHidden else 0
 
                 item(key = "watch-sec:${section.title}", contentType = "watch-section") {
                     WatchPhoneShelfHeader(
                         title = displayTitle,
                         rawTitle = section.title,
-                        count = section.threads.size,
+                        count = shelfCount,
                         open = isOpen,
                         quietFoldedStyle = isQuietFolded,
                         unreadCount = shelfUnread,
@@ -496,6 +524,17 @@ internal fun WatchThreadListScreen(
                             animationsOff = animationsOff,
                             onThreadClick = onThreadClick,
                         )
+                    }
+                    if (section.title == "Settled" && olderCanLoadMore && (filter == WatchListFilter.All || filter == WatchListFilter.Settled)) {
+                        item(key = "watch-older-settled", contentType = "watch-older") {
+                            WatchLoadOlderThreadsPill(
+                                unloaded = olderUnloaded,
+                                status = olderStatus,
+                                enabled = connection == ConnectionStatus.Connected,
+                                animationsOff = animationsOff,
+                                onLoadOlder = { onLoadOlderThreads(null) },
+                            )
+                        }
                     }
                 }
             }
@@ -566,6 +605,72 @@ internal fun WatchThreadListScreen(
 }
 
 private val CAPPED_WATCH_SECTIONS = setOf("Recent", "Settled", "Archived")
+
+@Composable
+private fun WatchLoadOlderThreadsPill(
+    unloaded: Int,
+    status: OlderSettledStatus,
+    enabled: Boolean,
+    animationsOff: Boolean,
+    onLoadOlder: () -> Unit,
+) {
+    val c = Tf.colors
+    val loading = status == OlderSettledStatus.Loading
+    val failed = status == OlderSettledStatus.Failed
+    val clickable = enabled && !loading
+    val label = when {
+        loading -> tr("Loading…", "加载中…")
+        failed -> tr("Retry", "重试")
+        unloaded > 0 -> tr("Load older ($unloaded)", "加载更早对话 ($unloaded)")
+        else -> tr("Load older", "加载更早对话")
+    }
+    val containerColor = when {
+        failed -> c.red.copy(alpha = 0.14f)
+        else -> c.s2
+    }
+    val borderColor = when {
+        failed -> c.red.copy(alpha = 0.55f)
+        else -> c.line
+    }
+    val contentColor = when {
+        failed -> c.red
+        !clickable -> c.muted
+        else -> c.text
+    }
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp, bottom = 2.dp)
+            .clip(CircleShape)
+            .clickable(enabled = clickable, onClick = onLoadOlder),
+        shape = CircleShape,
+        color = containerColor,
+        border = BorderStroke(1.dp, borderColor),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            if (loading) {
+                WorkingSpinner(size = 12.dp, animated = !animationsOff)
+                Spacer(Modifier.width(6.dp))
+            } else if (failed) {
+                Icon(TfIcons.Refresh, null, Modifier.size(13.dp), tint = contentColor)
+                Spacer(Modifier.width(5.dp))
+            }
+            Text(
+                text = label,
+                style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                color = contentColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
 
 @Immutable
 private data class WatchThreadRowStyles(

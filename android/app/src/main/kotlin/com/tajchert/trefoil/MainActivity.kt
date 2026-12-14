@@ -492,6 +492,7 @@ class MainActivity : ComponentActivity() {
         }
         val threadIcons by model.threadIcons.collectAsStateWithLifecycle()
         val openedThread by model.openedThread.collectAsStateWithLifecycle()
+        val limitOrder by model.limitOrder.collectAsStateWithLifecycle()
         val threadIconStore = remember(threadIcons, model) {
             ThreadIconStoreUi(
                 icons = threadIcons,
@@ -565,7 +566,11 @@ class MainActivity : ComponentActivity() {
                         queueOperationKeys = queueOperations,
                         onCancelQueued = model::cancelQueued,
                         onSteerQueued = model::steerQueued,
+                        onReorderQueued = model::reorderQueued,
                         onResumeQueue = model::resumeQueue,
+                        onLoadOlderThreads = model::loadOlderSettledThreads,
+                        limitOrder = limitOrder,
+                        onLimitOrderChange = model::setLimitOrder,
                         promptSuggestions = promptSuggestionUi,
                         screenViewer = screenViewer,
                         onRefreshScreens = model.screenSessions::refresh,
@@ -630,6 +635,8 @@ class MainActivity : ComponentActivity() {
             )
         }
         val agentNotifications by model.agentNotifications.collectAsStateWithLifecycle()
+        val agentNotificationsOnlyWhenNeeded by model.agentNotificationsOnlyWhenNeeded.collectAsStateWithLifecycle()
+        val limitOrder by model.limitOrder.collectAsStateWithLifecycle()
         val openedThread by model.openedThread.collectAsStateWithLifecycle()
         val portBrowser by model.portForwards.browser.collectAsStateWithLifecycle()
         val stoppedForwards by model.portForwards.stoppedNotices.collectAsStateWithLifecycle()
@@ -822,7 +829,7 @@ class MainActivity : ComponentActivity() {
                 onRunStorageCleanup = model::runStorageCleanup,
                 providerActionBusy = providerActionBusy,
                 settingsNotice = settingsNotice,
-                appVersionLabel = "v0.35.6",
+                appVersionLabel = "v0.36.0",
             )
         }
         val canDownload = state.connection == com.tajchert.trefoil.core.model.ConnectionStatus.Connected && (state.canRead || state.canWrite)
@@ -909,11 +916,13 @@ class MainActivity : ComponentActivity() {
                     onStop = model::stopThread,
                     onCancelQueued = model::cancelQueued,
                     onSteerQueued = model::steerQueued,
+                    onReorderQueued = model::reorderQueued,
                     onResumeQueue = model::resumeQueue,
                     onStopSubagent = model::stopSubagent,
                     onOpenInspector = model::openInspector,
                     onCloseInspector = model::closeInspector,
                     onThreadAction = model::threadAction,
+                    onLoadOlderThreads = model::loadOlderSettledThreads,
                     isRefreshing = refreshing,
                     onRefresh = model::refresh,
                     composerDrafts = composerDraftUi,
@@ -966,6 +975,10 @@ class MainActivity : ComponentActivity() {
                     onKeepConnectedChange = ::onKeepConnectedChange,
                     agentNotifications = agentNotifications,
                     onAgentNotificationsChange = ::onAgentNotificationsChange,
+                    agentNotificationsOnlyWhenNeeded = agentNotificationsOnlyWhenNeeded,
+                    onAgentNotificationsOnlyWhenNeededChange = model::setAgentNotificationsOnlyWhenNeeded,
+                    limitOrder = limitOrder,
+                    onLimitOrderChange = model::setLimitOrder,
                     changes = changesUi,
                     pullRequests = pullRequestUi,
                     appearance = appearance,

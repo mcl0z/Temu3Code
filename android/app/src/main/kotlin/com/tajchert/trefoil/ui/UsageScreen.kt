@@ -1,25 +1,28 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateOffsetAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
-import com.tajchert.trefoil.ui.platform.PlatformBackHandler
-import com.tajchert.trefoil.ui.platform.platformBestDateTimePattern
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
-import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
-import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
-import androidx.compose.foundation.lazy.staggeredgrid.items as staggeredItems
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -27,12 +30,24 @@ import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
@@ -48,11 +63,16 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.isSpecified
+import androidx.compose.ui.unit.toSize
+import androidx.compose.ui.zIndex
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
-import com.tajchert.trefoil.ui.adaptive.maxContentWidth
-import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.focusRing
+import com.tajchert.trefoil.ui.adaptive.handPointer
+import com.tajchert.trefoil.ui.adaptive.maxContentWidth
+import com.tajchert.trefoil.ui.platform.PlatformBackHandler
+import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
+import com.tajchert.trefoil.ui.platform.platformBestDateTimePattern
 
 /**
  * Full-pane "Limits & usage" page: Limits | Cost | Tokens for the connected environment.
@@ -72,6 +92,9 @@ internal fun UsageScreen(
     initialTab: Int = 0,
     /** Saves the usage access answers (switches on = allowed). Only offered when this connection may manage providers. */
     onAnswerAccess: (List<UsageAccessAnswer>) -> Unit = {},
+    /** The user's order of the limit cards and of the header's rings (provider instance ids). */
+    limitOrder: List<String> = emptyList(),
+    onLimitOrderChange: ((List<String>) -> Unit)? = null,
 ) {
     var tab by rememberSaveable(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
     val c = Tf.colors
@@ -121,14 +144,15 @@ internal fun UsageScreen(
                     .padding(horizontal = if (wide) 24.dp else 16.dp, vertical = 10.dp), style = TrefoilType.meta, color = c.muted)
             }
             when (mode) {
-                UsageLayoutMode.TwoColumn -> UsageTwoColumn(state, usage, range, offline, cost = tab != 2, onCost = { tab = if (it) 1 else 2 }, setRange, onRetry, Modifier.weight(1f), accessHeader)
+                UsageLayoutMode.TwoColumn -> UsageTwoColumn(state, usage, range, offline, cost = tab != 2, onCost = { tab = if (it) 1 else 2 }, setRange, onRetry, Modifier.weight(1f), accessHeader,
+                    limitOrder, onLimitOrderChange)
                 UsageLayoutMode.TabsWide ->
                     if (tab == 0) UsageLimits(state.providers, if (offline) null else usage.limitsError, offline, columns = usageLimitColumns(containerWidth, sidePaddingDp = UsageLayoutSpec.TabsWideSidePadding),
-                        contentPadding = PaddingValues(UsageLayoutSpec.TabsWideSidePadding.dp), header = accessHeader)
+                        contentPadding = PaddingValues(UsageLayoutSpec.TabsWideSidePadding.dp), header = accessHeader, order = limitOrder, onOrderChange = onLimitOrderChange)
                     else UsageHistory(usage, range, offline, tab == 1, setRange, onRetry, Modifier.fillMaxHeight().maxContentWidth(UsageLayoutSpec.HistoryColumnMax.dp),
                         wideCards = true, sidePadding = usageHistorySidePadding(containerWidth).dp, header = accessHeader)
                 UsageLayoutMode.Tabs ->
-                    if (tab == 0) UsageLimits(state.providers, if (offline) null else usage.limitsError, offline, header = accessHeader)
+                    if (tab == 0) UsageLimits(state.providers, if (offline) null else usage.limitsError, offline, header = accessHeader, order = limitOrder, onOrderChange = onLimitOrderChange)
                     else UsageHistory(usage, range, offline, tab == 1, setRange, onRetry, header = accessHeader)
             }
         }
@@ -140,13 +164,14 @@ internal fun UsageScreen(
 private fun UsageTwoColumn(
     state: ClientState, usage: UsageUiState, range: UsageRange, offline: Boolean, cost: Boolean, onCost: (Boolean) -> Unit,
     onSelectRange: (UsageRange) -> Unit, onRetry: () -> Unit, modifier: Modifier = Modifier, accessHeader: (@Composable () -> Unit)? = null,
+    limitOrder: List<String> = emptyList(), onLimitOrderChange: ((List<String>) -> Unit)? = null,
 ) {
     val c = Tf.colors
     Row(modifier.maxContentWidth(UsageLayoutSpec.TwoColumnMaxWidth.dp).padding(horizontal = UsageLayoutSpec.ColumnGap.dp), horizontalArrangement = Arrangement.spacedBy(UsageLayoutSpec.ColumnGap.dp)) {
         // The column heading and the toolbar share one height and the same top and bottom space, so the first card of each column starts on one line.
         val toolbar = UsageLayoutSpec.ToolbarHeight.dp
         UsageLimits(state.providers, if (offline) null else usage.limitsError, offline, Modifier.width(UsageLayoutSpec.LimitsColumnWidth.dp).fillMaxHeight(),
-            contentPadding = PaddingValues(top = 20.dp, bottom = 20.dp), title = tr("Provider limits", "服务商额度"), titleHeight = toolbar, header = accessHeader)
+            contentPadding = PaddingValues(top = 20.dp, bottom = 20.dp), title = tr("Provider limits", "服务商额度"), titleHeight = toolbar, header = accessHeader, order = limitOrder, onOrderChange = onLimitOrderChange)
         BoxWithConstraints(Modifier.weight(1f).fillMaxHeight()) {
             val split = usageSplitsBreakdown(maxWidth.value)
             Column(Modifier.fillMaxSize()) {
@@ -182,7 +207,7 @@ private fun usageRangeTr(range: UsageRange): String = when (range) {
 
 private sealed interface LimitEntry {
     data class Note(val text: String) : LimitEntry
-    data class Card(val provider: ProviderInstance) : LimitEntry
+    data class Cards(val row: Int, val cards: List<ProviderInstance>) : LimitEntry
 }
 
 /**
@@ -195,50 +220,315 @@ private fun UsageLimits(
     columns: Int = 1, contentPadding: PaddingValues = PaddingValues(16.dp), title: String? = null, titleHeight: Dp? = null,
     /** The usage access card (or its explanation), shown on top. */
     header: (@Composable () -> Unit)? = null,
+    order: List<String> = emptyList(),
+    onOrderChange: ((List<String>) -> Unit)? = null,
 ) {
     val titleModifier = Modifier.padding(start = 2.dp).let { if (titleHeight != null) it.height(titleHeight) else it }
-    val visible = providers.filter { it.enabled && it.usageLimits != null }
+    // A drop shows at once and stays until the saved order has caught up with it, so two quick moves do not revert.
+    var pendingOrder by remember { mutableStateOf<List<String>?>(null) }
+    SideEffect { if (pendingOrder == order) pendingOrder = null }
+    val currentOrder = pendingOrder ?: order
+    val visible = orderLimitProviders(providers, currentOrder)
+    val visibleIds = visible.map { it.instanceId }
+    val reorderable = onOrderChange != null && visible.size >= 2
+    val reorder = remember { LimitReorderState() }
+    val gapPx = with(LocalDensity.current) { 12.dp.toPx() }
+    SideEffect {
+        reorder.update(visibleIds, singleColumn = columns <= 1)
+        reorder.gapPx = gapPx
+        reorder.onMove = { from, to ->
+            val moved = moveLimitOrder(currentOrder, visibleIds, from, to)
+            pendingOrder = moved
+            onOrderChange?.invoke(moved)
+        }
+    }
+    val listState = rememberLazyListState()
+    val edgeStep = with(LocalDensity.current) { 14.dp.toPx() }
+    // Dragging a card past the top or bottom edge scrolls the list, as long as the card's own slot stays on screen.
+    LaunchedEffect(reorder.dragging) {
+        if (reorder.dragging == null) return@LaunchedEffect
+        while (true) {
+            withFrameNanos { }
+            val delta = reorder.edgeScroll(edgeStep)
+            if (delta != 0f) reorder.scrolled(listState.dispatchRawDelta(delta))
+        }
+    }
+    val container = modifier.onGloballyPositioned { reorder.viewport = Rect(it.positionInRoot(), it.size.toSize()) }
     val fixedClock = LocalFixedClock.current
     var now by remember { mutableLongStateOf(fixedClock ?: System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
+    PlatformForegroundEffect(fixedClock) {
         while (true) {
-            kotlinx.coroutines.delay(60_000)
             now = fixedClock ?: System.currentTimeMillis()
+            kotlinx.coroutines.delay(60_000)
         }
     }
     val freshness = usageFreshness(visible.mapNotNull { it.usageLimits }, now)
     val emptyNotice = if (offline) tr("No limits cached yet.", "暂无缓存的额度数据。") else tr("No provider limits reported.", "暂无服务商上报的额度数据。")
     val leading = listOfNotNull(error, emptyNotice.takeIf { visible.isEmpty() }).map { LimitEntry.Note(it) }
-    val entries = leading + visible.map { LimitEntry.Card(it) } + listOfNotNull((freshness as? UsageFreshness.Shared)?.let { LimitEntry.Note(it.text) })
-    val key: (LimitEntry) -> Any = { when (it) { is LimitEntry.Note -> "note:${it.text}"; is LimitEntry.Card -> it.provider.instanceId } }
-    val content: @Composable (LimitEntry) -> Unit = { entry ->
-        when (entry) {
-            is LimitEntry.Note -> UsageNote(entry.text)
-            is LimitEntry.Card -> ProviderLimitCard(entry.provider, freshness, now)
-        }
-    }
-    if (columns <= 1) LazyColumn(modifier, contentPadding = contentPadding, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    val hint = listOfNotNull(LimitEntry.Note(tr("Drag to reorder. The top agent is the outer ring.", "拖动可调整顺序，排在最前的服务商对应最外圈圆环。")).takeIf { reorderable })
+    // Cards fill rows left to right, so the reading order of the grid is the order of the rings.
+    val rows = visible.chunked(columns.coerceAtLeast(1)).mapIndexed { index, cards -> LimitEntry.Cards(index, cards) }
+    val entries = leading + hint + rows + listOfNotNull((freshness as? UsageFreshness.Shared)?.let { LimitEntry.Note(it.text) })
+    // Rows are keyed by position: a reorder changes what a row holds, not which rows exist, so the list does not jump.
+    val entryKey: (LimitEntry) -> Any = { when (it) { is LimitEntry.Note -> "note:${it.text}"; is LimitEntry.Cards -> "cards:${it.row}" } }
+    LazyColumn(container, listState, contentPadding = contentPadding, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         title?.let { item { SectionLabel(it, titleModifier) } }
         header?.let { item(key = "usage-access") { it() } }
-        items(entries, key = key) { content(it) }
-    } else LazyVerticalStaggeredGrid(
-        StaggeredGridCells.Fixed(columns), modifier, contentPadding = contentPadding,
-        verticalItemSpacing = 12.dp, horizontalArrangement = Arrangement.spacedBy(12.dp),
+        items(entries, key = entryKey) { entry ->
+            when (entry) {
+                is LimitEntry.Note -> UsageNote(entry.text)
+                // The row of the held card draws over the rows below it.
+                is LimitEntry.Cards -> Row(
+                    Modifier.zIndex(if (entry.cards.any { it.instanceId == reorder.dragging }) 1f else 0f),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    entry.cards.forEach { provider ->
+                        key(provider.instanceId) {
+                            if (!reorderable) Box(Modifier.weight(1f)) { ProviderLimitCard(provider, freshness, now) }
+                            else ReorderableLimitCard(provider.instanceId, reorder, Modifier.weight(1f)) { lifted ->
+                                ProviderLimitCard(provider, freshness, now, lifted) {
+                                    LimitDragHandle(provider, visibleIds.indexOf(provider.instanceId), visibleIds.size, reorder)
+                                }
+                            }
+                        }
+                    }
+                    repeat(columns - entry.cards.size) { Spacer(Modifier.weight(1f)) }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Drag state of the limit cards. The list keeps its order while a card is dragged: the dragged card follows the finger
+ * and the others slide to where they would land, so the order is saved once, on release.
+ */
+internal class LimitReorderState {
+    var ids: List<String> = emptyList()
+        private set
+    var singleColumn = true
+        private set
+    var gapPx = 0f
+    var onMove: (from: Int, to: Int) -> Unit = { _, _ -> }
+    /** Where each card is laid out (root coordinates), without its drag translation. */
+    val slots = HashMap<String, Rect>()
+    var viewport = Rect.Zero
+    var dragging by mutableStateOf<String?>(null)
+        private set
+    var offset by mutableStateOf(Offset.Zero)
+        private set
+    private var target by mutableIntStateOf(-1)
+    /** The gesture that picked the card up; other fingers and detectors are ignored until it ends. */
+    private var owner: Any? = null
+
+    /** The cards on screen. A drag does not survive a change of them: its indices would point at other cards. */
+    fun update(ids: List<String>, singleColumn: Boolean) {
+        if (ids != this.ids || singleColumn != this.singleColumn) cancel()
+        this.ids = ids
+        this.singleColumn = singleColumn
+    }
+
+    /** Picks card [id] up. Returns the token to pass to [drag] and [end], or null while another gesture holds a card. */
+    fun start(id: String): Any? {
+        if (dragging != null || id !in ids) return null
+        offset = Offset.Zero
+        target = ids.indexOf(id)
+        dragging = id
+        return Any().also { owner = it }
+    }
+
+    fun drag(by: Any?, amount: Offset) {
+        if (by != null && by === owner) move(amount)
+    }
+
+    fun end(by: Any?, commit: Boolean) {
+        if (by != null && by === owner) finish(commit)
+    }
+
+    fun cancel() = finish(commit = false)
+
+    /** Card [id] left the screen: its slot is gone, and so is a drag of it (its gesture never reports an end). */
+    fun dispose(id: String) {
+        slots.remove(id)
+        if (dragging == id) cancel()
+    }
+
+    /** The list scrolled under a held card: the card stays under the finger. */
+    fun scrolled(consumed: Float) {
+        if (consumed != 0f && dragging != null) move(Offset(0f, consumed))
+    }
+
+    private fun move(amount: Offset) {
+        offset += amount
+        retarget()
+    }
+
+    private fun finish(commit: Boolean) {
+        val from = ids.indexOf(dragging)
+        val to = target
+        owner = null
+        dragging = null
+        offset = Offset.Zero
+        target = -1
+        if (commit && from >= 0 && to in ids.indices && from != to) onMove(from, to)
+    }
+
+    /** The dragged card takes the place of the card its center is over; in a list only the height counts. */
+    private fun retarget() {
+        val center = (slots[dragging] ?: return).translate(offset).center
+        val over = if (!singleColumn) ids.indexOfFirst { slots[it]?.contains(center) == true } else {
+            val first = ids.firstOrNull()?.let { slots[it] }
+            val last = ids.lastOrNull()?.let { slots[it] }
+            when {
+                first != null && center.y < first.top -> 0
+                last != null && center.y > last.bottom -> ids.lastIndex
+                else -> ids.indexOfFirst { id -> slots[id]?.let { center.y >= it.top && center.y <= it.bottom } == true }
+            }
+        }
+        if (over >= 0) target = over
+    }
+
+    /** How far the list should scroll this frame; positive is forward. */
+    fun edgeScroll(maxStep: Float): Float {
+        val slot = slots[dragging] ?: return 0f
+        val card = slot.translate(offset)
+        return when {
+            card.bottom > viewport.bottom && slot.bottom > viewport.top + maxStep -> minOf(maxStep, card.bottom - viewport.bottom)
+            card.top < viewport.top && slot.top < viewport.bottom - maxStep -> -minOf(maxStep, viewport.top - card.top)
+            else -> 0f
+        }
+    }
+
+    /** Where card [id] slides to while another card is dragged. */
+    fun shift(id: String): Offset {
+        val from = ids.indexOf(dragging ?: return Offset.Zero)
+        val to = target
+        if (from < 0 || to !in ids.indices || from == to || id == dragging) return Offset.Zero
+        val moved = ids.toMutableList().apply { add(to, removeAt(from)) }
+        val index = moved.indexOf(id)
+        if (index < 0 || index == ids.indexOf(id)) return Offset.Zero
+        val own = slots[id] ?: return Offset.Zero
+        // A grid card takes the slot of the card that was at its new index; list cards restack, since heights differ.
+        if (!singleColumn) return (slots[ids[index]] ?: return Offset.Zero).topLeft - own.topLeft
+        val first = minOf(from, to)
+        var top = slots[ids[first]]?.top ?: return Offset.Zero
+        for (k in first until index) top += (slots[moved[k]]?.height ?: return Offset.Zero) + gapPx
+        return Offset(0f, top - own.top)
+    }
+}
+
+private val LimitCardShape = RoundedCornerShape(16.dp)
+
+/** A limit card that can be picked up with a long press (or at once by its handle) and dropped on another card's place. */
+@Composable
+private fun ReorderableLimitCard(id: String, reorder: LimitReorderState, modifier: Modifier = Modifier, content: @Composable (lifted: Boolean) -> Unit) {
+    val dragged = reorder.dragging == id
+    // Sliding is animated only during a drag; on release the list itself has the new order.
+    val shift by animateOffsetAsState(
+        if (dragged) Offset.Zero else reorder.shift(id),
+        if (reorder.dragging != null) spring(stiffness = Spring.StiffnessMediumLow) else snap(), label = "limit-card-shift",
+    )
+    val lift by animateDpAsState(if (dragged) 10.dp else 0.dp, label = "limit-card-lift")
+    val haptics = LocalHapticFeedback.current
+    DisposableEffect(id) { onDispose { reorder.dispose(id) } }
+    Box(
+        modifier.zIndex(if (dragged) 1f else 0f)
+            .onGloballyPositioned { reorder.slots[id] = Rect(it.positionInRoot(), it.size.toSize()) }
+            .graphicsLayer {
+                // Nothing is translated outside a drag: the frame that lays out the new order must not also slide.
+                val by = when (reorder.dragging) { null -> Offset.Zero; id -> reorder.offset; else -> shift }
+                translationX = by.x
+                translationY = by.y
+                shadowElevation = lift.toPx()
+                shape = LimitCardShape
+            }
+            .pointerInput(id) {
+                var owner: Any? = null
+                detectDragGesturesAfterLongPress(
+                    onDragStart = {
+                        owner = reorder.start(id)
+                        if (owner != null) haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    },
+                    onDragEnd = { reorder.end(owner, commit = true); owner = null },
+                    onDragCancel = { reorder.end(owner, commit = false); owner = null },
+                ) { change, amount -> change.consume(); reorder.drag(owner, amount) }
+            },
+    ) { content(dragged) }
+}
+
+/** Grip in the card header: drags at once, and carries the Move up / Move down actions for TalkBack and Switch Access. */
+@Composable
+private fun LimitDragHandle(provider: ProviderInstance, index: Int, count: Int, reorder: LimitReorderState) {
+    val id = provider.instanceId
+    val name = provider.displayName ?: provider.driver
+    val color = Tf.colors.muted
+    val reorderDesc = tr("Reorder $name", "调整 $name 顺序")
+    val positionDesc = tr("Position ${index + 1} of $count", "第 ${index + 1} 位，共 $count 位")
+    val moveUpLabel = tr("Move up", "上移")
+    val moveDownLabel = tr("Move down", "下移")
+    Canvas(
+        Modifier.size(width = 40.dp, height = 28.dp).testTag("usage-limit-handle")
+            .semantics {
+                contentDescription = reorderDesc
+                stateDescription = positionDesc
+                customActions = listOfNotNull(
+                    CustomAccessibilityAction(moveUpLabel) { reorder.onMove(index, index - 1); true }.takeIf { index > 0 },
+                    CustomAccessibilityAction(moveDownLabel) { reorder.onMove(index, index + 1); true }.takeIf { index < count - 1 },
+                )
+            }
+            .handPointer()
+            .pointerInput(id) {
+                // Picks the card up on touch and consumes every move, so neither the list nor the card's long press competes.
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    val owner = reorder.start(id) ?: return@awaitEachGesture
+                    down.consume()
+                    var released = false
+                    try {
+                        while (!released) {
+                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                            if (change.pressed) reorder.drag(owner, change.positionChange()) else released = true
+                            change.consume()
+                        }
+                    } finally {
+                        reorder.end(owner, commit = released)
+                    }
+                }
+            },
     ) {
-        title?.let { item(span = StaggeredGridItemSpan.FullLine) { SectionLabel(it, titleModifier) } }
-        header?.let { item(key = "usage-access", span = StaggeredGridItemSpan.FullLine) { it() } }
-        staggeredItems(entries, key = key, span = { if (it is LimitEntry.Note) StaggeredGridItemSpan.FullLine else StaggeredGridItemSpan.SingleLane }) { content(it) }
+        // Six dots, right-aligned so the grip sits on the card's content edge.
+        val step = 6.dp.toPx()
+        val right = size.width - 3.dp.toPx()
+        for (column in 0..1) for (row in -1..1) drawCircle(color, 1.6.dp.toPx(), Offset(right - column * step, size.height / 2 + row * step))
+    }
+}
+
+/** The provider's ring as drawn in the thread list header: the share left of its tightest window, in the pace color. */
+@Composable
+private fun LimitRingMark(arc: LimitArc) {
+    val track = Tf.colors.s3
+    val color = arc.pace.color(Tf.colors)
+    val ringDesc = tr("Ring: ${arc.remainingPercent}% left, ${limitPaceLabel(arc.pace)}", "圆环：剩余 ${arc.remainingPercent}%，${limitPaceLabel(arc.pace)}")
+    Canvas(Modifier.size(16.dp).semantics { contentDescription = ringDesc }) {
+        val stroke = 3.dp.toPx()
+        val inset = Offset(stroke / 2, stroke / 2)
+        val ring = Size(size.width - stroke, size.height - stroke)
+        drawArc(track, 0f, 360f, false, inset, ring, style = Stroke(stroke))
+        if (arc.remainingPercent > 0) drawArc(color, -90f, 360f * arc.remainingPercent / 100f, false, inset, ring, style = Stroke(stroke, cap = StrokeCap.Round))
+        else drawArc(color, 0f, 360f, false, inset, ring, style = Stroke(stroke))
     }
 }
 
 @Composable
-private fun ProviderLimitCard(provider: ProviderInstance, freshness: UsageFreshness, now: Long) {
+private fun ProviderLimitCard(provider: ProviderInstance, freshness: UsageFreshness, now: Long, lifted: Boolean = false, handle: (@Composable () -> Unit)? = null) {
     val limits = requireNotNull(provider.usageLimits)
-    Surface(Modifier.testTag("usage-limit-card"), shape = RoundedCornerShape(16.dp), color = Tf.colors.s1, border = BorderStroke(1.dp, Tf.colors.line)) {
+    Surface(Modifier.testTag("usage-limit-card"), shape = LimitCardShape, color = Tf.colors.s1, border = BorderStroke(1.dp, if (lifted) Tf.colors.accent else Tf.colors.line)) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 ProviderMark(provider.driver, null, Modifier.size(22.dp))
-                Text(provider.displayName ?: provider.driver, style = TrefoilType.rowTitle, color = Tf.colors.text)
+                Text(provider.displayName ?: provider.driver, Modifier.weight(1f, fill = handle != null), style = TrefoilType.rowTitle, color = Tf.colors.text)
+                providerLimitArc(provider, now)?.let { LimitRingMark(it) }
+                handle?.invoke()
             }
             limits.windows.forEach { UsageWindow(it, now) }
             if (limits.windows.isEmpty()) limits.notice?.let { UsageNote(it) }

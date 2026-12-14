@@ -652,12 +652,12 @@ private fun MachineInspector(
             if (live) {
                 val working = machineWorkingCount(state.threads)
                 val needsYou = state.threads.count { !it.archived && threadIndicator(it).kind in setOf("attention", "input") }
-                val tightest = tightestLimitPercent(state.providers)
+                val tightest = rememberLimitArcs(state.providers, emptyList()).minByOrNull { it.remainingPercent }
                 Row(Modifier.fillMaxWidth().height(IntrinsicSize.Max), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     SummaryTile(tr("Needs you", "待处理"), "$needsYou", if (needsYou > 0) c.amber else c.text, Modifier.weight(1f).fillMaxHeight())
                     SummaryTile(tr("Working", "运行中"), "$working", if (working > 0) c.blue else c.text, Modifier.weight(1f).fillMaxHeight())
-                    // The tightest limit reads in its severity colour and is the widest tile: its chevron must not squeeze "NN% left".
-                    if (tightest != null) SummaryTile(tr("Tightest limit", "剩余最少额度"), tr("$tightest% left", "剩余 $tightest%"), limitSeverity(tightest).color(c), Modifier.weight(1.3f).fillMaxHeight(), onClick = onOpenUsage)
+                    // The tightest limit reads in its pace colour and is the widest tile: its chevron must not squeeze "NN% left".
+                    if (tightest != null) SummaryTile(tr("Tightest limit", "剩余最少额度"), tr("${tightest.remainingPercent}% left", "剩余 ${tightest.remainingPercent}%"), tightest.pace.color(c), Modifier.weight(1.3f).fillMaxHeight(), onClick = onOpenUsage)
                 }
                 val resourcesLine = hostResources?.let { formatHostResourcesSummary(it, state.hostPressure?.diskFreeBytes) }
                 if (resourcesLine != null) HostResourcesStrip(resourcesLine, Modifier.fillMaxWidth())

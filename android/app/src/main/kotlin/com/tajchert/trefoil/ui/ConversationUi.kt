@@ -206,7 +206,7 @@ internal fun Conversation(
     stopPendingKeys: Set<String> = emptySet(),
     /** Threads (see [stopKey]) with a queue command in flight: the queue strip's controls wait for it. */
     queueOperationKeys: Set<String> = emptySet(),
-    onCancelQueued: (String) -> Unit = {}, onSteerQueued: (String) -> Unit = {}, onResumeQueue: () -> Unit = {},
+    onCancelQueued: (String) -> Unit = {}, onSteerQueued: (String) -> Unit = {}, onReorderQueued: (String, String?) -> Unit = { _, _ -> }, onResumeQueue: () -> Unit = {},
     /** Dismissed prompt suggestions and how to dismiss one; the composer decides when the hint shows. */
     promptSuggestions: PromptSuggestionUi = PromptSuggestionUi(),
     /**
@@ -1131,6 +1131,7 @@ internal fun Conversation(
                     queueOperationKeys = queueOperationKeys,
                     onCancelQueued = onCancelQueued,
                     onSteerQueued = onSteerQueued,
+                    onReorderQueued = onReorderQueued,
                     onResumeQueue = onResumeQueue,
                     promptSuggestions = promptSuggestions,
                     sideChat = sideChat,
@@ -1403,7 +1404,7 @@ internal fun ConversationComposer(
     state: ClientState, draft: ThreadDraft?, fullText: String, onFullText: (String) -> Unit, waiting: Boolean, stopPending: Boolean,
     onSetRuntimeMode: (RuntimeMode) -> Unit, onSetModel: (ModelOption) -> Unit, onSetModelOption: (String, Any) -> Unit, onSetModelFavorite: (ModelKey, Boolean) -> Unit = { _, _ -> },
     stop: () -> Unit, onSend: (FollowUpMode?) -> Unit, canWriteNow: Boolean = state.canWrite, queueBusy: Boolean = false,
-    onCancelQueued: (String) -> Unit, onSteerQueued: (String) -> Unit, onResumeQueue: () -> Unit,
+    onCancelQueued: (String) -> Unit, onSteerQueued: (String) -> Unit, onReorderQueued: (String, String?) -> Unit = { _, _ -> }, onResumeQueue: () -> Unit,
     promptSuggestions: PromptSuggestionUi = PromptSuggestionUi(),
     /** `/side`: a start is in flight; the last failure to show; and how to start one with the question the composer holds. */
     sideInFlight: Boolean = false, sideNotice: String? = null, onStartSideChat: (String) -> Unit = {},
@@ -1666,7 +1667,7 @@ internal fun ConversationComposer(
         if (sideNotice != null) Text(sideNotice, Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("side-chat-notice"), style = noticeStyle.copy(color = c.red))
         else if (sideBlockedByAttachments) Text(tr("Side chats do not support attachments.", "侧聊不支持附件，请先移除附件再发送。"), Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("side-chat-notice"), style = noticeStyle.copy(color = c.amber))
         else if (sideQuestion != null) Text(if (sideInFlight) tr("Starting side chat…", "正在发起旁支对话…") else tr("Send starts a side chat with this question.", "发送后将以该问题发起一条旁支对话。"), Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("side-chat-hint"), style = noticeStyle)
-        if (draft == null && (state.queuedMessages.isNotEmpty() || state.queueHeld)) QueuedMessagesStrip(state, canWriteNow && !queueBusy, onCancelQueued, onSteerQueued, onResumeQueue, canSendNow = canWriteNow && !queueBusy && sendHeldNotice == null, onEdit = extras.onEditQueuedMessage)
+        if (draft == null && (state.queuedMessages.isNotEmpty() || state.queueHeld)) QueuedMessagesStrip(state, canWriteNow && !queueBusy, onCancelQueued, onSteerQueued, onResumeQueue, canSendNow = canWriteNow && !queueBusy && sendHeldNotice == null, onEdit = extras.onEditQueuedMessage, onReorder = onReorderQueued)
         if (slashMenuVisible) SlashCommandMenu(
             slashItems,
             ::selectSlashItem,
@@ -2185,6 +2186,7 @@ internal fun QueuedMessagesStrip(
     onResume: () -> Unit,
     canSendNow: Boolean = canWrite,
     onEdit: ((String, String) -> Unit)? = null,
+    onReorder: (String, String?) -> Unit = { _, _ -> },
 ) {
     val c = Tf.colors
     var editingQueued by remember { mutableStateOf<QueuedMessage?>(null) }
@@ -2206,10 +2208,15 @@ internal fun QueuedMessagesStrip(
                 TextButton(onClick = onResume, enabled = canSendNow) { Text(tr("Resume", "恢复")) }
             }
             Column(Modifier.heightIn(max = QUEUE_STRIP_MAX_HEIGHT).verticalScroll(rememberScrollState())) {
-                state.queuedMessages.forEach { queued ->
+                state.queuedMessages.forEachIndexed { index, queued ->
+                    val moves = queuedRunMoves(state.queuedMessages, index)
                     Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                         TelegramDeliveryTicks(UserMessageDeliveryStatus.SentToServer)
                         Text(assistantCitationsToPlainText(queued.text), Modifier.weight(1f).padding(horizontal = 8.dp), style = TrefoilType.preview, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (moves != QueuedMoves.None) {
+                            TfIconButton(TfIcons.ChevronUp, tr("Move queued message up", "上移排队消息"), { moves.up?.let { onReorder(queued.runId, it.beforeRunId) } }, Modifier.size(32.dp), enabled = canWrite && moves.up != null, iconSize = 16.dp)
+                            TfIconButton(TfIcons.ChevronDown, tr("Move queued message down", "下移排队消息"), { moves.down?.let { onReorder(queued.runId, it.beforeRunId) } }, Modifier.size(32.dp), enabled = canWrite && moves.down != null, iconSize = 16.dp)
+                        }
                         TextButton(onClick = { onSteer(queued.runId) }, enabled = canSendNow && queued.canSendNow) { Text(tr("Send now", "立即发送")) }
                         if (onEdit != null) {
                             TfIconButton(
@@ -3030,6 +3037,7 @@ private fun ConversationBottomDock(
     queueOperationKeys: Set<String>,
     onCancelQueued: (String) -> Unit,
     onSteerQueued: (String) -> Unit,
+    onReorderQueued: (String, String?) -> Unit,
     onResumeQueue: () -> Unit,
     promptSuggestions: PromptSuggestionUi,
     sideChat: SideChatUi,
@@ -3114,6 +3122,7 @@ private fun ConversationBottomDock(
                             interrupt = interrupt,
                             onCancelQueued = onCancelQueued,
                             onSteerQueued = onSteerQueued,
+                            onReorderQueued = onReorderQueued,
                             onResumeQueue = onResumeQueue,
                         )
                     }
@@ -3123,7 +3132,7 @@ private fun ConversationBottomDock(
                             state, draft, text, editText, waiting, stopPending, onSetRuntimeMode, onSetModel, onSetModelOption, onSetModelFavorite,
                             stop = interrupt, onSend = { mode -> submit(text, mode, false) }, canWriteNow = rawState.canWrite,
                             queueBusy = stopKey(state.environment?.id, state.selectedThreadId) in queueOperationKeys,
-                            onCancelQueued = onCancelQueued, onSteerQueued = onSteerQueued, onResumeQueue = onResumeQueue,
+                            onCancelQueued = onCancelQueued, onSteerQueued = onSteerQueued, onReorderQueued = onReorderQueued, onResumeQueue = onResumeQueue,
                             promptSuggestions = promptSuggestions, sideInFlight = sideChat.inFlight, sideNotice = sideNotice,
                             onStartSideChat = onStartSideChat, sendHeldNotice = WORKSPACE_MISSING_SEND_NOTICE.takeIf { workspaceHold },
                             commandNotice = commandUi.commandNotice, compacting = compacting,
@@ -3171,6 +3180,7 @@ private fun AnswerModeComposerSlot(
     interrupt: () -> Unit,
     onCancelQueued: (String) -> Unit,
     onSteerQueued: (String) -> Unit,
+    onReorderQueued: (String, String?) -> Unit,
     onResumeQueue: () -> Unit,
 ) {
     val answerDraftNow = controller.draft(request.id)

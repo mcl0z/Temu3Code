@@ -24,6 +24,8 @@ import com.tajchert.trefoil.ui.SideChatResult
 import com.tajchert.trefoil.ui.SideChatState
 import com.tajchert.trefoil.ui.QueueOperationGuard
 import com.tajchert.trefoil.ui.StopGuard
+import com.tajchert.trefoil.ui.decodeLimitOrder
+import com.tajchert.trefoil.ui.encodeLimitOrder
 import com.tajchert.trefoil.ui.pr.PullRequestSender
 import com.tajchert.trefoil.ui.queueSignature
 import com.tajchert.trefoil.ui.stopKey
@@ -342,6 +344,12 @@ class TrefoilViewModel internal constructor(
     private val _agentNotifications = MutableStateFlow(prefs.getBoolean(AGENT_NOTIFICATIONS, true))
     /** Local notifications about agent activity while the app is in the background and connected; on by default. */
     val agentNotifications: StateFlow<Boolean> = _agentNotifications.asStateFlow()
+    private val _agentNotificationsOnlyWhenNeeded = MutableStateFlow(prefs.getBoolean(AGENT_NOTIFICATIONS_ONLY_WHEN_NEEDED, false))
+    /** T3 #53147: skip finished-turn alerts and keep approval, input and failure ones; off by default. */
+    val agentNotificationsOnlyWhenNeeded: StateFlow<Boolean> = _agentNotificationsOnlyWhenNeeded.asStateFlow()
+    private val _limitOrder = MutableStateFlow(decodeLimitOrder(prefs.getString(LIMIT_ARC_ORDER, null)))
+    /** Device-local: provider instance ids in the order of the limit rings, outermost first; shared by all machines. */
+    val limitOrder: StateFlow<List<String>> = _limitOrder.asStateFlow()
     private val _appearance = MutableStateFlow(loadAppearanceSettings())
     val appearance: StateFlow<ClientAppearanceSettings> = _appearance.asStateFlow()
     private val _promptTemplates = MutableStateFlow(loadPromptTemplates())
@@ -1005,7 +1013,7 @@ class TrefoilViewModel internal constructor(
         }
     }
     /** Posts those notifications; takes the foreground and shown-thread facts from the lifecycle hooks below. */
-    private val agentAlerts = AgentAlertDriver(viewModelScope, client.state, AgentAlertNotifier(application), _agentNotifications)
+    private val agentAlerts = AgentAlertDriver(viewModelScope, client.state, AgentAlertNotifier(application), _agentNotifications, _agentNotificationsOnlyWhenNeeded)
     /** The notification tap still waiting for its machine and thread; lives here so cold start and rotation keep it. */
     private var pendingOpen: OpenThreadRequest? = null
     private var pendingOpenJob: Job? = null
@@ -1994,6 +2002,7 @@ class TrefoilViewModel internal constructor(
     fun cancelQueued(runId: String) = queueOperation("Could not remove the queued message. Check the queue before trying again.") { client.cancelQueuedMessage(runId) }
     fun editQueued(runId: String, newText: String) = queueOperation("Could not edit the queued message. Check the queue before trying again.") { client.editQueuedMessage(runId, newText) }
     fun steerQueued(runId: String) = queueOperation("Could not send the queued message now. Check the queue before trying again.") { client.steerQueuedMessage(runId) }
+    fun reorderQueued(runId: String, beforeRunId: String?) = queueOperation("Could not move the queued message. Check the queue before trying again.") { client.reorderQueuedMessage(runId, beforeRunId) }
     fun resumeQueue() = queueOperation("Could not resume the queue. Check the thread status before trying again.") { client.resumeQueue() }
     fun setInteractionMode(mode: String) = mutation("Could not change interaction mode. Check the connection and try again.") { client.setInteractionMode(mode) }
     fun approveProposedPlan(planId: String?, planMarkdown: String) = mutation("Could not approve the plan. Check the thread status before trying again.") { client.approveProposedPlan(planId, planMarkdown) }
@@ -2088,6 +2097,17 @@ class TrefoilViewModel internal constructor(
     fun loadEarlierHistory() {
         viewModelScope.launch {
             try { client.loadEarlierHistory() }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { }
+        }
+    }
+    /**
+     * "Load older threads" on a slim shell ([TrefoilClient.loadOlderSettledThreads]): read-only; a failure shows as Retry
+     * on the row itself, never as a notice.
+     */
+    fun loadOlderSettledThreads(projectId: String?) {
+        viewModelScope.launch {
+            try { shellReads.loadOlderSettledThreads(projectId) }
             catch (e: CancellationException) { throw e }
             catch (_: Exception) { }
         }
@@ -2267,7 +2287,14 @@ class TrefoilViewModel internal constructor(
                 seen = snap.envId
                 if (snap.envId == request.environmentId && snap.fresh) {
                     if (!snap.listed) {
-                        if (trackInboxStatus) {
+                        // Not in the list: a slim shell may have left it out (older settled thread, idle subagent), so the client
+                        // asks the server for its family; deleted or archived away, nothing opens.
+                        val opened = try { client.selectThreadIn(request.environmentId, request.threadId) }
+                            catch (e: CancellationException) { throw e } catch (_: Exception) { false }
+                        if (opened) {
+                            clearDraft()
+                            _openedThread.value = request
+                        } else if (trackInboxStatus) {
                             _inboxOpenError.value = l10n(
                                 "This thread is no longer available on ${machine.name}.",
                                 "该对话在 ${machine.name} 上已不存在或已归档。",
@@ -2374,6 +2401,14 @@ class TrefoilViewModel internal constructor(
     fun setAgentNotifications(enabled: Boolean) {
         prefs.edit().putBoolean(AGENT_NOTIFICATIONS, enabled).apply()
         _agentNotifications.value = enabled
+    }
+    fun setAgentNotificationsOnlyWhenNeeded(enabled: Boolean) {
+        prefs.edit().putBoolean(AGENT_NOTIFICATIONS_ONLY_WHEN_NEEDED, enabled).apply()
+        _agentNotificationsOnlyWhenNeeded.value = enabled
+    }
+    fun setLimitOrder(ids: List<String>) {
+        prefs.edit().putString(LIMIT_ARC_ORDER, encodeLimitOrder(ids)).apply()
+        _limitOrder.value = ids
     }
     /** Saves per-machine consent for plain HTTP to literal private LAN addresses; applies from the next connect. */
     fun allowLocalNetworkHttp(environmentId: String, allowed: Boolean) = action("Could not save the local network setting.") {
@@ -2868,8 +2903,10 @@ class TrefoilViewModel internal constructor(
         const val THREAD_SNAPSHOT_SAVE_DEBOUNCE_MS = 1_500L
         const val KEEP_CONNECTED = "keepConnectedInBackground"
         const val AGENT_NOTIFICATIONS = "agentNotifications"
+        const val AGENT_NOTIFICATIONS_ONLY_WHEN_NEEDED = "agentNotificationsOnlyWhenNeeded"
         const val HIDE_TEST_FILES = "changesHideTestFiles"
         const val HIDE_VIEWED_FILES = "prHideViewedFiles"
+        const val LIMIT_ARC_ORDER = "limitArcOrder"
         const val SSH_FAILURE = "SSH connection failed. Check the address, login and running T3 server."
     }
 }

@@ -163,7 +163,11 @@ fun WatchApp(
     queueOperationKeys: Set<String> = emptySet(),
     onCancelQueued: (String) -> Unit = {},
     onSteerQueued: (String) -> Unit = {},
+    onReorderQueued: (String, String?) -> Unit = { _, _ -> },
     onResumeQueue: () -> Unit = {},
+    onLoadOlderThreads: (String?) -> Unit = {},
+    limitOrder: List<String> = emptyList(),
+    onLimitOrderChange: ((List<String>) -> Unit)? = null,
     promptSuggestions: PromptSuggestionUi = PromptSuggestionUi(),
     screenViewer: ScreenViewerState = ScreenViewerState(),
     onRefreshScreens: () -> Unit = {},
@@ -594,6 +598,7 @@ fun WatchApp(
                                     onOpenUsage = onOpenUsageRoute,
                                     onOpenSsh = onOpenSsh,
                                     onOpenBrowser = onOpenBrowserRoot,
+                                    onLoadOlderThreads = onLoadOlderThreads,
                                 )
 
                                 is WatchRoute.Thread -> {
@@ -627,6 +632,7 @@ fun WatchApp(
                                         queueOperationKeys = queueOperationKeys,
                                         onCancelQueued = onCancelQueued,
                                         onSteerQueued = onSteerQueued,
+                                        onReorderQueued = onReorderQueued,
                                         onResumeQueue = onResumeQueue,
                                         promptSuggestions = promptSuggestions,
                                         onOpenThread = onOpenThreadFromChat,
@@ -654,6 +660,7 @@ fun WatchApp(
                                         queueOperationKeys = queueOperationKeys,
                                         onCancelQueued = onCancelQueued,
                                         onSteerQueued = onSteerQueued,
+                                        onReorderQueued = onReorderQueued,
                                         onResumeQueue = onResumeQueue,
                                         onBack = onPop,
                                         onSend = onSend,
@@ -744,6 +751,8 @@ fun WatchApp(
                                     onOpenUsage = onOpenUsage,
                                     onRefreshUsage = onRefreshUsage,
                                     onBack = onPop,
+                                    limitOrder = limitOrder,
+                                    onLimitOrderChange = onLimitOrderChange,
                                 )
 
                                 WatchRoute.FontSettings -> WatchFontSettingsScreen(

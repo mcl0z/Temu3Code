@@ -5,7 +5,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -125,6 +125,8 @@ internal fun WatchUsageScreen(
     onOpenUsage: () -> Unit,
     onRefreshUsage: () -> Unit,
     onBack: () -> Unit,
+    limitOrder: List<String> = emptyList(),
+    onLimitOrderChange: ((List<String>) -> Unit)? = null,
 ) {
     val c = Tf.colors
     val listState = rememberLazyListState()
@@ -143,10 +145,22 @@ internal fun WatchUsageScreen(
         }
     }
 
-    val visibleProviders = remember(state.providers) {
-        state.providers.filter { it.enabled && it.usageLimits != null }
+    // Optimistically hold a move until the saved order catches up so rapid taps never snap back.
+    var pendingOrder by remember { mutableStateOf<List<String>?>(null) }
+    SideEffect { if (pendingOrder == limitOrder) pendingOrder = null }
+    val currentOrder = pendingOrder ?: limitOrder
+    val visibleProviders = remember(state.providers, currentOrder) {
+        orderLimitProviders(state.providers, currentOrder)
     }
-    val tightest = remember(state.providers) { watchOverallTightestPercent(state.providers) }
+    val visibleIds = remember(visibleProviders) { visibleProviders.map { it.instanceId } }
+    val reorderable = onLimitOrderChange != null && visibleProviders.size >= 2
+    val tightestWindow = remember(visibleProviders) {
+        visibleProviders.flatMap { it.usageLimits?.windows.orEmpty() }.minByOrNull { it.remainingPercent }
+    }
+    val tightest = tightestWindow?.remainingPercent ?: remember(state.providers) { watchOverallTightestPercent(state.providers) }
+    val headerDotColor = tightestWindow?.let { limitPace(it, now).color(c) }
+        ?: tightest?.let { watchLimitTint(it, c) }
+        ?: c.muted
     val freshness = remember(visibleProviders, now) {
         usageFreshness(visibleProviders.mapNotNull { it.usageLimits }, now)
     }
@@ -155,7 +169,7 @@ internal fun WatchUsageScreen(
         title = tr("Limits", "模型额度"),
         subtitle = tightest?.let { tr("Lowest $it% left", "最低剩余 $it%") }
             ?: state.environment?.name,
-        statusDotColor = tightest?.let { watchLimitTint(it, c) } ?: c.muted,
+        statusDotColor = headerDotColor,
         onBack = onBack,
         listState = listState,
         itemSpacing = 8.dp,
@@ -240,11 +254,25 @@ internal fun WatchUsageScreen(
                 )
             }
         } else {
-            items(visibleProviders, key = { "wu-prov:${it.instanceId}" }, contentType = { "limit-card" }) { provider ->
+            itemsIndexed(visibleProviders, key = { _, it -> "wu-prov:${it.instanceId}" }, contentType = { _, _ -> "limit-card" }) { index, provider ->
                 WatchProviderLimitCard(
                     provider = provider,
                     showCheckedAgo = freshness == UsageFreshness.PerProvider,
                     now = now,
+                    orderIndex = index,
+                    reorderable = reorderable,
+                    canMoveUp = reorderable && index > 0,
+                    canMoveDown = reorderable && index < visibleProviders.lastIndex,
+                    onMoveUp = {
+                        val moved = moveLimitOrder(currentOrder, visibleIds, index, index - 1)
+                        pendingOrder = moved
+                        onLimitOrderChange?.invoke(moved)
+                    },
+                    onMoveDown = {
+                        val moved = moveLimitOrder(currentOrder, visibleIds, index, index + 1)
+                        pendingOrder = moved
+                        onLimitOrderChange?.invoke(moved)
+                    },
                 )
             }
 
@@ -278,17 +306,23 @@ private fun WatchProviderLimitCard(
     provider: ProviderInstance,
     showCheckedAgo: Boolean,
     now: Long,
+    orderIndex: Int = 0,
+    reorderable: Boolean = false,
+    canMoveUp: Boolean = false,
+    canMoveDown: Boolean = false,
+    onMoveUp: () -> Unit = {},
+    onMoveDown: () -> Unit = {},
 ) {
     val c = Tf.colors
     val limits = provider.usageLimits ?: return
-    val lowest = remember(limits) { limits.windows.minOfOrNull { it.remainingPercent } }
-    val borderTint = lowest?.let {
-        when (limitSeverity(it)) {
-            LimitSeverity.Critical -> c.red.copy(alpha = 0.55f)
-            LimitSeverity.Low -> c.amber.copy(alpha = 0.5f)
-            LimitSeverity.Healthy -> c.line
-        }
-    } ?: c.line
+    val tightestWindow = remember(limits) { limits.windows.minByOrNull { it.remainingPercent } }
+    val lowest = tightestWindow?.remainingPercent
+    val cardPace = tightestWindow?.let { limitPace(it, now) }
+    val borderTint = when (cardPace) {
+        LimitPace.Reached -> c.red.copy(alpha = 0.55f)
+        LimitPace.TooFast -> c.amber.copy(alpha = 0.5f)
+        LimitPace.OnPace, null -> c.line
+    }
 
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -314,8 +348,8 @@ private fun WatchProviderLimitCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (lowest != null) {
-                    val tint = watchLimitTint(lowest, c)
+                if (lowest != null && cardPace != null) {
+                    val tint = cardPace.color(c)
                     Text(
                         text = "$lowest%",
                         style = TrefoilType.meta.copy(
@@ -352,6 +386,61 @@ private fun WatchProviderLimitCard(
                     )
                 }
             }
+
+            if (reorderable) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "#${orderIndex + 1}",
+                        style = TrefoilType.meta.copy(fontSize = 10.sp, fontFeatureSettings = "tnum"),
+                        color = c.muted,
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Surface(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .clickable(enabled = canMoveUp, onClick = onMoveUp),
+                            shape = CircleShape,
+                            color = c.s2,
+                            border = BorderStroke(1.dp, if (canMoveUp) c.line else c.line.copy(alpha = 0.4f)),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = TfIcons.ArrowUp,
+                                    contentDescription = tr("Move up", "上移"),
+                                    modifier = Modifier.size(14.dp),
+                                    tint = if (canMoveUp) c.text else c.muted.copy(alpha = 0.4f),
+                                )
+                            }
+                        }
+                        Surface(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .clickable(enabled = canMoveDown, onClick = onMoveDown),
+                            shape = CircleShape,
+                            color = c.s2,
+                            border = BorderStroke(1.dp, if (canMoveDown) c.line else c.line.copy(alpha = 0.4f)),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = TfIcons.ArrowDown,
+                                    contentDescription = tr("Move down", "下移"),
+                                    modifier = Modifier.size(14.dp),
+                                    tint = if (canMoveDown) c.text else c.muted.copy(alpha = 0.4f),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -363,7 +452,7 @@ private fun WatchLimitWindowRow(
 ) {
     val c = Tf.colors
     val remaining = window.remainingPercent
-    val tint = watchLimitTint(remaining, c)
+    val tint = limitPace(window, now).color(c)
     val reached = usageLimitReached(window)
     val remainingLabel = usageRemainingLabel(window)
     val tick = if (reached) null else usageElapsedShare(window, now)?.let { (1.0 - it).toFloat() }
@@ -431,11 +520,12 @@ internal fun WatchProviderQuotaStrip(
     val limits = provider.usageLimits ?: return
     if (limits.windows.isEmpty()) return
     val now = remember(limits.checkedAt) { System.currentTimeMillis() }
-    val lowest = remember(limits) { limits.windows.minOfOrNull { it.remainingPercent } ?: 100 }
-    val borderColor = when (limitSeverity(lowest)) {
-        LimitSeverity.Critical -> c.red.copy(alpha = 0.55f)
-        LimitSeverity.Low -> c.amber.copy(alpha = 0.45f)
-        LimitSeverity.Healthy -> c.line
+    val tightestWindow = remember(limits) { limits.windows.minByOrNull { it.remainingPercent } }
+    val stripPace = tightestWindow?.let { limitPace(it, now) } ?: LimitPace.OnPace
+    val borderColor = when (stripPace) {
+        LimitPace.Reached -> c.red.copy(alpha = 0.55f)
+        LimitPace.TooFast -> c.amber.copy(alpha = 0.45f)
+        LimitPace.OnPace -> c.line
     }
 
     Surface(
@@ -456,7 +546,7 @@ internal fun WatchProviderQuotaStrip(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                Icon(TfIcons.Gauge, null, Modifier.size(12.dp), tint = watchLimitTint(lowest, c))
+                Icon(TfIcons.Gauge, null, Modifier.size(12.dp), tint = stripPace.color(c))
                 Text(
                     text = tr("Quota", "剩余额度"),
                     style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
@@ -474,7 +564,7 @@ internal fun WatchProviderQuotaStrip(
             }
             limits.windows.forEach { window ->
                 val remaining = window.remainingPercent
-                val tint = watchLimitTint(remaining, c)
+                val tint = limitPace(window, now).color(c)
                 val reached = usageLimitReached(window)
                 val reset = formatUsageReset(window, now)
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {

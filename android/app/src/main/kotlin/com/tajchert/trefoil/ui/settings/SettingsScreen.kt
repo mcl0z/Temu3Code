@@ -118,6 +118,8 @@ data class SettingsActions(
     val onKeepConnectedChange: (Boolean) -> Unit = {},
     val agentNotifications: Boolean = true,
     val onAgentNotificationsChange: (Boolean) -> Unit = {},
+    val agentNotificationsOnlyWhenNeeded: Boolean = false,
+    val onAgentNotificationsOnlyWhenNeededChange: ((Boolean) -> Unit)? = null,
     val hideTestFiles: Boolean = false,
     val onHideTestFilesChange: (Boolean) -> Unit = {},
     val isDesktop: Boolean = false,
@@ -826,6 +828,15 @@ private fun GeneralSettingsSection(
                 checked = actions.agentNotifications,
                 onCheckedChange = actions.onAgentNotificationsChange,
             )
+            if (actions.agentNotifications) {
+                HorizontalDivider(color = c.line)
+                SettingsSwitchRow(
+                    title = tr("Only when a thread needs me", "仅在需要我处理时提醒"),
+                    subtitle = tr("Stay quiet when a turn finishes; only notify when approval or input is needed.", "任务正常完成时保持静默，仅在需要批准或输入时推送提醒。"),
+                    checked = actions.agentNotificationsOnlyWhenNeeded,
+                    onCheckedChange = { actions.onAgentNotificationsOnlyWhenNeededChange?.invoke(it) },
+                )
+            }
         }
     }
 

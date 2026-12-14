@@ -44,12 +44,17 @@ internal data class ShellActions(
     /** Local notifications about agent activity while in the background; null hides the entry. */
     val agentNotifications: Boolean = false,
     val onAgentNotificationsChange: ((Boolean) -> Unit)? = null,
+    /** "Only when a thread needs me": finished-turn alerts stay quiet. Shown under the notifications entry while that is on. */
+    val agentNotificationsOnlyWhenNeeded: Boolean = false,
+    val onAgentNotificationsOnlyWhenNeededChange: ((Boolean) -> Unit)? = null,
     /**
      * "Dock beside thread": moves the open in-app browser from the Servers destination into the side panel's Preview tab in one state
      * change (destination Threads and tab Preview together), keeping the page. Null without dev servers. Windows too narrow to dock show
      * the Preview tab as the Servers destination, so the call is harmless there; callers offer it only where the panel docks (840dp+).
      */
     val onDockBrowserBesideThread: (() -> Unit)? = null,
+    /** The user's order of the header's limit rings (provider instance ids, outermost first). */
+    val limitOrder: List<String> = emptyList(),
     /** Multi-machine inbox destination; null hides the entry. */
     val onInbox: (() -> Unit)? = null,
     val inboxNeedsYou: Int = 0,
@@ -162,6 +167,10 @@ internal fun ColumnScope.ShellMenuItems(state: ClientState, actions: ShellAction
     if (showAgentNotifications) DropdownMenuItem(text = { Text(tr("Notify about agent activity", "开启代理通知")) },
         trailingIcon = { Checkbox(checked = actions.agentNotifications, onCheckedChange = null) },
         onClick = { close(); actions.onAgentNotificationsChange?.invoke(!actions.agentNotifications) })
+    if (showAgentNotifications && actions.onAgentNotificationsOnlyWhenNeededChange != null && actions.agentNotifications) DropdownMenuItem(
+        text = { Text(tr("Only when a thread needs me", "仅在需要我处理时提醒")) },
+        trailingIcon = { Checkbox(checked = actions.agentNotificationsOnlyWhenNeeded, onCheckedChange = null) },
+        onClick = { close(); actions.onAgentNotificationsOnlyWhenNeededChange.invoke(!actions.agentNotificationsOnlyWhenNeeded) })
     if (actions.onDisconnect != null) DropdownMenuItem(text = { Text(tr("Disconnect machine", "断开设备连接")) },
         leadingIcon = { Icon(TfIcons.Disconnect, null, Modifier.size(20.dp)) }, onClick = { close(); actions.onDisconnect.invoke() })
 }

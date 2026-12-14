@@ -92,6 +92,8 @@ internal class DesktopAppModel(
     val hideTestFiles: StateFlow<Boolean> = _hideTestFiles.asStateFlow()
     private val _hideViewedFiles = MutableStateFlow(prefs.hideViewedFiles)
     val hideViewedFiles: StateFlow<Boolean> = _hideViewedFiles.asStateFlow()
+    private val _limitOrder = MutableStateFlow(decodeLimitOrder(prefs.limitOrder))
+    val limitOrder: StateFlow<List<String>> = _limitOrder.asStateFlow()
     private val _appearance = MutableStateFlow(loadAppearanceSettings())
     val appearance: StateFlow<ClientAppearanceSettings> = _appearance.asStateFlow()
     private val _promptTemplates = MutableStateFlow(loadPromptTemplates())
@@ -354,11 +356,23 @@ internal class DesktopAppModel(
                 seen = snap.envId
                 if (snap.envId == environmentId && snap.fresh) {
                     if (!snap.listed) {
-                        val err = l10n(
-                            "This thread is no longer available on ${machine.name}.",
-                            "该对话在 ${machine.name} 上已不存在或已归档。",
-                        )
-                        if (trackInboxStatus) _inboxOpenError.value = err else _notice.value = err
+                        val opened = try {
+                            client.selectThreadIn(environmentId, threadId)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            false
+                        }
+                        if (opened) {
+                            drafts.clear()
+                            _openedThread.value = request
+                        } else {
+                            val err = l10n(
+                                "This thread is no longer available on ${machine.name}.",
+                                "该对话在 ${machine.name} 上已不存在或已归档。",
+                            )
+                            if (trackInboxStatus) _inboxOpenError.value = err else _notice.value = err
+                        }
                         return@first true
                     }
                     drafts.clear()
@@ -1776,6 +1790,7 @@ internal class DesktopAppModel(
     fun cancelQueued(runId: String) = queueOp(l10n("Could not cancel queued message.", "无法取消排队消息。")) { client.cancelQueuedMessage(runId) }
     fun editQueued(runId: String, newText: String) = queueOp(l10n("Could not edit queued message.", "无法编辑排队消息。")) { client.editQueuedMessage(runId, newText) }
     fun steerQueued(runId: String) = queueOp(l10n("Could not steer queued message.", "无法转向发送。")) { client.steerQueuedMessage(runId) }
+    fun reorderQueued(runId: String, beforeRunId: String?) = queueOp(l10n("Could not move queued message.", "无法调整排队消息顺序。")) { client.reorderQueuedMessage(runId, beforeRunId) }
     fun resumeQueue() = queueOp(l10n("Could not resume queue.", "无法继续队列。")) { client.resumeQueue() }
     fun setInteractionMode(mode: String) = mutation(l10n("Could not change mode.", "无法切换模式。")) { client.setInteractionMode(mode) }
     fun approveProposedPlan(planId: String?, planMarkdown: String) = mutation(l10n("Could not approve plan.", "无法批准计划。")) { client.approveProposedPlan(planId, planMarkdown) }
@@ -1869,6 +1884,13 @@ internal class DesktopAppModel(
         client.refreshProviderWorkspaceCommands(instanceId, cwd, fresh)
     fun loadActivity(id: String) = action(l10n("Could not load activity.", "无法加载活动详情。")) { client.loadActivity(id) }
     fun loadEarlierHistory() = action(l10n("Could not load earlier history.", "无法加载更早记录。")) { client.loadEarlierHistory() }
+    fun loadOlderSettledThreads(projectId: String?) {
+        scope.launch {
+            try { client.loadOlderSettledThreads(projectId) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { }
+        }
+    }
     fun openInspector(id: String) = action(l10n("Could not open thread.", "无法打开子代理线程。")) { client.openInspector(id) }
     fun closeInspector() = client.closeInspector()
     fun stopSubagent(id: String) = mutation(l10n("Could not stop subagent.", "无法停止子代理。")) { client.stopSubagent(id) }
@@ -1917,6 +1939,7 @@ internal class DesktopAppModel(
     fun dismissStoppedForwards(environmentId: String) { portForwards.dismissStoppedNotice(environmentId) }
     fun setHideTestFiles(hidden: Boolean) { _hideTestFiles.value = hidden; prefs.hideTestFiles = hidden }
     fun setHideViewedFiles(hidden: Boolean) { _hideViewedFiles.value = hidden; prefs.hideViewedFiles = hidden }
+    fun setLimitOrder(ids: List<String>) { prefs.limitOrder = encodeLimitOrder(ids); _limitOrder.value = ids }
     suspend fun loadTurnDiff(turnCount: Int): DiffDocument = client.loadTurnDiff(turnCount)
     fun prPanel(key: PullRequestKey): StateFlow<PrPanelState> = client.prPanel(key)
     suspend fun refreshPullRequest(key: PullRequestKey) = client.refreshPullRequest(key)

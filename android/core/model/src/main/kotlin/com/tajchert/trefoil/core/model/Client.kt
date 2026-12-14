@@ -459,6 +459,8 @@ data class ClientState(
      * rows retained or restored from the local cache wait for their catch-up, and whenever not connected.
      */
     val shellLive: Boolean = false,
+    /** Older settled threads a slim shell left out ([OlderSettledThreads]); null when [threads] holds every settled thread. */
+    val olderSettled: OlderSettledThreads? = null,
     /** Dev servers T3 discovered on the environment host; see PortModels.kt. */
     val localServers: LocalServerCatalog = LocalServerCatalog(),
     /**
@@ -625,6 +627,11 @@ interface TrefoilClient {
      * arrive, or a full snapshot when there is no valid cursor. Same completion and failure rules as [refreshThreads].
      */
     suspend fun resyncThreads() { refreshThreads() }
+    /**
+     * Reads the next page of older settled threads a slim shell left out ([ClientState.olderSettled]) for [projectId]'s
+     * scope (null: every project) and lists them; retries a failed page. Read-only; a no-op without a slim shell.
+     */
+    suspend fun loadOlderSettledThreads(projectId: String?) {}
     suspend fun refreshScreens() { error("Remote screens are unavailable") }
     suspend fun screenAccess(target: ScreenTarget): ScreenAccess { error("Remote screens are unavailable") }
     fun isScreenAccessCurrent(access: ScreenAccess): Boolean = false
@@ -688,6 +695,11 @@ interface TrefoilClient {
     suspend fun editQueuedMessage(runId: String, newText: String) { error("Queue edits are unavailable") }
     /** Sends a queued message now: `queued-message.promote-to-steer` into the active run, or `queued-run.start` when idle. */
     suspend fun steerQueuedMessage(runId: String) { error("Queue changes are unavailable") }
+    /**
+     * `queued-run.reorder {runId, beforeRunId}`: moves one of [ClientState.queuedMessages] before [beforeRunId] (another
+     * queued run), or last when null. Refused while disconnected or not writable; never replayed.
+     */
+    suspend fun reorderQueuedMessage(runId: String, beforeRunId: String?) { error("Queue changes are unavailable") }
     /** `queue.resume`: restarts a held queue. */
     suspend fun resumeQueue() { error("Queue changes are unavailable") }
     /**
@@ -790,8 +802,11 @@ interface TrefoilClient {
     suspend fun handoffOptions(threadId: String): List<ThreadHandoffOption> { error("Moving threads is unavailable") }
     /** Moves [threadId] to [environmentId] (`threadHandoff.start`), answering the request [turnItemId] when set. Sent once. */
     suspend fun startHandoff(threadId: String, environmentId: String, projectId: String?, turnItemId: String?) { error("Moving threads is unavailable") }
-    /** Keeps a pending move of [threadId] here, or declines its request [turnItemId] (`threadHandoff.cancel`). Sent once. */
-    suspend fun cancelHandoff(threadId: String, turnItemId: String?) { error("Moving threads is unavailable") }
+    /**
+     * Keeps a pending move of [threadId] here, or declines its request [turnItemId] (`threadHandoff.cancel`). Sent once.
+     * [handoffId], when known, limits it to that move, so a stale dismiss cannot end a newer one.
+     */
+    suspend fun cancelHandoff(threadId: String, turnItemId: String?, handoffId: String? = null) { error("Moving threads is unavailable") }
     /**
      * Makes [threadId], moved here over a limited link, an ordinary thread of this environment (`threadHandoff.adopt`).
      * Only on the connected [environmentId]. Sent once, never replayed; a rejection throws [ThreadHandoffRefused] with the

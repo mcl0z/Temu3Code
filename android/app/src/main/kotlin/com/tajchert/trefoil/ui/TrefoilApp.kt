@@ -118,6 +118,9 @@ import com.tajchert.trefoil.ui.shell.ShellNavModel
 import com.tajchert.trefoil.ui.shell.ShellNavigationRail
 import com.tajchert.trefoil.ui.shell.ShellPanes
 import com.tajchert.trefoil.ui.shell.ShowThreadListButton
+import com.tajchert.trefoil.ui.shell.TransientList
+import com.tajchert.trefoil.ui.shell.FullScreenButton
+import com.tajchert.trefoil.ui.shell.FullScreenLabel
 import com.tajchert.trefoil.ui.shell.destination
 import com.tajchert.trefoil.ui.shell.navChrome
 import com.tajchert.trefoil.ui.shell.rememberShellListState
@@ -179,10 +182,12 @@ fun TrefoilApp(
     onSubmitMessage: (ComposerSubmission, FollowUpMode?) -> Unit = { submission, _ -> onSend(submission.text) },
     sendOutcomes: Map<String, SendOutcome> = emptyMap(), onConsumeSendOutcome: (String) -> Unit = {}, stopPendingKeys: Set<String> = emptySet(),
     sendsInFlight: Set<String> = emptySet(), queueOperationKeys: Set<String> = emptySet(),
-    onCancelQueued: (String) -> Unit = {}, onSteerQueued: (String) -> Unit = {}, onResumeQueue: () -> Unit = {},
+    onCancelQueued: (String) -> Unit = {}, onSteerQueued: (String) -> Unit = {}, onReorderQueued: (String, String?) -> Unit = { _, _ -> }, onResumeQueue: () -> Unit = {},
     keepConnected: Boolean = false, onSetModelOption: (String, Any) -> Unit = { _, _ -> }, onSetModelFavorite: (ModelKey, Boolean) -> Unit = { _, _ -> },
     onKeepConnectedChange: (Boolean) -> Unit = {},
     agentNotifications: Boolean = false, onAgentNotificationsChange: (Boolean) -> Unit = {},
+    agentNotificationsOnlyWhenNeeded: Boolean = false, onAgentNotificationsOnlyWhenNeededChange: (Boolean) -> Unit = {},
+    limitOrder: List<String> = emptyList(), onLimitOrderChange: ((List<String>) -> Unit)? = null,
     openedThread: OpenThreadRequest? = null, onOpenedThreadShown: () -> Unit = {},
     onSshConnect: (SshConnectionInput) -> Unit = {},
     sshHostKey: SshHostKey? = null,
@@ -202,6 +207,7 @@ fun TrefoilApp(
     fileDownloadUi: FileDownloadUi = FileDownloadUi(),
     sendFailed: Flow<Unit> = emptyFlow(),
     onThreadAction: (ThreadTarget, ThreadAction, String?) -> Unit = { _, _, _ -> },
+    onLoadOlderThreads: (String?) -> Unit = {},
     onUndoSettlement: (SettlementUndo) -> Unit = {},
     machineProbes: Map<String, MachineProbe> = emptyMap(),
     onStopSubagent: (String) -> Unit = {},
@@ -472,9 +478,17 @@ fun TrefoilApp(
         val latestCanReadUsage by rememberUpdatedState(state.canReadUsage)
         val latestOnKeepConnectedChange by rememberUpdatedState(onKeepConnectedChange)
         val latestOnAgentNotificationsChange by rememberUpdatedState(onAgentNotificationsChange)
+        val latestOnAgentNotificationsOnlyWhenNeededChange by rememberUpdatedState(onAgentNotificationsOnlyWhenNeededChange)
         val latestDockBrowserBesideThread by rememberUpdatedState(dockBrowserBesideThread)
         val inboxNeedsYou = inboxUi.aggregation.totalNeedsYou
         val isDesktop = settingsActions.isDesktop
+        val effectiveSettingsActions = remember(settingsActions, agentNotificationsOnlyWhenNeeded) {
+            if (settingsActions.onAgentNotificationsOnlyWhenNeededChange != null) settingsActions
+            else settingsActions.copy(
+                agentNotificationsOnlyWhenNeeded = agentNotificationsOnlyWhenNeeded,
+                onAgentNotificationsOnlyWhenNeededChange = { latestOnAgentNotificationsOnlyWhenNeededChange(it) },
+            )
+        }
         val shell = remember(
             connected,
             portsAvailable,
@@ -482,6 +496,8 @@ fun TrefoilApp(
             inboxNeedsYou,
             keepConnected,
             agentNotifications,
+            agentNotificationsOnlyWhenNeeded,
+            limitOrder,
             isDesktop,
         ) {
             ShellActions(
@@ -500,7 +516,10 @@ fun TrefoilApp(
                 onKeepConnectedChange = if (isDesktop) null else ({ latestOnKeepConnectedChange(it) }),
                 agentNotifications = agentNotifications,
                 onAgentNotificationsChange = if (isDesktop) null else ({ latestOnAgentNotificationsChange(it) }),
+                agentNotificationsOnlyWhenNeeded = agentNotificationsOnlyWhenNeeded,
+                onAgentNotificationsOnlyWhenNeededChange = if (isDesktop) null else ({ latestOnAgentNotificationsOnlyWhenNeededChange(it) }),
                 onDockBrowserBesideThread = if (portsAvailable) ({ latestDockBrowserBesideThread() }) else null,
+                limitOrder = limitOrder,
                 isDesktop = isDesktop,
             )
         }
@@ -584,6 +603,7 @@ fun TrefoilApp(
                 m, isAccessCurrent = isScreenAccessCurrent, panel = if (inPanel) panelHost else null)
         }
         val toggleFocus = remember { FocusRequester() }
+        val showListFocus = remember { FocusRequester() }
         val panelTabsFocus = remember { FocusRequester() }
         // Opening the panel moves focus to its tab row, closing returns it to the header toggle (after the frame that composes it).
         var focusRequest by remember { mutableStateOf<FocusRequester?>(null) }
@@ -638,12 +658,15 @@ fun TrefoilApp(
                 // A docked panel hosts the browser itself (Preview); otherwise an open page takes the window as it does today.
                 val browserHosted = portBrowser != null && !docked
                 SideEffect { conversationCovered = destination != ShellDestination.Threads || browserHosted || presentation.changesRoute }
-                val panes = resolvePanes(policy, listState.startWidth.value, listState.collapsed, sidePanelOpen = docked)
                 val split = policy.splitFold != null
+                val machines = !connected || choosingEnvironment
+                // Destinations that are not the thread list and conversation; the full-window screen viewer stays full-window even beside a hinge.
+                val secondaryHosted = isSecondaryHosted(showInbox, showUsage, machines, browserHosted, showPorts, portsAvailable, showScreens, showIssues) || destination == ShellDestination.Settings
+                // On a hinged window the collapsed flag is the conversation's full screen; other destinations keep the list's region beside them.
+                val panes = resolvePanes(policy, listState.startWidth.value, listState.collapsed && !(split && secondaryHosted), sidePanelOpen = docked)
                 val nav = navChrome(policy.rail, twoPane, policy.compactHeight, connected)
                 val besideRail = nav == NavChrome.Rail
                 SideEffect { besideChrome = besideRail || docked; inPanel = docked; canDockBrowser = canDock && !docked && hasConversation && connected }
-                val machines = !connected || choosingEnvironment
                 val closePanelToToggle: () -> Unit = { closePanel(); focusRequest = toggleFocus }
                 val openPanelTab: (SidePanelTab) -> Unit = { openPanel(it); focusRequest = panelTabsFocus }
                 // The inspector: the Thread tab of a docked panel, with its side thread streamed only while that tab is in front and the shell is
@@ -694,7 +717,8 @@ fun TrefoilApp(
                         ShellBack.ToParent -> backParent?.let { select(it.id) }
                         ShellBack.ToList -> { cancelDraft(); showThread = false }
                         ShellBack.ShowList -> {
-                            if (docked && (panelMode == SidePanelMode.ReplacesList || !listState.collapsed)) closePanelToToggle() else listState.collapsed = false
+                            // On a hinge a collapsed flag is full screen behind the panel: one press brings the list back, not full screen.
+                            if (docked && (panelMode == SidePanelMode.ReplacesList || !listState.collapsed)) { closePanelToToggle(); if (split) listState.collapsed = false } else listState.collapsed = false
                         }
                         ShellBack.ToIssueList -> { issueDetailOpen = false; if (issueFromPanel) closePanel() }
                         null -> Unit
@@ -710,7 +734,8 @@ fun TrefoilApp(
                 val listHidden = twoPane && panes.list == 0f
                 // "Show thread list": a list the panel replaced comes back by closing the panel; a collapsed one by expanding it.
                 val showList: () -> Unit = {
-                    if (docked && (panelMode == SidePanelMode.ReplacesList || !listState.collapsed)) closePanelToToggle() else listState.collapsed = false
+                    // On a hinge a collapsed flag is full screen behind the panel: one press brings the list back, not full screen.
+                    if (docked && (panelMode == SidePanelMode.ReplacesList || !listState.collapsed)) { closePanelToToggle(); if (split) listState.collapsed = false } else listState.collapsed = false
                 }
                 // Compact height with the keyboard open: the pane holding focus takes the full width, only while the keyboard is up.
                 var paneFocus by remember { mutableStateOf(PaneFocus.None) }
@@ -721,7 +746,17 @@ fun TrefoilApp(
                 // Header budget (spec 3.2): which chips stay beside the title, from the conversation pane's own width.
                 val threadPorts = remember(threadServers) { chipPorts(threadServers) }
                 val dockable = canDock && panelTabs.isNotEmpty()
-                val budget = headerBudget(maxWidth.value, panes.conversation, density.fontScale, pill != null, portsAvailable && threadPorts.isNotEmpty(), dockable, panelOpen = docked, issues = issueLinks.isNotEmpty())
+                // "Full screen": the list shows beside an open thread or draft and may be hidden (on a hinged window the conversation then spans
+                // the hinge). Not while the keyboard layouts override the list, nor where a side panel already replaced it (the list is hidden).
+                // Never with the header chrome (compact height): the list header is then the only navigation, so the list must stay.
+                val canFullScreen = twoPane && !secondaryHosted && destination == ShellDestination.Threads && hasConversation && connected &&
+                    !listHidden && transient == TransientList.None && (policy.listCollapsible || split) && nav != NavChrome.Header
+                val goFullScreen: () -> Unit = { listState.collapsed = true; focusRequest = showListFocus }
+                // A hinge in full screen without a thread would centre the empty state across the hinge: the list comes back instead.
+                val emptyFullScreen = connected && split && !secondaryHosted && !hasConversation && listState.collapsed
+                LaunchedEffect(emptyFullScreen) { if (emptyFullScreen) listState.collapsed = false }
+                val budget = headerBudget(maxWidth.value, panes.conversation, density.fontScale, pill != null, portsAvailable && threadPorts.isNotEmpty(), dockable, panelOpen = docked,
+                    issues = issueLinks.isNotEmpty(), fullScreen = canFullScreen)
                 val openAgents: () -> Unit = if (canDock) ({ openPanelTab(SidePanelTab.Agents) }) else ({ showAgents = true })
                 val openServers: () -> Unit = if (canDock) ({ openPanelTab(SidePanelTab.Preview) }) else ({ navigate(ShellDestination.Servers) })
                 val openScreens: () -> Unit = if (canDock) ({ openPanelTab(SidePanelTab.Screens) }) else ({ navigate(ShellDestination.Screens) })
@@ -746,8 +781,6 @@ fun TrefoilApp(
                     Modifier.onFocusChanged { if (it.hasFocus) paneFocus = pane else if (paneFocus == pane) paneFocus = PaneFocus.None }
                 }
                 val detailTitle = if (draft != null) tr("New thread", "新建对话") else selectedThread?.title
-                // Destinations that are not the thread list and conversation; the full-window screen viewer stays full-window even beside a hinge.
-                val secondaryHosted = isSecondaryHosted(showInbox, showUsage, machines, browserHosted, showPorts, portsAvailable, showScreens, showIssues)
                 val fullscreenViewer = isFullscreenScreenViewer(showScreens, screenFullscreen, showInbox, showUsage, machines, browserHosted, showPorts, portsAvailable)
                 // Keyboard shortcuts (ui/shell/Shortcuts.kt): each calls the function its button calls, under the button's enabled rule; a shortcut whose
                 // target is absent or disabled has no binding and does nothing. Allow and Deny of an approval are deliberately not reachable from here.
@@ -756,7 +789,7 @@ fun TrefoilApp(
                 val threadsVisible = destination == ShellDestination.Threads && !secondaryHosted && draft == null && live
                 val conversationActions = selectedThreadActionsVisible(twoPane, showThread, draft, state.selectedThreadId) && !secondaryHosted
                 val railOrDrawer = nav == NavChrome.Rail || nav == NavChrome.Drawer
-                val showThreadList: Boolean = twoPane && !secondaryHosted && (listHidden || (nav != NavChrome.Header && policy.listCollapsible))
+                val showThreadList: Boolean = twoPane && !secondaryHosted && (listHidden || canFullScreen || (nav != NavChrome.Header && policy.listCollapsible))
                 val stepThread: (Int) -> Boolean = { step ->
                     val target = if (threadsVisible) adjacentThreadId(listedThreadIds(state.threads), state.selectedThreadId, step) else null
                     if (target != null && target != state.selectedThreadId) { select(target); true } else false
@@ -808,14 +841,15 @@ fun TrefoilApp(
                     onOpenNavigation = if (nav == NavChrome.Drawer) ({ uiScope.launch { drawerState.open() } }) else null,
                     railPresent = policy.rail)
                 // A pick from the list beside another destination goes to Threads with that thread, as the rail's Threads entry does.
-                val listSelect: (String) -> Unit = if (secondaryHosted) ({ id -> navigate(ShellDestination.Threads); onClosePortBrowser(); select(id) }) else select
+                // Beside a hinge that list is shown despite full screen, so picking from it leaves full screen too.
+                val listSelect: (String) -> Unit = if (secondaryHosted) ({ id -> if (split) listState.collapsed = false; navigate(ShellDestination.Threads); onClosePortBrowser(); select(id) }) else select
                 val list: @Composable (Modifier) -> Unit = { modifier ->
                     Box(modifier.statusBarsPadding().then(if (twoPane) Modifier.paneGroup(tr("Thread list", "对话列表"), PaneOrder.List).then(trackFocus(PaneFocus.List)) else Modifier)) {
                         conversationState.SaveableStateProvider("thread-list:${state.environment?.id}") {
                             ThreadList(state, listSelect, { creatingProject = null; creating = true }, onThreadAction,
                                 selectedId = if (twoPane && draft == null) state.selectedThreadId else null,
                                 shell = shell,
-                                isRefreshing = isRefreshing, onRefresh = onRefresh,
+                                isRefreshing = isRefreshing, onRefresh = onRefresh, onLoadOlder = onLoadOlderThreads,
                                 composerDrafts = composerDrafts, onOpenDraft = { creatingProject = it; creating = true }, onDiscardDraft = discardDraft,
                                 // Two panes show one banner above both panes (ShellPanes); the phone keeps it in the list.
                                 banner = { if (!twoPane) ConnectionBanner(state, onReconnect) }, chrome = listChrome)
@@ -940,8 +974,8 @@ fun TrefoilApp(
                                             if (twoPane && target.draftKey == null && target.threadId == null) EmptyDetail(
                                                 needsYou = if (targetState.connection == ConnectionStatus.Connected) needsYouThreads else emptyList(),
                                                 newThreadEnabled = navModel.entries.newThreadEnabled, onOpenThread = select, onNewThread = { creatingProject = null; creating = true },
-                                                leading = if (listHidden) ({ ShowThreadListButton(otherNeedsYou, showList) }) else null,
-                                            ) else Conversation(targetState, onSend, onStop, onRespond, submitMessage = onSubmitMessage, sendOutcomes = sendOutcomes, sendsInFlight = sendsInFlight, onConsumeSendOutcome = onConsumeSendOutcome, stopPendingKeys = stopPendingKeys, queueOperationKeys = queueOperationKeys, onCancelQueued = onCancelQueued, onSteerQueued = onSteerQueued, onResumeQueue = onResumeQueue, onLoadActivity = onLoadActivity, history = history, onLoadEarlierHistory = onLoadEarlierHistory, composerDrafts = composerDrafts, composerAttachments = composerAttachments, sendWithAttachments = onSendWithAttachments, promptSuggestions = promptSuggestions, fileDownloadUi = fileDownloadUi,
+                                                leading = if (listHidden) ({ ShowThreadListButton(otherNeedsYou, showList, showListFocus) }) else null,
+                                            ) else Conversation(targetState, onSend, onStop, onRespond, submitMessage = onSubmitMessage, sendOutcomes = sendOutcomes, sendsInFlight = sendsInFlight, onConsumeSendOutcome = onConsumeSendOutcome, stopPendingKeys = stopPendingKeys, queueOperationKeys = queueOperationKeys, onCancelQueued = onCancelQueued, onSteerQueued = onSteerQueued, onReorderQueued = onReorderQueued, onResumeQueue = onResumeQueue, onLoadActivity = onLoadActivity, history = history, onLoadEarlierHistory = onLoadEarlierHistory, composerDrafts = composerDrafts, composerAttachments = composerAttachments, sendWithAttachments = onSendWithAttachments, promptSuggestions = promptSuggestions, fileDownloadUi = fileDownloadUi,
                                                 sideChat = sideChat, handoff = conversationHandoff, workspace = workspace, threadReferenceInsert = if (isCurrent) referenceInsert else null, onThreadReferenceInserted = clearReferenceInsert,
                                                 onOpenIssueLink = conversationOpenIssueLink,
                                                 draft = targetDraft, onSetRuntimeMode = onSetRuntimeMode, onSetModel = onSetModel, onSetModelOption = onSetModelOption, onSetModelFavorite = onSetModelFavorite, sendFailed = sendFailed,
@@ -952,6 +986,8 @@ fun TrefoilApp(
                                                 otherNeedsYou = otherNeedsYou,
                                                 subtitle = targetSubtitle,
                                                 actions = {
+                                                    // A draft has no thread menu to take a demoted action: it keeps the icon at every pane width.
+                                                    if (isCurrent && draft != null && (budget.fullScreen || budget.menuFullScreen)) FullScreenButton(goFullScreen)
                                                     if (isCurrent && selectedThreadActionsVisible(twoPane, showThread, draft, state.selectedThreadId)) {
                                                         ThreadBrowserHeaderAction(
                                                             state = state,
@@ -963,10 +999,13 @@ fun TrefoilApp(
                                                         if (portsAvailable && budget.serversChip) ThreadPortsChip(threadServers, onClick = openServers)
                                                         if (prChipInHeader) PullRequestChip(state.threadPullRequests, live, pullRequests, openPullRequest)
                                                         if (budget.issuesChip) ThreadIssueChip(issueLinks, onClick = { showIssueLinks = true })
+                                                        if (budget.fullScreen) FullScreenButton(goFullScreen)
                                                         if (budget.toggle) SidePanelToggle(docked, toggleOpen, toggleFocus)
                                                         // Chips that do not fit lead the thread menu and do exactly what the chip would do.
                                                         val prInMenu = hasPullRequests && !prChipInHeader
                                                         val demoted: (@Composable ColumnScope.(() -> Unit) -> Unit) = { close ->
+                                                            if (budget.menuFullScreen) DropdownMenuItem(text = { Text(tr(FullScreenLabel, "全屏")) },
+                                                                leadingIcon = { Icon(TfIcons.Expand, null, Modifier.size(18.dp)) }, onClick = { close(); goFullScreen() })
                                                             ThreadBrowserHeaderMenuItem(state, state.selectedThreadId, close)
                                                             if (prInMenu) DropdownMenuItem(text = { Text(tr("Pull request #${state.threadPullRequests.first().key.number}", "拉取请求 #${state.threadPullRequests.first().key.number}")) },
                                                                 leadingIcon = { Icon(TfIcons.Branch, null, Modifier.size(18.dp)) }, onClick = { close(); openPullRequest() })
@@ -990,7 +1029,7 @@ fun TrefoilApp(
                                                 seedPrompt = seedPrompt.takeIf { targetDraft != null }, onSeedConsumed = consumeSeedPrompt,
                                                 // A collapsed list: "Show thread list" first, then the parent arrow of a subagent child.
                                                 navigationIcon = if (listHidden) ({ Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    ShowThreadListButton(otherNeedsYou, showList)
+                                                    ShowThreadListButton(otherNeedsYou, showList, showListFocus)
                                                     if (targetBackParent != null) ParentBackButton(otherNeedsYou) { select(targetBackParent.id) }
                                                 } }) else null)
                                         }
@@ -1061,7 +1100,9 @@ fun TrefoilApp(
                         animationsOff = animationsOff,
                         screenFullscreen = screenFullscreen,
                         appearance = appearance,
-                        settingsActions = settingsActions,
+                        settingsActions = effectiveSettingsActions,
+                        limitOrder = limitOrder,
+                        onLimitOrderChange = onLimitOrderChange,
                         navigate = navigate,
                         select = select,
                         onClosePortBrowser = onClosePortBrowser,
@@ -1258,6 +1299,8 @@ private fun TrefoilSecondaryRoute(
     screenFullscreen: Boolean,
     appearance: ClientAppearanceSettings,
     settingsActions: SettingsActions,
+    limitOrder: List<String>,
+    onLimitOrderChange: ((List<String>) -> Unit)?,
     navigate: (ShellDestination) -> Unit,
     select: (String) -> Unit,
     onClosePortBrowser: () -> Unit,
@@ -1290,7 +1333,8 @@ private fun TrefoilSecondaryRoute(
         )
         SecondaryRoute.Usage -> key(usageOpenRequest?.first) {
             UsageScreen(state, usage, if (besideRail) null else ({ navigate(ShellDestination.Threads) }), onRefreshUsage, onUsageRange, onRetryUsage,
-                modifier.windowInsetsPadding(WindowInsets.systemBars), initialTab = usageTab, onAnswerAccess = onAnswerUsageAccess)
+                modifier.windowInsetsPadding(WindowInsets.systemBars), initialTab = usageTab, onAnswerAccess = onAnswerUsageAccess,
+                limitOrder = limitOrder, onLimitOrderChange = onLimitOrderChange)
         }
         SecondaryRoute.Machines -> Column(modifier.statusBarsPadding()) {
             ConnectionBanner(state, onReconnect)

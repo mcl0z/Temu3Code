@@ -86,6 +86,7 @@ object TfIcons {
     /** Sliders: the design's settings/filters affordance. */
     val Settings by lazy { strokeIcon("settings", "M4 7h10M18 7h2M4 17h4M12 17h8", circle(16f, 7f, 2f), circle(10f, 17f, 2f)) }
     val ChevronDown by lazy { strokeIcon("chevronDown", "M6 9l6 6 6-6") }
+    val ChevronUp by lazy { strokeIcon("chevronUp", "M6 15l6-6 6 6") }
     val ChevronRight by lazy { strokeIcon("chevronRight", "M9 6l6 6-6 6") }
     val Branch by lazy { strokeIcon("branch", circle(6f, 6f, 2.2f), circle(6f, 18f, 2.2f), circle(18f, 8f, 2.2f), "M6 8.2v7.6M18 10.2c0 4-4 4.5-10.4 6.6") }
     val Terminal by lazy { strokeIcon("terminal", "M5 8l4 4-4 4M12 16h7") }
@@ -163,6 +164,8 @@ object TfIcons {
     val Threads by lazy { strokeIcon("threads", "M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-4 3.5V17H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z", "M8 9.5h8M8 13h5") }
     /** Opens the navigation drawer on medium widths that have no rail. */
     val Menu by lazy { strokeIcon("menu", "M4 7h16M4 12h16M4 17h16") }
+    /** Arrows pointing out of the corners: show the conversation full screen (hide the thread list). */
+    val Expand by lazy { strokeIcon("expand", "M14 4h6v6", "M10 20H4v-6", "M20 4l-7 7", "M4 20l7-7") }
     /** Hide or show the thread list pane. */
     val PanelLeft by lazy { strokeIcon("panelLeft", rect(3f, 5f, 18f, 14f, 2.5f), "M9 5v14") }
     /** Toggle the side panel docked beside the conversation. */

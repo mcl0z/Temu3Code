@@ -86,10 +86,7 @@ internal fun ThreadListHeader(
     val c = Tf.colors
     BoxWithConstraints {
         val minHeight = if (compactHeight) 48.dp else 64.dp
-        // The machine name has priority: narrow headers show the limit gauge without its number, and so do large font scales.
         val listWidth = maxWidth
-        val limitNumber = listWidth >= LimitNumberMinWidth
-        val roomyText = LocalDensity.current.fontScale < 1.3f
         val selectLabel = tr("Select threads", "批量选择")
         when {
             chrome.railPresent -> Row(Modifier.fillMaxWidth().heightIn(min = minHeight).padding(start = 12.dp, end = 6.dp),
@@ -110,8 +107,8 @@ internal fun ThreadListHeader(
                     if (navigation != null) TfIconButton(TfIcons.Menu, tr("Open navigation", "打开导航"), navigation, iconSize = 22.dp, tint = c.text, tooltip = tr("Navigation menu", "导航菜单"))
                     Box(Modifier.weight(1f)) { MachinePill(state, onClick = { shell?.onMachines?.invoke() }, showRoute = listWidth >= RouteIconMinWidth) }
                     shell?.onUsage?.let { openUsage ->
-                        val percent = remember(state.providers) { tightestLimitPercent(state.providers) }
-                        TfTooltip(limitChipTooltip(percent)) { LimitChip(percent, limitNumber && roomyText, openUsage) }
+                        val arcs = rememberLimitArcs(state.providers, shell.limitOrder)
+                        TfTooltip(limitArcsTooltip(arcs)) { LimitChip(arcs, openUsage) }
                     }
                     TfIconButton(TfIcons.Search, tr("Search", "搜索"), onSearch, iconSize = 22.dp, tint = c.text, tooltip = tooltipWithShortcut(tr("Search threads", "搜索对话"), ShortcutId.SearchThreads))
                     if (onStartSelection != null) TfIconButton(TfIcons.Checklist, selectLabel, onStartSelection, iconSize = 20.dp, tint = c.text, tooltip = selectLabel)
@@ -139,7 +136,10 @@ internal fun ThreadListHeader(
                         )
                     }
                     shell?.onInbox?.let { openInbox -> InboxHeaderButton(shell.inboxNeedsYou, openInbox, size = if (compactBar) 38.dp else 44.dp) }
-                    shell?.onUsage?.let { openUsage -> LimitChip(remember(state.providers) { tightestLimitPercent(state.providers) }, limitNumber && roomyText, openUsage) }
+                    shell?.onUsage?.let { openUsage ->
+                        val arcs = rememberLimitArcs(state.providers, shell.limitOrder)
+                        TfTooltip(limitArcsTooltip(arcs)) { LimitChip(arcs, openUsage) }
+                    }
                     TfIconButton(
                         TfIcons.Search,
                         tr("Search", "搜索"),
@@ -362,12 +362,8 @@ private fun BulkSelectionCheckCircle(checked: Boolean, enabled: Boolean, modifie
 }
 
 /** List widths (dp) at which header details appear; shared with tests. */
-internal val LimitNumberMinWidth = 340.dp
 internal val RouteIconMinWidth = 340.dp
 internal val CollapseMinWidth = 360.dp
-
-private fun limitChipTooltip(percent: Int?) =
-    if (percent == null) l10n("Limits & usage", "额度与用量") else l10n("Limits & usage · $percent% left", "额度与用量 · 剩余 $percent%")
 
 /** Current machine: status dot + environment name + chevron. Opens Machines. */
 @Composable
@@ -530,6 +526,31 @@ internal fun FoldedShelfRow(title: String, count: Int, open: Boolean, toggle: ()
         Text(count.toString(), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = c.muted.copy(alpha = .72f))
         Spacer(Modifier.weight(1f))
         Icon(TfIcons.ChevronRight, null, Modifier.size(18.dp).rotate(angle), tint = c.muted)
+    }
+}
+
+/**
+ * End of the Settled shelf when a slim shell left older settled threads out: reads the next page, shows progress
+ * while it loads and offers a retry after a failure. [unloaded] older threads are still on the server.
+ */
+@Composable
+internal fun LoadOlderThreadsRow(unloaded: Int, status: OlderSettledStatus, enabled: Boolean, load: () -> Unit) {
+    val c = Tf.colors
+    val loading = status == OlderSettledStatus.Loading
+    val label = when {
+        status == OlderSettledStatus.Failed -> tr("Couldn't load older threads. Retry", "加载失败，点击重试")
+        loading -> tr("Loading older threads…", "正在加载…")
+        else -> tr("Load older threads", "加载更早的对话")
+    }
+    val rowDescription = if (unloaded > 0 && !loading) tr("$label, $unloaded more", "$label，还有 $unloaded 条") else label
+    Row(Modifier.fillMaxWidth().focusRing().handPointer(enabled && !loading).clickable(enabled = enabled && !loading, role = Role.Button, onClick = load)
+        .semantics { contentDescription = rowDescription }
+        .padding(horizontal = 12.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (loading) CircularProgressIndicator(Modifier.size(16.dp), color = c.muted, strokeWidth = 2.dp)
+        else Icon(TfIcons.ChevronRight, null, Modifier.size(16.dp).rotate(90f), tint = if (enabled) c.accent else c.muted)
+        Text(label, fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.Medium, fontSize = 14.sp,
+            color = if (status == OlderSettledStatus.Failed) c.red else if (enabled && !loading) c.accent else c.muted, modifier = Modifier.weight(1f))
+        if (unloaded > 0 && !loading) Text(unloaded.toString(), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = c.muted.copy(alpha = .72f))
     }
 }
 

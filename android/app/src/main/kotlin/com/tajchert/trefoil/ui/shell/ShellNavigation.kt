@@ -1,6 +1,5 @@
 package com.tajchert.trefoil.ui.shell
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,11 +13,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -32,13 +29,14 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.MachineProbe
 import com.tajchert.trefoil.core.model.SavedEnvironment
+import com.tajchert.trefoil.ui.LimitArc
+import com.tajchert.trefoil.ui.LimitRings
 import com.tajchert.trefoil.ui.MachineStatusIndicator
 import com.tajchert.trefoil.ui.ShellActions
 import com.tajchert.trefoil.ui.ShellMenuItems
@@ -51,10 +49,11 @@ import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.TfTooltip
 import com.tajchert.trefoil.ui.backDescription
 import com.tajchert.trefoil.ui.color
-import com.tajchert.trefoil.ui.limitChipDescription
-import com.tajchert.trefoil.ui.limitSeverity
+import com.tajchert.trefoil.ui.limitArcsDescription
 import com.tajchert.trefoil.ui.machineStatus
-import com.tajchert.trefoil.ui.tightestLimitPercent
+import com.tajchert.trefoil.ui.rememberLimitArcs
+import com.tajchert.trefoil.ui.shownLimitArcs
+import com.tajchert.trefoil.ui.tightestLimitArc
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.tr
@@ -69,7 +68,6 @@ internal class ShellNavModel(
 ) {
     val entries = navEntries(state, actions)
     val forwards = forwardCount(state)
-    val limitPercent = tightestLimitPercent(state.providers)
     fun selected(d: ShellDestination) = when (d) {
         ShellDestination.Threads -> destination == d && !portBrowserOpen
         ShellDestination.Servers -> destination == d || (portBrowserOpen && destination != ShellDestination.Inbox && destination != ShellDestination.Usage && destination != ShellDestination.Machines && destination != ShellDestination.Issues)
@@ -137,9 +135,12 @@ internal fun ShellNavigationRail(model: ShellNavModel, modifier: Modifier = Modi
                     modifier = Modifier.semantics { if (forwardedState != null) stateDescription = forwardedState })
                 if (entries.issues) NavigationRailItem(model.selected(ShellDestination.Issues), { model.actions.onIssues?.invoke() }, enabled = entries.issuesEnabled,
                     colors = colors, icon = { Icon(TfIcons.Issues, null, Modifier.size(22.dp)) }, label = { RailLabel(tr("Issues", "议题")) })
-                if (entries.usage) NavigationRailItem(model.selected(ShellDestination.Usage), { model.actions.onUsage?.invoke() }, colors = colors,
-                    icon = { UsageIcon(model.limitPercent, model.selected(ShellDestination.Usage)) }, label = { RailLabel(tr("Usage", "用量")) },
-                    modifier = Modifier.semantics { stateDescription = limitChipDescription(model.limitPercent) })
+                if (entries.usage) {
+                    val arcs = rememberLimitArcs(model.state.providers, model.actions.limitOrder)
+                    NavigationRailItem(model.selected(ShellDestination.Usage), { model.actions.onUsage?.invoke() }, colors = colors,
+                        icon = { UsageIcon(arcs) }, label = { RailLabel(tr("Usage", "用量")) },
+                        modifier = Modifier.semantics { stateDescription = limitArcsDescription(arcs) })
+                }
                 if (model.actions.onSettings != null) NavigationRailItem(model.selected(ShellDestination.Settings), { model.actions.onSettings.invoke() }, colors = colors,
                     icon = { Icon(TfIcons.Settings, null, Modifier.size(22.dp)) }, label = { RailLabel(tr("Settings", "设置")) })
             }
@@ -190,29 +191,11 @@ private fun NewThreadRailButton(enabled: Boolean, onClick: () -> Unit, modifier:
     }
 }
 
-/** Usage pill content: gauge icon without limit data, otherwise a ring in the severity colour plus "NN%" (ring only at large font scales). */
+/** Usage pill content: gauge icon without limit data, otherwise the same concentric provider rings as the thread-list chip (no text, so it fits at any font scale). */
 @Composable
-private fun UsageIcon(percent: Int?, selected: Boolean) {
-    val c = Tf.colors
-    if (percent == null) { Icon(TfIcons.Gauge, null, Modifier.size(22.dp)); return }
-    val color = limitSeverity(percent).color(c)
-    val large = LocalDensity.current.fontScale >= 1.3f
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-        UsageRing(percent, color, c.line, if (large) 22.dp else 16.dp)
-        if (!large) Text("$percent%", fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 11.sp, lineHeight = 14.sp,
-            color = if (selected) c.text else color, maxLines = 1)
-    }
-}
-
-@Composable
-private fun UsageRing(percent: Int, color: Color, track: Color, size: Dp) {
-    Canvas(Modifier.size(size)) {
-        val stroke = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round)
-        val inset = stroke.width / 2
-        val arc = Size(this.size.width - stroke.width, this.size.height - stroke.width)
-        drawArc(track, 0f, 360f, false, Offset(inset, inset), arc, style = stroke)
-        if (percent > 0) drawArc(color, -90f, 360f * percent.coerceIn(0, 100) / 100f, false, Offset(inset, inset), arc, style = stroke)
-    }
+private fun UsageIcon(arcs: List<LimitArc>) {
+    val shown = remember(arcs) { shownLimitArcs(arcs) }
+    if (shown.isEmpty()) Icon(TfIcons.Gauge, null, Modifier.size(22.dp)) else LimitRings(shown)
 }
 
 /** Current machine (avatar with status, full name on up to two lines); opens the 280dp machine menu. */
@@ -324,8 +307,11 @@ internal fun ShellDrawerSheet(model: ShellNavModel, drawerState: DrawerState, cl
             if (entries.servers) DrawerItem(tr("Servers", "服务"), TfIcons.Globe, model.selected(ShellDestination.Servers), entries.serversEnabled, colors, go(model.actions.onDevServers),
                 badge = model.forwards.takeIf { it > 0 }?.let { n -> { DrawerCount(n, c.accent) } }, state = forwardsState)
             if (entries.issues) DrawerItem(tr("Issues", "议题"), TfIcons.Issues, model.selected(ShellDestination.Issues), entries.issuesEnabled, colors, go(model.actions.onIssues))
-            if (entries.usage) DrawerItem(tr("Usage", "用量"), TfIcons.Gauge, model.selected(ShellDestination.Usage), true, colors, go(model.actions.onUsage),
-                badge = model.limitPercent?.let { p -> { Text("$p%", style = TrefoilType.meta, color = limitSeverity(p).color(c)) } }, state = limitChipDescription(model.limitPercent))
+            if (entries.usage) {
+                val arcs = rememberLimitArcs(model.state.providers, model.actions.limitOrder)
+                DrawerItem(tr("Usage", "用量"), TfIcons.Gauge, model.selected(ShellDestination.Usage), true, colors, go(model.actions.onUsage),
+                    badge = tightestLimitArc(arcs)?.let { arc -> { Text("${arc.remainingPercent}%", style = TrefoilType.meta, color = arc.pace.color(c)) } }, state = limitArcsDescription(arcs))
+            }
             if (model.actions.onSettings != null) DrawerItem(tr("Settings", "设置"), TfIcons.Settings, model.selected(ShellDestination.Settings), true, colors, go(model.actions.onSettings))
             HorizontalDivider(Modifier.padding(vertical = 8.dp), color = c.line)
             Text(tr("Machines", "设备"), style = TrefoilType.meta, color = c.muted, modifier = Modifier.padding(start = 16.dp, top = 4.dp, bottom = 4.dp).semantics { heading() })
@@ -340,6 +326,10 @@ internal fun ShellDrawerSheet(model: ShellNavModel, drawerState: DrawerState, cl
             if (showAgentNotifications) DropdownMenuItem(text = { Text(tr("Notify about agent activity", "开启代理通知")) },
                 trailingIcon = { Checkbox(checked = actions.agentNotifications, onCheckedChange = null) },
                 onClick = { close(); actions.onAgentNotificationsChange?.invoke(!actions.agentNotifications) })
+            if (showAgentNotifications && actions.onAgentNotificationsOnlyWhenNeededChange != null && actions.agentNotifications) DropdownMenuItem(
+                text = { Text(tr("Only when a thread needs me", "仅在需要我处理时提醒")) },
+                trailingIcon = { Checkbox(checked = actions.agentNotificationsOnlyWhenNeeded, onCheckedChange = null) },
+                onClick = { close(); actions.onAgentNotificationsOnlyWhenNeededChange.invoke(!actions.agentNotificationsOnlyWhenNeeded) })
             if (actions.onDisconnect != null) DropdownMenuItem(text = { Text(tr("Disconnect machine", "断开设备连接")) },
                 leadingIcon = { Icon(TfIcons.Disconnect, null, Modifier.size(20.dp)) }, onClick = { close(); actions.onDisconnect.invoke() })
         }
@@ -385,14 +375,28 @@ internal fun ParentBackButton(otherNeedsYou: Int, onClick: () -> Unit) {
 
 /** Leading conversation-header control while the thread list is collapsed: shows the list again, with the needs-you count. */
 @Composable
-internal fun ShowThreadListButton(needsYou: Int, onClick: () -> Unit) {
+internal fun ShowThreadListButton(needsYou: Int, onClick: () -> Unit, focus: FocusRequester? = null) {
     val c = Tf.colors
     val label = if (needsYou > 0) tr("Show thread list, $needsYou need you", "显示对话列表，$needsYou 个需要处理") else tr("Show thread list", "显示对话列表")
     TfTooltip(tooltipWithShortcut(tr("Show thread list", "显示对话列表"), ShortcutId.ToggleThreadList)) {
-        IconButton(onClick = onClick, modifier = Modifier.size(48.dp)) {
+        IconButton(onClick = onClick, modifier = Modifier.size(48.dp).then(if (focus != null) Modifier.focusRequester(focus) else Modifier)) {
             BadgedBox(badge = {
                 if (needsYou > 0) Badge(Modifier.clearAndSetSemantics {}, containerColor = c.amber, contentColor = c.onAccent) { BadgeText(if (needsYou > 9) "9+" else needsYou.toString()) }
             }) { Icon(TfIcons.PanelLeft, label, Modifier.size(22.dp)) }
         }
     }
+}
+
+/** Label of the conversation header's "Full screen" action and its thread-menu entry. */
+internal const val FullScreenLabel = "Full screen"
+
+/**
+ * Trailing conversation-header control while the thread list shows beside the conversation: hides the list so the conversation fills
+ * the window (on a hinged window it spans the hinge). [ShowThreadListButton] takes its place in the leading slot to undo it.
+ */
+@Composable
+internal fun FullScreenButton(onClick: () -> Unit) {
+    val label = tr(FullScreenLabel, "全屏")
+    TfIconButton(TfIcons.Expand, label, onClick, Modifier.size(48.dp), iconSize = 22.dp,
+        tooltip = tooltipWithShortcut(label, ShortcutId.ToggleThreadList))
 }

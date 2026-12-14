@@ -22,6 +22,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -80,6 +81,7 @@ internal data class WatchLiveStatusOverlay(
     val canWrite: Boolean = false,
     val onCancelQueued: (String) -> Unit = {},
     val onSteerQueued: (String) -> Unit = {},
+    val onReorderQueued: (String, String?) -> Unit = { _, _ -> },
     val onResumeQueue: () -> Unit = {},
     val onEditQueued: ((String, String) -> Unit)? = null,
 )
@@ -575,6 +577,7 @@ private fun BoxScope.WatchBottomBarHost(
             queueBusy = liveStatus.queueBusy,
             onCancelQueued = liveStatus.onCancelQueued,
             onSteerQueued = liveStatus.onSteerQueued,
+            onReorderQueued = liveStatus.onReorderQueued,
             onResumeQueue = liveStatus.onResumeQueue,
             onEditQueued = liveStatus.onEditQueued,
             onOpenReply = openReplyFromQueue,
@@ -1449,6 +1452,7 @@ private fun WatchQueuedMessagesOverlay(
     queueBusy: Boolean,
     onCancelQueued: (String) -> Unit,
     onSteerQueued: (String) -> Unit,
+    onReorderQueued: (String, String?) -> Unit = { _, _ -> },
     onResumeQueue: () -> Unit,
     onEditQueued: ((String, String) -> Unit)?,
     onOpenReply: () -> Unit,
@@ -1496,12 +1500,15 @@ private fun WatchQueuedMessagesOverlay(
                 }
             }
         } else {
-            items(queuedMessages, key = { it.runId }, contentType = { "queued-card" }) { queued ->
+            itemsIndexed(queuedMessages, key = { _, it -> it.runId }, contentType = { _, _ -> "queued-card" }) { index, queued ->
+                val moves = queuedRunMoves(queuedMessages, index)
                 WatchQueuedMessageCard(
                     queued = queued,
                     canWrite = canWrite,
                     queueBusy = queueBusy,
+                    moves = moves,
                     onSteerQueued = onSteerQueued,
+                    onReorderQueued = onReorderQueued,
                     onCancelQueued = onCancelQueued,
                     onEditQueued = onEditQueued,
                 )
@@ -1531,7 +1538,9 @@ private fun WatchQueuedMessageCard(
     queued: QueuedMessage,
     canWrite: Boolean,
     queueBusy: Boolean,
+    moves: QueuedMoves = QueuedMoves.None,
     onSteerQueued: (String) -> Unit,
+    onReorderQueued: (String, String?) -> Unit = { _, _ -> },
     onCancelQueued: (String) -> Unit,
     onEditQueued: ((String, String) -> Unit)?,
 ) {
@@ -1646,6 +1655,50 @@ private fun WatchQueuedMessageCard(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    if (moves != QueuedMoves.None) {
+                        val upEnabled = enabled && moves.up != null
+                        val downEnabled = enabled && moves.down != null
+                        Surface(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .clickable(enabled = upEnabled) {
+                                    moves.up?.let { onReorderQueued(queued.runId, it.beforeRunId) }
+                                },
+                            shape = CircleShape,
+                            color = c.s2,
+                            border = BorderStroke(1.dp, if (upEnabled) c.line else c.line.copy(alpha = 0.4f)),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = TfIcons.ArrowUp,
+                                    contentDescription = tr("Move up", "上移"),
+                                    modifier = Modifier.size(14.dp),
+                                    tint = if (upEnabled) c.text else c.muted.copy(alpha = 0.4f),
+                                )
+                            }
+                        }
+                        Surface(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .clickable(enabled = downEnabled) {
+                                    moves.down?.let { onReorderQueued(queued.runId, it.beforeRunId) }
+                                },
+                            shape = CircleShape,
+                            color = c.s2,
+                            border = BorderStroke(1.dp, if (downEnabled) c.line else c.line.copy(alpha = 0.4f)),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = TfIcons.ArrowDown,
+                                    contentDescription = tr("Move down", "下移"),
+                                    modifier = Modifier.size(14.dp),
+                                    tint = if (downEnabled) c.text else c.muted.copy(alpha = 0.4f),
+                                )
+                            }
+                        }
+                    }
                     if (queued.canSendNow) {
                         Surface(
                             modifier = Modifier
@@ -1760,6 +1813,7 @@ internal fun WatchConversationScreen(
     queueOperationKeys: Set<String> = emptySet(),
     onCancelQueued: (String) -> Unit = {},
     onSteerQueued: (String) -> Unit = {},
+    onReorderQueued: (String, String?) -> Unit = { _, _ -> },
     onResumeQueue: () -> Unit = {},
     promptSuggestions: PromptSuggestionUi = PromptSuggestionUi(),
     onOpenThread: ((String) -> Unit)? = null,
@@ -1814,6 +1868,7 @@ internal fun WatchConversationScreen(
         canWrite,
         onCancelQueued,
         onSteerQueued,
+        onReorderQueued,
         onResumeQueue,
         onEditQueued,
     ) {
@@ -1831,6 +1886,7 @@ internal fun WatchConversationScreen(
             canWrite = canWrite,
             onCancelQueued = onCancelQueued,
             onSteerQueued = onSteerQueued,
+            onReorderQueued = onReorderQueued,
             onResumeQueue = onResumeQueue,
             onEditQueued = onEditQueued,
         )
@@ -1892,6 +1948,7 @@ internal fun WatchConversationScreen(
             queueOperationKeys = queueOperationKeys,
             onCancelQueued = onCancelQueued,
             onSteerQueued = onSteerQueued,
+            onReorderQueued = onReorderQueued,
             onResumeQueue = onResumeQueue,
             promptSuggestions = promptSuggestions,
             onOpenThread = onOpenThread,
@@ -1998,6 +2055,7 @@ internal fun WatchReplyScreen(
     queueOperationKeys: Set<String> = emptySet(),
     onCancelQueued: (String) -> Unit = {},
     onSteerQueued: (String) -> Unit = {},
+    onReorderQueued: (String, String?) -> Unit = { _, _ -> },
     onResumeQueue: () -> Unit = {},
     onBack: () -> Unit,
     onSend: (String) -> Unit,
@@ -2329,12 +2387,15 @@ internal fun WatchReplyScreen(
                     )
                 }
             }
-            items(state.queuedMessages, key = { "reply-queued:${it.runId}" }, contentType = { "queued-card" }) { queued ->
+            itemsIndexed(state.queuedMessages, key = { _, it -> "reply-queued:${it.runId}" }, contentType = { _, _ -> "queued-card" }) { index, queued ->
+                val moves = queuedRunMoves(state.queuedMessages, index)
                 WatchQueuedMessageCard(
                     queued = queued,
                     canWrite = canSend,
                     queueBusy = queueBusy,
+                    moves = moves,
                     onSteerQueued = onSteerQueued,
+                    onReorderQueued = onReorderQueued,
                     onCancelQueued = onCancelQueued,
                     onEditQueued = onEditQueued,
                 )
