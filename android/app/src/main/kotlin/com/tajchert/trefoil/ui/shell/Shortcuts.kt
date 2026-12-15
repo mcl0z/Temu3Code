@@ -74,7 +74,7 @@ import com.tajchert.trefoil.ui.tr
  */
 internal enum class ShortcutId {
     ShowShortcuts, Dismiss, Refresh,
-    NewThread, SearchThreads, NextThread, PreviousThread, NextNeedsYou,
+    NewThread, SearchThreads, NextThread, PreviousThread, RecentThreadNext, RecentThreadPrevious, NextNeedsYou,
     GoThreads, GoScreens, GoServers, GoUsage, MachineSwitcher,
     ToggleThreadList, ToggleSidePanel, OpenAgents, ModelPicker,
     ComposerSend, ComposerSendAndMoveOn, ComposerNewline, ComposerSendOther, StartThread,
@@ -133,6 +133,8 @@ internal val ShortcutTable: List<ShortcutEntry>
         ShortcutEntry(ShortcutId.SearchThreads, l10n("Search threads", "搜索对话"), GroupThreads, listOf(ctrl(Key.K, "K"), ctrl(Key.F, "F"))),
         ShortcutEntry(ShortcutId.NextThread, l10n("Next thread", "下一个对话"), GroupThreads, listOf(Chord(Key.DirectionDown, "Down", alt = true), ctrl(Key.RightBracket, "]"))),
         ShortcutEntry(ShortcutId.PreviousThread, l10n("Previous thread", "上一个对话"), GroupThreads, listOf(Chord(Key.DirectionUp, "Up", alt = true), ctrl(Key.LeftBracket, "["))),
+        ShortcutEntry(ShortcutId.RecentThreadNext, l10n("Switch recent threads", "切换最近对话"), GroupThreads, listOf(ctrl(Key.Tab, "Tab"))),
+        ShortcutEntry(ShortcutId.RecentThreadPrevious, l10n("Previous recent thread", "反向切换最近对话"), GroupThreads, listOf(ctrl(Key.Tab, "Tab", shift = true))),
         ShortcutEntry(ShortcutId.NextNeedsYou, l10n("Next thread that needs you", "下一个需要处理的对话"), GroupThreads, listOf(ctrl(Key.U, "U", shift = true))),
 
         ShortcutEntry(ShortcutId.GoThreads, l10n("Threads", "对话"), GroupNavigation, listOf(ctrl(Key.One, "1"))),
@@ -239,7 +241,13 @@ internal class ShortcutHost {
     /** The root's veto over a registered action whose screen is composed but not visible (a hidden pane); the screen's own rule is not repeated. */
     var visible: (ShortcutId) -> Boolean = { true }
 
-    fun dispatch(event: KeyEvent): Boolean = dispatchShortcut(event, modalOpen(), bindings) { id -> registry.action(id)?.takeIf { visible(id) } }
+    /** Optional low-level hook run before table dispatch (used for hold-Ctrl+Tab recent-thread switching). */
+    var onKeyEvent: ((KeyEvent) -> Boolean)? = null
+
+    fun dispatch(event: KeyEvent): Boolean {
+        if (onKeyEvent?.invoke(event) == true) return true
+        return dispatchShortcut(event, modalOpen(), bindings) { id -> registry.action(id)?.takeIf { visible(id) } }
+    }
 }
 
 /** Entries of the table as the system Keyboard Shortcut Helper shows them: one group per [ShortcutGroups] entry, one info per chord. */

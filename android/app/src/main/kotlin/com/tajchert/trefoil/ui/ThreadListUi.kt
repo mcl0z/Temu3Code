@@ -594,6 +594,8 @@ internal fun ThreadList(
     val sectionOutlines = remember(sections) {
         sections.associate { it.title to threadGroupRows(it.threads) }
     }
+    var editingGroup by remember(state.environment?.id) { mutableStateOf<ThreadGroupRow?>(null) }
+    val onUpdateGroup = shell?.onUpdateThreadGroup
     val hasActiveSpinner = remember(visibleThreads, state.connection) {
         visibleThreads.any { thread ->
             val mark = threadRowMark(thread, state.connection)
@@ -687,6 +689,7 @@ internal fun ThreadList(
                                 unread = rowUnread,
                                 inRecentShelf = isRecentSection,
                                 onMarkRead = if (rowUnread && envId != null) ({ readUi.onMarkRead(envId, thread.id, threadReadMarkTimestamp(thread)) }) else null,
+                                onEditGroup = if (onUpdateGroup != null) ({ editingGroup = it }) else null,
                             ) {
                                 if (bulkSelection.active) bulkSelection = bulkSelection.toggle(thread.id, selectableIdSet)
                                 else {
@@ -725,6 +728,18 @@ internal fun ThreadList(
                 onArchive = { executeBulkAction(selectedThreads, ThreadAction.Archive) },
             )
         }
+    }
+    val groupToEdit = editingGroup
+    if (groupToEdit != null && onUpdateGroup != null) {
+        ThreadGroupEditDialog(
+            groupId = groupToEdit.groupId,
+            initialName = groupToEdit.groupName,
+            memberCount = groupToEdit.memberCount,
+            initialIcon = groupToEdit.icon,
+            tintEnabled = state.serverSettings.sidebarThreadGroupTint,
+            onDismiss = { editingGroup = null },
+            onSave = { groupId, name, icon -> onUpdateGroup(groupId, name, icon) },
+        )
     }
     }
 }
@@ -802,6 +817,7 @@ private fun ThreadRowItem(
     unread: Boolean = false,
     inRecentShelf: Boolean = false,
     onMarkRead: (() -> Unit)? = null,
+    onEditGroup: ((ThreadGroupRow) -> Unit)? = null,
     select: () -> Unit,
 ) {
     val fixedClock = LocalFixedClock.current
@@ -848,6 +864,7 @@ private fun ThreadRowItem(
         unread = unread,
         inRecentShelf = inRecentShelf,
         onMarkRead = onMarkRead,
+        onEditGroup = onEditGroup,
         select = select,
     )
 }

@@ -17,6 +17,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -28,6 +29,7 @@ import com.tajchert.trefoil.core.model.*
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
@@ -133,6 +135,16 @@ import com.tajchert.trefoil.ui.shell.registeredShortcutVisible
 import com.tajchert.trefoil.ui.shell.adjacentThreadId
 import com.tajchert.trefoil.ui.shell.listedThreadIds
 import com.tajchert.trefoil.ui.shell.nextNeedsYouId
+import com.tajchert.trefoil.ui.shell.RECENT_SWITCHER_SHOW_DELAY_MS
+import com.tajchert.trefoil.ui.shell.RecentSwitcherEvent
+import com.tajchert.trefoil.ui.shell.RecentSwitcherKeyAction
+import com.tajchert.trefoil.ui.shell.RecentSwitcherOpen
+import com.tajchert.trefoil.ui.shell.RecentThreadSwitcherOverlay
+import com.tajchert.trefoil.ui.shell.classifyRecentSwitcherKeyEvent
+import com.tajchert.trefoil.ui.shell.openRecentSwitcher
+import com.tajchert.trefoil.ui.shell.recentThreadOrder
+import com.tajchert.trefoil.ui.shell.recordRecentThreadVisit
+import com.tajchert.trefoil.ui.shell.updateRecentSwitcher
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.platform.PlatformBackHandler
@@ -188,6 +200,7 @@ fun TrefoilApp(
     agentNotifications: Boolean = false, onAgentNotificationsChange: (Boolean) -> Unit = {},
     agentNotificationsOnlyWhenNeeded: Boolean = false, onAgentNotificationsOnlyWhenNeededChange: (Boolean) -> Unit = {},
     limitOrder: List<String> = emptyList(), onLimitOrderChange: ((List<String>) -> Unit)? = null,
+    onUpdateThreadGroup: ((groupId: String, name: String, icon: ThreadGroupIcon?) -> Unit)? = null,
     openedThread: OpenThreadRequest? = null, onOpenedThreadShown: () -> Unit = {},
     onSshConnect: (SshConnectionInput) -> Unit = {},
     sshHostKey: SshHostKey? = null,
@@ -484,6 +497,8 @@ fun TrefoilApp(
         val latestDockBrowserBesideThread by rememberUpdatedState(dockBrowserBesideThread)
         val latestOnLimitOrderChange by rememberUpdatedState(onLimitOrderChange)
         val hasLimitOrderChange = onLimitOrderChange != null
+        val latestOnUpdateThreadGroup by rememberUpdatedState(onUpdateThreadGroup)
+        val hasUpdateThreadGroup = onUpdateThreadGroup != null
         val inboxNeedsYou = inboxUi.aggregation.totalNeedsYou
         val isDesktop = settingsActions.isDesktop
         val effectiveSettingsActions = remember(settingsActions, agentNotificationsOnlyWhenNeeded) {
@@ -503,6 +518,7 @@ fun TrefoilApp(
             agentNotificationsOnlyWhenNeeded,
             limitOrder,
             hasLimitOrderChange,
+            hasUpdateThreadGroup,
             isDesktop,
         ) {
             ShellActions(
@@ -526,6 +542,7 @@ fun TrefoilApp(
                 onDockBrowserBesideThread = if (portsAvailable) ({ latestDockBrowserBesideThread() }) else null,
                 limitOrder = limitOrder,
                 onLimitOrderChange = if (hasLimitOrderChange) ({ latestOnLimitOrderChange?.invoke(it) }) else null,
+                onUpdateThreadGroup = if (hasUpdateThreadGroup) ({ id, name, icon -> latestOnUpdateThreadGroup?.invoke(id, name, icon) }) else null,
                 isDesktop = isDesktop,
             )
         }
@@ -542,6 +559,41 @@ fun TrefoilApp(
         // Visit tracking follows what is on screen, not merely which thread is selected.
         LaunchedEffect(openThreadId != null) { onThreadShown(openThreadId != null) }
         DisposableEffect(Unit) { onDispose { onThreadShown(false) } }
+        // Per-environment MRU visit stack and Ctrl+Tab recent-thread switcher state (T3 Code #36480).
+        var recentVisits by remember(environmentId) { mutableStateOf<List<String>>(emptyList()) }
+        var recentSwitcher by remember(environmentId) { mutableStateOf<RecentSwitcherOpen?>(null) }
+        val windowFocused = LocalWindowInfo.current.isWindowFocused
+        val openThreadEligibleId = remember(state.threads, openThreadId) {
+            val id = openThreadId ?: return@remember null
+            val thread = state.threads.firstOrNull { it.id == id } ?: return@remember null
+            if (!thread.archived && thread.archivedAt == null && thread.deletedAt == null &&
+                thread.relationshipToParent != "subagent" && !thread.sideChat && !thread.workflowStep
+            ) id else null
+        }
+        LaunchedEffect(environmentId, openThreadEligibleId) {
+            val id = openThreadEligibleId ?: return@LaunchedEffect
+            recentVisits = recordRecentThreadVisit(recentVisits, id)
+        }
+        LaunchedEffect(recentSwitcher) {
+            val cur = recentSwitcher ?: return@LaunchedEffect
+            if (!cur.shown) {
+                delay(RECENT_SWITCHER_SHOW_DELAY_MS)
+                recentSwitcher = recentSwitcher?.let { updateRecentSwitcher(it, RecentSwitcherEvent.Show).state }
+            }
+        }
+        LaunchedEffect(windowFocused) {
+            if (!windowFocused && recentSwitcher != null) recentSwitcher = null
+        }
+        LaunchedEffect(state.connection) {
+            if (state.connection != ConnectionStatus.Connected && recentSwitcher != null) recentSwitcher = null
+        }
+        val switchRecentThread: (String) -> Unit = { targetId ->
+            cancelDraft()
+            if (destination != ShellDestination.Threads) navigate(ShellDestination.Threads)
+            if (portBrowser != null) onClosePortBrowser()
+            select(targetId)
+        }
+        PlatformBackHandler(recentSwitcher != null) { recentSwitcher = null }
         HtmlPreviewThemeEffect(onHtmlPreviewTheme)
         val otherNeedsYou = remember(state.connection, needsYouThreads, openThreadId) {
             if (state.connection == ConnectionStatus.Connected) needsYouThreads.count { it.id != openThreadId } else 0
@@ -837,9 +889,46 @@ fun TrefoilApp(
                     }
                     shortcutHost.bindings = bindings
                     shortcutHost.visible = { id -> registeredShortcutVisible(id, listHidden, transient) }
-                    shortcutHost.modalOpen = {
+                    val modalOpenCheck: () -> Boolean = {
                         creating || adding || sshConnecting || sshLogin != null || sshHostKey != null || pairing || shortcutsOpen || showAgents || (showIssueLinks && issueLinks.isNotEmpty()) ||
-                            (presentation.agentsSheet && roster != null) || (presentation.prSheet && hasPullRequests) || !drawerState.isClosed
+                            (presentation.agentsSheet && roster != null) || (presentation.prSheet && hasPullRequests) || !drawerState.isClosed || recentSwitcher?.shown == true
+                    }
+                    shortcutHost.modalOpen = modalOpenCheck
+                    shortcutHost.onKeyEvent = { keyEvent ->
+                        val curSwitcher = recentSwitcher
+                        when (val action = classifyRecentSwitcherKeyEvent(keyEvent, isOpen = curSwitcher != null)) {
+                            null -> false
+                            is RecentSwitcherKeyAction.Open -> {
+                                if (!live || modalOpenCheck()) {
+                                    false
+                                } else {
+                                    val order = recentThreadOrder(recentVisits, state.threads, openThreadId ?: state.selectedThreadId)
+                                    val result = openRecentSwitcher(
+                                        order = order.ids,
+                                        backwards = action.backwards,
+                                        covered = openThreadId == null,
+                                        ownCount = order.ownCount,
+                                    )
+                                    if (result.state != null) {
+                                        recentSwitcher = result.state
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                            }
+                            is RecentSwitcherKeyAction.Dispatch -> {
+                                val current = recentSwitcher
+                                if (current == null) {
+                                    false
+                                } else {
+                                    val result = updateRecentSwitcher(current, action.event)
+                                    recentSwitcher = result.state
+                                    result.switchTo?.let(switchRecentThread)
+                                    true
+                                }
+                            }
+                        }
                     }
                 }
                 val listChrome = if (nav == NavChrome.Header) ThreadListChrome() else ThreadListChrome(
@@ -1241,6 +1330,24 @@ fun TrefoilApp(
                 if (showIssueLinks && issueLinks.isNotEmpty()) ThreadIssueLinksSheet(issueLinks, onOpen = { showIssueLinks = false; openIssueDetail(it, canDock) }, onDismiss = { showIssueLinks = false },
                     onUnlink = if (state.connection == ConnectionStatus.Connected && state.canWriteThreads && state.issuesSupported) ({ link -> issues.onUnlinkIssue(link.key) }) else null,
                     unlinkEnabled = issues.linkPending == null)
+                val visibleRecentSwitcher = recentSwitcher?.takeIf { it.shown }
+                if (visibleRecentSwitcher != null) {
+                    val threadsById = remember(state.threads) { state.threads.associateBy { it.id } }
+                    val projectsById = remember(state.projects) { state.projects.associateBy { it.id } }
+                    RecentThreadSwitcherOverlay(
+                        switcher = visibleRecentSwitcher,
+                        threadsById = threadsById,
+                        projectsById = projectsById,
+                        connection = state.connection,
+                        onChoose = { index ->
+                            val cur = recentSwitcher ?: return@RecentThreadSwitcherOverlay
+                            val result = updateRecentSwitcher(cur, RecentSwitcherEvent.Choose(index))
+                            recentSwitcher = result.state
+                            result.switchTo?.let(switchRecentThread)
+                        },
+                        onDismiss = { recentSwitcher = null },
+                    )
+                }
             }
         }
         }

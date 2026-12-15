@@ -445,4 +445,45 @@ class PresentationProjectionTest {
         assertTrue(subagents(fixture("""{}""")).isEmpty())
         assertTrue(subagents(fixture("""{"subagents":null}""")).isEmpty())
     }
+
+    @Test fun threadGroupIconsAndServerTintSettingParseAndRoundTrip() {
+        val lucide = threadSummary(fixture("""{
+            "id":"t1","projectId":"p1","title":"A",
+            "group":{"id":"g1","name":"Launch","icon":{"kind":"lucide","name":"rocket","color":"emerald"}}
+        }""")).group
+        assertEquals(ThreadGroup("g1", "Launch", ThreadGroupIcon(kind = "lucide", name = "rocket", color = "emerald")), lucide)
+
+        val emoji = threadSummary(fixture("""{
+            "id":"t2","projectId":"p1","title":"B",
+            "group":{"id":"g2","name":"Ship","icon":{"kind":"emoji","emoji":"🚀"}}
+        }""")).group
+        assertEquals(ThreadGroup("g2", "Ship", ThreadGroupIcon(kind = "emoji", emoji = "🚀")), emoji)
+
+        val monogram = threadSummary(fixture("""{
+            "id":"t3","projectId":"p1","title":"C",
+            "group":{"id":"g3","name":"Core","icon":{"kind":"monogram","text":"UI","color":"violet"}}
+        }""")).group
+        assertEquals(ThreadGroup("g3", "Core", ThreadGroupIcon(kind = "monogram", text = "UI", color = "violet")), monogram)
+
+        val legacyMonogram = threadSummary(fixture("""{
+            "id":"t4","projectId":"p1","title":"D",
+            "group":{"id":"g4","name":"Legacy","icon":{"kind":"lucide","name":"folder","monogram":"LG","color":"amber"}}
+        }""")).group
+        assertEquals(ThreadGroup("g4", "Legacy", ThreadGroupIcon(kind = "monogram", text = "LG", color = "amber")), legacyMonogram)
+
+        val unknownColor = threadSummary(fixture("""{
+            "id":"t5","projectId":"p1","title":"E",
+            "group":{"id":"g5","name":"BadColor","icon":{"kind":"lucide","name":"bug","color":"neon-invalid"}}
+        }""")).group
+        assertEquals(ThreadGroup("g5", "BadColor", icon = null), unknownColor)
+
+        val serialized = threadGroupJson(lucide!!)
+        assertEquals(lucide, threadGroup(serialized))
+
+        val settingsJson = fixture("""{"threadGroupsEnabled":true,"sidebarThreadGroupTint":true}""")
+        val settings = parseServerSettings(settingsJson)
+        assertTrue(threadGroupsSetting(settingsJson))
+        assertTrue(settings.sidebarThreadGroupTint)
+        assertFalse(parseServerSettings(fixture("""{"threadGroupsEnabled":true}""")).sidebarThreadGroupTint)
+    }
 }

@@ -981,6 +981,7 @@ class MainActivity : ComponentActivity() {
                     onAgentNotificationsOnlyWhenNeededChange = model::setAgentNotificationsOnlyWhenNeeded,
                     limitOrder = limitOrder,
                     onLimitOrderChange = model::setLimitOrder,
+                    onUpdateThreadGroup = model::updateThreadGroup,
                     changes = changesUi,
                     pullRequests = pullRequestUi,
                     appearance = appearance,

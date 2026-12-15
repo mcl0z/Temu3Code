@@ -370,6 +370,7 @@ data class ServerSettingsState(
     val autoResumeLimitedThreads: Boolean = false,
     val snoozeLimitedThreads: Boolean = false,
     val enablePreviewTunnel: Boolean? = null,
+    val sidebarThreadGroupTint: Boolean = false,
 )
 /**
  * Active thread's latest context window usage snapshot derived from the thread projection
@@ -783,6 +784,8 @@ interface TrefoilClient {
     suspend fun updateServer(targetVersion: String, targetDatabaseMigration: Int? = null): ServerSelfUpdateResultInfo { error("Server self-update is unavailable") }
     /** Patches server settings (`server.updateSettings`). */
     suspend fun updateServerSettings(patch: Map<String, Any?>) {}
+    /** Updates a thread group's name and optional icon across all live members (`thread.group.set`). */
+    suspend fun updateThreadGroup(groupId: String, name: String, icon: ThreadGroupIcon?) {}
     /** Updates a provider instance's display name, accent color, or enabled state via `server.updateSettings` `providerInstanceMutation`. */
     suspend fun updateProviderInstance(instanceId: String, displayName: String? = null, accentColor: String? = null, enabled: Boolean? = null) {}
     /** Hides or unhides one model via `server.updateSettings` `setModelsHidden`. */

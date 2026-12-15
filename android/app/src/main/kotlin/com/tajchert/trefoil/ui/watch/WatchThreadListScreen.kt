@@ -857,7 +857,10 @@ private fun WatchPhoneStyleThreadRow(
     }
 
     val grouped = outline != null
-    val groupLineColor = remember(c.line) { c.line.copy(alpha = 0.85f) }
+    val groupColorSpec = remember(outline?.icon) { threadGroupColorSpec(threadGroupIconColor(outline?.icon)) }
+    val groupLineColor = remember(c.line, c.isDark, groupColorSpec) {
+        groupColorSpec?.line(c.isDark) ?: c.line.copy(alpha = 0.85f)
+    }
     val groupLineModifier = remember(grouped, groupLineColor) {
         if (!grouped) {
             Modifier
@@ -881,16 +884,25 @@ private fun WatchPhoneStyleThreadRow(
 
     Column(Modifier.fillMaxWidth()) {
         outline?.heading?.let { headingText ->
-            Text(
-                text = headingText,
-                style = styles.heading,
-                color = c.text.copy(alpha = 0.85f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(start = 6.dp, end = 6.dp, top = 5.dp, bottom = 3.dp),
-            )
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                if (outline.icon != null) {
+                    ThreadGroupIconView(icon = outline.icon, size = 14.dp)
+                }
+                Text(
+                    text = headingText,
+                    style = styles.heading,
+                    color = groupColorSpec?.foreground(c.isDark) ?: c.text.copy(alpha = 0.85f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
         }
         Box(
             Modifier

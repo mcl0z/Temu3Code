@@ -50,7 +50,10 @@ import com.tajchert.trefoil.ui.platform.LocalDesktopWindowMetrics
 import com.tajchert.trefoil.ui.pr.PullRequestUi
 import com.tajchert.trefoil.ui.settings.ClientAppearanceSettings
 import com.tajchert.trefoil.ui.settings.SettingsActions
+import java.awt.AWTKeyStroke
+import java.awt.KeyboardFocusManager
 import java.awt.datatransfer.DataFlavor
+import java.awt.event.InputEvent
 import java.awt.dnd.DnDConstants
 import java.awt.dnd.DropTarget
 import java.awt.dnd.DropTargetAdapter
@@ -159,6 +162,23 @@ fun main() {
                         dtde.dropComplete(handled)
                     }
                 }
+                fun stripCtrlTabTraversal(component: java.awt.Component) {
+                    val traversalIds = intArrayOf(
+                        KeyboardFocusManager.FORWARD_TRAVERSAL_KEYS,
+                        KeyboardFocusManager.BACKWARD_TRAVERSAL_KEYS,
+                    )
+                    for (id in traversalIds) {
+                        val current = component.getFocusTraversalKeys(id)
+                        val filtered = current.filterNotTo(mutableSetOf<AWTKeyStroke>()) { ks ->
+                            (ks.modifiers and InputEvent.CTRL_DOWN_MASK) != 0
+                        }
+                        if (filtered.size != current.size) {
+                            component.setFocusTraversalKeys(id, filtered)
+                        }
+                    }
+                }
+                stripCtrlTabTraversal(window)
+                stripCtrlTabTraversal(window.contentPane)
                 window.dropTarget = DropTarget(window, DnDConstants.ACTION_COPY, listener, true)
                 onDispose {
                     draggingFiles = false
@@ -622,6 +642,7 @@ private fun DesktopAppContent(
                 onAgentNotificationsChange = {},
                 limitOrder = limitOrder,
                 onLimitOrderChange = model::setLimitOrder,
+                onUpdateThreadGroup = model::updateThreadGroup,
                 changes = changesUi,
                 pullRequests = pullRequestUi,
                 appearance = appearance,

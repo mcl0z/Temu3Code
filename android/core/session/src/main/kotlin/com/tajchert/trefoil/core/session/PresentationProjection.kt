@@ -425,13 +425,41 @@ internal fun applyThreadSummaryPatch(existing: ThreadSummary, patch: JsonObject)
 }
 
 private val THREAD_GROUP_ID = Regex("^[a-zA-Z0-9_-]+$")
+private val PROJECT_LUCIDE_ICON_NAME = Regex("^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
-/** T3 `ThreadGroup` (`{id, name}`); null when absent, null, or outside the contract's bounds. */
+/** Parses T3 `ProjectIconOverride` (`emoji` | `lucide` | `monogram`); returns null when invalid. */
+internal fun threadGroupIcon(value: JsonElement?): ThreadGroupIcon? {
+    val obj = value as? JsonObject ?: return null
+    return when (obj.trimmedString("kind")) {
+        "emoji" -> {
+            val emoji = obj.trimmedString("emoji")?.takeIf { it.length <= 32 } ?: return null
+            ThreadGroupIcon(kind = "emoji", emoji = emoji)
+        }
+        "lucide" -> {
+            val color = obj.trimmedString("color")?.takeIf { it in THREAD_GROUP_ICON_COLOR_SET } ?: return null
+            // Legacy monogram carried on lucide objects migrates to kind="monogram" (mirrors T3 `fromLegacyMonogram`).
+            val legacyMonogram = (obj.trimmedString("monogramText") ?: obj.trimmedString("monogram"))?.takeIf { it.length <= 32 }
+            if (legacyMonogram != null) {
+                return ThreadGroupIcon(kind = "monogram", text = legacyMonogram, color = color)
+            }
+            val name = obj.trimmedString("name")?.takeIf { it.length <= 64 && PROJECT_LUCIDE_ICON_NAME.matches(it) } ?: return null
+            ThreadGroupIcon(kind = "lucide", name = name, color = color)
+        }
+        "monogram" -> {
+            val text = obj.trimmedString("text")?.takeIf { it.length <= 32 } ?: return null
+            val color = obj.trimmedString("color")?.takeIf { it in THREAD_GROUP_ICON_COLOR_SET } ?: return null
+            ThreadGroupIcon(kind = "monogram", text = text, color = color)
+        }
+        else -> null
+    }
+}
+
+/** T3 `ThreadGroup` (`{id, name, icon?}`); null when absent, null, or outside the contract's bounds. */
 internal fun threadGroup(value: JsonElement?): ThreadGroup? {
     val group = value as? JsonObject ?: return null
     val id = group.trimmedString("id")?.takeIf { it.length <= 64 && THREAD_GROUP_ID.matches(it) } ?: return null
     val name = group.trimmedString("name")?.takeIf { it.length <= 80 && it.none(Char::isISOControl) } ?: return null
-    return ThreadGroup(id, name)
+    return ThreadGroup(id = id, name = name, icon = threadGroupIcon(group["icon"]))
 }
 
 /** Only a JSON `true` literal; a quoted "true" or any other type reads as absent. */

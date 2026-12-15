@@ -7,11 +7,50 @@ import kotlinx.serialization.Serializable
 import java.util.IdentityHashMap
 
 /**
+ * Visual icon override for a [ThreadGroup], matching T3 Code `ProjectIconOverride`
+ * (`emoji` | `lucide` with `name` + `color` | `monogram` with `text` + `color`).
+ */
+@Serializable
+data class ThreadGroupIcon(
+    /** `"emoji"`, `"lucide"`, or `"monogram"`. */
+    val kind: String,
+    /** Lucide icon name (kebab-case) when [kind] == `"lucide"`. */
+    val name: String? = null,
+    /** Emoji glyph when [kind] == `"emoji"`. */
+    val emoji: String? = null,
+    /** 1–2 grapheme monogram text when [kind] == `"monogram"`. */
+    val text: String? = null,
+    /** One of T3 Code's 18 `ProjectIconColor` values when [kind] is `"lucide"` or `"monogram"`. */
+    val color: String? = null,
+) {
+    /** Stable key matching T3 `iconKey` for equality and cache keys. */
+    fun key(): String = when (kind) {
+        "emoji" -> "emoji:${emoji.orEmpty()}"
+        "lucide" -> "lucide:${name.orEmpty()}:${color.orEmpty()}"
+        "monogram" -> "monogram:${text.orEmpty()}:${color.orEmpty()}"
+        else -> "$kind:${name ?: emoji ?: text ?: ""}:${color.orEmpty()}"
+    }
+}
+
+/** T3 Code `ProjectIconColor` palette names in canonical order. */
+val THREAD_GROUP_ICON_COLORS: List<String> = listOf(
+    "gray", "red", "orange", "amber", "yellow", "lime",
+    "green", "emerald", "teal", "cyan", "sky", "blue",
+    "indigo", "violet", "purple", "fuchsia", "pink", "rose",
+)
+
+val THREAD_GROUP_ICON_COLOR_SET: Set<String> = THREAD_GROUP_ICON_COLORS.toSet()
+
+/**
  * A group of related threads across projects and machines (T3 `ThreadGroup`).
  * Joined by [id] across environments; [Serializable] for the encrypted shell cache.
  */
 @Serializable
-data class ThreadGroup(val id: String, val name: String)
+data class ThreadGroup(
+    val id: String,
+    val name: String,
+    val icon: ThreadGroupIcon? = null,
+)
 
 /** Outline metadata attached to grouped rows in a thread list section. */
 data class ThreadGroupRow(
@@ -19,6 +58,9 @@ data class ThreadGroupRow(
     /** Group heading (`"<name>  ·  <count>"`) on the first member in the section; null on following members. */
     val heading: String?,
     val isLast: Boolean = false,
+    val groupName: String = "",
+    val memberCount: Int = 0,
+    val icon: ThreadGroupIcon? = null,
 )
 
 /** Groups [threads] by `group.id`, preserving each member's relative order. */
@@ -63,13 +105,19 @@ fun threadGroupRows(threads: List<ThreadSummary>): Map<ThreadSummary, ThreadGrou
     if (groups.isEmpty()) return emptyMap()
     val rows = IdentityHashMap<ThreadSummary, ThreadGroupRow>()
     for ((id, members) in groups) {
-        val name = members[0].group!!.name
+        val representative = members.firstOrNull { it.group?.icon != null } ?: members[0]
+        val group = representative.group!!
+        val name = group.name
+        val icon = group.icon
         val count = members.size
         members.forEachIndexed { index, thread ->
             rows[thread] = ThreadGroupRow(
                 groupId = id,
                 heading = if (index == 0) "$name  ·  $count" else null,
                 isLast = index == members.lastIndex,
+                groupName = name,
+                memberCount = count,
+                icon = icon,
             )
         }
     }

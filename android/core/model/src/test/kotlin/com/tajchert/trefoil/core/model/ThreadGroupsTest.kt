@@ -39,8 +39,28 @@ class ThreadGroupsTest {
 
         val outlines = threadGroupRows(listOf(plain, first, second))
         assertNull(outlines[plain])
-        assertEquals(ThreadGroupRow("g1", "Cross-machine  ·  2", isLast = false), outlines[first])
-        assertEquals(ThreadGroupRow("g1", heading = null, isLast = true), outlines[second])
+        assertEquals(
+            ThreadGroupRow("g1", "Cross-machine  ·  2", isLast = false, groupName = "Cross-machine", memberCount = 2, icon = null),
+            outlines[first],
+        )
+        assertEquals(
+            ThreadGroupRow("g1", heading = null, isLast = true, groupName = "Cross-machine", memberCount = 2, icon = null),
+            outlines[second],
+        )
         assertTrue(threadGroupRows(listOf(plain)).isEmpty())
+    }
+
+    @Test fun threadGroupRowsPicksRepresentativeIconAndPropagatesToEveryMember() {
+        val icon = ThreadGroupIcon(kind = "lucide", name = "rocket", color = "blue")
+        val noIcon = ThreadGroup("g1", "Release")
+        val withIcon = ThreadGroup("g1", "Release", icon = icon)
+        val first = ThreadSummary("t1", "p1", "First", group = noIcon)
+        val second = ThreadSummary("t2", "p1", "Second", group = withIcon)
+
+        val outlines = threadGroupRows(listOf(first, second))
+        assertEquals(icon, outlines[first]?.icon)
+        assertEquals(icon, outlines[second]?.icon)
+        assertEquals("Release", outlines[first]?.groupName)
+        assertEquals(2, outlines[first]?.memberCount)
     }
 }

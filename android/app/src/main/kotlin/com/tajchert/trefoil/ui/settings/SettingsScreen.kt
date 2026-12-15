@@ -2087,6 +2087,16 @@ private fun ServerSettingsSection(
             enabled = canWriteSettings,
             onCheckedChange = { actions.onUpdateServerSettings(mapOf("snoozeLimitedThreads" to it)) },
         )
+        if (state.threadGroupsSupported) {
+            HorizontalDivider(color = c.line)
+            SettingsSwitchRow(
+                title = tr("Thread group background tint", "对话分组背景色调"),
+                subtitle = tr("Softly tint grouped threads in the list using each group's icon color.", "根据分组图标配色，为列表中的分组对话叠加柔和背景色。"),
+                checked = serverSettings.sidebarThreadGroupTint,
+                enabled = canWriteSettings,
+                onCheckedChange = { actions.onUpdateServerSettings(mapOf("sidebarThreadGroupTint" to it)) },
+            )
+        }
     }
 
     if (state.previewTunnelSetting != null) {

@@ -68,7 +68,7 @@ import com.tajchert.trefoil.ui.tr
  */
 internal enum class ShortcutId {
     ShowShortcuts, Dismiss, Refresh,
-    NewThread, SearchThreads, NextThread, PreviousThread, NextNeedsYou,
+    NewThread, SearchThreads, NextThread, PreviousThread, RecentThreadNext, RecentThreadPrevious, NextNeedsYou,
     GoThreads, GoScreens, GoServers, GoUsage, MachineSwitcher,
     ToggleThreadList, ToggleSidePanel, OpenAgents, ModelPicker,
     ComposerSend, ComposerSendAndMoveOn, ComposerNewline, ComposerSendOther, StartThread,
@@ -167,6 +167,8 @@ internal val ShortcutTable: List<ShortcutEntry> = listOf(
     ShortcutEntry(ShortcutId.SearchThreads, "Search threads", "搜索对话", ShortcutGroup.Threads, listOf(primary(Key.K, "K"), primary(Key.F, "F"))),
     ShortcutEntry(ShortcutId.NextThread, "Next thread", "下一个对话", ShortcutGroup.Threads, listOf(Chord(Key.DirectionDown, "Down", alt = true), primary(Key.RightBracket, "]"))),
     ShortcutEntry(ShortcutId.PreviousThread, "Previous thread", "上一个对话", ShortcutGroup.Threads, listOf(Chord(Key.DirectionUp, "Up", alt = true), primary(Key.LeftBracket, "["))),
+    ShortcutEntry(ShortcutId.RecentThreadNext, "Switch recent threads", "切换最近对话", ShortcutGroup.Threads, listOf(Chord(Key.Tab, "Tab", ctrl = true))),
+    ShortcutEntry(ShortcutId.RecentThreadPrevious, "Previous recent thread", "反向切换最近对话", ShortcutGroup.Threads, listOf(Chord(Key.Tab, "Tab", ctrl = true, shift = true))),
     ShortcutEntry(ShortcutId.NextNeedsYou, "Next thread that needs you", "下一个需要处理的对话", ShortcutGroup.Threads, listOf(primary(Key.U, "U", shift = true))),
 
     ShortcutEntry(ShortcutId.GoThreads, "Threads", "对话", ShortcutGroup.Navigation, listOf(primary(Key.One, "1"))),
@@ -291,9 +293,13 @@ internal class ShortcutHost {
     var modalOpen: () -> Boolean = { false }
     val registry = ShortcutRegistry()
     var visible: (ShortcutId) -> Boolean = { true }
+    /** Optional pre-dispatch hook for stateful hold-and-release chords such as Ctrl+Tab recent switching. */
+    var onKeyEvent: ((KeyEvent) -> Boolean)? = null
 
-    fun dispatch(event: KeyEvent): Boolean =
-        dispatchShortcut(event, modalOpen(), bindings) { id -> registry.action(id)?.takeIf { visible(id) } }
+    fun dispatch(event: KeyEvent): Boolean {
+        if (onKeyEvent?.invoke(event) == true) return true
+        return dispatchShortcut(event, modalOpen(), bindings) { id -> registry.action(id)?.takeIf { visible(id) } }
+    }
 }
 
 internal fun listedThreadIds(threads: List<ThreadSummary>, now: Long = System.currentTimeMillis()): List<String> =

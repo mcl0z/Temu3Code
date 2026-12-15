@@ -57,6 +57,8 @@ internal data class ShellActions(
     val limitOrder: List<String> = emptyList(),
     /** Persists updates to [limitOrder] (used by the header concentric-rings picker). */
     val onLimitOrderChange: ((List<String>) -> Unit)? = null,
+    /** Updates a thread group's name and optional icon across live members. */
+    val onUpdateThreadGroup: ((groupId: String, name: String, icon: ThreadGroupIcon?) -> Unit)? = null,
     /** Multi-machine inbox destination; null hides the entry. */
     val onInbox: (() -> Unit)? = null,
     val inboxNeedsYou: Int = 0,

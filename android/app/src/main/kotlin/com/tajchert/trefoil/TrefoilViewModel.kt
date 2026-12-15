@@ -995,6 +995,10 @@ class TrefoilViewModel internal constructor(
 
     fun setDefaultRuntimeMode(mode: RuntimeMode) = updateServerSettings(mapOf("defaultRuntimeMode" to mode.wire))
 
+    fun updateThreadGroup(groupId: String, name: String, icon: ThreadGroupIcon?) = action("Could not update thread group.") {
+        mutationsInFlight.tracked { client.updateThreadGroup(groupId, name, icon) }
+    }
+
     fun runStorageCleanup() {
         val busyKey = "storage_cleanup"
         if (busyKey in _providerActionBusy.value) return

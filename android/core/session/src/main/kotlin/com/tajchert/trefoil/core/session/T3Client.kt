@@ -4277,6 +4277,28 @@ class T3Client(
         }
     }
 
+    override suspend fun updateThreadGroup(groupId: String, name: String, icon: ThreadGroupIcon?): Unit = mutating {
+        val trimmedName = name.trim()
+        require(trimmedName.isNotEmpty() && trimmedName.length <= 80 && trimmedName.none(Char::isISOControl)) {
+            "Group name must be 1 to 80 characters"
+        }
+        val (epoch, commands) = synchronized(lifecycleLock) {
+            requireThreadWrite()
+            val members = rawShellThreads.filter { !it.archived && it.archivedAt == null && it.deletedAt == null && it.group?.id == groupId }
+            val nextGroup = ThreadGroup(id = groupId, name = trimmedName, icon = icon)
+            val payloads = members.filter { it.group != nextGroup }.map { row ->
+                threadCommand("thread.group.set", row.id, buildJsonObject {
+                    put("group", threadGroupJson(nextGroup))
+                    row.group?.let { put("expectedGroup", threadGroupJson(it)) }
+                })
+            }
+            generation to payloads
+        }
+        for (payload in commands) {
+            mutation(epoch, "thread group") { requireReceipt(rpc("orchestration.dispatchCommand", payload, epoch, guard = ::threadWritable)) }
+        }
+    }
+
     override suspend fun updateProviderInstance(instanceId: String, displayName: String?, accentColor: String?, enabled: Boolean?): Unit = mutating {
         val (epoch, mergedInstance) = synchronized(lifecycleLock) {
             check(socket != null && state.value.connection == ConnectionStatus.Connected) { "Connect before changing provider settings" }
@@ -5312,7 +5334,29 @@ internal fun parseServerSettings(settings: JsonObject?, fallback: ServerSettings
         autoResumeLimitedThreads = bool("autoResumeLimitedThreads", fallback.autoResumeLimitedThreads),
         snoozeLimitedThreads = bool("snoozeLimitedThreads", fallback.snoozeLimitedThreads),
         enablePreviewTunnel = previewTunnel,
+        sidebarThreadGroupTint = bool("sidebarThreadGroupTint", fallback.sidebarThreadGroupTint),
     )
+}
+
+internal fun threadGroupJson(group: ThreadGroup): JsonObject = buildJsonObject {
+    put("id", group.id)
+    put("name", group.name)
+    group.icon?.let { icon ->
+        put("icon", buildJsonObject {
+            put("kind", icon.kind)
+            when (icon.kind) {
+                "emoji" -> icon.emoji?.let { put("emoji", it) }
+                "lucide" -> {
+                    icon.name?.let { put("name", it) }
+                    icon.color?.let { put("color", it) }
+                }
+                "monogram" -> {
+                    icon.text?.let { put("text", it) }
+                    icon.color?.let { put("color", it) }
+                }
+            }
+        })
+    }
 }
 
 private fun anyToJsonElement(value: Any?): JsonElement = when (value) {

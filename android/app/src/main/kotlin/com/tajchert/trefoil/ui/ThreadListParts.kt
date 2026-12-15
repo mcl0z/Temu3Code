@@ -40,6 +40,7 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -618,6 +619,7 @@ internal fun ThreadRow(
     outline: ThreadGroupRow? = null,
     selectionMode: Boolean = false, checked: Boolean = false, selectable: Boolean = true,
     unread: Boolean = false, inRecentShelf: Boolean = false, onMarkRead: (() -> Unit)? = null,
+    onEditGroup: ((ThreadGroupRow) -> Unit)? = null,
     select: () -> Unit,
 ) {
     val c = Tf.colors
@@ -635,32 +637,102 @@ internal fun ThreadRow(
     val edgeInset = if (tabletChrome) 4.dp else 8.dp
     val startInset = if (outline != null) (if (tabletChrome) 22.dp else 28.dp) else edgeInset
     val lineX = if (tabletChrome) 16.dp else 22.dp
-    Column(Modifier.fillMaxWidth()) {
+    val groupColorSpec = remember(outline?.icon) { threadGroupColorSpec(threadGroupIconColor(outline?.icon)) }
+    val groupLineColor = groupColorSpec?.line(c.isDark) ?: c.line
+    val groupTintColor = if (outline != null && state.serverSettings.sidebarThreadGroupTint && groupColorSpec != null) {
+        groupColorSpec.tint(c.isDark)
+    } else {
+        Color.Transparent
+    }
+    val groupContainerShape = when {
+        outline == null || groupTintColor == Color.Transparent -> RoundedCornerShape(0.dp)
+        outline.heading != null && outline.isLast -> RoundedCornerShape(12.dp)
+        outline.heading != null -> RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)
+        outline.isLast -> RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp)
+        else -> RoundedCornerShape(0.dp)
+    }
+    val tintOuterPad = if (groupTintColor != Color.Transparent) edgeInset else 0.dp
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .then(
+                if (groupTintColor != Color.Transparent) {
+                    Modifier
+                        .padding(
+                            start = tintOuterPad,
+                            end = tintOuterPad,
+                            top = if (outline?.heading != null) 4.dp else 0.dp,
+                            bottom = if (outline?.isLast == true) 4.dp else 0.dp,
+                        )
+                        .background(groupTintColor, groupContainerShape)
+                } else {
+                    Modifier
+                },
+            ),
+    ) {
         outline?.heading?.let { headingText ->
-            Text(
-                headingText,
+            val canEdit = onEditGroup != null && !selectionMode && state.connection == ConnectionStatus.Connected && state.canWriteThreads
+            val headingColor = groupColorSpec?.foreground(c.isDark) ?: c.text
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .testTag("thread-group-heading-${outline.groupId}")
+                    .then(
+                        if (canEdit) {
+                            Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .focusRing(RoundedCornerShape(10.dp))
+                                .handPointer()
+                                .clickable(
+                                    role = Role.Button,
+                                    onClickLabel = tr("Edit group ${outline.groupName}", "编辑分组 ${outline.groupName}"),
+                                ) { onEditGroup(outline) }
+                        } else {
+                            Modifier
+                        },
+                    )
                     .padding(
-                        start = if (tabletChrome) 14.dp else 20.dp,
-                        end = if (tabletChrome) 14.dp else 20.dp,
+                        start = (if (tabletChrome) 14.dp else 20.dp) - tintOuterPad,
+                        end = (if (tabletChrome) 14.dp else 20.dp) - tintOuterPad,
                         top = if (compact) 8.dp else 10.dp,
                         bottom = 6.dp,
                     )
                     .semantics { heading() },
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
-                color = c.text,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                if (outline.icon != null) {
+                    ThreadGroupIconView(
+                        icon = outline.icon,
+                        size = 18.dp,
+                        modifier = Modifier.testTag("thread-group-icon-${outline.groupId}"),
+                    )
+                }
+                Text(
+                    headingText,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
+                    color = headingColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (canEdit) {
+                    Icon(
+                        TfIcons.PenLine,
+                        contentDescription = null,
+                        modifier = Modifier.size(13.dp),
+                        tint = headingColor.copy(alpha = 0.55f),
+                    )
+                }
+            }
         }
         Box(
             Modifier.fillMaxWidth().then(
                 if (outline != null) {
                     Modifier.drawBehind {
                         val strokeWidth = 1.dp.toPx()
-                        val x = lineX.toPx() + strokeWidth / 2f
-                        drawLine(color = c.line, start = Offset(x, 0f), end = Offset(x, size.height), strokeWidth = strokeWidth)
+                        val x = (lineX - tintOuterPad).toPx() + strokeWidth / 2f
+                        drawLine(color = groupLineColor, start = Offset(x, 0f), end = Offset(x, size.height), strokeWidth = strokeWidth)
                     }
                 } else Modifier,
             ),
@@ -690,7 +762,7 @@ internal fun ThreadRow(
                     onLongClick = if (hasMenu) ({ openMenu() }) else null,
                     onClick = select,
                 )) {
-                Row(Modifier.fillMaxWidth().padding(start = startInset, end = edgeInset)
+                Row(Modifier.fillMaxWidth().padding(start = (startInset - tintOuterPad).coerceAtLeast(0.dp), end = (edgeInset - tintOuterPad).coerceAtLeast(0.dp))
                     .background(
                         when {
                             selectionMode && checked -> c.accent.copy(alpha = 0.12f)
