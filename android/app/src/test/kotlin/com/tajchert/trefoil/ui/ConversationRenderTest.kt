@@ -151,4 +151,29 @@ class ConversationRenderTest {
         compose.waitForIdle()
         compose.onNodeWithContentDescription("+8").assertExists()
     }
+
+    @Test fun nestedTreeBranchesIncrementDepthAndTightenMetricsSafely() {
+        val d0 = branchGuideMetrics(0)
+        val d1 = branchGuideMetrics(1)
+        val d2 = branchGuideMetrics(2)
+        val d3 = branchGuideMetrics(3)
+        assertTrue(d0.guideAlpha > d1.guideAlpha && d1.guideAlpha > d2.guideAlpha && d2.guideAlpha > d3.guideAlpha)
+        assertTrue(d0.contentStart >= d1.contentStart && d1.contentStart >= d2.contentStart)
+
+        val observedDepths = mutableListOf<Int>()
+        compose.setContent {
+            TrefoilTheme {
+                NestedTreeBranch {
+                    observedDepths += LocalBranchDepth.current
+                    NestedTreeBranch {
+                        observedDepths += LocalBranchDepth.current
+                        NestedTreeBranch {
+                            observedDepths += LocalBranchDepth.current
+                        }
+                    }
+                }
+            }
+        }
+        compose.runOnIdle { assertEquals(listOf(1, 2, 3), observedDepths) }
+    }
 }

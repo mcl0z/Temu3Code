@@ -562,15 +562,21 @@ internal fun BackgroundWorkRow(
                 exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(170, easing = ComposerEmphasizedAccelerate)) + fadeOut(tween(110)),
             ) {
                 val sharedPulse = rememberWorkingPulseAlphaState(anyActive)
-                Surface(
-                    Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 4.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    color = c.s1,
-                    contentColor = c.text,
-                    border = BorderStroke(1.dp, c.line),
+                NestedTreeBranch(
+                    railX = 12.dp,
+                    topPadding = 4.dp,
+                    bottomPadding = 4.dp,
+                    endOffsetFromBottom = 18.dp,
                 ) {
-                    CompositionLocalProvider(LocalSharedWorkingPulse provides sharedPulse) {
-                        Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                    Surface(
+                        Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = c.s1,
+                        contentColor = c.text,
+                        border = BorderStroke(1.dp, c.line),
+                    ) {
+                        CompositionLocalProvider(LocalSharedWorkingPulse provides sharedPulse) {
+                            Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
                             subagentItems.forEachIndexed { index, item ->
                                 if (index > 0) {
                                     HorizontalDivider(
@@ -642,6 +648,7 @@ internal fun BackgroundWorkRow(
                             }
                         }
                     }
+                }
                 }
             }
         }
@@ -951,24 +958,31 @@ internal fun SubagentGroupRows(
             exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(170, easing = ComposerEmphasizedAccelerate)) + fadeOut(tween(110)),
         ) {
             val sharedPulse = rememberWorkingPulseAlphaState(anyActive)
-            Surface(
-                Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 4.dp),
-                shape = RoundedCornerShape(14.dp),
-                color = c.s1,
-                contentColor = c.text,
-                border = BorderStroke(1.dp, c.line),
+            NestedTreeBranch(
+                railX = 12.dp,
+                topPadding = 4.dp,
+                bottomPadding = 4.dp,
+                endOffsetFromBottom = 18.dp,
             ) {
-                CompositionLocalProvider(LocalSharedWorkingPulse provides sharedPulse) {
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)) {
-                        agents.forEachIndexed { index, agent ->
-                            if (index > 0) {
-                                HorizontalDivider(
-                                    modifier = Modifier.padding(start = 36.dp),
-                                    thickness = 0.5.dp,
-                                    color = c.line.copy(alpha = 0.55f),
-                                )
+                Surface(
+                    Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = c.s1,
+                    contentColor = c.text,
+                    border = BorderStroke(1.dp, c.line),
+                ) {
+                    CompositionLocalProvider(LocalSharedWorkingPulse provides sharedPulse) {
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)) {
+                            agents.forEachIndexed { index, agent ->
+                                if (index > 0) {
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(start = 36.dp),
+                                        thickness = 0.5.dp,
+                                        color = c.line.copy(alpha = 0.55f),
+                                    )
+                                }
+                                key(agent.id) { SubagentTimelineRow(agent, onOpenThread, onOpenAgents) }
                             }
-                            key(agent.id) { SubagentTimelineRow(agent, onOpenThread, onOpenAgents) }
                         }
                     }
                 }

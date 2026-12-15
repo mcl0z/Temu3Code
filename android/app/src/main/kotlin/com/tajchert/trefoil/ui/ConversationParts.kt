@@ -26,7 +26,6 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -70,6 +69,8 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
@@ -638,6 +639,133 @@ private fun RotatingChevron(
     )
 }
 
+/** Tracks current disclosure nesting depth so nested tree guides adapt spacing and visual weight cleanly. */
+internal val LocalBranchDepth = compositionLocalOf { 0 }
+
+internal data class BranchGuideMetrics(
+    val railX: Dp,
+    val hookEndX: Dp,
+    val contentStart: Dp,
+    val cornerRadius: Dp,
+    val strokeWidth: Dp,
+    val guideAlpha: Float,
+)
+
+internal fun branchGuideMetrics(
+    depth: Int,
+    railX: Dp = 8.dp,
+    compact: Boolean = false,
+): BranchGuideMetrics {
+    val clamped = depth.coerceAtLeast(0)
+    val effectiveRailX = if (compact) minOf(railX, 6.dp) else railX
+    val hookLength = when {
+        compact -> 6.dp
+        clamped == 0 -> 10.dp
+        clamped == 1 -> 8.dp
+        else -> 6.dp
+    }
+    val gapAfterHook = when {
+        compact -> 4.dp
+        clamped == 0 -> 6.dp
+        clamped == 1 -> 5.dp
+        else -> 4.dp
+    }
+    val rawStart = effectiveRailX + hookLength + gapAfterHook
+    val contentStart = when {
+        compact -> rawStart
+        clamped == 0 -> maxOf(24.dp, rawStart)
+        clamped == 1 -> maxOf(20.dp, rawStart)
+        else -> maxOf(16.dp, rawStart)
+    }
+    val cornerRadius = when {
+        compact -> 5.dp
+        clamped == 0 -> 6.dp
+        else -> 5.dp
+    }
+    val strokeWidth = if (clamped == 0) 1.25.dp else 1.1.dp
+    val alpha = when (clamped) {
+        0 -> 0.38f
+        1 -> 0.30f
+        2 -> 0.24f
+        else -> 0.19f
+    }
+    return BranchGuideMetrics(
+        railX = effectiveRailX,
+        hookEndX = effectiveRailX + hookLength,
+        contentStart = contentStart,
+        cornerRadius = cornerRadius,
+        strokeWidth = strokeWidth,
+        guideAlpha = alpha,
+    )
+}
+
+/**
+ * Unified rounded `╰─` tree-branch container for expandable disclosure sections.
+ * Automatically reads [LocalBranchDepth] and provides `depth + 1` to children so arbitrary nesting
+ * (e.g. CompletedWork -> WorkGroup -> WorkEntry -> Raw JSON) keeps aligned rails and comfortable width.
+ */
+@Composable
+internal fun NestedTreeBranch(
+    modifier: Modifier = Modifier,
+    railX: Dp = 8.dp,
+    topPadding: Dp = 2.dp,
+    bottomPadding: Dp = 4.dp,
+    endOffsetFromBottom: Dp = 12.dp,
+    verticalSpacing: Dp = 0.dp,
+    compact: Boolean = false,
+    animateSize: Boolean = false,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val c = Tf.colors
+    val depth = LocalBranchDepth.current
+    val animationsOff = rememberAnimationsOff()
+    val metrics = remember(depth, railX, compact) { branchGuideMetrics(depth, railX, compact) }
+    val guideColor = c.muted.copy(alpha = metrics.guideAlpha)
+    val arrangement = if (verticalSpacing > 0.dp) Arrangement.spacedBy(verticalSpacing) else Arrangement.Top
+    CompositionLocalProvider(LocalBranchDepth provides (depth + 1)) {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .then(
+                    if (animateSize && !animationsOff) {
+                        Modifier.animateContentSize(tween(200, easing = ComposerEmphasizedDecelerate))
+                    } else {
+                        Modifier
+                    },
+                )
+                .drawWithCache {
+                    val railXPx = metrics.railX.toPx()
+                    val endXPx = metrics.hookEndX.toPx()
+                    val endOffsetPx = endOffsetFromBottom.toPx()
+                    val minEndY = (metrics.cornerRadius.toPx() + 2.dp.toPx()).coerceAtMost(size.height)
+                    val endY = (size.height - endOffsetPx).coerceIn(minEndY, size.height)
+                    val radius = minOf(
+                        metrics.cornerRadius.toPx(),
+                        endY,
+                        (endXPx - railXPx).coerceAtLeast(0f),
+                    )
+                    val path = Path().apply {
+                        moveTo(railXPx, 0f)
+                        lineTo(railXPx, (endY - radius).coerceAtLeast(0f))
+                        quadraticTo(railXPx, endY, railXPx + radius, endY)
+                        lineTo(endXPx, endY)
+                    }
+                    val stroke = Stroke(
+                        width = metrics.strokeWidth.toPx(),
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round,
+                    )
+                    onDrawBehind {
+                        drawPath(path = path, color = guideColor, style = stroke)
+                    }
+                }
+                .padding(start = metrics.contentStart, top = topPadding, bottom = bottomPadding),
+            verticalArrangement = arrangement,
+            content = content,
+        )
+    }
+}
+
 @Composable
 private fun DisclosureAnimatedContent(
     visible: Boolean,
@@ -711,7 +839,14 @@ internal fun CompletedWork(
         }
         HorizontalDivider(color = c.line)
         DisclosureAnimatedContent(visible = expanded) {
-            Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            NestedTreeBranch(
+                modifier = Modifier.testTag("completed-work-branch"),
+                railX = 6.dp,
+                topPadding = 8.dp,
+                bottomPadding = 4.dp,
+                endOffsetFromBottom = 14.dp,
+                verticalSpacing = 4.dp,
+            ) {
                 work.entries.forEachIndexed { index, entry ->
                     val prev = work.entries.getOrNull(index - 1)
                     val extraTop = if (prev != null && (prev is ConversationEntry.Message || entry is ConversationEntry.Message)) 4.dp else 0.dp
@@ -793,7 +928,13 @@ internal fun WorkGroup(
                 }
             }
             DisclosureAnimatedContent(visible = expanded) {
-                Column(Modifier.padding(start = 16.dp)) {
+                NestedTreeBranch(
+                    modifier = Modifier.testTag("work-group-expanded-branch"),
+                    railX = 8.dp,
+                    topPadding = 2.dp,
+                    bottomPadding = 4.dp,
+                    endOffsetFromBottom = 15.dp,
+                ) {
                     visible.forEach { activity -> key(activity.id) { WorkEntry(activity, single = false, live = live, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity) } }
                 }
             }
@@ -808,9 +949,10 @@ internal fun WorkGroup(
  * Apple `numericText`-style rolling digit counter:
  * - Uses tabular figures (`tnum`) to eliminate horizontal jitter while digits roll.
  * - Keys each digit by place value from right to left so unchanged higher digits stay completely still
- *   (e.g. `18 -> 19` rolls only `8 -> 9`, while `9 -> 10` slides in `1` and rolls `9 -> 0`).
- * - Rolls upward on increment and downward on decrement with a snappy spring + subtle scale & fade,
- *   clipped cleanly inside the line bounds. Respects [rememberAnimationsOff].
+ *   (e.g. `18 -> 19` rolls only `8 -> 9`, while `9 -> 10` smoothly rolls in the newly added tens digit `1`
+ *   in sync with `9 -> 0`).
+ * - Rolls upward on increment and downward on decrement with a supple Apple-style spring, perspective scale,
+ *   and clipped bounds. Respects [rememberAnimationsOff].
  */
 @Composable
 internal fun RollingNumberText(
@@ -835,14 +977,23 @@ internal fun RollingNumberText(
         return
     }
     val prevValueHolder = remember { intArrayOf(value) }
-    val increasing = value >= prevValueHolder[0]
-    SideEffect { prevValueHolder[0] = value }
+    val directionHolder = remember { booleanArrayOf(true) }
+    val maxSeenDigitsHolder = remember { intArrayOf(textValue.length) }
+    if (value != prevValueHolder[0]) {
+        directionHolder[0] = value > prevValueHolder[0]
+    }
+    val increasing = directionHolder[0]
+    val prevMaxDigits = maxSeenDigitsHolder[0]
+    SideEffect {
+        prevValueHolder[0] = value
+        if (textValue.length > maxSeenDigitsHolder[0]) maxSeenDigitsHolder[0] = textValue.length
+    }
     val latestIncreasing = rememberUpdatedState(increasing)
     val fullAccessible = "$prefix$textValue"
     Row(
         modifier = modifier
             .animateContentSize(
-                animationSpec = spring(dampingRatio = 0.85f, stiffness = 480f),
+                animationSpec = spring(dampingRatio = 0.84f, stiffness = 300f),
             )
             .clipToBounds()
             .semantics(mergeDescendants = true) { contentDescription = fullAccessible },
@@ -861,50 +1012,92 @@ internal fun RollingNumberText(
         for (index in 0 until len) {
             val digitChar = textValue[index]
             val placeFromRight = len - 1 - index
+            val isNewlyAddedPlace = placeFromRight >= prevMaxDigits
             key(placeFromRight) {
-                AnimatedContent(
-                    targetState = digitChar,
-                    transitionSpec = {
-                        val moveSpec = spring<IntOffset>(dampingRatio = 0.78f, stiffness = 460f)
-                        val scaleSpec = spring<Float>(dampingRatio = 0.82f, stiffness = 480f)
-                        val enterFade = tween<Float>(durationMillis = 170)
-                        val exitFade = tween<Float>(durationMillis = 120)
-                        val transform = if (latestIncreasing.value) {
-                            (slideInVertically(moveSpec) { (it * 0.78f).roundToInt() } +
-                                fadeIn(enterFade) +
-                                scaleIn(scaleSpec, initialScale = 0.86f)) togetherWith
-                                (slideOutVertically(moveSpec) { -(it * 0.78f).roundToInt() } +
-                                    fadeOut(exitFade) +
-                                    scaleOut(scaleSpec, targetScale = 0.86f))
-                        } else {
-                            (slideInVertically(moveSpec) { -(it * 0.78f).roundToInt() } +
-                                fadeIn(enterFade) +
-                                scaleIn(scaleSpec, initialScale = 0.86f)) togetherWith
-                                (slideOutVertically(moveSpec) { (it * 0.78f).roundToInt() } +
-                                    fadeOut(exitFade) +
-                                    scaleOut(scaleSpec, targetScale = 0.86f))
-                        }
-                        transform using SizeTransform(clip = true)
-                    },
-                    label = "rolling-digit-$placeFromRight",
-                ) { ch ->
-                    Text(
-                        text = ch.toString(),
-                        style = tabularStyle,
-                        color = color,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
+                RollingDigitSlot(
+                    digitChar = digitChar,
+                    placeFromRight = placeFromRight,
+                    animateInitialMount = isNewlyAddedPlace,
+                    increasingState = latestIncreasing,
+                    style = tabularStyle,
+                    color = color,
+                )
             }
+        }
+    }
+}
+
+@Composable
+private fun RollingDigitSlot(
+    digitChar: Char,
+    placeFromRight: Int,
+    animateInitialMount: Boolean,
+    increasingState: State<Boolean>,
+    style: androidx.compose.ui.text.TextStyle,
+    color: Color,
+) {
+    // When a carry adds a new higher place (e.g. `9 -> 10`), roll the new digit in smoothly instead of popping.
+    val mountProgress = remember { Animatable(if (animateInitialMount) 0f else 1f) }
+    val mountRollUp = remember { increasingState.value }
+    LaunchedEffect(Unit) {
+        if (mountProgress.value < 1f) {
+            mountProgress.animateTo(1f, spring(dampingRatio = 0.82f, stiffness = 240f))
+        }
+    }
+    Box(
+        modifier = Modifier.graphicsLayer {
+            val p = mountProgress.value
+            if (p < 1f) {
+                val sign = if (mountRollUp) 1f else -1f
+                translationY = (1f - p) * size.height * 1.05f * sign
+                alpha = p.coerceIn(0f, 1f)
+                val s = 0.76f + 0.24f * p
+                scaleX = s
+                scaleY = s
+            }
+        },
+    ) {
+        AnimatedContent(
+            targetState = digitChar,
+            transitionSpec = {
+                val moveSpec = spring<IntOffset>(dampingRatio = 0.82f, stiffness = 240f)
+                val scaleSpec = spring<Float>(dampingRatio = 0.84f, stiffness = 280f)
+                val enterFade = tween<Float>(durationMillis = 220)
+                val exitFade = tween<Float>(durationMillis = 150)
+                val transform = if (increasingState.value) {
+                    (slideInVertically(moveSpec) { (it * 1.05f).roundToInt() } +
+                        fadeIn(enterFade) +
+                        scaleIn(scaleSpec, initialScale = 0.76f)) togetherWith
+                        (slideOutVertically(moveSpec) { -(it * 1.05f).roundToInt() } +
+                            fadeOut(exitFade) +
+                            scaleOut(scaleSpec, targetScale = 0.76f))
+                } else {
+                    (slideInVertically(moveSpec) { -(it * 1.05f).roundToInt() } +
+                        fadeIn(enterFade) +
+                        scaleIn(scaleSpec, initialScale = 0.76f)) togetherWith
+                        (slideOutVertically(moveSpec) { (it * 1.05f).roundToInt() } +
+                            fadeOut(exitFade) +
+                            scaleOut(scaleSpec, targetScale = 0.76f))
+                }
+                transform using SizeTransform(clip = true)
+            },
+            label = "rolling-digit-$placeFromRight",
+        ) { ch ->
+            Text(
+                text = ch.toString(),
+                style = style,
+                color = color,
+                maxLines = 1,
+                softWrap = false,
+            )
         }
     }
 }
 
 /**
  * Compact categorized branch summary rendered beneath a collapsed live [WorkGroup]:
- * draws a rounded `╰─` tree guide aligned to the 16dp header icon's center (`x = 8dp`) and aligns the
- * icon + rolling-counter rows cleanly with the header label (`start = 24dp`).
+ * delegates the rounded `╰─` guide to [NestedTreeBranch] (scaling end-anchor with `sp` font metrics)
+ * and renders icon + Apple-style rolling counters aligned cleanly with the header label.
  */
 @Composable
 private fun WorkGroupLiveBranch(
@@ -913,7 +1106,6 @@ private fun WorkGroupLiveBranch(
 ) {
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
-    val guideColor = c.muted.copy(alpha = 0.38f)
     val iconColor = c.muted.copy(alpha = 0.74f)
     val lineColor = c.muted.copy(alpha = 0.86f)
     val expandLabel = tr("Expand work details", "展开工作详情")
@@ -923,41 +1115,20 @@ private fun WorkGroupLiveBranch(
     val statStyle = remember(TrefoilType.mono) {
         TrefoilType.mono.copy(fontSize = 11.5.sp, lineHeight = 16.sp)
     }
-    Column(
+    val density = LocalDensity.current
+    val lastLineMidOffset = with(density) { 8.sp.toDp() } + 4.dp
+    NestedTreeBranch(
         modifier = Modifier
-            .fillMaxWidth()
             .testTag("work-group-live-branch")
             .focusRing()
             .handPointer()
-            .clickable(role = Role.Button, onClickLabel = expandLabel, onClick = onExpand)
-            .then(
-                if (animationsOff) Modifier
-                else Modifier.animateContentSize(tween(200, easing = ComposerEmphasizedDecelerate)),
-            )
-            .drawWithCache {
-                val railX = 8.dp.toPx()
-                val endX = 18.dp.toPx()
-                val bottomPadPx = 4.dp.toPx()
-                val lastLineHalfHeightPx = 8.dp.toPx()
-                val endY = (size.height - bottomPadPx - lastLineHalfHeightPx).coerceAtLeast(lastLineHalfHeightPx)
-                val radius = minOf(6.dp.toPx(), endY, (endX - railX).coerceAtLeast(0f))
-                val path = Path().apply {
-                    moveTo(railX, 0f)
-                    lineTo(railX, endY - radius)
-                    quadraticTo(railX, endY, railX + radius, endY)
-                    lineTo(endX, endY)
-                }
-                val stroke = Stroke(
-                    width = 1.25.dp.toPx(),
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round,
-                )
-                onDrawBehind {
-                    drawPath(path = path, color = guideColor, style = stroke)
-                }
-            }
-            .padding(start = 24.dp, top = 1.dp, bottom = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp),
+            .clickable(role = Role.Button, onClickLabel = expandLabel, onClick = onExpand),
+        railX = 8.dp,
+        topPadding = 1.dp,
+        bottomPadding = 4.dp,
+        endOffsetFromBottom = lastLineMidOffset,
+        verticalSpacing = 3.dp,
+        animateSize = true,
     ) {
         lines.forEach { item ->
             key(item.key) {
@@ -1158,28 +1329,62 @@ private fun WorkEntry(activity: ToolActivity, single: Boolean, live: Boolean, ca
         DisclosureAnimatedContent(visible = expanded && hasDetail) {
             // With checkpoints the turn's diff has its own screen: the row keeps its +/- and opens Changes instead of dumping the raw diff.
             val changes = LocalChangesEntry.current
-            if (changes != null && activity.kind == "file_change") {
-                Column(Modifier.padding(start = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OpenInChangesButton({ changes.open(activity.runId) })
-                    activity.failure?.takeIf { it.isNotBlank() }?.let { err ->
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = c.red.copy(alpha = 0.10f),
-                            border = BorderStroke(1.dp, c.red.copy(alpha = 0.30f)),
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
-                        ) {
-                            SelectionContainer {
-                                Text(
-                                    text = err,
-                                    style = TrefoilType.meta.copy(fontSize = 12.sp),
-                                    color = c.red,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                                )
+            val watchMode = com.tajchert.trefoil.ui.watch.LocalWatchEnv.current.isWatchHardware
+            if (watchMode) {
+                if (changes != null && activity.kind == "file_change") {
+                    Column(Modifier.padding(start = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OpenInChangesButton({ changes.open(activity.runId) })
+                        activity.failure?.takeIf { it.isNotBlank() }?.let { err ->
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = c.red.copy(alpha = 0.10f),
+                                border = BorderStroke(1.dp, c.red.copy(alpha = 0.30f)),
+                                modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                            ) {
+                                SelectionContainer {
+                                    Text(
+                                        text = err,
+                                        style = TrefoilType.meta.copy(fontSize = 12.sp),
+                                        color = c.red,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    )
+                                }
                             }
                         }
                     }
+                } else WorkEntryDetail(activity, live = live, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity)
+            } else {
+                NestedTreeBranch(
+                    modifier = Modifier.testTag("work-entry-detail-branch"),
+                    railX = 8.dp,
+                    topPadding = 2.dp,
+                    bottomPadding = 6.dp,
+                    endOffsetFromBottom = 14.dp,
+                ) {
+                    if (changes != null && activity.kind == "file_change") {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OpenInChangesButton({ changes.open(activity.runId) })
+                            activity.failure?.takeIf { it.isNotBlank() }?.let { err ->
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = c.red.copy(alpha = 0.10f),
+                                    border = BorderStroke(1.dp, c.red.copy(alpha = 0.30f)),
+                                    modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                                ) {
+                                    SelectionContainer {
+                                        Text(
+                                            text = err,
+                                            style = TrefoilType.meta.copy(fontSize = 12.sp),
+                                            color = c.red,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else WorkEntryDetail(activity, live = live, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity)
                 }
-            } else WorkEntryDetail(activity, live = live, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity)
+            }
         }
     }
 }

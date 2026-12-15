@@ -319,6 +319,7 @@ internal fun ToolActivityDetailCard(
         }
     }
 
+    val inNestedBranch = LocalBranchDepth.current > 0
     if (activity.kind == "reasoning" || activity.kind == "proposed_plan") {
         val isReasoning = activity.kind == "reasoning"
         val reasoningColor = c.muted.copy(alpha = 0.78f)
@@ -330,33 +331,47 @@ internal fun ToolActivityDetailCard(
             Modifier
                 .fillMaxWidth()
                 .padding(
-                    start = if (watchMode) 6.dp else 24.dp,
+                    start = when {
+                        watchMode -> 6.dp
+                        inNestedBranch -> 0.dp
+                        else -> 24.dp
+                    },
                     end = if (watchMode) 2.dp else 4.dp,
-                    top = 4.dp,
-                    bottom = 8.dp,
+                    top = if (inNestedBranch) 2.dp else 4.dp,
+                    bottom = if (inNestedBranch) 4.dp else 8.dp,
                 ),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (activity.reasoningText.isNotBlank()) {
                 if (isReasoning) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(IntrinsicSize.Min)
-                            .testTag("reasoning-content"),
-                    ) {
-                        Box(
-                            Modifier
-                                .width(2.dp)
-                                .fillMaxHeight()
-                                .background(c.muted.copy(alpha = 0.28f), RoundedCornerShape(1.dp)),
-                        )
-                        Box(Modifier.weight(1f).padding(start = if (watchMode) 8.dp else 10.dp)) {
+                    if (inNestedBranch && !watchMode) {
+                        Box(Modifier.fillMaxWidth().testTag("reasoning-content")) {
                             MarkdownContent(
                                 text = activity.reasoningText,
                                 textColor = reasoningColor,
                                 baseTextStyle = reasoningStyle,
                             )
+                        }
+                    } else {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Min)
+                                .testTag("reasoning-content"),
+                        ) {
+                            Box(
+                                Modifier
+                                    .width(2.dp)
+                                    .fillMaxHeight()
+                                    .background(c.muted.copy(alpha = 0.28f), RoundedCornerShape(1.dp)),
+                            )
+                            Box(Modifier.weight(1f).padding(start = if (watchMode) 8.dp else 10.dp)) {
+                                MarkdownContent(
+                                    text = activity.reasoningText,
+                                    textColor = reasoningColor,
+                                    baseTextStyle = reasoningStyle,
+                                )
+                            }
                         }
                     }
                 } else {
@@ -379,7 +394,11 @@ internal fun ToolActivityDetailCard(
     }
 
     val cardShape = RoundedCornerShape(12.dp)
-    val startPad = if (watchMode) 4.dp else 20.dp
+    val startPad = when {
+        watchMode -> 4.dp
+        inNestedBranch -> 0.dp
+        else -> 20.dp
+    }
     val innerPadH = if (watchMode) 10.dp else 12.dp
     val innerPadV = if (watchMode) 8.dp else 10.dp
     val hasRawJson = inputObj != null || outputObj != null
@@ -561,12 +580,29 @@ internal fun ToolActivityDetailCard(
                             activity.output?.takeIf { it.isNotBlank() }?.let { prettyPrintJsonIfPossible(it) },
                         ).joinToString("\n\n")
                     }
-                    CollapsibleMonoBox(
-                        text = rawCombined,
-                        stateKey = "${activity.id}:raw",
-                        maxCollapsedLines = 16,
-                        ultraNarrow = ultraNarrow,
-                    )
+                    if (watchMode) {
+                        CollapsibleMonoBox(
+                            text = rawCombined,
+                            stateKey = "${activity.id}:raw",
+                            maxCollapsedLines = 16,
+                            ultraNarrow = ultraNarrow,
+                        )
+                    } else {
+                        NestedTreeBranch(
+                            railX = 6.dp,
+                            topPadding = 2.dp,
+                            bottomPadding = 2.dp,
+                            endOffsetFromBottom = 12.dp,
+                            compact = true,
+                        ) {
+                            CollapsibleMonoBox(
+                                text = rawCombined,
+                                stateKey = "${activity.id}:raw",
+                                maxCollapsedLines = 16,
+                                ultraNarrow = ultraNarrow,
+                            )
+                        }
+                    }
                 }
             }
         }
