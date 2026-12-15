@@ -104,4 +104,35 @@ class ConversationRenderTest {
         compose.onNodeWithText("Commit plan").performClick()
         compose.runOnIdle { assertEquals(listOf(Triple("q", "accept", mapOf("go" to listOf("Commit plan")))), responses) }
     }
+
+    @Test fun liveCollapsedWorkGroupShowsBranchAndExpandsOnTap() {
+        val prevLocale = java.util.Locale.getDefault()
+        java.util.Locale.setDefault(java.util.Locale.US)
+        try {
+            val live = mutableStateOf(true)
+            val activities = listOf(
+                ToolActivity("r1", "Read /repo/DetailScreen.kt", kind = "dynamic_tool", status = "completed", input = """{"file_path":"/repo/DetailScreen.kt"}"""),
+                ToolActivity("t1", "reasoning", kind = "reasoning", status = "completed", detail = "Checking chapter title."),
+                ToolActivity("c1", "Command", kind = "command_execution", status = "running", input = "grep -rn chapterTitle /repo"),
+            )
+            compose.setContent {
+                TrefoilTheme {
+                    WorkGroup(activities = activities, live = live.value, isTrailingLiveGroup = live.value)
+                }
+            }
+            compose.onNodeWithTag("work-group-live-branch").assertExists()
+            // Clicking the branch expands the full entry rows and collapses the branch preview.
+            compose.onNodeWithTag("work-group-live-branch").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("work-group-live-branch").assertDoesNotExist()
+            compose.onNodeWithText("Checking chapter title.").assertExists()
+
+            // When settled (live = false), a collapsed WorkGroup never shows the live branch preview.
+            compose.runOnIdle { live.value = false }
+            compose.waitForIdle()
+            compose.onNodeWithTag("work-group-live-branch").assertDoesNotExist()
+        } finally {
+            java.util.Locale.setDefault(prevLocale)
+        }
+    }
 }

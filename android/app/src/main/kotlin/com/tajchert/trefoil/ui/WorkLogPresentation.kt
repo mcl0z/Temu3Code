@@ -31,6 +31,14 @@ internal enum class WorkIcon { Read, Edit, Command, CodeSearch, WebSearch, Brows
 /** Header for a multi-entry tool group ("Ran 1 command and read 2 files"). [hasFailure] is for accessibility only. */
 internal data class WorkGroupSummary(val label: String, val icon: WorkIcon, val hasFailure: Boolean)
 
+/** One categorized summary line rendered under the rounded `╰─` branch rail of a collapsed live [WorkGroup]. */
+internal data class WorkGroupBranchLine(
+    val text: String,
+    val addedLines: Int = 0,
+    val removedLines: Int = 0,
+    val failedCount: Int = 0,
+)
+
 private const val DISPLAY_FAILURE_CACHE_CAPACITY = 128
 
 private data class DisplayFailureCacheKey(
@@ -149,6 +157,160 @@ internal fun summarizeWorkGroup(activities: List<ToolActivity>): WorkGroupSummar
         else -> actions.first().icon
     }
     return WorkGroupSummary(l10n(enSummary, zhSummary), icon, tools.any { it.displayFailure })
+}
+
+private enum class BranchBucketKind(val priority: Int) {
+    Edit(0),
+    Command(1),
+    Read(2),
+    Reasoning(3),
+    CodeSearch(4),
+    WebSearch(5),
+    Subagent(6),
+    Browser(7),
+    Device(7),
+    Html(7),
+    Other(8),
+}
+
+private fun editLineDelta(activity: ToolActivity): Pair<Int, Int> {
+    diffStats(activity.diffStr)?.let { return it }
+    val added = activity.newStr?.takeIf { it.isNotEmpty() }?.let { it.count { ch -> ch == '\n' } + 1 } ?: 0
+    val removed = activity.oldStr?.takeIf { it.isNotEmpty() }?.let { it.count { ch -> ch == '\n' } + 1 } ?: 0
+    return added to removed
+}
+
+private fun shortToolDisplayName(activity: ToolActivity): String? {
+    val raw = activity.t3ToolName
+        ?: activity.meaningfulTitle?.let(::normalizeCompactToolLabel)
+        ?: return null
+    val cleaned = raw.trim().takeIf { it.isNotEmpty() && it.length <= 24 && '\n' !in it } ?: return null
+    return cleaned
+}
+
+/**
+ * Categorized multi-line summary for a collapsed live [WorkGroup]'s `╰─` branch rail:
+ * counts reads, edits (with cumulative `+added / -removed` line deltas), commands (with failure count),
+ * reasoning rounds, searches, subagents and named tools, capped to [maxLines] lines.
+ */
+internal fun summarizeWorkGroupBranch(
+    activities: List<ToolActivity>,
+    maxLines: Int = 4,
+): List<WorkGroupBranchLine> {
+    if (activities.isEmpty() || maxLines <= 0) return emptyList()
+    val buckets = LinkedHashMap<BranchBucketKind, MutableList<ToolActivity>>()
+    for (activity in activities) {
+        if (!activity.visibleInGroup()) continue
+        val bucket = when {
+            activity.kind == "reasoning" -> BranchBucketKind.Reasoning
+            activity.kind == "subagent" -> BranchBucketKind.Subagent
+            activity.kind == "system_notice" || activity.kind == "error" -> continue
+            else -> when (activity.workAction) {
+                WorkAction.Edit -> BranchBucketKind.Edit
+                WorkAction.Command -> BranchBucketKind.Command
+                WorkAction.Read -> BranchBucketKind.Read
+                WorkAction.CodeSearch -> BranchBucketKind.CodeSearch
+                WorkAction.WebSearch -> BranchBucketKind.WebSearch
+                WorkAction.Browser -> BranchBucketKind.Browser
+                WorkAction.Device -> BranchBucketKind.Device
+                WorkAction.HtmlPreview, WorkAction.HtmlRender -> BranchBucketKind.Html
+                WorkAction.Other -> BranchBucketKind.Other
+            }
+        }
+        buckets.getOrPut(bucket) { mutableListOf() } += activity
+    }
+    if (buckets.isEmpty()) return emptyList()
+
+    val indexed = buckets.entries.mapIndexed { idx, (kind, list) -> Triple(idx, kind, list) }
+    val overflow = indexed.size > maxLines
+    val keepCount = if (overflow) (maxLines - 1).coerceAtLeast(1) else indexed.size
+    val selected = indexed
+        .sortedWith(compareBy({ it.second.priority }, { it.first }))
+        .take(keepCount)
+        .sortedBy { it.first }
+    val selectedKinds = selected.mapTo(HashSet()) { it.second }
+    val remainingCount = if (overflow) {
+        indexed.filterNot { it.second in selectedKinds }.sumOf { it.third.size }
+    } else 0
+
+    fun enCount(n: Int, one: String, many: String) = "$n ${if (n == 1) one else many}"
+
+    val lines = selected.map { (_, kind, list) ->
+        val n = list.size
+        when (kind) {
+            BranchBucketKind.Edit -> {
+                val named = list.mapNotNull { it.fileName?.takeIf(String::isNotBlank) }
+                val fileCount = named.toSet().size + list.size - named.size
+                var added = 0
+                var removed = 0
+                var failed = 0
+                for (item in list) {
+                    val (a, r) = editLineDelta(item)
+                    added += a
+                    removed += r
+                    if (item.displayFailure) failed++
+                }
+                WorkGroupBranchLine(
+                    text = l10n("Edited ${enCount(fileCount, "file", "files")}", "修改了 $fileCount 个文件"),
+                    addedLines = added,
+                    removedLines = removed,
+                    failedCount = failed,
+                )
+            }
+            BranchBucketKind.Command -> {
+                val failed = list.count { it.displayFailure }
+                WorkGroupBranchLine(
+                    text = l10n("Ran ${enCount(n, "command", "commands")}", "执行了 $n 条命令"),
+                    failedCount = failed,
+                )
+            }
+            BranchBucketKind.Read -> WorkGroupBranchLine(
+                text = l10n("Read ${enCount(n, "file", "files")}", "读取了 $n 个文件"),
+            )
+            BranchBucketKind.Reasoning -> WorkGroupBranchLine(
+                text = l10n("Thought ${enCount(n, "time", "times")}", "进行了 $n 次思考"),
+            )
+            BranchBucketKind.CodeSearch -> WorkGroupBranchLine(
+                text = l10n("Searched code ${enCount(n, "time", "times")}", "搜索代码 $n 次"),
+            )
+            BranchBucketKind.WebSearch -> WorkGroupBranchLine(
+                text = l10n("Searched the web ${enCount(n, "time", "times")}", "网页搜索 $n 次"),
+            )
+            BranchBucketKind.Subagent -> WorkGroupBranchLine(
+                text = l10n("Ran ${enCount(n, "subagent", "subagents")}", "派发了 $n 个子代理"),
+            )
+            BranchBucketKind.Browser -> WorkGroupBranchLine(
+                text = l10n("Used browser ${enCount(n, "time", "times")}", "使用了浏览器 $n 次"),
+            )
+            BranchBucketKind.Device -> WorkGroupBranchLine(
+                text = l10n("Used device controls ${enCount(n, "time", "times")}", "使用了设备控制 $n 次"),
+            )
+            BranchBucketKind.Html -> WorkGroupBranchLine(
+                text = l10n("Rendered ${enCount(n, "HTML page", "HTML pages")}", "渲染了 $n 个 HTML 页面"),
+            )
+            BranchBucketKind.Other -> {
+                val failed = list.count { it.displayFailure }
+                val distinctNames = list.mapNotNull(::shortToolDisplayName).distinct()
+                val label = when {
+                    distinctNames.isEmpty() -> l10n("Used ${enCount(n, "tool", "tools")}", "调用了 $n 次工具")
+                    distinctNames.size == 1 && n == 1 -> l10n("Called ${distinctNames[0]}", "调用了 ${distinctNames[0]}")
+                    distinctNames.size == 1 -> l10n("Called ${distinctNames[0]} ($n times)", "调用了 ${distinctNames[0]} $n 次")
+                    else -> {
+                        val preview = distinctNames.take(2).joinToString(l10n(", ", "、"))
+                        l10n("Called $preview ($n calls)", "调用了 $preview 等 $n 次工具")
+                    }
+                }
+                WorkGroupBranchLine(text = label, failedCount = failed)
+            }
+        }
+    }.toMutableList()
+
+    if (remainingCount > 0) {
+        lines += WorkGroupBranchLine(
+            text = l10n("${enCount(remainingCount, "other action", "other actions")}", "其余 $remainingCount 项操作"),
+        )
+    }
+    return lines
 }
 
 /** Label for a group holding exactly one visible activity (no header): T3 `singleToolCallLabel`, with edits summarised ("Changed 1 file"). */

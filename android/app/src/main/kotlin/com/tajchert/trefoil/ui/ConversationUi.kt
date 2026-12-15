@@ -1045,6 +1045,19 @@ internal fun Conversation(
                     val hasVisibleBefore = remember(shownBefore) { shownBefore.any { !it.isInvisibleEmptyWorkGroup() } }
                     val hasVisibleAfter = remember(shownAfter) { shownAfter.any { !it.isInvisibleEmptyWorkGroup() } }
                     val hasVisibleEntries = hasVisibleBefore || hasVisibleAfter
+                    val trailingLiveGroupKey = remember(shownBefore, shownAfter, state.activeRunId, turnEnded, providerSubagent) {
+                        if (turnEnded) null
+                        else {
+                            val lastVisible = shownAfter.lastOrNull { !it.isInvisibleEmptyWorkGroup() }
+                                ?: shownBefore.lastOrNull { !it.isInvisibleEmptyWorkGroup() }
+                            val act = lastVisible as? ConversationEntry.Activities
+                            if (act != null && !act.isSubagentGroup && isWorkGroupLive(state.activeRunId, act.activities, providerSubagent)) {
+                                act.key
+                            } else {
+                                null
+                            }
+                        }
+                    }
                     val showStreamingIndicator = unifiedLiveStatus == null
                     val canInteractRequests = !readOnly && rawState.canWriteThreads
                     val connectedNow = state.connection == ConnectionStatus.Connected
@@ -1135,6 +1148,7 @@ internal fun Conversation(
                                     onOpenThread = onOpenThread,
                                     onOpenAgents = onOpenAgents,
                                     assistantTurnArtifacts = assistantTurnArtifacts,
+                                    isTrailingLiveGroup = entry.key == trailingLiveGroupKey,
                                 )
                             }
                         }
@@ -1204,6 +1218,7 @@ internal fun Conversation(
                                         onOpenThread = onOpenThread,
                                         onOpenAgents = onOpenAgents,
                                         assistantTurnArtifacts = assistantTurnArtifacts,
+                                        isTrailingLiveGroup = entry.key == trailingLiveGroupKey,
                                     )
                                 }
                             }
@@ -3156,6 +3171,7 @@ private fun TimelineEntryItem(
     onOpenThread: ((String) -> Unit)?,
     onOpenAgents: (() -> Unit)?,
     assistantTurnArtifacts: Map<String, List<RemoteFileReference>> = emptyMap(),
+    isTrailingLiveGroup: Boolean = false,
 ) {
     val spacingModifier = if (topSpacing > 0.dp && !entry.isInvisibleEmptyWorkGroup()) Modifier.padding(top = topSpacing) else Modifier
     Box(spacingModifier) {
@@ -3235,7 +3251,13 @@ private fun TimelineEntryItem(
                         }
                     else -> ProseBlock {
                         if (entry.isSubagentGroup) SubagentActivityRows(entry.activities, effectiveAgents, onOpenThread, onOpenAgents)
-                        else WorkGroup(entry.activities, live = isWorkGroupLive(activeRunId, entry.activities, providerSubagent), canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity)
+                        else WorkGroup(
+                            activities = entry.activities,
+                            live = isWorkGroupLive(activeRunId, entry.activities, providerSubagent),
+                            canLoadActivity = canLoadActivity,
+                            onLoadActivity = onLoadActivity,
+                            isTrailingLiveGroup = isTrailingLiveGroup,
+                        )
                     }
                 }
             }

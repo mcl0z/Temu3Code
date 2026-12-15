@@ -217,4 +217,67 @@ class WorkLogPresentationTest {
         assertFalse(command().isWarningNotice)
         assertEquals("MCP server RevenueCat failed to start", singleWorkLabel(warning.copy(detail = " ")))
     }
+
+    @Test fun branchSummaryCategorizesReadsThoughtsCommandsEditsWithLineDeltasAndNamedTools() {
+        val prevLocale = java.util.Locale.getDefault()
+        java.util.Locale.setDefault(java.util.Locale.US)
+        try {
+            val editWithDiff = edit("DetailScreen.kt").copy(
+                diffStr = "--- a/DetailScreen.kt\n+++ b/DetailScreen.kt\n@@ -1,2 +1,3 @@\n-old\n+new1\n+new2\n",
+            )
+            val editWithStrings = edit("Reader.kt").copy(
+                oldStr = "line1\nline2",
+                newStr = "line1\nline2\nline3",
+            )
+            val lines = summarizeWorkGroupBranch(
+                listOf(
+                    read("/repo/a.kt"),
+                    read("/repo/b.kt"),
+                    thought("Inspecting layout"),
+                    thought("Checking state"),
+                    command(exitCode = 0),
+                    command(exitCode = 1),
+                    editWithDiff,
+                    editWithStrings,
+                ),
+            )
+            assertEquals(
+                listOf(
+                    WorkGroupBranchLine("Read 2 files"),
+                    WorkGroupBranchLine("Thought 2 times"),
+                    WorkGroupBranchLine("Ran 2 commands", failedCount = 1),
+                    WorkGroupBranchLine("Edited 2 files", addedLines = 5, removedLines = 3),
+                ),
+                lines,
+            )
+        } finally {
+            java.util.Locale.setDefault(prevLocale)
+        }
+    }
+
+    @Test fun branchSummaryCapsToMaxLinesByPriorityAndMergesLeftovers() {
+        val prevLocale = java.util.Locale.getDefault()
+        java.util.Locale.setDefault(java.util.Locale.US)
+        try {
+            val lines = summarizeWorkGroupBranch(
+                listOf(
+                    search("pattern"),
+                    read("/repo/a.kt"),
+                    command(),
+                    edit("a.kt"),
+                    thought("Thinking"),
+                    tool("deploy_tool"),
+                ),
+                maxLines = 4,
+            )
+            assertEquals(4, lines.size)
+            // Priority keeps Edit (0), Command (1), Read (2) in first-seen order, and folds search + thought + tool into 3 other actions.
+            assertEquals("Read 1 file", lines[0].text)
+            assertEquals("Ran 1 command", lines[1].text)
+            assertEquals("Edited 1 file", lines[2].text)
+            assertEquals("3 other actions", lines[3].text)
+        } finally {
+            java.util.Locale.setDefault(prevLocale)
+        }
+    }
 }

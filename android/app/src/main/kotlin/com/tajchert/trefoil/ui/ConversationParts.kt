@@ -41,6 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -728,7 +729,14 @@ internal fun CompletedWork(
  * auto-expansion, and headers carry no failure visual (only the accessibility description).
  */
 @Composable
-internal fun WorkGroup(activities: List<ToolActivity>, live: Boolean = false, canLoadActivity: Boolean = false, onLoadActivity: (String) -> Unit = {}, initiallyExpanded: Boolean = false) {
+internal fun WorkGroup(
+    activities: List<ToolActivity>,
+    live: Boolean = false,
+    canLoadActivity: Boolean = false,
+    onLoadActivity: (String) -> Unit = {},
+    initiallyExpanded: Boolean = false,
+    isTrailingLiveGroup: Boolean = false,
+) {
     val visible = remember(activities) { activities.filter { it.visibleInGroup() } }
     if (visible.isEmpty()) return
     val c = Tf.colors
@@ -736,7 +744,8 @@ internal fun WorkGroup(activities: List<ToolActivity>, live: Boolean = false, ca
     Column(Modifier.fillMaxWidth()) {
         if (visible.size == 1) WorkEntry(visible.single(), single = true, live = live, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity, initiallyExpanded = initiallyExpanded)
         else {
-            val summary = remember(visible, isChineseLocale()) { summarizeWorkGroup(visible) }
+            val isChinese = isChineseLocale()
+            val summary = remember(visible, isChinese) { summarizeWorkGroup(visible) }
             var expanded by rememberSaveable(activities.first().id) { mutableStateOf(initiallyExpanded) }
             val running = if (live) visible.lastOrNull { it.isRunning } else null
             // A running entry outside the live run has an unknown outcome; the header must say so even while the group is collapsed.
@@ -748,9 +757,33 @@ internal fun WorkGroup(activities: List<ToolActivity>, live: Boolean = false, ca
                 if (summary.hasFailure) tr("tool call failed", "工具调用失败") else null,
                 if (stale) unknownOutcome else null,
             )
+            val isActiveGroup = live && (running != null || isTrailingLiveGroup)
+            val branchLines = remember(visible, isActiveGroup, isChinese) {
+                if (isActiveGroup) summarizeWorkGroupBranch(visible) else emptyList()
+            }
+            val redundantSingleLine = running == null &&
+                branchLines.size == 1 &&
+                branchLines[0].text == base &&
+                branchLines[0].addedLines == 0 &&
+                branchLines[0].removedLines == 0 &&
+                branchLines[0].failedCount == 0
+            val showLiveBranch = isActiveGroup && !expanded && branchLines.isNotEmpty() && !redundantSingleLine
+            val branchSnapshot = remember(activities.first().id) {
+                object { var lines: List<WorkGroupBranchLine> = branchLines }
+            }
+            if (branchLines.isNotEmpty()) branchSnapshot.lines = branchLines
             WorkRow(summary.icon.vector, c.muted.copy(alpha = .7f), label, c.muted, expanded, { expanded = !expanded },
                 if (expanded) tr("Collapse work details", "折叠工作详情") else tr("Expand work details", "展开工作详情"),
                 spinner = running != null, description = if (description.isEmpty()) null else (listOf(base) + description).joinToString(tr(", ", "，")))
+            DisclosureAnimatedContent(visible = showLiveBranch) {
+                val shownLines = branchLines.ifEmpty { branchSnapshot.lines }
+                if (shownLines.isNotEmpty()) {
+                    WorkGroupLiveBranch(
+                        lines = shownLines,
+                        onExpand = { expanded = true },
+                    )
+                }
+            }
             DisclosureAnimatedContent(visible = expanded) {
                 Column(Modifier.padding(start = 16.dp)) {
                     visible.forEach { activity -> key(activity.id) { WorkEntry(activity, single = false, live = live, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity) } }
@@ -759,6 +792,90 @@ internal fun WorkGroup(activities: List<ToolActivity>, live: Boolean = false, ca
         }
         if (images.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 24.dp, top = 4.dp, bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             images.forEach { reference -> key(reference.identity) { Box(Modifier.width(160.dp)) { InlineOrCard(reference) } } }
+        }
+    }
+}
+
+/**
+ * Compact categorized branch summary rendered beneath a collapsed live [WorkGroup]:
+ * draws a rounded `╰─` tree guide aligned to the 16dp header icon's center (`x = 8dp`) and aligns the
+ * stacked summary lines cleanly with the header label (`start = 24dp`).
+ */
+@Composable
+private fun WorkGroupLiveBranch(
+    lines: List<WorkGroupBranchLine>,
+    onExpand: () -> Unit,
+) {
+    val c = Tf.colors
+    val guideColor = c.muted.copy(alpha = 0.38f)
+    val lineColor = c.muted.copy(alpha = 0.86f)
+    val expandLabel = tr("Expand work details", "展开工作详情")
+    val lineStyle = remember(TrefoilType.meta) {
+        TrefoilType.meta.copy(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Normal)
+    }
+    val statStyle = remember(TrefoilType.mono) {
+        TrefoilType.mono.copy(fontSize = 11.5.sp, lineHeight = 16.sp)
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("work-group-live-branch")
+            .focusRing()
+            .handPointer()
+            .clickable(role = Role.Button, onClickLabel = expandLabel, onClick = onExpand)
+            .drawWithCache {
+                val railX = 8.dp.toPx()
+                val endX = 18.dp.toPx()
+                val bottomPadPx = 4.dp.toPx()
+                val lastLineHalfHeightPx = 8.dp.toPx()
+                val endY = (size.height - bottomPadPx - lastLineHalfHeightPx).coerceAtLeast(lastLineHalfHeightPx)
+                val radius = minOf(6.dp.toPx(), endY, (endX - railX).coerceAtLeast(0f))
+                val path = Path().apply {
+                    moveTo(railX, 0f)
+                    lineTo(railX, endY - radius)
+                    quadraticTo(railX, endY, railX + radius, endY)
+                    lineTo(endX, endY)
+                }
+                val stroke = Stroke(
+                    width = 1.25.dp.toPx(),
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round,
+                )
+                onDrawBehind {
+                    drawPath(path = path, color = guideColor, style = stroke)
+                }
+            }
+            .padding(start = 24.dp, top = 1.dp, bottom = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        lines.forEach { item ->
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = item.text,
+                    modifier = Modifier.weight(1f, fill = false),
+                    style = lineStyle,
+                    color = lineColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (item.addedLines > 0) {
+                    Text("+${item.addedLines}", style = statStyle, color = c.green, maxLines = 1)
+                }
+                if (item.removedLines > 0) {
+                    Text("−${item.removedLines}", style = statStyle, color = c.red, maxLines = 1)
+                }
+                if (item.failedCount > 0) {
+                    Text(
+                        text = tr("· ${item.failedCount} failed", "· ${item.failedCount} 失败"),
+                        style = lineStyle,
+                        color = c.red.copy(alpha = 0.82f),
+                        maxLines = 1,
+                    )
+                }
+            }
         }
     }
 }
