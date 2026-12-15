@@ -506,22 +506,37 @@ internal fun highlightCodeBlock(code: String, language: String, c: TrefoilColors
     }
 }
 
-private fun AnnotatedString.Builder.appendInline(text: String, c: TrefoilColors, codeSize: TextUnit, codeBg: Color, codeFont: FontFamily = TrefoilType.codeFontFamily, onLink: (String) -> Unit) {
+private fun AnnotatedString.Builder.appendInline(
+    text: String,
+    c: TrefoilColors,
+    codeSize: TextUnit,
+    codeBg: Color,
+    codeFont: FontFamily = TrefoilType.codeFontFamily,
+    mutedTone: Boolean = false,
+    onLink: (String) -> Unit,
+) {
+    fun tonedCodeStyle(raw: String): SpanStyle {
+        val base = inlineCodeSpanStyle(raw, c, codeSize, codeBg, codeFont)
+        return if (!mutedTone) base else base.copy(
+            color = base.color.copy(alpha = base.color.alpha * 0.78f),
+            background = if (base.background != Color.Transparent) base.background.copy(alpha = base.background.alpha * 0.72f) else base.background,
+        )
+    }
     var cursor = 0
     inlineRegex.findAll(text).forEach { m ->
         append(text.substring(cursor, m.range.first))
         val g = m.groups
-        fun inner(s: String) = appendInline(s, c, codeSize, codeBg, codeFont, onLink)
+        fun inner(s: String) = appendInline(s, c, codeSize, codeBg, codeFont, mutedTone, onLink)
         when {
             g[1] != null -> append(g[1]!!.value)
-            g[2] != null -> withStyle(inlineCodeSpanStyle(g[2]!!.value, c, codeSize, codeBg, codeFont)) { append(g[2]!!.value) }
+            g[2] != null -> withStyle(tonedCodeStyle(g[2]!!.value)) { append(g[2]!!.value) }
             g[3] != null -> {
                 val label = g[3]!!.value
                 val url = (g[4] ?: g[5])!!.value
                 if (isSafeLink(url)) {
                     appendLink(url, c, onLink) { inner(label) }
                 } else if (url.startsWith("/") || url.startsWith("file://", true) || fileExtensionPattern.matches(label.trim())) {
-                    withStyle(inlineCodeSpanStyle(label, c, codeSize, codeBg, codeFont)) { append(label) }
+                    withStyle(tonedCodeStyle(label)) { append(label) }
                 } else inner(label)
             }
             g[6] != null -> g[6]!!.value.let { url -> appendLink(url, c, onLink) { append(url) } }
@@ -548,11 +563,20 @@ private fun AnnotatedString.Builder.appendInline(text: String, c: TrefoilColors,
 internal fun inlinePlainText(text: String): String = buildAnnotatedString { appendInline(text, TrefoilLight, 13.sp, Color.Transparent) {} }.text
 
 @Composable
-private fun rememberInline(text: String, codeSize: TextUnit = LocalCodeFontSizeSp.current.sp, codeBg: Color = Tf.colors.s2): AnnotatedString {
+private fun rememberInline(
+    text: String,
+    codeSize: TextUnit = LocalCodeFontSizeSp.current.sp,
+    codeBg: Color = Tf.colors.s2,
+    mutedTone: Boolean = false,
+): AnnotatedString {
     val c = Tf.colors
     val codeFont = LocalCodeFontFamily.current
     val uri = LocalUriHandler.current
-    return remember(text, c, codeSize, codeBg, codeFont) { buildAnnotatedString { appendInline(text, c, codeSize, codeBg, codeFont) { runCatching { uri.openUri(it) } } } }
+    return remember(text, c, codeSize, codeBg, codeFont, mutedTone) {
+        buildAnnotatedString {
+            appendInline(text, c, codeSize, codeBg, codeFont, mutedTone) { runCatching { uri.openUri(it) } }
+        }
+    }
 }
 
 private const val MAX_MARKDOWN_CODE_RENDER_DEPTH = 2
@@ -571,6 +595,8 @@ internal fun MarkdownContent(
     streaming: Boolean = false,
     streamingId: String? = null,
     renderDepth: Int = 0,
+    textColor: Color = Color.Unspecified,
+    baseTextStyle: androidx.compose.ui.text.TextStyle? = null,
 ) {
     val reducedMotion = rememberAnimationsOff()
     val textAtMount = remember(streamingId) { text }
@@ -590,7 +616,7 @@ internal fun MarkdownContent(
     )
 
     SelectionContainer(modifier) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(if (textColor != Color.Unspecified) 8.dp else 10.dp)) {
             nodes.forEachIndexed { index, node ->
                 key(index) {
                     val isNewBlock = index >= initialNodeCount
@@ -602,6 +628,8 @@ internal fun MarkdownContent(
                             trackTail = streaming && isLastBlock,
                             tailFadeActive = streamingAnimActive && isLastBlock,
                             renderDepth = renderDepth,
+                            textColor = textColor,
+                            baseTextStyle = baseTextStyle,
                         )
                     }
                 }
@@ -626,8 +654,15 @@ private fun MdNodeView(
     trackTail: Boolean = false,
     tailFadeActive: Boolean = false,
     renderDepth: Int = 0,
+    textColor: Color = Color.Unspecified,
+    baseTextStyle: androidx.compose.ui.text.TextStyle? = null,
 ) {
     val c = Tf.colors
+    val mutedTone = textColor != Color.Unspecified
+    val bodyColor = if (mutedTone) textColor else c.text
+    val bodyStyle = baseTextStyle ?: TrefoilType.message
+    val quoteColor = if (mutedTone) bodyColor.copy(alpha = 0.84f) else c.muted
+    val codeSizeSp = if (mutedTone) (LocalCodeFontSizeSp.current.toFloat() - 1f).coerceAtLeast(11f) else LocalCodeFontSizeSp.current.toFloat()
     // Wide column: prose-like nodes read at prose width, start-aligned; code and tables keep the whole column (same start edge).
     val layout = LocalConversationLayout.current
     val prose = Modifier.proseWidth(layout)
@@ -657,16 +692,20 @@ private fun MdNodeView(
             )
         }
         is MdNode.Heading -> {
-            val size = when (node.level) { 1 -> 21; 2 -> 19; 3 -> 17; else -> 15 }
-            val headingText = rememberOptionalTailText(rememberInline(node.text, (size - 2).sp), trackTail, tailFadeActive, c.text)
-            Text(headingText, prose, style = TrefoilType.message.copy(fontSize = size.sp, lineHeight = (size + 7).sp, fontWeight = FontWeight.SemiBold), color = c.text)
+            val size = if (mutedTone) {
+                when (node.level) { 1 -> 16; 2 -> 15; 3 -> 14; else -> 14 }
+            } else {
+                when (node.level) { 1 -> 21; 2 -> 19; 3 -> 17; else -> 15 }
+            }
+            val headingText = rememberOptionalTailText(rememberInline(node.text, (size - 2).sp, mutedTone = mutedTone), trackTail, tailFadeActive, bodyColor)
+            Text(headingText, prose, style = bodyStyle.copy(fontSize = size.sp, lineHeight = (size + 7).sp, fontWeight = FontWeight.SemiBold), color = bodyColor)
         }
-        is MdNode.Paragraph -> Text(rememberOptionalTailText(rememberInline(node.text), trackTail, tailFadeActive, c.text), prose, style = TrefoilType.message, color = c.text)
+        is MdNode.Paragraph -> Text(rememberOptionalTailText(rememberInline(node.text, codeSize = codeSizeSp.sp, mutedTone = mutedTone), trackTail, tailFadeActive, bodyColor), prose, style = bodyStyle, color = bodyColor)
         is MdNode.Image -> MdImage(node, prose)
         MdNode.Rule -> Box(prose.fillMaxWidth().padding(vertical = 4.dp).height(1.dp).background(c.line))
         is MdNode.Quote -> Row(prose.height(IntrinsicSize.Min)) {
             Box(Modifier.width(3.dp).fillMaxHeight().background(c.line, RoundedCornerShape(2.dp)))
-            Text(rememberOptionalTailText(rememberInline(node.text), trackTail, tailFadeActive, c.muted), Modifier.padding(start = 12.dp), style = TrefoilType.message, color = c.muted)
+            Text(rememberOptionalTailText(rememberInline(node.text, codeSize = codeSizeSp.sp, mutedTone = mutedTone), trackTail, tailFadeActive, quoteColor), Modifier.padding(start = 12.dp), style = bodyStyle, color = quoteColor)
         }
         is MdNode.ListBlock -> Column(prose, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             node.items.forEachIndexed { itemIndex, item ->
@@ -677,20 +716,20 @@ private fun MdNodeView(
                             .border(1.5.dp, if (item.checked) c.accent else c.muted, RoundedCornerShape(4.dp)), contentAlignment = Alignment.Center) {
                             if (item.checked) Icon(Icons.Default.Check, null, Modifier.size(12.dp), tint = c.onAccent)
                         }
-                    } else Text(item.marker, Modifier.widthIn(min = 20.dp).padding(end = 4.dp), style = TrefoilType.message, color = c.muted)
-                    val itemColor = if (item.checked == true) c.muted else c.text
+                    } else Text(item.marker, Modifier.widthIn(min = 20.dp).padding(end = 4.dp), style = bodyStyle, color = quoteColor)
+                    val itemColor = if (item.checked == true) quoteColor else bodyColor
                     val isLastItem = itemIndex == node.items.lastIndex
                     val itemText = rememberOptionalTailText(
-                        base = rememberInline(item.text),
+                        base = rememberInline(item.text, codeSize = codeSizeSp.sp, mutedTone = mutedTone),
                         trackTail = trackTail && isLastItem,
                         tailFadeActive = tailFadeActive && isLastItem,
                         textColor = itemColor,
                     )
-                    Text(itemText, Modifier.weight(1f), style = TrefoilType.message, color = itemColor)
+                    Text(itemText, Modifier.weight(1f), style = bodyStyle, color = itemColor)
                 }
             }
         }
-        is MdNode.Table -> MdTable(node)
+        is MdNode.Table -> MdTable(node, cellTextColor = bodyColor, mutedTone = mutedTone)
     }
 }
 
@@ -938,8 +977,9 @@ private class TableMeasureCache {
 }
 
 @Composable
-private fun MdTable(table: MdNode.Table) {
+private fun MdTable(table: MdNode.Table, cellTextColor: Color = Color.Unspecified, mutedTone: Boolean = false) {
     val c = Tf.colors
+    val resolvedCellColor = if (cellTextColor != Color.Unspecified) cellTextColor else c.text
     val clipboard = LocalClipboardManager.current
     val cols = table.header.size
     if (cols == 0) return
@@ -1023,10 +1063,10 @@ private fun MdTable(table: MdNode.Table) {
                             if (!lastCol) drawRect(c.line, Offset(size.width - t, 0f), Size(t, size.height))
                             if (!lastRow) drawRect(c.line, Offset(0f, size.height - t), Size(size.width, t))
                         }.padding(horizontal = 10.dp, vertical = 8.dp)) {
-                            Text(rememberInline(raw, 12.5.sp, if (header) c.s3 else c.s2), Modifier.fillMaxWidth(),
+                            Text(rememberInline(raw, 12.5.sp, if (header) c.s3 else c.s2, mutedTone = mutedTone), Modifier.fillMaxWidth(),
                                 style = cellStyle.copy(fontWeight = if (header) FontWeight.SemiBold else cellStyle.fontWeight,
                                     textAlign = when (align) { MdAlign.Start -> TextAlign.Start; MdAlign.Center -> TextAlign.Center; MdAlign.End -> TextAlign.End }),
-                                color = c.text)
+                                color = resolvedCellColor)
                         }
                     }
                 }) { measurables, _ ->

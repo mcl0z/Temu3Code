@@ -19,6 +19,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -276,6 +277,12 @@ internal fun ToolActivityDetailCard(
     }
 
     if (activity.kind == "reasoning" || activity.kind == "proposed_plan") {
+        val isReasoning = activity.kind == "reasoning"
+        val reasoningColor = c.muted.copy(alpha = 0.78f)
+        val reasoningStyle = TrefoilType.message.copy(
+            fontSize = if (watchMode) 12.sp else 13.8.sp,
+            lineHeight = if (watchMode) 17.sp else 21.sp,
+        )
         Column(
             Modifier
                 .fillMaxWidth()
@@ -288,7 +295,30 @@ internal fun ToolActivityDetailCard(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (activity.reasoningText.isNotBlank()) {
-                MarkdownContent(activity.reasoningText)
+                if (isReasoning) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Min)
+                            .testTag("reasoning-content"),
+                    ) {
+                        Box(
+                            Modifier
+                                .width(2.dp)
+                                .fillMaxHeight()
+                                .background(c.muted.copy(alpha = 0.28f), RoundedCornerShape(1.dp)),
+                        )
+                        Box(Modifier.weight(1f).padding(start = if (watchMode) 8.dp else 10.dp)) {
+                            MarkdownContent(
+                                text = activity.reasoningText,
+                                textColor = reasoningColor,
+                                baseTextStyle = reasoningStyle,
+                            )
+                        }
+                    }
+                } else {
+                    MarkdownContent(activity.reasoningText)
+                }
             }
             activity.failure?.takeIf { it.isNotBlank() }?.let { err ->
                 ToolFailureBanner(err)
