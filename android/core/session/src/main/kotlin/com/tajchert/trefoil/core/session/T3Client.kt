@@ -28,6 +28,8 @@ internal const val ROUTE_HEAD_START_MS = 500L
 private const val LINK_STATE_TIMEOUT_MS = 5_000L
 /** Shortest gap between two bounded-window refetches of the selected thread while its events stream in. */
 internal const val THREAD_REFRESH_INTERVAL_MS = 400L
+/** Minimum gap between UI projection publishes for consecutive pure `text-delta` chunks; non-delta events and `done` flush immediately. */
+internal const val THREAD_TEXT_DELTA_BATCH_MS = 32L
 /** T3 `UNANSWERED_REQUEST_CHECK_EVERY`: a request no frame has followed for this long checks the socket ([probeStalledSocket]). */
 internal const val UNANSWERED_REQUEST_MS = 1_000L
 /** T3 `SILENT_SOCKET_CHECK_AFTER`: a socket probe still unanswered this long asks the host over HTTP. */
@@ -122,6 +124,8 @@ class T3Client(
     private val clientActivityIntervalMillis: Long = CLIENT_ACTIVITY_INTERVAL_MS,
     /** Shortest gap between the starts of two refetches of the selected thread's window during an event burst. */
     private val threadRefreshIntervalMillis: Long = THREAD_REFRESH_INTERVAL_MS,
+    /** Minimum gap between UI projection publishes for consecutive pure `text-delta` chunks; 0 publishes every Chunk immediately. */
+    private val textDeltaBatchMillis: Long = THREAD_TEXT_DELTA_BATCH_MS,
 ) : TrefoilClient {
     private val clientActivityId = clientActivityId?.takeIf(::clientActivityIdValid)
     private val authorizer = tokens.authorizer
@@ -143,6 +147,10 @@ class T3Client(
     @Volatile private var generation = 0L
     private var heartbeat: Job? = null
     private var threadSubscription: String? = null
+    /** Batch chunk handler for [threadSubscription], allowing a single WS Chunk to apply multiple deltas before one publish. Guarded by [lifecycleLock]. */
+    private var threadChunkHandler: ((List<JsonObject>) -> Unit)? = null
+    /** Deferred publish timer for consecutive pure `text-delta` chunks on [threadSubscription]. Guarded by [lifecycleLock]. */
+    private var deltaFlushJob: Job? = null
     /** Server setting `promptSuggestionsEnabled` of the live connection (missing or not a boolean: false). Guarded by [lifecycleLock]. */
     private var promptSuggestionsEnabled = false
     /** Request id of the live `orchestration.subscribePromptSuggestion` stream; null once it ended. */
@@ -1386,6 +1394,7 @@ class T3Client(
                 // The suggestion stream's items may be `null` (no suggestion); it gets them as an empty object.
                 else if (id == suggestionSubscription) (frame["values"] as? JsonArray)?.forEach { streams[id]?.invoke(it as? JsonObject ?: JsonObject(emptyMap())) }
                 else if (id == shellSubscription) applyShellChunk(id, frame.objects("values"))
+                else if (id == threadSubscription && threadChunkHandler != null) threadChunkHandler?.invoke(frame.objects("values"))
                 else frame.objects("values").forEach { streams[id]?.invoke(it) }
                 // One Ack per Chunk, or per window of Chunks when the server advertised `wsAckWindow`.
                 if (chunkAcks.chunk(id)) send(EffectRpc.signal("Ack", id))
@@ -1489,7 +1498,7 @@ class T3Client(
         historyLoading = false; publishHistory()
         socket?.close(1000, null); socket = null
         pending.values.forEach { it.completeExceptionally(IllegalStateException("Disconnected; pending command outcome may be uncertain")) }
-        pending.clear(); streams.clear(); endCommandOutputStreams(); pullRequestSessionLost(); threadSubscription = null; shellReady = false; shellSynced = false; deferredThread = null; threadReady = false; authorized = false; previewAuthorized = false; settingsAuthorized = false
+        pending.clear(); streams.clear(); endCommandOutputStreams(); pullRequestSessionLost(); threadSubscription = null; threadChunkHandler = null; deltaFlushJob?.cancel(); deltaFlushJob = null; shellReady = false; shellSynced = false; deferredThread = null; threadReady = false; authorized = false; previewAuthorized = false; settingsAuthorized = false
         endShellStream("Disconnected before the thread list refreshed")
         resetRoute()
         resetScreens()
@@ -1718,6 +1727,8 @@ class T3Client(
         if (state.value.error == THREAD_TOO_LARGE) update { it.copy(error = null) }
         threadSubscription?.let { streams.remove(it); send(EffectRpc.signal("Interrupt", it)) }
         threadSubscription = null
+        threadChunkHandler = null
+        deltaFlushJob?.cancel(); deltaFlushJob = null
         syncPromptSuggestion()
         syncHtmlPreviewTheme()
         threadReady = false
@@ -1745,6 +1756,28 @@ class T3Client(
         var snapshotVersion = 0L
         var appliedSnapshotVersion = 0L
         var eventPending = false
+        var pendingDeltaPublish = false
+        var lastPublishAtNanos = 0L
+        fun flushPendingDelta() {
+            deltaFlushJob?.cancel()
+            deltaFlushJob = null
+            if (!pendingDeltaPublish) return
+            pendingDeltaPublish = false
+            lastPublishAtNanos = System.nanoTime()
+            showProjection(projection, threadPresentation(projection), threadId)
+            writable()
+        }
+        fun scheduleDeltaFlush(delayMillis: Long) {
+            if (deltaFlushJob?.isActive == true) return
+            deltaFlushJob = scope.launch(Dispatchers.Default) {
+                delay(delayMillis)
+                synchronized(lifecycleLock) {
+                    if (epoch == generation && selection == threadGeneration && state.value.selectedThreadId == threadId && pendingDeltaPublish) {
+                        flushPendingDelta()
+                    }
+                }
+            }
+        }
         refreshSignals = signals
         refreshJob = scope.launch(Dispatchers.Default) {
             var lastFetchAt = Long.MIN_VALUE / 2
@@ -1800,6 +1833,9 @@ class T3Client(
                                     // A newer snapshot superseded this one while deriving off-lock; next loop iteration applies it.
                                 } else {
                                     // Items that arrived while the read/derivation ran and that the window predates are replayed onto it.
+                                    pendingDeltaPublish = false
+                                    deltaFlushJob?.cancel(); deltaFlushJob = null
+                                    lastPublishAtNanos = System.nanoTime()
                                     val replayed = live.window(window.projection, window.sequence, window.latestLocalTurnOrdinal, window.hasMore || window.cursor != null)
                                     val unchanged = replayed.projection === window.projection && historyResetPending == snap.reset && (snap.reset || heldHistory === snap.held) && projection === snap.projection
                                     if (unchanged) applyPreparedWindow(window.projection, reconciled, top, snap.reset, window.hasMore, hydrated, derived)
@@ -1823,52 +1859,90 @@ class T3Client(
                 }
             }
         }
+        val handleThreadItems: (List<JsonObject>) -> Unit = { items ->
+            if (generation == epoch && selection == threadGeneration && state.value.selectedThreadId == threadId) {
+                var appliedInChunk = false
+                var needsImmediatePublish = false
+                for (item in items) {
+                    if (generation != epoch || selection != threadGeneration || state.value.selectedThreadId != threadId) break
+                    when (item.string("kind")) {
+                        "snapshot" -> {
+                            pendingDeltaPublish = false
+                            deltaFlushJob?.cancel(); deltaFlushJob = null
+                            appliedInChunk = false
+                            needsImmediatePublish = false
+                            live.snapshot(item)
+                            live.beginFetch()
+                            pendingSnapshot = BoundedWindow(
+                                item.obj("projection"),
+                                item.cursor("historyCursor"),
+                                item.flagTrue("hasMoreHistory"),
+                                item.longField("snapshotSequence"),
+                                item.longField("latestLocalTurnOrdinal"),
+                            )
+                            snapshotVersion++
+                            eventPending = false
+                            appliedRevision = revision
+                            signals.trySend(Unit)
+                        }
+                        "synchronized" -> {
+                            if (appliedInChunk || pendingDeltaPublish) {
+                                pendingDeltaPublish = true
+                                flushPendingDelta()
+                                appliedInChunk = false
+                                needsImmediatePublish = false
+                            }
+                            synchronizedSeen = true
+                            threadReady = appliedSnapshotVersion == snapshotVersion && appliedRevision == revision
+                            writable()
+                        }
+                        // Events and text deltas apply locally (see [ThreadLiveApply]); what cannot falls back to the throttled refetch.
+                        else -> if (appliedSnapshotVersion != snapshotVersion) {
+                            // Initial snapshot is still being derived off-lock; buffer this item in [live] to replay once it commits.
+                            live.receive(item, JsonObject(emptyMap()), null, heldHistory.hasMore || heldHistory.cursor != null)
+                            revision++; projectionRevision++
+                        } else when (val outcome = live.receive(item, projection, historyWindow.takeIf { heldHistory.expanded }, heldHistory.hasMore || heldHistory.cursor != null)) {
+                            ThreadLiveApply.Outcome.Skip -> Unit
+                            is ThreadLiveApply.Outcome.Applied -> {
+                                val isTextDelta = item.string("kind") == "text-delta"
+                                projectionRevision++
+                                projectionLive = true
+                                projection = if (isTextDelta) outcome.projection else retainHydratedActivities(outcome.projection, projection)
+                                historyWindow = if (heldHistory.expanded) outcome.window else projection
+                                appliedInChunk = true
+                                val deferrable = textDeltaBatchMillis > 0L && isTextDelta && !item.flagTrue("done")
+                                if (!deferrable) needsImmediatePublish = true
+                            }
+                            ThreadLiveApply.Outcome.Refetch -> {
+                                if (appliedInChunk || pendingDeltaPublish) {
+                                    pendingDeltaPublish = true
+                                    flushPendingDelta()
+                                    appliedInChunk = false
+                                    needsImmediatePublish = false
+                                }
+                                revision++; projectionRevision++; eventPending = true; threadReady = false; writable(); signals.trySend(Unit)
+                            }
+                        }
+                    }
+                }
+                if (appliedInChunk && generation == epoch && selection == threadGeneration && state.value.selectedThreadId == threadId) {
+                    pendingDeltaPublish = true
+                    val elapsedMs = if (lastPublishAtNanos == 0L) Long.MAX_VALUE else (System.nanoTime() - lastPublishAtNanos) / 1_000_000L
+                    if (needsImmediatePublish || textDeltaBatchMillis <= 0L || elapsedMs >= textDeltaBatchMillis) {
+                        flushPendingDelta()
+                    } else {
+                        scheduleDeltaFlush((textDeltaBatchMillis - elapsedMs).coerceAtLeast(1L))
+                    }
+                }
+            }
+        }
+        threadChunkHandler = handleThreadItems
         // The bounded snapshot opt-in sends the latest window with its history cursor instead of the whole transcript.
         // `acceptTextDeltas` (T3 #48441) streams text growth as `text-delta` items; servers that do not know it ignore it.
         threadSubscription = subscribe("orchestration.subscribeThread", buildJsonObject {
             put("threadId", threadId); put("requestCompletionMarker", true); put("acceptBoundedSnapshot", true); put("acceptTextDeltas", true)
         }) { item ->
-            if (generation == epoch && selection == threadGeneration && state.value.selectedThreadId == threadId) {
-                when (item.string("kind")) {
-                    "snapshot" -> {
-                        live.snapshot(item)
-                        live.beginFetch()
-                        pendingSnapshot = BoundedWindow(
-                            item.obj("projection"),
-                            item.cursor("historyCursor"),
-                            item.flagTrue("hasMoreHistory"),
-                            item.longField("snapshotSequence"),
-                            item.longField("latestLocalTurnOrdinal"),
-                        )
-                        snapshotVersion++
-                        eventPending = false
-                        appliedRevision = revision
-                        signals.trySend(Unit)
-                    }
-                    "synchronized" -> {
-                        synchronizedSeen = true
-                        threadReady = appliedSnapshotVersion == snapshotVersion && appliedRevision == revision
-                        writable()
-                    }
-                    // Events and text deltas apply locally (see [ThreadLiveApply]); what cannot falls back to the throttled refetch.
-                    else -> if (appliedSnapshotVersion != snapshotVersion) {
-                        // Initial snapshot is still being derived off-lock; buffer this item in [live] to replay once it commits.
-                        live.receive(item, JsonObject(emptyMap()), null, heldHistory.hasMore || heldHistory.cursor != null)
-                        revision++; projectionRevision++
-                    } else when (val outcome = live.receive(item, projection, historyWindow.takeIf { heldHistory.expanded }, heldHistory.hasMore || heldHistory.cursor != null)) {
-                        ThreadLiveApply.Outcome.Skip -> Unit
-                        is ThreadLiveApply.Outcome.Applied -> {
-                            if (heldHistory.expanded) historyWindow = outcome.window
-                            applyProjection(outcome.projection)
-                            if (!heldHistory.expanded) historyWindow = projection
-                            writable()
-                        }
-                        ThreadLiveApply.Outcome.Refetch -> {
-                            revision++; projectionRevision++; eventPending = true; threadReady = false; writable(); signals.trySend(Unit)
-                        }
-                    }
-                }
-            }
+            handleThreadItems(listOf(item))
         }
         syncPromptSuggestion()
         syncHtmlPreviewTheme()
@@ -1877,7 +1951,7 @@ class T3Client(
     /** Drops the selection of a thread the synchronized shell no longer lists, without touching the connection. Caller holds [lifecycleLock]. */
     private fun clearThreadSelection() {
         threadSubscription?.let { streams.remove(it); runCatching { send(EffectRpc.signal("Interrupt", it)) } }
-        threadSubscription = null; deferredThread = null; threadReady = false; threadGeneration++
+        threadSubscription = null; threadChunkHandler = null; deltaFlushJob?.cancel(); deltaFlushJob = null; deferredThread = null; threadReady = false; threadGeneration++
         stopPromptSuggestion()
         stopHtmlPreviewTheme()
         inspector.close()

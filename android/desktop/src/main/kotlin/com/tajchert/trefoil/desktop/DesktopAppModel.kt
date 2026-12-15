@@ -948,7 +948,21 @@ internal class DesktopAppModel(
                     }
                 }
         }
-        scope.launch { client.state.collect(inboxController::onClientState) }
+        scope.launch {
+            client.state
+                .distinctUntilChanged { old, new ->
+                    old.environment?.id == new.environment?.id &&
+                        old.environment?.name == new.environment?.name &&
+                        old.connection == new.connection &&
+                        old.shellLive == new.shellLive &&
+                        old.shellLoaded == new.shellLoaded &&
+                        old.busy == new.busy &&
+                        old.error == new.error &&
+                        old.projects === new.projects &&
+                        old.threads === new.threads
+                }
+                .collect(inboxController::onClientState)
+        }
         scope.launch { _environments.collect(inboxController::onEnvironmentsChanged) }
         scope.launch {
             client.state

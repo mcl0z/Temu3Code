@@ -33,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -145,7 +146,11 @@ internal fun CitationQuoteBlock(citation: AssistantCitation, onClick: (() -> Uni
 @Composable
 internal fun CitationChips(citations: List<AssistantCitation>, onOpen: (AssistantCitation) -> Unit, onRemove: (AssistantCitation) -> Unit, modifier: Modifier = Modifier) {
     Row(modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        citations.forEach { citation -> CitationChip(citation, { onOpen(citation) }, { onRemove(citation) }) }
+        citations.forEach { citation ->
+            key(citation) {
+                CitationChip(citation, { onOpen(citation) }, { onRemove(citation) })
+            }
+        }
     }
 }
 

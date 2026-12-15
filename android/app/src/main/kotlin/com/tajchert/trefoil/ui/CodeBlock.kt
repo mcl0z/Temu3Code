@@ -1,5 +1,17 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -38,6 +50,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -148,10 +161,13 @@ private fun inferFileNameFromFirstLine(code: String): String? {
 internal fun countCodeLines(code: String): Int {
     if (code.isEmpty()) return 0
     var lines = 1
-    for (i in code.indices) {
-        if (code[i] == '\n') lines++
+    var pos = 0
+    while (true) {
+        val nl = code.indexOf('\n', pos)
+        if (nl < 0) return lines
+        lines++
+        pos = nl + 1
     }
-    return lines
 }
 
 @Immutable
@@ -171,9 +187,35 @@ internal data class CodeCollapsePlan(
 internal fun computeCodeCollapsePlan(
     code: String,
     maxLines: Int = CODE_BLOCK_COLLAPSE_THRESHOLD,
+): CodeCollapsePlan = computeCodeCollapsePlanInternal(code, maxLines, reusePreviewText = null)
+
+private fun computeCodeCollapsePlanInternal(
+    code: String,
+    maxLines: Int,
+    reusePreviewText: String?,
 ): CodeCollapsePlan {
     val safeMax = maxLines.coerceAtLeast(1)
-    val total = countCodeLines(code)
+    if (code.isEmpty()) {
+        return CodeCollapsePlan(
+            totalLines = 0,
+            collapsible = false,
+            visibleLines = 0,
+            hiddenLines = 0,
+            previewText = "",
+        )
+    }
+    var total = 1
+    var cutIndex = -1
+    var pos = 0
+    while (true) {
+        val nl = code.indexOf('\n', pos)
+        if (nl < 0) break
+        if (total == safeMax) {
+            cutIndex = nl
+        }
+        total++
+        pos = nl + 1
+    }
     if (total <= safeMax) {
         return CodeCollapsePlan(
             totalLines = total,
@@ -183,24 +225,47 @@ internal fun computeCodeCollapsePlan(
             previewText = code,
         )
     }
-    var seenLines = 0
-    var cutIndex = code.length
-    for (i in code.indices) {
-        if (code[i] == '\n') {
-            seenLines++
-            if (seenLines == safeMax) {
-                cutIndex = i
-                break
-            }
-        }
+    val safeCut = if (cutIndex >= 0) cutIndex else code.length
+    val previewText = if (
+        reusePreviewText != null &&
+        reusePreviewText.length == safeCut &&
+        code.regionMatches(0, reusePreviewText, 0, safeCut)
+    ) {
+        reusePreviewText
+    } else {
+        code.substring(0, safeCut)
     }
     return CodeCollapsePlan(
         totalLines = total,
         collapsible = true,
         visibleLines = safeMax,
         hiddenLines = total - safeMax,
-        previewText = code.substring(0, cutIndex),
+        previewText = previewText,
     )
+}
+
+private class StreamingCollapsePlanHolder {
+    var lastPlan: CodeCollapsePlan? = null
+}
+
+/**
+ * Streaming-aware helper that reuses the already sliced [CodeCollapsePlan.previewText] instance once
+ * a streaming code block exceeds [maxLines], avoiding repeated prefix allocations while still
+ * keeping total/hidden line counts exact.
+ */
+@Composable
+internal fun rememberCodeCollapsePlan(
+    code: String,
+    streaming: Boolean,
+    maxLines: Int = CODE_BLOCK_COLLAPSE_THRESHOLD,
+): CodeCollapsePlan {
+    val holder = remember(maxLines) { StreamingCollapsePlanHolder() }
+    return remember(code, maxLines) {
+        val prevPreview = if (streaming) holder.lastPlan?.takeIf { it.collapsible }?.previewText else null
+        computeCodeCollapsePlanInternal(code, maxLines, reusePreviewText = prevPreview).also {
+            holder.lastPlan = it
+        }
+    }
 }
 
 /** Streaming unclosed fences stay plain monospace text until the fence closes or streaming stops. */
@@ -307,7 +372,7 @@ internal fun CodeBlockCard(
     val firstLineEnd = code.indexOf('\n')
     val firstLine = if (firstLineEnd >= 0) code.substring(0, firstLineEnd) else code
     val meta = remember(rawLanguage, firstLine) { parseCodeFenceMeta(rawLanguage, firstLine) }
-    val plan = remember(code) { computeCodeCollapsePlan(code) }
+    val plan = rememberCodeCollapsePlan(code, streaming = streaming)
     var expanded by rememberSaveable { mutableStateOf(false) }
     var wrapLines by rememberSaveable { mutableStateOf(false) }
     var copied by remember { mutableStateOf(false) }
@@ -404,6 +469,7 @@ internal fun CodeBlockCard(
                 highlightEnabled = shouldHighlightCodeBlock(streaming = streaming, closed = closed),
                 trackTail = trackTail,
                 tailFadeActive = tailFadeActive,
+                animateExpand = !streaming,
             )
         }
     }
@@ -419,10 +485,12 @@ internal fun CodeHeaderActionButton(
     compact: Boolean = false,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val shape = RoundedCornerShape(7.dp)
-    val bg = if (selected) c.accentSoft else c.s2
-    val borderColor = if (selected) c.accent.copy(alpha = 0.55f) else c.line
-    val fg = if (selected) c.accent else c.muted
+    val colorSpec = tween<Color>(durationMillis = if (animationsOff) 0 else 160, easing = ComposerEmphasizedDecelerate)
+    val bg by animateColorAsState(if (selected) c.accentSoft else c.s2, colorSpec, label = "code-action-bg")
+    val borderColor by animateColorAsState(if (selected) c.accent.copy(alpha = 0.55f) else c.line, colorSpec, label = "code-action-border")
+    val fg by animateColorAsState(if (selected) c.accent else c.muted, colorSpec, label = "code-action-fg")
     Row(
         modifier = modifier
             .clip(shape)
@@ -434,7 +502,21 @@ internal fun CodeHeaderActionButton(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Icon(icon, contentDescription = if (compact) label else null, modifier = Modifier.size(13.dp), tint = fg)
+        AnimatedContent(
+            targetState = icon,
+            transitionSpec = {
+                if (animationsOff) {
+                    EnterTransition.None togetherWith ExitTransition.None using null
+                } else {
+                    (fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) +
+                        scaleIn(tween(150, easing = ComposerEmphasizedDecelerate), initialScale = 0.72f)) togetherWith
+                        (fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.72f)) using null
+                }
+            },
+            label = "code-action-icon",
+        ) { targetIcon ->
+            Icon(targetIcon, contentDescription = if (compact) label else null, modifier = Modifier.size(13.dp), tint = fg)
+        }
         if (!compact) {
             Text(label, style = TrefoilType.meta.copy(fontSize = 11.sp), color = fg, maxLines = 1)
         }
@@ -452,9 +534,12 @@ internal fun CodeBlockBody(
     highlightEnabled: Boolean,
     trackTail: Boolean = false,
     tailFadeActive: Boolean = false,
+    animateExpand: Boolean = highlightEnabled,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val layout = LocalConversationLayout.current
+    val codeScroll = rememberScrollState()
     val showCollapsed = plan.collapsible && !expanded
     // Performance budget: in collapsed state only build AnnotatedString for the first 18 lines.
     val visibleText = if (showCollapsed) plan.previewText else code
@@ -470,33 +555,44 @@ internal fun CodeBlockBody(
         highlighted
     }
 
-    if (wrapLines) {
-        Text(
-            text = displayText,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            style = TrefoilType.code,
-            color = c.text,
-            softWrap = true,
-        )
+    val bodyContainerModifier = if (!animationsOff && animateExpand) {
+        Modifier.fillMaxWidth().animateContentSize(tween(180, easing = ComposerEmphasizedDecelerate))
     } else {
-        val codeScroll = rememberScrollState()
-        Text(
-            text = displayText,
-            modifier = Modifier
-                .fillMaxWidth()
-                .then(if (layout.wide) Modifier.scrollEdgeFades(codeScroll, c.s1, CodeBlockFadeWidth) else Modifier)
-                .horizontalScroll(codeScroll)
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            style = TrefoilType.code,
-            color = c.text,
-            softWrap = false,
-        )
+        Modifier.fillMaxWidth()
+    }
+    Box(bodyContainerModifier) {
+        if (wrapLines) {
+            Text(
+                text = displayText,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                style = TrefoilType.code,
+                color = c.text,
+                softWrap = true,
+            )
+        } else {
+            Text(
+                text = displayText,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(if (layout.wide) Modifier.scrollEdgeFades(codeScroll, c.s1, CodeBlockFadeWidth) else Modifier)
+                    .horizontalScroll(codeScroll)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                style = TrefoilType.code,
+                color = c.text,
+                softWrap = false,
+            )
+        }
     }
 
     if (plan.collapsible) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
+        val chevronRotation = animateFloatAsState(
+            targetValue = if (expanded) 180f else 0f,
+            animationSpec = tween(durationMillis = if (animationsOff) 0 else 180, easing = ComposerEmphasizedDecelerate),
+            label = "code-collapse-chevron",
+        )
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -516,9 +612,9 @@ internal fun CodeBlockBody(
             Text(toggleText, style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.accent)
             Spacer(Modifier.width(4.dp))
             Icon(
-                imageVector = if (expanded) CodeBlockIcons.ChevronUp else TfIcons.ChevronDown,
+                imageVector = TfIcons.ChevronDown,
                 contentDescription = null,
-                modifier = Modifier.size(14.dp),
+                modifier = Modifier.size(14.dp).graphicsLayer { rotationZ = chevronRotation.value },
                 tint = c.accent,
             )
         }

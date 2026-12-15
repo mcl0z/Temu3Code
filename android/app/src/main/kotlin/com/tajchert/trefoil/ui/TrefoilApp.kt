@@ -405,7 +405,21 @@ fun TrefoilApp(
             )
         }
         // "Back to conversations" can sit beside an open page (a wide window without a rail), so leaving closes the page too.
-        val portsActions = PortsActions({ if (portBrowser != null) onClosePortBrowser(); navigate(ShellDestination.Threads) }, onOpenPortInApp, onOpenPortExternal, onStopPortForward, onForwardPort) { state.environment?.id?.let(onDismissStoppedForwards) }
+        val latestPortBrowser by rememberUpdatedState(portBrowser)
+        val latestOnClosePortBrowser by rememberUpdatedState(onClosePortBrowser)
+        val latestEnvironmentId by rememberUpdatedState(state.environment?.id)
+        val latestOnDismissStoppedForwards by rememberUpdatedState(onDismissStoppedForwards)
+        val latestPortsNavigate by rememberUpdatedState(navigate)
+        val portsActions = remember(onOpenPortInApp, onOpenPortExternal, onStopPortForward, onForwardPort) {
+            PortsActions(
+                onBack = { if (latestPortBrowser != null) latestOnClosePortBrowser(); latestPortsNavigate(ShellDestination.Threads) },
+                onOpenInApp = onOpenPortInApp,
+                onOpenExternal = onOpenPortExternal,
+                onStopForward = onStopPortForward,
+                onForwardManual = onForwardPort,
+                onDismissStoppedNotice = { latestEnvironmentId?.let(latestOnDismissStoppedForwards) },
+            )
+        }
         LaunchedEffect(state.environment?.id, screenViewer.target) { if (screenViewer.target == null) screenFullscreen = false }
         var showThread by rememberSaveable { mutableStateOf(start.showThread) }
         LaunchedEffect(state.selectedThreadId, draft) {
@@ -438,7 +452,9 @@ fun TrefoilApp(
         var showAgents by rememberSaveable { mutableStateOf(false) }
         // Keyed by thread: another thread starts with the issue sheet closed.
         var showIssueLinks by rememberSaveable(state.selectedThreadId) { mutableStateOf(false) }
-        val selectedThread = state.threads.firstOrNull { it.id == state.selectedThreadId }
+        val selectedThread = remember(state.threads, state.selectedThreadId) {
+            state.threads.firstOrNull { it.id == state.selectedThreadId }
+        }
         val issueLinks = if (draft == null) selectedThread?.issues.orEmpty() else emptyList()
         val uriHandler = LocalUriHandler.current
         val openIssueUrl: (ThreadIssueLink) -> Unit = onOpenIssue ?: { link -> if (isOpenableIssueUrl(link.url)) runCatching { uriHandler.openUri(link.url) } }
@@ -467,8 +483,10 @@ fun TrefoilApp(
         val roster = remember(state.runs, effectiveAgents) { if (effectiveAgents.isEmpty()) null else subagentRoster(state.runs, effectiveAgents) }
         val pill = remember(roster) { roster?.let { subagentPill(it) } }
         // A subagent child or side chat goes back to its parent when that parent is loaded, otherwise to the list.
-        val parentThread = if (draft != null || selectedThread == null || (selectedThread.relationshipToParent != "subagent" && !selectedThread.sideChat)) null
+        val parentThread = remember(draft != null, selectedThread, state.threads) {
+            if (draft != null || selectedThread == null || (selectedThread.relationshipToParent != "subagent" && !selectedThread.sideChat)) null
             else selectedThread.parentThreadId?.let { id -> state.threads.firstOrNull { it.id == id } }
+        }
         // Back only targets the parent when it can load; offline, an uncached parent would fail and trap back on the child.
         val backParent = parentThread?.takeIf { state.connection == ConnectionStatus.Connected }
         val openAgent: (String) -> Unit = { id ->
@@ -695,10 +713,22 @@ fun TrefoilApp(
                 // The Issues destination's own list width, never collapsed (the thread list's collapsed flag belongs to Threads).
                 val issuesPaneState = rememberTwoPaneState(policy.defaultListWidth.dp, false)
                 // Side panel tabs: Preview with dev servers, Screens with the rail's Screens entry (disabled with it), Agents with a roster.
-                val entries = navEntries(state, shell)
-                val panelTabs = sidePanelTabs(portsAvailable, entries.screens, roster != null, changes = state.checkpoints.isNotEmpty(), pullRequest = state.threadPullRequests.isNotEmpty(), thread = inspectorThreadId != null,
-                    issue = panelIssueOpen && issuesAvailable && issues.detail.ref != null)
-                val panelDisabled = if (entries.screensEnabled) emptySet() else setOf(SidePanelTab.Screens)
+                val hasModels = state.models.isNotEmpty()
+                val entries = remember(connected, state.connection, state.busy, state.canLaunchThreads, hasModels, shell) {
+                    navEntries(state, shell)
+                }
+                val hasCheckpointsNow = state.checkpoints.isNotEmpty()
+                val hasPullRequestsNow = state.threadPullRequests.isNotEmpty()
+                val hasRoster = roster != null
+                val hasInspectorThread = inspectorThreadId != null
+                val hasIssuePanel = panelIssueOpen && issuesAvailable && issues.detail.ref != null
+                val panelTabs = remember(portsAvailable, entries.screens, hasRoster, hasCheckpointsNow, hasPullRequestsNow, hasInspectorThread, hasIssuePanel) {
+                    sidePanelTabs(portsAvailable, entries.screens, hasRoster, changes = hasCheckpointsNow, pullRequest = hasPullRequestsNow, thread = hasInspectorThread,
+                        issue = hasIssuePanel)
+                }
+                val panelDisabled = remember(entries.screensEnabled) {
+                    if (entries.screensEnabled) emptySet() else setOf(SidePanelTab.Screens)
+                }
                 val panelTab = resolveSidePanelTab(savedPanelTab, panelTabs, panelDisabled)
                 // A saved tab that went away (roster gone, servers unsupported) is replaced by what is shown, so the toggle and Back agree with the screen.
                 LaunchedEffect(panelTab, savedPanelTab, connected) { if (connected && panelTab != savedPanelTab) sidePanelTabName = panelTab?.name }
@@ -784,11 +814,22 @@ fun TrefoilApp(
                 }
                 // The full-screen Changes route (narrow windows) is left by Back before anything else; registered later, so it wins.
                 PlatformBackHandler(presentation.changesRoute && connected) { closePanel() }
+                val latestOnConnect by rememberUpdatedState(onConnect)
+                val onNavThreads = remember { { latestNavigate(ShellDestination.Threads); latestOnClosePortBrowser() } }
+                val onNavNewThread = remember { { creatingProject = null; creating = true } }
+                val onNavShortcuts = remember { { shortcutsOpen = true } }
+                val onNavSelectMachine = remember {
+                    { env: SavedEnvironment ->
+                        latestNavigate(ShellDestination.Threads)
+                        showThread = false
+                        latestOnConnect(env)
+                    }
+                }
                 val navModel = ShellNavModel(state, savedEnvironments, machineProbes, shell, destination, browserHosted, needsYou,
-                    onThreads = { navigate(ShellDestination.Threads); onClosePortBrowser() },
-                    onNewThread = { creatingProject = null; creating = true },
-                    onShortcuts = { shortcutsOpen = true },
-                    onSelectMachine = { navigate(ShellDestination.Threads); showThread = false; onConnect(it) })
+                    onThreads = onNavThreads,
+                    onNewThread = onNavNewThread,
+                    onShortcuts = onNavShortcuts,
+                    onSelectMachine = onNavSelectMachine)
                 val listHidden = twoPane && panes.list == 0f
                 // "Show thread list": a list the panel replaced comes back by closing the panel; a collapsed one by expanding it.
                 val showList: () -> Unit = {

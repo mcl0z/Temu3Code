@@ -411,9 +411,21 @@ class TrefoilViewModel internal constructor(
     init {
         client.setWatchCompactMode(watchMode)
         viewModelScope.launch {
-            client.state.collect { st ->
-                if (!watchMode) inboxController.onClientState(st)
-            }
+            client.state
+                .distinctUntilChanged { old, new ->
+                    old.environment?.id == new.environment?.id &&
+                        old.environment?.name == new.environment?.name &&
+                        old.connection == new.connection &&
+                        old.shellLive == new.shellLive &&
+                        old.shellLoaded == new.shellLoaded &&
+                        old.busy == new.busy &&
+                        old.error == new.error &&
+                        old.projects === new.projects &&
+                        old.threads === new.threads
+                }
+                .collect { st ->
+                    if (!watchMode) inboxController.onClientState(st)
+                }
         }
         viewModelScope.launch {
             _environments.collect { envs ->

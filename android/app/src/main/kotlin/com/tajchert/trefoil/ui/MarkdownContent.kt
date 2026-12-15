@@ -1,5 +1,13 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -27,6 +35,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
@@ -365,12 +374,31 @@ internal fun bareUrlRanges(text: String): List<IntRange> = bareUrlRegex.findAll(
 private fun AnnotatedString.Builder.appendLink(url: String, c: TrefoilColors, onLink: (String) -> Unit, content: AnnotatedString.Builder.() -> Unit) =
     withLink(LinkAnnotation.Clickable(url, TextLinkStyles(SpanStyle(color = c.accent)), { onLink(url) })) { content() }
 
+/** Fast character scan to skip the 14-group [inlineRegex] on plain text with no markdown or URL syntax. */
+internal fun hasInlineSyntax(text: String): Boolean {
+    val len = text.length
+    for (i in 0 until len) {
+        when (text[i]) {
+            '`', '[', '*', '_', '~', '\\', '<' -> return true
+            ':' -> if (i + 2 < len && text[i + 1] == '/' && text[i + 2] == '/') {
+                if ((i >= 4 && text.regionMatches(i - 4, "http", 0, 4, ignoreCase = true)) ||
+                    (i >= 5 && text.regionMatches(i - 5, "https", 0, 5, ignoreCase = true))
+                ) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
 /** Plain text (no markdown) with bare URLs made tappable. */
 @Composable
 internal fun rememberLinkified(text: String): AnnotatedString {
+    if (!text.contains("://")) return remember(text) { AnnotatedString(text) }
     val c = Tf.colors
     val uri = LocalUriHandler.current
-    return remember(text, c) {
+    return remember(text, c, uri) {
         buildAnnotatedString {
             var cursor = 0
             bareUrlRanges(text).forEach { r ->
@@ -410,34 +438,56 @@ private fun inlineCodeSpanStyle(token: String, c: TrefoilColors, codeSize: TextU
     val hasExplicitBg = defaultBg != Color.Transparent
     fun bg(dark: Long, light: Long): Color = if (!hasExplicitBg) Color.Transparent else Color(if (c.isDark) dark else light)
     fun fg(dark: Long, light: Long): Color = Color(if (c.isDark) dark else light)
+    if (t.isEmpty()) {
+        return SpanStyle(
+            fontFamily = codeFont,
+            fontSize = codeSize,
+            color = fg(0xFFE6C8A8, 0xFF334155),
+            background = defaultBg,
+        )
+    }
+    var hasDot = false
+    var hasSlash = false
+    var hasOpenParen = false
+    for (i in t.indices) {
+        when (t[i]) {
+            '.' -> hasDot = true
+            '/' -> hasSlash = true
+            '(' -> hasOpenParen = true
+        }
+    }
+    val first = t[0]
+    val isIdentStart = first in 'a'..'z' || first in 'A'..'Z' || first == '_'
+    val isUpperStart = first in 'A'..'Z'
     return when {
-        fileExtensionPattern.matches(t) || pathLikePattern.matches(t) -> SpanStyle(
+        (hasDot && fileExtensionPattern.matches(t)) || (hasSlash && pathLikePattern.matches(t)) -> SpanStyle(
             fontFamily = codeFont,
             fontSize = codeSize,
             fontWeight = FontWeight.Medium,
             color = fg(0xFF7DD3FC, 0xFF0369A1),
             background = bg(0xFF152534, 0xFFE5F2FA),
         )
-        dottedSymbolPattern.matches(t) || functionCallPattern.matches(t) -> SpanStyle(
+        (hasDot && isIdentStart && dottedSymbolPattern.matches(t)) ||
+            (hasOpenParen && isIdentStart && functionCallPattern.matches(t)) -> SpanStyle(
             fontFamily = codeFont,
             fontSize = codeSize,
             color = fg(0xFFC4B5FD, 0xFF6D28D9),
             background = bg(0xFF221D33, 0xFFF0EBFA),
         )
-        badgeCodePattern.matches(t) -> SpanStyle(
+        isUpperStart && t.length >= 2 && badgeCodePattern.matches(t) -> SpanStyle(
             fontFamily = codeFont,
             fontSize = codeSize,
             fontWeight = FontWeight.Medium,
             color = fg(0xFFF5C26B, 0xFFB45309),
             background = bg(0xFF2B2214, 0xFFFAF0DE),
         )
-        queryOrFlagPattern.matches(t) -> SpanStyle(
+        (first == '?' || first == '-' || first == '/') && queryOrFlagPattern.matches(t) -> SpanStyle(
             fontFamily = codeFont,
             fontSize = codeSize,
             color = fg(0xFF7AD8A8, 0xFF047857),
             background = bg(0xFF152820, 0xFFE3F4EC),
         )
-        pascalTypePattern.matches(t) -> SpanStyle(
+        isUpperStart && t.length >= 3 && pascalTypePattern.matches(t) -> SpanStyle(
             fontFamily = codeFont,
             fontSize = codeSize,
             color = fg(0xFF7DD8D8, 0xFF0E7490),
@@ -506,6 +556,41 @@ internal fun highlightCodeBlock(code: String, language: String, c: TrefoilColors
     }
 }
 
+private const val INLINE_ANNOTATED_CACHE_CAPACITY = 512
+private const val INLINE_ANNOTATED_CACHE_MAX_LENGTH = 2_000
+
+/**
+ * Bounded thread-safe LRU cache for link-free inline markdown [AnnotatedString] spans.
+ * Prevents long-conversation scroll recycling from re-running [inlineRegex] on every reappear.
+ */
+internal object InlineAnnotatedCache {
+    internal data class Key(
+        val text: String,
+        val paletteHash: Int,
+        val codeSizeSp: Float,
+        val codeBgArgb: Int,
+        val codeFontHash: Int,
+        val mutedTone: Boolean,
+    )
+
+    private val lock = Any()
+    private val map = object : LinkedHashMap<Key, AnnotatedString>(INLINE_ANNOTATED_CACHE_CAPACITY, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, AnnotatedString>?): Boolean =
+            size > INLINE_ANNOTATED_CACHE_CAPACITY
+    }
+
+    fun get(key: Key): AnnotatedString? = synchronized(lock) { map[key] }
+
+    fun put(key: Key, value: AnnotatedString) {
+        if (key.text.length > INLINE_ANNOTATED_CACHE_MAX_LENGTH) return
+        synchronized(lock) { map[key] = value }
+    }
+
+    fun clearForTest() {
+        synchronized(lock) { map.clear() }
+    }
+}
+
 private fun AnnotatedString.Builder.appendInline(
     text: String,
     c: TrefoilColors,
@@ -513,8 +598,13 @@ private fun AnnotatedString.Builder.appendInline(
     codeBg: Color,
     codeFont: FontFamily = TrefoilType.codeFontFamily,
     mutedTone: Boolean = false,
+    onLinkAdded: (() -> Unit)? = null,
     onLink: (String) -> Unit,
 ) {
+    if (!hasInlineSyntax(text)) {
+        append(text)
+        return
+    }
     fun tonedCodeStyle(raw: String): SpanStyle {
         val base = inlineCodeSpanStyle(raw, c, codeSize, codeBg, codeFont)
         return if (!mutedTone) base else base.copy(
@@ -526,7 +616,7 @@ private fun AnnotatedString.Builder.appendInline(
     inlineRegex.findAll(text).forEach { m ->
         append(text.substring(cursor, m.range.first))
         val g = m.groups
-        fun inner(s: String) = appendInline(s, c, codeSize, codeBg, codeFont, mutedTone, onLink)
+        fun inner(s: String) = appendInline(s, c, codeSize, codeBg, codeFont, mutedTone, onLinkAdded, onLink)
         when {
             g[1] != null -> append(g[1]!!.value)
             g[2] != null -> withStyle(tonedCodeStyle(g[2]!!.value)) { append(g[2]!!.value) }
@@ -534,16 +624,23 @@ private fun AnnotatedString.Builder.appendInline(
                 val label = g[3]!!.value
                 val url = (g[4] ?: g[5])!!.value
                 if (isSafeLink(url)) {
+                    onLinkAdded?.invoke()
                     appendLink(url, c, onLink) { inner(label) }
-                } else if (url.startsWith("/") || url.startsWith("file://", true) || fileExtensionPattern.matches(label.trim())) {
+                } else if (url.startsWith("/") || url.startsWith("file://", true) || (label.contains('.') && fileExtensionPattern.matches(label.trim()))) {
                     withStyle(tonedCodeStyle(label)) { append(label) }
                 } else inner(label)
             }
-            g[6] != null -> g[6]!!.value.let { url -> appendLink(url, c, onLink) { append(url) } }
+            g[6] != null -> g[6]!!.value.let { url ->
+                onLinkAdded?.invoke()
+                appendLink(url, c, onLink) { append(url) }
+            }
             g[7] != null -> {
                 // Trimmed punctuation and markers go back to the scanner, so `**https://x**` still closes its bold.
                 val url = trimBareUrl(g[7]!!.value)
-                if (url.substringAfter("://").isEmpty()) append(url) else appendLink(url, c, onLink) { append(url) }
+                if (url.substringAfter("://").isEmpty()) append(url) else {
+                    onLinkAdded?.invoke()
+                    appendLink(url, c, onLink) { append(url) }
+                }
                 cursor = m.range.first + url.length
                 return@forEach
             }
@@ -560,7 +657,8 @@ private fun AnnotatedString.Builder.appendInline(
 }
 
 /** What a markdown fragment shows as text, without styling or links: the exact characters [appendInline] puts on screen. */
-internal fun inlinePlainText(text: String): String = buildAnnotatedString { appendInline(text, TrefoilLight, 13.sp, Color.Transparent) {} }.text
+internal fun inlinePlainText(text: String): String =
+    if (!hasInlineSyntax(text)) text else buildAnnotatedString { appendInline(text, TrefoilLight, 13.sp, Color.Transparent) {} }.text
 
 @Composable
 private fun rememberInline(
@@ -569,12 +667,46 @@ private fun rememberInline(
     codeBg: Color = Tf.colors.s2,
     mutedTone: Boolean = false,
 ): AnnotatedString {
+    if (!hasInlineSyntax(text)) {
+        return remember(text) { AnnotatedString(text) }
+    }
     val c = Tf.colors
     val codeFont = LocalCodeFontFamily.current
     val uri = LocalUriHandler.current
-    return remember(text, c, codeSize, codeBg, codeFont, mutedTone) {
-        buildAnnotatedString {
-            appendInline(text, c, codeSize, codeBg, codeFont, mutedTone) { runCatching { uri.openUri(it) } }
+    val paletteHash = c.hashCode()
+    val codeSizeSp = codeSize.value
+    val codeBgArgb = codeBg.toArgb()
+    val codeFontHash = codeFont.hashCode()
+    return remember(text, c, codeSizeSp, codeBgArgb, codeFontHash, mutedTone, uri) {
+        val cacheKey = if (text.length <= INLINE_ANNOTATED_CACHE_MAX_LENGTH) {
+            InlineAnnotatedCache.Key(
+                text = text,
+                paletteHash = paletteHash,
+                codeSizeSp = codeSizeSp,
+                codeBgArgb = codeBgArgb,
+                codeFontHash = codeFontHash,
+                mutedTone = mutedTone,
+            )
+        } else {
+            null
+        }
+        cacheKey?.let(InlineAnnotatedCache::get) ?: run {
+            var hasLinks = false
+            val built = buildAnnotatedString {
+                appendInline(
+                    text = text,
+                    c = c,
+                    codeSize = codeSize,
+                    codeBg = codeBg,
+                    codeFont = codeFont,
+                    mutedTone = mutedTone,
+                    onLinkAdded = { hasLinks = true },
+                ) { runCatching { uri.openUri(it) } }
+            }
+            if (cacheKey != null && !hasLinks) {
+                InlineAnnotatedCache.put(cacheKey, built)
+            }
+            built
         }
     }
 }
@@ -845,8 +977,9 @@ private fun MarkdownCodeBlockCard(
     modifier: Modifier = Modifier,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val clipboard = LocalClipboardManager.current
-    val plan = remember(code) { computeCodeCollapsePlan(code) }
+    val plan = rememberCodeCollapsePlan(code, streaming = streaming)
     val canPreview = !streaming || closed
     var previewMode by rememberSaveable { mutableStateOf(false) }
     var sourceExpanded by rememberSaveable { mutableStateOf(false) }
@@ -920,26 +1053,42 @@ private fun MarkdownCodeBlockCard(
                 )
             }
             Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
-            if (showPreview) {
-                Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
-                    MarkdownContent(
-                        text = code,
-                        streaming = false,
-                        renderDepth = renderDepth + 1,
-                    )
+            AnimatedContent(
+                targetState = showPreview,
+                transitionSpec = {
+                    if (animationsOff) {
+                        EnterTransition.None togetherWith ExitTransition.None using null
+                    } else {
+                        fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)) togetherWith
+                            fadeOut(tween(120))
+                    }
+                },
+                label = "markdown-code-preview-mode",
+            ) { preview ->
+                if (preview) {
+                    Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
+                        MarkdownContent(
+                            text = code,
+                            streaming = false,
+                            renderDepth = renderDepth + 1,
+                        )
+                    }
+                } else {
+                    Column(Modifier.fillMaxWidth()) {
+                        CodeBlockBody(
+                            code = code,
+                            language = "markdown",
+                            plan = plan,
+                            expanded = sourceExpanded,
+                            onToggleExpanded = { sourceExpanded = !sourceExpanded },
+                            wrapLines = false,
+                            highlightEnabled = shouldHighlightCodeBlock(streaming = streaming, closed = closed),
+                            trackTail = trackTail,
+                            tailFadeActive = tailFadeActive,
+                            animateExpand = !streaming,
+                        )
+                    }
                 }
-            } else {
-                CodeBlockBody(
-                    code = code,
-                    language = "markdown",
-                    plan = plan,
-                    expanded = sourceExpanded,
-                    onToggleExpanded = { sourceExpanded = !sourceExpanded },
-                    wrapLines = false,
-                    highlightEnabled = shouldHighlightCodeBlock(streaming = streaming, closed = closed),
-                    trackTail = trackTail,
-                    tailFadeActive = tailFadeActive,
-                )
             }
         }
     }
@@ -985,13 +1134,23 @@ private fun MarkdownSegmentItem(
     onClick: () -> Unit,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val shape = RoundedCornerShape(5.dp)
-    val bg = if (selected) c.s3 else Color.Transparent
-    val fg = when {
-        !enabled -> c.muted.copy(alpha = 0.45f)
-        selected -> c.text
-        else -> c.muted
-    }
+    val colorSpec = tween<Color>(durationMillis = if (animationsOff) 0 else 160, easing = ComposerEmphasizedDecelerate)
+    val bg by animateColorAsState(
+        targetValue = if (selected) c.s3 else Color.Transparent,
+        animationSpec = colorSpec,
+        label = "md-segment-bg",
+    )
+    val fg by animateColorAsState(
+        targetValue = when {
+            !enabled -> c.muted.copy(alpha = 0.45f)
+            selected -> c.text
+            else -> c.muted
+        },
+        animationSpec = colorSpec,
+        label = "md-segment-fg",
+    )
     Text(
         text = label,
         style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal),

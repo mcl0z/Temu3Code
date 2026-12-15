@@ -40,7 +40,11 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import kotlinx.coroutines.channels.Channel
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -661,11 +665,19 @@ internal fun Conversation(
         listOfNotNull(userMsgOrd, firstRunMsgOrd, firstRunActOrd).minOrNull()
     }
     val lastMessageId = state.messages.lastOrNull()?.id
-    LaunchedEffect(entries, state.requests, state.activeRunId, liveTurn, backgroundWork, providerStartingUi, optimisticMessage) {
-        if (followingState.value) {
+    val autoFollowSignals = remember(list) { Channel<Unit>(Channel.CONFLATED) }
+    remember(entries, state.requests, state.activeRunId, liveTurn, backgroundWork, providerStartingUi, optimisticMessage) {
+        if (followingState.value) autoFollowSignals.trySend(Unit)
+        Unit
+    }
+    LaunchedEffect(list) {
+        for (signal in autoFollowSignals) {
+            if (!followingState.value || list.isScrollInProgress) continue
             // Let LazyColumn measure new rows before scrolling to the trailing anchor.
             withFrameNanos { }
-            if (list.layoutInfo.totalItemsCount > 0) list.scrollToItem(list.layoutInfo.totalItemsCount - 1)
+            if (!followingState.value || list.isScrollInProgress) continue
+            val count = list.layoutInfo.totalItemsCount
+            if (count > 0 && list.canScrollForward) list.scrollToItem(count - 1)
         }
     }
     // The keyboard opening (or the composer growing) shrinks the viewport, and LazyColumn keeps its top
@@ -1963,14 +1975,22 @@ internal fun ConversationComposer(
         val showAgentsPill = agentsPill != null && onOpenAgents != null
         val showTodoPill = tuckedTodo != null && onUntuckTodo != null
         val showAnyBorderPill = showWorkTimerPill || showAgentsPill || showTodoPill
-        var lastWorkStartedAt by remember(envId, composerKey) { mutableStateOf(activeWorkStartedAt) }
-        if (activeWorkStartedAt != null) lastWorkStartedAt = activeWorkStartedAt
-        var lastAgentsPill by remember(envId, composerKey) { mutableStateOf(agentsPill) }
-        if (agentsPill != null) lastAgentsPill = agentsPill
-        var lastAgentsRunning by remember(envId, composerKey) { mutableStateOf(agentsRunning) }
-        if (agentsPill != null) lastAgentsRunning = agentsRunning
-        var lastTuckedTodo by remember(envId, composerKey) { mutableStateOf(tuckedTodo) }
-        if (tuckedTodo != null) lastTuckedTodo = tuckedTodo
+        // Non-state snapshot holders preserve exit-animation content without mutating Compose state during composition.
+        val pillSnapshot = remember(envId, composerKey) {
+            ComposerBorderPillSnapshot(activeWorkStartedAt, agentsPill, agentsRunning, tuckedTodo)
+        }
+        if (activeWorkStartedAt != null) pillSnapshot.workStartedAt = activeWorkStartedAt
+        if (agentsPill != null) {
+            pillSnapshot.agentsPill = agentsPill
+            pillSnapshot.agentsRunning = agentsRunning
+        }
+        if (tuckedTodo != null) pillSnapshot.tuckedTodo = tuckedTodo
+        val chipRowSnapshot = remember(envId, composerKey) {
+            ComposerChipRowSnapshot(split.citations, split.references, pendingAttachments)
+        }
+        if (split.citations.isNotEmpty()) chipRowSnapshot.citations = split.citations
+        if (split.references.isNotEmpty()) chipRowSnapshot.references = split.references
+        if (pendingAttachments.isNotEmpty()) chipRowSnapshot.attachments = pendingAttachments
         val pillTopOverhang by animateDpAsState(
             targetValue = if (showAnyBorderPill) 10.dp else 0.dp,
             animationSpec = tween(if (reducedMotion) 0 else 180, easing = ComposerEmphasizedDecelerate),
@@ -2031,15 +2051,53 @@ internal fun ConversationComposer(
                 border = BorderStroke(1.dp, c.line),
             ) {
                 Column {
-                    if (split.citations.isNotEmpty()) CitationChips(split.citations, { openCitation = it }, { onFullText(removeCitation(fullText, it)) })
-                    if (split.references.isNotEmpty()) ThreadReferenceChips(split.references, { onFullText(removeThreadReference(fullText, it.contextId)) })
-                    if (pendingAttachments.isNotEmpty()) PendingAttachmentChips(
-                        pendingAttachments,
-                        enabled = !waiting,
-                        onRemove = onRemoveAttachment,
-                        uploadProgress = uploadProgress,
-                        onReplace = onReplaceAttachment,
-                    )
+                    val chipStripEnter = remember(reducedMotion) {
+                        if (reducedMotion) EnterTransition.None
+                        else expandVertically(tween(180, easing = stageEasing), expandFrom = Alignment.Bottom) + fadeIn(tween(140, easing = stageEasing))
+                    }
+                    val chipStripExit = remember(reducedMotion) {
+                        if (reducedMotion) ExitTransition.None
+                        else shrinkVertically(tween(140, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Bottom) + fadeOut(tween(100))
+                    }
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = split.citations.isNotEmpty(),
+                        enter = chipStripEnter,
+                        exit = chipStripExit,
+                        label = "composer-citations-strip",
+                    ) {
+                        val shownCitations = split.citations.ifEmpty { chipRowSnapshot.citations }
+                        if (shownCitations.isNotEmpty()) {
+                            CitationChips(shownCitations, { openCitation = it }, { onFullText(removeCitation(fullText, it)) })
+                        }
+                    }
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = split.references.isNotEmpty(),
+                        enter = chipStripEnter,
+                        exit = chipStripExit,
+                        label = "composer-references-strip",
+                    ) {
+                        val shownReferences = split.references.ifEmpty { chipRowSnapshot.references }
+                        if (shownReferences.isNotEmpty()) {
+                            ThreadReferenceChips(shownReferences, { onFullText(removeThreadReference(fullText, it.contextId)) })
+                        }
+                    }
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = pendingAttachments.isNotEmpty(),
+                        enter = chipStripEnter,
+                        exit = chipStripExit,
+                        label = "composer-attachments-strip",
+                    ) {
+                        val shownAttachments = pendingAttachments.ifEmpty { chipRowSnapshot.attachments }
+                        if (shownAttachments.isNotEmpty()) {
+                            PendingAttachmentChips(
+                                shownAttachments,
+                                enabled = !waiting,
+                                onRemove = onRemoveAttachment,
+                                uploadProgress = uploadProgress,
+                                onReplace = onReplaceAttachment,
+                            )
+                        }
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2214,7 +2272,14 @@ internal fun ConversationComposer(
                             )
                             ComposerPickers(state, draft, onSetRuntimeMode, onSetModel, onSetModelOption, onSetModelFavorite, modelOpen = modelOpen, onModelOpenChange = { modelOpen = it }, modifier = Modifier.weight(1f), registerModelPickerShortcut = false)
                             // Wide: the two follow-up deliveries are visible next to the button instead of behind its long press.
-                            if (layout.wide && button.offersAlternate && (fullText.isNotBlank() || hasAttachments)) FollowUpChoice(button.action, state.canSteer && !compacting, button.enabled, send)
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = layout.wide && button.offersAlternate && (fullText.isNotBlank() || hasAttachments),
+                                enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(150, easing = stageEasing)) + expandHorizontally(tween(180, easing = stageEasing)),
+                                exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(100)) + shrinkHorizontally(tween(140, easing = ComposerEmphasizedAccelerate)),
+                                label = "composer-follow-up-choice",
+                            ) {
+                                FollowUpChoice(button.action, state.canSteer && !compacting, button.enabled, send)
+                            }
                             val showAuxStopExpanded = showsAuxiliaryStopButton(state, draft != null, button.action)
                             AnimatedVisibility(
                                 visible = showAuxStopExpanded,
@@ -2242,13 +2307,13 @@ internal fun ConversationComposer(
                 modifier = Modifier.align(Alignment.TopStart).padding(start = 18.dp),
                 reducedMotion = reducedMotion,
                 showWorkTimerPill = showWorkTimerPill,
-                lastWorkStartedAt = lastWorkStartedAt,
+                lastWorkStartedAt = pillSnapshot.workStartedAt,
                 showAgentsPill = showAgentsPill,
-                lastAgentsPill = lastAgentsPill,
-                lastAgentsRunning = lastAgentsRunning,
+                lastAgentsPill = pillSnapshot.agentsPill,
+                lastAgentsRunning = pillSnapshot.agentsRunning,
                 onOpenAgents = onOpenAgents,
                 showTodoPill = showTodoPill,
-                lastTuckedTodo = lastTuckedTodo,
+                lastTuckedTodo = pillSnapshot.tuckedTodo,
                 onUntuckTodo = onUntuckTodo,
             )
             val dialogContextUsage = if (draft == null) state.contextWindow else null
@@ -2354,10 +2419,15 @@ private fun FollowUpChoice(selected: ComposerPrimary, canSteer: Boolean, enabled
 @Composable
 private fun FollowUpSegment(label: String, icon: ImageVector, selected: Boolean, enabled: Boolean, shape: Shape, onClick: () -> Unit) {
     val c = Tf.colors
-    Box(Modifier.minimumInteractiveComponentSize().alpha(if (enabled) 1f else .4f).focusRing().handPointer(enabled).clickable(enabled = enabled, role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center) {
-        Row(Modifier.height(32.dp).clip(shape).background(if (selected) c.text else c.s2).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            Icon(icon, null, Modifier.size(14.dp), tint = if (selected) c.bg else c.muted)
-            Text(label, style = TrefoilType.meta, color = if (selected) c.bg else c.text, maxLines = 1)
+    val reducedMotion = rememberAnimationsOff()
+    val colorSpec = remember(reducedMotion) { tween<androidx.compose.ui.graphics.Color>(if (reducedMotion) 0 else 160, easing = ComposerEmphasizedDecelerate) }
+    val bgColor by animateColorAsState(if (selected) c.text else c.s2, colorSpec, label = "followup-seg-bg")
+    val iconColor by animateColorAsState(if (selected) c.bg else c.muted, colorSpec, label = "followup-seg-icon")
+    val textColor by animateColorAsState(if (selected) c.bg else c.text, colorSpec, label = "followup-seg-text")
+    Box(Modifier.minimumInteractiveComponentSize().graphicsLayer { alpha = if (enabled) 1f else .4f }.focusRing().handPointer(enabled).clickable(enabled = enabled, role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center) {
+        Row(Modifier.height(32.dp).clip(shape).background(bgColor).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            Icon(icon, null, Modifier.size(14.dp), tint = iconColor)
+            Text(label, style = TrefoilType.meta, color = textColor, maxLines = 1)
         }
     }
 }
@@ -2370,18 +2440,31 @@ private fun AuxiliaryStopButton(
     stop: () -> Unit,
 ) {
     val c = Tf.colors
+    val reducedMotion = rememberAnimationsOff()
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (pressed && enabled && !reducedMotion) 0.92f else 1f,
+        animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMediumLow),
+        label = "aux-stop-press-scale",
+    )
     val stopLabel = tr("Stop", "停止")
     TfTooltip(stopLabel) {
         Surface(
             onClick = stop,
             enabled = enabled,
+            interactionSource = interaction,
             shape = CircleShape,
             color = c.red.copy(alpha = 0.14f),
             contentColor = c.red,
             border = BorderStroke(1.dp, c.red.copy(alpha = 0.45f)),
             modifier = Modifier
                 .size(buttonSize)
-                .alpha(if (enabled) 1f else 0.4f)
+                .graphicsLayer {
+                    scaleX = pressScale
+                    scaleY = pressScale
+                    alpha = if (enabled) 1f else 0.4f
+                }
                 .testTag("composer-auxiliary-stop")
                 .focusRing(CircleShape)
                 .handPointer(enabled)
@@ -2411,6 +2494,13 @@ private fun PrimaryComposerButton(
     val scope = rememberCoroutineScope()
     val pressScale = remember { Animatable(1f) }
     val sendLift = remember { Animatable(0f) }
+    val interaction = remember { MutableInteractionSource() }
+    val isPressed by interaction.collectIsPressedAsState()
+    val touchPressScale by animateFloatAsState(
+        targetValue = if (isPressed && !reducedMotion) 0.92f else 1f,
+        animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMediumLow),
+        label = "composer-btn-touch-scale",
+    )
     var menu by remember { mutableStateOf(false) }
     val (container, content) = when (button.action) {
         ComposerPrimary.Stop -> c.text to c.bg
@@ -2439,13 +2529,20 @@ private fun PrimaryComposerButton(
     val expandOnTap = !button.enabled && button.action != ComposerPrimary.Stop && onExpandFocus != null
     val expandDescription = tr("Expand input", "展开输入框")
     val buttonSize = compactSize ?: if (LocalConversationLayout.current.wide) 48.dp else 44.dp
+    val buttonAlpha = if (button.enabled) 1f else if (expandOnTap) .65f else .4f
     Box {
         Surface(shape = CircleShape, color = animatedContainer, contentColor = animatedContent,
             modifier = Modifier.size(buttonSize)
-                .graphicsLayer { scaleX = pressScale.value; scaleY = pressScale.value }
-                .alpha(if (button.enabled) 1f else if (expandOnTap) .65f else .4f)
+                .graphicsLayer {
+                    val combinedScale = pressScale.value * touchPressScale
+                    scaleX = combinedScale
+                    scaleY = combinedScale
+                    alpha = buttonAlpha
+                }
                 .semantics { contentDescription = if (expandOnTap) expandDescription else actionDescription; role = Role.Button }
                 .focusRing().handPointer().combinedClickable(
+                    interactionSource = interaction,
+                    indication = LocalIndication.current,
                     enabled = button.enabled || expandOnTap,
                     onLongClickLabel = longClickLabel,
                     onLongClick = if (hasLongPressMenu) ({ menu = true }) else null,
@@ -2646,10 +2743,10 @@ private fun ComposerPickers(
         RegisterShortcut(ShortcutId.ModelPicker, enabled = !modelOpen && (modelPickerLoading(state.models, state.connection) || (enabled && state.models.isNotEmpty()))) { onModelOpenChange(true) }
     }
     // The pills are Material Surfaces with onClick: each already has a 48dp touch area around its 32dp look (see ConversationTargetsTest).
+    val shown = remember(model, state.models) { catalogModel(model, state.models) }
+    val explicit = if (draft != null) draft.modelOptions else state.selectedModelOptions
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Box(Modifier.weight(1f, fill = false)) {
-            val shown = remember(model, state.models) { catalogModel(model, state.models) }
-            val explicit = if (draft != null) draft.modelOptions else state.selectedModelOptions
             val loading = modelPickerLoading(state.models, state.connection)
             val pillLabel = remember(shown, explicit, loading) { modelPillLabel(shown, explicit, loading) }
             val activeInstanceId = shown?.instanceId ?: model?.instanceId
@@ -2683,12 +2780,10 @@ private fun ComposerPickers(
                 loading = loading,
             )
         }
-        val effortShown = remember(model, state.models) { catalogModel(model, state.models) }
-        val explicitEffortOptions = if (draft != null) draft.modelOptions else state.selectedModelOptions
-        val effort = remember(effortShown, explicitEffortOptions, draft == null) {
-            reasoningChoice(effortShown, explicitEffortOptions, threadSelection = draft == null)
+        val effort = remember(shown, explicit, draft == null) {
+            reasoningChoice(shown, explicit, threadSelection = draft == null)
         }
-        val reasoning = effortShown?.reasoning
+        val reasoning = shown?.reasoning
         if (reasoning != null && effort != null) {
             val choices = reasoning.selectableChoices
             val effortSeparator = tr(": ", "：")
@@ -3559,7 +3654,20 @@ private fun ConversationBottomDock(
                         onChoose = { req, q, opt -> answerController.chooseQuickReply(req, q, opt, canSend, answersPending, answerHandler) },
                     )
                 }
-                if (!providerSubagent && onOpenThread != null && sideChats.isNotEmpty()) ReadingDock(phoneHorizontal = 12.dp, top = 4.dp) { SideChatsRow(sideChats, onOpenThread, onDelete = deleteSideChat) }
+                val sideChatSnapshot = remember(state.environment?.id, attachmentKey) { object { var chats: List<ThreadSummary> = sideChats } }
+                if (sideChats.isNotEmpty()) sideChatSnapshot.chats = sideChats
+                val sideChatsVisible = !providerSubagent && onOpenThread != null && sideChats.isNotEmpty()
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = sideChatsVisible,
+                    enter = if (reducedMotion) EnterTransition.None else expandVertically(tween(180, easing = ComposerEmphasizedDecelerate), expandFrom = Alignment.Bottom) + fadeIn(tween(140)),
+                    exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(140, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Bottom) + fadeOut(tween(100)),
+                    label = "composer-side-chats",
+                ) {
+                    val shownChats = sideChats.ifEmpty { sideChatSnapshot.chats }
+                    if (onOpenThread != null && shownChats.isNotEmpty()) {
+                        ReadingDock(phoneHorizontal = 12.dp, top = 4.dp) { SideChatsRow(shownChats, onOpenThread, onDelete = deleteSideChat) }
+                    }
+                }
                 if (providerSubagent) ReadOnlySubagentBar(thread!!, onOpenParent)
                 else if (answerRequest != null) {
                     Box(Modifier.zIndex(1f)) {
@@ -3817,3 +3925,16 @@ private fun entryDeliveryStatus(
     statuses: Map<String, UserMessageDeliveryStatus>,
 ): UserMessageDeliveryStatus? =
     if (entry is ConversationEntry.Message && entry.message.role == "user") statuses[entry.message.id] else null
+
+private class ComposerBorderPillSnapshot(
+    var workStartedAt: Long?,
+    var agentsPill: SubagentPill?,
+    var agentsRunning: Boolean,
+    var tuckedTodo: TodoListItem?,
+)
+
+private class ComposerChipRowSnapshot(
+    var citations: List<AssistantCitation>,
+    var references: List<ThreadReference>,
+    var attachments: List<PendingComposerAttachment>,
+)

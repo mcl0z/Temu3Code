@@ -1,5 +1,20 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -17,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
@@ -32,7 +48,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.RemoteFileReference
 import com.tajchert.trefoil.core.model.ToolActivity
-import com.tajchert.trefoil.ui.adaptive.TfIconButton
+import com.tajchert.trefoil.ui.adaptive.TfTooltip
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.platform.platformScreenWidthDp
@@ -58,6 +74,19 @@ private data class ParsedSearchLine(
     val location: String?,
     val snippet: String?,
 )
+
+private fun parseCodeSearchLine(line: String): ParsedSearchLine {
+    val match = codeSearchLineRegex.matchEntire(line)
+    return if (match != null) {
+        ParsedSearchLine(
+            raw = line,
+            location = "${match.groupValues[1]}:${match.groupValues[2]}",
+            snippet = match.groupValues[3].trim(),
+        )
+    } else {
+        ParsedSearchLine(raw = line, location = null, snippet = null)
+    }
+}
 
 internal data class ToolKvField(
     val key: String,
@@ -256,13 +285,27 @@ internal fun ToolActivityDetailCard(
         activeThreadId != null &&
         LocalConversationExtras.current.observeCommandOutput != null
 
-    val iconKind = remember(activity) { workEntryIcon(activity) }
+    val iconKind = remember(
+        activity.kind,
+        activity.title,
+        activity.input,
+        activity.images,
+        activity.isWarningNotice,
+    ) { workEntryIcon(activity) }
     val inputObj = remember(activity.input) { parseJsonObjectOrNull(activity.input) }
     val outputObj = remember(activity.output) { parseJsonObjectOrNull(activity.output) }
-    val detailImages = remember(activity.images, outputObj, excludeAlreadyShownImages) {
+    val detailImages = remember(activity.images, activity.sourceThreadId, outputObj, excludeAlreadyShownImages) {
         extractDetailImages(activity, outputObj, excludeAlreadyShownImages)
     }
-    val structured = remember(activity) {
+    val structured = remember(
+        activity.input,
+        activity.output,
+        activity.diffStr,
+        activity.oldStr,
+        activity.newStr,
+        activity.searchResults,
+        activity.failure,
+    ) {
         listOfNotNull(activity.input, activity.output, activity.diffStr, activity.oldStr, activity.newStr, activity.searchResults, activity.failure)
             .filter { it.isNotBlank() }
     }
@@ -405,6 +448,7 @@ internal fun ToolActivityDetailCard(
                     iconKind == WorkIcon.Browser || iconKind == WorkIcon.Device -> {
                         BrowserOrDeviceDetailSection(
                             activity = activity,
+                            iconKind = iconKind,
                             inputObj = inputObj,
                             outputObj = outputObj,
                             fallback = fallback,
@@ -422,6 +466,7 @@ internal fun ToolActivityDetailCard(
                     iconKind == WorkIcon.CodeSearch || iconKind == WorkIcon.WebSearch -> {
                         SearchDetailSection(
                             activity = activity,
+                            iconKind = iconKind,
                             inputObj = inputObj,
                             outputObj = outputObj,
                             fallback = fallback,
@@ -478,6 +523,12 @@ internal fun ToolActivityDetailCard(
             }
 
             if (hasRawJson && !watchMode) {
+                val animationsOff = rememberAnimationsOff()
+                val rawChevronRotation = animateFloatAsState(
+                    targetValue = if (showRawJson) 90f else 0f,
+                    animationSpec = tween(durationMillis = if (animationsOff) 0 else 180, easing = ComposerEmphasizedDecelerate),
+                    label = "tool-raw-json-chevron",
+                )
                 Row(
                     Modifier
                         .clip(RoundedCornerShape(6.dp))
@@ -488,9 +539,9 @@ internal fun ToolActivityDetailCard(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Icon(
-                        if (showRawJson) TfIcons.ChevronDown else TfIcons.ChevronRight,
+                        TfIcons.ChevronRight,
                         contentDescription = null,
-                        modifier = Modifier.size(12.dp),
+                        modifier = Modifier.size(12.dp).graphicsLayer { rotationZ = rawChevronRotation.value },
                         tint = c.muted,
                     )
                     Text(
@@ -499,7 +550,11 @@ internal fun ToolActivityDetailCard(
                         color = c.muted,
                     )
                 }
-                if (showRawJson) {
+                AnimatedVisibility(
+                    visible = showRawJson,
+                    enter = if (animationsOff) EnterTransition.None else expandVertically(tween(200, easing = ComposerEmphasizedDecelerate)) + fadeIn(tween(150)),
+                    exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(170, easing = ComposerEmphasizedAccelerate)) + fadeOut(tween(110)),
+                ) {
                     val rawCombined = remember(activity.input, activity.output) {
                         listOfNotNull(
                             activity.input?.takeIf { it.isNotBlank() }?.let { prettyPrintJsonIfPossible(it) },
@@ -594,14 +649,40 @@ private fun CompactCopyButton(
 ) {
     if (!visible) return
     val c = Tf.colors
-    TfIconButton(
-        icon = if (copied) TfIcons.Check else Icons.Default.ContentCopy,
-        label = if (copied) tr("Copied", "已复制") else tr("Copy details", "复制详情"),
-        onClick = onCopy,
-        modifier = Modifier.size(28.dp),
-        iconSize = 14.dp,
-        tint = if (copied) c.green else c.muted,
+    val animationsOff = rememberAnimationsOff()
+    val label = if (copied) tr("Copied", "已复制") else tr("Copy details", "复制详情")
+    val tint by animateColorAsState(
+        targetValue = if (copied) c.green else c.muted,
+        animationSpec = tween(durationMillis = if (animationsOff) 0 else 160, easing = ComposerEmphasizedDecelerate),
+        label = "tool-copy-tint",
     )
+    TfTooltip(label) {
+        IconButton(
+            onClick = onCopy,
+            modifier = Modifier.size(28.dp).handPointer(),
+        ) {
+            AnimatedContent(
+                targetState = copied,
+                transitionSpec = {
+                    if (animationsOff) {
+                        EnterTransition.None togetherWith ExitTransition.None using null
+                    } else {
+                        (fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) +
+                            scaleIn(tween(150, easing = ComposerEmphasizedDecelerate), initialScale = 0.72f)) togetherWith
+                            (fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.72f)) using null
+                    }
+                },
+                label = "tool-copy-icon",
+            ) { isCopied ->
+                Icon(
+                    imageVector = if (isCopied) TfIcons.Check else Icons.Default.ContentCopy,
+                    contentDescription = label,
+                    modifier = Modifier.size(14.dp),
+                    tint = tint,
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -615,14 +696,23 @@ private fun CommandHeaderStrip(
     onCopy: () -> Unit,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     var expanded by remember(activityId) { mutableStateOf(false) }
     var hasOverflow by remember(activityId, command) { mutableStateOf(false) }
+    val chevronRotation = animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(durationMillis = if (animationsOff) 0 else 180, easing = ComposerEmphasizedDecelerate),
+        label = "command-expand-chevron",
+    )
     Surface(
         shape = RoundedCornerShape(8.dp),
         color = c.s2,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.fillMaxWidth()) {
+        Column(
+            if (animationsOff) Modifier.fillMaxWidth()
+            else Modifier.fillMaxWidth().animateContentSize(tween(180, easing = ComposerEmphasizedDecelerate)),
+        ) {
             Row(
                 Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -658,17 +748,28 @@ private fun CommandHeaderStrip(
                 CompactCopyButton(copyText.isNotBlank(), copied, onCopy)
             }
             if (hasOverflow || expanded) {
-                Text(
-                    text = if (expanded) tr("Collapse command", "收起命令") else tr("Show full command", "展开完整命令"),
-                    style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
-                    color = c.accent,
+                Row(
                     modifier = Modifier
                         .padding(start = 10.dp, end = 10.dp, bottom = 6.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .handPointer()
                         .clickable(role = Role.Button) { expanded = !expanded }
                         .padding(vertical = 2.dp),
-                )
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = if (expanded) tr("Collapse command", "收起命令") else tr("Show full command", "展开完整命令"),
+                        style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                        color = c.accent,
+                    )
+                    Icon(
+                        imageVector = TfIcons.ChevronDown,
+                        contentDescription = null,
+                        modifier = Modifier.size(12.dp).graphicsLayer { rotationZ = chevronRotation.value },
+                        tint = c.accent,
+                    )
+                }
             }
         }
     }
@@ -818,6 +919,7 @@ private fun ColoredDiffBox(
     ultraNarrow: Boolean,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val allLines = remember(diff) { diff.lines() }
     var expanded by remember(stateKey) { mutableStateOf(false) }
     val truncated = !expanded && allLines.size > maxCollapsedLines
@@ -852,6 +954,7 @@ private fun ColoredDiffBox(
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
             .background(c.s2)
+            .then(if (animationsOff) Modifier else Modifier.animateContentSize(tween(180, easing = ComposerEmphasizedDecelerate)))
             .padding(vertical = 4.dp),
     ) {
         SelectionContainer {
@@ -881,6 +984,7 @@ private fun ColoredDiffBox(
 @Composable
 private fun BrowserOrDeviceDetailSection(
     activity: ToolActivity,
+    iconKind: WorkIcon,
     inputObj: JsonObject?,
     outputObj: JsonObject?,
     fallback: String?,
@@ -929,7 +1033,7 @@ private fun BrowserOrDeviceDetailSection(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Icon(
-                    imageVector = if (workEntryIcon(activity) == WorkIcon.Device) TfIcons.Smartphone else TfIcons.Browser,
+                    imageVector = if (iconKind == WorkIcon.Device) TfIcons.Smartphone else TfIcons.Browser,
                     contentDescription = null,
                     modifier = Modifier.size(16.dp),
                     tint = c.accent,
@@ -1014,6 +1118,7 @@ private fun BrowserOrDeviceDetailSection(
 @Composable
 private fun SearchDetailSection(
     activity: ToolActivity,
+    iconKind: WorkIcon,
     inputObj: JsonObject?,
     outputObj: JsonObject?,
     fallback: String?,
@@ -1025,6 +1130,7 @@ private fun SearchDetailSection(
     ultraNarrow: Boolean,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val query = remember(inputObj, activity.input) {
         inputObj?.firstString("query", "pattern", "q", "search", "glob")
             ?: activity.input?.takeIf { !it.trim().startsWith("{") }?.trim()
@@ -1042,7 +1148,7 @@ private fun SearchDetailSection(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Icon(
-                        if (workEntryIcon(activity) == WorkIcon.WebSearch) TfIcons.Globe else TfIcons.Search,
+                        if (iconKind == WorkIcon.WebSearch) TfIcons.Globe else TfIcons.Search,
                         null,
                         Modifier.size(13.dp),
                         tint = c.accent,
@@ -1067,27 +1173,27 @@ private fun SearchDetailSection(
         ?: fallback
     if (resultsText != null) {
         val lines = remember(resultsText) { resultsText.lines().filter { it.isNotBlank() } }
-        val parsedLines = remember(lines) {
-            lines.map { line ->
-                val match = codeSearchLineRegex.matchEntire(line)
-                if (match != null) {
-                    ParsedSearchLine(
-                        raw = line,
-                        location = "${match.groupValues[1]}:${match.groupValues[2]}",
-                        snippet = match.groupValues[3].trim(),
-                    )
-                } else {
-                    ParsedSearchLine(raw = line, location = null, snippet = null)
-                }
-            }
+        val limit = if (watchMode) 6 else 12
+        val headParsed = remember(lines, limit) {
+            lines.take(limit).map(::parseCodeSearchLine)
         }
-        val looksLikeCodeSearch = remember(parsedLines) { parsedLines.take(5).any { it.location != null } }
+        val looksLikeCodeSearch = remember(headParsed) { headParsed.take(5).any { it.location != null } }
         if (looksLikeCodeSearch) {
             var expanded by remember(activity.id) { mutableStateOf(false) }
-            val limit = if (watchMode) 6 else 12
-            val shown = if (!expanded && parsedLines.size > limit) parsedLines.take(limit) else parsedLines
+            val shown = remember(lines, headParsed, expanded, limit) {
+                if (!expanded || lines.size <= limit) {
+                    headParsed
+                } else {
+                    headParsed + lines.drop(limit).map(::parseCodeSearchLine)
+                }
+            }
             Column(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(c.s2).padding(8.dp),
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(c.s2)
+                    .then(if (animationsOff) Modifier else Modifier.animateContentSize(tween(180, easing = ComposerEmphasizedDecelerate)))
+                    .padding(8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 SelectionContainer {
@@ -1137,8 +1243,8 @@ private fun SearchDetailSection(
                         }
                     }
                 }
-                if (parsedLines.size > limit) {
-                    ExpandLinesToggle(expanded = expanded, totalLines = parsedLines.size, onToggle = { expanded = !expanded })
+                if (lines.size > limit) {
+                    ExpandLinesToggle(expanded = expanded, totalLines = lines.size, onToggle = { expanded = !expanded })
                 }
             }
         } else {
@@ -1351,6 +1457,7 @@ private fun CollapsibleMonoBox(
     ultraNarrow: Boolean = false,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val lines = remember(text) { text.lines() }
     var expanded by remember(stateKey) { mutableStateOf(false) }
     val truncated = !expanded && lines.size > maxCollapsedLines
@@ -1366,6 +1473,7 @@ private fun CollapsibleMonoBox(
         Modifier
             .fillMaxWidth()
             .then(if (containerColor != Color.Transparent) Modifier.clip(RoundedCornerShape(8.dp)).background(containerColor) else Modifier)
+            .then(if (animationsOff) Modifier else Modifier.animateContentSize(tween(180, easing = ComposerEmphasizedDecelerate)))
             .padding(padding),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -1392,14 +1500,31 @@ private fun ExpandLinesToggle(
     modifier: Modifier = Modifier,
 ) {
     val c = Tf.colors
-    Text(
-        text = if (expanded) tr("Show less", "收起部分内容") else tr("Show all $totalLines lines", "展开全部 $totalLines 行"),
-        style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
-        color = c.accent,
+    val animationsOff = rememberAnimationsOff()
+    val chevronRotation = animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(durationMillis = if (animationsOff) 0 else 180, easing = ComposerEmphasizedDecelerate),
+        label = "expand-lines-chevron",
+    )
+    Row(
         modifier = modifier
             .clip(RoundedCornerShape(6.dp))
             .handPointer()
             .clickable(role = Role.Button, onClick = onToggle)
             .padding(vertical = 2.dp),
-    )
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            text = if (expanded) tr("Show less", "收起部分内容") else tr("Show all $totalLines lines", "展开全部 $totalLines 行"),
+            style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+            color = c.accent,
+        )
+        Icon(
+            imageVector = TfIcons.ChevronDown,
+            contentDescription = null,
+            modifier = Modifier.size(12.dp).graphicsLayer { rotationZ = chevronRotation.value },
+            tint = c.accent,
+        )
+    }
 }

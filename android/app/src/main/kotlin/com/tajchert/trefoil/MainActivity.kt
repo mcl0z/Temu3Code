@@ -1086,6 +1086,9 @@ private fun ActiveThreadReadTracker(
     }
     LaunchedEffect(threadVisibleOnScreen, anchor) {
         if (threadVisibleOnScreen && anchor != null) {
+            // Defer watermark write past PUSH_DURATION_MS (260ms) so the entering transition does not
+            // invalidate LocalThreadReadUi and force a second recomposition of the exiting ThreadList.
+            kotlinx.coroutines.delay(300L)
             onMarkRead(anchor.first, anchor.second, anchor.third)
         }
     }

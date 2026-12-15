@@ -1,6 +1,12 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.ui.graphics.graphicsLayer
 import com.tajchert.trefoil.core.model.ThreadTarget
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -228,14 +234,35 @@ private fun SideChatChip(chat: ThreadSummary, onDelete: (() -> Unit)?, onClick: 
     val shape = RoundedCornerShape(16.dp)
     var menu by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf(false) }
+    val animationsOff = rememberAnimationsOff()
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val pressScale = animateFloatAsState(
+        targetValue = if (pressed && !animationsOff) 0.96f else 1f,
+        animationSpec = tween(durationMillis = if (animationsOff) 0 else 110, easing = ComposerEmphasizedDecelerate),
+        label = "side-chat-press-scale",
+    )
     val actionsLabel = tr("Side chat actions for $title", "$title 的旁支对话操作")
     val deleteLabel = tr("Delete side chat", "删除旁支对话")
     Box {
     Row(
-        Modifier.heightIn(min = 40.dp).clip(shape).background(c.s2).border(BorderStroke(1.dp, c.line), shape)
+        Modifier
+            .graphicsLayer {
+                val s = pressScale.value
+                scaleX = s
+                scaleY = s
+            }
+            .heightIn(min = 40.dp).clip(shape).background(c.s2).border(BorderStroke(1.dp, c.line), shape)
             .focusRing(shape).handPointer()
-            .combinedClickable(role = Role.Button, onClickLabel = tr("Open side chat", "打开旁支对话"), onClick = onClick,
-                onLongClick = onDelete?.let { { menu = true } }, onLongClickLabel = onDelete?.let { actionsLabel })
+            .combinedClickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                role = Role.Button,
+                onClickLabel = tr("Open side chat", "打开旁支对话"),
+                onClick = onClick,
+                onLongClick = onDelete?.let { { menu = true } },
+                onLongClickLabel = onDelete?.let { actionsLabel },
+            )
             .padding(horizontal = 12.dp, vertical = 6.dp)
             .semantics(mergeDescendants = true) {
                 contentDescription = description
@@ -270,11 +297,14 @@ private fun SideChatChip(chat: ThreadSummary, onDelete: (() -> Unit)?, onClick: 
 @Composable
 internal fun ThreadReferenceChips(references: List<ThreadReference>, onRemove: (ThreadReference) -> Unit, modifier: Modifier = Modifier) {
     val links = LocalThreadReferenceLinks.current
+    val uniqueReferences = remember(references) { references.distinctBy { it.contextId } }
     Row(modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        references.distinctBy { it.contextId }.forEach { reference ->
-            // The title the thread has now, when it is one of this thread's side chats; otherwise the label that was inserted.
-            val label = links.resolve(reference)?.title?.let(::sanitizeContextLabel) ?: reference.label
-            ThreadReferenceChip(label, links.opener(reference), { onRemove(reference) })
+        uniqueReferences.forEach { reference ->
+            key(reference.contextId) {
+                // The title the thread has now, when it is one of this thread's side chats; otherwise the label that was inserted.
+                val label = links.resolve(reference)?.title?.let(::sanitizeContextLabel) ?: reference.label
+                ThreadReferenceChip(label, links.opener(reference), { onRemove(reference) })
+            }
         }
     }
 }

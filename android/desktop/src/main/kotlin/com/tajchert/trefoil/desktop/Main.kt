@@ -319,6 +319,7 @@ private fun DesktopAppContent(
     }
     LaunchedEffect(threadVisibleOnScreen, activeThreadReadAnchor) {
         if (threadVisibleOnScreen && activeThreadReadAnchor != null) {
+            kotlinx.coroutines.delay(160L)
             model.markThreadRead(activeThreadReadAnchor.first, activeThreadReadAnchor.second, activeThreadReadAnchor.third)
         }
     }

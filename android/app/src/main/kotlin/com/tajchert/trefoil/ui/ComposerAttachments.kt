@@ -1,7 +1,19 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -21,12 +33,15 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -163,10 +178,11 @@ internal fun AttachmentUploadProgressBar(
     modifier: Modifier = Modifier,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val shape = RoundedCornerShape(12.dp)
-    val animatedFraction by animateFloatAsState(
+    val animatedFraction = animateFloatAsState(
         targetValue = progress.fraction.coerceIn(0.03f, 1f),
-        animationSpec = tween(durationMillis = 160),
+        animationSpec = tween(durationMillis = if (animationsOff) 0 else 160),
         label = "attachment-upload-fraction",
     )
     val label = when {
@@ -199,7 +215,7 @@ internal fun AttachmentUploadProgressBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            WorkingSpinner(size = 13.dp)
+            WorkingSpinner(size = 13.dp, animated = !animationsOff)
             Text(
                 text = label,
                 modifier = Modifier.weight(1f),
@@ -227,14 +243,19 @@ internal fun AttachmentUploadProgressBar(
         ) {
             Box(
                 Modifier
-                    .fillMaxHeight()
-                    .fillMaxWidth(animatedFraction)
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        transformOrigin = TransformOrigin(0f, 0.5f)
+                        scaleX = animatedFraction.value
+                    }
                     .clip(RoundedCornerShape(999.dp))
                     .background(c.blue),
             )
         }
     }
 }
+
+private enum class AttachmentChipTrailingState { Active, Completed, Idle }
 
 @Composable
 internal fun PendingAttachmentChips(
@@ -245,6 +266,7 @@ internal fun PendingAttachmentChips(
     onReplace: ((localId: String, newPath: String) -> Unit)? = null,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val shape = RoundedCornerShape(12.dp)
     var annotating by remember { mutableStateOf<PendingComposerAttachment?>(null) }
     annotating?.let { target ->
@@ -272,22 +294,31 @@ internal fun PendingAttachmentChips(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         attachments.forEach { item ->
+            key(item.localId) {
             val isActive = uploadProgress?.activeLocalId == item.localId
             val isCompleted = uploadProgress != null && item.localId in uploadProgress.completedIds
             val isQueued = uploadProgress != null && !isActive && !isCompleted
             val isImage = item.spec.kind == OutgoingAttachmentKind.Image
             val canAnnotate = isImage && enabled && onReplace != null && !isActive && !isCompleted
             val thumb = rememberPlatformLocalImageThumbnail(item.uriString, isImage)
-            val activeFraction by animateFloatAsState(
-                targetValue = if (isActive) uploadProgress!!.fraction.coerceIn(0.03f, 1f) else 0f,
-                animationSpec = tween(durationMillis = 160),
+            val activeFractionState = animateFloatAsState(
+                targetValue = when {
+                    isActive -> uploadProgress!!.fraction.coerceIn(0.03f, 1f)
+                    isCompleted -> 1f
+                    else -> 0f
+                },
+                animationSpec = tween(durationMillis = if (animationsOff) 0 else 160),
                 label = "chip-upload-fraction",
             )
-            val borderColor = when {
-                isActive -> c.blue.copy(alpha = 0.55f)
-                isCompleted -> c.green.copy(alpha = 0.45f)
-                else -> c.line
-            }
+            val borderColor by animateColorAsState(
+                targetValue = when {
+                    isActive -> c.blue.copy(alpha = 0.55f)
+                    isCompleted -> c.green.copy(alpha = 0.45f)
+                    else -> c.line
+                },
+                animationSpec = tween(durationMillis = if (animationsOff) 0 else 160, easing = ComposerEmphasizedDecelerate),
+                label = "chip-border-color",
+            )
             val subtitle = when {
                 isActive && uploadProgress!!.isFinalizing -> tr("Processing…", "处理中…")
                 isActive -> tr("Uploading ${uploadProgress!!.percent}%", "上传中 ${uploadProgress.percent}%")
@@ -295,11 +326,15 @@ internal fun PendingAttachmentChips(
                 isQueued -> tr("Queued", "等待上传")
                 else -> formatAttachmentSize(item.spec.sizeBytes)
             }
-            val subtitleColor = when {
-                isActive -> c.blue
-                isCompleted -> c.green
-                else -> c.muted
-            }
+            val subtitleColor by animateColorAsState(
+                targetValue = when {
+                    isActive -> c.blue
+                    isCompleted -> c.green
+                    else -> c.muted
+                },
+                animationSpec = tween(durationMillis = if (animationsOff) 0 else 160, easing = ComposerEmphasizedDecelerate),
+                label = "chip-subtitle-color",
+            )
             val annotateLabel = tr("Annotate image", "标注图片")
             Column(
                 Modifier
@@ -388,23 +423,48 @@ internal fun PendingAttachmentChips(
                             maxLines = 1,
                         )
                     }
-                    when {
-                        isActive -> Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) { WorkingSpinner(size = 13.dp) }
-                        isCompleted -> Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
-                            Icon(TfIcons.Check, tr("Uploaded", "已上传"), Modifier.size(14.dp), tint = c.green)
+                    val trailingState = when {
+                        isActive -> AttachmentChipTrailingState.Active
+                        isCompleted -> AttachmentChipTrailingState.Completed
+                        else -> AttachmentChipTrailingState.Idle
+                    }
+                    AnimatedContent(
+                        targetState = trailingState,
+                        transitionSpec = {
+                            if (animationsOff) {
+                                EnterTransition.None togetherWith ExitTransition.None using null
+                            } else {
+                                (fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) +
+                                    scaleIn(tween(150, easing = ComposerEmphasizedDecelerate), initialScale = 0.78f)) togetherWith
+                                    (fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.78f)) using null
+                            }
+                        },
+                        label = "attachment-chip-trailing",
+                    ) { state ->
+                        when (state) {
+                            AttachmentChipTrailingState.Active -> Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
+                                WorkingSpinner(size = 13.dp, animated = !animationsOff)
+                            }
+                            AttachmentChipTrailingState.Completed -> Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
+                                Icon(TfIcons.Check, tr("Uploaded", "已上传"), Modifier.size(14.dp), tint = c.green)
+                            }
+                            AttachmentChipTrailingState.Idle -> TfIconButton(
+                                TfIcons.Close,
+                                tr("Remove ${item.spec.name}", "移除 ${item.spec.name}"),
+                                { onRemove(item.localId) },
+                                Modifier.size(30.dp),
+                                enabled = enabled,
+                                iconSize = 14.dp,
+                                tint = c.muted,
+                            )
                         }
-                        else -> TfIconButton(
-                            TfIcons.Close,
-                            tr("Remove ${item.spec.name}", "移除 ${item.spec.name}"),
-                            { onRemove(item.localId) },
-                            Modifier.size(30.dp),
-                            enabled = enabled,
-                            iconSize = 14.dp,
-                            tint = c.muted,
-                        )
                     }
                 }
-                if (isActive) {
+                AnimatedVisibility(
+                    visible = isActive,
+                    enter = if (animationsOff) EnterTransition.None else expandVertically(tween(160, easing = ComposerEmphasizedDecelerate)) + fadeIn(tween(140)),
+                    exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(140, easing = ComposerEmphasizedAccelerate)) + fadeOut(tween(100)),
+                ) {
                     Box(
                         Modifier
                             .fillMaxWidth()
@@ -413,12 +473,16 @@ internal fun PendingAttachmentChips(
                     ) {
                         Box(
                             Modifier
-                                .fillMaxHeight()
-                                .fillMaxWidth(activeFraction)
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    transformOrigin = TransformOrigin(0f, 0.5f)
+                                    scaleX = activeFractionState.value
+                                }
                                 .background(c.blue),
                         )
                     }
                 }
+            }
             }
         }
     }

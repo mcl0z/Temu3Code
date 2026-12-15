@@ -154,4 +154,26 @@ class MarkdownContentTest {
         listOf("![](/" + "a ".repeat(12_000), "![x](" + "b".repeat(24_000), "![](".repeat(6_000)).forEach { parseMarkdown(it); inlinePlainText(it) }
         assertTrue("took ${(System.nanoTime() - started) / 1_000_000} ms", System.nanoTime() - started < 1_000_000_000)
     }
+
+    @Test fun hasInlineSyntaxFastPathAndInlineCacheWorkCorrectly() {
+        assertFalse(hasInlineSyntax("Plain English and 中文句子, numbers 123:45 without markdown."))
+        assertFalse(hasInlineSyntax("ftp://not-http-link and plain text"))
+        assertTrue(hasInlineSyntax("Inline `code` sample"))
+        assertTrue(hasInlineSyntax("Bold **word**"))
+        assertTrue(hasInlineSyntax("Link https://example.com/a"))
+        assertTrue(hasInlineSyntax("Markdown [label](https://example.com)"))
+        assertEquals("Plain English and 中文句子, numbers 123:45 without markdown.", inlinePlainText("Plain English and 中文句子, numbers 123:45 without markdown."))
+
+        val key = InlineAnnotatedCache.Key(
+            text = "Hello **cache**",
+            paletteHash = 12345,
+            codeSizeSp = 13f,
+            codeBgArgb = 0x11223344,
+            codeFontHash = 7,
+            mutedTone = false,
+        )
+        val built = androidx.compose.ui.text.AnnotatedString("Hello cache")
+        InlineAnnotatedCache.put(key, built)
+        assertSame(built, InlineAnnotatedCache.get(key))
+    }
 }

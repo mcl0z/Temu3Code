@@ -105,11 +105,11 @@ internal fun ShellPanes(
         TransientList.ListOnly -> fullState
     }
     val animationsOff = rememberAnimationsOff()
-    var lastPanelWidth by remember { mutableFloatStateOf(panes.sidePanel) }
-    var lastSidePanel by remember { mutableStateOf(sidePanel) }
+    // Non-state holder keeps the last rendered panel for exit transitions without writing Compose state during composition.
+    val panelSnapshot = remember { SidePanelSnapshotHolder(panes.sidePanel, sidePanel) }
     if (sidePanel != null) {
-        if (panes.sidePanel > 0f) lastPanelWidth = panes.sidePanel
-        lastSidePanel = sidePanel
+        if (panes.sidePanel > 0f) panelSnapshot.width = panes.sidePanel
+        panelSnapshot.content = sidePanel
     }
     Column(modifier.fillMaxSize().statusBarsPadding()) {
         banner()
@@ -135,8 +135,8 @@ internal fun ShellPanes(
                     exit = sidePanelShrinkExit(animationsOff),
                     label = "sidePanelVisibility",
                 ) {
-                    val activePanel = sidePanel ?: lastSidePanel
-                    val panelWidth = if (panes.sidePanel > 0f) panes.sidePanel else lastPanelWidth
+                    val activePanel = sidePanel ?: panelSnapshot.content
+                    val panelWidth = if (panes.sidePanel > 0f) panes.sidePanel else panelSnapshot.width
                     if (activePanel != null && panelWidth > 0f) {
                         Row(Modifier.fillMaxHeight()) {
                             VerticalDivider(color = Tf.colors.line)
@@ -162,5 +162,10 @@ internal fun rememberMovableSurface(content: @Composable (Modifier) -> Unit): @C
     val current by rememberUpdatedState(content)
     return remember { movableContentOf { modifier: Modifier -> current(modifier) } }
 }
+
+private class SidePanelSnapshotHolder(
+    var width: Float,
+    var content: (@Composable () -> Unit)?,
+)
 
 private val FullWidth = 10_000.dp

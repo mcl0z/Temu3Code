@@ -1,6 +1,16 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -15,6 +25,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -217,7 +229,18 @@ internal fun MessageFileCards(
     if (defer) return
     // Images the markdown already draws in place (only with a loader, see MdImage) are not repeated in the trailing list.
     val drawsInline = LocalFileDownloadUi.current.imageLoader != null
-    val files = remember(message, drawsInline, excludePaths, excludePathsResolved, overrideFiles) {
+    val files = remember(
+        message.id,
+        message.role,
+        message.text,
+        message.attachments,
+        message.streaming,
+        drawsInline,
+        excludePaths,
+        excludePathsResolved,
+        defer,
+        overrideFiles,
+    ) {
         if (overrideFiles != null) overrideFiles
         else if (message.streaming) emptyList()
         else if (!drawsInline || message.role != "assistant") message.remoteFiles()
@@ -290,7 +313,7 @@ internal fun ArtifactTray(files: List<RemoteFileReference>, partition: FileCardP
     val ui = LocalFileDownloadUi.current
     val c = Tf.colors
     val summary = remember(files) { summarizeArtifacts(files) }
-    val unsaved = ui.unsavedFiles(files)
+    val unsaved = remember(ui.downloads, ui.environmentId, ui.threadId, files) { ui.unsavedFiles(files) }
     val layout = remember(partition) { trayLayout(partition) }
     Surface(
         modifier.fillMaxWidth().testTag("file-tray"),
@@ -366,12 +389,23 @@ internal fun CompactFileGroupCard(files: List<RemoteFileReference>, modifier: Mo
     if (files.isEmpty()) return
     val ui = LocalFileDownloadUi.current
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val groupKey = remember(files) { files.joinToString("\u0000") { it.identity } }
     var expanded by rememberSaveable(groupKey) { mutableStateOf(false) }
     var showAll by rememberSaveable(groupKey) { mutableStateOf(false) }
 
-    val downloadingCount = files.count { ui.downloads[ui.keyFor(it)]?.status == DownloadStatus.Downloading }
-    val savedCount = files.count { ui.downloads[ui.keyFor(it)]?.status == DownloadStatus.Complete }
+    val (downloadingCount, savedCount) = remember(ui.downloads, ui.environmentId, ui.threadId, files) {
+        var downloading = 0
+        var saved = 0
+        for (file in files) {
+            when (ui.downloads[ui.keyFor(file)]?.status) {
+                DownloadStatus.Downloading -> downloading++
+                DownloadStatus.Complete -> saved++
+                else -> {}
+            }
+        }
+        downloading to saved
+    }
     val baseTitle = tr("${files.size} files", "${files.size} 个文件")
     val statusParts = buildList {
         if (downloadingCount > 0) add(tr("$downloadingCount downloading", "$downloadingCount 个下载中"))
@@ -381,6 +415,11 @@ internal fun CompactFileGroupCard(files: List<RemoteFileReference>, modifier: Mo
     // Up to three distinct type badges, overlapped, stand in for the generic file icon.
     val badgeFiles = remember(files) { files.distinctBy { it.badgeLabel() }.take(3) }
     val shape = RoundedCornerShape(14.dp)
+    val chevronRotation = animateFloatAsState(
+        targetValue = if (expanded) 90f else 0f,
+        animationSpec = tween(durationMillis = if (animationsOff) 0 else 180, easing = ComposerEmphasizedDecelerate),
+        label = "file-group-chevron",
+    )
 
     Surface(
         modifier.fillMaxWidth(),
@@ -389,7 +428,7 @@ internal fun CompactFileGroupCard(files: List<RemoteFileReference>, modifier: Mo
         contentColor = c.text,
         border = BorderStroke(1.dp, c.line),
     ) {
-        Column(Modifier.animateContentSize()) {
+        Column {
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -427,34 +466,42 @@ internal fun CompactFileGroupCard(files: List<RemoteFileReference>, modifier: Mo
                     }
                 }
                 Icon(
-                    if (expanded) TfIcons.ChevronDown else TfIcons.ChevronRight,
+                    TfIcons.ChevronRight,
                     null,
-                    Modifier.size(16.dp),
+                    Modifier.size(16.dp).graphicsLayer { rotationZ = chevronRotation.value },
                     tint = c.muted,
                 )
             }
-            if (expanded) {
-                HorizontalDivider(color = c.line)
-                val visibleFiles = if (showAll || files.size <= COMPACT_GROUP_PREVIEW_LIMIT) files else files.take(COMPACT_GROUP_PREVIEW_LIMIT)
-                visibleFiles.forEachIndexed { index, reference ->
-                    if (index > 0) HorizontalDivider(color = c.line.copy(alpha = 0.6f))
-                    key(reference.identity) { CompactFileRow(reference) }
-                }
-                if (!showAll && files.size > COMPACT_GROUP_PREVIEW_LIMIT) {
-                    HorizontalDivider(color = c.line.copy(alpha = 0.6f))
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .testTag("file-group-show-all")
-                            .handPointer()
-                            .clickable { showAll = true }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                    ) {
-                        Text(
-                            tr("Show all ${files.size} files", "显示全部 ${files.size} 个文件"),
-                            style = TrefoilType.meta.copy(fontSize = 12.sp),
-                            color = c.accent,
-                        )
+            AnimatedVisibility(
+                visible = expanded,
+                enter = if (animationsOff) EnterTransition.None else expandVertically(tween(200, easing = ComposerEmphasizedDecelerate)) + fadeIn(tween(150)),
+                exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(170, easing = ComposerEmphasizedAccelerate)) + fadeOut(tween(110)),
+            ) {
+                Column(
+                    if (animationsOff) Modifier else Modifier.animateContentSize(tween(180, easing = ComposerEmphasizedDecelerate)),
+                ) {
+                    HorizontalDivider(color = c.line)
+                    val visibleFiles = if (showAll || files.size <= COMPACT_GROUP_PREVIEW_LIMIT) files else files.take(COMPACT_GROUP_PREVIEW_LIMIT)
+                    visibleFiles.forEachIndexed { index, reference ->
+                        if (index > 0) HorizontalDivider(color = c.line.copy(alpha = 0.6f))
+                        key(reference.identity) { CompactFileRow(reference) }
+                    }
+                    if (!showAll && files.size > COMPACT_GROUP_PREVIEW_LIMIT) {
+                        HorizontalDivider(color = c.line.copy(alpha = 0.6f))
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .testTag("file-group-show-all")
+                                .handPointer()
+                                .clickable { showAll = true }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            Text(
+                                tr("Show all ${files.size} files", "显示全部 ${files.size} 个文件"),
+                                style = TrefoilType.meta.copy(fontSize = 12.sp),
+                                color = c.accent,
+                            )
+                        }
                     }
                 }
             }
@@ -528,8 +575,15 @@ private fun compactFileSubtitle(reference: RemoteFileReference, state: FileDownl
 private fun TransferBar(state: FileDownloadState, modifier: Modifier = Modifier) {
     val total = state.totalBytes
     if (total != null && total > 0) {
+        val animationsOff = rememberAnimationsOff()
+        val targetProgress = (state.bytesDownloaded.toDouble() / total).coerceIn(0.0, 1.0).toFloat()
+        val animatedProgress = animateFloatAsState(
+            targetValue = targetProgress,
+            animationSpec = tween(durationMillis = if (animationsOff) 0 else 160),
+            label = "transfer-bar-progress",
+        )
         LinearProgressIndicator(
-            progress = { (state.bytesDownloaded.toDouble() / total).coerceIn(0.0, 1.0).toFloat() },
+            progress = { animatedProgress.value },
             modifier = modifier.fillMaxWidth().height(3.dp),
             color = Tf.colors.blue,
             trackColor = Tf.colors.s3,
@@ -598,18 +652,30 @@ internal fun CompactFileRow(reference: RemoteFileReference, modifier: Modifier =
 @Composable
 internal fun FileTile(reference: RemoteFileReference, modifier: Modifier = Modifier) {
     val ui = LocalFileDownloadUi.current
+    val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val state = ui.downloads[ui.keyFor(reference)]
     val completed = state?.completed?.takeIf { state.status == DownloadStatus.Complete }
     val downloading = state?.status == DownloadStatus.Downloading
     val failedOrCancelled = state?.status in setOf(DownloadStatus.Failed, DownloadStatus.Cancelled)
     val rate = rememberTransferRate(reference.identity, state?.bytesDownloaded ?: 0L, downloading)
     val subtitle = compactFileSubtitle(reference, state, rate)
+    val tileBorder by animateColorAsState(
+        targetValue = when {
+            completed != null -> c.accent.copy(alpha = 0.35f)
+            failedOrCancelled -> c.red.copy(alpha = 0.35f)
+            downloading -> c.blue.copy(alpha = 0.45f)
+            else -> c.line
+        },
+        animationSpec = tween(durationMillis = if (animationsOff) 0 else 180, easing = ComposerEmphasizedDecelerate),
+        label = "file-tile-border",
+    )
     Surface(
         modifier.testTag("file-tile"),
         shape = RoundedCornerShape(12.dp),
-        color = Tf.colors.s2,
-        contentColor = Tf.colors.text,
-        border = BorderStroke(1.dp, Tf.colors.line),
+        color = c.s2,
+        contentColor = c.text,
+        border = BorderStroke(1.dp, tileBorder),
     ) {
         Column(Modifier.padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -643,9 +709,10 @@ internal fun FileTile(reference: RemoteFileReference, modifier: Modifier = Modif
 @Composable
 private fun ArtifactTile(reference: RemoteFileReference, state: FileDownloadState?) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val (kindFg, kindBg) = reference.artifactKind().badgeColors()
     val ready = state?.status == DownloadStatus.Complete && state.completed != null
-    val (bg, fg, label) = when (state?.status) {
+    val (targetBg, targetFg, label) = when (state?.status) {
         DownloadStatus.Downloading -> {
             val total = state.totalBytes
             val percent = if (total != null && total > 0) "${(state.bytesDownloaded * 100 / total).coerceIn(0, 100)}%" else "…"
@@ -654,6 +721,9 @@ private fun ArtifactTile(reference: RemoteFileReference, state: FileDownloadStat
         DownloadStatus.Failed, DownloadStatus.Cancelled -> Triple(c.red.copy(alpha = .14f), c.red, "!")
         else -> if (ready && reference.isApkFile()) Triple(c.accent, c.onAccent, reference.badgeLabel()) else Triple(kindBg, kindFg, reference.badgeLabel())
     }
+    val colorSpec = tween<Color>(durationMillis = if (animationsOff) 0 else 180, easing = ComposerEmphasizedDecelerate)
+    val bg by animateColorAsState(targetBg, colorSpec, label = "artifact-tile-bg")
+    val fg by animateColorAsState(targetFg, colorSpec, label = "artifact-tile-fg")
     Box(Modifier.size(44.dp).background(bg, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
         Text(
             label,
@@ -685,6 +755,7 @@ private fun HeroTag(text: String, color: androidx.compose.ui.graphics.Color, bac
 internal fun DownloadFileCard(reference: RemoteFileReference, modifier: Modifier = Modifier) {
     val ui = LocalFileDownloadUi.current
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val key = ui.keyFor(reference)
     val state = ui.downloads[key]
     val completed = state?.completed?.takeIf { state.status == DownloadStatus.Complete }
@@ -692,16 +763,26 @@ internal fun DownloadFileCard(reference: RemoteFileReference, modifier: Modifier
     val failed = state?.status in setOf(DownloadStatus.Failed, DownloadStatus.Cancelled)
     val apk = reference.isApkFile()
     val rate = rememberTransferRate(reference.identity, state?.bytesDownloaded ?: 0L, downloading)
-    val container = when {
-        completed != null -> c.accentSoft.copy(alpha = if (c.isDark) .55f else .7f)
-        failed -> c.red.copy(alpha = .07f)
-        else -> c.s1
-    }
-    val border = when {
-        completed != null -> c.accent.copy(alpha = .35f)
-        failed -> c.red.copy(alpha = .35f)
-        else -> c.line
-    }
+    val colorSpec = tween<Color>(durationMillis = if (animationsOff) 0 else 200, easing = ComposerEmphasizedDecelerate)
+    val container by animateColorAsState(
+        targetValue = when {
+            completed != null -> c.accentSoft.copy(alpha = if (c.isDark) .55f else .7f)
+            failed -> c.red.copy(alpha = .07f)
+            else -> c.s1
+        },
+        animationSpec = colorSpec,
+        label = "file-card-container",
+    )
+    val border by animateColorAsState(
+        targetValue = when {
+            completed != null -> c.accent.copy(alpha = .35f)
+            failed -> c.red.copy(alpha = .35f)
+            downloading -> c.blue.copy(alpha = .45f)
+            else -> c.line
+        },
+        animationSpec = colorSpec,
+        label = "file-card-border",
+    )
     Surface(
         modifier.fillMaxWidth().testTag("file-hero-card"),
         shape = RoundedCornerShape(16.dp),

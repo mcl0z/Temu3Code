@@ -59,6 +59,7 @@ import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.tr
 
 /** Everything the rail and the drawer show; both render the same destinations and machine actions. */
+@Stable
 internal class ShellNavModel(
     val state: ClientState, val saved: List<SavedEnvironment>, val probes: Map<String, MachineProbe>, val actions: ShellActions,
     val destination: ShellDestination, val portBrowserOpen: Boolean, val needsYou: Int,
@@ -68,10 +69,69 @@ internal class ShellNavModel(
 ) {
     val entries = navEntries(state, actions)
     val forwards = forwardCount(state)
+    // Snapshot only the ClientState fields rendered by the navigation rail/drawer so streaming message/activity
+    // updates do not force ShellNavigationRail to recompose on every token.
+    private val navEnvironment = state.environment
+    private val navConnection = state.connection
+    private val navActiveRoute = state.activeRoute
+    private val navBusy = state.busy
+    private val navError = state.error
+    private val navProviders = state.providers
+    private val navShellLive = state.shellLive
+    private val navShellLoaded = state.shellLoaded
     fun selected(d: ShellDestination) = when (d) {
         ShellDestination.Threads -> destination == d && !portBrowserOpen
         ShellDestination.Servers -> destination == d || (portBrowserOpen && destination != ShellDestination.Inbox && destination != ShellDestination.Usage && destination != ShellDestination.Machines && destination != ShellDestination.Issues)
         else -> destination == d
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is ShellNavModel) return false
+        return entries == other.entries &&
+            forwards == other.forwards &&
+            navEnvironment == other.navEnvironment &&
+            navConnection == other.navConnection &&
+            navActiveRoute == other.navActiveRoute &&
+            navBusy == other.navBusy &&
+            navError == other.navError &&
+            navProviders == other.navProviders &&
+            navShellLive == other.navShellLive &&
+            navShellLoaded == other.navShellLoaded &&
+            saved == other.saved &&
+            probes == other.probes &&
+            actions == other.actions &&
+            destination == other.destination &&
+            portBrowserOpen == other.portBrowserOpen &&
+            needsYou == other.needsYou &&
+            onThreads == other.onThreads &&
+            onNewThread == other.onNewThread &&
+            onSelectMachine == other.onSelectMachine &&
+            onShortcuts == other.onShortcuts
+    }
+
+    override fun hashCode(): Int {
+        var result = entries.hashCode()
+        result = 31 * result + forwards
+        result = 31 * result + (navEnvironment?.hashCode() ?: 0)
+        result = 31 * result + navConnection.hashCode()
+        result = 31 * result + (navActiveRoute?.hashCode() ?: 0)
+        result = 31 * result + navBusy.hashCode()
+        result = 31 * result + (navError?.hashCode() ?: 0)
+        result = 31 * result + navProviders.hashCode()
+        result = 31 * result + navShellLive.hashCode()
+        result = 31 * result + navShellLoaded.hashCode()
+        result = 31 * result + saved.hashCode()
+        result = 31 * result + probes.hashCode()
+        result = 31 * result + actions.hashCode()
+        result = 31 * result + destination.hashCode()
+        result = 31 * result + portBrowserOpen.hashCode()
+        result = 31 * result + needsYou
+        result = 31 * result + onThreads.hashCode()
+        result = 31 * result + onNewThread.hashCode()
+        result = 31 * result + onSelectMachine.hashCode()
+        result = 31 * result + (onShortcuts?.hashCode() ?: 0)
+        return result
     }
 }
 

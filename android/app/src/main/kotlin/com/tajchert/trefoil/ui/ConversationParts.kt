@@ -3,16 +3,21 @@
  */
 package com.tajchert.trefoil.ui
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.foundation.BorderStroke
@@ -410,19 +415,47 @@ private fun AssistantMessageActionBar(
         }
     }
 
+    val animationsOff = rememberAnimationsOff()
+    val copyLabel = tr("Copy response", "复制回复")
+    val copyTooltip = if (copied) tr("Copied", "已复制") else copyLabel
+    val copyTint by animateColorAsState(
+        targetValue = if (copied) c.green else c.muted,
+        animationSpec = tween(durationMillis = if (animationsOff) 0 else 160, easing = ComposerEmphasizedDecelerate),
+        label = "assistant-copy-tint",
+    )
+
     Box(if (offsetForWide) Modifier.offset(x = (-16).dp) else Modifier) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            TfIconButton(
-                icon = if (copied) TfIcons.Check else Icons.Default.ContentCopy,
-                label = tr("Copy response", "复制回复"),
-                onClick = {
-                    clipboard.setText(AnnotatedString(message.text))
-                    copied = true
-                },
-                iconSize = 15.dp,
-                tint = if (copied) c.green else c.muted,
-                tooltip = if (copied) tr("Copied", "已复制") else tr("Copy response", "复制回复"),
-            )
+            TfTooltip(copyTooltip) {
+                IconButton(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(message.text))
+                        copied = true
+                    },
+                    modifier = Modifier.handPointer(),
+                ) {
+                    AnimatedContent(
+                        targetState = copied,
+                        transitionSpec = {
+                            if (animationsOff) {
+                                EnterTransition.None togetherWith ExitTransition.None using null
+                            } else {
+                                (fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) +
+                                    scaleIn(tween(150, easing = ComposerEmphasizedDecelerate), initialScale = 0.72f)) togetherWith
+                                    (fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.72f)) using null
+                            }
+                        },
+                        label = "assistant-copy-icon",
+                    ) { isCopied ->
+                        Icon(
+                            imageVector = if (isCopied) TfIcons.Check else Icons.Default.ContentCopy,
+                            contentDescription = copyLabel,
+                            modifier = Modifier.size(15.dp),
+                            tint = copyTint,
+                        )
+                    }
+                }
+            }
             if (message.text.isNotBlank()) {
                 Box {
                     TfIconButton(

@@ -503,4 +503,67 @@ class T3ClientTest {
      } finally { restoredClient.close() }
    } finally { client.disconnect(); scope.cancel(); runCatching { server.shutdown() } }
  }
+
+ @Test fun streamingTextDeltasBatchWithinChunkAndFlushImmediatelyOnDone() = runBlocking {
+   val server = MockWebServer(); server.dispatcher = LinkStateTolerantQueue(); server.start()
+   val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+   // Use a generous batch window so consecutive non-done chunks reliably coalesce, while `done = true` flushes immediately.
+   val client = T3Client(scope, textDeltaBatchMillis = 200L)
+   val threadStreamReady = CompletableDeferred<Pair<WebSocket, String>>()
+   val listener = object : WebSocketListener() {
+     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+     override fun onMessage(webSocket: WebSocket, text: String) {
+       val request = EffectRpc.decode(text).single()
+       if (request.string("_tag") != "Request") return
+       val id = request.string("id")
+       fun chunk(value: String) { webSocket.send("""{"_tag":"Chunk","requestId":"$id","values":[$value]}""") }
+       when (request.string("tag")) {
+         "server.getConfig" -> webSocket.send("""{"_tag":"Exit","requestId":"$id","exit":{"_tag":"Success","value":{"providers":[]}}}""")
+         "subscribeServerConfig" -> chunk("""{"version":1,"type":"snapshot","config":{"providers":[]}}""")
+         "orchestration.subscribeShell" -> chunk("""{"kind":"snapshot","snapshot":{"snapshotSequence":1,"projects":[{"id":"p","title":"Project","workspaceRoot":"/tmp/p"}],"threads":[{"id":"t","projectId":"p","title":"Thread","status":"running"}],"archivedThreads":[]}}, {"kind":"synchronized"}""")
+         "orchestration.subscribeThread" -> {
+           chunk("""{"kind":"snapshot","snapshotSequence":2,"projection":{"thread":{"id":"t"},"runs":[{"id":"run","status":"running","requestedAt":"2026-11-06T10:00:00Z"}],"messages":[{"id":"m","role":"assistant","text":"Hi","streaming":true}],"turnItems":[]}}, {"kind":"synchronized"}""")
+           threadStreamReady.complete(webSocket to id)
+         }
+       }
+     }
+   }
+   try {
+     server.enqueue(json(descriptor))
+     server.enqueue(json("""{"authenticated":true,"permissions":["orchestration:read","orchestration:operate"]}"""))
+     server.enqueue(json("""{"ticket":"ticket-secret"}"""))
+     server.enqueue(MockResponse().withWebSocketUpgrade(listener))
+     client.connect(SavedEnvironment("env-1", "Test", server.url("/").toString(), "bearer-secret"))
+     withTimeout(5_000) { client.state.first { it.canWrite } }
+     client.selectThread("t")
+     withTimeout(5_000) { client.state.first { it.canWrite && it.messages.singleOrNull()?.text == "Hi" } }
+     val (ws, tid) = withTimeout(5_000) { threadStreamReady.await() }
+
+     val seenTexts = java.util.Collections.synchronizedList(mutableListOf<String>())
+     val collector = launch(Dispatchers.Unconfined) {
+       client.state.collect { st ->
+         st.messages.singleOrNull()?.text?.let { txt ->
+           if (seenTexts.lastOrNull() != txt) seenTexts.add(txt)
+         }
+       }
+     }
+     try {
+       // Wait past the initial snapshot publish timestamp so the first multi-delta chunk publishes immediately once.
+       delay(220)
+       ws.send("""{"_tag":"Chunk","requestId":"$tid","values":[{"kind":"text-delta","sequence":3,"target":"message","id":"m","offset":2,"chunk":" ","occurredAt":"2026-11-06T10:00:01Z"},{"kind":"text-delta","sequence":4,"target":"message","id":"m","offset":3,"chunk":"there","occurredAt":"2026-11-06T10:00:01Z"},{"kind":"text-delta","sequence":5,"target":"message","id":"m","offset":8,"chunk":"!","occurredAt":"2026-11-06T10:00:01Z"}]}""")
+       withTimeout(5_000) { client.state.first { it.messages.singleOrNull()?.text == "Hi there!" } }
+       assertFalse("Deltas within one Chunk must batch into a single publish", seenTexts.contains("Hi "))
+       assertFalse("Deltas within one Chunk must batch into a single publish", seenTexts.contains("Hi there"))
+
+       // Consecutive non-done chunks inside the 200ms window stay buffered until the timer or a `done` delta flushes.
+       ws.send("""{"_tag":"Chunk","requestId":"$tid","values":[{"kind":"text-delta","sequence":6,"target":"message","id":"m","offset":9,"chunk":" A","occurredAt":"2026-11-06T10:00:02Z"}]}""")
+       ws.send("""{"_tag":"Chunk","requestId":"$tid","values":[{"kind":"text-delta","sequence":7,"target":"message","id":"m","offset":11,"chunk":" B","occurredAt":"2026-11-06T10:00:02Z"}]}""")
+       ws.send("""{"_tag":"Chunk","requestId":"$tid","values":[{"kind":"text-delta","sequence":8,"target":"message","id":"m","offset":13,"chunk":" C","done":true,"occurredAt":"2026-11-06T10:00:02Z"}]}""")
+       val finished = withTimeout(5_000) { client.state.first { it.messages.singleOrNull()?.streaming == false } }
+       assertEquals("Hi there! A B C", finished.messages.single().text)
+     } finally {
+       collector.cancel()
+     }
+   } finally { client.disconnect(); scope.cancel(); runCatching { server.shutdown() } }
+ }
 }

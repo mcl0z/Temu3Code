@@ -1,5 +1,9 @@
 package com.tajchert.trefoil.ui.adaptive
 
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
@@ -16,10 +20,12 @@ import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -31,6 +37,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.Key
@@ -57,12 +64,15 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.ui.Tf
+import com.tajchert.trefoil.ui.rememberAnimationsOff
 
 /** Width and collapsed flag of a [TfTwoPane] start pane; saved across configuration changes by [rememberTwoPaneState]. */
 @Stable
 internal class TwoPaneState(startWidth: Dp, collapsed: Boolean = false) {
     var startWidth by mutableStateOf(startWidth)
     var collapsed by mutableStateOf(collapsed)
+    /** True while the user is actively dragging the divider so width changes track the pointer without animation lag. */
+    internal var isDragging by mutableStateOf(false)
 
     companion object {
         val Saver = listSaver<TwoPaneState, Any>(save = { listOf(it.startWidth.value, it.collapsed) }, restore = { TwoPaneState((it[0] as Float).dp, it[1] as Boolean) })
@@ -102,7 +112,18 @@ internal fun TfTwoPane(
     val autoCollapsed = fitsStart < minStartWidth
     val maxStart = maxOf(minStartWidth, minOf(maxStartWidth, fitsStart))
     val hidden = state.collapsed || autoCollapsed
-    val shown = if (hidden) 0.dp else state.startWidth.coerceIn(minStartWidth, maxStart)
+    val targetShown = if (hidden) 0.dp else state.startWidth.coerceIn(minStartWidth, maxStart)
+    val animationsOff = rememberAnimationsOff()
+    val animatedShown by animateDpAsState(
+        targetValue = targetShown,
+        animationSpec = if (animationsOff || state.isDragging) snap() else tween(durationMillis = 200, easing = FastOutSlowInEasing),
+        label = "twoPaneStartWidth",
+    )
+    val shown = if (animationsOff || state.isDragging) targetShown else animatedShown
+    val isAnimatingWidth = !animationsOff && !state.isDragging && shown != targetShown
+    val lastNonZeroWidth = remember { object { var value = defaultStartWidth } }
+    if (targetShown > 0.dp) lastNonZeroWidth.value = targetShown
+    val stableContentWidth = maxOf(shown, lastNonZeroWidth.value)
     val hinge = if (shown > 0.dp) hingeGap else 0.dp
     val divider = showDivider && shown > 0.dp && hinge == 0.dp
     val focusManager = LocalFocusManager.current
@@ -110,9 +131,15 @@ internal fun TfTwoPane(
     LaunchedEffect(hidden) { if (hidden && startHasFocus) focusManager.clearFocus(force = true) }
     val startModifier = Modifier.onFocusChanged { startHasFocus = it.hasFocus }.then(
         if (hidden) Modifier.clearAndSetSemantics {}.focusProperties { onEnter = { cancelFocusChange() } }.focusGroup() else Modifier,
-    )
+    ).then(if (isAnimatingWidth) Modifier.clipToBounds() else Modifier)
     Layout(content = {
-        Box(startModifier) { start() }
+        Box(startModifier) {
+            if (isAnimatingWidth) {
+                Box(Modifier.requiredWidth(stableContentWidth).fillMaxHeight()) { start() }
+            } else {
+                start()
+            }
+        }
         Box { end() }
         if (divider) PaneDivider(state, defaultStartWidth, minStartWidth, maxStart, collapseBelow, locked, dividerLabel, onCollapsedChange, dividerTraversalIndex)
     }) { measurables, constraints ->
@@ -148,6 +175,7 @@ private fun PaneDivider(
     val hovered by interaction.collectIsHoveredAsState()
     val focused by interaction.collectIsFocusedAsState()
     val dragged by interaction.collectIsDraggedAsState()
+    DisposableEffect(state) { onDispose { state.isDragging = false } }
     val latestCollapsed by rememberUpdatedState(onCollapsedChange)
     // Unclamped width during a drag: below the collapse threshold the pane stays at its minimum until release.
     var dragWidth by remember { mutableStateOf(0.dp) }
@@ -187,8 +215,8 @@ private fun PaneDivider(
             .focusable(interactionSource = interaction)
             .pointerInput(default, min, max) { detectTapGestures(onDoubleTap = { setWidth(default) }) }
             .draggable(drag, Orientation.Horizontal, interactionSource = interaction, reverseDirection = rtl,
-                onDragStarted = { widthBeforeDrag = state.startWidth.coerceIn(min, max); dragWidth = widthBeforeDrag },
-                onDragStopped = { if (collapseBelow != null && dragWidth < collapseBelow) { state.startWidth = widthBeforeDrag; collapse() } }),
+                onDragStarted = { state.isDragging = true; widthBeforeDrag = state.startWidth.coerceIn(min, max); dragWidth = widthBeforeDrag },
+                onDragStopped = { state.isDragging = false; if (collapseBelow != null && dragWidth < collapseBelow) { state.startWidth = widthBeforeDrag; collapse() } }),
         contentAlignment = Alignment.Center,
     ) {
         // At rest a hairline and a quiet handle show the pane can be resized; hover darkens and lengthens the handle, keyboard focus
