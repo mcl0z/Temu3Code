@@ -5,11 +5,15 @@ package com.tajchert.trefoil.ui
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -17,8 +21,12 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -797,9 +805,106 @@ internal fun WorkGroup(
 }
 
 /**
+ * Apple `numericText`-style rolling digit counter:
+ * - Uses tabular figures (`tnum`) to eliminate horizontal jitter while digits roll.
+ * - Keys each digit by place value from right to left so unchanged higher digits stay completely still
+ *   (e.g. `18 -> 19` rolls only `8 -> 9`, while `9 -> 10` slides in `1` and rolls `9 -> 0`).
+ * - Rolls upward on increment and downward on decrement with a snappy spring + subtle scale & fade,
+ *   clipped cleanly inside the line bounds. Respects [rememberAnimationsOff].
+ */
+@Composable
+internal fun RollingNumberText(
+    value: Int,
+    style: androidx.compose.ui.text.TextStyle,
+    color: Color,
+    modifier: Modifier = Modifier,
+    prefix: String = "",
+) {
+    val animationsOff = rememberAnimationsOff()
+    val tabularStyle = remember(style) { style.copy(fontFeatureSettings = "tnum") }
+    val textValue = value.toString()
+    if (animationsOff) {
+        Text(
+            text = "$prefix$textValue",
+            modifier = modifier,
+            style = tabularStyle,
+            color = color,
+            maxLines = 1,
+            softWrap = false,
+        )
+        return
+    }
+    val prevValueHolder = remember { intArrayOf(value) }
+    val increasing = value >= prevValueHolder[0]
+    SideEffect { prevValueHolder[0] = value }
+    val latestIncreasing = rememberUpdatedState(increasing)
+    val fullAccessible = "$prefix$textValue"
+    Row(
+        modifier = modifier
+            .animateContentSize(
+                animationSpec = spring(dampingRatio = 0.85f, stiffness = 480f),
+            )
+            .clipToBounds()
+            .semantics(mergeDescendants = true) { contentDescription = fullAccessible },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (prefix.isNotEmpty()) {
+            Text(
+                text = prefix,
+                style = tabularStyle,
+                color = color,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        val len = textValue.length
+        for (index in 0 until len) {
+            val digitChar = textValue[index]
+            val placeFromRight = len - 1 - index
+            key(placeFromRight) {
+                AnimatedContent(
+                    targetState = digitChar,
+                    transitionSpec = {
+                        val moveSpec = spring<IntOffset>(dampingRatio = 0.78f, stiffness = 460f)
+                        val scaleSpec = spring<Float>(dampingRatio = 0.82f, stiffness = 480f)
+                        val enterFade = tween<Float>(durationMillis = 170)
+                        val exitFade = tween<Float>(durationMillis = 120)
+                        val transform = if (latestIncreasing.value) {
+                            (slideInVertically(moveSpec) { (it * 0.78f).roundToInt() } +
+                                fadeIn(enterFade) +
+                                scaleIn(scaleSpec, initialScale = 0.86f)) togetherWith
+                                (slideOutVertically(moveSpec) { -(it * 0.78f).roundToInt() } +
+                                    fadeOut(exitFade) +
+                                    scaleOut(scaleSpec, targetScale = 0.86f))
+                        } else {
+                            (slideInVertically(moveSpec) { -(it * 0.78f).roundToInt() } +
+                                fadeIn(enterFade) +
+                                scaleIn(scaleSpec, initialScale = 0.86f)) togetherWith
+                                (slideOutVertically(moveSpec) { (it * 0.78f).roundToInt() } +
+                                    fadeOut(exitFade) +
+                                    scaleOut(scaleSpec, targetScale = 0.86f))
+                        }
+                        transform using SizeTransform(clip = true)
+                    },
+                    label = "rolling-digit-$placeFromRight",
+                ) { ch ->
+                    Text(
+                        text = ch.toString(),
+                        style = tabularStyle,
+                        color = color,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
  * Compact categorized branch summary rendered beneath a collapsed live [WorkGroup]:
  * draws a rounded `╰─` tree guide aligned to the 16dp header icon's center (`x = 8dp`) and aligns the
- * stacked summary lines cleanly with the header label (`start = 24dp`).
+ * icon + rolling-counter rows cleanly with the header label (`start = 24dp`).
  */
 @Composable
 private fun WorkGroupLiveBranch(
@@ -807,7 +912,9 @@ private fun WorkGroupLiveBranch(
     onExpand: () -> Unit,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val guideColor = c.muted.copy(alpha = 0.38f)
+    val iconColor = c.muted.copy(alpha = 0.74f)
     val lineColor = c.muted.copy(alpha = 0.86f)
     val expandLabel = tr("Expand work details", "展开工作详情")
     val lineStyle = remember(TrefoilType.meta) {
@@ -823,6 +930,10 @@ private fun WorkGroupLiveBranch(
             .focusRing()
             .handPointer()
             .clickable(role = Role.Button, onClickLabel = expandLabel, onClick = onExpand)
+            .then(
+                if (animationsOff) Modifier
+                else Modifier.animateContentSize(tween(200, easing = ComposerEmphasizedDecelerate)),
+            )
             .drawWithCache {
                 val railX = 8.dp.toPx()
                 val endX = 18.dp.toPx()
@@ -846,35 +957,143 @@ private fun WorkGroupLiveBranch(
                 }
             }
             .padding(start = 24.dp, top = 1.dp, bottom = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
         lines.forEach { item ->
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
+            key(item.key) {
+                WorkGroupBranchRow(
+                    item = item,
+                    animationsOff = animationsOff,
+                    iconColor = iconColor,
+                    lineColor = lineColor,
+                    lineStyle = lineStyle,
+                    statStyle = statStyle,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkGroupBranchRow(
+    item: WorkGroupBranchLine,
+    animationsOff: Boolean,
+    iconColor: Color,
+    lineColor: Color,
+    lineStyle: androidx.compose.ui.text.TextStyle,
+    statStyle: androidx.compose.ui.text.TextStyle,
+) {
+    val c = Tf.colors
+    val entranceProgress = remember { Animatable(if (animationsOff) 1f else 0f) }
+    LaunchedEffect(animationsOff) {
+        if (animationsOff) {
+            entranceProgress.snapTo(1f)
+        } else if (entranceProgress.value < 1f) {
+            entranceProgress.animateTo(1f, tween(180, easing = ComposerEmphasizedDecelerate))
+        }
+    }
+    val density = LocalDensity.current
+    val slideOffsetPx = with(density) { 4.dp.toPx() }
+    val rowTint = if (item.failedCount > 0) c.red.copy(alpha = 0.72f) else iconColor
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+                val p = entranceProgress.value
+                alpha = p
+                translationY = (1f - p) * -slideOffsetPx
+            }
+            .semantics(mergeDescendants = true) {
+                contentDescription = buildString {
+                    append(item.text)
+                    if (item.addedLines > 0) append(" +${item.addedLines}")
+                    if (item.removedLines > 0) append(" -${item.removedLines}")
+                    if (item.failedCount > 0) append(" (${item.failedCount} failed)")
+                }
+            },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(
+            imageVector = item.icon.vector,
+            contentDescription = null,
+            modifier = Modifier.size(12.5.dp),
+            tint = rowTint,
+        )
+        Row(
+            modifier = Modifier.weight(1f, fill = false),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (item.count != null) {
+                if (item.prefix.isNotEmpty()) {
+                    Text(
+                        text = item.prefix,
+                        style = lineStyle,
+                        color = lineColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
+                RollingNumberText(
+                    value = item.count,
+                    style = lineStyle,
+                    color = lineColor,
+                )
+                if (item.suffix.isNotEmpty()) {
+                    Text(
+                        text = item.suffix,
+                        style = lineStyle,
+                        color = lineColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            } else {
                 Text(
-                    text = item.text,
-                    modifier = Modifier.weight(1f, fill = false),
+                    text = item.prefix,
                     style = lineStyle,
                     color = lineColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (item.addedLines > 0) {
-                    Text("+${item.addedLines}", style = statStyle, color = c.green, maxLines = 1)
-                }
-                if (item.removedLines > 0) {
-                    Text("−${item.removedLines}", style = statStyle, color = c.red, maxLines = 1)
-                }
-                if (item.failedCount > 0) {
-                    Text(
-                        text = tr("· ${item.failedCount} failed", "· ${item.failedCount} 失败"),
-                        style = lineStyle,
-                        color = c.red.copy(alpha = 0.82f),
-                        maxLines = 1,
-                    )
-                }
+            }
+        }
+        if (item.addedLines > 0) {
+            RollingNumberText(
+                value = item.addedLines,
+                style = statStyle,
+                color = c.green,
+                prefix = "+",
+            )
+        }
+        if (item.removedLines > 0) {
+            RollingNumberText(
+                value = item.removedLines,
+                style = statStyle,
+                color = c.red,
+                prefix = "−",
+            )
+        }
+        if (item.failedCount > 0) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "· ",
+                    style = lineStyle,
+                    color = c.red.copy(alpha = 0.82f),
+                    maxLines = 1,
+                )
+                RollingNumberText(
+                    value = item.failedCount,
+                    style = lineStyle,
+                    color = c.red.copy(alpha = 0.82f),
+                )
+                Text(
+                    text = tr(" failed", " 失败"),
+                    style = lineStyle,
+                    color = c.red.copy(alpha = 0.82f),
+                    maxLines = 1,
+                )
             }
         }
     }

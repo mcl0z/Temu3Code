@@ -243,13 +243,14 @@ class WorkLogPresentationTest {
             )
             assertEquals(
                 listOf(
-                    WorkGroupBranchLine("Read 2 files"),
-                    WorkGroupBranchLine("Thought 2 times"),
-                    WorkGroupBranchLine("Ran 2 commands", failedCount = 1),
-                    WorkGroupBranchLine("Edited 2 files", addedLines = 5, removedLines = 3),
+                    WorkGroupBranchLine("read", WorkIcon.Read, "Read ", 2, " files"),
+                    WorkGroupBranchLine("reasoning", WorkIcon.Reasoning, "Thought ", 2, " times"),
+                    WorkGroupBranchLine("command", WorkIcon.Command, "Ran ", 2, " commands", failedCount = 1),
+                    WorkGroupBranchLine("edit", WorkIcon.Edit, "Edited ", 2, " files", addedLines = 5, removedLines = 3),
                 ),
                 lines,
             )
+            assertEquals(listOf("Read 2 files", "Thought 2 times", "Ran 2 commands", "Edited 2 files"), lines.map { it.text })
         } finally {
             java.util.Locale.setDefault(prevLocale)
         }

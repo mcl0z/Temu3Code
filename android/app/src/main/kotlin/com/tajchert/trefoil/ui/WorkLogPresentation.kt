@@ -33,11 +33,17 @@ internal data class WorkGroupSummary(val label: String, val icon: WorkIcon, val 
 
 /** One categorized summary line rendered under the rounded `╰─` branch rail of a collapsed live [WorkGroup]. */
 internal data class WorkGroupBranchLine(
-    val text: String,
+    val key: String,
+    val icon: WorkIcon,
+    val prefix: String,
+    val count: Int? = null,
+    val suffix: String = "",
     val addedLines: Int = 0,
     val removedLines: Int = 0,
     val failedCount: Int = 0,
-)
+) {
+    val text: String get() = if (count != null) "$prefix$count$suffix" else prefix
+}
 
 private const val DISPLAY_FAILURE_CACHE_CAPACITY = 128
 
@@ -251,7 +257,11 @@ internal fun summarizeWorkGroupBranch(
                     if (item.displayFailure) failed++
                 }
                 WorkGroupBranchLine(
-                    text = l10n("Edited ${enCount(fileCount, "file", "files")}", "修改了 $fileCount 个文件"),
+                    key = "edit",
+                    icon = WorkIcon.Edit,
+                    prefix = l10n("Edited ", "修改了 "),
+                    count = fileCount,
+                    suffix = l10n(if (fileCount == 1) " file" else " files", " 个文件"),
                     addedLines = added,
                     removedLines = removed,
                     failedCount = failed,
@@ -260,54 +270,121 @@ internal fun summarizeWorkGroupBranch(
             BranchBucketKind.Command -> {
                 val failed = list.count { it.displayFailure }
                 WorkGroupBranchLine(
-                    text = l10n("Ran ${enCount(n, "command", "commands")}", "执行了 $n 条命令"),
+                    key = "command",
+                    icon = WorkIcon.Command,
+                    prefix = l10n("Ran ", "执行了 "),
+                    count = n,
+                    suffix = l10n(if (n == 1) " command" else " commands", " 条命令"),
                     failedCount = failed,
                 )
             }
             BranchBucketKind.Read -> WorkGroupBranchLine(
-                text = l10n("Read ${enCount(n, "file", "files")}", "读取了 $n 个文件"),
+                key = "read",
+                icon = WorkIcon.Read,
+                prefix = l10n("Read ", "读取了 "),
+                count = n,
+                suffix = l10n(if (n == 1) " file" else " files", " 个文件"),
             )
             BranchBucketKind.Reasoning -> WorkGroupBranchLine(
-                text = l10n("Thought ${enCount(n, "time", "times")}", "进行了 $n 次思考"),
+                key = "reasoning",
+                icon = WorkIcon.Reasoning,
+                prefix = l10n("Thought ", "进行了 "),
+                count = n,
+                suffix = l10n(if (n == 1) " time" else " times", " 次思考"),
             )
             BranchBucketKind.CodeSearch -> WorkGroupBranchLine(
-                text = l10n("Searched code ${enCount(n, "time", "times")}", "搜索代码 $n 次"),
+                key = "code_search",
+                icon = WorkIcon.CodeSearch,
+                prefix = l10n("Searched code ", "搜索代码 "),
+                count = n,
+                suffix = l10n(if (n == 1) " time" else " times", " 次"),
             )
             BranchBucketKind.WebSearch -> WorkGroupBranchLine(
-                text = l10n("Searched the web ${enCount(n, "time", "times")}", "网页搜索 $n 次"),
+                key = "web_search",
+                icon = WorkIcon.WebSearch,
+                prefix = l10n("Searched the web ", "网页搜索 "),
+                count = n,
+                suffix = l10n(if (n == 1) " time" else " times", " 次"),
             )
             BranchBucketKind.Subagent -> WorkGroupBranchLine(
-                text = l10n("Ran ${enCount(n, "subagent", "subagents")}", "派发了 $n 个子代理"),
+                key = "subagent",
+                icon = WorkIcon.Agent,
+                prefix = l10n("Ran ", "派发了 "),
+                count = n,
+                suffix = l10n(if (n == 1) " subagent" else " subagents", " 个子代理"),
             )
             BranchBucketKind.Browser -> WorkGroupBranchLine(
-                text = l10n("Used browser ${enCount(n, "time", "times")}", "使用了浏览器 $n 次"),
+                key = "browser",
+                icon = WorkIcon.Browser,
+                prefix = l10n("Used browser ", "使用了浏览器 "),
+                count = n,
+                suffix = l10n(if (n == 1) " time" else " times", " 次"),
             )
             BranchBucketKind.Device -> WorkGroupBranchLine(
-                text = l10n("Used device controls ${enCount(n, "time", "times")}", "使用了设备控制 $n 次"),
+                key = "device",
+                icon = WorkIcon.Device,
+                prefix = l10n("Used device controls ", "使用了设备控制 "),
+                count = n,
+                suffix = l10n(if (n == 1) " time" else " times", " 次"),
             )
             BranchBucketKind.Html -> WorkGroupBranchLine(
-                text = l10n("Rendered ${enCount(n, "HTML page", "HTML pages")}", "渲染了 $n 个 HTML 页面"),
+                key = "html",
+                icon = WorkIcon.Html,
+                prefix = l10n("Rendered ", "渲染了 "),
+                count = n,
+                suffix = l10n(if (n == 1) " HTML page" else " HTML pages", " 个 HTML 页面"),
             )
             BranchBucketKind.Other -> {
                 val failed = list.count { it.displayFailure }
                 val distinctNames = list.mapNotNull(::shortToolDisplayName).distinct()
-                val label = when {
-                    distinctNames.isEmpty() -> l10n("Used ${enCount(n, "tool", "tools")}", "调用了 $n 次工具")
-                    distinctNames.size == 1 && n == 1 -> l10n("Called ${distinctNames[0]}", "调用了 ${distinctNames[0]}")
-                    distinctNames.size == 1 -> l10n("Called ${distinctNames[0]} ($n times)", "调用了 ${distinctNames[0]} $n 次")
+                when {
+                    distinctNames.isEmpty() -> WorkGroupBranchLine(
+                        key = "other",
+                        icon = WorkIcon.Other,
+                        prefix = l10n("Used ", "调用了 "),
+                        count = n,
+                        suffix = l10n(if (n == 1) " tool" else " tools", " 次工具"),
+                        failedCount = failed,
+                    )
+                    distinctNames.size == 1 && n == 1 -> WorkGroupBranchLine(
+                        key = "other",
+                        icon = WorkIcon.Other,
+                        prefix = l10n("Called ${distinctNames[0]}", "调用了 ${distinctNames[0]}"),
+                        count = null,
+                        suffix = "",
+                        failedCount = failed,
+                    )
+                    distinctNames.size == 1 -> WorkGroupBranchLine(
+                        key = "other",
+                        icon = WorkIcon.Other,
+                        prefix = l10n("Called ${distinctNames[0]} (", "调用了 ${distinctNames[0]} "),
+                        count = n,
+                        suffix = l10n(" times)", " 次"),
+                        failedCount = failed,
+                    )
                     else -> {
                         val preview = distinctNames.take(2).joinToString(l10n(", ", "、"))
-                        l10n("Called $preview ($n calls)", "调用了 $preview 等 $n 次工具")
+                        WorkGroupBranchLine(
+                            key = "other",
+                            icon = WorkIcon.Other,
+                            prefix = l10n("Called $preview (", "调用了 $preview 等 "),
+                            count = n,
+                            suffix = l10n(" calls)", " 次工具"),
+                            failedCount = failed,
+                        )
                     }
                 }
-                WorkGroupBranchLine(text = label, failedCount = failed)
             }
         }
     }.toMutableList()
 
     if (remainingCount > 0) {
         lines += WorkGroupBranchLine(
-            text = l10n("${enCount(remainingCount, "other action", "other actions")}", "其余 $remainingCount 项操作"),
+            key = "leftover",
+            icon = WorkIcon.Mixed,
+            prefix = l10n("", "其余 "),
+            count = remainingCount,
+            suffix = l10n(if (remainingCount == 1) " other action" else " other actions", " 项操作"),
         )
     }
     return lines

@@ -135,4 +135,20 @@ class ConversationRenderTest {
             java.util.Locale.setDefault(prevLocale)
         }
     }
+
+    @Test fun rollingNumberTextTransitionsCleanlyAcrossDigitBoundaries() {
+        val count = mutableStateOf(9)
+        compose.setContent {
+            TrefoilTheme {
+                RollingNumberText(value = count.value, style = TrefoilType.meta, color = Tf.colors.text, prefix = "+")
+            }
+        }
+        compose.onNodeWithContentDescription("+9").assertExists()
+        compose.runOnIdle { count.value = 10 }
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("+10").assertExists()
+        compose.runOnIdle { count.value = 8 }
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("+8").assertExists()
+    }
 }
