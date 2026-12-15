@@ -34,13 +34,17 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
     ): List<ConversationEntry> {
         if (threadId == null) return foldConversationTimeline(conversationTimeline(messages, activities), activeRunId, runs, subagents)
         val activeSubagentIds = subagents.asSequence().filter { it.isActive }.map { it.id }.toSet()
-        val hit = threads.remove(threadId)?.takeIf {
+        val prev = threads.remove(threadId)
+        val hit = prev?.takeIf {
             it.messages === messages && it.activities === activities && it.runs === runs &&
                 it.activeRunId == activeRunId && it.activeSubagentIds == activeSubagentIds
         }
+        val fastTailFolded = if (hit == null && prev != null) {
+            fastPatchStreamingTail(prev, messages, activities, activeRunId, runs, activeSubagentIds)
+        } else null
         val entry = hit ?: Entry(
             messages, activities, activeRunId, runs, activeSubagentIds,
-            foldConversationTimeline(conversationTimeline(messages, activities), activeRunId, runs, subagents),
+            fastTailFolded ?: foldConversationTimeline(conversationTimeline(messages, activities), activeRunId, runs, subagents),
         )
         threads[threadId] = entry
         var rows = threads.values.sumOf { it.rows }
@@ -49,6 +53,44 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
             rows -= threads.remove(eldest)!!.rows
         }
         return entry.folded
+    }
+
+    /**
+     * Fast path for streaming token deltas: when only the trailing streaming assistant message's
+     * text/content changed and all earlier messages, activities, runs, and active subagents are
+     * identical, patch the trailing [ConversationEntry.Message] in place instead of rebuilding and
+     * re-folding the entire thread timeline on every delta.
+     */
+    private fun fastPatchStreamingTail(
+        prev: Entry,
+        messages: List<ConversationMessage>,
+        activities: List<ToolActivity>,
+        activeRunId: String?,
+        runs: List<ConversationRun>,
+        activeSubagentIds: Set<String>,
+    ): List<ConversationEntry>? {
+        if (prev.activities !== activities || prev.runs !== runs ||
+            prev.activeRunId != activeRunId || prev.activeSubagentIds != activeSubagentIds
+        ) return null
+        if (messages.isEmpty() || messages.size != prev.messages.size) return null
+        val lastIdx = messages.lastIndex
+        val prevLast = prev.messages[lastIdx]
+        val nextLast = messages[lastIdx]
+        if (prevLast.id != nextLast.id ||
+            prevLast.role != "assistant" || nextLast.role != "assistant" ||
+            !prevLast.streaming || !nextLast.streaming ||
+            prevLast.runId != nextLast.runId ||
+            prevLast.ordinal != nextLast.ordinal ||
+            prevLast.createdAt != nextLast.createdAt
+        ) return null
+        val prevFoldedLast = prev.folded.lastOrNull() as? ConversationEntry.Message ?: return null
+        if (prevFoldedLast.message.id != nextLast.id) return null
+        for (i in 0 until lastIdx) {
+            if (prev.messages[i] !== messages[i]) return null
+        }
+        return ArrayList(prev.folded).apply {
+            this[lastIndex] = prevFoldedLast.copy(message = nextLast)
+        }
     }
 }
 

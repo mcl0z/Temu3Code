@@ -40,20 +40,20 @@ internal enum class TransitionMotion { None, Push, Pop, Lateral }
 internal val EmphasizedDecelerate = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1.0f)
 internal val EmphasizedAccelerate = CubicBezierEasing(0.3f, 0.0f, 0.8f, 0.15f)
 
-private const val PUSH_DURATION_MS = 300
-private const val POP_DURATION_MS = 280
-private const val LATERAL_FADE_IN_MS = 220
-private const val LATERAL_FADE_IN_DELAY_MS = 30
-private const val LATERAL_SCALE_IN_MS = 260
-private const val LATERAL_FADE_OUT_MS = 120
-private const val TAB_FADE_IN_MS = 180
-private const val TAB_FADE_OUT_MS = 100
-private const val THREAD_SLIDE_DURATION_MS = 240
+private const val PUSH_DURATION_MS = 260
+private const val POP_DURATION_MS = 240
+private const val LATERAL_FADE_IN_MS = 200
+private const val LATERAL_FADE_IN_DELAY_MS = 24
+private const val LATERAL_SCALE_IN_MS = 230
+private const val LATERAL_FADE_OUT_MS = 110
+private const val TAB_FADE_IN_MS = 170
+private const val TAB_FADE_OUT_MS = 95
+private const val THREAD_SLIDE_DURATION_MS = 230
 private const val THREAD_SLIDE_PARALLAX_FRACTION = 0.22f
 private const val SIDE_PANEL_EXPAND_MS = 220
-private const val SIDE_PANEL_SHRINK_MS = 200
-private const val BACKGROUND_SLIDE_FRACTION = 0.22f
-private const val BACKGROUND_DIM_ALPHA = 0.72f
+private const val SIDE_PANEL_SHRINK_MS = 190
+private const val BACKGROUND_SLIDE_FRACTION = 0.20f
+private const val BACKGROUND_DIM_ALPHA = 0.78f
 
 /** Stable identity of the conversation pane so streaming content updates never retrigger thread transitions. */
 internal data class ConversationRouteKey(
@@ -233,22 +233,22 @@ internal fun threadTransitionTransform(motion: TransitionMotion, animationsOff: 
     return when (motion) {
         TransitionMotion.None -> ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
         TransitionMotion.Push -> ContentTransform(
-            targetContentEnter = slideInHorizontally(tween(THREAD_SLIDE_DURATION_MS, easing = FastOutSlowInEasing)) { it },
-            initialContentExit = slideOutHorizontally(tween(THREAD_SLIDE_DURATION_MS, easing = FastOutSlowInEasing)) { -(it * THREAD_SLIDE_PARALLAX_FRACTION).roundToInt() } +
-                fadeOut(tween(THREAD_SLIDE_DURATION_MS, easing = FastOutSlowInEasing), targetAlpha = BACKGROUND_DIM_ALPHA),
+            targetContentEnter = slideInHorizontally(tween(THREAD_SLIDE_DURATION_MS, easing = EmphasizedDecelerate)) { it },
+            initialContentExit = slideOutHorizontally(tween(THREAD_SLIDE_DURATION_MS, easing = EmphasizedDecelerate)) { -(it * THREAD_SLIDE_PARALLAX_FRACTION).roundToInt() } +
+                fadeOut(tween(THREAD_SLIDE_DURATION_MS, easing = EmphasizedDecelerate), targetAlpha = BACKGROUND_DIM_ALPHA),
             targetContentZIndex = 1f,
             sizeTransform = null,
         )
         TransitionMotion.Pop -> ContentTransform(
-            targetContentEnter = slideInHorizontally(tween(THREAD_SLIDE_DURATION_MS, easing = FastOutSlowInEasing)) { -(it * THREAD_SLIDE_PARALLAX_FRACTION).roundToInt() } +
-                fadeIn(tween(THREAD_SLIDE_DURATION_MS, easing = FastOutSlowInEasing), initialAlpha = BACKGROUND_DIM_ALPHA),
-            initialContentExit = slideOutHorizontally(tween(THREAD_SLIDE_DURATION_MS, easing = FastOutSlowInEasing)) { it },
+            targetContentEnter = slideInHorizontally(tween(THREAD_SLIDE_DURATION_MS, easing = EmphasizedDecelerate)) { -(it * THREAD_SLIDE_PARALLAX_FRACTION).roundToInt() } +
+                fadeIn(tween(THREAD_SLIDE_DURATION_MS, easing = EmphasizedDecelerate), initialAlpha = BACKGROUND_DIM_ALPHA),
+            initialContentExit = slideOutHorizontally(tween(THREAD_SLIDE_DURATION_MS, easing = EmphasizedDecelerate)) { it },
             targetContentZIndex = -1f,
             sizeTransform = null,
         )
         TransitionMotion.Lateral -> ContentTransform(
-            targetContentEnter = fadeIn(tween(TAB_FADE_IN_MS, easing = FastOutSlowInEasing)),
-            initialContentExit = fadeOut(tween(TAB_FADE_OUT_MS, easing = FastOutSlowInEasing)),
+            targetContentEnter = fadeIn(tween(TAB_FADE_IN_MS, easing = EmphasizedDecelerate)),
+            initialContentExit = fadeOut(tween(TAB_FADE_OUT_MS, easing = EmphasizedAccelerate)),
             targetContentZIndex = 0f,
             sizeTransform = null,
         )

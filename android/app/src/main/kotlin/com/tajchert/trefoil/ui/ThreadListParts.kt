@@ -1,6 +1,20 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -20,19 +34,22 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -65,12 +82,16 @@ import com.tajchert.trefoil.core.session.ComposerDraft
 import com.tajchert.trefoil.core.session.ComposerDraftKey
 import com.tajchert.trefoil.ui.adaptive.LocalCompactHeight
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
+import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
 import com.tajchert.trefoil.ui.shell.ShortcutId
 import com.tajchert.trefoil.ui.shell.tooltipWithShortcut
 import com.tajchert.trefoil.ui.adaptive.TfTooltip
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.ThreadListChrome
 import com.tajchert.trefoil.ui.adaptive.focusRing
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlin.coroutines.coroutineContext
 
 /* ---------- Header ---------- */
 
@@ -87,7 +108,9 @@ internal fun ThreadListHeader(
     val c = Tf.colors
     var ringPickerOpen by remember { mutableStateOf(false) }
     val onLimitOrderChange = shell?.onLimitOrderChange
-    val canConfigureRings = onLimitOrderChange != null && state.providers.any { it.enabled && it.usageLimits?.windows?.any { w -> w.usedPercent.isFinite() } == true }
+    val canConfigureRings = remember(onLimitOrderChange, state.providers) {
+        onLimitOrderChange != null && state.providers.any { it.enabled && it.usageLimits?.windows?.any { w -> w.usedPercent.isFinite() } == true }
+    }
     BoxWithConstraints {
         val minHeight = if (compactHeight) 48.dp else 64.dp
         val listWidth = maxWidth
@@ -112,7 +135,8 @@ internal fun ThreadListHeader(
                     Box(Modifier.weight(1f)) { MachinePill(state, onClick = { shell?.onMachines?.invoke() }, showRoute = listWidth >= RouteIconMinWidth) }
                     shell?.onUsage?.let { openUsage ->
                         val arcs = rememberLimitArcs(state.providers, shell.limitOrder)
-                        TfTooltip(limitArcsTooltip(arcs)) {
+                        val tooltip = rememberLimitArcsTooltip(arcs)
+                        TfTooltip(tooltip) {
                             LimitChip(
                                 arcs = arcs,
                                 onClick = openUsage,
@@ -148,7 +172,8 @@ internal fun ThreadListHeader(
                     shell?.onInbox?.let { openInbox -> InboxHeaderButton(shell.inboxNeedsYou, openInbox, size = if (compactBar) 38.dp else 44.dp) }
                     shell?.onUsage?.let { openUsage ->
                         val arcs = rememberLimitArcs(state.providers, shell.limitOrder)
-                        TfTooltip(limitArcsTooltip(arcs)) {
+                        val tooltip = rememberLimitArcsTooltip(arcs)
+                        TfTooltip(tooltip) {
                             LimitChip(
                                 arcs = arcs,
                                 onClick = openUsage,
@@ -514,12 +539,21 @@ private fun shelfDisplayTitle(title: String): String = when (title) {
 
 /** Uppercase section label; tapping folds the section. Count + chevron only appear while folded. */
 @Composable
-internal fun ShelfLabel(title: String, count: Int, open: Boolean, dot: Color?, unreadCount: Int = 0, enabled: Boolean = true, toggle: () -> Unit) {
+internal fun ShelfLabel(
+    title: String,
+    count: Int,
+    open: Boolean,
+    dot: Color?,
+    unreadCount: Int = 0,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+    toggle: () -> Unit,
+) {
     val c = Tf.colors
     val displayTitle = shelfDisplayTitle(title)
     val shelfDescription = tr("$title shelf", "${displayTitle}分组")
     val expandedState = if (open) tr("Expanded", "已展开") else tr("Collapsed", "已折叠")
-    Row(Modifier.fillMaxWidth().focusRing().handPointer(enabled).clickable(enabled = enabled, onClick = toggle).semantics { contentDescription = shelfDescription; stateDescription = expandedState; heading() }
+    Row(modifier.fillMaxWidth().focusRing().handPointer(enabled).clickable(enabled = enabled, onClick = toggle).semantics { contentDescription = shelfDescription; stateDescription = expandedState; heading() }
         .padding(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             Modifier.weight(1f),
@@ -538,19 +572,37 @@ internal fun ShelfLabel(title: String, count: Int, open: Boolean, dot: Color?, u
 
 /** Settled / Archived: one quiet row with a count that expands in place. */
 @Composable
-internal fun FoldedShelfRow(title: String, count: Int, open: Boolean, toggle: () -> Unit, enabled: Boolean = true) {
+internal fun FoldedShelfRow(
+    title: String,
+    count: Int,
+    open: Boolean,
+    toggle: () -> Unit,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+) {
     val c = Tf.colors
     val displayTitle = shelfDisplayTitle(title)
     val shelfDescription = tr("$title shelf", "${displayTitle}分组")
     val expandedState = if (open) tr("Expanded", "已展开") else tr("Collapsed", "已折叠")
-    val angle by animateFloatAsState(if (open) 90f else 0f, label = "fold")
-    Row(Modifier.fillMaxWidth().focusRing().handPointer(enabled).clickable(enabled = enabled, onClick = toggle).semantics { contentDescription = shelfDescription; stateDescription = expandedState }
+    val animationsOff = rememberAnimationsOff()
+    val targetAngle = if (open) 90f else 0f
+    val angleState = if (animationsOff) null else animateFloatAsState(
+        targetValue = targetAngle,
+        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+        label = "fold",
+    )
+    Row(modifier.fillMaxWidth().focusRing().handPointer(enabled).clickable(enabled = enabled, onClick = toggle).semantics { contentDescription = shelfDescription; stateDescription = expandedState }
         .padding(horizontal = 12.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Icon(TfIcons.Settled, null, Modifier.size(18.dp), tint = c.muted)
         Text(displayTitle, fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = c.muted)
         Text(count.toString(), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = c.muted.copy(alpha = .72f))
         Spacer(Modifier.weight(1f))
-        Icon(TfIcons.ChevronRight, null, Modifier.size(18.dp).rotate(angle), tint = c.muted)
+        Icon(
+            TfIcons.ChevronRight,
+            null,
+            Modifier.size(18.dp).graphicsLayer { rotationZ = angleState?.value ?: targetAngle },
+            tint = c.muted,
+        )
     }
 }
 
@@ -559,7 +611,13 @@ internal fun FoldedShelfRow(title: String, count: Int, open: Boolean, toggle: ()
  * while it loads and offers a retry after a failure. [unloaded] older threads are still on the server.
  */
 @Composable
-internal fun LoadOlderThreadsRow(unloaded: Int, status: OlderSettledStatus, enabled: Boolean, load: () -> Unit) {
+internal fun LoadOlderThreadsRow(
+    unloaded: Int,
+    status: OlderSettledStatus,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    load: () -> Unit,
+) {
     val c = Tf.colors
     val loading = status == OlderSettledStatus.Loading
     val label = when {
@@ -568,7 +626,7 @@ internal fun LoadOlderThreadsRow(unloaded: Int, status: OlderSettledStatus, enab
         else -> tr("Load older threads", "加载更早的对话")
     }
     val rowDescription = if (unloaded > 0 && !loading) tr("$label, $unloaded more", "$label，还有 $unloaded 条") else label
-    Row(Modifier.fillMaxWidth().focusRing().handPointer(enabled && !loading).clickable(enabled = enabled && !loading, role = Role.Button, onClick = load)
+    Row(modifier.fillMaxWidth().focusRing().handPointer(enabled && !loading).clickable(enabled = enabled && !loading, role = Role.Button, onClick = load)
         .semantics { contentDescription = rowDescription }
         .padding(horizontal = 12.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         if (loading) CircularProgressIndicator(Modifier.size(16.dp), color = c.muted, strokeWidth = 2.dp)
@@ -595,13 +653,57 @@ internal fun threadAwaitsWork(thread: ThreadSummary): Boolean =
     thread.completionHeldBackgroundWork && thread.status != "failed" ||
         thread.blockedOnThreadWait == true && (thread.activityRunStatus ?: thread.status).lowercase(java.util.Locale.ROOT) in WorkingRunStatuses
 
-internal fun threadRowMark(thread: ThreadSummary, connection: ConnectionStatus = ConnectionStatus.Connected): RowMark = when (threadIndicator(thread, connection).kind) {
+private val GroupShapeAll = RoundedCornerShape(12.dp)
+private val GroupShapeTop = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)
+private val GroupShapeBottom = RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp)
+private val GroupShapeNone = RoundedCornerShape(0.dp)
+private val GroupHeadingShape = RoundedCornerShape(10.dp)
+private val SelectedBarShape = RoundedCornerShape(topEnd = 2.dp, bottomEnd = 2.dp)
+private val SkeletonTileShape = RoundedCornerShape(12.dp)
+private val SkeletonBarShape = RoundedCornerShape(4.dp)
+
+/** Narrow immutable slice of [ClientState] needed to render a thread row without subscribing to streaming message updates. */
+@Immutable
+internal data class ThreadRowEnv(
+    val environmentId: String?,
+    val connection: ConnectionStatus,
+    val canWriteThreads: Boolean,
+    val busy: Boolean,
+    val threadActionsConfigured: Boolean,
+    val providers: List<ProviderInstance>,
+    val sidebarThreadGroupTint: Boolean,
+    val hostPressure: HostPressure?,
+)
+
+internal fun ClientState.toThreadRowEnv(): ThreadRowEnv = ThreadRowEnv(
+    environmentId = environment?.id,
+    connection = connection,
+    canWriteThreads = canWriteThreads,
+    busy = busy,
+    threadActionsConfigured = threadActionsConfigured,
+    providers = providers,
+    sidebarThreadGroupTint = serverSettings.sidebarThreadGroupTint,
+    hostPressure = hostPressure,
+)
+
+private fun hostPressureThreadNote(env: ThreadRowEnv, threadId: String): String? {
+    if (env.connection != ConnectionStatus.Connected) return null
+    val pressure = env.hostPressure ?: return null
+    val agent = pressure.culprit(threadId) ?: return null
+    return hostPressureThreadNote(pressure, agent)
+}
+
+internal fun threadRowMarkFor(thread: ThreadSummary, indicator: ThreadIndicator): RowMark = when (indicator.kind) {
     "working" -> RowMark.Working
     "error" -> RowMark.Error
     "waiting" -> if (threadAwaitsWork(thread)) RowMark.Waiting else doneMark(thread)
     "ready" -> doneMark(thread)
     else -> RowMark.None
 }
+
+internal fun threadRowMark(thread: ThreadSummary, connection: ConnectionStatus = ConnectionStatus.Connected): RowMark =
+    threadRowMarkFor(thread, threadIndicator(thread, connection))
+
 private fun doneMark(thread: ThreadSummary) =
     if (thread.latestRunCompletedAt != null || thread.status.equals("completed", ignoreCase = true)) RowMark.Done else RowMark.None
 
@@ -611,7 +713,35 @@ internal fun threadRowTime(thread: ThreadSummary, now: Long, connection: Connect
     return relativeThreadTime(thread.updatedAt ?: thread.latestRunCompletedAt ?: thread.createdAt, now)
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+private fun formatThreadRowTime(
+    indicatorKind: String,
+    workStartedMillis: Long?,
+    updatedMillis: Long?,
+    now: Long,
+): String {
+    if (indicatorKind == "working" && workStartedMillis != null) {
+        return formatWorkDuration(now - workStartedMillis)
+    }
+    return relativeThreadTimeMillis(updatedMillis ?: 0L, now)
+}
+
+private fun formatThreadStatusLabel(
+    indicator: ThreadIndicator,
+    statusAnchorMillis: Long?,
+    now: Long,
+): String {
+    if (indicator.kind == "ready") return ""
+    val elapsed = statusAnchorMillis?.let { " ${formatWorkDuration(now - it)}" }.orEmpty()
+    return indicator.label + elapsed
+}
+
+private fun nextWorkDurationTickDelay(now: Long, anchorMillis: Long): Long {
+    val elapsed = (now - anchorMillis).coerceAtLeast(0L)
+    return if (elapsed < 60_000L) (1_000L - (elapsed % 1_000L)).coerceAtLeast(1L)
+    else (60_000L - (elapsed % 60_000L)).coerceAtLeast(1L)
+}
+
+/** Backwards-compatible overload delegating to the narrow [ThreadRowEnv] implementation. */
 @Composable
 internal fun ThreadRow(
     state: ClientState, thread: ThreadSummary, project: Project?, now: Long, selected: Boolean,
@@ -622,38 +752,125 @@ internal fun ThreadRow(
     onEditGroup: ((ThreadGroupRow) -> Unit)? = null,
     select: () -> Unit,
 ) {
+    val env = remember(
+        state.environment?.id,
+        state.connection,
+        state.canWriteThreads,
+        state.busy,
+        state.threadActionsConfigured,
+        state.providers,
+        state.serverSettings.sidebarThreadGroupTint,
+        state.hostPressure,
+    ) { state.toThreadRowEnv() }
+    val clockState = rememberUpdatedState(now)
+    val latestState = rememberUpdatedState(state)
+    val readMenuState = remember { { latestState.value } }
+    val latestMarkRead = rememberUpdatedState(onMarkRead)
+    val stableMarkRead = remember { { _: ThreadSummary -> latestMarkRead.value?.invoke() ?: Unit } }
+    val latestSelect = rememberUpdatedState(select)
+    val stableSelect = remember { { _: ThreadSummary -> latestSelect.value.invoke() } }
+    CompositionLocalProvider(LocalFixedClock provides now) {
+        ThreadRow(
+            env = env,
+            thread = thread,
+            project = project,
+            minuteClock = clockState,
+            selected = selected,
+            onAction = onAction,
+            readMenuState = readMenuState,
+            replyDraft = replyDraft,
+            tabletChrome = tabletChrome,
+            outline = outline,
+            selectionMode = selectionMode,
+            checked = checked,
+            selectable = selectable,
+            unread = unread,
+            inRecentShelf = inRecentShelf,
+            canMarkRead = onMarkRead != null,
+            onMarkRead = stableMarkRead,
+            canEditGroup = onEditGroup != null,
+            onEditGroup = onEditGroup,
+            onSelect = stableSelect,
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun ThreadRow(
+    env: ThreadRowEnv,
+    thread: ThreadSummary,
+    project: Project?,
+    minuteClock: State<Long>,
+    selected: Boolean,
+    onAction: (ThreadTarget, ThreadAction, String?) -> Unit,
+    readMenuState: () -> ClientState,
+    replyDraft: ComposerDraft? = null,
+    tabletChrome: Boolean = false,
+    outline: ThreadGroupRow? = null,
+    selectionMode: Boolean = false,
+    checked: Boolean = false,
+    selectable: Boolean = true,
+    unread: Boolean = false,
+    inRecentShelf: Boolean = false,
+    canMarkRead: Boolean = false,
+    onMarkRead: ((ThreadSummary) -> Unit)? = null,
+    canEditGroup: Boolean = false,
+    onEditGroup: ((ThreadGroupRow) -> Unit)? = null,
+    modifier: Modifier = Modifier,
+    onSelect: (ThreadSummary) -> Unit,
+) {
     val c = Tf.colors
-    val indicator = threadIndicator(thread, state.connection)
-    val mark = threadRowMark(thread, state.connection)
+    val animationsOff = rememberAnimationsOff()
+    val indicator = remember(thread, env.connection) { threadIndicator(thread, env.connection) }
+    val mark = remember(thread, indicator) { threadRowMarkFor(thread, indicator) }
+    val statusAnchorMillis = remember(thread, indicator.kind) {
+        when (indicator.kind) {
+            "working" -> threadWorkStartedAt(thread)?.let(::validThreadInstant)
+            "waiting" -> validThreadInstant(thread.latestRunCompletedAt)
+            else -> null
+        }
+    }
+    val rowTimeAnchorMillis = remember(thread.updatedAt, thread.latestRunCompletedAt, thread.createdAt) {
+        validThreadInstant(thread.updatedAt ?: thread.latestRunCompletedAt ?: thread.createdAt)
+    }
+    val pressureNote = remember(env.connection, env.hostPressure, thread.id) {
+        hostPressureThreadNote(env, thread.id)
+    }
     val title = thread.title.ifBlank { tr("Untitled conversation", "未命名对话") }
     val compact = LocalCompactHeight.current
     var menu by remember { mutableStateOf(false) }
+    var menuMounted by rememberSaveable(env.environmentId, thread.id) { mutableStateOf(false) }
     var menuOffset by remember { mutableStateOf(RowMenuOffset) }
-    val hasMenu = state.environment != null && !selectionMode
+    val hasMenu = env.environmentId != null && !selectionMode
     val hover = remember { MutableInteractionSource() }
     val hovered by hover.collectIsHoveredAsState()
     val density = LocalDensity.current
-    fun openMenu(offset: DpOffset = RowMenuOffset) { menuOffset = offset; menu = true }
+    fun openMenu(offset: DpOffset = RowMenuOffset) {
+        menuOffset = offset
+        menuMounted = true
+        menu = true
+    }
     val edgeInset = if (tabletChrome) 4.dp else 8.dp
     val startInset = if (outline != null) (if (tabletChrome) 22.dp else 28.dp) else edgeInset
     val lineX = if (tabletChrome) 16.dp else 22.dp
     val groupColorSpec = remember(outline?.icon) { threadGroupColorSpec(threadGroupIconColor(outline?.icon)) }
     val groupLineColor = groupColorSpec?.line(c.isDark) ?: c.line
-    val groupTintColor = if (outline != null && state.serverSettings.sidebarThreadGroupTint && groupColorSpec != null) {
+    val groupTintColor = if (outline != null && env.sidebarThreadGroupTint && groupColorSpec != null) {
         groupColorSpec.tint(c.isDark)
     } else {
         Color.Transparent
     }
     val groupContainerShape = when {
-        outline == null || groupTintColor == Color.Transparent -> RoundedCornerShape(0.dp)
-        outline.heading != null && outline.isLast -> RoundedCornerShape(12.dp)
-        outline.heading != null -> RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)
-        outline.isLast -> RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp)
-        else -> RoundedCornerShape(0.dp)
+        outline == null || groupTintColor == Color.Transparent -> GroupShapeNone
+        outline.heading != null && outline.isLast -> GroupShapeAll
+        outline.heading != null -> GroupShapeTop
+        outline.isLast -> GroupShapeBottom
+        else -> GroupShapeNone
     }
     val tintOuterPad = if (groupTintColor != Color.Transparent) edgeInset else 0.dp
     Column(
-        Modifier
+        modifier
             .fillMaxWidth()
             .then(
                 if (groupTintColor != Color.Transparent) {
@@ -671,7 +888,7 @@ internal fun ThreadRow(
             ),
     ) {
         outline?.heading?.let { headingText ->
-            val canEdit = onEditGroup != null && !selectionMode && state.connection == ConnectionStatus.Connected && state.canWriteThreads
+            val canEdit = canEditGroup && onEditGroup != null && !selectionMode && env.connection == ConnectionStatus.Connected && env.canWriteThreads
             val headingColor = groupColorSpec?.foreground(c.isDark) ?: c.text
             Row(
                 modifier = Modifier
@@ -680,8 +897,8 @@ internal fun ThreadRow(
                     .then(
                         if (canEdit) {
                             Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .focusRing(RoundedCornerShape(10.dp))
+                                .clip(GroupHeadingShape)
+                                .focusRing(GroupHeadingShape)
                                 .handPointer()
                                 .clickable(
                                     role = Role.Button,
@@ -729,10 +946,14 @@ internal fun ThreadRow(
         Box(
             Modifier.fillMaxWidth().then(
                 if (outline != null) {
-                    Modifier.drawBehind {
+                    Modifier.drawWithCache {
                         val strokeWidth = 1.dp.toPx()
                         val x = (lineX - tintOuterPad).toPx() + strokeWidth / 2f
-                        drawLine(color = groupLineColor, start = Offset(x, 0f), end = Offset(x, size.height), strokeWidth = strokeWidth)
+                        val start = Offset(x, 0f)
+                        val end = Offset(x, size.height)
+                        onDrawBehind {
+                            drawLine(color = groupLineColor, start = start, end = end, strokeWidth = strokeWidth)
+                        }
                     }
                 } else Modifier,
             ),
@@ -745,6 +966,18 @@ internal fun ThreadRow(
             }
             val actionsLabel = tr("Thread actions", "对话操作")
             val rowEnabled = !selectionMode || selectable
+            val targetRowBg = when {
+                selectionMode && checked -> c.accent.copy(alpha = 0.12f)
+                !selectionMode && selected -> c.s2
+                hovered && rowEnabled -> c.s2.copy(alpha = .55f)
+                else -> Color.Transparent
+            }
+            val rowBgState = if (animationsOff) null else animateColorAsState(
+                targetValue = targetRowBg,
+                animationSpec = tween(120),
+                label = "threadRowBg",
+            )
+            val rowGap = if (tabletChrome) 10.dp else 14.dp
             // Selected and hovered rows are a 12dp container inset 8dp from the list edges (28dp when grouped under a connector line).
             Box(Modifier.fillMaxWidth()
                 .semantics {
@@ -760,35 +993,52 @@ internal fun ThreadRow(
                     onClickLabel = openLabel,
                     onLongClickLabel = if (hasMenu) actionsLabel else null,
                     onLongClick = if (hasMenu) ({ openMenu() }) else null,
-                    onClick = select,
+                    onClick = { onSelect(thread) },
                 )) {
-                Row(Modifier.fillMaxWidth().padding(start = (startInset - tintOuterPad).coerceAtLeast(0.dp), end = (edgeInset - tintOuterPad).coerceAtLeast(0.dp))
-                    .background(
-                        when {
-                            selectionMode && checked -> c.accent.copy(alpha = 0.12f)
-                            !selectionMode && selected -> c.s2
-                            hovered && rowEnabled -> c.s2.copy(alpha = .55f)
-                            else -> Color.Transparent
-                        },
-                        RoundedCornerShape(12.dp),
-                    )
-                    .padding(horizontal = if (tabletChrome) 8.dp else 12.dp, vertical = if (compact) 8.dp else if (tabletChrome) 10.dp else 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(if (tabletChrome) 10.dp else 14.dp), verticalAlignment = Alignment.Top) {
-                    if (selectionMode) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(start = (startInset - tintOuterPad).coerceAtLeast(0.dp), end = (edgeInset - tintOuterPad).coerceAtLeast(0.dp))
+                        .drawWithCache {
+                            val cornerRadius = CornerRadius(12.dp.toPx())
+                            onDrawBehind {
+                                val bg = rowBgState?.value ?: targetRowBg
+                                if (bg.alpha > 0f) {
+                                    drawRoundRect(color = bg, cornerRadius = cornerRadius)
+                                }
+                            }
+                        }
+                        .padding(horizontal = if (tabletChrome) 8.dp else 12.dp, vertical = if (compact) 8.dp else if (tabletChrome) 10.dp else 12.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    AnimatedVisibility(
+                        visible = selectionMode,
+                        enter = if (animationsOff) EnterTransition.None
+                        else expandHorizontally(
+                            animationSpec = tween(180, easing = FastOutSlowInEasing),
+                            expandFrom = Alignment.Start,
+                        ) + fadeIn(tween(150)),
+                        exit = if (animationsOff) ExitTransition.None
+                        else shrinkHorizontally(
+                            animationSpec = tween(150, easing = FastOutSlowInEasing),
+                            shrinkTowards = Alignment.Start,
+                        ) + fadeOut(tween(110)),
+                    ) {
                         BulkSelectionCheckCircle(
                             checked = checked,
                             enabled = selectable,
-                            modifier = Modifier.padding(top = if (compact) 5.dp else 9.dp),
+                            modifier = Modifier.padding(top = if (compact) 5.dp else 9.dp, end = rowGap),
                         )
                     }
                     ThreadAvatarTile(
-                        environmentId = state.environment?.id,
+                        environmentId = env.environmentId,
                         threadId = thread.id,
                         fallbackTitle = project?.title ?: "?",
                         size = if (compact) 32.dp else 40.dp,
                         key = project?.id ?: thread.projectId,
                         capFontScale = tabletChrome,
                     )
+                    Spacer(Modifier.width(rowGap))
                     Column(Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
@@ -799,16 +1049,24 @@ internal fun ThreadRow(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            SnoozeTimeBadge(thread.snoozedUntil, java.time.Instant.ofEpochMilli(now))
-                            hostPressureThreadNote(state, thread)?.let { HostPressureRowIcon(it) }
-                            RowTime(thread, indicator, mark, now, state.connection, unread = unread, hideDoneDot = inRecentShelf && !unread)
+                            RowSnoozeBadge(thread.snoozedUntil, minuteClock)
+                            pressureNote?.let { HostPressureRowIcon(it) }
+                            RowTime(
+                                indicator = indicator,
+                                mark = mark,
+                                statusAnchorMillis = statusAnchorMillis,
+                                rowTimeAnchorMillis = rowTimeAnchorMillis,
+                                minuteClock = minuteClock,
+                                unread = unread,
+                                hideDoneDot = inRecentShelf && !unread,
+                            )
                         }
                         val preview = remember(thread.latestMessage) {
                             thread.latestMessage.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
                         }
                         val needs = indicator.kind in NeedsYouIndicatorKinds
                         // An unsent reply replaces the latest message unless the thread is open (its composer shows the text).
-                        val draftLine = replyDraft?.takeIf { !selected }?.let(::draftFirstLine)
+                        val draftLine = remember(replyDraft, selected) { replyDraft?.takeIf { !selected }?.let(::draftFirstLine) }
                         when {
                             draftLine != null && needs -> Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(indicator.label, style = TrefoilType.preview, color = c.amber, maxLines = 1, softWrap = false)
@@ -832,40 +1090,118 @@ internal fun ThreadRow(
                         }
                         // Project name keeps its full width; only the branch gives way. The agent mark sits in a fixed slot at the row's bottom-right.
                         // Compact height drops this meta row: two lines per thread.
-                        if (!compact) Row(Modifier.padding(top = 6.dp).heightIn(min = 24.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(project?.title ?: tr("Project", "项目"), style = TrefoilType.meta, color = c.muted, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-                                thread.branch?.takeIf { it.isNotBlank() }?.let { branch ->
-                                    Icon(TfIcons.Branch, null, Modifier.size(14.dp), tint = c.muted)
-                                    Text(branch, Modifier.weight(1f, fill = false), style = TrefoilType.mono, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (!compact) {
+                            val providerStack = remember(
+                                thread.providerInstanceId,
+                                thread.modelInstanceId,
+                                thread.providerInstanceHistory,
+                                env.providers,
+                            ) { threadProviders(thread, env.providers) }
+                            Row(Modifier.padding(top = 6.dp).heightIn(min = 24.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(project?.title ?: tr("Project", "项目"), style = TrefoilType.meta, color = c.muted, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                    thread.branch?.takeIf { it.isNotBlank() }?.let { branch ->
+                                        Icon(TfIcons.Branch, null, Modifier.size(14.dp), tint = c.muted)
+                                        Text(branch, Modifier.weight(1f, fill = false), style = TrefoilType.mono, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
                                 }
+                                ThreadProviderStack(providerStack, env.providers)
                             }
-                            ThreadProviderStack(threadProviders(thread, state.providers), state.providers)
                         }
                     }
                 }
                 // Round-3a item 15: the bar sits beside the project tile (row padding 12dp + tile 40dp or 32dp), not at the row's vertical centre.
-                if (selected && !selectionMode) {
-                    val bar = tileBarTop(compact)
-                    Box(Modifier.align(Alignment.TopStart).padding(start = startInset, top = bar.top).size(width = 3.dp, height = bar.height)
-                        .background(c.accent, RoundedCornerShape(topEnd = 2.dp, bottomEnd = 2.dp)))
-                }
-            }
-            if (hasMenu) {
-                val markReadLeading: (@Composable ColumnScope.(close: () -> Unit) -> Unit)? = onMarkRead?.let { markRead ->
-                    { close ->
-                        DropdownMenuItem(
-                            text = { Text(tr("Mark as read", "标为已读")) },
-                            leadingIcon = { Icon(TfIcons.Check, null, Modifier.size(18.dp)) },
-                            onClick = { close(); markRead() },
+                val showSelectedBar = selected && !selectionMode
+                val bar = tileBarTop(compact)
+                if (animationsOff) {
+                    if (showSelectedBar) {
+                        Box(
+                            Modifier
+                                .align(Alignment.TopStart)
+                                .padding(start = startInset, top = bar.top)
+                                .size(width = 3.dp, height = bar.height)
+                                .background(c.accent, SelectedBarShape),
                         )
                     }
+                } else {
+                    val barProgressState = animateFloatAsState(
+                        targetValue = if (showSelectedBar) 1f else 0f,
+                        animationSpec = tween(160, easing = FastOutSlowInEasing),
+                        label = "selectedBar",
+                    )
+                    Box(
+                        Modifier
+                            .align(Alignment.TopStart)
+                            .padding(start = startInset, top = bar.top)
+                            .size(width = 3.dp, height = bar.height)
+                            .graphicsLayer {
+                                val p = barProgressState.value
+                                alpha = p
+                                scaleY = 0.35f + 0.65f * p
+                            }
+                            .background(c.accent, SelectedBarShape),
+                    )
                 }
-                ThreadActionsDropdown(state, thread, onAction, menu, { menu = it }, offset = menuOffset, leadingItems = markReadLeading)
+            }
+            if (hasMenu && menuMounted) {
+                ThreadRowActionsMenuHost(
+                    readState = readMenuState,
+                    thread = thread,
+                    onAction = onAction,
+                    expanded = menu,
+                    onExpandedChange = { menu = it },
+                    offset = menuOffset,
+                    canMarkRead = canMarkRead,
+                    onMarkRead = onMarkRead,
+                )
             }
         }
         if (outline?.isLast == true) Spacer(Modifier.height(4.dp))
     }
+}
+
+@Composable
+private fun ThreadRowActionsMenuHost(
+    readState: () -> ClientState,
+    thread: ThreadSummary,
+    onAction: (ThreadTarget, ThreadAction, String?) -> Unit,
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
+    offset: DpOffset,
+    canMarkRead: Boolean,
+    onMarkRead: ((ThreadSummary) -> Unit)?,
+) {
+    val state = readState()
+    val markReadLeading: (@Composable ColumnScope.(close: () -> Unit) -> Unit)? =
+        if (canMarkRead && onMarkRead != null) {
+            { close ->
+                DropdownMenuItem(
+                    text = { Text(tr("Mark as read", "标为已读")) },
+                    leadingIcon = { Icon(TfIcons.Check, null, Modifier.size(18.dp)) },
+                    onClick = { close(); onMarkRead(thread) },
+                )
+            }
+        } else {
+            null
+        }
+    ThreadActionsDropdown(
+        state = state,
+        thread = thread,
+        onAction = onAction,
+        expanded = expanded,
+        onExpandedChange = onExpandedChange,
+        offset = offset,
+        leadingItems = markReadLeading,
+    )
+}
+
+@Composable
+private fun RowSnoozeBadge(snoozedUntil: String?, minuteClock: State<Long>) {
+    if (snoozedUntil.isNullOrBlank()) return
+    val fixedClock = LocalFixedClock.current
+    val baseline = remember(snoozedUntil, fixedClock) { fixedClock ?: System.currentTimeMillis() }
+    val now = if (fixedClock != null) fixedClock else maxOf(baseline, minuteClock.value)
+    SnoozeTimeBadge(snoozedUntil, java.time.Instant.ofEpochMilli(now))
 }
 
 internal data class SelectedBar(val top: Dp, val height: Dp)
@@ -908,15 +1244,45 @@ internal fun DraftPreview(firstLine: String, modifier: Modifier = Modifier) {
 }
 
 /** Relative age of a draft edited at [updatedAtMillis], in the same units as the thread rows. */
-internal fun relativeDraftTime(updatedAtMillis: Long, now: Long): String = relativeThreadTime(java.time.Instant.ofEpochMilli(updatedAtMillis).toString(), now)
+internal fun relativeDraftTime(updatedAtMillis: Long, now: Long): String = relativeThreadTimeMillis(updatedAtMillis, now)
 
 /** One unsent new-thread prompt: pencil, project tile, first line, "Draft" label and age. Tap reopens the sheet; the trailing button discards. */
 @Composable
-internal fun DraftRow(draft: ComposerDraft, project: Project, now: Long, onOpen: () -> Unit, tabletChrome: Boolean = false, onDiscard: () -> Unit) {
+internal fun DraftRow(
+    draft: ComposerDraft,
+    project: Project,
+    now: Long,
+    onOpen: () -> Unit,
+    tabletChrome: Boolean = false,
+    modifier: Modifier = Modifier,
+    onDiscard: () -> Unit,
+) {
+    val clockState = rememberUpdatedState(now)
+    DraftRowWithClock(
+        draft = draft,
+        project = project,
+        minuteClock = clockState,
+        onOpen = onOpen,
+        tabletChrome = tabletChrome,
+        modifier = modifier,
+        onDiscard = onDiscard,
+    )
+}
+
+@Composable
+internal fun DraftRowWithClock(
+    draft: ComposerDraft,
+    project: Project,
+    minuteClock: State<Long>,
+    onOpen: () -> Unit,
+    tabletChrome: Boolean = false,
+    modifier: Modifier = Modifier,
+    onDiscard: () -> Unit,
+) {
     val c = Tf.colors
-    val title = draftFirstLine(draft) ?: tr("Untitled draft", "未命名草稿")
+    val title = remember(draft.text) { draftFirstLine(draft) } ?: tr("Untitled draft", "未命名草稿")
     val rowDescription = tr("Draft in ${project.title}: $title", "${project.title} 中的草稿：$title")
-    Row(Modifier.fillMaxWidth().focusRing().handPointer().clickable(onClickLabel = tr("Open draft", "打开草稿"), onClick = onOpen).semantics(mergeDescendants = true) { contentDescription = rowDescription }
+    Row(modifier.fillMaxWidth().focusRing().handPointer().clickable(onClickLabel = tr("Open draft", "打开草稿"), onClick = onOpen).semantics(mergeDescendants = true) { contentDescription = rowDescription }
         .padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.Top) {
         ProjectTile(project.title, size = 40.dp, key = project.id, capFontScale = tabletChrome)
@@ -924,8 +1290,7 @@ internal fun DraftRow(draft: ComposerDraft, project: Project, now: Long, onOpen:
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(TfIcons.Edit, null, Modifier.size(15.dp), tint = c.accent)
                 Text(title, Modifier.weight(1f), style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                val time = relativeDraftTime(draft.updatedAtMillis, now)
-                if (time.isNotEmpty()) Text(time, style = TrefoilType.meta, color = c.muted, maxLines = 1)
+                DraftRowTime(draft.updatedAtMillis, minuteClock)
             }
             Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(tr("Draft", "草稿"), style = TrefoilType.preview, color = c.accent, maxLines = 1, softWrap = false)
@@ -937,18 +1302,55 @@ internal fun DraftRow(draft: ComposerDraft, project: Project, now: Long, onOpen:
 }
 
 @Composable
+private fun DraftRowTime(updatedAtMillis: Long, minuteClock: State<Long>) {
+    val c = Tf.colors
+    val fixedClock = LocalFixedClock.current
+    val now = fixedClock ?: minuteClock.value
+    val time = relativeDraftTime(updatedAtMillis, now)
+    if (time.isNotEmpty()) Text(time, style = TrefoilType.meta, color = c.muted, maxLines = 1)
+}
+
+@Composable
 private fun RowTime(
-    thread: ThreadSummary,
     indicator: ThreadIndicator,
     mark: RowMark,
-    now: Long,
-    connection: ConnectionStatus,
+    statusAnchorMillis: Long?,
+    rowTimeAnchorMillis: Long?,
+    minuteClock: State<Long>,
     unread: Boolean = false,
     hideDoneDot: Boolean = false,
 ) {
     val c = Tf.colors
-    val time = threadRowTime(thread, now, connection)
-    val status = if (indicator.kind == "ready") "" else threadStatusLabel(thread, now, connection)
+    val fixedClock = LocalFixedClock.current
+    val needsLiveDuration = (indicator.kind == "working" || indicator.kind == "waiting") && statusAnchorMillis != null
+    val now: Long = if (fixedClock != null) {
+        fixedClock
+    } else if (needsLiveDuration && statusAnchorMillis != null) {
+        var liveNow by remember(statusAnchorMillis) { mutableLongStateOf(System.currentTimeMillis()) }
+        var handedOffToMinuteClock by remember(statusAnchorMillis) {
+            mutableStateOf((System.currentTimeMillis() - statusAnchorMillis) >= 60_000L)
+        }
+        if (!handedOffToMinuteClock) {
+            PlatformForegroundEffect(statusAnchorMillis) {
+                while (coroutineContext.isActive) {
+                    val current = System.currentTimeMillis()
+                    liveNow = current
+                    val elapsed = (current - statusAnchorMillis).coerceAtLeast(0L)
+                    if (elapsed >= 60_000L) {
+                        handedOffToMinuteClock = true
+                        break
+                    }
+                    delay(nextWorkDurationTickDelay(current, statusAnchorMillis))
+                }
+            }
+        }
+        if (handedOffToMinuteClock) maxOf(liveNow, minuteClock.value) else liveNow
+    } else {
+        minuteClock.value
+    }
+    val workStartedMillis = if (indicator.kind == "working") statusAnchorMillis else null
+    val time = formatThreadRowTime(indicator.kind, workStartedMillis, rowTimeAnchorMillis, now)
+    val status = formatThreadStatusLabel(indicator, statusAnchorMillis, now)
     val unreadPrefix = if (unread) tr("Unread, ", "未读，") else ""
     val description = unreadPrefix + when { status.isBlank() -> time; time.isBlank() || status.endsWith(time) -> status; else -> tr("$status, $time", "$status，$time") }
     Row(Modifier.semantics(mergeDescendants = true) { contentDescription = description },
@@ -989,20 +1391,39 @@ internal fun NewThreadFab(enabled: Boolean, onClick: () -> Unit, modifier: Modif
 @Composable
 internal fun ThreadListLoading(rows: Int = 6) {
     val c = Tf.colors
-    val bar = RoundedCornerShape(4.dp)
+    val animationsOff = rememberAnimationsOff()
+    val pulseState: State<Float>? = if (animationsOff) {
+        null
+    } else {
+        rememberInfiniteTransition(label = "threadListLoading").animateFloat(
+            initialValue = 0.45f,
+            targetValue = 0.95f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "threadListLoadingAlpha",
+        )
+    }
     val loadingDesc = tr("Loading threads", "正在加载对话")
-    // Static placeholders shaped like ThreadRow; the list header's progress bar shows the activity.
-    Column(Modifier.fillMaxWidth().padding(top = 4.dp).semantics(mergeDescendants = true) { contentDescription = loadingDesc }) {
+    // Soft pulsing placeholders shaped like ThreadRow; static when animations are off.
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp)
+            .graphicsLayer { alpha = pulseState?.value ?: 0.78f }
+            .semantics(mergeDescendants = true) { contentDescription = loadingDesc },
+    ) {
         repeat(rows) { index ->
             Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                Box(Modifier.size(40.dp).background(c.s2, RoundedCornerShape(12.dp)))
+                Box(Modifier.size(40.dp).background(c.s2, SkeletonTileShape))
                 Column(Modifier.weight(1f).padding(top = 3.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.fillMaxWidth(if (index % 2 == 0) .62f else .48f).height(12.dp).background(c.s2, bar))
+                        Box(Modifier.fillMaxWidth(if (index % 2 == 0) .62f else .48f).height(12.dp).background(c.s2, SkeletonBarShape))
                         Spacer(Modifier.weight(1f))
-                        Box(Modifier.width(28.dp).height(10.dp).background(c.s2, bar))
+                        Box(Modifier.width(28.dp).height(10.dp).background(c.s2, SkeletonBarShape))
                     }
-                    Box(Modifier.fillMaxWidth(if (index % 3 == 1) .7f else .9f).height(10.dp).background(c.s2.copy(alpha = .6f), bar))
+                    Box(Modifier.fillMaxWidth(if (index % 3 == 1) .7f else .9f).height(10.dp).background(c.s2.copy(alpha = .6f), SkeletonBarShape))
                 }
             }
         }

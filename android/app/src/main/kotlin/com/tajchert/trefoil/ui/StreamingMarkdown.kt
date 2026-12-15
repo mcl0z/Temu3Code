@@ -21,10 +21,10 @@ import androidx.compose.ui.text.SpanStyle
 import kotlinx.coroutines.flow.first
 
 private val StreamingEaseOut = CubicBezierEasing(0f, 0f, 0.2f, 1f)
-private const val STREAMING_BLOCK_REVEAL_MS = 600
-private const val STREAMING_TAIL_FADE_MS = 260
-private const val STREAMING_TAIL_FADE_STEPS = 5
-private const val STREAMING_MAX_TAIL_FADE_BASE_LENGTH = 8_000
+private const val STREAMING_BLOCK_REVEAL_MS = 420
+private const val STREAMING_TAIL_FADE_MS = 160
+private const val STREAMING_TAIL_FADE_STEPS = 4
+private const val STREAMING_MAX_TAIL_FADE_BASE_LENGTH = 1_800
 
 /**
  * Tracks streaming reply IDs that have already mounted, so remounting after scroll recycling
@@ -226,17 +226,36 @@ private object SettledMarkdownCache {
     }
 }
 
+private const val STREAMING_MARKDOWN_CACHE_LIMIT = 16
+
+private object StreamingMarkdownCache {
+    private val lock = Any()
+    private val entries = object : LinkedHashMap<String, List<MdNode>>(STREAMING_MARKDOWN_CACHE_LIMIT, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<MdNode>>?): Boolean =
+            size > STREAMING_MARKDOWN_CACHE_LIMIT
+    }
+
+    fun get(text: String): List<MdNode>? = synchronized(lock) { entries[text] }
+
+    fun put(text: String, nodes: List<MdNode>) {
+        if (text.isEmpty() || text.length > SETTLED_MARKDOWN_CACHE_MAX_CHARS) return
+        synchronized(lock) { entries[text] = nodes }
+    }
+}
+
 @Composable
 internal fun rememberStreamingMarkdownNodes(text: String, streaming: Boolean): List<MdNode> {
     val parser = remember { IncrementalMarkdownParser() }
     return remember(text, streaming) {
-        if (!streaming) {
-            SettledMarkdownCache.get(text)?.let { return@remember it }
+        if (streaming) {
+            StreamingMarkdownCache.get(text)?.let { return@remember it }
+            val parsed = parser.parse(text, streaming = true)
+            StreamingMarkdownCache.put(text, parsed)
+            return@remember parsed
         }
-        val parsed = parser.parse(text, streaming)
-        if (!streaming) {
-            SettledMarkdownCache.put(text, parsed)
-        }
+        SettledMarkdownCache.get(text)?.let { return@remember it }
+        val parsed = parser.parse(text, streaming = false)
+        SettledMarkdownCache.put(text, parsed)
         parsed
     }
 }

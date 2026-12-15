@@ -3,6 +3,17 @@
  */
 package com.tajchert.trefoil.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -323,7 +334,10 @@ internal fun MessageRow(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (user && showMetadata) {
                     val onRewind = LocalMessageRewind.current
-                    val canRewind = onRewind != null && LocalConversationExtras.current.resolveRollbackTarget?.invoke(message) != null
+                    val rollbackResolver = LocalConversationExtras.current.resolveRollbackTarget
+                    val canRewind = remember(message, onRewind, rollbackResolver) {
+                        onRewind != null && rollbackResolver?.invoke(message) != null
+                    }
                     if (canRewind) {
                         TfIconButton(
                             Icons.Default.History,
@@ -337,7 +351,9 @@ internal fun MessageRow(
                     }
                 }
                 val timestampFormat = LocalTimestampFormat.current
-                val time = if (showMetadata) messageTime(message.updatedAt ?: message.createdAt, timestampFormat) else null
+                val time = remember(message.updatedAt, message.createdAt, timestampFormat, showMetadata) {
+                    if (showMetadata) messageTime(message.updatedAt ?: message.createdAt, timestampFormat) else null
+                }
                 time?.let { Text((if (!user) "T3 · " else "") + it, Modifier.padding(top = 6.dp, end = if (user) 4.dp else 0.dp), style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.muted) }
                 if (user && deliveryStatus != null) {
                     TelegramDeliveryTicks(
@@ -347,9 +363,12 @@ internal fun MessageRow(
                 }
                 // Wide column: with no timestamp in front, pull the 48dp button left so its glyph lines up with the prose edge (the hit area keeps its size).
                 if (!user && showMetadata) {
+                    val resolvedShareTitle = remember(shareTitle, message.text) {
+                        shareTitle?.takeIf { it.isNotBlank() } ?: deriveShareTitle(message.text)
+                    }
                     AssistantMessageActionBar(
                         message = message,
-                        suggestedTitle = shareTitle?.takeIf { it.isNotBlank() } ?: deriveShareTitle(message.text),
+                        suggestedTitle = resolvedShareTitle,
                         offsetForWide = layout.wide && time == null,
                     )
                 }
@@ -556,6 +575,42 @@ internal fun WorkIcon.toImageVector(): ImageVector = when (this) {
 
 private val WorkIcon.vector: ImageVector get() = toImageVector()
 
+@Composable
+private fun RotatingChevron(
+    expanded: Boolean,
+    contentDescription: String?,
+    size: androidx.compose.ui.unit.Dp = 14.dp,
+    tint: Color = Tf.colors.muted,
+) {
+    val animationsOff = rememberAnimationsOff()
+    val angleState = animateFloatAsState(
+        targetValue = if (expanded) 90f else 0f,
+        animationSpec = tween(durationMillis = if (animationsOff) 0 else 180, easing = ComposerEmphasizedDecelerate),
+        label = "disclosure-chevron",
+    )
+    Icon(
+        TfIcons.ChevronRight,
+        contentDescription = contentDescription,
+        modifier = Modifier.size(size).graphicsLayer { rotationZ = angleState.value },
+        tint = tint,
+    )
+}
+
+@Composable
+private fun DisclosureAnimatedContent(
+    visible: Boolean,
+    content: @Composable () -> Unit,
+) {
+    val animationsOff = rememberAnimationsOff()
+    AnimatedVisibility(
+        visible = visible,
+        enter = if (animationsOff) EnterTransition.None else expandVertically(tween(200, easing = ComposerEmphasizedDecelerate)) + fadeIn(tween(150)),
+        exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(170, easing = ComposerEmphasizedAccelerate)) + fadeOut(tween(110)),
+    ) {
+        content()
+    }
+}
+
 /** One 26dp row: icon (or spinner) + single-line label + optional trailing content + small chevron when it toggles something. */
 @Composable
 private fun WorkRow(
@@ -591,7 +646,7 @@ private fun WorkRow(
             else Text(label, Modifier.weight(1f, fill = false), style = style, color = labelColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         trailing()
-        if (expanded != null) Icon(if (expanded) TfIcons.ChevronDown else TfIcons.ChevronRight, null, Modifier.size(14.dp), tint = c.muted)
+        if (expanded != null) RotatingChevron(expanded = expanded, contentDescription = null, size = 14.dp, tint = c.muted)
     }
 }
 
@@ -610,20 +665,22 @@ internal fun CompletedWork(
             .semantics { stateDescription = stateDesc }.padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(work.label, Modifier.weight(1f, fill = false), style = WorkRowText, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Icon(if (expanded) TfIcons.ChevronDown else TfIcons.ChevronRight, toggleLabel, Modifier.size(14.dp), tint = c.muted)
+            RotatingChevron(expanded = expanded, contentDescription = toggleLabel, size = 14.dp, tint = c.muted)
         }
         HorizontalDivider(color = c.line)
-        if (expanded) Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            work.entries.forEachIndexed { index, entry ->
-                val prev = work.entries.getOrNull(index - 1)
-                val extraTop = if (prev != null && (prev is ConversationEntry.Message || entry is ConversationEntry.Message)) 4.dp else 0.dp
-                key(entry.key) {
-                    Box(if (extraTop > 0.dp) Modifier.padding(top = extraTop) else Modifier) {
-                        when (entry) {
-                            is ConversationEntry.Message -> MessageRow(entry.message, false, false)
-                            is ConversationEntry.Activities -> if (entry.isSubagentGroup) SubagentActivityRows(entry.activities, subagents, onOpenThread, onOpenAgents)
-                                else WorkGroup(entry.activities, live = false, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity)
-                            is ConversationEntry.HtmlRender, is ConversationEntry.Work -> Unit
+        DisclosureAnimatedContent(visible = expanded) {
+            Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                work.entries.forEachIndexed { index, entry ->
+                    val prev = work.entries.getOrNull(index - 1)
+                    val extraTop = if (prev != null && (prev is ConversationEntry.Message || entry is ConversationEntry.Message)) 4.dp else 0.dp
+                    key(entry.key) {
+                        Box(if (extraTop > 0.dp) Modifier.padding(top = extraTop) else Modifier) {
+                            when (entry) {
+                                is ConversationEntry.Message -> MessageRow(entry.message, false, false)
+                                is ConversationEntry.Activities -> if (entry.isSubagentGroup) SubagentActivityRows(entry.activities, subagents, onOpenThread, onOpenAgents)
+                                    else WorkGroup(entry.activities, live = false, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity)
+                                is ConversationEntry.HtmlRender, is ConversationEntry.Work -> Unit
+                            }
                         }
                     }
                 }
@@ -661,8 +718,10 @@ internal fun WorkGroup(activities: List<ToolActivity>, live: Boolean = false, ca
             WorkRow(summary.icon.vector, c.muted.copy(alpha = .7f), label, c.muted, expanded, { expanded = !expanded },
                 if (expanded) tr("Collapse work details", "折叠工作详情") else tr("Expand work details", "展开工作详情"),
                 spinner = running != null, description = if (description.isEmpty()) null else (listOf(base) + description).joinToString(tr(", ", "，")))
-            if (expanded) Column(Modifier.padding(start = 16.dp)) {
-                visible.forEach { activity -> key(activity.id) { WorkEntry(activity, single = false, live = live, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity) } }
+            DisclosureAnimatedContent(visible = expanded) {
+                Column(Modifier.padding(start = 16.dp)) {
+                    visible.forEach { activity -> key(activity.id) { WorkEntry(activity, single = false, live = live, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity) } }
+                }
             }
         }
         if (images.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 24.dp, top = 4.dp, bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -727,7 +786,7 @@ private fun WorkEntry(activity: ToolActivity, single: Boolean, live: Boolean, ca
                 Text("−$removed", style = TrefoilType.mono, color = c.red)
             }
         }
-        if (expanded && hasDetail) {
+        DisclosureAnimatedContent(visible = expanded && hasDetail) {
             // With checkpoints the turn's diff has its own screen: the row keeps its +/- and opens Changes instead of dumping the raw diff.
             val changes = LocalChangesEntry.current
             if (changes != null && activity.kind == "file_change") {
@@ -1130,22 +1189,19 @@ private fun WorkflowScriptMessageBubble(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Icon(
-                    if (expanded) TfIcons.ChevronDown else TfIcons.ChevronRight,
-                    contentDescription = null,
-                    modifier = Modifier.size(15.dp),
-                    tint = c.muted,
-                )
+                RotatingChevron(expanded = expanded, contentDescription = null, size = 15.dp, tint = c.muted)
             }
-            if (expanded && script.isNotBlank()) {
-                HorizontalDivider(color = c.line)
-                SelectionContainer {
-                    Text(
-                        text = script,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        style = TrefoilType.mono,
-                        color = c.text,
-                    )
+            DisclosureAnimatedContent(visible = expanded && script.isNotBlank()) {
+                Column(Modifier.fillMaxWidth()) {
+                    HorizontalDivider(color = c.line)
+                    SelectionContainer {
+                        Text(
+                            text = script,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            style = TrefoilType.mono,
+                            color = c.text,
+                        )
+                    }
                 }
             }
         }
@@ -1252,11 +1308,17 @@ private fun UserMessageBubble(
     val bubbleShape = if (expanded) RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp) else RoundedCornerShape(20.dp)
     val toggleLabel = if (expanded) tr("Collapse message", "收起长消息") else tr("Expand message", "展开长消息")
 
+    val animationsOff = rememberAnimationsOff()
     Surface(
         shape = bubbleShape,
         color = c.s2,
         contentColor = c.text,
-        modifier = modifier.testTag("user-message-bubble"),
+        modifier = modifier
+            .then(
+                if (animationsOff) Modifier
+                else Modifier.animateContentSize(animationSpec = tween(200, easing = ComposerEmphasizedDecelerate)),
+            )
+            .testTag("user-message-bubble"),
     ) {
         if (!expanded) {
             val hasReference = !summary.referenceLabel.isNullOrBlank()

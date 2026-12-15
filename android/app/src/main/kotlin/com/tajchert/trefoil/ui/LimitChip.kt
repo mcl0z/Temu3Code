@@ -1,6 +1,8 @@
 package com.tajchert.trefoil.ui
 
-import androidx.compose.foundation.Canvas
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -9,12 +11,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -75,6 +79,14 @@ internal fun rememberLimitArcs(providers: List<ProviderInstance>, order: List<St
     return kept[0]
 }
 
+private val LimitChipPillShape = RoundedCornerShape(16.dp)
+
+@Composable
+internal fun rememberLimitArcsTooltip(arcs: List<LimitArc>): String {
+    val lang = appLanguageOverride
+    return remember(arcs, lang) { limitArcsTooltip(arcs) }
+}
+
 /** One ring as drawn: the share left and its pace color. */
 @Immutable
 internal data class LimitRing(val percent: Int, val color: Color)
@@ -118,7 +130,7 @@ internal fun LimitChip(
             ),
         contentAlignment = Alignment.Center,
     ) {
-        Row(Modifier.height(32.dp).background(c.s2, RoundedCornerShape(16.dp)).padding(horizontal = if (shown.isEmpty()) 9.dp else 5.dp),
+        Row(Modifier.height(32.dp).background(c.s2, LimitChipPillShape).padding(horizontal = if (shown.isEmpty()) 9.dp else 5.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             if (shown.isEmpty()) Icon(TfIcons.Gauge, null, Modifier.size(18.dp), tint = c.muted)
             else LimitRings(shown)
@@ -153,6 +165,16 @@ internal fun LimitRings(
     LimitRingsCanvas(rings = rings, sizeDp = sizeDp, highlightIndex = highlightIndex)
 }
 
+private class CachedLimitRingGeometry(
+    val drawColor: Color,
+    val trackColor: Color,
+    val topLeft: Offset,
+    val arcSize: Size,
+    val capDegrees: Float,
+    val targetSweep: Float,
+    val reached: Boolean,
+)
+
 @Composable
 private fun LimitRingsCanvas(
     rings: List<LimitRing>,
@@ -163,31 +185,82 @@ private fun LimitRingsCanvas(
     val baseSize = ringsSize(count).toFloat()
     val targetSize = sizeDp?.value ?: baseSize
     val scale = (targetSize / baseSize).coerceAtLeast(1f)
-    Canvas(Modifier.size(targetSize.dp)) {
-        val width = (ringStroke(count) * scale).dp.toPx()
-        val step = width + (ringGap(count) * scale).dp.toPx()
-        val round = Stroke(width = width, cap = StrokeCap.Round)
-        rings.forEachIndexed { index, (percent, color) ->
-            val dimmed = highlightIndex != null && highlightIndex != index
-            val drawColor = if (dimmed) color.copy(alpha = 0.28f) else color
-            val inset = width / 2 + index * step
-            val topLeft = Offset(inset, inset)
-            val arc = Size(size.width - inset * 2, size.height - inset * 2)
-            // An empty ring has only its track to carry the color, so that track is stronger.
-            drawArc(drawColor.copy(alpha = if (dimmed) 0.12f else if (percent <= 0) 0.5f else 0.24f), 0f, 360f, false, topLeft, arc, style = round)
-            val sweep = 360f * percent.coerceIn(0, 100) / 100f
-            val cap = Math.toDegrees((width / 2 / (arc.width / 2)).toDouble()).toFloat()
-            val capped = roundCapSweep(sweep, cap)
-            when {
-                // A reached limit keeps a dot at 12 o'clock, so the ring still reads as a ring that ran out.
-                percent <= 0 -> drawArc(drawColor, -90f, 0.1f, false, topLeft, arc, style = round)
-                // The caps are part of the length, so the arc starts and ends where the share does.
-                capped != null -> drawArc(drawColor, if (capped >= 360f) -90f else -90f + cap, capped, false, topLeft, arc, style = round)
-                // Too short for two round caps: a flat sliver of the true length.
-                else -> drawArc(drawColor, -90f, sweep, false, topLeft, arc, style = Stroke(width = width, cap = StrokeCap.Butt))
+    val animationsOff = rememberAnimationsOff()
+    val animatedSweeps: List<State<Float>>? = if (animationsOff) {
+        null
+    } else {
+        val list = ArrayList<State<Float>>(MaxLimitRings)
+        for (index in 0 until MaxLimitRings) {
+            val target = if (index < rings.size) {
+                360f * rings[index].percent.coerceIn(0, 100) / 100f
+            } else {
+                0f
             }
+            list.add(
+                animateFloatAsState(
+                    targetValue = target,
+                    animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
+                    label = "limitRingSweep$index",
+                ),
+            )
         }
+        list
     }
+    Spacer(
+        Modifier
+            .size(targetSize.dp)
+            .drawWithCache {
+                val width = (ringStroke(count) * scale).dp.toPx()
+                val step = width + (ringGap(count) * scale).dp.toPx()
+                val roundStroke = Stroke(width = width, cap = StrokeCap.Round)
+                val buttStroke = Stroke(width = width, cap = StrokeCap.Butt)
+                val geometries = Array(rings.size) { index ->
+                    val (percent, color) = rings[index]
+                    val dimmed = highlightIndex != null && highlightIndex != index
+                    val drawColor = if (dimmed) color.copy(alpha = 0.28f) else color
+                    val trackColor = drawColor.copy(alpha = if (dimmed) 0.12f else if (percent <= 0) 0.5f else 0.24f)
+                    val inset = width / 2f + index * step
+                    val topLeft = Offset(inset, inset)
+                    val arcSize = Size(size.width - inset * 2f, size.height - inset * 2f)
+                    val capDegrees = if (arcSize.width > 0f) {
+                        Math.toDegrees((width / 2.0 / (arcSize.width / 2.0))).toFloat()
+                    } else {
+                        0f
+                    }
+                    CachedLimitRingGeometry(
+                        drawColor = drawColor,
+                        trackColor = trackColor,
+                        topLeft = topLeft,
+                        arcSize = arcSize,
+                        capDegrees = capDegrees,
+                        targetSweep = 360f * percent.coerceIn(0, 100) / 100f,
+                        reached = percent <= 0,
+                    )
+                }
+                onDrawBehind {
+                    for (index in geometries.indices) {
+                        val ring = geometries[index]
+                        val sweep = (animatedSweeps?.getOrNull(index)?.value ?: ring.targetSweep).coerceIn(0f, 360f)
+                        // An empty ring has only its track to carry the color, so that track is stronger.
+                        drawArc(ring.trackColor, 0f, 360f, false, ring.topLeft, ring.arcSize, style = roundStroke)
+                        val capped = roundCapSweep(sweep, ring.capDegrees)
+                        when {
+                            // A reached limit keeps a dot at 12 o'clock, so the ring still reads as a ring that ran out.
+                            ring.reached && sweep <= 0.1f ->
+                                drawArc(ring.drawColor, -90f, 0.1f, false, ring.topLeft, ring.arcSize, style = roundStroke)
+                            // The caps are part of the length, so the arc starts and ends where the share does.
+                            capped != null ->
+                                drawArc(ring.drawColor, if (capped >= 360f) -90f else -90f + ring.capDegrees, capped, false, ring.topLeft, ring.arcSize, style = roundStroke)
+                            // Too short for two round caps: a flat sliver of the true length.
+                            sweep > 0f ->
+                                drawArc(ring.drawColor, -90f, sweep, false, ring.topLeft, ring.arcSize, style = buttStroke)
+                            else ->
+                                drawArc(ring.drawColor, -90f, 0.1f, false, ring.topLeft, ring.arcSize, style = roundStroke)
+                        }
+                    }
+                }
+            },
+    )
 }
 
 /** Severity of a "% left" value; retained for Watch usage surfaces. */

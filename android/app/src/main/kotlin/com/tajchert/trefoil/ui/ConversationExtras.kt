@@ -141,7 +141,7 @@ internal fun ConversationFindBarHost(
 internal fun ConversationRewindHost(
     message: ConversationMessage?,
     target: RollbackTarget?,
-    currentDraft: String,
+    currentDraft: () -> String,
     onDismiss: () -> Unit,
     onRestored: (String) -> Unit,
 ) {
@@ -164,7 +164,7 @@ internal fun ConversationRewindHost(
                 val result = handler(target, restoreFiles)
                 busy = false
                 if (result.isSuccess) {
-                    onRestored(buildRestoredDraftText(message, currentDraft))
+                    onRestored(buildRestoredDraftText(message, currentDraft()))
                 } else {
                     error = result.exceptionOrNull()?.message ?: l10n("Rollback failed. Try again.", "回滚失败，请重试。")
                 }

@@ -709,27 +709,63 @@ private fun MdNodeView(
         }
         is MdNode.ListBlock -> Column(prose, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             node.items.forEachIndexed { itemIndex, item ->
-                Row(Modifier.padding(start = (item.depth * 20).dp), verticalAlignment = Alignment.Top) {
-                    if (item.checked != null) {
-                        Box(Modifier.padding(top = 4.dp, end = 8.dp).size(16.dp).clip(RoundedCornerShape(4.dp))
-                            .background(if (item.checked) c.accent else Color.Transparent)
-                            .border(1.5.dp, if (item.checked) c.accent else c.muted, RoundedCornerShape(4.dp)), contentAlignment = Alignment.Center) {
-                            if (item.checked) Icon(Icons.Default.Check, null, Modifier.size(12.dp), tint = c.onAccent)
-                        }
-                    } else Text(item.marker, Modifier.widthIn(min = 20.dp).padding(end = 4.dp), style = bodyStyle, color = quoteColor)
-                    val itemColor = if (item.checked == true) quoteColor else bodyColor
-                    val isLastItem = itemIndex == node.items.lastIndex
-                    val itemText = rememberOptionalTailText(
-                        base = rememberInline(item.text, codeSize = codeSizeSp.sp, mutedTone = mutedTone),
+                val isLastItem = itemIndex == node.items.lastIndex
+                key(itemIndex) {
+                    MdListItemRow(
+                        item = item,
+                        bodyStyle = bodyStyle,
+                        bodyColor = bodyColor,
+                        quoteColor = quoteColor,
+                        codeSizeSp = codeSizeSp,
+                        mutedTone = mutedTone,
                         trackTail = trackTail && isLastItem,
                         tailFadeActive = tailFadeActive && isLastItem,
-                        textColor = itemColor,
                     )
-                    Text(itemText, Modifier.weight(1f), style = bodyStyle, color = itemColor)
                 }
             }
         }
-        is MdNode.Table -> MdTable(node, cellTextColor = bodyColor, mutedTone = mutedTone)
+        is MdNode.Table -> MdTable(node, cellTextColor = bodyColor, mutedTone = mutedTone, streaming = streaming)
+    }
+}
+
+private val ListCheckboxShape = RoundedCornerShape(4.dp)
+
+@Composable
+private fun MdListItemRow(
+    item: MdListItem,
+    bodyStyle: androidx.compose.ui.text.TextStyle,
+    bodyColor: Color,
+    quoteColor: Color,
+    codeSizeSp: Float,
+    mutedTone: Boolean,
+    trackTail: Boolean,
+    tailFadeActive: Boolean,
+) {
+    val c = Tf.colors
+    Row(Modifier.padding(start = (item.depth * 20).dp), verticalAlignment = Alignment.Top) {
+        if (item.checked != null) {
+            Box(
+                Modifier
+                    .padding(top = 4.dp, end = 8.dp)
+                    .size(16.dp)
+                    .clip(ListCheckboxShape)
+                    .background(if (item.checked) c.accent else Color.Transparent)
+                    .border(1.5.dp, if (item.checked) c.accent else c.muted, ListCheckboxShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (item.checked) Icon(Icons.Default.Check, null, Modifier.size(12.dp), tint = c.onAccent)
+            }
+        } else {
+            Text(item.marker, Modifier.widthIn(min = 20.dp).padding(end = 4.dp), style = bodyStyle, color = quoteColor)
+        }
+        val itemColor = if (item.checked == true) quoteColor else bodyColor
+        val itemText = rememberOptionalTailText(
+            base = rememberInline(item.text, codeSize = codeSizeSp.sp, mutedTone = mutedTone),
+            trackTail = trackTail,
+            tailFadeActive = tailFadeActive,
+            textColor = itemColor,
+        )
+        Text(itemText, Modifier.weight(1f), style = bodyStyle, color = itemColor)
     }
 }
 
@@ -970,6 +1006,8 @@ private fun MarkdownSegmentItem(
 }
 
 private const val TABLE_SKIP_MIN_INTRINSIC_CELLS = 60
+private const val TABLE_STREAMING_SKIP_MIN_INTRINSIC_CELLS = 20
+private val TableOuterShape = RoundedCornerShape(10.dp)
 
 private class TableMeasureCache {
     var widths: IntArray? = null
@@ -977,13 +1015,64 @@ private class TableMeasureCache {
 }
 
 @Composable
-private fun MdTable(table: MdNode.Table, cellTextColor: Color = Color.Unspecified, mutedTone: Boolean = false) {
+private fun MdTableCell(
+    raw: String,
+    header: Boolean,
+    align: MdAlign,
+    lastCol: Boolean,
+    lastRow: Boolean,
+    cellStyle: androidx.compose.ui.text.TextStyle,
+    resolvedCellColor: Color,
+    mutedTone: Boolean,
+) {
+    val c = Tf.colors
+    val borderColor = c.line
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(if (header) c.s2 else Color.Transparent)
+            .drawWithCache {
+                val t = 1.dp.toPx()
+                val rightOffset = Offset(size.width - t, 0f)
+                val rightSize = Size(t, size.height)
+                val bottomOffset = Offset(0f, size.height - t)
+                val bottomSize = Size(size.width, t)
+                onDrawBehind {
+                    if (!lastCol) drawRect(borderColor, rightOffset, rightSize)
+                    if (!lastRow) drawRect(borderColor, bottomOffset, bottomSize)
+                }
+            }
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+    ) {
+        Text(
+            rememberInline(raw, 12.5.sp, if (header) c.s3 else c.s2, mutedTone = mutedTone),
+            Modifier.fillMaxWidth(),
+            style = cellStyle.copy(
+                fontWeight = if (header) FontWeight.SemiBold else cellStyle.fontWeight,
+                textAlign = when (align) {
+                    MdAlign.Start -> TextAlign.Start
+                    MdAlign.Center -> TextAlign.Center
+                    MdAlign.End -> TextAlign.End
+                },
+            ),
+            color = resolvedCellColor,
+        )
+    }
+}
+
+@Composable
+private fun MdTable(
+    table: MdNode.Table,
+    cellTextColor: Color = Color.Unspecified,
+    mutedTone: Boolean = false,
+    streaming: Boolean = false,
+) {
     val c = Tf.colors
     val resolvedCellColor = if (cellTextColor != Color.Unspecified) cellTextColor else c.text
     val clipboard = LocalClipboardManager.current
     val cols = table.header.size
     if (cols == 0) return
-    val shape = RoundedCornerShape(10.dp)
+    val shape = TableOuterShape
     val cellStyle = TrefoilType.message.copy(fontSize = 13.5.sp, lineHeight = 19.sp)
     val rowCount = table.rows.size + 1
     val wide = LocalConversationLayout.current.wide
@@ -1056,18 +1145,16 @@ private fun MdTable(table: MdNode.Table, cellTextColor: Color = Color.Unspecifie
                         val header = r == 0
                         val raw = if (header) table.header[col] else table.rows[r - 1][col]
                         val align = table.align.getOrElse(col) { MdAlign.Start }
-                        val lastCol = col == cols - 1
-                        val lastRow = r == rowCount - 1
-                        Box(Modifier.fillMaxSize().background(if (header) c.s2 else Color.Transparent).drawBehind {
-                            val t = 1.dp.toPx()
-                            if (!lastCol) drawRect(c.line, Offset(size.width - t, 0f), Size(t, size.height))
-                            if (!lastRow) drawRect(c.line, Offset(0f, size.height - t), Size(size.width, t))
-                        }.padding(horizontal = 10.dp, vertical = 8.dp)) {
-                            Text(rememberInline(raw, 12.5.sp, if (header) c.s3 else c.s2, mutedTone = mutedTone), Modifier.fillMaxWidth(),
-                                style = cellStyle.copy(fontWeight = if (header) FontWeight.SemiBold else cellStyle.fontWeight,
-                                    textAlign = when (align) { MdAlign.Start -> TextAlign.Start; MdAlign.Center -> TextAlign.Center; MdAlign.End -> TextAlign.End }),
-                                color = resolvedCellColor)
-                        }
+                        MdTableCell(
+                            raw = raw,
+                            header = header,
+                            align = align,
+                            lastCol = col == cols - 1,
+                            lastRow = r == rowCount - 1,
+                            cellStyle = cellStyle,
+                            resolvedCellColor = resolvedCellColor,
+                            mutedTone = mutedTone,
+                        )
                     }
                 }) { measurables, _ ->
                     val widths = measureCache.widths ?: run {
@@ -1079,8 +1166,9 @@ private fun MdTable(table: MdNode.Table, cellTextColor: Color = Color.Unspecifie
                         val computed = if (available == Constraints.Infinity || natural.sum() <= available) {
                             natural
                         } else {
-                            // Large tables skip expensive per-cell minIntrinsicWidth scans and shrink down to minW.
-                            val tightest = if (rowCount * cols > TABLE_SKIP_MIN_INTRINSIC_CELLS) {
+                            // Large or streaming tables skip expensive per-cell minIntrinsicWidth scans and shrink down to minW.
+                            val skipThreshold = if (streaming) TABLE_STREAMING_SKIP_MIN_INTRINSIC_CELLS else TABLE_SKIP_MIN_INTRINSIC_CELLS
+                            val tightest = if (rowCount * cols > skipThreshold) {
                                 IntArray(cols) { col -> minW.coerceAtMost(natural[col]) }
                             } else {
                                 IntArray(cols) { col ->

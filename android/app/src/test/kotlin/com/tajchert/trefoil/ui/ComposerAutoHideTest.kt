@@ -184,4 +184,31 @@ class ComposerAutoHideTest {
         compose.onNodeWithContentDescription("Send message").performClick()
         compose.onNodeWithText("Animate this send").assertExists()
     }
+
+    @Test fun autoHideControllerAvoidsRecompositionOnSubThresholdScrollDeltas() {
+        val controller = ComposerAutoHideController()
+        var recompositions = 0
+        compose.setContent {
+            val collapsed = controller.collapsed
+            recompositions++
+            androidx.compose.material3.Text(if (collapsed) "collapsed" else "expanded")
+        }
+        compose.waitForIdle()
+        val baseline = recompositions
+        // Sub-threshold deltas mutate only the plain float accumulator and must not recompose readers.
+        repeat(6) {
+            controller.step(consumedY = 5f, totalDownwardY = 5f, collapseThresholdPx = 50f, expandThresholdPx = 30f, canCollapse = true)
+        }
+        compose.waitForIdle()
+        assertFalse(controller.collapsed)
+        assertEquals(baseline, recompositions)
+        // Crossing threshold flips collapsed once and triggers exactly one recomposition.
+        controller.step(consumedY = 25f, totalDownwardY = 25f, collapseThresholdPx = 50f, expandThresholdPx = 30f, canCollapse = true)
+        compose.waitForIdle()
+        assertTrue(controller.collapsed)
+        assertEquals(baseline + 1, recompositions)
+        controller.reset()
+        compose.waitForIdle()
+        assertFalse(controller.collapsed)
+    }
 }

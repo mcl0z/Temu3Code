@@ -106,5 +106,29 @@ class ThreadSwitchTest {
         assertEquals(3, setOf(timelineContentType(user), timelineContentType(assistant), timelineContentType(tool)).size)
     }
 
+    @Test fun foldMemoFastPatchesStreamingTailPreservingEarlierEntries() {
+        val memo = TimelineFoldMemo()
+        val u0 = ConversationMessage("u0", "user", "Hello", ordinal = 0)
+        val a0 = ConversationMessage("a0", "assistant", "Done", runId = "r0", ordinal = 1)
+        val u1 = ConversationMessage("u1", "user", "Stream", ordinal = 2)
+        val stream1 = ConversationMessage("a1", "assistant", "Part 1", runId = "r1", ordinal = 3, streaming = true)
+        val acts = listOf(ToolActivity("act0", "command_execution", "ls", runId = "r0", status = "completed", ordinal = 1))
+        val runs = listOf(ConversationRun("r0", ordinal = 0, status = "completed", completedAt = "2026-12-01T00:00:02Z"))
+        val list1 = listOf(u0, a0, u1, stream1)
+        val folded1 = memo.fold("t1", list1, acts, activeRunId = "r1", runs = runs)
+
+        val stream2 = stream1.copy(text = "Part 1 + Part 2")
+        val list2 = listOf(u0, a0, u1, stream2)
+        val folded2 = memo.fold("t1", list2, acts, activeRunId = "r1", runs = runs)
+
+        val expectedFull = foldConversationTimeline(conversationTimeline(list2, acts), activeRunId = "r1", runs = runs)
+        assertEquals(expectedFull, folded2)
+        // Earlier folded entries keep identical references instead of being reconstructed.
+        for (i in 0 until folded1.lastIndex) {
+            assertSame("entry $i should be preserved", folded1[i], folded2[i])
+        }
+        assertEquals("Part 1 + Part 2", folded2.last().message.text)
+    }
+
     private val ConversationEntry.message get() = (this as ConversationEntry.Message).message
 }

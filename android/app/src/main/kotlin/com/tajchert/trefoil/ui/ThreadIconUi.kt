@@ -15,6 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -73,8 +74,35 @@ internal val THREAD_ICON_PALETTES: List<ThreadIconPalette> = listOf(
     ThreadIconPalette("slate", "Slate", "石墨灰", Color(0xFF5A6577), Color(0xFF333B47)),
 )
 
+private val ThreadIconPaletteById: Map<String, ThreadIconPalette> =
+    THREAD_ICON_PALETTES.associateBy { it.id }
+
+private val ThreadIconPaletteBrushes: Map<String, Brush> =
+    THREAD_ICON_PALETTES.associate { it.id to Brush.linearGradient(listOf(it.start, it.end)) }
+
+private val AvatarRoundedShape40 = RoundedCornerShape((40f * 0.28f).dp)
+private val AvatarRoundedShape32 = RoundedCornerShape((32f * 0.28f).dp)
+private val AvatarRoundedShape68 = RoundedCornerShape((68f * 0.28f).dp)
+private val AvatarRoundedShape24 = RoundedCornerShape((24f * 0.28f).dp)
+private val IconEditorPreviewShape = RoundedCornerShape(14.dp)
+private val IconEditorFieldShape = RoundedCornerShape(12.dp)
+private val IconEditorToggleShape = RoundedCornerShape(10.dp)
+
 internal fun threadIconPalette(id: String): ThreadIconPalette =
-    THREAD_ICON_PALETTES.firstOrNull { it.id == id } ?: THREAD_ICON_PALETTES.first()
+    ThreadIconPaletteById[id] ?: THREAD_ICON_PALETTES.first()
+
+private fun threadIconPaletteBrush(palette: ThreadIconPalette): Brush =
+    ThreadIconPaletteBrushes[palette.id] ?: Brush.linearGradient(listOf(palette.start, palette.end))
+
+@Composable
+private fun rememberThreadIconShape(circle: Boolean, size: Dp): Shape = when {
+    circle -> CircleShape
+    size == 40.dp -> AvatarRoundedShape40
+    size == 32.dp -> AvatarRoundedShape32
+    size == 68.dp -> AvatarRoundedShape68
+    size == 24.dp -> AvatarRoundedShape24
+    else -> remember(size) { RoundedCornerShape((size.value * 0.28f).dp) }
+}
 
 internal fun threadIconKey(environmentId: String?, threadId: String): String =
     "${environmentId.orEmpty()}:$threadId"
@@ -163,26 +191,31 @@ internal fun CustomThreadIconBox(
     capFontScale: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    val shape = if (spec.circle) CircleShape else RoundedCornerShape((size.value * 0.28f).dp)
+    val shape = rememberThreadIconShape(spec.circle, size)
     val density = LocalDensity.current
     when (spec) {
         is ThreadIconSpec.TextBadge -> {
             val palette = remember(spec.paletteId) { threadIconPalette(spec.paletteId) }
-            val text = spec.text.trim().take(4).ifBlank { "?" }
-            val len = text.codePointCount(0, text.length)
-            val baseRatio = when {
-                len <= 1 -> 0.48f
-                len == 2 -> 0.37f
-                len == 3 -> 0.30f
-                else -> 0.26f
+            val brush = remember(palette.id) { threadIconPaletteBrush(palette) }
+            val badgeMetrics = remember(spec.text) {
+                val resolved = spec.text.trim().take(4).ifBlank { "?" }
+                val count = resolved.codePointCount(0, resolved.length)
+                val ratio = when {
+                    count <= 1 -> 0.48f
+                    count == 2 -> 0.37f
+                    count == 3 -> 0.30f
+                    else -> 0.26f
+                }
+                Triple(resolved, count, ratio)
             }
+            val (text, len, baseRatio) = badgeMetrics
             val rawSp = (size.value * baseRatio).coerceAtLeast(8f)
             val fontSize = if (capFontScale) (rawSp / density.fontScale.coerceAtLeast(1f)).sp else rawSp.sp
             Box(
                 modifier = modifier
                     .size(size)
                     .clip(shape)
-                    .background(Brush.linearGradient(listOf(palette.start, palette.end))),
+                    .background(brush),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -309,9 +342,9 @@ internal fun ThreadIconEditorDialog(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(IconEditorPreviewShape)
                         .background(c.s1)
-                        .border(1.dp, c.line, RoundedCornerShape(14.dp))
+                        .border(1.dp, c.line, IconEditorPreviewShape)
                         .padding(vertical = 16.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -339,7 +372,7 @@ internal fun ThreadIconEditorDialog(
                         val selected = mode == idx
                         Surface(
                             onClick = { mode = idx; error = null },
-                            shape = RoundedCornerShape(10.dp),
+                            shape = IconEditorToggleShape,
                             color = if (selected) c.accentSoft else c.s2,
                             border = BorderStroke(1.dp, if (selected) c.accent else c.line),
                             modifier = Modifier.weight(1f).handPointer(),
@@ -371,7 +404,7 @@ internal fun ThreadIconEditorDialog(
                         modifier = Modifier.fillMaxWidth().testTag("thread-icon-text-input"),
                         label = { Text(tr("Text (1–4 chars)", "图标文字（1~4 字）")) },
                         placeholder = { Text(tr("e.g. AI, 运维, K8S", "例如：运维、API、星"), color = c.muted.copy(alpha = 0.7f)) },
-                        shape = RoundedCornerShape(12.dp),
+                        shape = IconEditorFieldShape,
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = c.accent,
                             unfocusedBorderColor = c.line,
@@ -396,7 +429,7 @@ internal fun ThreadIconEditorDialog(
                                     modifier = Modifier
                                         .size(32.dp)
                                         .clip(CircleShape)
-                                        .background(Brush.linearGradient(listOf(palette.start, palette.end)))
+                                        .background(threadIconPaletteBrush(palette))
                                         .then(
                                             if (selected) Modifier.border(2.dp, c.text, CircleShape)
                                             else Modifier.border(1.dp, c.line.copy(alpha = 0.4f), CircleShape),
@@ -418,7 +451,7 @@ internal fun ThreadIconEditorDialog(
                         onClick = { pickImage() },
                         enabled = !importing,
                         modifier = Modifier.fillMaxWidth().height(42.dp).handPointer(!importing),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = IconEditorFieldShape,
                         border = BorderStroke(1.dp, c.line),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = c.text),
                     ) {
@@ -445,7 +478,7 @@ internal fun ThreadIconEditorDialog(
                             singleLine = true,
                             modifier = Modifier.weight(1f),
                             placeholder = { Text(tr("Or paste image file path…", "或输入图片文件路径…"), style = MaterialTheme.typography.bodySmall, color = c.muted.copy(alpha = 0.7f)) },
-                            shape = RoundedCornerShape(12.dp),
+                            shape = IconEditorFieldShape,
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = c.accent,
                                 unfocusedBorderColor = c.line,
@@ -459,7 +492,7 @@ internal fun ThreadIconEditorDialog(
                         FilledTonalButton(
                             onClick = { importSource(manualPath) },
                             enabled = !importing && manualPath.isNotBlank(),
-                            shape = RoundedCornerShape(10.dp),
+                            shape = IconEditorToggleShape,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         ) {
                             Text(tr("Load", "加载"), style = TrefoilType.meta)
@@ -482,7 +515,7 @@ internal fun ThreadIconEditorDialog(
                         val selected = circle == isCircle
                         Surface(
                             onClick = { circle = isCircle },
-                            shape = RoundedCornerShape(10.dp),
+                            shape = IconEditorToggleShape,
                             color = if (selected) c.accentSoft else c.s2,
                             border = BorderStroke(1.dp, if (selected) c.accent else c.line),
                             modifier = Modifier.handPointer(),

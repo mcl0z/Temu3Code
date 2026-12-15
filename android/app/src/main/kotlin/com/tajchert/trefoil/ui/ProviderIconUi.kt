@@ -14,6 +14,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -31,7 +32,23 @@ import com.tajchert.trefoil.ui.platform.parsePlatformHexColor
 import com.tajchert.trefoil.ui.platform.platformProviderColorPainter
 import com.tajchert.trefoil.ui.platform.platformProviderMonoPainter
 
-private val hexAccentColorRegex = Regex("#[0-9a-fA-F]{6}")
+private val ProviderBadgePillShape = RoundedCornerShape(999.dp)
+
+private fun isValidHexAccentColor(value: String): Boolean {
+    if (value.length != 7 || value[0] != '#') return false
+    for (i in 1..6) {
+        val ch = value[i]
+        val isHex = (ch in '0'..'9') || (ch in 'a'..'f') || (ch in 'A'..'F')
+        if (!isHex) return false
+    }
+    return true
+}
+
+private fun parseValidHexAccentColor(raw: String?): Color? {
+    val trimmed = raw?.trim() ?: return null
+    if (!isValidHexAccentColor(trimmed)) return null
+    return parsePlatformHexColor(trimmed)
+}
 
 @Composable
 internal fun ProviderMark(driver: String, description: String?, modifier: Modifier = Modifier) {
@@ -85,7 +102,7 @@ internal fun providerAccountBadgeText(provider: ProviderInstance): String {
 
 internal fun shouldShowProviderAccountBadge(provider: ProviderInstance?, catalog: List<ProviderInstance>): Boolean {
     if (provider == null) return false
-    val hasAccent = provider.accentColor?.trim()?.let { hexAccentColorRegex.matches(it) } == true
+    val hasAccent = provider.accentColor?.trim()?.let(::isValidHexAccentColor) == true
     return hasAccent || catalog.count { it.driver == provider.driver && (!provider.enabled || it.enabled) } > 1
 }
 
@@ -103,19 +120,23 @@ internal fun ProviderAccountMark(
     modifier: Modifier = Modifier,
 ) {
     val c = Tf.colors
-    val showBadge = shouldShowProviderAccountBadge(provider, catalog)
+    val accent = remember(provider?.accentColor) { parseValidHexAccentColor(provider?.accentColor) }
+    val showBadge = remember(provider, catalog, accent) {
+        provider != null && (accent != null || catalog.count { it.driver == provider.driver && (!provider.enabled || it.enabled) } > 1)
+    }
     if (!showBadge || provider == null) {
         ProviderMark(driver, null, modifier.size(iconSize))
         return
     }
-    val accent = provider.accentColor?.trim()?.takeIf { hexAccentColorRegex.matches(it) }?.let(::parsePlatformHexColor)
     val badgeBg = accent ?: c.s3
-    val badgeFg = if (accent != null) {
-        if (badgeBg.luminance() > 0.179f) Color.Black else Color.White
-    } else {
-        c.text
+    val badgeFg = remember(accent, badgeBg, c.text) {
+        if (accent != null) {
+            if (badgeBg.luminance() > 0.179f) Color.Black else Color.White
+        } else {
+            c.text
+        }
     }
-    val tag = providerAccountBadgeText(provider)
+    val tag = remember(provider) { providerAccountBadgeText(provider) }
     val density = LocalDensity.current
     val badgeFontSize = with(density) { minOf(7.5.sp.toDp(), 9.dp).toSp() }
     val badgeLineHeight = with(density) { minOf(9.sp.toDp(), 10.5.dp).toSp() }
@@ -126,8 +147,8 @@ internal fun ProviderAccountMark(
         Box(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .background(badgeBg, RoundedCornerShape(999.dp))
-                .border(BorderStroke(1.dp, badgeBorderColor), RoundedCornerShape(999.dp))
+                .background(badgeBg, ProviderBadgePillShape)
+                .border(BorderStroke(1.dp, badgeBorderColor), ProviderBadgePillShape)
                 .padding(horizontal = 3.dp, vertical = 0.5.dp),
             contentAlignment = Alignment.Center,
         ) {
@@ -148,9 +169,15 @@ internal fun ProviderAccountMark(
 internal fun ThreadProviderStack(stack: List<ProviderInstance>, catalog: List<ProviderInstance>) {
     if (stack.isEmpty()) return
     val current = stack.last()
-    val displayName = providerDisplayName(current)
-    val accent = current.accentColor?.trim()?.takeIf { hexAccentColorRegex.matches(it) }?.let(::parsePlatformHexColor)
-    val showBadge = accent != null || catalog.count { it.driver == current.driver && (!current.enabled || it.enabled) } > 1
+    val displayName = remember(current) { providerDisplayName(current) }
+    val accent = remember(current.accentColor) { parseValidHexAccentColor(current.accentColor) }
+    val hasMultipleDriverInstances = remember(current.driver, current.enabled, catalog) {
+        catalog.count { it.driver == current.driver && (!current.enabled || it.enabled) } > 1
+    }
+    val showBadge = accent != null || hasMultipleDriverInstances
+    val badgeInitials = remember(displayName, showBadge) {
+        if (showBadge) providerInitials(displayName) else ""
+    }
     Row(Modifier.semantics { contentDescription = "Agent: $displayName" }, verticalAlignment = Alignment.CenterVertically) {
         stack.dropLast(1).forEach { provider -> ProviderMark(provider.driver, null, Modifier.size(14.dp).alpha(.3f)) }
         // Fixed slot so the current agent mark lands in the same spot on every row, badge or not.
@@ -158,8 +185,8 @@ internal fun ThreadProviderStack(stack: List<ProviderInstance>, catalog: List<Pr
             ProviderMark(current.driver, null, Modifier.size(20.dp).alpha(.85f).align(Alignment.Center))
             if (showBadge) {
                 val background = accent ?: MaterialTheme.colorScheme.surfaceContainerHigh
-                val foreground = if (background.luminance() > .179f) Color.Black else Color.White
-                Text(providerInitials(displayName), Modifier.align(Alignment.BottomEnd).background(background, CircleShape).padding(horizontal = 2.dp),
+                val foreground = remember(background) { if (background.luminance() > .179f) Color.Black else Color.White }
+                Text(badgeInitials, Modifier.align(Alignment.BottomEnd).background(background, CircleShape).padding(horizontal = 2.dp),
                     fontSize = 7.sp, lineHeight = 9.sp, color = foreground)
             }
         }

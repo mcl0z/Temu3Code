@@ -1,5 +1,6 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -301,6 +302,12 @@ internal fun projectInitials(title: String): String {
 /** Stable palette slot for a project key (id or title). */
 internal fun projectPaletteIndex(key: String): Int = abs(key.hashCode() % tileDark.size)
 
+private val TileShapeLarge = RoundedCornerShape(12.dp)
+private val TileShapeMedium = RoundedCornerShape(7.dp)
+private val TileShapeSmall = RoundedCornerShape(6.dp)
+private val ChipShape = RoundedCornerShape(18.dp)
+private val PillShape = RoundedCornerShape(16.dp)
+
 /**
  * Rounded-square tile with project initials. 40dp in lists, 20–24dp inline. [capFontScale] stops the monogram growing past 14dp of text
  * (a fixed tile cannot widen with the font, so "WE" would clip to "W"); it changes nothing up to a font scale of about 1.08.
@@ -310,10 +317,10 @@ fun ProjectTile(title: String, modifier: Modifier = Modifier, size: Dp = 40.dp, 
     val paletteIndex = remember(key) { projectPaletteIndex(key) }
     val initials = remember(title) { projectInitials(title) }
     val (bg, fg) = (if (Tf.colors.isDark) tileDark else tileLight)[paletteIndex]
-    val radius = when { size >= 36.dp -> 12.dp; size >= 24.dp -> 7.dp; else -> 6.dp }
+    val shape = when { size >= 36.dp -> TileShapeLarge; size >= 24.dp -> TileShapeMedium; else -> TileShapeSmall }
     val base = when { size >= 36.dp -> 13.sp; size >= 24.dp -> 10.sp; else -> 9.sp }
     val fontSize = if (capFontScale) with(LocalDensity.current) { minOf(base.toDp(), 14.dp).toSp() } else base
-    Box(modifier.size(size).background(Color(bg), RoundedCornerShape(radius)), contentAlignment = Alignment.Center) {
+    Box(modifier.size(size).background(Color(bg), shape), contentAlignment = Alignment.Center) {
         Text(initials, color = Color(fg), fontSize = fontSize, fontWeight = FontWeight.Bold, fontFamily = TrefoilType.uiFontFamily, letterSpacing = 0.02.sp, maxLines = 1, softWrap = !capFontScale)
     }
 }
@@ -373,10 +380,23 @@ fun TfChip(
     enabled: Boolean = true, leading: (@Composable () -> Unit)? = null, trailing: (@Composable () -> Unit)? = null, dense: Boolean = false,
 ) {
     val c = Tf.colors
-    Surface(onClick = onClick, enabled = enabled, shape = RoundedCornerShape(18.dp),
-        color = if (selected) c.text else Color.Transparent, contentColor = if (selected) c.bg else c.text,
+    val animationsOff = rememberAnimationsOff()
+    val targetContainer = if (selected) c.text else Color.Transparent
+    val targetContent = if (selected) c.bg else c.text
+    val containerColor = if (animationsOff) targetContainer else animateColorAsState(
+        targetValue = targetContainer,
+        animationSpec = tween(120),
+        label = "chipContainer",
+    ).value
+    val contentColor = if (animationsOff) targetContent else animateColorAsState(
+        targetValue = targetContent,
+        animationSpec = tween(120),
+        label = "chipContent",
+    ).value
+    Surface(onClick = onClick, enabled = enabled, shape = ChipShape,
+        color = containerColor, contentColor = contentColor,
         border = if (selected) null else BorderStroke(1.dp, c.line),
-        modifier = modifier.focusRing(RoundedCornerShape(18.dp)).handPointer(enabled).semantics { this.selected = selected; role = Role.Tab }) {
+        modifier = modifier.focusRing(ChipShape).handPointer(enabled).semantics { this.selected = selected; role = Role.Tab }) {
         Row(Modifier.height(36.dp).padding(horizontal = if (dense) 10.dp else 14.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(if (dense) 5.dp else 8.dp)) {
             leading?.invoke()
@@ -401,7 +421,7 @@ fun TfPill(
     leading: (@Composable () -> Unit)? = null,
 ) {
     val c = Tf.colors
-    Surface(onClick = onClick, enabled = enabled, shape = RoundedCornerShape(16.dp), color = c.s2, contentColor = c.text,
+    Surface(onClick = onClick, enabled = enabled, shape = PillShape, color = c.s2, contentColor = c.text,
         modifier = modifier.then(if (contentDescription != null) Modifier.semantics { this.contentDescription = contentDescription } else Modifier)) {
         Row(Modifier.height(32.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             if (leading != null) leading() else if (icon != null) Icon(icon, null, Modifier.size(14.dp))
@@ -415,8 +435,8 @@ fun TfPill(
 fun TfIconPill(icon: ImageVector, onClick: () -> Unit, contentDescription: String, modifier: Modifier = Modifier, enabled: Boolean = true) {
     val c = Tf.colors
     com.tajchert.trefoil.ui.adaptive.TfTooltip(contentDescription) {
-        Surface(onClick = onClick, enabled = enabled, shape = RoundedCornerShape(16.dp), color = c.s2, contentColor = c.text,
-            modifier = modifier.focusRing(RoundedCornerShape(16.dp)).handPointer(enabled).semantics { this.contentDescription = contentDescription }) {
+        Surface(onClick = onClick, enabled = enabled, shape = PillShape, color = c.s2, contentColor = c.text,
+            modifier = modifier.focusRing(PillShape).handPointer(enabled).semantics { this.contentDescription = contentDescription }) {
             Box(Modifier.size(40.dp, 32.dp), contentAlignment = Alignment.Center) { Icon(icon, null, Modifier.size(16.dp)) }
         }
     }

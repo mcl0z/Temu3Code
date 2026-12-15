@@ -18,13 +18,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -139,6 +138,27 @@ private class ShimmerSharedBounds {
     var widthPx: Float = 0f
 }
 
+private class LiveStatusStateHolder(var value: LiveStatusTransitionState)
+
+/** Optional shared ambient shimmer clock so multiple live rows share one InfiniteTransition. */
+internal val LocalSharedLiveStatusShimmerProgress = staticCompositionLocalOf<State<Float>?> { null }
+
+@Composable
+internal fun rememberSharedLiveStatusShimmerProgress(active: Boolean): State<Float>? =
+    if (active && !rememberAnimationsOff()) {
+        rememberInfiniteTransition(label = "shared-live-status-shimmer").animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = LIVE_STATUS_SHIMMER_CYCLE_MS, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "shared-live-status-shimmer-progress",
+        )
+    } else {
+        null
+    }
+
 /** 纯文本流光组件，支持平滑常态流光与状态变更时的扫光擦除过渡。 */
 @Composable
 internal fun ShimmerWipeText(
@@ -206,8 +226,8 @@ internal fun LiveStatusShimmerRow(
         return
     }
 
-    var transitionState by remember {
-        mutableStateOf(
+    val stateHolder = remember {
+        LiveStatusStateHolder(
             LiveStatusTransitionState(
                 current = snapshot,
                 previous = null,
@@ -216,17 +236,17 @@ internal fun LiveStatusShimmerRow(
             ),
         )
     }
+    // Only incremented when a wipe finishes and clears `previous`, avoiding double recomposition on 1Hz timer ticks.
+    var wipeFinishedVersion by remember { mutableIntStateOf(0) }
+    @Suppress("UNUSED_EXPRESSION")
+    wipeFinishedVersion
     val effectiveState = advanceLiveStatusState(
-        state = transitionState,
+        state = stateHolder.value,
         next = snapshot,
         nextKey = transitionKey,
         animationsOff = false,
     )
-    SideEffect {
-        if (effectiveState != transitionState) {
-            transitionState = effectiveState
-        }
-    }
+    stateHolder.value = effectiveState
 
     val wipeAnim = remember { Animatable(1f) }
     val startedGenerationState = remember { mutableIntStateOf(0) }
@@ -243,11 +263,15 @@ internal fun LiveStatusShimmerRow(
             targetValue = 1f,
             animationSpec = tween(durationMillis = LIVE_STATUS_WIPE_DURATION_MS, easing = LinearEasing),
         )
-        transitionState = completeLiveStatusWipe(transitionState, gen)
+        val completed = completeLiveStatusWipe(stateHolder.value, gen)
+        if (completed != stateHolder.value) {
+            stateHolder.value = completed
+            wipeFinishedVersion++
+        }
     }
 
-    val infiniteTransition = rememberInfiniteTransition(label = "live-status-shimmer")
-    val ambientProgressState: State<Float> = infiniteTransition.animateFloat(
+    val sharedAmbient = LocalSharedLiveStatusShimmerProgress.current
+    val ambientProgressState: State<Float> = sharedAmbient ?: rememberInfiniteTransition(label = "live-status-shimmer").animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(

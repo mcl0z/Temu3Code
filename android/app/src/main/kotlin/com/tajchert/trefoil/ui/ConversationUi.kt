@@ -74,6 +74,8 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.*
 import com.tajchert.trefoil.core.session.RollbackTarget
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
@@ -129,6 +131,22 @@ import com.tajchert.trefoil.ui.adaptive.focusRing
  * draft must start with a fresh composer. A relaunch of an uncertain draft reuses the ids, and so its composer.
  */
 internal fun draftComposerKey(draft: ThreadDraft) = "draft:${draft.projectId}:${draft.threadId}"
+
+@Stable
+private class ComposerTextHolder(initialText: String, initialRevision: Int = 0) {
+    var text: String by mutableStateOf(initialText)
+    var editRevision: Int = initialRevision
+}
+
+private val ComposerTextHolderSaver: Saver<ComposerTextHolder, Any> = listSaver(
+    save = { listOf(it.text, it.editRevision) },
+    restore = { restored ->
+        ComposerTextHolder(
+            initialText = restored.getOrNull(0) as? String ?: "",
+            initialRevision = (restored.getOrNull(1) as? Int) ?: 0,
+        )
+    },
+)
 
 /**
  * The timeline's [UriHandler]: [openIssue] gets each tapped URL first and returns true when it opened an issue; any other URL goes
@@ -233,8 +251,10 @@ internal fun Conversation(
     val c = Tf.colors
     val currentEnvId = rawState.environment?.id
     val pendingAnswerUi = LocalPendingAnswerUi.current
-    val answerHandler: (String, Map<String, List<String>>, Map<String, String>) -> Unit =
-        pendingAnswerUi.onAnswer ?: { id, answers, _ -> respond(id, "accept", answers) }
+    val latestRespond by rememberUpdatedState(respond)
+    val answerHandler: (String, Map<String, List<String>>, Map<String, String>) -> Unit = remember(pendingAnswerUi.onAnswer) {
+        pendingAnswerUi.onAnswer ?: { id, answers, _ -> latestRespond(id, "accept", answers) }
+    }
     val readOnly = readOnlyNotice != null
     // Links in the timeline open as the issue screen when they name a known issue, and in the platform handler otherwise.
     val platformUriHandler = LocalUriHandler.current
@@ -268,21 +288,29 @@ internal fun Conversation(
     val editorKey = if (isWatchMode) null else currentEnvId?.let { environment ->
         if (draft != null) ComposerDraftKey.NewThread(environment, draft.projectId) else state.selectedThreadId?.let { ComposerDraftKey.Reply(environment, it) }
     }
-    var text by rememberSaveable(state.environment?.id, composerKey) {
-        mutableStateOf(if (isWatchMode) "" else editorKey?.let { composerDrafts.get(it)?.text }.orEmpty())
+    val textHolder = rememberSaveable(state.environment?.id, composerKey, saver = ComposerTextHolderSaver) {
+        ComposerTextHolder(if (isWatchMode) "" else editorKey?.let { composerDrafts.get(it)?.text }.orEmpty())
     }
     // The store loads asynchronously: a stored draft that arrives later fills an untouched, empty composer, never one the user edited.
     var edited by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(false) }
     if (!isWatchMode) {
         LaunchedEffect(editorKey, composerDrafts.loaded) {
-            if (composerDrafts.loaded && !edited && text.isBlank()) editorKey?.let { composerDrafts.get(it)?.text }?.takeIf { it.isNotBlank() }?.let { text = it }
+            if (composerDrafts.loaded && !edited && textHolder.text.isBlank()) {
+                editorKey?.let { composerDrafts.get(it)?.text }?.takeIf { it.isNotBlank() }?.let { textHolder.text = it }
+            }
         }
     }
-    var editRevision by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(0) }
     // The last `/side` failure (or a reference that did not fit), shown above the composer until the text is edited again.
     var sideNotice by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
     val commandUi = remember(state.environment?.id, composerKey) { ConversationCommandUiState() }
-    fun editText(value: String) { text = value; edited = true; editRevision++; sideNotice = null; commandUi.commandNotice = null; if (!isWatchMode && composerDrafts.loaded) editorKey?.let { composerDrafts.updateText(it, value) } }
+    fun editText(value: String) {
+        textHolder.text = value
+        edited = true
+        textHolder.editRevision++
+        sideNotice = null
+        commandUi.commandNotice = null
+        if (!isWatchMode && composerDrafts.loaded) editorKey?.let { composerDrafts.updateText(it, value) }
+    }
     var submitted by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
     var submittedAt by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
     var submittedFreshContext by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(false) }
@@ -303,7 +331,7 @@ internal fun Conversation(
     val workspaceHold = !readOnly && draft == null && workspaceBlocksSending(workspace, state.environment?.id, state.selectedThreadId)
     /** The send settled: the composer clears unless the text was edited since the submission. */
     fun settle(clear: Boolean) {
-        if (clear && editRevision == revisionAtSend) text = ""
+        if (clear && textHolder.editRevision == revisionAtSend) textHolder.text = ""
         submitted = null
         submittedAt = null
         submittedFreshContext = false
@@ -313,15 +341,17 @@ internal fun Conversation(
     /** The send failed (or its outcome was lost): the composer frees up, and its text comes back unless it was edited since. */
     fun failSubmission() {
         moveOnState.submissionId = null
-        val restore = editRevision == revisionAtSend && text.isEmpty() && sentText.isNotEmpty()
+        val restore = textHolder.editRevision == revisionAtSend && textHolder.text.isEmpty() && sentText.isNotEmpty()
         settle(clear = false)
         if (restore) editText(sentText)
     }
     // Tracks whether this composer just submitted a message so its bubble plays the send entrance animation.
     val expectingSentBubble = remember(state.environment?.id, composerKey) { booleanArrayOf(false) }
-    val autoHideState = if (isWatchMode) null else remember(state.environment?.id, composerKey) { mutableStateOf(ComposerAutoHideState()) }
+    // Tracks the last optimistic bubble text shown so server confirmation swaps in place instead of replaying UserSend.
+    val optimisticShownText = remember(state.environment?.id, composerKey) { arrayOf<String?>(null) }
+    val autoHideController = if (isWatchMode) null else remember(state.environment?.id, composerKey) { ComposerAutoHideController() }
     fun resetAutoHide() {
-        autoHideState?.value = ComposerAutoHideState()
+        autoHideController?.reset()
     }
     var pendingComposerFocus by remember(state.environment?.id, composerKey) { mutableStateOf(false) }
     // Whether the active run has already ended, needed before the compaction state is resolved.
@@ -358,9 +388,9 @@ internal fun Conversation(
         submittedAt = java.time.Instant.now().toString()
         submittedFreshContext = useFreshContext
         // Clear the composer immediately so the outgoing message lives in the timeline instead of stalling in the input box.
-        text = ""
+        textHolder.text = ""
         if (!isWatchMode && composerDrafts.loaded) editorKey?.let { composerDrafts.updateText(it, "") }
-        revisionAtSend = editRevision
+        revisionAtSend = textHolder.editRevision
         if (useFreshContext) commandUi.freshSessionArmed = false
         if (draft != null) {
             moveOnState.submissionId = null
@@ -395,7 +425,7 @@ internal fun Conversation(
         if (sideChat.inFlight || readOnly || draft != null || workspaceHold) return
         sideNotice = null
         sideSubmitted = true
-        sideRevision = editRevision
+        sideRevision = textHolder.editRevision
         sideChat.start(question)
     }
     if (!isWatchMode) {
@@ -408,7 +438,7 @@ internal fun Conversation(
             sideSubmitted = false
             when (result) {
                 is SideChatResult.Started -> {
-                    if (editRevision == sideRevision) editText("") // text typed since is kept
+                    if (textHolder.editRevision == sideRevision) editText("") // text typed since is kept
                     openSideChat?.invoke(result.threadId)
                 }
                 is SideChatResult.Failed -> sideNotice = result.message // the text stays so it can be sent again
@@ -420,7 +450,7 @@ internal fun Conversation(
         LaunchedEffect(threadReferenceInsert, composerDrafts.loaded, draft != null) {
             val insert = threadReferenceInsert ?: return@LaunchedEffect
             if (draft != null || readOnly || !composerDrafts.loaded || insert.environmentId != environmentId || insert.parentThreadId != state.selectedThreadId) return@LaunchedEffect
-            val current = if (!edited && text.isBlank()) editorKey?.let { composerDrafts.get(it)?.text }.orEmpty() else text
+            val current = if (!edited && textHolder.text.isBlank()) editorKey?.let { composerDrafts.get(it)?.text }.orEmpty() else textHolder.text
             val next = addThreadReference(current, insert.reference, ComposerDraftStore.MAX_TEXT)
             if (next == null) sideNotice = noRoomForReference else if (next != current) editText(next)
             onThreadReferenceInserted()
@@ -430,7 +460,7 @@ internal fun Conversation(
         LaunchedEffect(seedPrompt, draft != null, seedHandled) {
             if (seedPrompt != null && draft != null && !seedHandled) {
                 seedHandled = true
-                text = seedPrompt
+                textHolder.text = seedPrompt
                 submit(seedPrompt) // if this cannot send (read-only), the text stays in the composer
                 onSeedConsumed()
             }
@@ -443,7 +473,7 @@ internal fun Conversation(
                 // outcome still decides: a later failure brings the text back (unless it was edited meanwhile).
                 if (submissionId == null) settle(clear = true)
                 else {
-                    if (editRevision == revisionAtSend) text = ""
+                    if (textHolder.editRevision == revisionAtSend) textHolder.text = ""
                     submitted = null
                     submittedAt = null
                     submittedFreshContext = false
@@ -476,18 +506,17 @@ internal fun Conversation(
     val timelineActivities = remember(state.activities, suppressedTodoIds) {
         if (suppressedTodoIds.isEmpty()) state.activities else state.activities.filterNot { it.id in suppressedTodoIds }
     }
-    val relevantSubagentThreads = if (state.subagents.isEmpty()) {
-        emptyList()
-    } else {
-        val childIds = remember(state.subagents) {
-            buildSet {
-                state.subagents.forEach { sub ->
-                    sub.childThreadId?.let(::add)
-                    sub.workflow?.agents?.forEach { it.childThreadId?.let(::add) }
-                }
+    val childSubagentIds = remember(state.subagents) {
+        if (state.subagents.isEmpty()) emptySet()
+        else buildSet {
+            state.subagents.forEach { sub ->
+                sub.childThreadId?.let(::add)
+                sub.workflow?.agents?.forEach { it.childThreadId?.let(::add) }
             }
         }
-        if (childIds.isEmpty()) emptyList() else state.threads.filter { it.id in childIds }
+    }
+    val relevantSubagentThreads = remember(childSubagentIds, state.threads) {
+        if (childSubagentIds.isEmpty()) emptyList() else state.threads.filter { it.id in childSubagentIds }
     }
     val effectiveAgents = remember(state.subagents, relevantSubagentThreads, state.childApprovals) {
         effectiveSubagents(state.subagents, relevantSubagentThreads, state.childApprovals)
@@ -498,10 +527,28 @@ internal fun Conversation(
     val seenEntryKeys = remember(state.environment?.id, composerKey) { entries.mapTo(mutableSetOf()) { it.key } }
     val hadInitialSnapshot = remember(state.environment?.id, composerKey) { booleanArrayOf(entries.isNotEmpty()) }
     val animatedMessageStyles = remember(state.environment?.id, composerKey) { mutableMapOf<String, MessageEntranceStyle>() }
-    val newlyAppendedStyles = remember(entries) {
+    val rawNewlyAppendedStyles = remember(entries) {
         newlyAppendedMessageStyles(seenEntryKeys, entries, hadInitialSnapshot[0], expectingSentBubble[0])
     }
+    val newlyAppendedStyles = remember(rawNewlyAppendedStyles, entries) {
+        val prevOptimistic = optimisticShownText[0]
+        if (prevOptimistic == null || rawNewlyAppendedStyles.isEmpty()) {
+            rawNewlyAppendedStyles
+        } else {
+            val matchedKey = entries.asReversed().firstOrNull { entry ->
+                entry is ConversationEntry.Message &&
+                    rawNewlyAppendedStyles[entry.key] == MessageEntranceStyle.UserSend &&
+                    entry.message.text.trim() == prevOptimistic
+            }?.key
+            if (matchedKey != null) rawNewlyAppendedStyles - matchedKey else rawNewlyAppendedStyles
+        }
+    }
     SideEffect {
+        val prevOptimistic = optimisticShownText[0]
+        if (prevOptimistic != null && rawNewlyAppendedStyles.size != newlyAppendedStyles.size) {
+            optimisticShownText[0] = null
+            expectingSentBubble[0] = false
+        }
         if (newlyAppendedStyles.isNotEmpty()) {
             animatedMessageStyles.putAll(newlyAppendedStyles)
             if (MessageEntranceStyle.UserSend in newlyAppendedStyles.values) expectingSentBubble[0] = false
@@ -569,13 +616,20 @@ internal fun Conversation(
         snapshotFlow { list.isScrollInProgress to nearBottom }.collect { (scrolling, bottom) -> if (scrolling) followingState.value = bottom }
     }
     // Keyed on the full timeline, not the window: revealing earlier turns must not yank the list to the bottom.
-    val thread = if (draft != null) null else state.threads.find { it.id == state.selectedThreadId }
-    val project = state.projects.find { it.id == (draft?.projectId ?: thread?.projectId) }
+    val thread = remember(draft != null, state.threads, state.selectedThreadId) {
+        if (draft != null) null else state.threads.find { it.id == state.selectedThreadId }
+    }
+    val targetProjectId = draft?.projectId ?: thread?.projectId
+    val project = remember(state.projects, targetProjectId) {
+        targetProjectId?.let { pid -> state.projects.find { it.id == pid } }
+    }
     // Detail reads need the fresh projection (canRead), not only a live socket: a stale one would read the wrong revision.
     val canLoadActivity = state.connection == ConnectionStatus.Connected && state.canRead && !state.busy
-    val workStartedAt = thread?.let(::threadWorkStartedAt)?.let(::validThreadInstant)
-    val activeRun = state.runs.firstOrNull { it.id == state.activeRunId }
-    val turnStartedAt = workStartedAt ?: validThreadInstant(activeRun?.workStartedAt ?: activeRun?.startedAt)
+    val workStartedAt = remember(thread) { thread?.let(::threadWorkStartedAt)?.let(::validThreadInstant) }
+    val activeRun = remember(state.runs, state.activeRunId) { state.runs.firstOrNull { it.id == state.activeRunId } }
+    val turnStartedAt = remember(workStartedAt, activeRun) {
+        workStartedAt ?: validThreadInstant(activeRun?.workStartedAt ?: activeRun?.startedAt)
+    }
     val fallbackInstanceId = draft?.model?.instanceId ?: state.selectedModel?.instanceId ?: thread?.providerInstanceId ?: thread?.modelInstanceId
     val sendStarting = submitted != null && state.activeRunId == null && state.requests.isEmpty()
     val providerStartingUi = remember(activeRun, sendStarting, fallbackInstanceId, state.providers) {
@@ -594,6 +648,9 @@ internal fun Conversation(
                 freshContext = submittedFreshContext,
             )
         }
+    }
+    SideEffect {
+        if (optimisticMessage != null) optimisticShownText[0] = optimisticMessage.text.trim()
     }
     val activeRunStartOrdinal = remember(state.activeRunId, state.runs, state.messages, state.activities) {
         val runId = state.activeRunId ?: return@remember null
@@ -689,13 +746,13 @@ internal fun Conversation(
     val providerSubagentLive = remember(providerSubagent, state.activities, state.messages) {
         providerSubagent && hasActiveProviderSubagentWork(state.activities, state.messages)
     }
-    val composerCollapsed: Boolean
+    val isComposerCollapsed: () -> Boolean
     val autoHideConnection: ComposerAutoHideConnection?
     if (!isWatchMode) {
         val focusManager = LocalFocusManager.current
         val conversationKeyboard = LocalSoftwareKeyboardController.current
         val density = LocalDensity.current
-        val currentAutoHide = autoHideState!!
+        val controller = autoHideController!!
         val canAutoHide = canAutoHideComposer(
             isDraft = draft != null,
             hasEntries = entries.isNotEmpty(),
@@ -705,28 +762,31 @@ internal fun Conversation(
             readOnly = readOnlyNotice != null || providerSubagent,
             handoffClosesComposer = selectedHandoff?.closesComposer == true,
         )
-        composerCollapsed = currentAutoHide.value.collapsed && canAutoHide
-        LaunchedEffect(canAutoHide) { if (!canAutoHide && currentAutoHide.value.collapsed) currentAutoHide.value = ComposerAutoHideState() }
-        LaunchedEffect(citingMessageId) { if (citingMessageId != null && currentAutoHide.value.collapsed) currentAutoHide.value = ComposerAutoHideState() }
-        LaunchedEffect(composerCollapsed) {
-            if (composerCollapsed) {
-                pendingComposerFocus = false
-                focusManager.clearFocus()
-                conversationKeyboard?.hide()
-            }
-        }
         val latestCanAutoHide by rememberUpdatedState(canAutoHide)
-        autoHideConnection = remember(density, state.environment?.id, composerKey) {
+        isComposerCollapsed = remember(controller) { { controller.collapsed && latestCanAutoHide } }
+        LaunchedEffect(canAutoHide) { if (!canAutoHide) controller.reset() }
+        LaunchedEffect(citingMessageId) { if (citingMessageId != null) controller.reset() }
+        LaunchedEffect(controller) {
+            snapshotFlow { controller.collapsed && latestCanAutoHide }
+                .distinctUntilChanged()
+                .collect { collapsedNow ->
+                    if (collapsedNow) {
+                        pendingComposerFocus = false
+                        focusManager.clearFocus()
+                        conversationKeyboard?.hide()
+                    }
+                }
+        }
+        autoHideConnection = remember(density, controller) {
             ComposerAutoHideConnection(
                 collapseThresholdPx = with(density) { COMPOSER_AUTO_HIDE_COLLAPSE_DP.toPx() },
                 expandThresholdPx = with(density) { COMPOSER_AUTO_HIDE_EXPAND_DP.toPx() },
                 canCollapse = { latestCanAutoHide },
-                getState = { currentAutoHide.value },
-                onStateChange = { currentAutoHide.value = it },
+                controller = controller,
             )
         }
     } else {
-        composerCollapsed = false
+        isComposerCollapsed = { false }
         autoHideConnection = null
     }
     val extras = LocalConversationExtras.current
@@ -803,6 +863,7 @@ internal fun Conversation(
     val conversationStartingLabel = resolveStartingLabelText(compactionUi.isCompacting, providerStartingUi)
     val hasActiveSpinners = hasActiveConversationSpinners(isWatchMode, conversationWorking, streaming, historyRow, roster, backgroundWork != null) || forkingRunId != null
     val sharedSpinnerAngle = if (isWatchMode) LocalSharedWorkingSpinnerAngle.current else rememberSharedWorkingSpinnerAngle(hasActiveSpinners)
+    val sharedShimmerProgress = if (isWatchMode) LocalSharedLiveStatusShimmerProgress.current else rememberSharedLiveStatusShimmerProgress(conversationWorking || streaming)
     // The layout follows the width of the pane this conversation is given, never the window: a pane under 600dp is the phone UI.
     val chatWidth = com.tajchert.trefoil.ui.settings.LocalClientAppearance.current.chatWidth
     ConversationViewportContainer(isWatchMode = isWatchMode, chatWidth = chatWidth) { layout ->
@@ -819,11 +880,12 @@ internal fun Conversation(
             LocalProposedPlanUi provides proposedPlanUi,
             LocalActiveThreadId provides state.selectedThreadId,
             LocalSharedWorkingSpinnerAngle provides sharedSpinnerAngle,
+            LocalSharedLiveStatusShimmerProgress provides sharedShimmerProgress,
         ) {
             ConversationRewindHost(
                 message = rewindMessage,
                 target = rewindTarget,
-                currentDraft = text,
+                currentDraft = { textHolder.text },
                 onDismiss = { rewindTarget = null; rewindMessage = null },
                 onRestored = { restored ->
                     editText(restored)
@@ -837,7 +899,7 @@ internal fun Conversation(
             if (citedMessage != null && citeEnvironment != null && citeThread != null) {
                 CiteSheet(remember(citedMessage.text, fileDownloadUi.imageLoader != null) { renderedAssistantText(citedMessage.text, fileDownloadUi.imageLoader != null) }, { citingMessageId = null }) { selector, comment ->
                     val citation = AssistantCitation(citeEnvironment, citeThread, citedMessage.id, selector.text, selector.start.toLong(), selector.end.toLong(), selector.prefix, selector.suffix, comment)
-                    when (val added = addCitation(text, citation, ComposerDraftStore.MAX_TEXT)) {
+                    when (val added = addCitation(textHolder.text, citation, ComposerDraftStore.MAX_TEXT)) {
                         is CitationAdded.Text -> { if (!added.duplicate) editText(added.text); citingMessageId = null; null }
                         is CitationAdded.Refused -> added.reason
                     }
@@ -1001,43 +1063,43 @@ internal fun Conversation(
                         if (window.hasEarlier) item(key = LOAD_EARLIER_KEY, contentType = "load-earlier") { Box(Modifier.padding(bottom = 14.dp)) { ProseBlock { LoadEarlierTurnsRow(onLoadEarlier) } } }
                         else if (historyRow != null) item(key = LOAD_HISTORY_KEY, contentType = "load-history") { Box(Modifier.padding(bottom = 14.dp)) { ProseBlock { LoadEarlierHistoryRow(historyRow, history.message, onRetryHistory) } } }
                         itemsIndexed(shownBefore, key = { _, it -> it.key }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
-                            TimelineEntryItem(
-                                entry = entry,
-                                topSpacing = beforeSpacings[index],
-                                entranceStyle = newlyAppendedStyles[entry.key] ?: animatedMessageStyles[entry.key],
-                                reducedMotion = reducedMotion,
-                                showMetadata = entryShowsMetadata(entry, metadataIds),
-                                showStreamingIndicator = showStreamingIndicator,
-                                deliveryStatus = entryDeliveryStatus(entry, userDeliveryStatuses),
-                                shareTitle = threadShareTitle,
-                                handoff = handoff,
-                                readOnly = readOnly,
-                                canInteractRequests = canInteractRequests,
-                                connected = connectedNow,
-                                selectedThreadId = state.selectedThreadId,
-                                activeRunId = state.activeRunId,
-                                runs = state.runs,
-                                turnEnded = turnEnded,
-                                activeRunStartOrdinal = activeRunStartOrdinal,
-                                lastMessageId = lastMessageId,
-                                providerSubagent = providerSubagent,
-                                effectiveAgents = effectiveAgents,
-                                canLoadActivity = canLoadActivity,
-                                onLoadActivity = onLoadActivity,
-                                onOpenThread = onOpenThread,
-                                onOpenAgents = onOpenAgents,
-                                assistantTurnArtifacts = assistantTurnArtifacts,
-                            )
-                        }
-                        if (headerAt != null) {
-                            val headerKey = state.activeRunId?.let(::workingHeaderKey)?.takeIf { key -> entries.none { it.key == key } } ?: "working-header"
-                            val headerTop = if (hasVisibleBefore) 14.dp else 0.dp
-                            val headerBottom = if (hasVisibleAfter || liveTurn.orphanSubagents.isNotEmpty() || liveTurn.thinkingLabel != null || backgroundWork != null || state.requests.isNotEmpty()) 10.dp else 0.dp
-                            item(key = headerKey, contentType = "working-header") { Box(Modifier.padding(top = headerTop, bottom = headerBottom)) { ProseBlock { WorkingTurnHeader(turnStartedAt, startingLabel = conversationStartingLabel) } } }
-                            itemsIndexed(shownAfter, key = { _, it -> it.key }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
+                            if (entry is ConversationEntry.Message) {
+                                val isAssistant = entry.message.role == "assistant"
+                                val aggregatedFiles = if (isAssistant) assistantTurnArtifacts[entry.message.id].orEmpty() else null
+                                val defer = if (isAssistant) {
+                                    aggregatedFiles.isNullOrEmpty()
+                                } else {
+                                    shouldDeferMessageArtifacts(
+                                        message = entry.message,
+                                        activeRunId = state.activeRunId,
+                                        runs = state.runs,
+                                        turnEnded = turnEnded,
+                                        activeRunStartOrdinal = activeRunStartOrdinal,
+                                        isTrailingMessage = entry.message.id == lastMessageId,
+                                    )
+                                }
+                                val movedMachineName = if (entry.message.role == "user" && isThreadMoveMessage(entry.message.id, entry.message.linkedSender)) {
+                                    entry.message.linkedSenderEnvironmentId?.let(handoff.machineNames::get)
+                                } else null
+                                TimelineMessageEntryItem(
+                                    message = entry.message,
+                                    stacked = entry.stacked,
+                                    topSpacing = beforeSpacings[index],
+                                    entranceStyle = newlyAppendedStyles[entry.key] ?: animatedMessageStyles[entry.key],
+                                    reducedMotion = reducedMotion,
+                                    showMetadata = entryShowsMetadata(entry, metadataIds),
+                                    showStreamingIndicator = showStreamingIndicator && entry.message.streaming,
+                                    deliveryStatus = entryDeliveryStatus(entry, userDeliveryStatuses),
+                                    shareTitle = threadShareTitle,
+                                    deferArtifacts = defer,
+                                    overrideArtifactFiles = aggregatedFiles,
+                                    isMovedDivider = entry.message.role == "user" && isThreadMoveMessage(entry.message.id, entry.message.linkedSender),
+                                    movedMachineName = movedMachineName,
+                                )
+                            } else {
                                 TimelineEntryItem(
                                     entry = entry,
-                                    topSpacing = afterSpacings[index],
+                                    topSpacing = beforeSpacings[index],
                                     entranceStyle = newlyAppendedStyles[entry.key] ?: animatedMessageStyles[entry.key],
                                     reducedMotion = reducedMotion,
                                     showMetadata = entryShowsMetadata(entry, metadataIds),
@@ -1062,6 +1124,76 @@ internal fun Conversation(
                                     onOpenAgents = onOpenAgents,
                                     assistantTurnArtifacts = assistantTurnArtifacts,
                                 )
+                            }
+                        }
+                        if (headerAt != null) {
+                            val headerKey = state.activeRunId?.let(::workingHeaderKey)?.takeIf { key -> entries.none { it.key == key } } ?: "working-header"
+                            val headerTop = if (hasVisibleBefore) 14.dp else 0.dp
+                            val headerBottom = if (hasVisibleAfter || liveTurn.orphanSubagents.isNotEmpty() || liveTurn.thinkingLabel != null || backgroundWork != null || state.requests.isNotEmpty()) 10.dp else 0.dp
+                            item(key = headerKey, contentType = "working-header") { Box(Modifier.padding(top = headerTop, bottom = headerBottom)) { ProseBlock { WorkingTurnHeader(turnStartedAt, startingLabel = conversationStartingLabel) } } }
+                            itemsIndexed(shownAfter, key = { _, it -> it.key }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
+                                if (entry is ConversationEntry.Message) {
+                                    val isAssistant = entry.message.role == "assistant"
+                                    val aggregatedFiles = if (isAssistant) assistantTurnArtifacts[entry.message.id].orEmpty() else null
+                                    val defer = if (isAssistant) {
+                                        aggregatedFiles.isNullOrEmpty()
+                                    } else {
+                                        shouldDeferMessageArtifacts(
+                                            message = entry.message,
+                                            activeRunId = state.activeRunId,
+                                            runs = state.runs,
+                                            turnEnded = turnEnded,
+                                            activeRunStartOrdinal = activeRunStartOrdinal,
+                                            isTrailingMessage = entry.message.id == lastMessageId,
+                                        )
+                                    }
+                                    val movedMachineName = if (entry.message.role == "user" && isThreadMoveMessage(entry.message.id, entry.message.linkedSender)) {
+                                        entry.message.linkedSenderEnvironmentId?.let(handoff.machineNames::get)
+                                    } else null
+                                    TimelineMessageEntryItem(
+                                        message = entry.message,
+                                        stacked = entry.stacked,
+                                        topSpacing = afterSpacings[index],
+                                        entranceStyle = newlyAppendedStyles[entry.key] ?: animatedMessageStyles[entry.key],
+                                        reducedMotion = reducedMotion,
+                                        showMetadata = entryShowsMetadata(entry, metadataIds),
+                                        showStreamingIndicator = showStreamingIndicator && entry.message.streaming,
+                                        deliveryStatus = entryDeliveryStatus(entry, userDeliveryStatuses),
+                                        shareTitle = threadShareTitle,
+                                        deferArtifacts = defer,
+                                        overrideArtifactFiles = aggregatedFiles,
+                                        isMovedDivider = entry.message.role == "user" && isThreadMoveMessage(entry.message.id, entry.message.linkedSender),
+                                        movedMachineName = movedMachineName,
+                                    )
+                                } else {
+                                    TimelineEntryItem(
+                                        entry = entry,
+                                        topSpacing = afterSpacings[index],
+                                        entranceStyle = newlyAppendedStyles[entry.key] ?: animatedMessageStyles[entry.key],
+                                        reducedMotion = reducedMotion,
+                                        showMetadata = entryShowsMetadata(entry, metadataIds),
+                                        showStreamingIndicator = showStreamingIndicator,
+                                        deliveryStatus = entryDeliveryStatus(entry, userDeliveryStatuses),
+                                        shareTitle = threadShareTitle,
+                                        handoff = handoff,
+                                        readOnly = readOnly,
+                                        canInteractRequests = canInteractRequests,
+                                        connected = connectedNow,
+                                        selectedThreadId = state.selectedThreadId,
+                                        activeRunId = state.activeRunId,
+                                        runs = state.runs,
+                                        turnEnded = turnEnded,
+                                        activeRunStartOrdinal = activeRunStartOrdinal,
+                                        lastMessageId = lastMessageId,
+                                        providerSubagent = providerSubagent,
+                                        effectiveAgents = effectiveAgents,
+                                        canLoadActivity = canLoadActivity,
+                                        onLoadActivity = onLoadActivity,
+                                        onOpenThread = onOpenThread,
+                                        onOpenAgents = onOpenAgents,
+                                        assistantTurnArtifacts = assistantTurnArtifacts,
+                                    )
+                                }
                             }
                         }
                         optimisticMessage?.let { pendingMsg ->
@@ -1164,40 +1296,54 @@ internal fun Conversation(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        AnimatedVisibility(visible = !nearBottom && pendingCardCount > 0, enter = pillEnter, exit = pillExit) {
+                        AnimatedVisibility(visible = !nearBottom, enter = pillEnter, exit = pillExit) {
                             val jumpToLatest: () -> Unit = { followingState.value = true; pendingComposerFocus = false; resetAutoHide(); scope.launch { list.animateScrollToItem(list.layoutInfo.totalItemsCount - 1) } }
-                            Surface(
-                                modifier = Modifier.focusRing(RoundedCornerShape(16.dp)).handPointer().clip(RoundedCornerShape(16.dp)).clickable(onClick = jumpToLatest),
-                                shape = RoundedCornerShape(16.dp), color = c.amberSoft, contentColor = c.amber, border = BorderStroke(1.dp, c.amber.copy(alpha = 0.55f)), shadowElevation = 2.dp,
-                            ) {
-                                Row(Modifier.height(floatingPillHeight).padding(horizontal = if (watchChrome != null) 10.dp else 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                    Icon(TfIcons.Lock, null, Modifier.size(13.dp), tint = c.amber)
-                                    Text(tr("Action needed", "需要你处理"), style = TrefoilType.meta.copy(color = c.amber))
+                            AnimatedContent(
+                                targetState = pendingCardCount > 0,
+                                transitionSpec = {
+                                    if (reducedMotion) {
+                                        ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
+                                    } else {
+                                        ContentTransform(
+                                            targetContentEnter = fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) + scaleIn(tween(150, easing = ComposerEmphasizedDecelerate), initialScale = 0.94f),
+                                            initialContentExit = fadeOut(tween(100, easing = ComposerEmphasizedAccelerate)),
+                                            sizeTransform = null,
+                                        )
+                                    }
+                                },
+                                label = "floating-latest-pill",
+                            ) { needsAction ->
+                                if (needsAction) {
+                                    Surface(
+                                        modifier = Modifier.focusRing(RoundedCornerShape(16.dp)).handPointer().clip(RoundedCornerShape(16.dp)).clickable(onClick = jumpToLatest),
+                                        shape = RoundedCornerShape(16.dp), color = c.amberSoft, contentColor = c.amber, border = BorderStroke(1.dp, c.amber.copy(alpha = 0.55f)), shadowElevation = 2.dp,
+                                    ) {
+                                        Row(Modifier.height(floatingPillHeight).padding(horizontal = if (watchChrome != null) 10.dp else 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                            Icon(TfIcons.Lock, null, Modifier.size(13.dp), tint = c.amber)
+                                            Text(tr("Action needed", "需要你处理"), style = TrefoilType.meta.copy(color = c.amber))
+                                        }
+                                    }
+                                } else {
+                                    Surface(
+                                        modifier = Modifier.focusRing(RoundedCornerShape(16.dp)).handPointer().clip(RoundedCornerShape(16.dp)).clickable(onClick = jumpToLatest),
+                                        shape = RoundedCornerShape(16.dp), color = c.s2, contentColor = c.text, border = BorderStroke(1.dp, c.line), shadowElevation = 2.dp,
+                                    ) {
+                                        Row(Modifier.height(floatingPillHeight).padding(horizontal = if (watchChrome != null) 10.dp else 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                            Icon(TfIcons.ChevronDown, null, Modifier.size(15.dp)); Text(tr("Latest", "最新"), style = TrefoilType.meta.copy(color = c.text))
+                                        }
+                                    }
                                 }
                             }
                         }
-                        AnimatedVisibility(visible = !nearBottom && pendingCardCount == 0, enter = pillEnter, exit = pillExit) {
-                            val jumpToLatest: () -> Unit = { followingState.value = true; pendingComposerFocus = false; resetAutoHide(); scope.launch { list.animateScrollToItem(list.layoutInfo.totalItemsCount - 1) } }
-                            Surface(
-                                modifier = Modifier.focusRing(RoundedCornerShape(16.dp)).handPointer().clip(RoundedCornerShape(16.dp)).clickable(onClick = jumpToLatest),
-                                shape = RoundedCornerShape(16.dp), color = c.s2, contentColor = c.text, border = BorderStroke(1.dp, c.line), shadowElevation = 2.dp,
-                            ) {
-                                Row(Modifier.height(floatingPillHeight).padding(horizontal = if (watchChrome != null) 10.dp else 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                    Icon(TfIcons.ChevronDown, null, Modifier.size(15.dp)); Text(tr("Latest", "最新"), style = TrefoilType.meta.copy(color = c.text))
-                                }
-                            }
-                        }
-                        AnimatedVisibility(visible = composerCollapsed && !isWatchMode, enter = pillEnter, exit = pillExit) {
-                            Surface(
-                                onClick = { resetAutoHide(); pendingComposerFocus = true },
-                                modifier = Modifier.testTag("expand-composer-pill").focusRing(RoundedCornerShape(16.dp)).handPointer(),
-                                shape = RoundedCornerShape(16.dp), color = c.s2, contentColor = c.text, border = BorderStroke(1.dp, c.line), shadowElevation = 2.dp,
-                            ) {
-                                Row(Modifier.height(32.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Icon(TfIcons.Edit, null, Modifier.size(15.dp), tint = if (text.isNotBlank()) c.accent else c.text)
-                                    Text(composerPlaceholder(state, draft != null), style = TrefoilType.meta.copy(color = c.text))
-                                }
-                            }
+                        if (!isWatchMode) {
+                            ExpandComposerPillSlot(
+                                isCollapsed = isComposerCollapsed,
+                                textHolder = textHolder,
+                                placeholder = composerPlaceholder(state, draft != null),
+                                enter = pillEnter,
+                                exit = pillExit,
+                                onExpand = { resetAutoHide(); pendingComposerFocus = true },
+                            )
                         }
                     }
                 } }
@@ -1216,7 +1362,7 @@ internal fun Conversation(
                     selectedHandoff = selectedHandoff,
                     workspace = workspace,
                     dockedTodoList = dockedTodo?.todoList,
-                    composerCollapsed = composerCollapsed,
+                    isComposerCollapsed = isComposerCollapsed,
                     reducedMotion = reducedMotion,
                     providerSubagent = providerSubagent,
                     turnEnded = turnEnded,
@@ -1232,7 +1378,7 @@ internal fun Conversation(
                     canSend = canSend,
                     answersPending = pendingAnswerUi.pendingIds,
                     answerHandler = answerHandler,
-                    text = text,
+                    textHolder = textHolder,
                     editText = ::editText,
                     waiting = submitted != null || composerAttachments.uploading,
                     stopPending = stopPending,
@@ -1442,10 +1588,7 @@ private fun ConversationHeader(
                         }
                         Text(title, Modifier.weight(1f, fill = false), style = TrefoilType.rowTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (projectTitle != null) Text(projectTitle, Modifier.widthIn(max = 120.dp), style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (working) {
-                            WorkingSpinner(size = 14.dp)
-                            ConversationHeaderWorkLabel(workStartedAt, startingLabel)
-                        }
+                        HeaderWorkingStatusSlot(working = working, workStartedAt = workStartedAt, startingLabel = startingLabel)
                     }
                 } else {
                     Text(title, style = TrefoilType.rowTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1474,10 +1617,7 @@ private fun ConversationHeader(
                             Text(projectTitle, style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                             if (branch != null) BranchLabel(branch, Modifier.weight(1f, fill = false))
                         }
-                        if (working) {
-                            WorkingSpinner(size = 14.dp)
-                            ConversationHeaderWorkLabel(workStartedAt, startingLabel)
-                        }
+                        HeaderWorkingStatusSlot(working = working, workStartedAt = workStartedAt, startingLabel = startingLabel)
                     }
                 }
             }
@@ -1762,7 +1902,7 @@ internal fun ConversationComposer(
     }
     val fieldIndent by animateDpAsState(if (ghostOn) PromptSuggestionIndent else 0.dp, tween(if (reducedMotion) 0 else 180), label = "suggestion-indent")
     val fieldColor = lerp(c.muted, c.text, solidify.value)
-    val placeholderAlpha by animateFloatAsState(if (ghostOn) 0f else 1f, tween(if (reducedMotion) 0 else if (ghostOn) 220 else 120), label = "placeholder-alpha")
+    val placeholderAlphaState = animateFloatAsState(if (ghostOn) 0f else 1f, tween(if (reducedMotion) 0 else if (ghostOn) 220 else 120), label = "placeholder-alpha")
     openCitation?.takeIf { it in split.citations }?.let { citation ->
         CitationEditDialog(citation, { openCitation = null },
             onSave = { updated ->
@@ -1781,7 +1921,13 @@ internal fun ConversationComposer(
         if (sideNotice != null) Text(sideNotice, Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("side-chat-notice"), style = noticeStyle.copy(color = c.red))
         else if (sideBlockedByAttachments) Text(tr("Side chats do not support attachments.", "侧聊不支持附件，请先移除附件再发送。"), Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("side-chat-notice"), style = noticeStyle.copy(color = c.amber))
         else if (sideQuestion != null) Text(if (sideInFlight) tr("Starting side chat…", "正在发起旁支对话…") else tr("Send starts a side chat with this question.", "发送后将以该问题发起一条旁支对话。"), Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("side-chat-hint"), style = noticeStyle)
-        if (draft == null && (state.queuedMessages.isNotEmpty() || state.queueHeld)) QueuedMessagesStrip(state, canWriteNow && !queueBusy, onCancelQueued, onSteerQueued, onResumeQueue, canSendNow = canWriteNow && !queueBusy && sendHeldNotice == null, onEdit = extras.onEditQueuedMessage, onReorder = onReorderQueued)
+        AnimatedVisibility(
+            visible = draft == null && (state.queuedMessages.isNotEmpty() || state.queueHeld),
+            enter = if (reducedMotion) EnterTransition.None else expandVertically(tween(200, easing = ComposerEmphasizedDecelerate)) + fadeIn(tween(150)),
+            exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(160, easing = ComposerEmphasizedAccelerate)) + fadeOut(tween(110)),
+        ) {
+            QueuedMessagesStrip(state, canWriteNow && !queueBusy, onCancelQueued, onSteerQueued, onResumeQueue, canSendNow = canWriteNow && !queueBusy && sendHeldNotice == null, onEdit = extras.onEditQueuedMessage, onReorder = onReorderQueued)
+        }
         if (slashMenuVisible) SlashCommandMenu(
             slashItems,
             ::selectSlashItem,
@@ -1856,58 +2002,26 @@ internal fun ConversationComposer(
             slashMenuVisible ||
             activeMentionTrigger != null
         val stageDurationMs = if (reducedMotion) 0 else 200
-        val stageEasing = androidx.compose.animation.core.FastOutSlowInEasing
-        val stageDpSpec = remember(stageDurationMs) { tween<Dp>(stageDurationMs, easing = stageEasing) }
-        val composerCorner by animateDpAsState(
-            targetValue = if (composerExpanded) 24.dp else 28.dp,
-            animationSpec = stageDpSpec,
-            label = "composer-corner",
+        val stageEasing = ComposerEmphasizedDecelerate
+        val stageProgress by animateFloatAsState(
+            targetValue = if (composerExpanded) 1f else 0f,
+            animationSpec = tween(stageDurationMs, easing = stageEasing),
+            label = "composer-stage-progress",
         )
         val hasTopChips = split.citations.isNotEmpty() || split.references.isNotEmpty() || pendingAttachments.isNotEmpty()
-        val fieldTopPadding by animateDpAsState(
-            targetValue = when {
-                !composerExpanded -> 10.dp
-                compactHeight -> if (showAnyBorderPill && !hasTopChips) 12.dp else 10.dp
-                else -> if (showAnyBorderPill && !hasTopChips) 16.dp else 14.dp
-            },
-            animationSpec = stageDpSpec,
-            label = "composer-field-top-padding",
-        )
-        val fieldBottomPadding by animateDpAsState(
-            targetValue = if (composerExpanded) 2.dp else 10.dp,
-            animationSpec = stageDpSpec,
-            label = "composer-field-bottom-padding",
-        )
-        val fieldStartPadding by animateDpAsState(
-            targetValue = if (composerExpanded) 16.dp else 4.dp,
-            animationSpec = stageDpSpec,
-            label = "composer-field-start-padding",
-        )
         val expandedContextUsage = if (draft == null) state.contextWindow else null
-        val fieldEndPadding by animateDpAsState(
-            targetValue = if (composerExpanded) {
-                if (expandedContextUsage != null) 8.dp else 16.dp
-            } else 4.dp,
-            animationSpec = stageDpSpec,
-            label = "composer-field-end-padding",
-        )
-        val rowStartPad by animateDpAsState(
-            targetValue = if (composerExpanded) 0.dp else 8.dp,
-            animationSpec = stageDpSpec,
-            label = "composer-row-start-padding",
-        )
-        val rowEndPad by animateDpAsState(
-            targetValue = if (composerExpanded) {
-                if (expandedContextUsage != null) 6.dp else 0.dp
-            } else 4.dp,
-            animationSpec = stageDpSpec,
-            label = "composer-row-end-padding",
-        )
-        val rowVerticalPad by animateDpAsState(
-            targetValue = if (composerExpanded) 0.dp else 3.dp,
-            animationSpec = stageDpSpec,
-            label = "composer-row-vertical-padding",
-        )
+        val composerCorner = androidx.compose.ui.unit.lerp(28.dp, 24.dp, stageProgress)
+        val targetFieldTop = when {
+            compactHeight -> if (showAnyBorderPill && !hasTopChips) 12.dp else 10.dp
+            else -> if (showAnyBorderPill && !hasTopChips) 16.dp else 14.dp
+        }
+        val fieldTopPadding = androidx.compose.ui.unit.lerp(10.dp, targetFieldTop, stageProgress)
+        val fieldBottomPadding = androidx.compose.ui.unit.lerp(10.dp, 2.dp, stageProgress)
+        val fieldStartPadding = androidx.compose.ui.unit.lerp(4.dp, 16.dp, stageProgress)
+        val fieldEndPadding = androidx.compose.ui.unit.lerp(4.dp, if (expandedContextUsage != null) 8.dp else 16.dp, stageProgress)
+        val rowStartPad = androidx.compose.ui.unit.lerp(8.dp, 0.dp, stageProgress)
+        val rowEndPad = androidx.compose.ui.unit.lerp(4.dp, if (expandedContextUsage != null) 6.dp else 0.dp, stageProgress)
+        val rowVerticalPad = androidx.compose.ui.unit.lerp(3.dp, 0.dp, stageProgress)
         Box(Modifier.fillMaxWidth()) {
             Surface(
                 Modifier.fillMaxWidth().padding(top = pillTopOverhang),
@@ -1965,7 +2079,7 @@ internal fun ConversationComposer(
                                 Box {
                                     if (text.isEmpty()) Text(
                                         composerPlaceholder(state, draft != null, compacting = compacting),
-                                        Modifier.graphicsLayer { alpha = placeholderAlpha }.then(if (ghostOn) Modifier.clearAndSetSemantics {} else Modifier),
+                                        Modifier.graphicsLayer { alpha = placeholderAlphaState.value }.then(if (ghostOn) Modifier.clearAndSetSemantics {} else Modifier),
                                         style = MaterialTheme.typography.bodyLarge,
                                         color = c.muted,
                                         maxLines = if (composerExpanded) 2 else 1,
@@ -1989,8 +2103,12 @@ internal fun ConversationComposer(
                         AnimatedVisibility(
                             visible = composerExpanded && expandedContextUsage != null,
                             modifier = Modifier.align(Alignment.Top),
-                            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(140, delayMillis = 50, easing = stageEasing)) + scaleIn(tween(stageDurationMs, easing = stageEasing), initialScale = 0.88f),
-                            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(80)) + scaleOut(tween(120, easing = stageEasing), targetScale = 0.88f),
+                            enter = if (reducedMotion) EnterTransition.None else expandHorizontally(tween(stageDurationMs, easing = stageEasing), expandFrom = Alignment.End) +
+                                fadeIn(tween(140, delayMillis = 40, easing = stageEasing)) +
+                                scaleIn(tween(stageDurationMs, easing = stageEasing), initialScale = 0.88f),
+                            exit = if (reducedMotion) ExitTransition.None else shrinkHorizontally(tween(stageDurationMs, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.End) +
+                                fadeOut(tween(80)) +
+                                scaleOut(tween(120, easing = ComposerEmphasizedAccelerate), targetScale = 0.88f),
                         ) {
                             expandedContextUsage?.let { usage ->
                                 ComposerContextRingButton(
@@ -2168,42 +2286,50 @@ private fun ComposerBorderPillsOverlay(
         androidx.compose.animation.AnimatedVisibility(
             visible = showWorkTimerPill,
             enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)) +
-                scaleIn(spring(dampingRatio = 0.78f, stiffness = 480f), initialScale = 0.86f),
+                scaleIn(spring(dampingRatio = 0.78f, stiffness = 480f), initialScale = 0.86f) +
+                expandHorizontally(tween(180, easing = ComposerEmphasizedDecelerate), expandFrom = Alignment.Start),
             exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) +
-                scaleOut(tween(130, easing = ComposerEmphasizedAccelerate), targetScale = 0.88f),
+                scaleOut(tween(130, easing = ComposerEmphasizedAccelerate), targetScale = 0.88f) +
+                shrinkHorizontally(tween(140, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Start),
         ) {
             lastWorkStartedAt?.let { startedAt ->
-                ComposerWorkTimerPill(startedAt = startedAt)
+                Box(Modifier.padding(end = if (showAgentsPill || showTodoPill) 6.dp else 0.dp)) {
+                    ComposerWorkTimerPill(startedAt = startedAt)
+                }
             }
         }
         androidx.compose.animation.AnimatedVisibility(
             visible = showAgentsPill,
             enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)) +
-                scaleIn(spring(dampingRatio = 0.78f, stiffness = 480f), initialScale = 0.86f),
+                scaleIn(spring(dampingRatio = 0.78f, stiffness = 480f), initialScale = 0.86f) +
+                expandHorizontally(tween(180, easing = ComposerEmphasizedDecelerate), expandFrom = Alignment.Start),
             exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) +
-                scaleOut(tween(130, easing = ComposerEmphasizedAccelerate), targetScale = 0.88f),
+                scaleOut(tween(130, easing = ComposerEmphasizedAccelerate), targetScale = 0.88f) +
+                shrinkHorizontally(tween(140, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Start),
         ) {
             if (lastAgentsPill != null && onOpenAgents != null) {
-                ComposerAgentsPill(
-                    pill = lastAgentsPill,
-                    running = lastAgentsRunning,
-                    onClick = onOpenAgents,
-                    modifier = Modifier.padding(start = if (showWorkTimerPill) 6.dp else 0.dp),
-                )
+                Box(Modifier.padding(end = if (showTodoPill) 6.dp else 0.dp)) {
+                    ComposerAgentsPill(
+                        pill = lastAgentsPill,
+                        running = lastAgentsRunning,
+                        onClick = onOpenAgents,
+                    )
+                }
             }
         }
         androidx.compose.animation.AnimatedVisibility(
             visible = showTodoPill,
             enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)) +
-                scaleIn(spring(dampingRatio = 0.78f, stiffness = 480f), initialScale = 0.86f),
+                scaleIn(spring(dampingRatio = 0.78f, stiffness = 480f), initialScale = 0.86f) +
+                expandHorizontally(tween(180, easing = ComposerEmphasizedDecelerate), expandFrom = Alignment.Start),
             exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) +
-                scaleOut(tween(130, easing = ComposerEmphasizedAccelerate), targetScale = 0.88f),
+                scaleOut(tween(130, easing = ComposerEmphasizedAccelerate), targetScale = 0.88f) +
+                shrinkHorizontally(tween(140, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Start),
         ) {
             if (lastTuckedTodo != null && onUntuckTodo != null) {
                 ComposerTodoPill(
                     todoList = lastTuckedTodo,
                     onClick = onUntuckTodo,
-                    modifier = Modifier.padding(start = if (showWorkTimerPill || showAgentsPill) 6.dp else 0.dp),
                 )
             }
         }
@@ -2434,6 +2560,7 @@ internal fun QueuedMessagesStrip(
             }
             Column(Modifier.heightIn(max = QUEUE_STRIP_MAX_HEIGHT).verticalScroll(rememberScrollState())) {
                 state.queuedMessages.forEachIndexed { index, queued ->
+                    key(queued.runId) {
                     val moves = queuedRunMoves(state.queuedMessages, index)
                     Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                         TelegramDeliveryTicks(UserMessageDeliveryStatus.SentToServer)
@@ -2455,6 +2582,7 @@ internal fun QueuedMessagesStrip(
                             )
                         }
                         TfIconButton(TfIcons.Close, tr("Remove queued message", "移除排队消息"), { onCancel(queued.runId) }, Modifier.size(40.dp), enabled = canWrite, iconSize = 18.dp)
+                    }
                     }
                 }
             }
@@ -2822,6 +2950,87 @@ private fun computeTimelineTopSpacings(entries: List<ConversationEntry>): List<D
         val spacing = timelineItemTopSpacingDp(lastVisible, entry)
         if (!entry.isInvisibleEmptyWorkGroup()) lastVisible = entry
         spacing
+    }
+}
+
+/** Narrow-parameter leaf for timeline message rows so streaming/run churn skips all settled history rows. */
+@Composable
+private fun TimelineMessageEntryItem(
+    message: ConversationMessage,
+    stacked: Boolean,
+    topSpacing: Dp,
+    entranceStyle: MessageEntranceStyle?,
+    reducedMotion: Boolean,
+    showMetadata: Boolean,
+    showStreamingIndicator: Boolean,
+    deliveryStatus: UserMessageDeliveryStatus?,
+    shareTitle: String?,
+    deferArtifacts: Boolean,
+    overrideArtifactFiles: List<RemoteFileReference>?,
+    isMovedDivider: Boolean,
+    movedMachineName: String?,
+) {
+    val spacingModifier = if (topSpacing > 0.dp) Modifier.padding(top = topSpacing) else Modifier
+    Box(spacingModifier) {
+        if (isMovedDivider) {
+            ProseBlock { ThreadMovedDivider(movedMachineName) }
+        } else {
+            SentMessageReveal(entranceStyle, reducedMotion) {
+                MessageRow(
+                    message = message,
+                    stacked = stacked,
+                    showMetadata = showMetadata,
+                    showStreamingIndicator = showStreamingIndicator,
+                    deliveryStatus = deliveryStatus,
+                    shareTitle = shareTitle,
+                    deferArtifacts = deferArtifacts,
+                    overrideArtifactFiles = overrideArtifactFiles,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExpandComposerPillSlot(
+    isCollapsed: () -> Boolean,
+    textHolder: ComposerTextHolder,
+    placeholder: String,
+    enter: EnterTransition,
+    exit: ExitTransition,
+    onExpand: () -> Unit,
+) {
+    val c = Tf.colors
+    AnimatedVisibility(visible = isCollapsed(), enter = enter, exit = exit) {
+        Surface(
+            onClick = onExpand,
+            modifier = Modifier.testTag("expand-composer-pill").focusRing(RoundedCornerShape(16.dp)).handPointer(),
+            shape = RoundedCornerShape(16.dp), color = c.s2, contentColor = c.text, border = BorderStroke(1.dp, c.line), shadowElevation = 2.dp,
+        ) {
+            Row(Modifier.height(32.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(TfIcons.Edit, null, Modifier.size(15.dp), tint = if (textHolder.text.isNotBlank()) c.accent else c.text)
+                Text(placeholder, style = TrefoilType.meta.copy(color = c.text))
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeaderWorkingStatusSlot(
+    working: Boolean,
+    workStartedAt: Long?,
+    startingLabel: String?,
+) {
+    val animationsOff = rememberAnimationsOff()
+    AnimatedVisibility(
+        visible = working,
+        enter = if (animationsOff) EnterTransition.None else fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)) + expandHorizontally(tween(180, easing = ComposerEmphasizedDecelerate)),
+        exit = if (animationsOff) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) + shrinkHorizontally(tween(150, easing = ComposerEmphasizedAccelerate)),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            WorkingSpinner(size = 14.dp)
+            ConversationHeaderWorkLabel(workStartedAt, startingLabel)
+        }
     }
 }
 
@@ -3256,7 +3465,7 @@ private fun ConversationBottomDock(
     selectedHandoff: ThreadHandoff?,
     workspace: ThreadWorkspaceUi,
     dockedTodoList: TodoListItem?,
-    composerCollapsed: Boolean,
+    isComposerCollapsed: () -> Boolean,
     reducedMotion: Boolean,
     providerSubagent: Boolean,
     turnEnded: Boolean,
@@ -3272,7 +3481,7 @@ private fun ConversationBottomDock(
     canSend: Boolean,
     answersPending: Set<String>,
     answerHandler: (String, Map<String, List<String>>, Map<String, String>) -> Unit,
-    text: String,
+    textHolder: ComposerTextHolder,
     editText: (String) -> Unit,
     waiting: Boolean,
     stopPending: Boolean,
@@ -3312,7 +3521,7 @@ private fun ConversationBottomDock(
             onSetTodoTucked?.invoke(tucked)
         }
         AnimatedVisibility(
-            visible = !composerCollapsed,
+            visible = !isComposerCollapsed(),
             enter = if (reducedMotion) EnterTransition.None else expandVertically(tween(260, easing = ComposerEmphasizedDecelerate), expandFrom = Alignment.Top) +
                 slideInVertically(tween(260, easing = ComposerEmphasizedDecelerate)) { it / 3 } +
                 fadeIn(tween(190, easing = ComposerEmphasizedDecelerate)),
@@ -3375,39 +3584,50 @@ private fun ConversationBottomDock(
                         )
                     }
                 } else {
-                    Box(Modifier.zIndex(1f)) {
-                        ConversationComposer(
-                            state, draft, text, editText, waiting, stopPending, onSetRuntimeMode, onSetModel, onSetModelOption, onSetModelFavorite,
-                            stop = interrupt, onSend = { mode -> submit(text, mode, false) }, canWriteNow = rawState.canWrite,
-                            queueBusy = stopKey(state.environment?.id, state.selectedThreadId) in queueOperationKeys,
-                            onCancelQueued = onCancelQueued, onSteerQueued = onSteerQueued, onReorderQueued = onReorderQueued, onResumeQueue = onResumeQueue,
-                            promptSuggestions = promptSuggestions, sideInFlight = sideChat.inFlight, sideNotice = sideNotice,
-                            onStartSideChat = onStartSideChat, sendHeldNotice = WORKSPACE_MISSING_SEND_NOTICE.takeIf { workspaceHold },
-                            commandNotice = commandUi.commandNotice, compacting = compacting,
-                            freshSessionArmed = commandUi.freshSessionArmed,
-                            onArmFreshSession = { commandUi.freshSessionArmed = true },
-                            onCancelFreshSession = { commandUi.freshSessionArmed = false },
-                            pendingAttachments = pendingAttachments, uploadProgress = composerAttachments.uploadProgress,
-                            attachmentError = composerAttachments.error,
-                            onAddAttachmentUris = { uris -> composerAttachments.onAddUris(attachmentKey, uris) },
-                            onRemoveAttachment = { id -> composerAttachments.onRemove(attachmentKey, id) },
-                            requestFocusOnExpand = pendingComposerFocus, onFocusRequestConsumed = onFocusRequestConsumed,
-                            activeWorkStartedAt = if (todoBarShown) null else activeWorkStartedAt,
-                            agentsPill = if (todoBarShown || draft != null || onOpenAgents == null) null else composerAgentsPill,
-                            agentsRunning = composerAgentsRunning, onOpenAgents = onOpenAgents,
-                            tuckedTodo = if (draft == null && todoTucked) dockedTodoList else null,
-                            onUntuckTodo = { setTodoTucked(false) },
-                            onSendDirect = { direct -> submit(direct, null, false) },
-                            onReplaceAttachment = bindAttachmentReplacer(composerAttachments.onReplace, attachmentKey),
-                            onSendAndMoveOn = bindMoveOnSender(draft == null && sendMoveOn.hasNext && sendMoveOn.onMoveNext != null) { mode ->
-                                submit(text, mode, true)
-                            },
-                        )
+                    ComposerTextSlot(textHolder = textHolder) { currentText ->
+                        Box(Modifier.zIndex(1f)) {
+                            ConversationComposer(
+                                state, draft, currentText, editText, waiting, stopPending, onSetRuntimeMode, onSetModel, onSetModelOption, onSetModelFavorite,
+                                stop = interrupt, onSend = { mode -> submit(textHolder.text, mode, false) }, canWriteNow = rawState.canWrite,
+                                queueBusy = stopKey(state.environment?.id, state.selectedThreadId) in queueOperationKeys,
+                                onCancelQueued = onCancelQueued, onSteerQueued = onSteerQueued, onReorderQueued = onReorderQueued, onResumeQueue = onResumeQueue,
+                                promptSuggestions = promptSuggestions, sideInFlight = sideChat.inFlight, sideNotice = sideNotice,
+                                onStartSideChat = onStartSideChat, sendHeldNotice = WORKSPACE_MISSING_SEND_NOTICE.takeIf { workspaceHold },
+                                commandNotice = commandUi.commandNotice, compacting = compacting,
+                                freshSessionArmed = commandUi.freshSessionArmed,
+                                onArmFreshSession = { commandUi.freshSessionArmed = true },
+                                onCancelFreshSession = { commandUi.freshSessionArmed = false },
+                                pendingAttachments = pendingAttachments, uploadProgress = composerAttachments.uploadProgress,
+                                attachmentError = composerAttachments.error,
+                                onAddAttachmentUris = { uris -> composerAttachments.onAddUris(attachmentKey, uris) },
+                                onRemoveAttachment = { id -> composerAttachments.onRemove(attachmentKey, id) },
+                                requestFocusOnExpand = pendingComposerFocus, onFocusRequestConsumed = onFocusRequestConsumed,
+                                activeWorkStartedAt = if (todoBarShown) null else activeWorkStartedAt,
+                                agentsPill = if (todoBarShown || draft != null || onOpenAgents == null) null else composerAgentsPill,
+                                agentsRunning = composerAgentsRunning, onOpenAgents = onOpenAgents,
+                                tuckedTodo = if (draft == null && todoTucked) dockedTodoList else null,
+                                onUntuckTodo = { setTodoTucked(false) },
+                                onSendDirect = { direct -> submit(direct, null, false) },
+                                onReplaceAttachment = bindAttachmentReplacer(composerAttachments.onReplace, attachmentKey),
+                                onSendAndMoveOn = bindMoveOnSender(draft == null && sendMoveOn.hasNext && sendMoveOn.onMoveNext != null) { mode ->
+                                    submit(textHolder.text, mode, true)
+                                },
+                            )
+                        }
                     }
                 }
             }
         }
     }
+}
+
+/** Non-inline scope isolating `textHolder.text` reads strictly to [ConversationComposer]. */
+@Composable
+private fun ComposerTextSlot(
+    textHolder: ComposerTextHolder,
+    content: @Composable (String) -> Unit,
+) {
+    content(textHolder.text)
 }
 
 /** Isolated slot for answer-mode composer so `Conversation(...)` stays flat for K2. */

@@ -124,7 +124,27 @@ internal fun conversationTimeline(messages: List<ConversationMessage>, activitie
     return result
 }
 
-internal fun timelineInstant(value: String?): Instant? = value?.let { runCatching { Instant.parse(it) }.getOrNull() }
+private const val TIMELINE_INSTANT_CACHE_LIMIT = 1_024
+private val TIMELINE_INSTANT_CACHE_MISS = Instant.MIN
+private val timelineInstantCacheLock = Any()
+private val timelineInstantCache = object : LinkedHashMap<String, Instant>(TIMELINE_INSTANT_CACHE_LIMIT, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Instant>?): Boolean =
+        size > TIMELINE_INSTANT_CACHE_LIMIT
+}
+
+internal fun timelineInstant(value: String?): Instant? {
+    if (value.isNullOrEmpty()) return null
+    synchronized(timelineInstantCacheLock) {
+        timelineInstantCache[value]?.let { cached ->
+            return if (cached === TIMELINE_INSTANT_CACHE_MISS) null else cached
+        }
+    }
+    val parsed = runCatching { Instant.parse(value) }.getOrNull()
+    synchronized(timelineInstantCacheLock) {
+        timelineInstantCache[value] = parsed ?: TIMELINE_INSTANT_CACHE_MISS
+    }
+    return parsed
+}
 
 private val delegationToolPattern = Regex("""(?i)(?:^|[._:/-])(?:delegate_task|invoke_subagent|spawn_agent|subagent_launch)$""")
 
@@ -219,7 +239,7 @@ internal fun foldConversationTimeline(
     fun hidden(entry: ConversationEntry): Boolean = entry.runId in foldable && when (entry) {
         // Turn deliverables are consolidated under the final response by `resolveAssistantTurnArtifacts`, so intermediate
         // progress messages that cite file paths fold cleanly into one "Worked for" row (only inline images stay visible).
-        is ConversationEntry.Message -> entry.message.role == "assistant" && entry.key != entry.runId?.let { finalByRun[it] }?.key && inlineMarkdownImagePaths(entry.message.text).isEmpty()
+        is ConversationEntry.Message -> entry.message.role == "assistant" && entry.key != entry.runId?.let { finalByRun[it] }?.key && (!entry.message.text.contains("![") || inlineMarkdownImagePaths(entry.message.text).isEmpty())
         is ConversationEntry.Activities -> entry.activities.none { it.standalone } && !entry.containsActiveSubagent()
         is ConversationEntry.HtmlRender, is ConversationEntry.Work -> false
     }

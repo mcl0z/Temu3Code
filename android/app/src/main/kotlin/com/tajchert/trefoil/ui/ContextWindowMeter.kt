@@ -11,10 +11,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -90,11 +92,16 @@ internal fun ContextRingHalo(
         ContextWindowTone.Critical -> c.red
     }
     val targetFraction = (usage?.usedPercentage?.div(100f) ?: 0.35f).coerceIn(0f, 1f)
-    val animatedFraction by animateFloatAsState(
-        targetValue = targetFraction,
-        animationSpec = tween(durationMillis = 260),
-        label = "context-window-halo",
-    )
+    val animationsOff = rememberAnimationsOff()
+    val animatedFractionState = if (animationsOff) {
+        rememberUpdatedState(targetFraction)
+    } else {
+        animateFloatAsState(
+            targetValue = targetFraction,
+            animationSpec = tween(durationMillis = 260),
+            label = "context-window-halo",
+        )
+    }
 
     Box(
         modifier = modifier
@@ -103,34 +110,43 @@ internal fun ContextRingHalo(
         contentAlignment = Alignment.Center,
     ) {
         if (usage != null) {
-            Canvas(Modifier.fillMaxSize()) {
-                val strokePx = strokeWidth.toPx()
-                val inset = strokePx / 2f
-                val arcSize = Size(size.width - strokePx, size.height - strokePx)
-                val topLeft = Offset(inset, inset)
-                drawArc(
-                    color = c.line.copy(alpha = 0.85f),
-                    startAngle = 0f,
-                    sweepAngle = 360f,
-                    useCenter = false,
-                    topLeft = topLeft,
-                    size = arcSize,
-                    style = Stroke(width = strokePx, cap = StrokeCap.Round),
-                )
-                val indeterminate = usage.usedPercentage == null
-                val sweep = if (indeterminate) 110f else (animatedFraction.coerceIn(0f, 1f) * 360f).coerceAtLeast(if (animatedFraction > 0f) 14f else 0f)
-                if (sweep > 0f) {
-                    drawArc(
-                        color = ringColor,
-                        startAngle = -90f,
-                        sweepAngle = sweep,
-                        useCenter = false,
-                        topLeft = topLeft,
-                        size = arcSize,
-                        style = Stroke(width = strokePx, cap = StrokeCap.Round),
-                    )
-                }
-            }
+            val trackColor = c.line.copy(alpha = 0.85f)
+            val indeterminate = usage.usedPercentage == null
+            Spacer(
+                Modifier
+                    .fillMaxSize()
+                    .drawWithCache {
+                        val strokePx = strokeWidth.toPx()
+                        val inset = strokePx / 2f
+                        val arcSize = Size(size.width - strokePx, size.height - strokePx)
+                        val topLeft = Offset(inset, inset)
+                        val arcStroke = Stroke(width = strokePx, cap = StrokeCap.Round)
+                        onDrawBehind {
+                            drawArc(
+                                color = trackColor,
+                                startAngle = 0f,
+                                sweepAngle = 360f,
+                                useCenter = false,
+                                topLeft = topLeft,
+                                size = arcSize,
+                                style = arcStroke,
+                            )
+                            val frac = animatedFractionState.value.coerceIn(0f, 1f)
+                            val sweep = if (indeterminate) 110f else (frac * 360f).coerceAtLeast(if (frac > 0f) 14f else 0f)
+                            if (sweep > 0f) {
+                                drawArc(
+                                    color = ringColor,
+                                    startAngle = -90f,
+                                    sweepAngle = sweep,
+                                    useCenter = false,
+                                    topLeft = topLeft,
+                                    size = arcSize,
+                                    style = arcStroke,
+                                )
+                            }
+                        }
+                    },
+            )
         }
         content()
     }
@@ -181,11 +197,18 @@ internal fun ComposerContextRingButton(
         )
     }
     val targetFraction = (usage.usedPercentage?.div(100f) ?: 0.35f).coerceIn(0f, 1f)
-    val animatedFraction by animateFloatAsState(
-        targetValue = targetFraction,
-        animationSpec = tween(durationMillis = 260),
-        label = "context-window-ring",
-    )
+    val animationsOff = rememberAnimationsOff()
+    val animatedFractionState = if (animationsOff) {
+        rememberUpdatedState(targetFraction)
+    } else {
+        animateFloatAsState(
+            targetValue = targetFraction,
+            animationSpec = tween(durationMillis = 260),
+            label = "context-window-ring",
+        )
+    }
+    val trackColor = c.line.copy(alpha = 0.85f)
+    val indeterminate = usage.usedPercentage == null
 
     TfTooltip(tooltipText) {
         Surface(
@@ -204,34 +227,42 @@ internal fun ComposerContextRingButton(
                 .testTag("composer-context-ring"),
         ) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Canvas(Modifier.fillMaxSize().padding(2.dp)) {
-                    val strokePx = 2.4.dp.toPx()
-                    val inset = strokePx / 2f
-                    val arcSize = Size(size.width - strokePx, size.height - strokePx)
-                    val topLeft = Offset(inset, inset)
-                    drawArc(
-                        color = c.line.copy(alpha = 0.85f),
-                        startAngle = 0f,
-                        sweepAngle = 360f,
-                        useCenter = false,
-                        topLeft = topLeft,
-                        size = arcSize,
-                        style = Stroke(width = strokePx, cap = StrokeCap.Round),
-                    )
-                    val indeterminate = usage.usedPercentage == null
-                    val sweep = if (indeterminate) 110f else (animatedFraction.coerceIn(0f, 1f) * 360f).coerceAtLeast(if (animatedFraction > 0f) 14f else 0f)
-                    if (sweep > 0f) {
-                        drawArc(
-                            color = ringColor,
-                            startAngle = -90f,
-                            sweepAngle = sweep,
-                            useCenter = false,
-                            topLeft = topLeft,
-                            size = arcSize,
-                            style = Stroke(width = strokePx, cap = StrokeCap.Round),
-                        )
-                    }
-                }
+                Spacer(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(2.dp)
+                        .drawWithCache {
+                            val strokePx = 2.4.dp.toPx()
+                            val inset = strokePx / 2f
+                            val arcSize = Size(size.width - strokePx, size.height - strokePx)
+                            val topLeft = Offset(inset, inset)
+                            val arcStroke = Stroke(width = strokePx, cap = StrokeCap.Round)
+                            onDrawBehind {
+                                drawArc(
+                                    color = trackColor,
+                                    startAngle = 0f,
+                                    sweepAngle = 360f,
+                                    useCenter = false,
+                                    topLeft = topLeft,
+                                    size = arcSize,
+                                    style = arcStroke,
+                                )
+                                val frac = animatedFractionState.value.coerceIn(0f, 1f)
+                                val sweep = if (indeterminate) 110f else (frac * 360f).coerceAtLeast(if (frac > 0f) 14f else 0f)
+                                if (sweep > 0f) {
+                                    drawArc(
+                                        color = ringColor,
+                                        startAngle = -90f,
+                                        sweepAngle = sweep,
+                                        useCenter = false,
+                                        topLeft = topLeft,
+                                        size = arcSize,
+                                        style = arcStroke,
+                                    )
+                                }
+                            }
+                        },
+                )
                 Text(
                     text = summary,
                     style = TrefoilType.meta.copy(

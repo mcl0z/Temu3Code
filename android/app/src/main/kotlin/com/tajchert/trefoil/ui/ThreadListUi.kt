@@ -3,6 +3,25 @@
  */
 package com.tajchert.trefoil.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.VisibilityThreshold
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
@@ -16,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.ui.shell.RegisterShortcut
 import com.tajchert.trefoil.ui.shell.ShortcutId
@@ -90,10 +110,9 @@ internal fun threadIndicator(thread: ThreadSummary, connection: ConnectionStatus
     }
 }
 private fun timestamp(value: String?): Long = runCatching { Instant.parse(value).toEpochMilli() }.getOrDefault(0)
-internal fun relativeThreadTime(value: String?, now: Long = System.currentTimeMillis()): String {
-    val time = timestamp(value)
-    if (time == 0L) return ""
-    val minutes = ((now - time).coerceAtLeast(0) / 60_000)
+internal fun relativeThreadTimeMillis(timeMillis: Long, now: Long): String {
+    if (timeMillis == 0L) return ""
+    val minutes = ((now - timeMillis).coerceAtLeast(0) / 60_000)
     return when {
         minutes < 1 -> l10n("now", "刚刚")
         minutes < 60 -> l10n("${minutes}m", "${minutes}分钟前")
@@ -102,6 +121,8 @@ internal fun relativeThreadTime(value: String?, now: Long = System.currentTimeMi
         else -> l10n("${minutes / 10080}w", "${minutes / 10080}周前")
     }
 }
+internal fun relativeThreadTime(value: String?, now: Long = System.currentTimeMillis()): String =
+    relativeThreadTimeMillis(timestamp(value), now)
 /**
  * T3 hides child conversations before searching, counting or partitioning its lists, and the copy a moved thread left in
  * [environmentId] once its continuation is listed too (T3 `movedThreadCopyKeys`).
@@ -362,11 +383,48 @@ internal fun olderSettledSections(sections: List<ThreadSection>, older: OlderSet
     return withSettled.filter { it.threads.isNotEmpty() || (it.title == "Settled" && more) }
 }
 
-internal fun threadFilterCounts(shelves: List<ThreadShelf>): Map<ThreadFilter, Int> = mapOf(
-    ThreadFilter.All to shelves.filter { it.title != "Archived" }.sumOf { it.threads.size },
-    ThreadFilter.NeedsYou to threadSections(shelves, ThreadFilter.NeedsYou).sumOf { it.threads.size },
-    ThreadFilter.Working to threadSections(shelves, ThreadFilter.Working).sumOf { it.threads.size },
-)
+internal fun threadFilterCounts(shelves: List<ThreadShelf>): Map<ThreadFilter, Int> {
+    var allCount = 0
+    var pinned: List<ThreadSummary> = emptyList()
+    var working: List<ThreadSummary> = emptyList()
+    var inbox: List<ThreadSummary> = emptyList()
+    for (shelf in shelves) {
+        if (shelf.title != "Archived") allCount += shelf.threads.size
+        when (shelf.title) {
+            "Pinned" -> pinned = shelf.threads
+            "Working" -> working = shelf.threads
+            "Threads" -> inbox = shelf.threads
+        }
+    }
+    val needIds = HashSet<String>()
+    var needsCount = 0
+    fun scanNeeds(rows: List<ThreadSummary>) {
+        for (thread in rows) {
+            if (threadNeedsYou(thread)) {
+                needsCount++
+                needIds.add(thread.id)
+            }
+        }
+    }
+    scanNeeds(pinned)
+    scanNeeds(inbox)
+    scanNeeds(working)
+    var workingCount = 0
+    fun scanWorking(rows: List<ThreadSummary>) {
+        for (thread in rows) {
+            if (thread.id !in needIds && threadIsWorking(thread)) {
+                workingCount++
+            }
+        }
+    }
+    scanWorking(pinned)
+    scanWorking(working)
+    return mapOf(
+        ThreadFilter.All to allCount,
+        ThreadFilter.NeedsYou to needsCount,
+        ThreadFilter.Working to workingCount,
+    )
+}
 
 private val defaultExpanded = listOf("Drafts", "Needs you", "Pinned", "Working", "Recent")
 
@@ -504,6 +562,18 @@ internal fun ThreadList(
     }
     var expanded by rememberSaveable(state.environment?.id) { mutableStateOf(defaultExpanded) }
     val fixedClock = LocalFixedClock.current
+    val sharedMinuteClock = remember(fixedClock) { mutableLongStateOf(fixedClock ?: System.currentTimeMillis()) }
+    PlatformForegroundEffect(fixedClock) {
+        if (fixedClock != null) {
+            sharedMinuteClock.longValue = fixedClock
+            return@PlatformForegroundEffect
+        }
+        while (coroutineContext.isActive) {
+            val current = System.currentTimeMillis()
+            sharedMinuteClock.longValue = current
+            delay((60_000L - Math.floorMod(current, 60_000L)).coerceAtLeast(1L))
+        }
+    }
     var snoozeTick by remember { mutableIntStateOf(0) }
     val snoozeDeadlines = remember(filtered) {
         filtered.mapNotNull { thread ->
@@ -532,25 +602,27 @@ internal fun ThreadList(
         threadShelves(filtered, fixedClock ?: System.currentTimeMillis())
     }
     val older = state.olderSettled
-    val sections = remember(shelves, filter, older, projectId, state.threads, query) {
-        olderSettledSections(threadSections(shelves, filter), older, projectId, state.threads, filter, query)
+    val rawSections = remember(shelves, filter) { threadSections(shelves, filter) }
+    val sections = remember(rawSections, older, projectId, state.threads, filter, trimmedQuery) {
+        olderSettledSections(rawSections, older, projectId, state.threads, filter, trimmedQuery)
     }
     val olderUnloaded = remember(older, projectId, state.threads) { older?.unloaded(projectId, state.threads) ?: 0 }
     // Held rows below the frontier are not listed yet but belong to the shelf's count (a search lists them).
-    val olderHidden = remember(older, projectId, state.threads, query) { if (query.isBlank()) older?.hidden(projectId, state.threads) ?: 0 else 0 }
+    val olderHidden = remember(older, projectId, state.threads, trimmedQuery) { if (trimmedQuery.isEmpty()) older?.hidden(projectId, state.threads) ?: 0 else 0 }
     // Drafts belong to "All": the Needs you and Working chips are about threads.
     // Keyed on the new-thread drafts only (equal maps): typing a reply does not rebuild the shelf.
     val newThreadDrafts = remember(composerDrafts.drafts) { composerDrafts.drafts.filterKeys { it is ComposerDraftKey.NewThread } }
-    val draftRows = remember(newThreadDrafts, state.environment?.id, projects, projectId, query, filter) {
-        if (filter == ThreadFilter.All) threadDraftRows(newThreadDrafts, state.environment?.id, projects, projectId, query) else emptyList()
+    val draftRows = remember(newThreadDrafts, state.environment?.id, projects, projectId, trimmedQuery, filter) {
+        if (filter == ThreadFilter.All) threadDraftRows(newThreadDrafts, state.environment?.id, projects, projectId, trimmedQuery) else emptyList()
     }
     // "All" also counts older settled threads still on the server (slim shells); the shelves hold only loaded rows.
-    val counts = remember(shelves, olderUnloaded, query) {
-        threadFilterCounts(shelves).let { if (olderUnloaded > 0 && query.isBlank()) it + (ThreadFilter.All to it.getValue(ThreadFilter.All) + olderUnloaded) else it }
+    val counts = remember(shelves, olderUnloaded, trimmedQuery) {
+        threadFilterCounts(shelves).let { if (olderUnloaded > 0 && trimmedQuery.isEmpty()) it + (ThreadFilter.All to it.getValue(ThreadFilter.All) + olderUnloaded) else it }
     }
-    val visibleThreads = remember(sections, expanded, query, filter) {
+    val forceExpanded = trimmedQuery.isNotEmpty() || filter != ThreadFilter.All
+    val visibleThreads = remember(sections, expanded, forceExpanded) {
         sections.flatMap { section ->
-            val open = query.isNotBlank() || filter != ThreadFilter.All || section.title in expanded
+            val open = forceExpanded || section.title in expanded
             if (open) section.threads else emptyList()
         }
     }
@@ -579,9 +651,10 @@ internal fun ThreadList(
     // Creating a thread depends on the shell; users can choose any working directory even before any project exists.
     val canCreate = state.canLaunchThreads && state.models.isNotEmpty()
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
+    val compactHeight = LocalCompactHeight.current
     val readUi = LocalThreadReadUi.current
     val envId = state.environment?.id
-    val forceExpanded = trimmedQuery.isNotEmpty() || filter != ThreadFilter.All
     val recentSection = remember(sections) { sections.firstOrNull { it.title == "Recent" } }
     val recentUnreadIds = remember(recentSection, envId, readUi.readWatermarks, fixedClock) {
         val now = fixedClock ?: System.currentTimeMillis()
@@ -591,8 +664,14 @@ internal fun ThreadList(
             ?: emptySet()
     }
     val recentUnreadCount = recentUnreadIds.size
-    val sectionOutlines = remember(sections) {
-        sections.associate { it.title to threadGroupRows(it.threads) }
+    val sectionOutlines = remember(sections, expanded, forceExpanded) {
+        buildMap(sections.size) {
+            for (section in sections) {
+                if (forceExpanded || section.title in expanded) {
+                    put(section.title, threadGroupRows(section.threads))
+                }
+            }
+        }
     }
     var editingGroup by remember(state.environment?.id) { mutableStateOf<ThreadGroupRow?>(null) }
     val onUpdateGroup = shell?.onUpdateThreadGroup
@@ -603,57 +682,197 @@ internal fun ThreadList(
         }
     }
     val sharedSpinnerAngle = rememberSharedWorkingSpinnerAngle(hasActiveSpinner)
+    val rowEnv = remember(
+        state.environment?.id,
+        state.connection,
+        state.canWriteThreads,
+        state.busy,
+        state.threadActionsConfigured,
+        state.providers,
+        state.serverSettings.sidebarThreadGroupTint,
+        state.hostPressure,
+    ) {
+        state.toThreadRowEnv()
+    }
+    val latestState = rememberUpdatedState(state)
+    val readMenuState = remember { { latestState.value } }
+    val latestBulkSelection = rememberUpdatedState(bulkSelection)
+    val latestSelectableIdSet = rememberUpdatedState(selectableIdSet)
+    val latestSelect = rememberUpdatedState(select)
+    val latestReadUi = rememberUpdatedState(readUi)
+    val latestEnvId = rememberUpdatedState(envId)
+    val latestOnAction = rememberUpdatedState(onAction)
+    val latestOnUpdateGroup = rememberUpdatedState(onUpdateGroup)
+    val onRowClick = remember {
+        { thread: ThreadSummary ->
+            val currentBulk = latestBulkSelection.value
+            if (currentBulk.active) {
+                bulkSelection = currentBulk.toggle(thread.id, latestSelectableIdSet.value)
+            } else {
+                val currentEnvId = latestEnvId.value
+                if (currentEnvId != null) {
+                    latestReadUi.value.onMarkRead(currentEnvId, thread.id, threadReadMarkTimestamp(thread))
+                }
+                latestSelect.value(thread.id)
+            }
+        }
+    }
+    val onRowMarkRead = remember {
+        { thread: ThreadSummary ->
+            val currentEnvId = latestEnvId.value
+            if (currentEnvId != null) {
+                latestReadUi.value.onMarkRead(currentEnvId, thread.id, threadReadMarkTimestamp(thread))
+            }
+        }
+    }
+    val onRowAction = remember {
+        { target: ThreadTarget, action: ThreadAction, value: String? ->
+            latestOnAction.value(target, action, value)
+        }
+    }
+    val onRowEditGroup = remember {
+        { group: ThreadGroupRow ->
+            if (latestOnUpdateGroup.value != null) {
+                editingGroup = group
+            }
+        }
+    }
+    val itemFadeInSpec = remember(animationsOff) {
+        if (animationsOff) null else tween<Float>(durationMillis = 180, easing = FastOutSlowInEasing)
+    }
+    val itemFadeOutSpec = remember(animationsOff) {
+        if (animationsOff) null else tween<Float>(durationMillis = 140, easing = FastOutSlowInEasing)
+    }
+    val itemPlacementSpec = remember(animationsOff) {
+        if (animationsOff) null else spring<IntOffset>(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow,
+            visibilityThreshold = IntOffset.VisibilityThreshold,
+        )
+    }
+    // Preserve last non-empty bulk bar presentation during exit animation so action buttons do not flicker.
+    var lastBulkPinAction by remember { mutableStateOf(ThreadAction.Pin) }
+    var lastBulkCanSnooze by remember { mutableStateOf(false) }
+    val currentPinAction = remember(selectedThreads) { bulkPinAction(selectedThreads) }
+    val snoozeableThreads = remember(selectedThreads) { selectedThreads.filter(::canSnoozeThread) }
+    if (selectedThreads.isNotEmpty()) {
+        lastBulkPinAction = currentPinAction
+        lastBulkCanSnooze = snoozeableThreads.isNotEmpty()
+    }
     // A rail beside the list already has the New action, so the list shows neither a FAB nor a button.
     val railBeside = chrome.railPresent
+    val isTabletChrome = chrome != ThreadListChrome()
     CompositionLocalProvider(LocalSharedWorkingSpinnerAngle provides sharedSpinnerAngle) {
     Column(Modifier.fillMaxSize().background(c.bg)) {
-        if (bulkSelection.active) {
-            ThreadBulkSelectionHeader(
-                selectedCount = selectedThreads.size,
-                allSelected = allSelected,
-                onClose = { bulkSelection = bulkSelection.exit() },
-                onToggleSelectAll = { bulkSelection = bulkSelection.toggleSelectAll(visibleSelectableIds) },
-                compactHeight = LocalCompactHeight.current,
-            )
-        } else {
-            ThreadListHeader(
-                state,
-                shell,
-                onSearch = { if (searching || query.isNotEmpty()) { searching = false; query = "" } else searching = true },
-                chrome = chrome,
-                compactHeight = LocalCompactHeight.current,
-                onStartSelection = if (canBulkSelect) ({ bulkSelection = bulkSelection.enter() }) else null,
-            )
+        AnimatedContent(
+            targetState = bulkSelection.active,
+            transitionSpec = {
+                if (animationsOff) {
+                    EnterTransition.None togetherWith ExitTransition.None
+                } else {
+                    fadeIn(tween(160, easing = FastOutSlowInEasing)) togetherWith
+                        fadeOut(tween(120, easing = FastOutSlowInEasing))
+                }
+            },
+            label = "threadListHeader",
+        ) { selectionActive ->
+            if (selectionActive) {
+                ThreadBulkSelectionHeader(
+                    selectedCount = selectedThreads.size,
+                    allSelected = allSelected,
+                    onClose = { bulkSelection = bulkSelection.exit() },
+                    onToggleSelectAll = { bulkSelection = bulkSelection.toggleSelectAll(visibleSelectableIds) },
+                    compactHeight = compactHeight,
+                )
+            } else {
+                ThreadListHeader(
+                    state,
+                    shell,
+                    onSearch = { if (searching || query.isNotEmpty()) { searching = false; query = "" } else searching = true },
+                    chrome = chrome,
+                    compactHeight = compactHeight,
+                    onStartSelection = if (canBulkSelect) ({ bulkSelection = bulkSelection.enter() }) else null,
+                )
+            }
         }
         banner()
-        if (searching || query.isNotEmpty()) Box(Modifier.focusRequester(searchFocus).focusGroup()) { ThreadSearchField(query, { query = it }) { query = ""; searching = false } }
+        AnimatedVisibility(
+            visible = searching || query.isNotEmpty(),
+            enter = if (animationsOff) EnterTransition.None
+            else expandVertically(
+                animationSpec = tween(200, easing = FastOutSlowInEasing),
+                expandFrom = Alignment.Top,
+            ) + fadeIn(tween(160)),
+            exit = if (animationsOff) ExitTransition.None
+            else shrinkVertically(
+                animationSpec = tween(160, easing = FastOutSlowInEasing),
+                shrinkTowards = Alignment.Top,
+            ) + fadeOut(tween(120)),
+        ) {
+            Box(Modifier.focusRequester(searchFocus).focusGroup()) {
+                ThreadSearchField(query, { query = it }) { query = ""; searching = false }
+            }
+        }
         ThreadFilterChips(filter, counts, state.projects, projects[projectId], { filter = it }, { projectId = it },
-            tabletChrome = chrome != ThreadListChrome())
+            tabletChrome = isTabletChrome)
         val loading = threadListLoading(state)
         if ((state.busy || loading) && state.threads.isEmpty() || threadListUpdating(state)) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp).height(2.dp), color = c.accent, trackColor = c.s2)
         PullToRefreshBox(isRefreshing, onRefresh, Modifier.weight(1f).fillMaxWidth()) {
             val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-            val listBottomPadding = if (bulkSelection.active) {
-                if (selectedThreads.isNotEmpty()) 16.dp else bottomInset + 16.dp
-            } else {
-                bottomInset + if (railBeside) 24.dp else 96.dp
+            val showBulkBar = bulkSelection.active && selectedThreads.isNotEmpty()
+            val targetListBottomPadding = when {
+                showBulkBar -> bottomInset + 88.dp
+                bulkSelection.active -> bottomInset + 16.dp
+                else -> bottomInset + if (railBeside) 24.dp else 96.dp
             }
+            val listBottomPadding = if (animationsOff) {
+                targetListBottomPadding
+            } else {
+                animateDpAsState(
+                    targetValue = targetListBottomPadding,
+                    animationSpec = tween(200, easing = FastOutSlowInEasing),
+                    label = "listBottomPadding",
+                ).value
+            }
+            val canEditGroups = onUpdateGroup != null
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = listBottomPadding)) {
                 if (sections.isEmpty() && draftRows.isEmpty()) {
-                    if (loading) item(key = "loading") { ThreadListLoading() }
-                    else if (threadListShowsEmpty(state)) item(key = "empty") {
+                    if (loading) item(key = "loading", contentType = "loading") { ThreadListLoading() }
+                    else if (threadListShowsEmpty(state)) item(key = "empty", contentType = "empty") {
                         ThreadListEmpty(searching = trimmedQuery.isNotEmpty() || filter != ThreadFilter.All || projectId != null)
                     }
                 }
                 if (draftRows.isNotEmpty()) {
                     val draftsOpen = forceExpanded || "Drafts" in expanded
                     item(key = "shelf:Drafts", contentType = "shelf") {
-                        ShelfLabel("Drafts", draftRows.size, draftsOpen, dot = null, enabled = !forceExpanded) {
+                        ShelfLabel(
+                            title = "Drafts",
+                            count = draftRows.size,
+                            open = draftsOpen,
+                            dot = null,
+                            enabled = !forceExpanded,
+                            modifier = Modifier.animateItem(
+                                fadeInSpec = itemFadeInSpec,
+                                placementSpec = itemPlacementSpec,
+                                fadeOutSpec = itemFadeOutSpec,
+                            ),
+                        ) {
                             if (!forceExpanded) expanded = if ("Drafts" in expanded) expanded - "Drafts" else expanded + "Drafts"
                         }
                     }
                     if (draftsOpen) items(draftRows, key = { (draft, _) -> "draft:${(draft.key as ComposerDraftKey.NewThread).projectId}" }, contentType = { "draft" }) { (draft, project) ->
-                        DraftRowItem(draft, project, { onOpenDraft(project.id) }, tabletChrome = chrome != ThreadListChrome()) { onDiscardDraft(draft) }
+                        DraftRowItem(
+                            draft = draft,
+                            project = project,
+                            minuteClock = sharedMinuteClock,
+                            onOpen = { onOpenDraft(project.id) },
+                            tabletChrome = isTabletChrome,
+                            modifier = Modifier.animateItem(
+                                fadeInSpec = itemFadeInSpec,
+                                placementSpec = itemPlacementSpec,
+                                fadeOutSpec = itemFadeOutSpec,
+                            ),
+                        ) { onDiscardDraft(draft) }
                     }
                 }
                 sections.forEach { section ->
@@ -666,67 +885,133 @@ internal fun ThreadList(
                     val isRecentSection = section.title == "Recent"
                     val sectionUnreadCount = if (isRecentSection) recentUnreadCount else 0
                     item(key = "shelf:${section.title}", contentType = "shelf") {
-                        if (section.folded) FoldedShelfRow(section.title, section.threads.size + if (section.title == "Settled") olderUnloaded + olderHidden else 0, open, toggle, enabled = !forceExpanded)
-                        else ShelfLabel(section.title, section.threads.size, open, dot = if (section.title == "Needs you") c.amber else null, unreadCount = sectionUnreadCount, enabled = !forceExpanded, toggle = toggle)
+                        val shelfModifier = Modifier.animateItem(
+                            fadeInSpec = itemFadeInSpec,
+                            placementSpec = itemPlacementSpec,
+                            fadeOutSpec = itemFadeOutSpec,
+                        )
+                        if (section.folded) {
+                            FoldedShelfRow(
+                                title = section.title,
+                                count = section.threads.size + if (section.title == "Settled") olderUnloaded + olderHidden else 0,
+                                open = open,
+                                toggle = toggle,
+                                enabled = !forceExpanded,
+                                modifier = shelfModifier,
+                            )
+                        } else {
+                            ShelfLabel(
+                                title = section.title,
+                                count = section.threads.size,
+                                open = open,
+                                dot = if (section.title == "Needs you") c.amber else null,
+                                unreadCount = sectionUnreadCount,
+                                enabled = !forceExpanded,
+                                modifier = shelfModifier,
+                                toggle = toggle,
+                            )
+                        }
                     }
                     if (open) {
                         val outlines = sectionOutlines[section.title].orEmpty()
-                        items(section.threads, key = { "thread:${section.title}:${it.id}" }, contentType = { "thread" }) { thread ->
+                        items(section.threads, key = { "thread:${it.id}" }, contentType = { "thread" }) { thread ->
                             val rowSelectable = thread.id in selectableIdSet
                             val rowUnread = isRecentSection && thread.id in recentUnreadIds
                             ThreadRowItem(
-                                state = state,
+                                env = rowEnv,
                                 thread = thread,
                                 project = projects[thread.projectId],
+                                minuteClock = sharedMinuteClock,
                                 selected = thread.id == selectedId,
-                                onAction = onAction,
-                                replyDraft = composerDrafts.drafts[ComposerDraftKey.Reply(state.environment?.id.orEmpty(), thread.id)]?.takeIf { it.hasContent() },
-                                tabletChrome = chrome != ThreadListChrome(),
+                                onAction = onRowAction,
+                                readMenuState = readMenuState,
+                                replyDraft = composerDrafts.drafts[ComposerDraftKey.Reply(envId.orEmpty(), thread.id)]?.takeIf { it.hasContent() },
+                                tabletChrome = isTabletChrome,
                                 outline = outlines[thread],
                                 selectionMode = bulkSelection.active,
                                 checked = thread.id in bulkSelection.selectedIds,
                                 selectable = rowSelectable,
                                 unread = rowUnread,
                                 inRecentShelf = isRecentSection,
-                                onMarkRead = if (rowUnread && envId != null) ({ readUi.onMarkRead(envId, thread.id, threadReadMarkTimestamp(thread)) }) else null,
-                                onEditGroup = if (onUpdateGroup != null) ({ editingGroup = it }) else null,
-                            ) {
-                                if (bulkSelection.active) bulkSelection = bulkSelection.toggle(thread.id, selectableIdSet)
-                                else {
-                                    if (envId != null) readUi.onMarkRead(envId, thread.id, threadReadMarkTimestamp(thread))
-                                    select(thread.id)
-                                }
-                            }
+                                canMarkRead = rowUnread && envId != null,
+                                onMarkRead = onRowMarkRead,
+                                canEditGroup = canEditGroups,
+                                onEditGroup = onRowEditGroup,
+                                modifier = Modifier.animateItem(
+                                    fadeInSpec = itemFadeInSpec,
+                                    placementSpec = itemPlacementSpec,
+                                    fadeOutSpec = itemFadeOutSpec,
+                                ),
+                                onSelect = onRowClick,
+                            )
                         }
                         if (section.title == "Settled" && older != null && older.canLoadMore(projectId, state.threads)) {
                             item(key = "older:${projectId.orEmpty()}", contentType = "older") {
-                                LoadOlderThreadsRow(olderUnloaded, older.pages[projectId]?.status ?: OlderSettledStatus.Ready,
-                                    enabled = state.connection == ConnectionStatus.Connected) { onLoadOlder(projectId) }
+                                LoadOlderThreadsRow(
+                                    unloaded = olderUnloaded,
+                                    status = older.pages[projectId]?.status ?: OlderSettledStatus.Ready,
+                                    enabled = state.connection == ConnectionStatus.Connected,
+                                    modifier = Modifier.animateItem(
+                                        fadeInSpec = itemFadeInSpec,
+                                        placementSpec = itemPlacementSpec,
+                                        fadeOutSpec = itemFadeOutSpec,
+                                    ),
+                                ) { onLoadOlder(projectId) }
                             }
                         }
                     }
                 }
             }
-            if (!bulkSelection.active) {
-                // The FAB sits at the end; the pill leaves room for it and for the system bars.
-                HostPressureHostItem(state, select, Modifier.align(Alignment.BottomStart).navigationBarsPadding()
-                    .padding(start = 16.dp, end = if (railBeside) 16.dp else 88.dp, bottom = 16.dp).avoidSnackbar())
-                if (!railBeside) NewThreadFab(canCreate, create, Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 16.dp, bottom = 16.dp).avoidSnackbar())
+            // The FAB sits at the end; the pill leaves room for it and for the system bars.
+            androidx.compose.animation.AnimatedVisibility(
+                visible = !bulkSelection.active && state.hostPressure != null && state.connection == ConnectionStatus.Connected,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .navigationBarsPadding()
+                    .padding(start = 16.dp, end = if (railBeside) 16.dp else 88.dp, bottom = 16.dp)
+                    .avoidSnackbar(),
+                enter = if (animationsOff) EnterTransition.None
+                else slideInVertically(tween(200, easing = FastOutSlowInEasing)) { it / 2 } + fadeIn(tween(180)),
+                exit = if (animationsOff) ExitTransition.None
+                else slideOutVertically(tween(150, easing = FastOutSlowInEasing)) { it / 2 } + fadeOut(tween(130)),
+            ) {
+                HostPressureHostItem(state, sharedMinuteClock, select)
             }
-        }
-        if (bulkSelection.active && selectedThreads.isNotEmpty()) {
-            val pinAction = remember(selectedThreads) { bulkPinAction(selectedThreads) }
-            val snoozeableThreads = remember(selectedThreads) { selectedThreads.filter(::canSnoozeThread) }
-            ThreadBulkActionBar(
-                pinAction = pinAction,
-                actionsConfigured = state.threadActionsConfigured,
-                canSnooze = snoozeableThreads.isNotEmpty(),
-                busy = state.busy,
-                onPinToggle = { executeBulkAction(selectedThreads, pinAction) },
-                onSnooze = { preset -> executeBulkAction(snoozeableThreads, ThreadAction.Snooze, snoozePresetUntil(preset)) },
-                onSettle = { executeBulkAction(selectedThreads, ThreadAction.Settle) },
-                onArchive = { executeBulkAction(selectedThreads, ThreadAction.Archive) },
-            )
+            if (!railBeside) {
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = !bulkSelection.active,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .navigationBarsPadding()
+                        .padding(end = 16.dp, bottom = 16.dp)
+                        .avoidSnackbar(),
+                    enter = if (animationsOff) EnterTransition.None
+                    else fadeIn(tween(180)) + scaleIn(tween(180, easing = FastOutSlowInEasing), initialScale = 0.85f),
+                    exit = if (animationsOff) ExitTransition.None
+                    else fadeOut(tween(140)) + scaleOut(tween(140, easing = FastOutSlowInEasing), targetScale = 0.85f),
+                ) {
+                    NewThreadFab(canCreate, create)
+                }
+            }
+            androidx.compose.animation.AnimatedVisibility(
+                visible = showBulkBar,
+                modifier = Modifier.align(Alignment.BottomCenter),
+                enter = if (animationsOff) EnterTransition.None
+                else slideInVertically(tween(200, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(160)),
+                exit = if (animationsOff) ExitTransition.None
+                else slideOutVertically(tween(160, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(120)),
+            ) {
+                ThreadBulkActionBar(
+                    pinAction = if (selectedThreads.isNotEmpty()) currentPinAction else lastBulkPinAction,
+                    actionsConfigured = state.threadActionsConfigured,
+                    canSnooze = if (selectedThreads.isNotEmpty()) snoozeableThreads.isNotEmpty() else lastBulkCanSnooze,
+                    busy = state.busy,
+                    onPinToggle = { executeBulkAction(selectedThreads, currentPinAction) },
+                    onSnooze = { preset -> executeBulkAction(snoozeableThreads, ThreadAction.Snooze, snoozePresetUntil(preset)) },
+                    onSettle = { executeBulkAction(selectedThreads, ThreadAction.Settle) },
+                    onArchive = { executeBulkAction(selectedThreads, ThreadAction.Archive) },
+                )
+            }
         }
     }
     val groupToEdit = editingGroup
@@ -744,70 +1029,15 @@ internal fun ThreadList(
     }
 }
 
-private fun nextWorkDurationDelay(now: Long, anchorMillis: Long): Long {
-    val elapsed = (now - anchorMillis).coerceAtLeast(0L)
-    return if (elapsed < 60_000L) 1_000L - (elapsed % 1_000L) else 60_000L - (elapsed % 60_000L)
-}
-
-private fun nextRelativeTimeDelay(now: Long, anchorMillis: Long): Long {
-    val elapsed = (now - anchorMillis).coerceAtLeast(0L)
-    return when {
-        elapsed < 60_000L -> 60_000L - elapsed
-        elapsed < 3_600_000L -> 60_000L - (elapsed % 60_000L)
-        elapsed < 86_400_000L -> 3_600_000L - (elapsed % 3_600_000L)
-        elapsed < 604_800_000L -> 86_400_000L - (elapsed % 86_400_000L)
-        else -> 604_800_000L - (elapsed % 604_800_000L)
-    }
-}
-
-private fun nextSnoozeBadgeDelay(now: Long, snoozeWakeMillis: Long): Long? {
-    val remaining = snoozeWakeMillis - now
-    if (remaining <= 0L) return null
-    val step = when {
-        remaining < 3_600_000L -> 60_000L
-        remaining < 86_400_000L -> 3_600_000L
-        else -> 86_400_000L
-    }
-    val mod = remaining % step
-    return if (mod == 0L) step else mod
-}
-
-private fun nextThreadRowClockDelay(
-    now: Long,
-    indicatorKind: String,
-    statusAnchorMillis: Long?,
-    rowTimeAnchorMillis: Long?,
-    snoozeWakeMillis: Long?,
-): Long? {
-    var best: Long? = null
-    fun consider(candidate: Long?) {
-        if (candidate == null) return
-        val clamped = candidate.coerceAtLeast(1L)
-        best = if (best == null) clamped else minOf(best!!, clamped)
-    }
-    if (statusAnchorMillis != null && (indicatorKind == "working" || indicatorKind == "waiting")) {
-        consider(nextWorkDurationDelay(now, statusAnchorMillis))
-    }
-    if (rowTimeAnchorMillis != null) {
-        if (indicatorKind == "working" && statusAnchorMillis != null) {
-            consider(nextWorkDurationDelay(now, statusAnchorMillis))
-        } else {
-            consider(nextRelativeTimeDelay(now, rowTimeAnchorMillis))
-        }
-    }
-    if (snoozeWakeMillis != null) {
-        consider(nextSnoozeBadgeDelay(now, snoozeWakeMillis))
-    }
-    return best
-}
-
 @Composable
 private fun ThreadRowItem(
-    state: ClientState,
+    env: ThreadRowEnv,
     thread: ThreadSummary,
     project: Project?,
+    minuteClock: State<Long>,
     selected: Boolean,
     onAction: (ThreadTarget, ThreadAction, String?) -> Unit,
+    readMenuState: () -> ClientState,
     replyDraft: ComposerDraft?,
     tabletChrome: Boolean,
     outline: ThreadGroupRow? = null,
@@ -816,45 +1046,21 @@ private fun ThreadRowItem(
     selectable: Boolean = true,
     unread: Boolean = false,
     inRecentShelf: Boolean = false,
-    onMarkRead: (() -> Unit)? = null,
+    canMarkRead: Boolean = false,
+    onMarkRead: ((ThreadSummary) -> Unit)? = null,
+    canEditGroup: Boolean = false,
     onEditGroup: ((ThreadGroupRow) -> Unit)? = null,
-    select: () -> Unit,
+    modifier: Modifier = Modifier,
+    onSelect: (ThreadSummary) -> Unit,
 ) {
-    val fixedClock = LocalFixedClock.current
-    var now by remember(fixedClock) { mutableLongStateOf(fixedClock ?: System.currentTimeMillis()) }
-    val indicatorKind = remember(thread, state.connection) { threadIndicator(thread, state.connection).kind }
-    val statusAnchorMillis = remember(thread, indicatorKind) {
-        when (indicatorKind) {
-            "working" -> threadWorkStartedAt(thread)?.let(::validThreadInstant)
-            "waiting" -> validThreadInstant(thread.latestRunCompletedAt)
-            else -> null
-        }
-    }
-    val rowTimeAnchorMillis = remember(thread) {
-        validThreadInstant(thread.updatedAt ?: thread.latestRunCompletedAt ?: thread.createdAt)
-    }
-    val snoozeWakeMillis = remember(thread.snoozedUntil) {
-        thread.snoozedUntil?.takeUnless(::isIndefiniteSnooze)?.let(::validThreadInstant)
-    }
-    PlatformForegroundEffect(fixedClock, indicatorKind, statusAnchorMillis, rowTimeAnchorMillis, snoozeWakeMillis) {
-        if (fixedClock != null) {
-            now = fixedClock
-            return@PlatformForegroundEffect
-        }
-        while (coroutineContext.isActive) {
-            val current = System.currentTimeMillis()
-            now = current
-            val delayMs = nextThreadRowClockDelay(current, indicatorKind, statusAnchorMillis, rowTimeAnchorMillis, snoozeWakeMillis) ?: break
-            delay(delayMs)
-        }
-    }
     ThreadRow(
-        state = state,
+        env = env,
         thread = thread,
         project = project,
-        now = now,
+        minuteClock = minuteClock,
         selected = selected,
         onAction = onAction,
+        readMenuState = readMenuState,
         replyDraft = replyDraft,
         tabletChrome = tabletChrome,
         outline = outline,
@@ -863,9 +1069,12 @@ private fun ThreadRowItem(
         selectable = selectable,
         unread = unread,
         inRecentShelf = inRecentShelf,
+        canMarkRead = canMarkRead,
         onMarkRead = onMarkRead,
+        canEditGroup = canEditGroup,
         onEditGroup = onEditGroup,
-        select = select,
+        modifier = modifier,
+        onSelect = onSelect,
     )
 }
 
@@ -873,45 +1082,32 @@ private fun ThreadRowItem(
 private fun DraftRowItem(
     draft: ComposerDraft,
     project: Project,
+    minuteClock: State<Long>,
     onOpen: () -> Unit,
     tabletChrome: Boolean,
+    modifier: Modifier = Modifier,
     onDiscard: () -> Unit,
 ) {
-    val fixedClock = LocalFixedClock.current
-    var now by remember(fixedClock) { mutableLongStateOf(fixedClock ?: System.currentTimeMillis()) }
-    PlatformForegroundEffect(fixedClock, draft.updatedAtMillis) {
-        if (fixedClock != null) {
-            now = fixedClock
-            return@PlatformForegroundEffect
-        }
-        while (coroutineContext.isActive) {
-            val current = System.currentTimeMillis()
-            now = current
-            delay(nextRelativeTimeDelay(current, draft.updatedAtMillis).coerceAtLeast(1L))
-        }
-    }
-    DraftRow(draft, project, now, onOpen, tabletChrome = tabletChrome, onDiscard = onDiscard)
+    DraftRowWithClock(
+        draft = draft,
+        project = project,
+        minuteClock = minuteClock,
+        onOpen = onOpen,
+        tabletChrome = tabletChrome,
+        modifier = modifier,
+        onDiscard = onDiscard,
+    )
 }
 
 @Composable
 private fun HostPressureHostItem(
     state: ClientState,
+    minuteClock: State<Long>,
     onOpenThread: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     if (state.hostPressure == null || state.connection != ConnectionStatus.Connected) return
     val fixedClock = LocalFixedClock.current
-    var now by remember(fixedClock) { mutableLongStateOf(fixedClock ?: System.currentTimeMillis()) }
-    PlatformForegroundEffect(fixedClock) {
-        if (fixedClock != null) {
-            now = fixedClock
-            return@PlatformForegroundEffect
-        }
-        while (coroutineContext.isActive) {
-            val current = System.currentTimeMillis()
-            now = current
-            delay((60_000L - Math.floorMod(current, 60_000L)).coerceAtLeast(1L))
-        }
-    }
+    val now = fixedClock ?: minuteClock.value
     HostPressureHost(state, now, onOpenThread, modifier)
 }

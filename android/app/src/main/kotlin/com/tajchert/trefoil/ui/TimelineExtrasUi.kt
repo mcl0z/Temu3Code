@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -61,7 +62,9 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalUriHandler
@@ -260,13 +263,13 @@ internal fun DockedTodoProgressBar(
     val completedCount = steps.count { it.status == "completed" }
     val allDone = totalCount > 0 && completedCount == totalCount
     val progressTarget = if (totalCount > 0) completedCount.toFloat() / totalCount.toFloat() else 0f
-    val animatedProgress by animateFloatAsState(
+    val animatedProgressState = animateFloatAsState(
         targetValue = progressTarget,
         animationSpec = tween(durationMillis = if (animationsOff) 0 else 240),
         label = "docked-todo-progress",
     )
     var expanded by rememberSaveable(todoList.planId) { mutableStateOf(false) }
-    val chevronRotation by animateFloatAsState(
+    val chevronRotationState = animateFloatAsState(
         targetValue = if (expanded) 0f else 180f,
         animationSpec = tween(durationMillis = if (animationsOff) 0 else 180),
         label = "docked-todo-chevron",
@@ -358,7 +361,7 @@ internal fun DockedTodoProgressBar(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    // Mini horizontal progress pill
+                    // Mini horizontal progress pill (GPU-layer scaleX avoids per-frame relayout/recomposition)
                     Box(
                         modifier = Modifier
                             .width(24.dp)
@@ -366,15 +369,15 @@ internal fun DockedTodoProgressBar(
                             .clip(RoundedCornerShape(999.dp))
                             .background(c.s3),
                     ) {
-                        if (animatedProgress > 0f) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxHeight()
-                                    .fillMaxWidth(animatedProgress.coerceIn(0f, 1f))
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(if (allDone) c.green else c.accent),
-                            )
-                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = animatedProgressState.value.coerceIn(0f, 1f)
+                                    transformOrigin = TransformOrigin(0f, 0.5f)
+                                }
+                                .background(if (allDone) c.green else c.accent),
+                        )
                     }
                     Box(
                         modifier = Modifier
@@ -387,7 +390,7 @@ internal fun DockedTodoProgressBar(
                         Icon(
                             imageVector = TfIcons.ChevronDown,
                             contentDescription = toggleLabel,
-                            modifier = Modifier.size(15.dp).rotate(chevronRotation),
+                            modifier = Modifier.size(15.dp).graphicsLayer { rotationZ = chevronRotationState.value },
                             tint = c.muted,
                         )
                     }

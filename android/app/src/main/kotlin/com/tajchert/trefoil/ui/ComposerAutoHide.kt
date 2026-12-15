@@ -8,7 +8,11 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.TransformOrigin
@@ -80,6 +84,47 @@ internal fun stepComposerAutoHide(
 }
 
 /**
+ * Scroll-driven auto-hide holder that keeps [accumulatedDeltaPx] off Compose's Snapshot state so
+ * every scroll frame updates a plain float field; only an actual flip of [collapsed] triggers
+ * recomposition of subscribers.
+ */
+@Stable
+internal class ComposerAutoHideController(initialCollapsed: Boolean = false) {
+    var collapsed: Boolean by mutableStateOf(initialCollapsed)
+        private set
+
+    internal var accumulatedDeltaPx: Float = 0f
+        private set
+
+    fun reset() {
+        accumulatedDeltaPx = 0f
+        if (collapsed) collapsed = false
+    }
+
+    fun step(
+        consumedY: Float,
+        totalDownwardY: Float,
+        collapseThresholdPx: Float,
+        expandThresholdPx: Float,
+        canCollapse: Boolean,
+    ) {
+        val current = ComposerAutoHideState(collapsed = collapsed, accumulatedDeltaPx = accumulatedDeltaPx)
+        val next = stepComposerAutoHide(
+            state = current,
+            consumedY = consumedY,
+            totalDownwardY = totalDownwardY,
+            collapseThresholdPx = collapseThresholdPx,
+            expandThresholdPx = expandThresholdPx,
+            canCollapse = canCollapse,
+        )
+        accumulatedDeltaPx = next.accumulatedDeltaPx
+        if (next.collapsed != collapsed) {
+            collapsed = next.collapsed
+        }
+    }
+}
+
+/**
  * Observes user scroll gestures on the conversation list without consuming any scroll offset.
  * Programmatic scrolls (pagination anchor restores, auto-follow, keyboard resizes) are ignored.
  */
@@ -87,21 +132,17 @@ internal class ComposerAutoHideConnection(
     private val collapseThresholdPx: Float,
     private val expandThresholdPx: Float,
     private val canCollapse: () -> Boolean,
-    private val getState: () -> ComposerAutoHideState,
-    private val onStateChange: (ComposerAutoHideState) -> Unit,
+    private val controller: ComposerAutoHideController,
 ) : NestedScrollConnection {
     override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
         if (source != NestedScrollSource.UserInput) return Offset.Zero
-        val current = getState()
-        val next = stepComposerAutoHide(
-            state = current,
+        controller.step(
             consumedY = consumed.y,
             totalDownwardY = consumed.y + available.y,
             collapseThresholdPx = collapseThresholdPx,
             expandThresholdPx = expandThresholdPx,
             canCollapse = canCollapse(),
         )
-        if (next != current) onStateChange(next)
         return Offset.Zero
     }
 }
