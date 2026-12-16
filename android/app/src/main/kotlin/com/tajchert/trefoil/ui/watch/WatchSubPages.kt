@@ -40,13 +40,18 @@ import com.tajchert.trefoil.ui.settings.AppCodeFont
 import com.tajchert.trefoil.ui.settings.AppColorPalette
 import com.tajchert.trefoil.ui.settings.AppThemeMode
 import com.tajchert.trefoil.ui.settings.AppUiFont
+import com.tajchert.trefoil.ui.settings.BASE_BODY_FONT_WEIGHT
 import com.tajchert.trefoil.ui.settings.ClientAppearanceSettings
+import com.tajchert.trefoil.ui.settings.FONT_WEIGHT_OFFSET_STEP
 import com.tajchert.trefoil.ui.settings.LocalClientAppearance
 import com.tajchert.trefoil.ui.settings.MAX_CODE_FONT_SIZE_SP
+import com.tajchert.trefoil.ui.settings.MAX_FONT_WEIGHT_OFFSET
 import com.tajchert.trefoil.ui.settings.MAX_UI_FONT_SCALE
 import com.tajchert.trefoil.ui.settings.MIN_CODE_FONT_SIZE_SP
+import com.tajchert.trefoil.ui.settings.MIN_FONT_WEIGHT_OFFSET
 import com.tajchert.trefoil.ui.settings.MIN_UI_FONT_SCALE
 import com.tajchert.trefoil.ui.settings.WatchUiMode
+import com.tajchert.trefoil.ui.settings.normalizeFontWeightOffset
 import kotlin.math.roundToInt
 
 /** Dedicated thread details & actions page for small watch screens. */
@@ -1011,13 +1016,20 @@ internal fun WatchFontSettingsScreen(
         onUpdateAppearance(appearance.copy(fontScale = stepped))
     }
 
+    val weightOffset = normalizeFontWeightOffset(appearance.fontWeightOffset)
+    val displayWeight = BASE_BODY_FONT_WEIGHT + weightOffset
+
     fun setCodeSp(next: Int) {
         onUpdateAppearance(appearance.copy(codeFontSizeSp = next.coerceIn(MIN_CODE_FONT_SIZE_SP, MAX_CODE_FONT_SIZE_SP)))
     }
 
+    fun setWeightOffset(next: Int) {
+        onUpdateAppearance(appearance.copy(fontWeightOffset = normalizeFontWeightOffset(next)))
+    }
+
     WatchPageScaffold(
         title = tr("Font & size", "字体与字号"),
-        subtitle = "$scalePct% · ${appearance.codeFontSizeSp}sp",
+        subtitle = "$scalePct% · W$displayWeight · ${appearance.codeFontSizeSp}sp",
         onBack = onBack,
         listState = listState,
         itemSpacing = 8.dp,
@@ -1094,6 +1106,80 @@ internal fun WatchFontSettingsScreen(
                         color = c.text,
                         maxLines = 2,
                     )
+                }
+            }
+        }
+
+        item(key = "font-weight-header", contentType = "section") {
+            WatchSectionTitle(tr("Font weight", "字体粗细"))
+        }
+        item(key = "font-weight-card", contentType = "card") {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = c.s1,
+                border = BorderStroke(1.dp, c.line),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Surface(
+                            onClick = { setWeightOffset(weightOffset - FONT_WEIGHT_OFFSET_STEP) },
+                            enabled = weightOffset > MIN_FONT_WEIGHT_OFFSET,
+                            shape = CircleShape,
+                            color = c.s2,
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text("−", style = TrefoilType.rowTitle.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold), color = c.text)
+                            }
+                        }
+                        RollingNumberText(
+                            value = displayWeight,
+                            style = TrefoilType.mono.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                            color = c.accent,
+                        )
+                        Surface(
+                            onClick = { setWeightOffset(weightOffset + FONT_WEIGHT_OFFSET_STEP) },
+                            enabled = weightOffset < MAX_FONT_WEIGHT_OFFSET,
+                            shape = CircleShape,
+                            color = c.s2,
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text("+", style = TrefoilType.rowTitle.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold), color = c.text)
+                            }
+                        }
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        listOf(
+                            -100 to tr("300", "偏细"),
+                            0 to tr("400", "标准"),
+                            100 to tr("500", "偏粗"),
+                            200 to tr("600", "加粗"),
+                        ).forEach { (preset, label) ->
+                            val selected = weightOffset == preset
+                            Surface(
+                                onClick = { setWeightOffset(preset) },
+                                shape = CircleShape,
+                                color = if (selected) c.accent.copy(alpha = 0.22f) else c.s2,
+                                border = BorderStroke(1.dp, if (selected) c.accent else c.line),
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium),
+                                    color = if (selected) c.accent else c.text,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

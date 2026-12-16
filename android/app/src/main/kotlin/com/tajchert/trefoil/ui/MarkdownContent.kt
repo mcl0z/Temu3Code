@@ -571,6 +571,7 @@ internal object InlineAnnotatedCache {
         val codeBgArgb: Int,
         val codeFontHash: Int,
         val mutedTone: Boolean,
+        val fontWeightOffset: Int = 0,
     )
 
     private val lock = Any()
@@ -644,8 +645,8 @@ private fun AnnotatedString.Builder.appendInline(
                 cursor = m.range.first + url.length
                 return@forEach
             }
-            g[8] != null -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, fontStyle = FontStyle.Italic)) { inner(g[8]!!.value) }
-            g[9] != null || g[10] != null -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { inner((g[9] ?: g[10])!!.value) }
+            g[8] != null -> withStyle(SpanStyle(fontWeight = adjustFontWeight(FontWeight.SemiBold, TrefoilType.fontWeightOffset), fontStyle = FontStyle.Italic)) { inner(g[8]!!.value) }
+            g[9] != null || g[10] != null -> withStyle(SpanStyle(fontWeight = adjustFontWeight(FontWeight.SemiBold, TrefoilType.fontWeightOffset))) { inner((g[9] ?: g[10])!!.value) }
             g[11] != null -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { inner(g[11]!!.value) }
             // Lists, quotes, headings and cells name an image instead of drawing it.
             g[INLINE_IMAGE_ALT] != null -> withStyle(SpanStyle(fontStyle = FontStyle.Italic, color = c.muted)) { append(imageLabel(g[INLINE_IMAGE_ALT]!!.value, markdownDestination(m))) }
@@ -672,12 +673,13 @@ private fun rememberInline(
     }
     val c = Tf.colors
     val codeFont = LocalCodeFontFamily.current
+    val weightOffset = LocalFontWeightOffset.current
     val uri = LocalUriHandler.current
     val paletteHash = c.hashCode()
     val codeSizeSp = codeSize.value
     val codeBgArgb = codeBg.toArgb()
     val codeFontHash = codeFont.hashCode()
-    return remember(text, c, codeSizeSp, codeBgArgb, codeFontHash, mutedTone, uri) {
+    return remember(text, c, codeSizeSp, codeBgArgb, codeFontHash, mutedTone, weightOffset, uri) {
         val cacheKey = if (text.length <= INLINE_ANNOTATED_CACHE_MAX_LENGTH) {
             InlineAnnotatedCache.Key(
                 text = text,
@@ -686,6 +688,7 @@ private fun rememberInline(
                 codeBgArgb = codeBgArgb,
                 codeFontHash = codeFontHash,
                 mutedTone = mutedTone,
+                fontWeightOffset = weightOffset,
             )
         } else {
             null
@@ -830,7 +833,8 @@ private fun MdNodeView(
                 when (node.level) { 1 -> 21; 2 -> 19; 3 -> 17; else -> 15 }
             }
             val headingText = rememberOptionalTailText(rememberInline(node.text, (size - 2).sp, mutedTone = mutedTone), trackTail, tailFadeActive, bodyColor)
-            Text(headingText, prose, style = bodyStyle.copy(fontSize = size.sp, lineHeight = (size + 7).sp, fontWeight = FontWeight.SemiBold), color = bodyColor)
+            val headingWeight = adjustFontWeight(FontWeight.SemiBold, LocalFontWeightOffset.current)
+            Text(headingText, prose, style = bodyStyle.copy(fontSize = size.sp, lineHeight = (size + 7).sp, fontWeight = headingWeight), color = bodyColor)
         }
         is MdNode.Paragraph -> Text(rememberOptionalTailText(rememberInline(node.text, codeSize = codeSizeSp.sp, mutedTone = mutedTone), trackTail, tailFadeActive, bodyColor), prose, style = bodyStyle, color = bodyColor)
         is MdNode.Image -> MdImage(node, prose)
@@ -1207,7 +1211,7 @@ private fun MdTableCell(
             rememberInline(raw, 12.5.sp, if (header) c.s3 else c.s2, mutedTone = mutedTone),
             Modifier.fillMaxWidth(),
             style = cellStyle.copy(
-                fontWeight = if (header) FontWeight.SemiBold else cellStyle.fontWeight,
+                fontWeight = if (header) adjustFontWeight(FontWeight.SemiBold, LocalFontWeightOffset.current) else cellStyle.fontWeight,
                 textAlign = when (align) {
                     MdAlign.Start -> TextAlign.Start
                     MdAlign.Center -> TextAlign.Center

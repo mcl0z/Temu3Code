@@ -54,8 +54,10 @@ import com.tajchert.trefoil.R
 import com.tajchert.trefoil.ui.CUSTOM_FONT_MAX_BYTES
 import com.tajchert.trefoil.ui.ImageAnnotationStroke
 import com.tajchert.trefoil.ui.ImageAnnotationTool
+import com.tajchert.trefoil.ui.VARIABLE_FONT_WEIGHT_STOPS
 import com.tajchert.trefoil.ui.computeArrowHeadPoints
 import com.tajchert.trefoil.ui.formatImportedFontDisplayName
+import com.tajchert.trefoil.ui.hasSfntFvarTable
 import com.tajchert.trefoil.ui.isSupportedFontMagic
 import com.tajchert.trefoil.ui.l10n
 import com.tajchert.trefoil.ui.shareText
@@ -532,16 +534,15 @@ internal fun PlatformSnoozeDateTimeDialog(
 internal fun platformSystemSansFontFamily(): FontFamily = FontFamily.SansSerif
 
 internal fun platformInterFontFamily(): FontFamily = FontFamily(
-    Font(R.font.inter, FontWeight.Normal, variationSettings = FontVariation.Settings(FontVariation.weight(400))),
-    Font(R.font.inter, FontWeight.Medium, variationSettings = FontVariation.Settings(FontVariation.weight(500))),
-    Font(R.font.inter, FontWeight.SemiBold, variationSettings = FontVariation.Settings(FontVariation.weight(600))),
-    Font(R.font.inter, FontWeight.Bold, variationSettings = FontVariation.Settings(FontVariation.weight(700))),
+    VARIABLE_FONT_WEIGHT_STOPS.map { weight ->
+        Font(R.font.inter, FontWeight(weight), variationSettings = FontVariation.Settings(FontVariation.weight(weight)))
+    },
 )
 
 internal fun platformMonoFontFamily(): FontFamily = FontFamily(
-    Font(R.font.jetbrains_mono, FontWeight.Normal, variationSettings = FontVariation.Settings(FontVariation.weight(400))),
-    Font(R.font.jetbrains_mono, FontWeight.Medium, variationSettings = FontVariation.Settings(FontVariation.weight(500))),
-    Font(R.font.jetbrains_mono, FontWeight.SemiBold, variationSettings = FontVariation.Settings(FontVariation.weight(600))),
+    VARIABLE_FONT_WEIGHT_STOPS.map { weight ->
+        Font(R.font.jetbrains_mono, FontWeight(weight), variationSettings = FontVariation.Settings(FontVariation.weight(weight)))
+    },
 )
 
 internal fun platformComicFontFamily(): FontFamily = FontFamily(
@@ -572,6 +573,25 @@ private var androidCustomUiFontFamily by mutableStateOf<FontFamily?>(null)
 private fun androidCustomFontFile(context: Context): File =
     File(File(context.applicationContext.filesDir, "custom_fonts"), "ui_custom_font.ttf")
 
+private fun loadAndroidCustomFontFamily(file: File): FontFamily? {
+    if (!file.isFile || file.length() <= 4L || file.length() > CUSTOM_FONT_MAX_BYTES) return null
+    val baseTypeface = runCatching { Typeface.createFromFile(file) }.getOrNull() ?: return null
+    if (hasSfntFvarTable(file)) {
+        runCatching {
+            FontFamily(
+                VARIABLE_FONT_WEIGHT_STOPS.map { weight ->
+                    Font(
+                        file = file,
+                        weight = FontWeight(weight),
+                        variationSettings = FontVariation.Settings(FontVariation.weight(weight)),
+                    )
+                },
+            )
+        }.getOrNull()?.let { return it }
+    }
+    return FontFamily(baseTypeface)
+}
+
 @Composable
 internal fun rememberPlatformEnsureCustomFontLoaded() {
     val context = LocalContext.current
@@ -579,9 +599,7 @@ internal fun rememberPlatformEnsureCustomFontLoaded() {
         if (androidCustomUiFontLoaded) return@LaunchedEffect
         androidCustomUiFontLoaded = true
         val loaded = withContext(Dispatchers.IO) {
-            val file = androidCustomFontFile(context)
-            if (!file.isFile || file.length() <= 4L || file.length() > CUSTOM_FONT_MAX_BYTES) return@withContext null
-            runCatching { FontFamily(Typeface.createFromFile(file)) }.getOrNull()
+            loadAndroidCustomFontFamily(androidCustomFontFile(context))
         }
         if (loaded != null && androidCustomUiFontFamily == null) {
             androidCustomUiFontFamily = loaded
@@ -640,7 +658,7 @@ internal fun rememberPlatformCustomFontPicker(onResult: (Result<String>) -> Unit
                             tmp.copyTo(dst, overwrite = true)
                             tmp.delete()
                         }
-                        val family = FontFamily(typeface)
+                        val family = loadAndroidCustomFontFamily(dst) ?: FontFamily(typeface)
                         family to formatImportedFontDisplayName(rawName)
                     } catch (err: Throwable) {
                         tmp.delete()

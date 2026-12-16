@@ -98,6 +98,7 @@ import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.TrefoilMark
 import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.WorkingSpinner
+import com.tajchert.trefoil.ui.adjustFontWeight
 import com.tajchert.trefoil.ui.appColorPaletteLabel
 import com.tajchert.trefoil.ui.resolveTrefoilColors
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
@@ -1186,9 +1187,20 @@ private fun AppearanceSettingsSection(
         }
     }
 
-    SectionLabel(tr("Sizing & live preview", "字号缩放与实时预览"))
+    SectionLabel(tr("Sizing, weight & live preview", "字号、粗细与实时预览"))
     SettingsCard {
         val percent = (appearance.fontScale * 100f).roundToInt()
+        val weightOffset = normalizeFontWeightOffset(appearance.fontWeightOffset)
+        val displayWeight = BASE_BODY_FONT_WEIGHT + weightOffset
+        val weightLabel = when (weightOffset) {
+            -100 -> tr("Light", "偏细")
+            -50 -> tr("Light+", "微细")
+            0 -> tr("Regular", "标准")
+            50 -> tr("Book", "略粗")
+            100 -> tr("Medium", "偏粗")
+            150 -> tr("Medium+", "较粗")
+            else -> tr("SemiBold", "加粗")
+        }
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
                 Modifier.fillMaxWidth(),
@@ -1220,6 +1232,46 @@ private fun AppearanceSettingsSection(
                     inactiveTrackColor = c.s3,
                 ),
             )
+            Spacer(Modifier.height(2.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(tr("Font weight", "自定义字体粗细"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
+                    Text(
+                        tr(
+                            "Shifts UI and code weight together while preserving title contrast.",
+                            "全局微调界面与代码字重，同时保留标题与正文的粗细层次。",
+                        ),
+                        style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                        color = c.muted,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Surface(shape = RoundedCornerShape(8.dp), color = c.s2) {
+                    RollingNumericText(
+                        text = "$displayWeight · $weightLabel",
+                        style = TrefoilType.mono,
+                        color = c.accent,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+            }
+            Slider(
+                value = weightOffset.toFloat(),
+                onValueChange = { raw ->
+                    actions.onUpdateAppearance(appearance.copy(fontWeightOffset = normalizeFontWeightOffset(raw.roundToInt())))
+                },
+                valueRange = MIN_FONT_WEIGHT_OFFSET.toFloat()..MAX_FONT_WEIGHT_OFFSET.toFloat(),
+                steps = ((MAX_FONT_WEIGHT_OFFSET - MIN_FONT_WEIGHT_OFFSET) / FONT_WEIGHT_OFFSET_STEP) - 1,
+                colors = SliderDefaults.colors(
+                    thumbColor = c.accent,
+                    activeTrackColor = c.accent,
+                    inactiveTrackColor = c.s3,
+                ),
+            )
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = c.bg,
@@ -1230,15 +1282,24 @@ private fun AppearanceSettingsSection(
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         tr("Typography preview", "排版效果预览"),
-                        style = TextStyle(fontFamily = previewFamily, fontWeight = FontWeight.SemiBold, fontSize = 14.sp),
+                        style = TextStyle(
+                            fontFamily = previewFamily,
+                            fontWeight = adjustFontWeight(FontWeight.SemiBold, weightOffset),
+                            fontSize = 14.sp,
+                        ),
                         color = c.text,
                     )
                     Text(
                         tr(
                             "Assistant messages, thread titles and tool summaries scale seamlessly with your preference.",
-                            "对话正文、列表标题与工具摘要将按照当前比例实时渲染。",
+                            "对话正文、列表标题与工具摘要将按照当前字号与粗细实时渲染。",
                         ),
-                        style = TextStyle(fontFamily = previewFamily, fontWeight = FontWeight.Normal, fontSize = 13.sp, lineHeight = 19.sp),
+                        style = TextStyle(
+                            fontFamily = previewFamily,
+                            fontWeight = adjustFontWeight(FontWeight.Normal, weightOffset),
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                        ),
                         color = c.muted,
                     )
                 }
@@ -1286,6 +1347,7 @@ private fun AppearanceSettingsSection(
                     text = "fun greet(name: String): String {\n    return \"Hello, \$name\"\n}",
                     style = TextStyle(
                         fontFamily = codeFamily,
+                        fontWeight = adjustFontWeight(FontWeight.Normal, weightOffset),
                         fontSize = appearance.codeFontSizeSp.sp,
                         lineHeight = (appearance.codeFontSizeSp + 6).sp,
                     ),

@@ -110,6 +110,16 @@ internal const val MIN_UI_FONT_SCALE = 0.85f
 internal const val MAX_UI_FONT_SCALE = 1.30f
 internal const val MIN_CODE_FONT_SIZE_SP = 10
 internal const val MAX_CODE_FONT_SIZE_SP = 18
+internal const val BASE_BODY_FONT_WEIGHT = 400
+internal const val MIN_FONT_WEIGHT_OFFSET = -100
+internal const val MAX_FONT_WEIGHT_OFFSET = 200
+internal const val FONT_WEIGHT_OFFSET_STEP = 50
+
+internal fun normalizeFontWeightOffset(raw: Int): Int {
+    val clamped = raw.coerceIn(MIN_FONT_WEIGHT_OFFSET, MAX_FONT_WEIGHT_OFFSET)
+    val snapped = kotlin.math.round(clamped.toDouble() / FONT_WEIGHT_OFFSET_STEP).toInt() * FONT_WEIGHT_OFFSET_STEP
+    return snapped.coerceIn(MIN_FONT_WEIGHT_OFFSET, MAX_FONT_WEIGHT_OFFSET)
+}
 
 enum class WatchUiMode(val wire: String) {
     Auto("auto"),
@@ -130,6 +140,7 @@ data class ClientAppearanceSettings(
     val uiFont: AppUiFont = AppUiFont.Inter,
     val codeFont: AppCodeFont = AppCodeFont.JetBrainsMono,
     val fontScale: Float = 1.0f,
+    val fontWeightOffset: Int = 0,
     val codeFontSizeSp: Int = 13,
     val chatWidth: ChatWidthMode = ChatWidthMode.Comfortable,
     val timestampFormat: TimestampFormatMode = TimestampFormatMode.System,
@@ -145,6 +156,7 @@ data class ClientAppearanceSettings(
         KEY_UI_FONT to uiFont.wire,
         KEY_CODE_FONT to codeFont.wire,
         KEY_FONT_SCALE to String.format(Locale.ROOT, "%.2f", fontScale.coerceIn(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)),
+        KEY_FONT_WEIGHT_OFFSET to normalizeFontWeightOffset(fontWeightOffset).toString(),
         KEY_CODE_FONT_SIZE_SP to codeFontSizeSp.coerceIn(MIN_CODE_FONT_SIZE_SP, MAX_CODE_FONT_SIZE_SP).toString(),
         KEY_CHAT_WIDTH to chatWidth.wire,
         KEY_TIMESTAMP_FORMAT to timestampFormat.wire,
@@ -161,6 +173,7 @@ data class ClientAppearanceSettings(
         private const val KEY_UI_FONT = "uiFont"
         private const val KEY_CODE_FONT = "codeFont"
         private const val KEY_FONT_SCALE = "fontScale"
+        private const val KEY_FONT_WEIGHT_OFFSET = "fontWeightOffset"
         private const val KEY_CODE_FONT_SIZE_SP = "codeFontSizeSp"
         private const val KEY_CHAT_WIDTH = "chatWidth"
         private const val KEY_TIMESTAMP_FORMAT = "timestampFormat"
@@ -181,6 +194,9 @@ data class ClientAppearanceSettings(
                     ?.takeIf { it.isFinite() }
                     ?.coerceIn(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
                     ?: defaults.fontScale,
+                fontWeightOffset = map[KEY_FONT_WEIGHT_OFFSET]?.toIntOrNull()
+                    ?.let(::normalizeFontWeightOffset)
+                    ?: defaults.fontWeightOffset,
                 codeFontSizeSp = map[KEY_CODE_FONT_SIZE_SP]?.toIntOrNull()
                     ?.coerceIn(MIN_CODE_FONT_SIZE_SP, MAX_CODE_FONT_SIZE_SP)
                     ?: defaults.codeFontSizeSp,

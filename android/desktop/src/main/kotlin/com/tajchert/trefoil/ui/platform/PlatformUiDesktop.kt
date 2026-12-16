@@ -25,8 +25,10 @@ import com.tajchert.trefoil.desktop.defaultDesktopDataDir
 import com.tajchert.trefoil.ui.CUSTOM_FONT_MAX_BYTES
 import com.tajchert.trefoil.ui.ImageAnnotationStroke
 import com.tajchert.trefoil.ui.ImageAnnotationTool
+import com.tajchert.trefoil.ui.VARIABLE_FONT_WEIGHT_STOPS
 import com.tajchert.trefoil.ui.computeArrowHeadPoints
 import com.tajchert.trefoil.ui.formatImportedFontDisplayName
+import com.tajchert.trefoil.ui.hasSfntFvarTable
 import com.tajchert.trefoil.ui.isSupportedFontMagic
 import com.tajchert.trefoil.ui.l10n
 import com.tajchert.trefoil.ui.tr
@@ -577,6 +579,8 @@ private fun loadWindowsSystemChineseSansFamily(): FontFamily? {
     if (!os.contains("win", ignoreCase = true)) return null
     val winDir = System.getenv("WINDIR")?.takeIf { it.isNotBlank() } ?: "C:\\Windows"
     val fontsDir = File(winDir, "Fonts")
+    val light = File(fontsDir, "msyhl.ttc").takeIf { it.isFile && it.canRead() }
+        ?: File(fontsDir, "msyhl.ttf").takeIf { it.isFile && it.canRead() }
     val regular = File(fontsDir, "msyh.ttc").takeIf { it.isFile && it.canRead() }
         ?: File(fontsDir, "msyh.ttf").takeIf { it.isFile && it.canRead() }
         ?: return null
@@ -584,12 +588,17 @@ private fun loadWindowsSystemChineseSansFamily(): FontFamily? {
         ?: File(fontsDir, "msyhbd.ttf").takeIf { it.isFile && it.canRead() }
         ?: regular
     return runCatching {
-        FontFamily(
-            Font(regular, FontWeight.Normal, FontStyle.Normal),
-            Font(regular, FontWeight.Medium, FontStyle.Normal),
-            Font(bold, FontWeight.SemiBold, FontStyle.Normal),
-            Font(bold, FontWeight.Bold, FontStyle.Normal),
-        )
+        val fonts = buildList {
+            if (light != null) {
+                add(Font(light, FontWeight.Light, FontStyle.Normal))
+            }
+            add(Font(regular, FontWeight.Normal, FontStyle.Normal))
+            add(Font(regular, FontWeight.Medium, FontStyle.Normal))
+            add(Font(bold, FontWeight.SemiBold, FontStyle.Normal))
+            add(Font(bold, FontWeight.Bold, FontStyle.Normal))
+            add(Font(bold, FontWeight.ExtraBold, FontStyle.Normal))
+        }
+        FontFamily(fonts)
     }.getOrNull()
 }
 
@@ -604,10 +613,9 @@ private val desktopInterFamily: FontFamily by lazy {
     val winYaHei = if (Locale.getDefault().language.equals("zh", ignoreCase = true)) loadWindowsSystemChineseSansFamily() else null
     winYaHei ?: runCatching {
         FontFamily(
-            Font("font/inter.ttf", FontWeight.Normal, variationSettings = FontVariation.Settings(FontVariation.weight(400))),
-            Font("font/inter.ttf", FontWeight.Medium, variationSettings = FontVariation.Settings(FontVariation.weight(500))),
-            Font("font/inter.ttf", FontWeight.SemiBold, variationSettings = FontVariation.Settings(FontVariation.weight(600))),
-            Font("font/inter.ttf", FontWeight.Bold, variationSettings = FontVariation.Settings(FontVariation.weight(700))),
+            VARIABLE_FONT_WEIGHT_STOPS.map { weight ->
+                Font("font/inter.ttf", FontWeight(weight), variationSettings = FontVariation.Settings(FontVariation.weight(weight)))
+            },
         )
     }.getOrDefault(FontFamily.SansSerif)
 }
@@ -615,9 +623,9 @@ private val desktopInterFamily: FontFamily by lazy {
 private val desktopMonoFamily: FontFamily by lazy {
     runCatching {
         FontFamily(
-            Font("font/jetbrains_mono.ttf", FontWeight.Normal, variationSettings = FontVariation.Settings(FontVariation.weight(400))),
-            Font("font/jetbrains_mono.ttf", FontWeight.Medium, variationSettings = FontVariation.Settings(FontVariation.weight(500))),
-            Font("font/jetbrains_mono.ttf", FontWeight.SemiBold, variationSettings = FontVariation.Settings(FontVariation.weight(600))),
+            VARIABLE_FONT_WEIGHT_STOPS.map { weight ->
+                Font("font/jetbrains_mono.ttf", FontWeight(weight), variationSettings = FontVariation.Settings(FontVariation.weight(weight)))
+            },
         )
     }.getOrDefault(FontFamily.Monospace)
 }
@@ -685,6 +693,19 @@ private fun loadDesktopCustomFont(file: File): FontFamily? {
     val header = ByteArray(4)
     val read = runCatching { file.inputStream().use { it.read(header) } }.getOrDefault(0)
     if (read < 4 || !isSupportedFontMagic(header)) return null
+    if (hasSfntFvarTable(file)) {
+        runCatching {
+            FontFamily(
+                VARIABLE_FONT_WEIGHT_STOPS.map { weight ->
+                    Font(
+                        file = file,
+                        weight = FontWeight(weight),
+                        variationSettings = FontVariation.Settings(FontVariation.weight(weight)),
+                    )
+                },
+            )
+        }.getOrNull()?.let { return it }
+    }
     return runCatching {
         FontFamily(
             Font(file, FontWeight.Normal),
