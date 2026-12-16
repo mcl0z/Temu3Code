@@ -19,6 +19,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -140,22 +141,26 @@ internal fun WatchThreadListScreen(
         }.mapTo(HashSet()) { it.id }
     }
 
-    val statusColor = when (state.connection) {
-        ConnectionStatus.Connected -> c.accent
-        ConnectionStatus.Connecting, ConnectionStatus.Reconnecting -> c.amber
-        ConnectionStatus.Disconnected, ConnectionStatus.Error -> c.red
+    val syncing = threadListSyncing(state, isRefreshing)
+    val syncLabel = threadListSyncLabel(state, isRefreshing)
+    val statusColor = when {
+        state.connection == ConnectionStatus.Connecting || state.connection == ConnectionStatus.Reconnecting -> c.amber
+        state.connection == ConnectionStatus.Connected && syncing -> c.blue
+        state.connection == ConnectionStatus.Connected -> c.accent
+        else -> c.red
     }
     val machineTitle = state.environment?.name?.takeIf { it.isNotBlank() } ?: "Temu3Code"
-    val subtitleText = when (state.connection) {
-        ConnectionStatus.Connected -> when {
+    val subtitleText = when {
+        state.connection == ConnectionStatus.Connecting -> tr("Connecting…", "正在连接…")
+        state.connection == ConnectionStatus.Reconnecting -> tr("Reconnecting…", "正在重连…")
+        syncing -> tr("Syncing…", "正在同步…")
+        state.connection == ConnectionStatus.Connected -> when {
             needsThreads.isNotEmpty() -> tr("${needsThreads.size} need you", "${needsThreads.size} 个待处理")
             workingThreads.isNotEmpty() -> tr("${workingThreads.size} working", "${workingThreads.size} 个处理中")
             else -> null
         }
-        ConnectionStatus.Connecting -> tr("Connecting…", "连接中…")
-        ConnectionStatus.Reconnecting -> tr("Reconnecting…", "重连中…")
-        ConnectionStatus.Disconnected -> tr("Disconnected", "未连接")
-        ConnectionStatus.Error -> tr("Connection error", "连接异常")
+        state.connection == ConnectionStatus.Disconnected -> tr("Disconnected", "未连接")
+        else -> tr("Connection error", "连接异常")
     }
 
     val visibleSections: List<ThreadSection> = remember(
@@ -171,7 +176,7 @@ internal fun WatchThreadListScreen(
         }
     }
 
-    val showLoadingBar = isRefreshing || state.busy || threadListUpdating(state)
+    val showLoadingBar = syncing
     val animationsOff = rememberAnimationsOff()
     val providers = state.providers
     val connection = state.connection
@@ -191,6 +196,7 @@ internal fun WatchThreadListScreen(
         shownThreadsBySection.mapValues { (_, threads) -> threadGroupRows(threads) }
     }
     val hasActiveSpinners = remember(
+        syncing,
         visibleSections,
         shownThreadsBySection,
         filter,
@@ -201,6 +207,7 @@ internal fun WatchThreadListScreen(
         animationsOff,
     ) {
         if (animationsOff) return@remember false
+        if (syncing) return@remember true
         visibleSections.any { section ->
             val isQuietFolded = section.folded && filter == WatchListFilter.All
             val isOpen = when {
@@ -420,12 +427,44 @@ internal fun WatchThreadListScreen(
             }
         }
 
+        if (showLoadingBar && visibleSections.isNotEmpty()) {
+            item(key = "watch-syncing-pill", contentType = "watch-syncing-pill") {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                        .testTag("watch-syncing-pill"),
+                    shape = RoundedCornerShape(14.dp),
+                    color = c.blue.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, c.blue.copy(alpha = 0.28f)),
+                ) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        WorkingSpinner(size = 11.dp, color = c.blue)
+                        Text(
+                            text = syncLabel,
+                            style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
+                            color = c.blue,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+
         if (visibleSections.isEmpty()) {
-            if (filter == WatchListFilter.All && threadListLoading(state)) {
+            if ((filter == WatchListFilter.All && syncing) || (syncing && state.threads.isEmpty())) {
                 item(key = "watch-syncing", contentType = "watch-notice") {
                     WatchCenteredNotice(
-                        title = tr("Syncing threads…", "正在同步对话…"),
-                        body = tr("Connecting to ${state.environment?.name ?: "host"}…", "正在连接 ${state.environment?.name ?: "主机"}…"),
+                        title = syncLabel,
+                        body = tr("Syncing with ${state.environment?.name ?: "host"}…", "正在与 ${state.environment?.name ?: "主机"} 同步…"),
+                        showSpinner = true,
                     )
                 }
             } else {

@@ -950,18 +950,23 @@ internal fun Conversation(
             }
             val emptyPhoneHeader: @Composable () -> Unit = {}
             val emptyBottomDock: @Composable (Boolean, () -> Unit) -> Unit = { _, _ -> }
+            val conversationSyncingNow = conversationSyncing(state, isDraft = draft != null)
+            val conversationSyncLabelNow = conversationSyncLabel(state)
             ConversationChromeScaffold(
                 watchChrome = watchChrome,
                 title = conversationTitle,
                 working = conversationWorking,
                 startingLabel = conversationStartingLabel,
-                forceShowBottomDock = entries.isEmpty() && !state.busy,
+                forceShowBottomDock = entries.isEmpty() && !conversationSyncingNow,
                 phoneHeader = if (isWatchMode) emptyPhoneHeader else ({
                     ConversationHeader(
                         title = conversationTitle,
                         projectTitle = project?.title, branch = thread?.branch?.takeIf { it.isNotBlank() },
                         working = conversationWorking, workStartedAt = workStartedAt,
-                        startingLabel = conversationStartingLabel, onBack = onBack,
+                        startingLabel = conversationStartingLabel,
+                        syncing = conversationSyncingNow,
+                        syncLabel = conversationSyncLabelNow,
+                        onBack = onBack,
                         actions = {
                             ThreadArtifactsAction(draft == null, state.environment?.id, activeThreadId, state.messages)
                             if (draft == null && state.messages.isNotEmpty()) {
@@ -982,6 +987,17 @@ internal fun Conversation(
                         threadId = activeThreadId,
                         onClickIcon = if (activeThreadId != null && !readOnly) ({ headerIconEditorOpen = true }) else null)
                     HorizontalDivider(color = c.line)
+                    AnimatedVisibility(
+                        visible = conversationSyncingNow && entries.isNotEmpty(),
+                        enter = if (reducedMotion) EnterTransition.None else expandVertically(tween(150)) + fadeIn(tween(150)),
+                        exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(120)) + fadeOut(tween(120)),
+                    ) {
+                        LinearProgressIndicator(
+                            Modifier.fillMaxWidth().height(2.dp).testTag("conversation-syncing-bar"),
+                            color = c.accent,
+                            trackColor = c.s2,
+                        )
+                    }
                     ConversationFindBarHost(
                         open = findOpen,
                         threadId = state.selectedThreadId,
@@ -1084,8 +1100,29 @@ internal fun Conversation(
                     val canInteractRequests = !readOnly && rawState.canWriteThreads
                     val connectedNow = state.connection == ConnectionStatus.Connected
                     LazyColumn(listModifier, state = list, contentPadding = PaddingValues(start = sidePadding, end = sidePadding, top = listTopPad, bottom = listBottomPad)) {
-                        if (state.busy && entries.isEmpty()) item(key = "loading-bar", contentType = "loading-bar") { LinearProgressIndicator(Modifier.fillMaxWidth(), color = c.accent, trackColor = c.s2) }
-                        if (!state.busy && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null) item(key = "empty-state", contentType = "empty-state") {
+                        if (conversationSyncingNow && entries.isEmpty()) item(key = "loading-bar", contentType = "loading-bar") {
+                            LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp), color = c.accent, trackColor = c.s2)
+                        }
+                        if (conversationSyncingNow && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null) item(key = "syncing-empty-state", contentType = "syncing-empty-state") {
+                            Column(
+                                Modifier.fillMaxWidth().padding(vertical = 56.dp).testTag("conversation-syncing-empty"),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                WorkingSpinner(size = 24.dp, color = c.accent)
+                                Text(
+                                    conversationSyncLabelNow,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = c.text,
+                                )
+                                Text(
+                                    tr("Syncing latest conversation state…", "正在同步最新对话状态…"),
+                                    style = TrefoilType.preview,
+                                    color = c.muted,
+                                )
+                            }
+                        }
+                        if (!conversationSyncingNow && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null) item(key = "empty-state", contentType = "empty-state") {
                             Column(Modifier.fillMaxWidth().padding(vertical = 56.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                 TrefoilMark(Modifier.size(40.dp))
                                 Text(
@@ -1585,6 +1622,8 @@ private fun ConversationHeader(
     working: Boolean,
     workStartedAt: Long?,
     startingLabel: String? = null,
+    syncing: Boolean = false,
+    syncLabel: String = "",
     onBack: (() -> Unit)?,
     actions: @Composable RowScope.() -> Unit,
     subtitle: String? = null,
@@ -1637,12 +1676,18 @@ private fun ConversationHeader(
                         }
                         Text(title, Modifier.weight(1f, fill = false), style = TrefoilType.rowTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (projectTitle != null) Text(projectTitle, Modifier.widthIn(max = 120.dp), style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        HeaderWorkingStatusSlot(working = working, workStartedAt = workStartedAt, startingLabel = startingLabel)
+                        HeaderWorkingStatusSlot(
+                            working = working,
+                            workStartedAt = workStartedAt,
+                            startingLabel = startingLabel,
+                            syncing = syncing,
+                            syncLabel = syncLabel,
+                        )
                     }
                 } else {
                     Text(title, style = TrefoilType.rowTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (subtitle != null) Text(subtitle, style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (projectTitle != null || threadId != null || working) Row(Modifier.padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (projectTitle != null || threadId != null || working || syncing) Row(Modifier.padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (threadId != null) {
                             val avatarFallback = projectTitle ?: title
                             val customizeIconLabel = tr("Customize icon", "自定义图标")
@@ -1666,7 +1711,13 @@ private fun ConversationHeader(
                             Text(projectTitle, style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                             if (branch != null) BranchLabel(branch, Modifier.weight(1f, fill = false))
                         }
-                        HeaderWorkingStatusSlot(working = working, workStartedAt = workStartedAt, startingLabel = startingLabel)
+                        HeaderWorkingStatusSlot(
+                            working = working,
+                            workStartedAt = workStartedAt,
+                            startingLabel = startingLabel,
+                            syncing = syncing,
+                            syncLabel = syncLabel,
+                        )
                     }
                 }
             }
@@ -3149,21 +3200,60 @@ private fun ExpandComposerPillSlot(
     }
 }
 
+/**
+ * True while the opened conversation is still fetching or refreshing live state from the machine
+ * (initial thread load, reconnect, or cached snapshot before the live synchronized marker).
+ */
+internal fun conversationSyncing(state: ClientState, isDraft: Boolean): Boolean {
+    if (isDraft || state.selectedThreadId == null) return false
+    return state.busy ||
+        state.connection == ConnectionStatus.Connecting ||
+        state.connection == ConnectionStatus.Reconnecting ||
+        (state.connection == ConnectionStatus.Connected && state.shellLoaded && !state.shellLive) ||
+        (state.connection == ConnectionStatus.Connected && !state.canRead && state.messages.isEmpty() && state.activities.isEmpty())
+}
+
+internal fun conversationSyncLabel(state: ClientState): String = when (state.connection) {
+    ConnectionStatus.Connecting -> l10n("Connecting…", "正在连接…")
+    ConnectionStatus.Reconnecting -> l10n("Reconnecting…", "正在重连同步…")
+    else -> l10n("Syncing…", "正在同步…")
+}
+
 @Composable
 private fun HeaderWorkingStatusSlot(
     working: Boolean,
     workStartedAt: Long?,
     startingLabel: String?,
+    syncing: Boolean = false,
+    syncLabel: String = "",
 ) {
+    val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     AnimatedVisibility(
-        visible = working,
+        visible = working || syncing,
         enter = if (animationsOff) EnterTransition.None else fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)) + expandHorizontally(tween(180, easing = ComposerEmphasizedDecelerate)),
         exit = if (animationsOff) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) + shrinkHorizontally(tween(150, easing = ComposerEmphasizedAccelerate)),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            WorkingSpinner(size = 14.dp)
-            ConversationHeaderWorkLabel(workStartedAt, startingLabel)
+        if (working) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                WorkingSpinner(size = 14.dp)
+                ConversationHeaderWorkLabel(workStartedAt, startingLabel)
+            }
+        } else {
+            Row(
+                Modifier.testTag("conversation-header-syncing"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                WorkingSpinner(size = 13.dp, color = c.accent)
+                Text(
+                    syncLabel.ifBlank { tr("Syncing…", "正在同步…") },
+                    style = TrefoilType.meta,
+                    color = c.accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }

@@ -22,11 +22,13 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
@@ -35,6 +37,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.ui.shell.RegisterShortcut
@@ -460,6 +464,27 @@ internal fun threadListUpdating(state: ClientState): Boolean = state.shellLoaded
 /** "No threads" is a fact only about a loaded shell; while it is loading or never loaded the list stays blank. */
 internal fun threadListShowsEmpty(state: ClientState): Boolean = state.hasShellRows() && !state.busy
 
+/**
+ * True whenever the thread list is actively connecting, reconnecting, refreshing, or waiting for the
+ * machine's live shell snapshot (including when an empty or stale on-device cache is on screen).
+ */
+internal fun threadListSyncing(state: ClientState, isRefreshing: Boolean = false): Boolean =
+    isRefreshing ||
+        state.busy ||
+        threadListLoading(state) ||
+        threadListUpdating(state) ||
+        state.connection == ConnectionStatus.Connecting ||
+        state.connection == ConnectionStatus.Reconnecting ||
+        (state.connection == ConnectionStatus.Connected && state.shellLoaded && !state.shellLive)
+
+internal fun threadListSyncLabel(state: ClientState, isRefreshing: Boolean = false): String = when {
+    state.connection == ConnectionStatus.Connecting -> l10n("Connecting & syncing…", "正在连接并同步…")
+    state.connection == ConnectionStatus.Reconnecting -> l10n("Reconnecting & syncing…", "正在重连并同步…")
+    state.threads.isNotEmpty() && state.shellLoaded && !state.shellLive -> l10n("Syncing latest status…", "正在同步最新状态…")
+    isRefreshing -> l10n("Syncing…", "正在同步…")
+    else -> l10n("Syncing threads…", "正在同步会话…")
+}
+
 /** Rows on screen came from a snapshot, also when a client does not report [ClientState.shellLoaded]. */
 private fun ClientState.hasShellRows() = shellLoaded || threads.isNotEmpty()
 
@@ -816,7 +841,9 @@ internal fun ThreadList(
         ThreadFilterChips(filter, counts, state.projects, projects[projectId], { filter = it }, { projectId = it },
             tabletChrome = isTabletChrome)
         val loading = threadListLoading(state)
-        if ((state.busy || loading) && state.threads.isEmpty() || threadListUpdating(state)) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp).height(2.dp), color = c.accent, trackColor = c.s2)
+        val syncing = threadListSyncing(state, isRefreshing)
+        val syncLabel = threadListSyncLabel(state, isRefreshing)
+        ThreadListSyncBanner(visible = syncing, label = syncLabel)
         PullToRefreshBox(isRefreshing, onRefresh, Modifier.weight(1f).fillMaxWidth()) {
             val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
             val showBulkBar = bulkSelection.active && selectedThreads.isNotEmpty()
@@ -837,9 +864,12 @@ internal fun ThreadList(
             val canEditGroups = onUpdateGroup != null
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = listBottomPadding)) {
                 if (sections.isEmpty() && draftRows.isEmpty()) {
-                    if (loading) item(key = "loading", contentType = "loading") { ThreadListLoading() }
-                    else if (threadListShowsEmpty(state)) item(key = "empty", contentType = "empty") {
-                        ThreadListEmpty(searching = trimmedQuery.isNotEmpty() || filter != ThreadFilter.All || projectId != null)
+                    if (loading || (syncing && state.threads.isEmpty())) {
+                        item(key = "loading", contentType = "loading") { ThreadListLoading() }
+                    } else if (threadListShowsEmpty(state)) {
+                        item(key = "empty", contentType = "empty") {
+                            ThreadListEmpty(searching = trimmedQuery.isNotEmpty() || filter != ThreadFilter.All || projectId != null)
+                        }
                     }
                 }
                 if (draftRows.isNotEmpty()) {
@@ -1097,6 +1127,53 @@ private fun DraftRowItem(
         modifier = modifier,
         onDiscard = onDiscard,
     )
+}
+
+@Composable
+private fun ThreadListSyncBanner(visible: Boolean, label: String) {
+    val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
+    AnimatedVisibility(
+        visible = visible,
+        enter = if (animationsOff) EnterTransition.None else expandVertically(tween(180, easing = FastOutSlowInEasing)) + fadeIn(tween(150)),
+        exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(150, easing = FastOutSlowInEasing)) + fadeOut(tween(120)),
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 4.dp)
+                .testTag("thread-list-syncing-banner"),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = c.accent.copy(alpha = 0.08f),
+                border = BorderStroke(1.dp, c.accent.copy(alpha = 0.20f)),
+            ) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    WorkingSpinner(size = 13.dp, color = c.accent)
+                    Text(
+                        text = label,
+                        style = TrefoilType.meta,
+                        color = c.accent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            LinearProgressIndicator(
+                Modifier.fillMaxWidth().height(2.dp),
+                color = c.accent,
+                trackColor = c.s2,
+            )
+        }
+    }
 }
 
 @Composable

@@ -1,0 +1,166 @@
+package com.tajchert.trefoil.ui
+
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import com.tajchert.trefoil.core.model.ClientState
+import com.tajchert.trefoil.core.model.ConnectionStatus
+import com.tajchert.trefoil.core.model.Project
+import com.tajchert.trefoil.core.model.ThreadSummary
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class SyncingIndicatorTest {
+    @get:Rule val rule = createComposeRule()
+
+    private val sampleThread = ThreadSummary("t1", "p1", "Sample thread", "completed")
+
+    @Test
+    fun threadListSyncingCoversEmptyStaleCacheAndReconnectWithoutBreakingLiveOrOffline() {
+        // Empty local cache while connected and still waiting for live shell snapshot
+        assertTrue(
+            threadListSyncing(
+                ClientState(
+                    connection = ConnectionStatus.Connected,
+                    shellLoaded = true,
+                    shellLive = false,
+                    threads = emptyList(),
+                ),
+            ),
+        )
+        // Cached threads shown while syncing latest live state
+        assertTrue(
+            threadListSyncing(
+                ClientState(
+                    connection = ConnectionStatus.Connected,
+                    shellLoaded = true,
+                    shellLive = false,
+                    threads = listOf(sampleThread),
+                ),
+            ),
+        )
+        // Connecting / Reconnecting always syncing
+        assertTrue(threadListSyncing(ClientState(connection = ConnectionStatus.Connecting)))
+        assertTrue(threadListSyncing(ClientState(connection = ConnectionStatus.Reconnecting, threads = listOf(sampleThread))))
+        // Pull-to-refresh syncing
+        assertTrue(
+            threadListSyncing(
+                ClientState(connection = ConnectionStatus.Connected, shellLoaded = true, shellLive = true, threads = listOf(sampleThread)),
+                isRefreshing = true,
+            ),
+        )
+        // Live settled list is NOT syncing
+        assertFalse(
+            threadListSyncing(
+                ClientState(connection = ConnectionStatus.Connected, shellLoaded = true, shellLive = true, threads = listOf(sampleThread)),
+            ),
+        )
+        // Static test fixtures (shellLoaded = false, threads non-empty, Connected) are NOT falsely syncing
+        assertFalse(
+            threadListSyncing(
+                ClientState(connection = ConnectionStatus.Connected, threads = listOf(sampleThread)),
+            ),
+        )
+        // Disconnected idle is NOT syncing
+        assertFalse(
+            threadListSyncing(
+                ClientState(connection = ConnectionStatus.Disconnected, shellLoaded = true, shellLive = false, threads = listOf(sampleThread)),
+            ),
+        )
+    }
+
+    @Test
+    fun conversationSyncingCoversReconnectStaleShellAndInitialLoad() {
+        // Draft or unselected thread never shows conversation syncing
+        assertFalse(conversationSyncing(ClientState(connection = ConnectionStatus.Connecting, selectedThreadId = "t1"), isDraft = true))
+        assertFalse(conversationSyncing(ClientState(connection = ConnectionStatus.Connecting, selectedThreadId = null), isDraft = false))
+
+        // Connecting / Reconnecting / busy / cached shell / Connected-but-not-yet-canRead-empty
+        assertTrue(conversationSyncing(ClientState(connection = ConnectionStatus.Connecting, selectedThreadId = "t1"), isDraft = false))
+        assertTrue(conversationSyncing(ClientState(connection = ConnectionStatus.Reconnecting, selectedThreadId = "t1"), isDraft = false))
+        assertTrue(conversationSyncing(ClientState(connection = ConnectionStatus.Connected, selectedThreadId = "t1", busy = true), isDraft = false))
+        assertTrue(
+            conversationSyncing(
+                ClientState(connection = ConnectionStatus.Connected, selectedThreadId = "t1", shellLoaded = true, shellLive = false),
+                isDraft = false,
+            ),
+        )
+        assertTrue(
+            conversationSyncing(
+                ClientState(connection = ConnectionStatus.Connected, selectedThreadId = "t1", canRead = false),
+                isDraft = false,
+            ),
+        )
+
+        // Fully synced conversation is NOT syncing
+        assertFalse(
+            conversationSyncing(
+                ClientState(
+                    connection = ConnectionStatus.Connected,
+                    selectedThreadId = "t1",
+                    shellLoaded = true,
+                    shellLive = true,
+                    canRead = true,
+                ),
+                isDraft = false,
+            ),
+        )
+    }
+
+    @Test
+    fun threadListShowsSyncBannerInsteadOfEmptyStateWhenEmptyCacheNotLive() {
+        rule.mainClock.autoAdvance = false
+        val syncingEmptyCache = ClientState(
+            connection = ConnectionStatus.Connected,
+            shellLoaded = true,
+            shellLive = false,
+            projects = listOf(Project("p1", "Proj")),
+            threads = emptyList(),
+        )
+        rule.setContent {
+            TrefoilTheme {
+                ThreadList(syncingEmptyCache, select = {}, create = {})
+            }
+        }
+        rule.mainClock.advanceTimeBy(300)
+        rule.onNodeWithTag("thread-list-syncing-banner").assertIsDisplayed()
+        rule.onNodeWithText("Your next idea starts here").assertDoesNotExist()
+        rule.onNodeWithText("你的下一个想法，从这里开始").assertDoesNotExist()
+    }
+
+    @Test
+    fun conversationShowsSyncingPlaceholderInsteadOfNothingHereYet() {
+        rule.mainClock.autoAdvance = false
+        val syncingConversation = ClientState(
+            connection = ConnectionStatus.Reconnecting,
+            selectedThreadId = "t1",
+            projects = listOf(Project("p1", "Proj")),
+            threads = listOf(sampleThread),
+            messages = emptyList(),
+            activities = emptyList(),
+        )
+        rule.setContent {
+            TrefoilTheme {
+                Conversation(
+                    rawState = syncingConversation,
+                    send = {},
+                    interrupt = {},
+                    respond = { _, _, _ -> },
+                )
+            }
+        }
+        rule.mainClock.advanceTimeBy(300)
+        rule.onNodeWithTag("conversation-syncing-empty").assertIsDisplayed()
+        rule.onNodeWithTag("conversation-header-syncing").assertIsDisplayed()
+        rule.onNodeWithText("Nothing here yet").assertDoesNotExist()
+        rule.onNodeWithText("暂无内容").assertDoesNotExist()
+    }
+}

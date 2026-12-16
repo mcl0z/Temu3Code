@@ -33,6 +33,7 @@ import com.tajchert.trefoil.core.model.ScreenAccess
 import com.tajchert.trefoil.core.model.ScreenTarget
 import com.tajchert.trefoil.core.model.ThreadSummary
 import com.tajchert.trefoil.ui.RollingNumericText
+import com.tajchert.trefoil.ui.WorkingSpinner
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.TrefoilType
@@ -434,6 +435,7 @@ internal fun WatchCenteredNotice(
     body: String,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
+    showSpinner: Boolean = false,
 ) {
     val c = Tf.colors
     Column(
@@ -441,6 +443,9 @@ internal fun WatchCenteredNotice(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        if (showSpinner) {
+            WorkingSpinner(size = 18.dp, color = c.accent)
+        }
         Text(title, style = TrefoilType.rowTitle.copy(fontSize = 14.sp), color = c.text, textAlign = TextAlign.Center)
         Text(body, style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.muted, textAlign = TextAlign.Center)
         if (actionLabel != null && onAction != null) {

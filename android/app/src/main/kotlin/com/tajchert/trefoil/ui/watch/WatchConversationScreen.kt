@@ -90,6 +90,7 @@ private val LocalWatchLiveStatus = compositionLocalOf { WatchLiveStatusOverlay()
 
 internal enum class WatchChatStatusKind {
     Idle,
+    Syncing,
     Working,
     NeedsApproval,
     NeedsQuestion,
@@ -233,10 +234,11 @@ internal fun ConversationChromeScaffold(
         chromeState.statusKind == WatchChatStatusKind.NeedsQuestion -> WatchChatStatusKind.NeedsQuestion
         chromeState.statusKind == WatchChatStatusKind.Disconnected -> WatchChatStatusKind.Disconnected
         working || chromeState.statusKind == WatchChatStatusKind.Working -> WatchChatStatusKind.Working
+        chromeState.statusKind == WatchChatStatusKind.Syncing -> WatchChatStatusKind.Syncing
         else -> WatchChatStatusKind.Idle
     }
     val statusColor = when (effectiveKind) {
-        WatchChatStatusKind.Working -> c.blue
+        WatchChatStatusKind.Working, WatchChatStatusKind.Syncing -> c.blue
         WatchChatStatusKind.NeedsApproval, WatchChatStatusKind.NeedsQuestion -> c.amber
         WatchChatStatusKind.Disconnected -> c.red
         WatchChatStatusKind.Idle -> c.accent
@@ -245,6 +247,7 @@ internal fun ConversationChromeScaffold(
         WatchChatStatusKind.NeedsApproval -> tr("Approval", "需要审批")
         WatchChatStatusKind.NeedsQuestion -> tr("Question", "提问")
         WatchChatStatusKind.Working -> startingLabel?.takeIf { it.isNotBlank() } ?: tr("Working", "运行中")
+        WatchChatStatusKind.Syncing -> tr("Syncing", "同步中")
         WatchChatStatusKind.Disconnected -> tr("Offline", "未连接")
         WatchChatStatusKind.Idle -> tr("Ready", "就绪")
     }
@@ -334,7 +337,7 @@ private fun BoxScope.WatchTopBarsOverlay(
         WatchTopStatusArcBar(
             statusText = topStatusText,
             dotColor = statusColor,
-            working = effectiveKind == WatchChatStatusKind.Working,
+            working = effectiveKind == WatchChatStatusKind.Working || effectiveKind == WatchChatStatusKind.Syncing,
             contextWindow = chromeState.contextWindow,
             onClick = onExpandBars,
         )
@@ -1945,15 +1948,18 @@ internal fun WatchConversationScreen(
         dockedTodoList?.steps?.any { it.status == "running" } == true
     }
     val hasLiveSubagent = subagentRoster != null && subagentRoster.liveCount > 0
-    val hasActiveSpinners = !animationsOff && (isWorking || hasRunningTodo || hasLiveSubagent)
-    val sharedSpinnerAngle = rememberSharedWorkingSpinnerAngle(hasActiveSpinners)
+    val syncingConversation = conversationSyncing(state, isDraft = activeDraft != null)
     val statusKind = when {
+        state.connection == ConnectionStatus.Connecting || state.connection == ConnectionStatus.Reconnecting -> WatchChatStatusKind.Syncing
         state.connection != ConnectionStatus.Connected -> WatchChatStatusKind.Disconnected
         pendingRequest != null && pendingRequest.questions.isNotEmpty() -> WatchChatStatusKind.NeedsQuestion
         pendingRequest != null -> WatchChatStatusKind.NeedsApproval
         isWorking -> WatchChatStatusKind.Working
+        syncingConversation -> WatchChatStatusKind.Syncing
         else -> WatchChatStatusKind.Idle
     }
+    val hasActiveSpinners = !animationsOff && (isWorking || statusKind == WatchChatStatusKind.Syncing || hasRunningTodo || hasLiveSubagent)
+    val sharedSpinnerAngle = rememberSharedWorkingSpinnerAngle(hasActiveSpinners)
     val contextWindow = if (activeDraft == null) state.contextWindow else null
     val chromeState = remember(statusKind, canWrite, isStopPending, contextWindow) {
         WatchChatChromeState(
