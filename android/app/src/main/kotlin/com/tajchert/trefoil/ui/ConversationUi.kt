@@ -989,13 +989,14 @@ internal fun Conversation(
                     HorizontalDivider(color = c.line)
                     AnimatedVisibility(
                         visible = conversationSyncingNow && entries.isNotEmpty(),
-                        enter = if (reducedMotion) EnterTransition.None else expandVertically(tween(150)) + fadeIn(tween(150)),
-                        exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(120)) + fadeOut(tween(120)),
+                        enter = if (reducedMotion) EnterTransition.None else expandVertically(spring(dampingRatio = 0.82f, stiffness = 420f)) + fadeIn(tween(150)),
+                        exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(140)) + fadeOut(tween(120)),
                     ) {
-                        LinearProgressIndicator(
-                            Modifier.fillMaxWidth().height(2.dp).testTag("conversation-syncing-bar"),
+                        Md3WavyLinearProgressIndicator(
+                            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp).testTag("conversation-syncing-bar"),
                             color = c.accent,
                             trackColor = c.s2,
+                            height = 5.dp,
                         )
                     }
                     ConversationFindBarHost(
@@ -1099,17 +1100,28 @@ internal fun Conversation(
                     val showStreamingIndicator = unifiedLiveStatus == null
                     val canInteractRequests = !readOnly && rawState.canWriteThreads
                     val connectedNow = state.connection == ConnectionStatus.Connected
+                    val offlineEmptyNow = conversationOfflineEmpty(state, isDraft = draft != null)
                     LazyColumn(listModifier, state = list, contentPadding = PaddingValues(start = sidePadding, end = sidePadding, top = listTopPad, bottom = listBottomPad)) {
                         if (conversationSyncingNow && entries.isEmpty()) item(key = "loading-bar", contentType = "loading-bar") {
-                            LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp), color = c.accent, trackColor = c.s2)
+                            Md3WavyLinearProgressIndicator(
+                                Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                                color = c.accent,
+                                trackColor = c.s2,
+                                height = 5.dp,
+                            )
                         }
                         if (conversationSyncingNow && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null) item(key = "syncing-empty-state", contentType = "syncing-empty-state") {
                             Column(
                                 Modifier.fillMaxWidth().padding(vertical = 56.dp).testTag("conversation-syncing-empty"),
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                WorkingSpinner(size = 24.dp, color = c.accent)
+                                Md3ContainedLoadingIndicator(
+                                    containerSize = 48.dp,
+                                    indicatorSize = 28.dp,
+                                    containerColor = c.accent.copy(alpha = 0.14f),
+                                    indicatorColor = c.accent,
+                                )
                                 Text(
                                     conversationSyncLabelNow,
                                     style = MaterialTheme.typography.titleMedium,
@@ -1122,7 +1134,26 @@ internal fun Conversation(
                                 )
                             }
                         }
-                        if (!conversationSyncingNow && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null) item(key = "empty-state", contentType = "empty-state") {
+                        if (offlineEmptyNow && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null) item(key = "offline-empty-state", contentType = "offline-empty-state") {
+                            Column(
+                                Modifier.fillMaxWidth().padding(vertical = 56.dp).testTag("conversation-offline-empty"),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(TfIcons.WifiOff, null, Modifier.size(34.dp), tint = c.muted)
+                                Text(
+                                    tr("Waiting to reconnect", "尚未连接，等待同步"),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = c.text,
+                                )
+                                Text(
+                                    tr("Reconnect to sync this conversation.", "重新连接后将自动同步对话内容。"),
+                                    style = TrefoilType.preview,
+                                    color = c.muted,
+                                )
+                            }
+                        }
+                        if (!conversationSyncingNow && !offlineEmptyNow && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null) item(key = "empty-state", contentType = "empty-state") {
                             Column(Modifier.fillMaxWidth().padding(vertical = 56.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                 TrefoilMark(Modifier.size(40.dp))
                                 Text(
@@ -2013,7 +2044,23 @@ internal fun ConversationComposer(
             onRemove = { openCitation = null; onFullText(removeCitation(fullText, citation)) })
     }
     ReadingDock(phoneHorizontal = 12.dp, top = if (compactHeight) 2.dp else 4.dp, bottom = if (compactHeight) 8.dp else 16.dp) {
-        if (!state.canWrite) Text(tr("Read only · reconnect to continue", "只读 · 重新连接以继续"), Modifier.padding(start = 6.dp, bottom = 6.dp), style = noticeStyle)
+        if (!state.canWrite) {
+            val composerSyncing = conversationSyncing(state, isDraft = draft != null) ||
+                state.connection == ConnectionStatus.Connecting ||
+                state.connection == ConnectionStatus.Reconnecting
+            if (composerSyncing) {
+                Row(
+                    Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("composer-syncing-notice"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Md3MorphingLoadingIndicator(size = 14.dp, color = c.accent)
+                    Text(conversationSyncLabel(state), style = noticeStyle.copy(color = c.accent))
+                }
+            } else {
+                Text(tr("Read only · reconnect to continue", "只读 · 重新连接以继续"), Modifier.padding(start = 6.dp, bottom = 6.dp), style = noticeStyle)
+            }
+        }
         if (sendHeldNotice != null && state.canWrite) Text(sendHeldNotice, Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("send-held-notice"), style = noticeStyle.copy(color = c.amber))
         if (attachmentError != null) Text(attachmentError, Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("attachment-error"), style = noticeStyle.copy(color = c.red))
         if (commandNotice != null) Text(commandNotice, Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("command-notice"), style = noticeStyle.copy(color = c.amber))
@@ -3206,11 +3253,26 @@ private fun ExpandComposerPillSlot(
  */
 internal fun conversationSyncing(state: ClientState, isDraft: Boolean): Boolean {
     if (isDraft || state.selectedThreadId == null) return false
-    return state.busy ||
-        state.connection == ConnectionStatus.Connecting ||
-        state.connection == ConnectionStatus.Reconnecting ||
-        (state.connection == ConnectionStatus.Connected && state.shellLoaded && !state.shellLive) ||
-        (state.connection == ConnectionStatus.Connected && !state.canRead && state.messages.isEmpty() && state.activities.isEmpty())
+    if (state.busy) return true
+    if (state.connection == ConnectionStatus.Connecting || state.connection == ConnectionStatus.Reconnecting) return true
+    if (state.connection == ConnectionStatus.Connected) {
+        if (state.shellLoaded && !state.shellLive) return true
+        // Real T3Client holds canRead=false & canWrite=false while fetching the thread's live
+        // snapshot (both when messages are empty AND when stale cached messages are displayed).
+        val awaitingThreadSync = !state.canRead && !state.canWrite &&
+            (state.environment != null || state.shellLoaded || (state.messages.isEmpty() && state.activities.isEmpty()))
+        if (awaitingThreadSync) return true
+    }
+    return false
+}
+
+/**
+ * True when an existing conversation has no loaded messages only because the machine is offline
+ * (so we must never mislead the user with "Nothing here yet / Send a message to get started").
+ */
+internal fun conversationOfflineEmpty(state: ClientState, isDraft: Boolean): Boolean {
+    if (isDraft || state.selectedThreadId == null) return false
+    return state.connection != ConnectionStatus.Connected && !conversationSyncing(state, isDraft = false)
 }
 
 internal fun conversationSyncLabel(state: ClientState): String = when (state.connection) {
@@ -3231,7 +3293,7 @@ private fun HeaderWorkingStatusSlot(
     val animationsOff = rememberAnimationsOff()
     AnimatedVisibility(
         visible = working || syncing,
-        enter = if (animationsOff) EnterTransition.None else fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)) + expandHorizontally(tween(180, easing = ComposerEmphasizedDecelerate)),
+        enter = if (animationsOff) EnterTransition.None else fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)) + expandHorizontally(spring(dampingRatio = 0.80f, stiffness = 420f)),
         exit = if (animationsOff) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) + shrinkHorizontally(tween(150, easing = ComposerEmphasizedAccelerate)),
     ) {
         if (working) {
@@ -3245,7 +3307,7 @@ private fun HeaderWorkingStatusSlot(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                WorkingSpinner(size = 13.dp, color = c.accent)
+                Md3MorphingLoadingIndicator(size = 16.dp, color = c.accent)
                 Text(
                     syncLabel.ifBlank { tr("Syncing…", "正在同步…") },
                     style = TrefoilType.meta,
@@ -3963,7 +4025,23 @@ private fun AnswerComposerBar(
     }
     val noticeStyle = TrefoilType.meta.copy(color = c.muted)
     ReadingDock(phoneHorizontal = 12.dp, top = if (compactHeight) 2.dp else 4.dp, bottom = if (compactHeight) 8.dp else 16.dp) {
-        if (!state.canWrite) Text(tr("Read only · reconnect to continue", "只读 · 重新连接以继续"), Modifier.padding(start = 6.dp, bottom = 6.dp), style = noticeStyle)
+        if (!state.canWrite) {
+            val composerSyncing = conversationSyncing(state, isDraft = false) ||
+                state.connection == ConnectionStatus.Connecting ||
+                state.connection == ConnectionStatus.Reconnecting
+            if (composerSyncing) {
+                Row(
+                    Modifier.padding(start = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Md3MorphingLoadingIndicator(size = 14.dp, color = c.accent)
+                    Text(conversationSyncLabel(state), style = noticeStyle.copy(color = c.accent))
+                }
+            } else {
+                Text(tr("Read only · reconnect to continue", "只读 · 重新连接以继续"), Modifier.padding(start = 6.dp, bottom = 6.dp), style = noticeStyle)
+            }
+        }
         if (waiting) Text(tr("Waiting for server confirmation…", "正在等待服务端确认…"), Modifier.padding(start = 6.dp, bottom = 6.dp), style = noticeStyle)
         Surface(
             Modifier.fillMaxWidth(),

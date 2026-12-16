@@ -337,7 +337,8 @@ private fun BoxScope.WatchTopBarsOverlay(
         WatchTopStatusArcBar(
             statusText = topStatusText,
             dotColor = statusColor,
-            working = effectiveKind == WatchChatStatusKind.Working || effectiveKind == WatchChatStatusKind.Syncing,
+            working = effectiveKind == WatchChatStatusKind.Working,
+            syncing = effectiveKind == WatchChatStatusKind.Syncing,
             contextWindow = chromeState.contextWindow,
             onClick = onExpandBars,
         )
@@ -1325,6 +1326,7 @@ private fun WatchTopStatusArcBar(
     statusText: String,
     dotColor: Color,
     working: Boolean,
+    syncing: Boolean = false,
     contextWindow: ContextWindowUsage? = null,
     onClick: () -> Unit,
 ) {
@@ -1357,10 +1359,10 @@ private fun WatchTopStatusArcBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            if (working) {
-                WorkingSpinner(size = 10.dp, animated = !animationsOff)
-            } else {
-                Box(Modifier.size(6.dp).background(dotColor, CircleShape))
+            when {
+                syncing -> Md3MorphingLoadingIndicator(size = 13.dp, color = dotColor)
+                working -> WorkingSpinner(size = 10.dp, animated = !animationsOff)
+                else -> Box(Modifier.size(6.dp).background(dotColor, CircleShape))
             }
             Text(
                 text = statusText,

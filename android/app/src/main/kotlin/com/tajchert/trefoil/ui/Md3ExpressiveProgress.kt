@@ -1,0 +1,273 @@
+package com.tajchert.trefoil.ui
+
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.sin
+
+/**
+ * Shape preset approximating Material 3 Expressive's morphing `LoadingIndicator` polygon sequence
+ * (SoftBurst -> Cookie9 -> Pentagon -> Pill -> Sunny -> Cookie4 -> Oval).
+ */
+private data class Md3MorphShape(
+    val lobes: Int,
+    val amplitude: Float,
+    val scaleX: Float = 1f,
+    val scaleY: Float = 1f,
+    val phase: Float = 0f,
+    val roundness: Float = 1f,
+)
+
+private val Md3ExpressiveShapes = listOf(
+    Md3MorphShape(lobes = 10, amplitude = 0.13f, roundness = 0.92f),            // SoftBurst
+    Md3MorphShape(lobes = 9, amplitude = 0.10f, roundness = 0.96f),             // Cookie9
+    Md3MorphShape(lobes = 5, amplitude = 0.12f, phase = -PI.toFloat() / 2f),    // Rounded Pentagon
+    Md3MorphShape(lobes = 2, amplitude = 0.04f, scaleX = 1.06f, scaleY = 0.72f),// Pill
+    Md3MorphShape(lobes = 8, amplitude = 0.16f, roundness = 0.90f),             // Sunny
+    Md3MorphShape(lobes = 4, amplitude = 0.17f, phase = PI.toFloat() / 4f),     // Cookie4 (Clover)
+    Md3MorphShape(lobes = 2, amplitude = 0.02f, scaleX = 1.02f, scaleY = 0.84f),// Soft Oval
+)
+
+private const val MORPH_SAMPLES = 72
+private const val MORPH_STEP_MS = 650
+
+private fun sampleMorphPoint(shape: Md3MorphShape, theta: Float): Pair<Float, Float> {
+    val wave = cos(shape.lobes * (theta + shape.phase))
+    // Soften inner valleys slightly so shapes feel plump like MD3 Expressive rounded polygons.
+    val shapedWave = if (wave < 0f) wave * shape.roundness else wave
+    val r = (1f - shape.amplitude) + shape.amplitude * shapedWave
+    return (r * cos(theta) * shape.scaleX) to (r * sin(theta) * shape.scaleY)
+}
+
+/** Smooth spring-like overshoot curve used for MD3 Expressive shape transitions. */
+private fun expressiveMorphEase(t: Float): Float {
+    val x = t.coerceIn(0f, 1f)
+    if (x <= 0f) return 0f
+    if (x >= 1f) return 1f
+    // Damped spring feel: brisk rise with subtle playful bounce settling cleanly at 1.0.
+    val raw = 1f - exp(-7.0 * x).toFloat() * cos(10.2 * x).toFloat()
+    val norm = 1f - exp(-7.0).toFloat() * cos(10.2).toFloat()
+    return (raw / norm).coerceIn(0f, 1.08f)
+}
+
+/**
+ * Material 3 Expressive shape-morphing loading indicator.
+ * Works identically on Android, Wear OS, and Compose Desktop with zero extra dependencies.
+ */
+@Composable
+internal fun Md3MorphingLoadingIndicator(
+    modifier: Modifier = Modifier,
+    size: Dp = 20.dp,
+    color: Color = Tf.colors.accent,
+) {
+    val animationsOff = rememberAnimationsOff()
+    val shapeCount = Md3ExpressiveShapes.size
+    val cycleState = if (animationsOff) {
+        null
+    } else {
+        rememberInfiniteTransition(label = "md3-morph").animateFloat(
+            initialValue = 0f,
+            targetValue = shapeCount.toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = MORPH_STEP_MS * shapeCount, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "md3-morph-phase",
+        )
+    }
+
+    val precomputed = remember {
+        val step = (2.0 * PI / MORPH_SAMPLES).toFloat()
+        Md3ExpressiveShapes.map { shape ->
+            FloatArray(MORPH_SAMPLES * 2).also { arr ->
+                for (i in 0 until MORPH_SAMPLES) {
+                    val (x, y) = sampleMorphPoint(shape, i * step)
+                    arr[i * 2] = x
+                    arr[i * 2 + 1] = y
+                }
+            }
+        }
+    }
+    val path = remember { Path() }
+    val interpX = remember { FloatArray(MORPH_SAMPLES) }
+    val interpY = remember { FloatArray(MORPH_SAMPLES) }
+
+    Canvas(modifier.size(size)) {
+        val phase = cycleState?.value ?: 0f
+        val idx = phase.toInt().coerceIn(0, shapeCount - 1)
+        val nextIdx = (idx + 1) % shapeCount
+        val localFraction = (phase - idx).coerceIn(0f, 1f)
+        // Morph briskly during the first 72% of each beat, then briefly showcase the settled shape.
+        val morphProgress = expressiveMorphEase((localFraction / 0.72f).coerceIn(0f, 1f))
+
+        val from = precomputed[idx]
+        val to = precomputed[nextIdx]
+        val cx = this.size.width / 2f
+        val cy = this.size.height / 2f
+        val radius = this.size.minDimension * 0.45f
+
+        for (i in 0 until MORPH_SAMPLES) {
+            val fx = from[i * 2]
+            val fy = from[i * 2 + 1]
+            val tx = to[i * 2]
+            val ty = to[i * 2 + 1]
+            interpX[i] = cx + (fx + (tx - fx) * morphProgress) * radius
+            interpY[i] = cy + (fy + (ty - fy) * morphProgress) * radius
+        }
+
+        path.reset()
+        val last = MORPH_SAMPLES - 1
+        path.moveTo((interpX[last] + interpX[0]) * 0.5f, (interpY[last] + interpY[0]) * 0.5f)
+        for (i in 0 until MORPH_SAMPLES) {
+            val next = (i + 1) % MORPH_SAMPLES
+            val midX = (interpX[i] + interpX[next]) * 0.5f
+            val midY = (interpY[i] + interpY[next]) * 0.5f
+            path.quadraticTo(interpX[i], interpY[i], midX, midY)
+        }
+        path.close()
+
+        // Signature MD3 Expressive motion: stepped +90 deg quarter-turn per morph plus gentle continuous drift.
+        val rotationDeg = if (animationsOff) 0f else (idx + morphProgress) * 90f + phase * (360f / shapeCount) * 0.4f
+        rotate(degrees = rotationDeg, pivot = Offset(cx, cy)) {
+            drawPath(path = path, color = color)
+        }
+    }
+}
+
+/**
+ * Material 3 Expressive contained morphing loading indicator (soft circular container + morphing indicator),
+ * ideal for empty-state syncing placeholders on Phone, Desktop, and Watch.
+ */
+@Composable
+internal fun Md3ContainedLoadingIndicator(
+    modifier: Modifier = Modifier,
+    containerSize: Dp = 44.dp,
+    indicatorSize: Dp = 26.dp,
+    containerColor: Color = Tf.colors.accent.copy(alpha = 0.14f),
+    indicatorColor: Color = Tf.colors.accent,
+) {
+    Box(
+        modifier = modifier
+            .size(containerSize)
+            .clip(CircleShape)
+            .background(containerColor),
+        contentAlignment = Alignment.Center,
+    ) {
+        Md3MorphingLoadingIndicator(size = indicatorSize, color = indicatorColor)
+    }
+}
+
+/**
+ * Material 3 Expressive wavy indeterminate linear progress bar.
+ * Draws a continuously flowing sinusoidal wave segment sliding across a subtle rounded track.
+ */
+@Composable
+internal fun Md3WavyLinearProgressIndicator(
+    modifier: Modifier = Modifier,
+    color: Color = Tf.colors.accent,
+    trackColor: Color = Tf.colors.s2,
+    height: Dp = 6.dp,
+    wavelength: Dp = 18.dp,
+    strokeWidth: Dp = 2.4.dp,
+) {
+    val animationsOff = rememberAnimationsOff()
+    val transition = if (animationsOff) null else rememberInfiniteTransition(label = "md3-wavy-linear")
+    val waveShift = transition?.animateFloat(
+        initialValue = 0f,
+        targetValue = (2.0 * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 850, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "md3-wave-shift",
+    )
+    val sweepProgress = transition?.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1550, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "md3-wave-sweep",
+    )
+    val wavePath = remember { Path() }
+
+    Canvas(modifier.fillMaxWidth().height(height)) {
+        val w = this.size.width
+        val h = this.size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+        val cy = h / 2f
+        val strokePx = strokeWidth.toPx().coerceAtLeast(1.5f)
+        val amp = ((h - strokePx) * 0.42f).coerceAtLeast(0.8f)
+        val wlPx = wavelength.toPx().coerceAtLeast(8f)
+
+        // Subtle rounded track
+        drawLine(
+            color = trackColor,
+            start = Offset(strokePx / 2f, cy),
+            end = Offset((w - strokePx / 2f).coerceAtLeast(strokePx / 2f), cy),
+            strokeWidth = strokePx * 0.72f,
+            cap = StrokeCap.Round,
+        )
+
+        val p = sweepProgress?.value ?: 0.35f
+        val phase = waveShift?.value ?: 0f
+
+        // Smooth indeterminate head/tail sweep (expressive stretch & compress)
+        val head = if (animationsOff) 0.75f else (p * 1.45f).coerceIn(0f, 1f)
+        val tail = if (animationsOff) 0.25f else ((p - 0.34f) * 1.52f).coerceIn(0f, 1f)
+        val startX = (tail * w).coerceIn(strokePx / 2f, w - strokePx / 2f)
+        val endX = (head * w).coerceIn(startX, w - strokePx / 2f)
+
+        if (endX - startX > 2f) {
+            wavePath.reset()
+            val stepPx = 2.5f
+            var x = startX
+            var first = true
+            while (x <= endX) {
+                val y = cy + sin((x / wlPx) * (2.0 * PI).toFloat() - phase) * amp
+                if (first) {
+                    wavePath.moveTo(x, y)
+                    first = false
+                } else {
+                    wavePath.lineTo(x, y)
+                }
+                x += stepPx
+            }
+            val endY = cy + sin((endX / wlPx) * (2.0 * PI).toFloat() - phase) * amp
+            wavePath.lineTo(endX, endY)
+            drawPath(
+                path = wavePath,
+                color = color,
+                style = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+        }
+    }
+}

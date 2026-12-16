@@ -301,10 +301,13 @@ internal fun WatchThreadListScreen(
 
         if (showLoadingBar) {
             item(key = "watch-loading", contentType = "watch-loading") {
-                LinearProgressIndicator(
-                    Modifier.fillMaxWidth().padding(horizontal = 8.dp).height(2.dp),
-                    color = c.accent,
+                Md3WavyLinearProgressIndicator(
+                    Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                    color = c.blue,
                     trackColor = c.s2,
+                    height = 5.dp,
+                    wavelength = 14.dp,
+                    strokeWidth = 2.dp,
                 )
             }
         }
@@ -445,7 +448,7 @@ internal fun WatchThreadListScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        WorkingSpinner(size = 11.dp, color = c.blue)
+                        Md3MorphingLoadingIndicator(size = 14.dp, color = c.blue)
                         Text(
                             text = syncLabel,
                             style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
@@ -465,6 +468,13 @@ internal fun WatchThreadListScreen(
                         title = syncLabel,
                         body = tr("Syncing with ${state.environment?.name ?: "host"}…", "正在与 ${state.environment?.name ?: "主机"} 同步…"),
                         showSpinner = true,
+                    )
+                }
+            } else if (state.environment != null && state.connection != ConnectionStatus.Connected && state.threads.isEmpty()) {
+                item(key = "watch-offline", contentType = "watch-notice") {
+                    WatchCenteredNotice(
+                        title = tr("Not connected", "尚未连接"),
+                        body = tr("Reconnect to sync threads from ${state.environment?.name ?: "host"}.", "重新连接后将同步 ${state.environment?.name ?: "主机"} 的对话。"),
                     )
                 }
             } else {

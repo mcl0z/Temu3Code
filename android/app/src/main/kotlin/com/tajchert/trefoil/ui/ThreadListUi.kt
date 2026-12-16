@@ -866,6 +866,18 @@ internal fun ThreadList(
                 if (sections.isEmpty() && draftRows.isEmpty()) {
                     if (loading || (syncing && state.threads.isEmpty())) {
                         item(key = "loading", contentType = "loading") { ThreadListLoading() }
+                    } else if (state.environment != null && state.connection != ConnectionStatus.Connected && state.threads.isEmpty()) {
+                        item(key = "offline-empty", contentType = "offline-empty") {
+                            Column(
+                                Modifier.fillMaxWidth().padding(horizontal = 40.dp, vertical = 56.dp).testTag("thread-list-offline-empty"),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(TfIcons.WifiOff, null, Modifier.size(32.dp), tint = c.muted)
+                                Text(tr("Not connected", "尚未连接"), style = TrefoilType.rowTitle, color = c.text)
+                                Text(tr("Reconnect to sync your threads.", "重新连接后将自动同步会话列表。"), style = TrefoilType.preview, color = c.muted)
+                            }
+                        }
                     } else if (threadListShowsEmpty(state)) {
                         item(key = "empty", contentType = "empty") {
                             ThreadListEmpty(searching = trimmedQuery.isNotEmpty() || filter != ThreadFilter.All || projectId != null)
@@ -1135,7 +1147,7 @@ private fun ThreadListSyncBanner(visible: Boolean, label: String) {
     val animationsOff = rememberAnimationsOff()
     AnimatedVisibility(
         visible = visible,
-        enter = if (animationsOff) EnterTransition.None else expandVertically(tween(180, easing = FastOutSlowInEasing)) + fadeIn(tween(150)),
+        enter = if (animationsOff) EnterTransition.None else expandVertically(spring(dampingRatio = 0.80f, stiffness = 420f)) + fadeIn(tween(150)),
         exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(150, easing = FastOutSlowInEasing)) + fadeOut(tween(120)),
     ) {
         Column(
@@ -1143,12 +1155,12 @@ private fun ThreadListSyncBanner(visible: Boolean, label: String) {
                 .fillMaxWidth()
                 .padding(horizontal = 20.dp, vertical = 4.dp)
                 .testTag("thread-list-syncing-banner"),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Surface(
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(12.dp),
                 color = c.accent.copy(alpha = 0.08f),
-                border = BorderStroke(1.dp, c.accent.copy(alpha = 0.20f)),
+                border = BorderStroke(1.dp, c.accent.copy(alpha = 0.22f)),
             ) {
                 Row(
                     Modifier
@@ -1157,20 +1169,31 @@ private fun ThreadListSyncBanner(visible: Boolean, label: String) {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    WorkingSpinner(size = 13.dp, color = c.accent)
-                    Text(
-                        text = label,
-                        style = TrefoilType.meta,
-                        color = c.accent,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Md3MorphingLoadingIndicator(size = 18.dp, color = c.accent)
+                    AnimatedContent(
+                        targetState = label,
+                        transitionSpec = {
+                            if (animationsOff) EnterTransition.None togetherWith ExitTransition.None
+                            else (fadeIn(tween(180)) + slideInVertically(spring(dampingRatio = 0.82f, stiffness = 460f)) { it / 2 }) togetherWith
+                                (fadeOut(tween(120)) + slideOutVertically(tween(140)) { -it / 2 })
+                        },
+                        label = "thread-list-sync-label",
+                    ) { text ->
+                        Text(
+                            text = text,
+                            style = TrefoilType.meta,
+                            color = c.accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
-            LinearProgressIndicator(
-                Modifier.fillMaxWidth().height(2.dp),
+            Md3WavyLinearProgressIndicator(
+                Modifier.fillMaxWidth(),
                 color = c.accent,
                 trackColor = c.s2,
+                height = 6.dp,
             )
         }
     }

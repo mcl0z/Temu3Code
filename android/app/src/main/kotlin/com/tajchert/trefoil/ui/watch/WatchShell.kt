@@ -32,6 +32,7 @@ import com.tajchert.trefoil.core.model.SavedEnvironment
 import com.tajchert.trefoil.core.model.ScreenAccess
 import com.tajchert.trefoil.core.model.ScreenTarget
 import com.tajchert.trefoil.core.model.ThreadSummary
+import com.tajchert.trefoil.ui.Md3ContainedLoadingIndicator
 import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.WorkingSpinner
 import com.tajchert.trefoil.ui.Tf
@@ -444,7 +445,12 @@ internal fun WatchCenteredNotice(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         if (showSpinner) {
-            WorkingSpinner(size = 18.dp, color = c.accent)
+            Md3ContainedLoadingIndicator(
+                containerSize = 34.dp,
+                indicatorSize = 20.dp,
+                containerColor = c.accent.copy(alpha = 0.16f),
+                indicatorColor = c.accent,
+            )
         }
         Text(title, style = TrefoilType.rowTitle.copy(fontSize = 14.sp), color = c.text, textAlign = TextAlign.Center)
         Text(body, style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.muted, textAlign = TextAlign.Center)

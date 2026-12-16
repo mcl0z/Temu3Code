@@ -6,7 +6,9 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.ConnectionStatus
+import com.tajchert.trefoil.core.model.ConversationMessage
 import com.tajchert.trefoil.core.model.Project
+import com.tajchert.trefoil.core.model.SavedEnvironment
 import com.tajchert.trefoil.core.model.ThreadSummary
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -99,6 +101,45 @@ class SyncingIndicatorTest {
                 isDraft = false,
             ),
         )
+        // Cached messages on screen while still awaiting live thread snapshot (canRead=false & canWrite=false)
+        val env = SavedEnvironment(id = "e1", name = "Mac", baseUrl = "https://example.invalid", accessToken = "tok")
+        assertTrue(
+            conversationSyncing(
+                ClientState(
+                    environment = env,
+                    connection = ConnectionStatus.Connected,
+                    selectedThreadId = "t1",
+                    shellLoaded = true,
+                    shellLive = true,
+                    canRead = false,
+                    canWrite = false,
+                    messages = listOf(ConversationMessage("m1", "assistant", "Cached")),
+                ),
+                isDraft = false,
+            ),
+        )
+
+        // Offline existing thread with empty messages shows offline waiting state, never "Nothing here yet"
+        assertTrue(
+            conversationOfflineEmpty(
+                ClientState(
+                    environment = env,
+                    connection = ConnectionStatus.Disconnected,
+                    selectedThreadId = "t1",
+                ),
+                isDraft = false,
+            ),
+        )
+        assertFalse(
+            conversationOfflineEmpty(
+                ClientState(
+                    environment = env,
+                    connection = ConnectionStatus.Disconnected,
+                    selectedThreadId = "t1",
+                ),
+                isDraft = true,
+            ),
+        )
 
         // Fully synced conversation is NOT syncing
         assertFalse(
@@ -162,5 +203,66 @@ class SyncingIndicatorTest {
         rule.onNodeWithTag("conversation-header-syncing").assertIsDisplayed()
         rule.onNodeWithText("Nothing here yet").assertDoesNotExist()
         rule.onNodeWithText("暂无内容").assertDoesNotExist()
+    }
+
+    @Test
+    fun offlineEmptyConversationShowsWaitingToReconnectInsteadOfNothingHereYet() {
+        rule.mainClock.autoAdvance = false
+        val offlineConversation = ClientState(
+            environment = SavedEnvironment(id = "e1", name = "Mac", baseUrl = "https://example.invalid", accessToken = "tok"),
+            connection = ConnectionStatus.Disconnected,
+            selectedThreadId = "t1",
+            projects = listOf(Project("p1", "Proj")),
+            threads = listOf(sampleThread),
+            messages = emptyList(),
+            activities = emptyList(),
+        )
+        rule.setContent {
+            TrefoilTheme {
+                Conversation(
+                    rawState = offlineConversation,
+                    send = {},
+                    interrupt = {},
+                    respond = { _, _, _ -> },
+                )
+            }
+        }
+        rule.mainClock.advanceTimeBy(300)
+        rule.onNodeWithTag("conversation-offline-empty").assertIsDisplayed()
+        rule.onNodeWithText("Nothing here yet").assertDoesNotExist()
+        rule.onNodeWithText("暂无内容").assertDoesNotExist()
+    }
+
+    @Test
+    fun cachedConversationAwaitingLiveSnapshotShowsWavyBarAndSyncNotice() {
+        rule.mainClock.autoAdvance = false
+        val cachedSyncing = ClientState(
+            environment = SavedEnvironment(id = "e1", name = "Mac", baseUrl = "https://example.invalid", accessToken = "tok"),
+            connection = ConnectionStatus.Connected,
+            shellLoaded = true,
+            shellLive = true,
+            canRead = false,
+            canWrite = false,
+            selectedThreadId = "t1",
+            projects = listOf(Project("p1", "Proj")),
+            threads = listOf(sampleThread),
+            messages = listOf(ConversationMessage("m1", "assistant", "Stale cached reply")),
+        )
+        rule.setContent {
+            TrefoilTheme {
+                Conversation(
+                    rawState = cachedSyncing,
+                    send = {},
+                    interrupt = {},
+                    respond = { _, _, _ -> },
+                )
+            }
+        }
+        rule.mainClock.advanceTimeBy(300)
+        rule.onNodeWithTag("conversation-syncing-bar").assertIsDisplayed()
+        rule.onNodeWithTag("conversation-header-syncing").assertIsDisplayed()
+        rule.onNodeWithTag("composer-syncing-notice").assertIsDisplayed()
+        rule.onNodeWithText("Read only · reconnect to continue").assertDoesNotExist()
+        rule.onNodeWithText("只读 · 重新连接以继续").assertDoesNotExist()
     }
 }
