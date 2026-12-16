@@ -525,8 +525,12 @@ internal fun Conversation(
     val effectiveAgents = remember(state.subagents, relevantSubagentThreads, state.childApprovals) {
         effectiveSubagents(state.subagents, relevantSubagentThreads, state.childApprovals)
     }
-    val entries = remember(state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents) {
-        foldConversationWithMemo(foldMemo, state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents)
+    val thread = remember(draft != null, state.threads, state.selectedThreadId) {
+        if (draft != null) null else state.threads.find { it.id == state.selectedThreadId }
+    }
+    val providerSubagent = thread != null && thread.isProviderNativeSubagentThread()
+    val entries = remember(state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents, providerSubagent) {
+        foldConversationWithMemo(foldMemo, state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents, groupUngroupedActivities = providerSubagent)
     }
     val seenEntryKeys = remember(state.environment?.id, composerKey) { entries.mapTo(mutableSetOf()) { it.key } }
     val hadInitialSnapshot = remember(state.environment?.id, composerKey) { booleanArrayOf(entries.isNotEmpty()) }
@@ -620,9 +624,6 @@ internal fun Conversation(
         snapshotFlow { list.isScrollInProgress to nearBottom }.collect { (scrolling, bottom) -> if (scrolling) followingState.value = bottom }
     }
     // Keyed on the full timeline, not the window: revealing earlier turns must not yank the list to the bottom.
-    val thread = remember(draft != null, state.threads, state.selectedThreadId) {
-        if (draft != null) null else state.threads.find { it.id == state.selectedThreadId }
-    }
     val targetProjectId = draft?.projectId ?: thread?.projectId
     val project = remember(state.projects, targetProjectId) {
         targetProjectId?.let { pid -> state.projects.find { it.id == pid } }
@@ -754,10 +755,13 @@ internal fun Conversation(
         appMcpSignIn.forConversation(state.selectedThreadId?.takeIf { draft == null && !readOnly })
     }
     val reducedMotion = rememberAnimationsOff()
-    val providerSubagent = thread != null && thread.isProviderNativeSubagentThread()
     val providerSubagentLive = remember(providerSubagent, state.activities, state.messages) {
         providerSubagent && hasActiveProviderSubagentWork(state.activities, state.messages)
     }
+    val providerSubagentWorking = providerSubagent && (
+        providerSubagentLive ||
+            threadIndicator(thread, state.connection).kind == "working"
+        )
     val isComposerCollapsed: () -> Boolean
     val autoHideConnection: ComposerAutoHideConnection?
     if (!isWatchMode) {
@@ -1045,13 +1049,13 @@ internal fun Conversation(
                     val hasVisibleBefore = remember(shownBefore) { shownBefore.any { !it.isInvisibleEmptyWorkGroup() } }
                     val hasVisibleAfter = remember(shownAfter) { shownAfter.any { !it.isInvisibleEmptyWorkGroup() } }
                     val hasVisibleEntries = hasVisibleBefore || hasVisibleAfter
-                    val trailingLiveGroupKey = remember(shownBefore, shownAfter, state.activeRunId, turnEnded, providerSubagent) {
+                    val trailingLiveGroupKey = remember(shownBefore, shownAfter, state.activeRunId, turnEnded, providerSubagent, providerSubagentWorking) {
                         if (turnEnded) null
                         else {
                             val lastVisible = shownAfter.lastOrNull { !it.isInvisibleEmptyWorkGroup() }
                                 ?: shownBefore.lastOrNull { !it.isInvisibleEmptyWorkGroup() }
                             val act = lastVisible as? ConversationEntry.Activities
-                            if (act != null && !act.isSubagentGroup && isWorkGroupLive(state.activeRunId, act.activities, providerSubagent)) {
+                            if (act != null && !act.isSubagentGroup && isWorkGroupLive(state.activeRunId, act.activities, providerSubagent, providerSubagentWorking)) {
                                 act.key
                             } else {
                                 null
@@ -3018,9 +3022,10 @@ private fun foldConversationWithMemo(
     activeRunId: String?,
     runs: List<ConversationRun>,
     subagents: List<Subagent>,
+    groupUngroupedActivities: Boolean = false,
 ): List<ConversationEntry> =
-    foldMemo?.fold(threadId, messages, activities, activeRunId, runs, subagents)
-        ?: foldConversationTimeline(conversationTimeline(messages, activities), activeRunId, runs, subagents)
+    foldMemo?.fold(threadId, messages, activities, activeRunId, runs, subagents, groupUngroupedActivities)
+        ?: foldConversationTimeline(conversationTimeline(messages, activities, groupUngroupedActivities), activeRunId, runs, subagents)
 
 private fun resolveConversationBackgroundWork(
     draft: ThreadDraft?,
@@ -3048,9 +3053,10 @@ private fun isWorkGroupLive(
     activeRunId: String?,
     activities: List<ToolActivity>,
     providerSubagent: Boolean,
+    isTrailingSubagentLiveGroup: Boolean = false,
 ): Boolean =
     (activeRunId != null && activities.firstOrNull()?.runId == activeRunId) ||
-        (providerSubagent && activities.any { it.isRunning })
+        (providerSubagent && (activities.any { it.isRunning } || isTrailingSubagentLiveGroup))
 
 private fun computeTimelineTopSpacings(entries: List<ConversationEntry>): List<Dp> {
     if (entries.isEmpty()) return emptyList()
@@ -3253,7 +3259,7 @@ private fun TimelineEntryItem(
                         if (entry.isSubagentGroup) SubagentActivityRows(entry.activities, effectiveAgents, onOpenThread, onOpenAgents)
                         else WorkGroup(
                             activities = entry.activities,
-                            live = isWorkGroupLive(activeRunId, entry.activities, providerSubagent),
+                            live = isWorkGroupLive(activeRunId, entry.activities, providerSubagent, isTrailingLiveGroup && providerSubagent),
                             canLoadActivity = canLoadActivity,
                             onLoadActivity = onLoadActivity,
                             isTrailingLiveGroup = isTrailingLiveGroup,

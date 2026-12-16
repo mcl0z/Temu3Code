@@ -519,4 +519,36 @@ class ConversationTimelineTest {
         assertEquals(listOf("read1", "read2"), work.entries.filterIsInstance<ConversationEntry.Activities>().flatMap { it.activities }.map { it.id })
         assertTrue(work.label.contains("2"))
     }
+
+    @Test fun providerSubagentGroupsConsecutiveNullRunWorkLikeMainConversation() {
+        val activities = listOf(
+            ToolActivity("c1", "python3 a", kind = "command_execution", status = "completed", ordinal = 1),
+            ToolActivity("c2", "python3 b", kind = "command_execution", status = "completed", ordinal = 2),
+            ToolActivity("r1", "Mastering API", kind = "reasoning", detail = "Plan", status = "completed", ordinal = 3),
+            ToolActivity("e1", "Boom", kind = "error", status = "failed", ordinal = 4),
+            ToolActivity("c3", "python3 c", kind = "command_execution", status = "running", ordinal = 5),
+            ToolActivity("c4", "python3 d", kind = "command_execution", status = "running", ordinal = 6),
+        )
+        val entries = conversationTimeline(
+            messages = listOf(ConversationMessage("u", "user", "Check API", ordinal = 0)),
+            activities = activities,
+            groupUngroupedActivities = true,
+        )
+        assertEquals(listOf("message:u", "activity:c1", "activity:e1", "activity:c3"), entries.map { it.key })
+        assertEquals(listOf("c1", "c2", "r1"), (entries[1] as ConversationEntry.Activities).activities.map { it.id })
+        assertEquals(listOf("c3", "c4"), (entries[3] as ConversationEntry.Activities).activities.map { it.id })
+    }
+
+    @Test fun sameProviderTurnIdGroupsActivitiesEvenWithoutRunId() {
+        val entries = conversationTimeline(
+            messages = emptyList(),
+            activities = listOf(
+                ToolActivity("t1", "Cmd 1", kind = "command_execution", providerTurnId = "pt-1", ordinal = 0),
+                ToolActivity("t2", "Cmd 2", kind = "command_execution", providerTurnId = "pt-1", ordinal = 1),
+                ToolActivity("t3", "Cmd 3", kind = "command_execution", providerTurnId = "pt-2", ordinal = 2),
+            ),
+        )
+        assertEquals(listOf("activity:t1", "activity:t3"), entries.map { it.key })
+        assertEquals(listOf("t1", "t2"), (entries[0] as ConversationEntry.Activities).activities.map { it.id })
+    }
 }

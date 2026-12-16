@@ -54,7 +54,11 @@ internal fun isCompactionCommandMessage(message: ConversationMessage): Boolean =
         message.text.trim().equals("/compact", ignoreCase = true)
 
 /** Authoritative turn-item ordinals win; timestamps are only used when that order is unavailable. */
-internal fun conversationTimeline(messages: List<ConversationMessage>, activities: List<ToolActivity>): List<ConversationEntry> {
+internal fun conversationTimeline(
+    messages: List<ConversationMessage>,
+    activities: List<ToolActivity>,
+    groupUngroupedActivities: Boolean = false,
+): List<ConversationEntry> {
     data class Item(val message: ConversationMessage? = null, val activity: ToolActivity? = null) {
         val ordinal = message?.ordinal ?: activity?.ordinal
         // Parsed at most once, and only when a sort or the legacy insertion below compares it.
@@ -105,14 +109,23 @@ internal fun conversationTimeline(messages: List<ConversationMessage>, activitie
             result += ConversationEntry.HtmlRender(item.activity)
         } else if (item.activity != null) {
             // T3 groups consecutive work of one run attempt regardless of kind (reasoning, commands, edits, tools together).
-            // Messages, HTML renders, standalone kinds (incl. `error`) and subagent turn boundaries break a group.
+            // Provider-native subagent threads omit `runId`, so activities sharing a `providerTurnId` (or any consecutive
+            // non-standalone work when [groupUngroupedActivities] is enabled) collapse into the same WorkGroup just like
+            // the parent conversation. Messages, HTML renders, standalone kinds (incl. `error`), and subagent boundaries break groups.
             val activity = item.activity
             val current = pendingActivities
             val previousActivity = current?.lastOrNull()
+            val sameExecutionGroup = if (previousActivity == null) false else when {
+                activity.runId != null || previousActivity.runId != null ->
+                    activity.runId != null && previousActivity.runId == activity.runId &&
+                        (activity.kind == "subagent" || previousActivity.runAttemptId == activity.runAttemptId)
+                activity.providerTurnId != null || previousActivity.providerTurnId != null ->
+                    activity.providerTurnId != null && previousActivity.providerTurnId == activity.providerTurnId
+                else -> groupUngroupedActivities
+            }
             if (current != null && previousActivity != null && !activity.standalone && !previousActivity.standalone &&
-                activity.runId != null && previousActivity.runId == activity.runId &&
-                (previousActivity.kind == "subagent") == (activity.kind == "subagent") &&
-                (activity.kind == "subagent" || previousActivity.runAttemptId == activity.runAttemptId)) {
+                sameExecutionGroup &&
+                (previousActivity.kind == "subagent") == (activity.kind == "subagent")) {
                 current += activity
             } else {
                 flushActivities()

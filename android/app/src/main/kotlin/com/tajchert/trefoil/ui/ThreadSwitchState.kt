@@ -20,7 +20,8 @@ import com.tajchert.trefoil.core.model.ToolActivity
 internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val maxRows: Int = 6_000) {
     private class Entry(
         val messages: List<ConversationMessage>, val activities: List<ToolActivity>, val activeRunId: String?,
-        val runs: List<ConversationRun>, val activeSubagentIds: Set<String>, val folded: List<ConversationEntry>,
+        val runs: List<ConversationRun>, val activeSubagentIds: Set<String>, val groupUngroupedActivities: Boolean,
+        val folded: List<ConversationEntry>,
     ) {
         val rows get() = messages.size + activities.size
     }
@@ -31,20 +32,32 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
     fun fold(
         threadId: String?, messages: List<ConversationMessage>, activities: List<ToolActivity>,
         activeRunId: String?, runs: List<ConversationRun>, subagents: List<Subagent> = emptyList(),
+        groupUngroupedActivities: Boolean = false,
     ): List<ConversationEntry> {
-        if (threadId == null) return foldConversationTimeline(conversationTimeline(messages, activities), activeRunId, runs, subagents)
+        if (threadId == null) return foldConversationTimeline(
+            conversationTimeline(messages, activities, groupUngroupedActivities),
+            activeRunId,
+            runs,
+            subagents,
+        )
         val activeSubagentIds = subagents.asSequence().filter { it.isActive }.map { it.id }.toSet()
         val prev = threads.remove(threadId)
         val hit = prev?.takeIf {
             it.messages === messages && it.activities === activities && it.runs === runs &&
-                it.activeRunId == activeRunId && it.activeSubagentIds == activeSubagentIds
+                it.activeRunId == activeRunId && it.activeSubagentIds == activeSubagentIds &&
+                it.groupUngroupedActivities == groupUngroupedActivities
         }
-        val fastTailFolded = if (hit == null && prev != null) {
+        val fastTailFolded = if (hit == null && prev != null && prev.groupUngroupedActivities == groupUngroupedActivities) {
             fastPatchStreamingTail(prev, messages, activities, activeRunId, runs, activeSubagentIds)
         } else null
         val entry = hit ?: Entry(
-            messages, activities, activeRunId, runs, activeSubagentIds,
-            fastTailFolded ?: foldConversationTimeline(conversationTimeline(messages, activities), activeRunId, runs, subagents),
+            messages, activities, activeRunId, runs, activeSubagentIds, groupUngroupedActivities,
+            fastTailFolded ?: foldConversationTimeline(
+                conversationTimeline(messages, activities, groupUngroupedActivities),
+                activeRunId,
+                runs,
+                subagents,
+            ),
         )
         threads[threadId] = entry
         var rows = threads.values.sumOf { it.rows }
