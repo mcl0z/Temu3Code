@@ -12,6 +12,7 @@ import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -866,6 +867,8 @@ internal fun CompletedWork(
     }
 }
 
+private enum class LiveBranchStage { Settled, HeaderLive, BranchExpanded }
+
 /**
  * A run of consecutive activities. Zero visible entries render nothing, one renders as a single entry row, two or more get a
  * summary header that toggles the entry rows. [live] means the group belongs to the active run. Failures stay subtle: no
@@ -888,36 +891,81 @@ internal fun WorkGroup(
         if (visible.size == 1) WorkEntry(visible.single(), single = true, live = live, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity, initiallyExpanded = initiallyExpanded)
         else {
             val isChinese = isChineseLocale()
+            val animationsOff = rememberAnimationsOff()
             val summary = remember(visible, isChinese) { summarizeWorkGroup(visible) }
             var expanded by rememberSaveable(activities.first().id) { mutableStateOf(initiallyExpanded) }
             val running = if (live) visible.lastOrNull { it.isRunning } else null
+            // Three-stage choreography so the static summary header and the branch preview NEVER overlap:
+            //   1) Settling: keep live header while the branch collapses first (180ms), then switch header to summary.
+            //   2) Resuming: switch header to the new live step first (130ms), then expand the branch beneath it.
+            //   3) Inter-tool gap (<220ms): hold both smoothly without flickering.
+            var heldRunning by remember(activities.first().id) { mutableStateOf(running) }
+            var branchStage by remember(activities.first().id) {
+                mutableStateOf(if (live && running != null) LiveBranchStage.BranchExpanded else LiveBranchStage.Settled)
+            }
+            val stageTimer = remember(activities.first().id) { Animatable(0f) }
+            LaunchedEffect(live, running, animationsOff) {
+                suspend fun awaitFrames(durationMs: Int) {
+                    stageTimer.snapTo(0f)
+                    stageTimer.animateTo(1f, tween(durationMs, easing = LinearEasing))
+                }
+                if (!live || animationsOff) {
+                    heldRunning = running
+                    branchStage = if (live && running != null) LiveBranchStage.BranchExpanded else LiveBranchStage.Settled
+                } else if (running != null) {
+                    val wasSettled = branchStage == LiveBranchStage.Settled
+                    heldRunning = running
+                    if (wasSettled) {
+                        branchStage = LiveBranchStage.HeaderLive
+                        awaitFrames(130)
+                    }
+                    branchStage = LiveBranchStage.BranchExpanded
+                } else {
+                    when (branchStage) {
+                        LiveBranchStage.BranchExpanded -> {
+                            awaitFrames(220)
+                            branchStage = LiveBranchStage.HeaderLive
+                            awaitFrames(180)
+                            heldRunning = null
+                            branchStage = LiveBranchStage.Settled
+                        }
+                        LiveBranchStage.HeaderLive -> {
+                            awaitFrames(180)
+                            heldRunning = null
+                            branchStage = LiveBranchStage.Settled
+                        }
+                        LiveBranchStage.Settled -> {
+                            heldRunning = null
+                        }
+                    }
+                }
+            }
+            val effectiveRunning = when {
+                !live || animationsOff -> running
+                branchStage == LiveBranchStage.Settled -> null
+                else -> running ?: heldRunning
+            }
             // A running entry outside the live run has an unknown outcome; the header must say so even while the group is collapsed.
             val stale = visible.any { !live && it.isRunning }
-            val base = running?.let(::liveWorkLabel) ?: summary.label
+            val base = effectiveRunning?.let(::liveWorkLabel) ?: summary.label
             val unknownOutcome = tr("outcome unknown", "结果未知")
             val label = if (stale) "$base · $unknownOutcome" else base
             val description = listOfNotNull(
                 if (summary.hasFailure) tr("tool call failed", "工具调用失败") else null,
                 if (stale) unknownOutcome else null,
             )
-            val isActiveGroup = live && (running != null || isTrailingLiveGroup)
-            val branchLines = remember(visible, isActiveGroup, isChinese) {
-                if (isActiveGroup) summarizeWorkGroupBranch(visible) else emptyList()
+            val isBranchExpandedStage = if (!live || animationsOff) (live && running != null) else (branchStage == LiveBranchStage.BranchExpanded)
+            val branchLines = remember(visible, isBranchExpandedStage, isChinese) {
+                if (isBranchExpandedStage) summarizeWorkGroupBranch(visible) else emptyList()
             }
-            val redundantSingleLine = running == null &&
-                branchLines.size == 1 &&
-                branchLines[0].text == base &&
-                branchLines[0].addedLines == 0 &&
-                branchLines[0].removedLines == 0 &&
-                branchLines[0].failedCount == 0
-            val showLiveBranch = isActiveGroup && !expanded && branchLines.isNotEmpty() && !redundantSingleLine
+            val showLiveBranch = isBranchExpandedStage && !expanded && branchLines.isNotEmpty()
             val branchSnapshot = remember(activities.first().id) {
                 object { var lines: List<WorkGroupBranchLine> = branchLines }
             }
             if (branchLines.isNotEmpty()) branchSnapshot.lines = branchLines
             WorkRow(summary.icon.vector, c.muted.copy(alpha = .7f), label, c.muted, expanded, { expanded = !expanded },
                 if (expanded) tr("Collapse work details", "折叠工作详情") else tr("Expand work details", "展开工作详情"),
-                spinner = running != null, description = if (description.isEmpty()) null else (listOf(base) + description).joinToString(tr(", ", "，")))
+                spinner = effectiveRunning != null, description = if (description.isEmpty()) null else (listOf(base) + description).joinToString(tr(", ", "，")))
             DisclosureAnimatedContent(visible = showLiveBranch) {
                 val shownLines = branchLines.ifEmpty { branchSnapshot.lines }
                 if (shownLines.isNotEmpty()) {

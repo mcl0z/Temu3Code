@@ -176,4 +176,29 @@ class ConversationRenderTest {
         }
         compose.runOnIdle { assertEquals(listOf(1, 2, 3), observedDepths) }
     }
+
+    @Test fun settledSummaryHeaderDoesNotDuplicateWithLiveBranch() {
+        val prevLocale = java.util.Locale.getDefault()
+        java.util.Locale.setDefault(java.util.Locale.US)
+        try {
+            val completedActivities = listOf(
+                ToolActivity("r1", "Read /repo/A.kt", kind = "dynamic_tool", status = "completed"),
+                ToolActivity("r2", "Read /repo/B.kt", kind = "dynamic_tool", status = "completed"),
+                ToolActivity("r3", "Read /repo/C.kt", kind = "dynamic_tool", status = "completed"),
+                ToolActivity("c1", "Command", kind = "command_execution", status = "completed", input = "ls"),
+            )
+            compose.setContent {
+                TrefoilTheme {
+                    // Even if the parent run is still live and this is the trailing group, once all entries
+                    // in the group are completed (showing the summary header), no duplicate branch is shown.
+                    WorkGroup(activities = completedActivities, live = true, isTrailingLiveGroup = true)
+                }
+            }
+            compose.waitForIdle()
+            compose.onNodeWithText("Read 3 files and ran 1 command").assertExists()
+            compose.onNodeWithTag("work-group-live-branch").assertDoesNotExist()
+        } finally {
+            java.util.Locale.setDefault(prevLocale)
+        }
+    }
 }
