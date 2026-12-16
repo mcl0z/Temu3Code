@@ -770,13 +770,14 @@ internal fun NestedTreeBranch(
 @Composable
 private fun DisclosureAnimatedContent(
     visible: Boolean,
+    expandFrom: Alignment.Vertical = Alignment.Top,
     content: @Composable () -> Unit,
 ) {
     val animationsOff = rememberAnimationsOff()
     AnimatedVisibility(
         visible = visible,
-        enter = if (animationsOff) EnterTransition.None else expandVertically(tween(200, easing = ComposerEmphasizedDecelerate)) + fadeIn(tween(150)),
-        exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(170, easing = ComposerEmphasizedAccelerate)) + fadeOut(tween(110)),
+        enter = if (animationsOff) EnterTransition.None else expandVertically(tween(200, easing = ComposerEmphasizedDecelerate), expandFrom = expandFrom) + fadeIn(tween(150)),
+        exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(170, easing = ComposerEmphasizedAccelerate), shrinkTowards = expandFrom) + fadeOut(tween(110)),
     ) {
         content()
     }
@@ -888,7 +889,7 @@ internal fun WorkGroup(
     canLoadActivity: Boolean = false,
     onLoadActivity: (String) -> Unit = {},
     initiallyExpanded: Boolean = false,
-    isTrailingLiveGroup: Boolean = false,
+    isTrailingLiveGroup: Boolean = live,
 ) {
     val visible = remember(activities) { activities.filter { it.visibleInGroup() } }
     if (visible.isEmpty()) return
@@ -902,42 +903,59 @@ internal fun WorkGroup(
             val summary = remember(visible, isChinese) { summarizeWorkGroup(visible) }
             var expanded by rememberSaveable(activities.first().id) { mutableStateOf(initiallyExpanded) }
             val running = if (live) visible.lastOrNull { it.isRunning } else null
+            val hasRunning = running != null
+            val wantBranch = live && isTrailingLiveGroup && hasRunning
             // Three-stage choreography so the static summary header and the branch preview NEVER overlap:
-            //   1) Settling: keep live header while the branch collapses first (180ms), then switch header to summary.
-            //   2) Resuming: switch header to the new live step first (130ms), then expand the branch beneath it.
-            //   3) Inter-tool gap (<220ms): hold both smoothly without flickering.
+            //   1) Resuming (Settled -> HeaderLive -> BranchExpanded): switch header away from the static count
+            //      summary to the live step first (140ms), then smoothly expand the branch upward beneath it.
+            //   2) Settling (BranchExpanded -> HeaderLive -> Settled): briefly debounce consecutive inter-tool gaps
+            //      (220ms while still trailing), collapse the branch completely first (190ms > 170ms shrink), and
+            //      only then switch the header back to the static count summary.
+            // Keyed on booleans (not the changing `ToolActivity` instance) so streaming tool deltas never cancel
+            // or short-circuit an in-flight transition.
             var heldRunning by remember(activities.first().id) { mutableStateOf(running) }
+            if (running != null) {
+                heldRunning = running
+            }
             var branchStage by remember(activities.first().id) {
-                mutableStateOf(if (live && running != null) LiveBranchStage.BranchExpanded else LiveBranchStage.Settled)
+                mutableStateOf(if (wantBranch) LiveBranchStage.BranchExpanded else LiveBranchStage.Settled)
             }
             val stageTimer = remember(activities.first().id) { Animatable(0f) }
-            LaunchedEffect(live, running, animationsOff) {
+            LaunchedEffect(live, isTrailingLiveGroup, hasRunning, animationsOff) {
                 suspend fun awaitFrames(durationMs: Int) {
                     stageTimer.snapTo(0f)
                     stageTimer.animateTo(1f, tween(durationMs, easing = LinearEasing))
                 }
-                if (!live || animationsOff) {
+                if (animationsOff) {
                     heldRunning = running
-                    branchStage = if (live && running != null) LiveBranchStage.BranchExpanded else LiveBranchStage.Settled
-                } else if (running != null) {
-                    val wasSettled = branchStage == LiveBranchStage.Settled
-                    heldRunning = running
-                    if (wasSettled) {
-                        branchStage = LiveBranchStage.HeaderLive
-                        awaitFrames(130)
+                    branchStage = if (wantBranch) LiveBranchStage.BranchExpanded else LiveBranchStage.Settled
+                } else if (wantBranch) {
+                    when (branchStage) {
+                        LiveBranchStage.Settled -> {
+                            branchStage = LiveBranchStage.HeaderLive
+                            awaitFrames(140)
+                            branchStage = LiveBranchStage.BranchExpanded
+                        }
+                        LiveBranchStage.HeaderLive -> {
+                            awaitFrames(140)
+                            branchStage = LiveBranchStage.BranchExpanded
+                        }
+                        LiveBranchStage.BranchExpanded -> Unit
                     }
-                    branchStage = LiveBranchStage.BranchExpanded
                 } else {
                     when (branchStage) {
                         LiveBranchStage.BranchExpanded -> {
-                            awaitFrames(220)
+                            // Only hold across brief inter-tool gaps while this group is still the trailing live group.
+                            if (live && isTrailingLiveGroup) {
+                                awaitFrames(220)
+                            }
                             branchStage = LiveBranchStage.HeaderLive
-                            awaitFrames(180)
+                            awaitFrames(190)
                             heldRunning = null
                             branchStage = LiveBranchStage.Settled
                         }
                         LiveBranchStage.HeaderLive -> {
-                            awaitFrames(180)
+                            awaitFrames(190)
                             heldRunning = null
                             branchStage = LiveBranchStage.Settled
                         }
@@ -948,8 +966,9 @@ internal fun WorkGroup(
                 }
             }
             val effectiveRunning = when {
-                !live || animationsOff -> running
-                branchStage == LiveBranchStage.Settled -> null
+                animationsOff -> running
+                !live && branchStage == LiveBranchStage.Settled -> null
+                branchStage == LiveBranchStage.Settled -> running
                 else -> running ?: heldRunning
             }
             // A running entry outside the live run has an unknown outcome; the header must say so even while the group is collapsed.
@@ -961,11 +980,12 @@ internal fun WorkGroup(
                 if (summary.hasFailure) tr("tool call failed", "工具调用失败") else null,
                 if (stale) unknownOutcome else null,
             )
-            val isBranchExpandedStage = if (!live || animationsOff) (live && running != null) else (branchStage == LiveBranchStage.BranchExpanded)
+            val isBranchExpandedStage = if (animationsOff) wantBranch else (branchStage == LiveBranchStage.BranchExpanded)
             val branchLines = remember(visible, isBranchExpandedStage, isChinese) {
                 if (isBranchExpandedStage) summarizeWorkGroupBranch(visible) else emptyList()
             }
-            val showLiveBranch = isBranchExpandedStage && !expanded && branchLines.isNotEmpty()
+            // Hard invariant: never display the live branch while the header shows the static count summary.
+            val showLiveBranch = isBranchExpandedStage && effectiveRunning != null && !expanded && branchLines.isNotEmpty()
             val branchSnapshot = remember(activities.first().id) {
                 object { var lines: List<WorkGroupBranchLine> = branchLines }
             }
@@ -973,7 +993,7 @@ internal fun WorkGroup(
             WorkRow(summary.icon.vector, c.muted.copy(alpha = .7f), label, c.muted, expanded, { expanded = !expanded },
                 if (expanded) tr("Collapse work details", "折叠工作详情") else tr("Expand work details", "展开工作详情"),
                 spinner = effectiveRunning != null, description = if (description.isEmpty()) null else (listOf(base) + description).joinToString(tr(", ", "，")))
-            DisclosureAnimatedContent(visible = showLiveBranch) {
+            DisclosureAnimatedContent(visible = showLiveBranch, expandFrom = Alignment.Bottom) {
                 val shownLines = branchLines.ifEmpty { branchSnapshot.lines }
                 if (shownLines.isNotEmpty()) {
                     WorkGroupLiveBranch(

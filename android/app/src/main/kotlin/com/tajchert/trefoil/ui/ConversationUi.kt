@@ -678,7 +678,25 @@ internal fun Conversation(
             withFrameNanos { }
             if (!followingState.value || list.isScrollInProgress) continue
             val count = list.layoutInfo.totalItemsCount
-            if (count > 0 && list.canScrollForward) list.scrollToItem(count - 1)
+            if (count > 0 && list.canScrollForward) list.scrollToItem(count - 1, Int.MAX_VALUE / 2)
+        }
+    }
+    // Keep the viewport anchored to the bottom frame-by-frame while following: when an expanding branch
+    // summary or growing streaming row adds Δh pixels, push the timeline upward by Δh via dispatchRawDelta
+    // instead of letting trailing text slip beneath the composer and snap back with a jarring jump.
+    LaunchedEffect(list) {
+        snapshotFlow {
+            if (!followingState.value || list.isScrollInProgress) return@snapshotFlow null
+            val info = list.layoutInfo
+            val total = info.totalItemsCount
+            if (total == 0) return@snapshotFlow null
+            val last = info.visibleItemsInfo.lastOrNull() ?: return@snapshotFlow null
+            if (last.index != total - 1) return@snapshotFlow null
+            val overflow = (last.offset + last.size + info.afterContentPadding) - info.viewportEndOffset
+            if (overflow > 0) Triple(last.index, overflow, last.offset + last.size) else null
+        }.collect { sample ->
+            if (sample == null || !followingState.value || list.isScrollInProgress) return@collect
+            list.dispatchRawDelta(sample.second.toFloat())
         }
     }
     // The keyboard opening (or the composer growing) shrinks the viewport, and LazyColumn keeps its top
@@ -690,7 +708,7 @@ internal fun Conversation(
         snapshotFlow { list.layoutInfo.viewportSize.height to !list.canScrollForward }.collect { (height, atEnd) ->
             if (height != lastHeight && lastHeight > 0 && wasAtEnd) {
                 val count = list.layoutInfo.totalItemsCount
-                if (!atEnd && count > 0) list.scrollToItem(count - 1)
+                if (!atEnd && count > 0) list.scrollToItem(count - 1, Int.MAX_VALUE / 2)
             } else wasAtEnd = atEnd
             lastHeight = height
         }

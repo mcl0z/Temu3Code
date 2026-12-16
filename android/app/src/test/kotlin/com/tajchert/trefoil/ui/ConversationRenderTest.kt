@@ -201,4 +201,49 @@ class ConversationRenderTest {
             java.util.Locale.setDefault(prevLocale)
         }
     }
+
+    @Test fun liveBranchAutoExpandsAfterHeaderLeavesSummaryAndCollapsesWhenNoLongerTrailing() {
+        val prevLocale = java.util.Locale.getDefault()
+        java.util.Locale.setDefault(java.util.Locale.US)
+        try {
+            val baseCompleted = listOf(
+                ToolActivity("r1", "Read /repo/A.kt", kind = "dynamic_tool", status = "completed"),
+                ToolActivity("r2", "Read /repo/B.kt", kind = "dynamic_tool", status = "completed"),
+            )
+            val activitiesState = mutableStateOf(baseCompleted)
+            val trailingState = mutableStateOf(true)
+            compose.setContent {
+                TrefoilTheme {
+                    WorkGroup(
+                        activities = activitiesState.value,
+                        live = true,
+                        isTrailingLiveGroup = trailingState.value,
+                    )
+                }
+            }
+            compose.waitForIdle()
+            compose.onNodeWithText("Read 2 files").assertExists()
+            compose.onNodeWithTag("work-group-live-branch").assertDoesNotExist()
+
+            // A new running command arrives: header switches away from the count summary and branch auto-expands.
+            compose.runOnIdle {
+                activitiesState.value = baseCompleted + ToolActivity(
+                    "c1",
+                    "Command",
+                    kind = "command_execution",
+                    status = "running",
+                    input = "ls -la",
+                )
+            }
+            compose.waitForIdle()
+            compose.onNodeWithTag("work-group-live-branch").assertExists()
+
+            // Once this group is no longer the trailing live group, the branch automatically collapses.
+            compose.runOnIdle { trailingState.value = false }
+            compose.waitForIdle()
+            compose.onNodeWithTag("work-group-live-branch").assertDoesNotExist()
+        } finally {
+            java.util.Locale.setDefault(prevLocale)
+        }
+    }
 }
