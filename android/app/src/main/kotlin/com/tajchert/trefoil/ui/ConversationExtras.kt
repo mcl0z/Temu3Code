@@ -262,7 +262,13 @@ internal fun ConversationHeaderWorkLabel(workStartedAt: Long?, startingLabel: St
         }
         else -> tr("Working", "处理中")
     }
-    Text(label, style = TrefoilType.meta, color = c.blue, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    RollingNumericText(
+        text = label,
+        style = TrefoilType.meta,
+        color = c.blue,
+        overflow = TextOverflow.Ellipsis,
+        allowTrailingEllipsis = true,
+    )
 }
 
 /**
@@ -278,5 +284,11 @@ internal fun ReadOnlySubagentStatusText(thread: ThreadSummary, fixedNow: Long? =
         if (needsTick) rememberThreadWorkClock(true) else 0L
     }
     val info = listOfNotNull(thread.model?.takeIf { it.isNotBlank() }, threadStatusLabel(thread, now)).joinToString(" · ")
-    Text(info, style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    RollingNumericText(
+        text = info,
+        style = TrefoilType.meta,
+        color = c.muted,
+        overflow = TextOverflow.Ellipsis,
+        allowTrailingEllipsis = true,
+    )
 }

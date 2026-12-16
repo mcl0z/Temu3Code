@@ -191,6 +191,7 @@ private fun WorkingTurnHeaderLabel(startedAt: Long?, startingLabel: String?) {
         baseColor = c.muted,
         highlightColor = c.text.copy(alpha = 0.85f),
         transitionKey = workingHeaderTransitionKey(enLabel),
+        rollingNumbers = true,
     )
 }
 
@@ -221,6 +222,7 @@ internal fun ThinkingRow(
             baseColor = baseColor,
             highlightColor = highlightColor,
             iconTint = tint,
+            rollingNumbers = true,
             leading = { snap ->
                 val driver = snap.providerDriver
                 if (driver != null) {

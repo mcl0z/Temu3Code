@@ -32,6 +32,7 @@ import com.tajchert.trefoil.core.model.SavedEnvironment
 import com.tajchert.trefoil.core.model.ScreenAccess
 import com.tajchert.trefoil.core.model.ScreenTarget
 import com.tajchert.trefoil.core.model.ThreadSummary
+import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.TrefoilType
@@ -171,11 +172,10 @@ internal fun WatchClockText(
     modifier: Modifier = Modifier,
 ) {
     val clock = rememberWatchClockText()
-    Text(
+    RollingNumericText(
         text = clock,
         style = style,
         color = color,
-        maxLines = 1,
         modifier = modifier,
     )
 }
@@ -288,12 +288,12 @@ internal fun WatchPageScaffold(
                             }
                             val sub = subtitle?.takeIf { it.isNotBlank() }
                             if (!sub.isNullOrBlank()) {
-                                Text(
+                                RollingNumericText(
                                     text = sub,
                                     style = TrefoilType.meta.copy(fontSize = 10.sp),
                                     color = c.muted,
-                                    maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                    allowTrailingEllipsis = true,
                                 )
                             } else if (!env.isRound && (onBack == null || trailing != null)) {
                                 WatchClockText(
@@ -400,7 +400,7 @@ internal fun WatchMetricChip(
         ) {
             Box(Modifier.size(6.dp).background(dotColor, CircleShape))
             Spacer(Modifier.width(4.dp))
-            Text(
+            RollingNumericText(
                 text = if (count != null) "$label $count" else label,
                 style = TrefoilType.meta.copy(
                     fontSize = 11.sp,
@@ -408,8 +408,8 @@ internal fun WatchMetricChip(
                     fontFeatureSettings = "tnum",
                 ),
                 color = if (selected) dotColor else c.text,
-                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                allowTrailingEllipsis = true,
             )
         }
     }

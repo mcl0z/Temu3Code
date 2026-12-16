@@ -106,4 +106,23 @@ class RollingNumberTextTest {
         rule.onNodeWithText("1:00").assertIsDisplayed()
         rule.onNodeWithContentDescription("Working for 1:00").assertIsDisplayed()
     }
+
+    @Test
+    fun shimmerWipeTextWithRollingNumbersUpdatesTimerSmoothly() {
+        var timerLabel by mutableStateOf("处理中 59s")
+        rule.setContent {
+            TrefoilTheme {
+                ShimmerWipeText(
+                    text = timerLabel,
+                    transitionKey = "working-for-timer",
+                    rollingNumbers = true,
+                )
+            }
+        }
+        rule.onNodeWithText("处理中 59s").assertIsDisplayed()
+
+        rule.runOnIdle { timerLabel = "处理中 1m 0s" }
+        rule.mainClock.advanceTimeBy(400)
+        rule.onNodeWithText("处理中 1m 0s").assertIsDisplayed()
+    }
 }

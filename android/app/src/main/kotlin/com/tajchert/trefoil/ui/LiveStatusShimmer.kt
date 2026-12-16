@@ -171,6 +171,7 @@ internal fun ShimmerWipeText(
     overflow: TextOverflow = TextOverflow.Ellipsis,
     enabled: Boolean = true,
     transitionKey: Any? = text,
+    rollingNumbers: Boolean = false,
 ) {
     LiveStatusShimmerRow(
         snapshot = LiveStatusSnapshot(label = text),
@@ -182,6 +183,7 @@ internal fun ShimmerWipeText(
         overflow = overflow,
         enabled = enabled,
         transitionKey = transitionKey,
+        rollingNumbers = rollingNumbers,
     )
 }
 
@@ -205,6 +207,7 @@ internal fun LiveStatusShimmerRow(
     overflow: TextOverflow = TextOverflow.Ellipsis,
     enabled: Boolean = true,
     transitionKey: Any? = snapshot,
+    rollingNumbers: Boolean = false,
     leading: (@Composable (LiveStatusSnapshot) -> Unit)? = null,
 ) {
     val animationsOff = rememberAnimationsOff()
@@ -221,6 +224,7 @@ internal fun LiveStatusShimmerRow(
             iconSpacing = iconSpacing,
             maxLines = maxLines,
             overflow = overflow,
+            rollingNumbers = false,
             leading = leading,
         )
         return
@@ -320,6 +324,7 @@ internal fun LiveStatusShimmerRow(
                         iconSpacing = iconSpacing,
                         maxLines = maxLines,
                         overflow = overflow,
+                        rollingNumbers = false,
                         leading = leading,
                     )
                 }
@@ -352,6 +357,7 @@ internal fun LiveStatusShimmerRow(
                     iconSpacing = iconSpacing,
                     maxLines = maxLines,
                     overflow = overflow,
+                    rollingNumbers = rollingNumbers,
                     leading = leading,
                 )
             }
@@ -417,6 +423,7 @@ private fun LiveStatusRowContent(
     iconSpacing: Dp,
     maxLines: Int,
     overflow: TextOverflow,
+    rollingNumbers: Boolean = false,
     leading: (@Composable (LiveStatusSnapshot) -> Unit)?,
 ) {
     Row(
@@ -429,13 +436,23 @@ private fun LiveStatusRowContent(
         } else if (snapshot.icon != null) {
             Icon(snapshot.icon, null, Modifier.size(iconSize), tint = iconTint)
         }
-        Text(
-            text = snapshot.label,
-            style = style,
-            color = baseColor,
-            maxLines = maxLines,
-            overflow = overflow,
-        )
+        if (rollingNumbers && maxLines == 1) {
+            RollingNumericText(
+                text = snapshot.label,
+                style = style,
+                color = baseColor,
+                overflow = overflow,
+                allowTrailingEllipsis = true,
+            )
+        } else {
+            Text(
+                text = snapshot.label,
+                style = style,
+                color = baseColor,
+                maxLines = maxLines,
+                overflow = overflow,
+            )
+        }
     }
 }
 
