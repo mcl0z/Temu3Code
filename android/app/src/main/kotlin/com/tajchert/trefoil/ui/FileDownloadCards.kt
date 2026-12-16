@@ -725,11 +725,10 @@ private fun ArtifactTile(reference: RemoteFileReference, state: FileDownloadStat
     val bg by animateColorAsState(targetBg, colorSpec, label = "artifact-tile-bg")
     val fg by animateColorAsState(targetFg, colorSpec, label = "artifact-tile-fg")
     Box(Modifier.size(44.dp).background(bg, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
-        Text(
-            label,
+        RollingNumericText(
+            text = label,
             style = TrefoilType.mono.copy(fontSize = if (label.length > 3) 10.5.sp else 12.sp, fontWeight = FontWeight.Bold),
             color = fg,
-            maxLines = 1,
         )
     }
 }
@@ -820,13 +819,13 @@ internal fun DownloadFileCard(reference: RemoteFileReference, modifier: Modifier
                 downloading -> {
                     TransferBar(state, Modifier.padding(top = 12.dp))
                     Row(Modifier.fillMaxWidth().padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            transferProgressLabel(state.bytesDownloaded, state.totalBytes, rate),
-                            Modifier.weight(1f),
+                        RollingNumericText(
+                            text = transferProgressLabel(state.bytesDownloaded, state.totalBytes, rate),
+                            modifier = Modifier.weight(1f),
                             style = TrefoilType.meta.copy(fontSize = 11.5.sp),
                             color = c.muted,
-                            maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            allowTrailingEllipsis = true,
                         )
                         TfIconButton(
                             Icons.Default.Close,

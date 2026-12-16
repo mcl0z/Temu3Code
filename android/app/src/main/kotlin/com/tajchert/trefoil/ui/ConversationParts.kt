@@ -835,7 +835,14 @@ internal fun CompletedWork(
         Row(Modifier.fillMaxWidth().heightIn(min = 32.dp).focusRing().handPointer().clickable(role = Role.Button, onClickLabel = toggleLabel) { expanded = !expanded }
             .semantics { stateDescription = stateDesc }.padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(work.label, Modifier.weight(1f, fill = false), style = WorkRowText, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            RollingNumericText(
+                text = work.label,
+                modifier = Modifier.weight(1f, fill = false),
+                style = WorkRowText,
+                color = c.muted,
+                overflow = TextOverflow.Ellipsis,
+                allowTrailingEllipsis = true,
+            )
             RotatingChevron(expanded = expanded, contentDescription = toggleLabel, size = 14.dp, tint = c.muted)
         }
         HorizontalDivider(color = c.line)
@@ -989,155 +996,6 @@ internal fun WorkGroup(
         }
         if (images.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 24.dp, top = 4.dp, bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             images.forEach { reference -> key(reference.identity) { Box(Modifier.width(160.dp)) { InlineOrCard(reference) } } }
-        }
-    }
-}
-
-/**
- * Apple `numericText`-style rolling digit counter:
- * - Uses tabular figures (`tnum`) to eliminate horizontal jitter while digits roll.
- * - Keys each digit by place value from right to left so unchanged higher digits stay completely still
- *   (e.g. `18 -> 19` rolls only `8 -> 9`, while `9 -> 10` smoothly rolls in the newly added tens digit `1`
- *   in sync with `9 -> 0`).
- * - Rolls upward on increment and downward on decrement with a supple Apple-style spring, perspective scale,
- *   and clipped bounds. Respects [rememberAnimationsOff].
- */
-@Composable
-internal fun RollingNumberText(
-    value: Int,
-    style: androidx.compose.ui.text.TextStyle,
-    color: Color,
-    modifier: Modifier = Modifier,
-    prefix: String = "",
-) {
-    val animationsOff = rememberAnimationsOff()
-    val tabularStyle = remember(style) { style.copy(fontFeatureSettings = "tnum") }
-    val textValue = value.toString()
-    if (animationsOff) {
-        Text(
-            text = "$prefix$textValue",
-            modifier = modifier,
-            style = tabularStyle,
-            color = color,
-            maxLines = 1,
-            softWrap = false,
-        )
-        return
-    }
-    val prevValueHolder = remember { intArrayOf(value) }
-    val directionHolder = remember { booleanArrayOf(true) }
-    val maxSeenDigitsHolder = remember { intArrayOf(textValue.length) }
-    if (value != prevValueHolder[0]) {
-        directionHolder[0] = value > prevValueHolder[0]
-    }
-    val increasing = directionHolder[0]
-    val prevMaxDigits = maxSeenDigitsHolder[0]
-    SideEffect {
-        prevValueHolder[0] = value
-        if (textValue.length > maxSeenDigitsHolder[0]) maxSeenDigitsHolder[0] = textValue.length
-    }
-    val latestIncreasing = rememberUpdatedState(increasing)
-    val fullAccessible = "$prefix$textValue"
-    Row(
-        modifier = modifier
-            .animateContentSize(
-                animationSpec = spring(dampingRatio = 0.84f, stiffness = 300f),
-            )
-            .clipToBounds()
-            .semantics(mergeDescendants = true) { contentDescription = fullAccessible },
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (prefix.isNotEmpty()) {
-            Text(
-                text = prefix,
-                style = tabularStyle,
-                color = color,
-                maxLines = 1,
-                softWrap = false,
-            )
-        }
-        val len = textValue.length
-        for (index in 0 until len) {
-            val digitChar = textValue[index]
-            val placeFromRight = len - 1 - index
-            val isNewlyAddedPlace = placeFromRight >= prevMaxDigits
-            key(placeFromRight) {
-                RollingDigitSlot(
-                    digitChar = digitChar,
-                    placeFromRight = placeFromRight,
-                    animateInitialMount = isNewlyAddedPlace,
-                    increasingState = latestIncreasing,
-                    style = tabularStyle,
-                    color = color,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun RollingDigitSlot(
-    digitChar: Char,
-    placeFromRight: Int,
-    animateInitialMount: Boolean,
-    increasingState: State<Boolean>,
-    style: androidx.compose.ui.text.TextStyle,
-    color: Color,
-) {
-    // When a carry adds a new higher place (e.g. `9 -> 10`), roll the new digit in smoothly instead of popping.
-    val mountProgress = remember { Animatable(if (animateInitialMount) 0f else 1f) }
-    val mountRollUp = remember { increasingState.value }
-    LaunchedEffect(Unit) {
-        if (mountProgress.value < 1f) {
-            mountProgress.animateTo(1f, spring(dampingRatio = 0.82f, stiffness = 240f))
-        }
-    }
-    Box(
-        modifier = Modifier.graphicsLayer {
-            val p = mountProgress.value
-            if (p < 1f) {
-                val sign = if (mountRollUp) 1f else -1f
-                translationY = (1f - p) * size.height * 1.05f * sign
-                alpha = p.coerceIn(0f, 1f)
-                val s = 0.76f + 0.24f * p
-                scaleX = s
-                scaleY = s
-            }
-        },
-    ) {
-        AnimatedContent(
-            targetState = digitChar,
-            transitionSpec = {
-                val moveSpec = spring<IntOffset>(dampingRatio = 0.82f, stiffness = 240f)
-                val scaleSpec = spring<Float>(dampingRatio = 0.84f, stiffness = 280f)
-                val enterFade = tween<Float>(durationMillis = 220)
-                val exitFade = tween<Float>(durationMillis = 150)
-                val transform = if (increasingState.value) {
-                    (slideInVertically(moveSpec) { (it * 1.05f).roundToInt() } +
-                        fadeIn(enterFade) +
-                        scaleIn(scaleSpec, initialScale = 0.76f)) togetherWith
-                        (slideOutVertically(moveSpec) { -(it * 1.05f).roundToInt() } +
-                            fadeOut(exitFade) +
-                            scaleOut(scaleSpec, targetScale = 0.76f))
-                } else {
-                    (slideInVertically(moveSpec) { -(it * 1.05f).roundToInt() } +
-                        fadeIn(enterFade) +
-                        scaleIn(scaleSpec, initialScale = 0.76f)) togetherWith
-                        (slideOutVertically(moveSpec) { (it * 1.05f).roundToInt() } +
-                            fadeOut(exitFade) +
-                            scaleOut(scaleSpec, targetScale = 0.76f))
-                }
-                transform using SizeTransform(clip = true)
-            },
-            label = "rolling-digit-$placeFromRight",
-        ) { ch ->
-            Text(
-                text = ch.toString(),
-                style = style,
-                color = color,
-                maxLines = 1,
-                softWrap = false,
-            )
         }
     }
 }
@@ -1370,8 +1228,8 @@ private fun WorkEntry(activity: ToolActivity, single: Boolean, live: Boolean, ca
             } else if (mcpTarget != null) Text(tr("Sign in", "登录"), style = WorkRowText.copy(fontWeight = FontWeight.SemiBold), color = c.accent, maxLines = 1)
             if (stale) Text("· ${tr("outcome unknown", "结果未知")}", style = WorkRowText, color = c.muted.copy(alpha = .7f), maxLines = 1)
             stats?.let { (added, removed) ->
-                Text("+$added", style = TrefoilType.mono, color = c.green)
-                Text("−$removed", style = TrefoilType.mono, color = c.red)
+                RollingNumberText(value = added, style = TrefoilType.mono, color = c.green, prefix = "+")
+                RollingNumberText(value = removed, style = TrefoilType.mono, color = c.red, prefix = "−")
             }
         }
         DisclosureAnimatedContent(visible = expanded && hasDetail) {

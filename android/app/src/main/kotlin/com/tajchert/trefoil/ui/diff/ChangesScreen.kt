@@ -60,6 +60,8 @@ import com.tajchert.trefoil.core.model.DiffChange
 import com.tajchert.trefoil.core.model.DiffDocument
 import com.tajchert.trefoil.core.model.DiffFile
 import com.tajchert.trefoil.core.model.ThreadCheckpoint
+import com.tajchert.trefoil.ui.RollingNumberText
+import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfChip
 import com.tajchert.trefoil.ui.TfIcons
@@ -186,13 +188,13 @@ private fun ChangesHeader(selected: ThreadCheckpoint?, onClose: (() -> Unit)?, r
         else Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
             val changesTitle = tr("Changes", "变更")
-            Text(if (onClose != null) changesTitle else selected?.let { tr("Turn ${it.turnCount}", "轮次 ${it.turnCount}") } ?: changesTitle, style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            RollingNumericText(if (onClose != null) changesTitle else selected?.let { tr("Turn ${it.turnCount}", "轮次 ${it.turnCount}") } ?: changesTitle, style = TrefoilType.rowTitle, color = c.text, overflow = TextOverflow.Ellipsis, allowTrailingEllipsis = true)
             if (selected != null) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     val fileCountText = filesLabelTr(selected.fileCount)
-                    Text(if (onClose != null) tr("Turn ${selected.turnCount} · $fileCountText", "轮次 ${selected.turnCount} · $fileCountText") else fileCountText, style = TrefoilType.meta, color = c.muted, maxLines = 1)
-                    Text("+${selected.additions}", style = TrefoilType.mono, color = c.green)
-                    Text("−${selected.deletions}", style = TrefoilType.mono, color = c.red)
+                    RollingNumericText(if (onClose != null) tr("Turn ${selected.turnCount} · $fileCountText", "轮次 ${selected.turnCount} · $fileCountText") else fileCountText, style = TrefoilType.meta, color = c.muted)
+                    RollingNumberText(value = selected.additions, prefix = "+", style = TrefoilType.mono, color = c.green)
+                    RollingNumberText(value = selected.deletions, prefix = "−", style = TrefoilType.mono, color = c.red)
                 }
             }
         }
@@ -228,8 +230,8 @@ private fun TurnCard(turn: ThreadCheckpoint, selected: Boolean, onClick: () -> U
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        Text(tr("Turn ${turn.turnCount}", "轮次 ${turn.turnCount}"), style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold), color = c.text, maxLines = 1)
-        Text(filesLabelTr(turn.fileCount), style = TrefoilType.meta, color = c.muted, maxLines = 1)
+        RollingNumericText(tr("Turn ${turn.turnCount}", "轮次 ${turn.turnCount}"), style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold), color = c.text)
+        RollingNumericText(filesLabelTr(turn.fileCount), style = TrefoilType.meta, color = c.muted)
         TurnStats(turn)
     }
 }
@@ -247,8 +249,8 @@ private fun TurnRow(turn: ThreadCheckpoint, selected: Boolean, onClick: () -> Un
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Column(Modifier.weight(1f)) {
-            Text(tr("Turn ${turn.turnCount}", "轮次 ${turn.turnCount}"), style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold), color = c.text, maxLines = 1)
-            Text(filesLabelTr(turn.fileCount), style = TrefoilType.meta, color = c.muted, maxLines = 1)
+            RollingNumericText(tr("Turn ${turn.turnCount}", "轮次 ${turn.turnCount}"), style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold), color = c.text)
+            RollingNumericText(filesLabelTr(turn.fileCount), style = TrefoilType.meta, color = c.muted)
         }
         TurnStats(turn)
     }
@@ -261,8 +263,8 @@ private fun TurnStats(turn: ThreadCheckpoint) {
         Text(checkpointStatusLabelTr(turn.status), style = TrefoilType.meta, color = c.amber, maxLines = 1)
     } else {
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("+${turn.additions}", style = TrefoilType.mono, color = c.green, maxLines = 1)
-            Text("−${turn.deletions}", style = TrefoilType.mono, color = c.red, maxLines = 1)
+            RollingNumberText(value = turn.additions, prefix = "+", style = TrefoilType.mono, color = c.green)
+            RollingNumberText(value = turn.deletions, prefix = "−", style = TrefoilType.mono, color = c.red)
         }
     }
 }
@@ -304,7 +306,7 @@ private fun FilesStrip(files: List<DiffFile>, totalFiles: Int, hideTests: Boolea
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Icon(if (open) TfIcons.ChevronDown else TfIcons.ChevronRight, null, Modifier.size(16.dp), tint = c.muted)
-                Text(fileCountLabelTr(files.size, totalFiles, hideTests), style = TrefoilType.meta, color = c.text, maxLines = 1)
+                RollingNumericText(fileCountLabelTr(files.size, totalFiles, hideTests), style = TrefoilType.meta, color = c.text)
             }
             TfChip(tr("Hide tests", "隐藏测试文件"), onClick = { onHideTests(!hideTests) }, selected = hideTests, dense = true)
         }
@@ -347,8 +349,7 @@ private fun StartPane(
 
 @Composable
 private fun SectionLabel(text: String, modifier: Modifier = Modifier) {
-    Text(text.uppercase(), style = TrefoilType.section, color = Tf.colors.muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
-        modifier = modifier.padding(horizontal = 12.dp, vertical = 10.dp))
+    RollingNumericText(text.uppercase(), modifier = modifier.padding(horizontal = 12.dp, vertical = 10.dp), style = TrefoilType.section, color = Tf.colors.muted, overflow = TextOverflow.Ellipsis, allowTrailingEllipsis = true)
 }
 
 @Composable
@@ -372,8 +373,8 @@ private fun FileRow(file: DiffFile, onClick: () -> Unit) {
             if (directory.isNotEmpty()) Text(directory, style = TrefoilType.mono.copy(fontSize = 11.sp), color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (file.change != DiffChange.Binary) {
-            Text("+${file.additions}", style = TrefoilType.mono, color = c.green, maxLines = 1)
-            Text("−${file.deletions}", style = TrefoilType.mono, color = c.red, maxLines = 1)
+            RollingNumberText(value = file.additions, prefix = "+", style = TrefoilType.mono, color = c.green)
+            RollingNumberText(value = file.deletions, prefix = "−", style = TrefoilType.mono, color = c.red)
         }
     }
 }

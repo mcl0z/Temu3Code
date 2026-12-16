@@ -342,7 +342,7 @@ private fun WatchContextWindowCard(
                     color = c.text,
                 )
                 Surface(shape = RoundedCornerShape(8.dp), color = badgeBg) {
-                    Text(
+                    RollingNumericText(
                         text = summaryLabel,
                         style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
                         color = accentColor,
@@ -399,14 +399,13 @@ private fun WatchContextWindowCard(
                 maxLines = 2,
             )
             if (threshold != null && threshold > 0L) {
-                Text(
+                RollingNumericText(
                     text = tr(
                         "Auto-compact ~${formatContextWindowTokens(threshold)}",
                         "自动压缩阈值约 ${formatContextWindowTokens(threshold)}",
                     ),
                     style = TrefoilType.meta.copy(fontSize = 10.sp),
                     color = c.muted,
-                    maxLines = 1,
                 )
             }
             if (canCompact) {
@@ -946,7 +945,7 @@ private fun WatchProgressMetricRow(
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(label, style = TrefoilType.meta.copy(fontSize = 11.sp), color = c.muted)
-            Text(valueText, style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold), color = color)
+            RollingNumericText(text = valueText, style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold), color = color)
         }
         LinearProgressIndicator(
             progress = { progress.coerceIn(0f, 1f) },
@@ -1050,8 +1049,9 @@ internal fun WatchFontSettingsScreen(
                                 Text("−", style = TrefoilType.rowTitle.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold), color = c.text)
                             }
                         }
-                        Text(
-                            text = "$scalePct%",
+                        RollingNumberText(
+                            value = scalePct,
+                            suffix = "%",
                             style = TrefoilType.mono.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
                             color = c.accent,
                         )
@@ -1125,8 +1125,9 @@ internal fun WatchFontSettingsScreen(
                                 Text("−", style = TrefoilType.rowTitle.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold), color = c.text)
                             }
                         }
-                        Text(
-                            text = "${appearance.codeFontSizeSp}sp",
+                        RollingNumberText(
+                            value = appearance.codeFontSizeSp,
+                            suffix = "sp",
                             style = TrefoilType.mono.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
                             color = c.accent,
                         )

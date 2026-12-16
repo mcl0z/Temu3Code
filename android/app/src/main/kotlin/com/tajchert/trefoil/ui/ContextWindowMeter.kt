@@ -263,14 +263,13 @@ internal fun ComposerContextRingButton(
                             }
                         },
                 )
-                Text(
+                RollingNumericText(
                     text = summary,
                     style = TrefoilType.meta.copy(
                         fontSize = if (buttonSize >= 48.dp) 11.5.sp else 10.5.sp,
                         fontWeight = FontWeight.SemiBold,
                     ),
                     color = textColor,
-                    maxLines = 1,
                 )
             }
         }
@@ -326,7 +325,7 @@ internal fun ContextWindowDetailDialog(
                         shape = RoundedCornerShape(10.dp),
                         color = badgeBg,
                     ) {
-                        Text(
+                        RollingNumericText(
                             text = tr("$pctRounded% used", "已用 $pctRounded%"),
                             style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
                             color = accentColor,
@@ -344,7 +343,7 @@ internal fun ContextWindowDetailDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
+                    RollingNumericText(
                         text = if (maxShort != null) "$usedShort / $maxShort" else tr("$usedShort tokens", "$usedShort tokens"),
                         style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = c.text,
@@ -414,8 +413,8 @@ internal fun ContextWindowDetailDialog(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(label, style = TrefoilType.meta, color = c.muted)
-                                Text(
-                                    value,
+                                RollingNumericText(
+                                    text = value,
                                     style = TrefoilType.meta.copy(fontWeight = FontWeight.Medium),
                                     color = c.text,
                                 )

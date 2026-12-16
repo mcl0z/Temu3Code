@@ -89,6 +89,8 @@ import com.tajchert.trefoil.core.model.RouteKind
 import com.tajchert.trefoil.core.model.RuntimeMode
 import com.tajchert.trefoil.ui.ProviderMark
 import com.tajchert.trefoil.ui.PromptTemplatesSettingsContent
+import com.tajchert.trefoil.ui.RollingNumberText
+import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.SectionLabel
 import com.tajchert.trefoil.ui.StatusDot
 import com.tajchert.trefoil.ui.Tf
@@ -1195,8 +1197,9 @@ private fun AppearanceSettingsSection(
             ) {
                 Text(tr("Global UI scale", "全局界面字号"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
                 Surface(shape = RoundedCornerShape(8.dp), color = c.s2) {
-                    Text(
-                        "$percent%",
+                    RollingNumberText(
+                        value = percent,
+                        suffix = "%",
                         style = TrefoilType.mono,
                         color = c.accent,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
@@ -1250,8 +1253,9 @@ private fun AppearanceSettingsSection(
             ) {
                 Text(tr("Code font size", "代码字号"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
                 Surface(shape = RoundedCornerShape(8.dp), color = c.s2) {
-                    Text(
-                        "${appearance.codeFontSizeSp}sp",
+                    RollingNumberText(
+                        value = appearance.codeFontSizeSp,
+                        suffix = "sp",
                         style = TrefoilType.mono,
                         color = c.accent,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
@@ -1382,16 +1386,16 @@ private fun ProvidersSettingsSection(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         StatusDot(if (connected) c.green else c.amber, size = 7.dp)
-                        Text(
-                            if (connected) {
+                        RollingNumericText(
+                            text = if (connected) {
                                 tr("${state.providers.size} providers configured", "已配置 ${state.providers.size} 个供应商")
                             } else {
                                 tr("Connect to manage providers", "连接环境后可管理供应商")
                             },
                             style = TrefoilType.meta,
                             color = c.muted,
-                            maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            allowTrailingEllipsis = true,
                         )
                     }
                 }
@@ -1877,8 +1881,8 @@ private fun ProviderInstanceCard(
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        tr("Models (${models.size})", "可用模型 (${models.size})"),
+                    RollingNumericText(
+                        text = tr("Models (${models.size})", "可用模型 (${models.size})"),
                         style = TrefoilType.meta,
                         color = c.muted,
                     )

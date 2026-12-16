@@ -18,6 +18,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.core.model.DiscoveredLocalServer
+import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.TrefoilType
@@ -42,7 +43,7 @@ fun ThreadPortsChip(servers: List<DiscoveredLocalServer>, onClick: () -> Unit, m
     ) {
         Row(Modifier.height(32.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Icon(TfIcons.Globe, null, Modifier.size(16.dp))
-            Text(label, style = TrefoilType.meta.copy(color = c.text), maxLines = 1)
+            RollingNumericText(label, style = TrefoilType.meta, color = c.text)
         }
     }
 }

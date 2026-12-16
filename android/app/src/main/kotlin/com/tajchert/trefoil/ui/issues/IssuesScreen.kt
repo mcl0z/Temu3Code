@@ -38,6 +38,8 @@ import com.tajchert.trefoil.IssuesController
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.core.session.IssueLinkNotice
 import com.tajchert.trefoil.core.session.IssueLinkTarget
+import com.tajchert.trefoil.ui.RollingNumberText
+import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.TrefoilType
@@ -228,7 +230,7 @@ private fun FilterChipMenu(label: String, active: Boolean, content: @Composable 
         Box(Modifier.heightIn(min = 48.dp).focusRing().handPointer().clickable(role = Role.Button, onClickLabel = changeFilterLabel) { open = true }, contentAlignment = Alignment.Center) {
             Row(Modifier.height(32.dp).background(if (active) c.accentSoft else c.s2, RoundedCornerShape(16.dp)).padding(start = 12.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(label, Modifier.widthIn(max = 180.dp), style = TrefoilType.meta.copy(color = if (active) c.text else c.muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                RollingNumericText(label, Modifier.widthIn(max = 180.dp), style = TrefoilType.meta, color = if (active) c.text else c.muted, overflow = TextOverflow.Ellipsis, allowTrailingEllipsis = true)
                 Icon(TfIcons.ChevronDown, null, Modifier.size(16.dp), tint = c.muted)
             }
         }
@@ -370,14 +372,14 @@ private fun IssueRow(issue: IssueSummary, selected: Boolean, onClick: () -> Unit
                         Text(label.name, Modifier.padding(start = 5.dp).widthIn(max = 120.dp), style = TrefoilType.meta, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
-                if (issue.labels.size > MAX_ROW_LABELS) Text("+${issue.labels.size - MAX_ROW_LABELS}", Modifier.padding(horizontal = 4.dp, vertical = 2.dp), style = TrefoilType.meta, color = c.muted)
+                if (issue.labels.size > MAX_ROW_LABELS) RollingNumberText(value = issue.labels.size - MAX_ROW_LABELS, prefix = "+", style = TrefoilType.meta, color = c.muted, modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp))
             }
         }
         Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            if (age.isNotEmpty()) Text(age, style = TrefoilType.meta, color = c.muted, maxLines = 1)
+            if (age.isNotEmpty()) RollingNumericText(age, style = TrefoilType.meta, color = c.muted)
             if (issue.commentCount > 0) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                 Icon(TfIcons.Threads, null, Modifier.size(13.dp), tint = c.muted)
-                Text(issue.commentCount.toString(), style = TrefoilType.meta, color = c.muted, maxLines = 1)
+                RollingNumberText(value = issue.commentCount, style = TrefoilType.meta, color = c.muted)
             }
             issue.assignees.firstOrNull()?.let { who ->
                 Box(Modifier.size(22.dp).background(c.s3, CircleShape), contentAlignment = Alignment.Center) {

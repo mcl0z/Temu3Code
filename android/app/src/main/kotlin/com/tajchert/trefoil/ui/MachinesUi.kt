@@ -549,10 +549,10 @@ private fun MachineCounts(working: Int, needsYou: Int, modifier: Modifier = Modi
     val c = Tf.colors
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
         if (working > 0) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            WorkingSpinner(size = 14.dp); Text("$working", style = TrefoilType.meta, color = c.blue)
+            WorkingSpinner(size = 14.dp); RollingNumberText(working, style = TrefoilType.meta, color = c.blue)
         }
         if (needsYou > 0) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            StatusDot(c.amber); Text("$needsYou", style = TrefoilType.meta, color = c.amber)
+            StatusDot(c.amber); RollingNumberText(needsYou, style = TrefoilType.meta, color = c.amber)
         }
     }
 }
@@ -894,11 +894,10 @@ private fun MachineProvidersSection(
                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
                                 if (updatingAll) WorkingSpinner(size = 12.dp, color = c.accent)
-                                Text(
+                                RollingNumericText(
                                     text = tr("Update all ($updatableCount)", "全部更新 ($updatableCount)"),
                                     style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
                                     color = c.accent,
-                                    maxLines = 1,
                                 )
                             }
                         }
@@ -1032,7 +1031,14 @@ private fun SummaryTile(label: String, value: String, valueColor: Color, modifie
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(value, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.headlineSmall, color = valueColor, maxLines = 1)
+            RollingNumericText(
+                text = value,
+                modifier = Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.headlineSmall,
+                color = valueColor,
+                overflow = TextOverflow.Ellipsis,
+                allowTrailingEllipsis = true,
+            )
             if (onClick != null) Icon(TfIcons.ChevronRight, null, Modifier.size(16.dp), tint = c.muted)
         }
         Text(label, style = TrefoilType.meta, color = c.muted, maxLines = 1)
@@ -1119,10 +1125,10 @@ private fun MachineCard(
             if (working > 0 || needsYou > 0) {
                 Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (working > 0) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        WorkingSpinner(size = 14.dp); Text("$working", style = TrefoilType.meta, color = c.blue)
+                        WorkingSpinner(size = 14.dp); RollingNumberText(working, style = TrefoilType.meta, color = c.blue)
                     }
                     if (needsYou > 0) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        StatusDot(c.amber); Text("$needsYou", style = TrefoilType.meta, color = c.amber)
+                        StatusDot(c.amber); RollingNumberText(needsYou, style = TrefoilType.meta, color = c.amber)
                     }
                 }
             }
@@ -1143,7 +1149,14 @@ private fun MachineCard(
     if (roomy) HorizontalDivider(color = c.line)
     Row(Modifier.fillMaxWidth().then(if (roomy) Modifier.heightIn(min = 48.dp) else Modifier).focusRing().handPointer().clickable(role = Role.Button) { showRoutes = !showRoutes }.semantics { stateDescription = routesStateDesc }
         .padding(start = 16.dp, end = 12.dp, top = if (roomy) 0.dp else 2.dp, bottom = if (roomy) 0.dp else 10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(if (routeCount == 1) tr("1 route", "1 条路线") else tr("$routeCount routes", "$routeCount 条路线"), style = TrefoilType.meta, color = c.muted, modifier = Modifier.weight(1f))
+        RollingNumericText(
+            text = if (routeCount == 1) tr("1 route", "1 条路线") else tr("$routeCount routes", "$routeCount 条路线"),
+            modifier = Modifier.weight(1f),
+            style = TrefoilType.meta,
+            color = c.muted,
+            overflow = TextOverflow.Ellipsis,
+            allowTrailingEllipsis = true,
+        )
         Icon(if (showRoutes) TfIcons.ChevronDown else TfIcons.ChevronRight, if (showRoutes) tr("Hide routes", "隐藏连接路线") else tr("Show routes", "显示连接路线"), Modifier.size(18.dp), tint = c.muted)
     }
     if (showRoutes) RoutesSection(environment, activeRoute, onAllowLocalHttp, Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), enabled = !state.busy)

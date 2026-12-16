@@ -496,12 +496,10 @@ private fun AgentsAttentionBadge(attentionCount: Int, hasSecret: Boolean) {
         } else {
             Box(Modifier.size(6.dp).background(c.amber, CircleShape))
         }
-        Text(
+        RollingNumericText(
             text = if (hasSecret) tr("$attentionCount secret", "$attentionCount 个请求密钥") else tr("$attentionCount needs you", "$attentionCount 个待处理"),
             style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold),
             color = c.amber,
-            maxLines = 1,
-            softWrap = false,
         )
     }
 }
@@ -514,12 +512,10 @@ private fun AgentsLiveCountBadge(liveCount: Int) {
             .background(c.blue.copy(alpha = 0.14f), CircleShape)
             .padding(horizontal = 8.dp, vertical = 2.dp),
     ) {
-        Text(
+        RollingNumericText(
             text = tr("$liveCount running", "$liveCount 个运行中"),
             style = TrefoilType.meta,
             color = c.blue,
-            maxLines = 1,
-            softWrap = false,
         )
     }
 }
@@ -842,12 +838,10 @@ private fun TreeRow(
                                 )
                                 if (row.elapsed != null) {
                                     Text("·", style = TrefoilType.meta, color = c.muted, maxLines = 1, softWrap = false)
-                                    Text(
+                                    RollingNumericText(
                                         text = row.elapsed,
                                         style = TrefoilType.meta.copy(fontFeatureSettings = "tnum"),
                                         color = c.muted,
-                                        maxLines = 1,
-                                        softWrap = false,
                                     )
                                 }
                                 if (row.modelLine != null) {

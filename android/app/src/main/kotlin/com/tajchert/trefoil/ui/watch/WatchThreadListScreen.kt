@@ -338,15 +338,13 @@ internal fun WatchThreadListScreen(
                             maxLines = 1,
                         )
                         if (totalActiveCount > 0) {
-                            Text(
-                                text = totalActiveCount.toString(),
+                            RollingNumberText(
+                                value = totalActiveCount,
                                 style = TrefoilType.meta.copy(
                                     fontSize = 10.5.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    fontFeatureSettings = "tnum",
                                 ),
                                 color = (if (allSelected) c.bg else c.muted).copy(alpha = 0.85f),
-                                maxLines = 1,
                             )
                         }
                     }
@@ -368,15 +366,14 @@ internal fun WatchThreadListScreen(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             WatchQuotaRingIcon(percent = overallLimitPct, color = qTint, size = 12.dp)
-                            Text(
-                                text = "$overallLimitPct%",
+                            RollingNumberText(
+                                value = overallLimitPct,
+                                suffix = "%",
                                 style = TrefoilType.meta.copy(
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    fontFeatureSettings = "tnum",
                                 ),
                                 color = qTint,
-                                maxLines = 1,
                             )
                         }
                     }
@@ -661,12 +658,12 @@ private fun WatchLoadOlderThreadsPill(
                 Icon(TfIcons.Refresh, null, Modifier.size(13.dp), tint = contentColor)
                 Spacer(Modifier.width(5.dp))
             }
-            Text(
+            RollingNumericText(
                 text = label,
                 style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
                 color = contentColor,
-                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                allowTrailingEllipsis = true,
             )
         }
     }
@@ -775,11 +772,10 @@ private fun WatchPhoneShelfHeader(
                 modifier = Modifier.weight(1f, fill = false),
             )
             if (quietFoldedStyle) {
-                Text(
-                    text = count.toString(),
-                    style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontFeatureSettings = "tnum"),
+                RollingNumberText(
+                    value = count,
+                    style = TrefoilType.meta.copy(fontSize = 10.5.sp),
                     color = c.muted.copy(alpha = 0.8f),
-                    maxLines = 1,
                 )
             } else if (unreadCount > 0) {
                 ShelfUnreadBadge(count = unreadCount)
@@ -793,11 +789,10 @@ private fun WatchPhoneShelfHeader(
                 tint = c.muted,
             )
         } else if (!open) {
-            Text(
-                text = count.toString(),
-                style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontFeatureSettings = "tnum"),
+            RollingNumberText(
+                value = count,
+                style = TrefoilType.meta.copy(fontSize = 10.5.sp),
                 color = c.muted,
-                maxLines = 1,
             )
             Icon(
                 imageVector = TfIcons.ChevronRight,
@@ -961,7 +956,7 @@ private fun WatchPhoneStyleThreadRow(
                                 unread -> Box(Modifier.size(6.dp).background(c.accent, CircleShape))
                             }
                             if (time.isNotEmpty()) {
-                                Text(
+                                RollingNumericText(
                                     text = time,
                                     style = if (working || needsYou || unread) styles.timeMedium else styles.timeNormal,
                                     color = when {
@@ -970,7 +965,6 @@ private fun WatchPhoneStyleThreadRow(
                                         unread -> c.accent
                                         else -> c.muted
                                     },
-                                    maxLines = 1,
                                 )
                             }
                         }

@@ -23,6 +23,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.ConversationMessage
@@ -124,23 +125,22 @@ internal fun ArtifactsHeaderButton(count: Int, onClick: () -> Unit, modifier: Mo
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         Icon(Icons.Outlined.Inventory2, null, Modifier.size(15.dp), tint = c.accent)
-        Text("$count", style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold), color = c.accent)
+        RollingNumberText(value = count, style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold), color = c.accent)
     }
 }
 
 @Composable
 private fun FilterPill(text: String, selected: Boolean, onClick: () -> Unit) {
     val c = Tf.colors
-    Text(
-        text,
-        Modifier
+    RollingNumericText(
+        text = text,
+        modifier = Modifier
             .background(if (selected) c.accent else c.s2, CircleShape)
             .clickable(role = Role.Tab, onClick = onClick)
             .handPointer()
             .padding(horizontal = 12.dp, vertical = 6.dp),
         style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal),
         color = if (selected) c.onAccent else c.muted,
-        maxLines = 1,
     )
 }
 
@@ -170,7 +170,14 @@ internal fun ThreadArtifactsSheet(groups: List<ThreadArtifactGroup>, onDismiss: 
                         tr(if (groups.size == 1) "from 1 turn" else "from ${groups.size} turns", "来自 ${groups.size} 个回合"),
                         summary.totalBytes?.takeIf { it > 0 }?.let { tr("${fileByteLabel(it)} total", "共 ${fileByteLabel(it)}") },
                     )
-                    Text(parts.joinToString(" · "), Modifier.padding(top = 2.dp), style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.muted)
+                    RollingNumericText(
+                        text = parts.joinToString(" · "),
+                        modifier = Modifier.padding(top = 2.dp),
+                        style = TrefoilType.meta.copy(fontSize = 12.sp),
+                        color = c.muted,
+                        overflow = TextOverflow.Ellipsis,
+                        allowTrailingEllipsis = true,
+                    )
                 }
                 if (unsaved.isNotEmpty()) {
                     OutlinedButton(

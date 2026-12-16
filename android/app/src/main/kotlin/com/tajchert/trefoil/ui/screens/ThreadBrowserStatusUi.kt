@@ -19,6 +19,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TrefoilColors
 import com.tajchert.trefoil.ui.TfIcons
@@ -206,15 +207,15 @@ internal fun ThreadBrowserHeaderAction(
             ) {
                 Box(Modifier.size(6.dp).background(tint, CircleShape))
                 Icon(TfIcons.Globe, null, Modifier.size(14.dp), tint = tint)
-                Text(
+                RollingNumericText(
                     text = label,
+                    modifier = Modifier.widthIn(max = 88.dp),
                     style = TrefoilType.meta.copy(
                         fontWeight = FontWeight.Medium,
-                        color = if (phase == BrowserLivePhase.Idle) c.text else tint,
                     ),
-                    maxLines = 1,
+                    color = if (phase == BrowserLivePhase.Idle) c.text else tint,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.widthIn(max = 88.dp),
+                    allowTrailingEllipsis = true,
                 )
             }
         }
@@ -358,12 +359,12 @@ internal fun ThreadScreenGroupHeader(
                 if (group.devices.isNotEmpty()) add(tr("${group.devices.size} device(s)", "${group.devices.size} 个设备"))
             }
             if (metaParts.isNotEmpty()) {
-                Text(
+                RollingNumericText(
                     text = metaParts.joinToString(" · "),
                     style = TrefoilType.meta,
                     color = c.muted,
-                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    allowTrailingEllipsis = true,
                 )
             }
         }
@@ -474,7 +475,7 @@ internal fun ScreenCatalogFilterBar(
         FilterChip(
             selected = !currentOnly,
             onClick = { onSelectCurrentOnly(false) },
-            label = { Text(tr("By thread ($allCount)", "按会话分类 ($allCount)"), maxLines = 1) },
+            label = { RollingNumericText(tr("By thread ($allCount)", "按会话分类 ($allCount)")) },
             colors = FilterChipDefaults.filterChipColors(
                 selectedContainerColor = c.accent.copy(alpha = 0.16f),
                 selectedLabelColor = c.accent,
@@ -483,7 +484,7 @@ internal fun ScreenCatalogFilterBar(
         FilterChip(
             selected = currentOnly,
             onClick = { onSelectCurrentOnly(true) },
-            label = { Text(tr("Current thread ($currentCount)", "当前会话 ($currentCount)"), maxLines = 1) },
+            label = { RollingNumericText(tr("Current thread ($currentCount)", "当前会话 ($currentCount)")) },
             colors = FilterChipDefaults.filterChipColors(
                 selectedContainerColor = c.accent.copy(alpha = 0.16f),
                 selectedLabelColor = c.accent,

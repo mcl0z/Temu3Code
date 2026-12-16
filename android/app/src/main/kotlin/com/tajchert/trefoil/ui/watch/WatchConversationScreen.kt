@@ -638,15 +638,13 @@ private fun WatchWorkTimerPill(
             horizontalArrangement = Arrangement.spacedBy(if (maxUnitOnly) 4.dp else 5.dp),
         ) {
             Box(Modifier.size(6.dp).background(c.accent, CircleShape))
-            Text(
+            RollingNumericText(
                 text = text,
                 style = TrefoilType.meta.copy(
                     fontSize = 10.5.sp,
                     fontWeight = FontWeight.Medium,
-                    fontFeatureSettings = "tnum",
                 ),
                 color = c.text.copy(alpha = 0.9f),
-                maxLines = 1,
             )
         }
     }
@@ -700,7 +698,7 @@ private fun WatchBottomLiveProgressPills(
                         modifier = Modifier.size(11.dp),
                         tint = badgeColor,
                     )
-                    Text(
+                    RollingNumericText(
                         text = when {
                             crowded -> queuedCount.toString()
                             queueHeld -> tr("Paused $queuedCount", "暂停 $queuedCount")
@@ -709,10 +707,8 @@ private fun WatchBottomLiveProgressPills(
                         style = TrefoilType.meta.copy(
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.SemiBold,
-                            fontFeatureSettings = "tnum",
                         ),
                         color = badgeColor,
-                        maxLines = 1,
                     )
                 }
             }
@@ -740,15 +736,13 @@ private fun WatchBottomLiveProgressPills(
                         modifier = Modifier.size(11.dp),
                         tint = c.accent,
                     )
-                    Text(
+                    RollingNumericText(
                         text = "$doneCount/$totalCount",
                         style = TrefoilType.meta.copy(
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.Medium,
-                            fontFeatureSettings = "tnum",
                         ),
                         color = c.text.copy(alpha = 0.9f),
-                        maxLines = 1,
                     )
                 }
             }
@@ -808,15 +802,13 @@ private fun WatchBottomLiveProgressPills(
                             tint = tint,
                         )
                     }
-                    Text(
+                    RollingNumericText(
                         text = labelText,
                         style = TrefoilType.meta.copy(
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.SemiBold,
-                            fontFeatureSettings = "tnum",
                         ),
                         color = tint,
-                        maxLines = 1,
                     )
                 }
             }
@@ -1052,16 +1044,15 @@ private fun WatchSubagentMetaLine(
         listOfNotNull(statusLabel, elapsedText, workflowText).joinToString(" · ")
     }
     if (metaLine.isNotEmpty()) {
-        Text(
+        RollingNumericText(
             text = metaLine,
             style = TrefoilType.meta.copy(
                 fontSize = 10.sp,
                 fontWeight = if (tone == SubagentTone.Working || tone == SubagentTone.NeedsAttention) FontWeight.SemiBold else FontWeight.Normal,
-                fontFeatureSettings = "tnum",
             ),
             color = accent,
-            maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+            allowTrailingEllipsis = true,
         )
     }
 }
@@ -1388,14 +1379,13 @@ private fun WatchTopStatusArcBar(
                     style = TrefoilType.meta.copy(fontSize = 11.sp),
                     color = c.muted,
                 )
-                Text(
+                RollingNumericText(
                     text = contextWindowSummaryLabel(contextWindow),
                     style = TrefoilType.meta.copy(
                         fontSize = 10.5.sp,
                         fontWeight = if (tone == ContextWindowTone.Normal) FontWeight.Medium else FontWeight.SemiBold,
                     ),
                     color = ctxColor,
-                    maxLines = 1,
                 )
             }
             Text(
@@ -2312,12 +2302,12 @@ internal fun WatchReplyScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Text(
+                        RollingNumericText(
                             text = if (progress != null) tr("Uploading ${progress.fileName} (${progress.percent}%)", "正在上传 ${progress.fileName}（${progress.percent}%）") else tr("Uploading attachments…", "正在上传附件…"),
                             style = TrefoilType.meta.copy(fontSize = 11.sp),
                             color = c.blue,
-                            maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            allowTrailingEllipsis = true,
                         )
                         LinearProgressIndicator(
                             progress = { progress?.fraction ?: 0f },

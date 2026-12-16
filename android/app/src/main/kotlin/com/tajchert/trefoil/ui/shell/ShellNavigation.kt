@@ -38,6 +38,8 @@ import com.tajchert.trefoil.core.model.SavedEnvironment
 import com.tajchert.trefoil.ui.LimitArc
 import com.tajchert.trefoil.ui.LimitRings
 import com.tajchert.trefoil.ui.MachineStatusIndicator
+import com.tajchert.trefoil.ui.RollingNumberText
+import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.ShellActions
 import com.tajchert.trefoil.ui.ShellMenuItems
 import com.tajchert.trefoil.ui.Tf
@@ -148,7 +150,10 @@ internal val BadgeTextCap = 12.dp
 internal fun BadgeText(text: String) {
     val base = MaterialTheme.typography.labelSmall
     val (size, line) = with(LocalDensity.current) { minOf(base.fontSize.toDp(), BadgeTextCap).toSp() to minOf(base.lineHeight.toDp(), BadgeTextCap + 4.dp).toSp() }
-    Text(text, fontSize = size, lineHeight = line, maxLines = 1, softWrap = false)
+    RollingNumericText(
+        text = text,
+        style = LocalTextStyle.current.copy(fontSize = size, lineHeight = line),
+    )
 }
 
 /** 80dp navigation rail: brand, New thread, Threads / Screens / Servers / Usage, machine switcher and the app menu. */
@@ -370,7 +375,7 @@ internal fun ShellDrawerSheet(model: ShellNavModel, drawerState: DrawerState, cl
             if (entries.usage) {
                 val arcs = rememberLimitArcs(model.state.providers, model.actions.limitOrder)
                 DrawerItem(tr("Usage", "用量"), TfIcons.Gauge, model.selected(ShellDestination.Usage), true, colors, go(model.actions.onUsage),
-                    badge = tightestLimitArc(arcs)?.let { arc -> { Text("${arc.remainingPercent}%", style = TrefoilType.meta, color = arc.pace.color(c)) } }, state = limitArcsDescription(arcs))
+                    badge = tightestLimitArc(arcs)?.let { arc -> { RollingNumberText(arc.remainingPercent, style = TrefoilType.meta, color = arc.pace.color(c), suffix = "%") } }, state = limitArcsDescription(arcs))
             }
             if (model.actions.onSettings != null) DrawerItem(tr("Settings", "设置"), TfIcons.Settings, model.selected(ShellDestination.Settings), true, colors, go(model.actions.onSettings))
             HorizontalDivider(Modifier.padding(vertical = 8.dp), color = c.line)
@@ -417,7 +422,7 @@ private fun DrawerItem(
 @Composable
 private fun DrawerCount(count: Int, color: Color) {
     val c = Tf.colors
-    Badge(Modifier.clearAndSetSemantics {}, containerColor = color, contentColor = c.onAccent) { Text(badgeText(count)) }
+    Badge(Modifier.clearAndSetSemantics {}, containerColor = color, contentColor = c.onAccent) { RollingNumericText(badgeText(count)) }
 }
 
 /** The conversation header's own back arrow (same icon, size and description), kept beside "Show thread list" for a subagent child. */
@@ -427,7 +432,7 @@ internal fun ParentBackButton(otherNeedsYou: Int, onClick: () -> Unit) {
     TfTooltip(backDescription(otherNeedsYou)) {
         IconButton(onClick = onClick, modifier = Modifier.size(44.dp)) {
             BadgedBox(badge = {
-                if (otherNeedsYou > 0) Badge(Modifier.clearAndSetSemantics {}, containerColor = c.amber, contentColor = c.onAccent) { Text(if (otherNeedsYou > 9) "9+" else otherNeedsYou.toString()) }
+                if (otherNeedsYou > 0) Badge(Modifier.clearAndSetSemantics {}, containerColor = c.amber, contentColor = c.onAccent) { RollingNumericText(if (otherNeedsYou > 9) "9+" else otherNeedsYou.toString()) }
             }) { Icon(TfIcons.Back, backDescription(otherNeedsYou), Modifier.size(22.dp)) }
         }
     }

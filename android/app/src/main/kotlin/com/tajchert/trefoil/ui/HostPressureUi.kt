@@ -155,7 +155,7 @@ private fun HostPressureAgentRow(agent: HostPressureAgent, thread: ThreadSummary
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("${index + 1}", style = TrefoilType.meta, color = c.muted)
         Text(name, Modifier.weight(1f), style = TrefoilType.preview, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(usage, style = TrefoilType.mono, color = c.muted, maxLines = 1)
+        RollingNumericText(text = usage, style = TrefoilType.mono, color = c.muted)
     }
 }
 

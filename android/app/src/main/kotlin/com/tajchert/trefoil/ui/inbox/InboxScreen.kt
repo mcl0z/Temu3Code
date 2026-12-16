@@ -58,7 +58,8 @@ import com.tajchert.trefoil.core.model.InboxEntry
 import com.tajchert.trefoil.core.model.InboxFilter
 import com.tajchert.trefoil.core.model.InboxMachineStatus
 import com.tajchert.trefoil.core.model.InboxMachineSyncState
-import com.tajchert.trefoil.ui.SectionLabel
+import com.tajchert.trefoil.ui.RollingNumberText
+import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.StatusDot
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfChip
@@ -73,6 +74,7 @@ import com.tajchert.trefoil.ui.l10n
 import com.tajchert.trefoil.ui.projectPaletteIndex
 import com.tajchert.trefoil.ui.rememberThreadWorkClock
 import com.tajchert.trefoil.ui.tr
+import java.util.Locale
 
 private val machineBadgeDark = listOf(
     0xFF143120 to 0xFF8BE2A5,
@@ -342,8 +344,8 @@ private fun InboxHeader(
                 contentColor = c.muted,
                 border = BorderStroke(1.dp, c.line),
             ) {
-                Text(
-                    badgeLabel,
+                RollingNumericText(
+                    text = badgeLabel,
                     modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
                     style = TrefoilType.meta.copy(fontSize = 11.5.sp),
                 )
@@ -462,12 +464,12 @@ private fun InboxMachineCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    statusLine,
+                RollingNumericText(
+                    text = statusLine,
                     style = TrefoilType.meta.copy(fontSize = 11.5.sp),
                     color = if (machine.syncState == InboxMachineSyncState.Error) c.red else c.muted,
-                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    allowTrailingEllipsis = true,
                 )
             }
             Row(
@@ -499,8 +501,8 @@ private fun InboxMachineCard(
                         .background(c.s2),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        machine.entryCount.toString(),
+                    RollingNumberText(
+                        value = machine.entryCount,
                         style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
                         color = c.muted,
                     )
@@ -581,7 +583,17 @@ private fun InboxGroupHeader(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        SectionLabel("$title · $count", dot = dotColor)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (dotColor != null) StatusDot(dotColor)
+            RollingNumericText(
+                text = "${title.uppercase(Locale.ROOT)} · $count",
+                style = TrefoilType.section,
+                color = c.muted,
+            )
+        }
         if (!hint.isNullOrBlank()) {
             Text(
                 hint,
@@ -747,14 +759,26 @@ private fun InboxEntryRow(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        "· $statusPhrase" + if (timeLabel.isNotEmpty()) " · $timeLabel" else "",
-                        style = TrefoilType.meta.copy(fontSize = 12.sp),
-                        color = c.muted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    Row(
                         modifier = Modifier.weight(1f, fill = false),
-                    )
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "· $statusPhrase",
+                            style = TrefoilType.meta.copy(fontSize = 12.sp),
+                            color = c.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (timeLabel.isNotEmpty()) {
+                            RollingNumericText(
+                                text = " · $timeLabel",
+                                style = TrefoilType.meta.copy(fontSize = 12.sp),
+                                color = c.muted,
+                            )
+                        }
+                    }
                 }
             } else {
                 Text(
@@ -797,16 +821,16 @@ private fun InboxEntryRow(
                     ),
             )
             if (wide && timeLabel.isNotEmpty()) {
-                Text(
-                    timeLabel,
+                RollingNumericText(
+                    text = timeLabel,
                     style = TrefoilType.mono.copy(fontSize = 12.sp),
                     color = c.muted,
                 )
             }
         } else {
             if (wide && timeLabel.isNotEmpty()) {
-                Text(
-                    timeLabel,
+                RollingNumericText(
+                    text = timeLabel,
                     style = TrefoilType.meta.copy(fontSize = 12.sp),
                     color = c.muted,
                 )

@@ -67,6 +67,8 @@ import com.tajchert.trefoil.core.model.DiffDocument
 import com.tajchert.trefoil.core.model.DiffFile
 import com.tajchert.trefoil.core.model.DiffLineKind
 import com.tajchert.trefoil.core.model.DiffRow
+import com.tajchert.trefoil.ui.RollingNumberText
+import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfChip
 import com.tajchert.trefoil.ui.TfIcons
@@ -492,8 +494,8 @@ private fun DiffFileHeader(file: DiffFile, collapsed: Boolean, onToggle: () -> U
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ChangeBadge(file.change)
                     if (file.change != DiffChange.Binary) {
-                        Text("+${file.additions}", style = TrefoilType.mono, color = c.green)
-                        Text("−${file.deletions}", style = TrefoilType.mono, color = c.red)
+                        RollingNumberText(value = file.additions, prefix = "+", style = TrefoilType.mono, color = c.green)
+                        RollingNumberText(value = file.deletions, prefix = "−", style = TrefoilType.mono, color = c.red)
                     }
                 }
             }
@@ -542,7 +544,7 @@ private fun DiffCollapsedRow(lineCount: Int, onShow: () -> Unit) {
         Modifier.fillMaxWidth().heightIn(min = 44.dp).background(c.s1).clickable(role = Role.Button, onClick = onShow).padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, style = TrefoilType.meta, color = c.accent)
+        RollingNumericText(label, style = TrefoilType.meta, color = c.accent)
     }
 }
 

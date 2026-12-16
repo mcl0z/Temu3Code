@@ -22,12 +22,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.core.model.ThreadSummary
+import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.StatusDot
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfIcons
@@ -68,8 +70,25 @@ internal fun EmptyDetail(
         ) {
             Column(Modifier.widthIn(max = EmptyDetailMaxWidth).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                 TrefoilMark(Modifier.size(48.dp))
-                Text(emptyDetailHeading(needsYou.size), style = MaterialTheme.typography.titleLarge, color = c.text, textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(top = 20.dp).semantics { heading() })
+                val headingText = emptyDetailHeading(needsYou.size)
+                if (needsYou.isNotEmpty() && LocalDensity.current.fontScale <= 1.3f) {
+                    RollingNumericText(
+                        text = headingText,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = c.text,
+                        overflow = TextOverflow.Ellipsis,
+                        allowTrailingEllipsis = true,
+                        modifier = Modifier.padding(top = 20.dp).semantics { heading() },
+                    )
+                } else {
+                    Text(
+                        headingText,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = c.text,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(top = 20.dp).semantics { heading() },
+                    )
+                }
                 if (needsYou.isEmpty()) Text(tr("Choose a thread from the list, or start a new one.", "从列表中选择一个对话，或发起新对话。"), style = TrefoilType.preview, color = c.muted,
                     textAlign = TextAlign.Center, modifier = Modifier.padding(top = 6.dp))
                 if (needsYou.isNotEmpty()) Column(Modifier.fillMaxWidth().padding(top = 20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

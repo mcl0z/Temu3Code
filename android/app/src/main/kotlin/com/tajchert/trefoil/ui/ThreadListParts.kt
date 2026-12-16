@@ -60,6 +60,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
@@ -67,6 +68,8 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -236,13 +239,13 @@ internal fun ThreadBulkSelectionHeader(
         ) {
             val exitLabel = tr("Exit selection", "退出批量选择")
             TfIconButton(TfIcons.Close, exitLabel, onClose, iconSize = 22.dp, tint = c.text, tooltip = exitLabel)
-            Text(
-                tr("$selectedCount selected", "已选 $selectedCount 项"),
-                Modifier.weight(1f).semantics { heading() },
+            RollingNumericText(
+                text = tr("$selectedCount selected", "已选 $selectedCount 项"),
+                modifier = Modifier.weight(1f).semantics { heading() },
                 style = MaterialTheme.typography.titleMedium,
                 color = c.text,
-                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                allowTrailingEllipsis = true,
             )
             TextButton(
                 onClick = onToggleSelectAll,
@@ -425,7 +428,10 @@ private fun InboxHeaderButton(needsYou: Int, onClick: () -> Unit, size: Dp = 44.
             BadgedBox(badge = {
                 if (needsYou > 0) {
                     Badge(containerColor = c.amber, contentColor = c.onAccent) {
-                        Text(if (needsYou > 99) "99+" else needsYou.toString(), fontSize = 10.sp, maxLines = 1)
+                        RollingNumericText(
+                            text = if (needsYou > 99) "99+" else needsYou.toString(),
+                            style = LocalTextStyle.current.copy(fontSize = 10.sp),
+                        )
                     }
                 }
             }) {
@@ -564,7 +570,7 @@ internal fun ShelfLabel(
             if (unreadCount > 0) ShelfUnreadBadge(unreadCount)
         }
         if (!open) {
-            Text(count.toString(), style = TrefoilType.section, color = c.muted)
+            RollingNumberText(count, style = TrefoilType.section, color = c.muted)
             Icon(TfIcons.ChevronRight, null, Modifier.padding(start = 4.dp).size(16.dp), tint = c.muted)
         }
     }
@@ -595,7 +601,11 @@ internal fun FoldedShelfRow(
         .padding(horizontal = 12.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Icon(TfIcons.Settled, null, Modifier.size(18.dp), tint = c.muted)
         Text(displayTitle, fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = c.muted)
-        Text(count.toString(), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = c.muted.copy(alpha = .72f))
+        RollingNumberText(
+            value = count,
+            style = LocalTextStyle.current.copy(fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 12.sp),
+            color = c.muted.copy(alpha = .72f),
+        )
         Spacer(Modifier.weight(1f))
         Icon(
             TfIcons.ChevronRight,
@@ -633,7 +643,11 @@ internal fun LoadOlderThreadsRow(
         else Icon(TfIcons.ChevronRight, null, Modifier.size(16.dp).rotate(90f), tint = if (enabled) c.accent else c.muted)
         Text(label, fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.Medium, fontSize = 14.sp,
             color = if (status == OlderSettledStatus.Failed) c.red else if (enabled && !loading) c.accent else c.muted, modifier = Modifier.weight(1f))
-        if (unloaded > 0 && !loading) Text(unloaded.toString(), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = c.muted.copy(alpha = .72f))
+        if (unloaded > 0 && !loading) RollingNumberText(
+            value = unloaded,
+            style = LocalTextStyle.current.copy(fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 12.sp),
+            color = c.muted.copy(alpha = .72f),
+        )
     }
 }
 
@@ -925,14 +939,42 @@ internal fun ThreadRow(
                         modifier = Modifier.testTag("thread-group-icon-${outline.groupId}"),
                     )
                 }
-                Text(
-                    headingText,
-                    modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
-                    color = headingColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                val groupHeadingStyle = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium)
+                if (outline.groupName.isNotEmpty() && outline.memberCount > 0 && headingText == "${outline.groupName}  ·  ${outline.memberCount}") {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clearAndSetSemantics {
+                                text = AnnotatedString(headingText)
+                                contentDescription = headingText
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            outline.groupName,
+                            modifier = Modifier.weight(1f, fill = false),
+                            style = groupHeadingStyle,
+                            color = headingColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        RollingNumberText(
+                            value = outline.memberCount,
+                            style = groupHeadingStyle,
+                            color = headingColor,
+                            prefix = "  ·  ",
+                        )
+                    }
+                } else {
+                    Text(
+                        headingText,
+                        modifier = Modifier.weight(1f),
+                        style = groupHeadingStyle,
+                        color = headingColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 if (canEdit) {
                     Icon(
                         TfIcons.PenLine,
@@ -1307,7 +1349,7 @@ private fun DraftRowTime(updatedAtMillis: Long, minuteClock: State<Long>) {
     val fixedClock = LocalFixedClock.current
     val now = fixedClock ?: minuteClock.value
     val time = relativeDraftTime(updatedAtMillis, now)
-    if (time.isNotEmpty()) Text(time, style = TrefoilType.meta, color = c.muted, maxLines = 1)
+    if (time.isNotEmpty()) RollingNumericText(time, style = TrefoilType.meta, color = c.muted)
 }
 
 @Composable
@@ -1366,7 +1408,7 @@ private fun RowTime(
                 RowMark.None -> {}
             }
         }
-        if (time.isNotEmpty()) Text(time, style = TrefoilType.meta, color = if (mark == RowMark.Working) c.blue else c.muted, maxLines = 1)
+        if (time.isNotEmpty()) RollingNumericText(time, style = TrefoilType.meta, color = if (mark == RowMark.Working) c.blue else c.muted)
     }
 }
 

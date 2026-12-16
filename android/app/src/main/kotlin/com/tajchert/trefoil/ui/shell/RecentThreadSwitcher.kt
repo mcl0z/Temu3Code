@@ -43,6 +43,7 @@ import com.tajchert.trefoil.core.model.ConnectionStatus
 import com.tajchert.trefoil.core.model.Project
 import com.tajchert.trefoil.core.model.ThreadSummary
 import com.tajchert.trefoil.ui.ProjectTile
+import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.RowMark
 import com.tajchert.trefoil.ui.StatusDot
 import com.tajchert.trefoil.ui.Tf
@@ -278,8 +279,8 @@ internal fun RecentThreadSwitcherOverlay(
                         style = TrefoilType.rowTitle.copy(fontWeight = FontWeight.SemiBold),
                         color = c.text,
                     )
-                    Text(
-                        tr("${switcher.order.size} recent", "共 ${switcher.order.size} 个"),
+                    RollingNumericText(
+                        text = tr("${switcher.order.size} recent", "共 ${switcher.order.size} 个"),
                         style = TrefoilType.meta,
                         color = c.muted,
                     )
@@ -383,11 +384,10 @@ internal fun RecentThreadSwitcherOverlay(
                                 StatusDot(statusColor, size = 7.dp)
                             }
                             if (timeText.isNotEmpty()) {
-                                Text(
-                                    timeText,
-                                    style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontFeatureSettings = "tnum"),
+                                RollingNumericText(
+                                    text = timeText,
+                                    style = TrefoilType.meta.copy(fontSize = 11.5.sp),
                                     color = c.muted,
-                                    maxLines = 1,
                                 )
                             }
                         }

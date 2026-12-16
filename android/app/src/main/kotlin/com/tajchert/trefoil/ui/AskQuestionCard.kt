@@ -504,7 +504,7 @@ private fun AskQuestionHeaderRow(
                 color = c.s2,
                 border = BorderStroke(1.dp, c.line),
             ) {
-                Text(
+                RollingNumericText(
                     text = "$currentStep / $totalSteps",
                     style = TrefoilType.mono.copy(fontSize = 11.sp, lineHeight = 14.sp),
                     color = c.muted,

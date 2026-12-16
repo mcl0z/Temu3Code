@@ -62,6 +62,8 @@ import com.tajchert.trefoil.core.model.PrMergeability
 import com.tajchert.trefoil.core.model.PrPanelState
 import com.tajchert.trefoil.core.model.PullRequestKey
 import com.tajchert.trefoil.core.model.ThreadPullRequest
+import com.tajchert.trefoil.ui.RollingNumberText
+import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.StatusDot
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfChip
@@ -311,7 +313,7 @@ private fun Header(number: Int?, overview: PrOverview?, url: String?, onClose: (
             if (overview != null && number != null) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     StatePill(overview.state)
-                    Text("#$number", style = TrefoilType.mono, color = c.muted)
+                    RollingNumberText(value = number, prefix = "#", style = TrefoilType.mono, color = c.muted)
                 }
             }
         }
@@ -446,9 +448,9 @@ private fun OverviewSection(overview: PrOverview, panel: PrPanelState, env: PrPa
         overview.author?.let { Fact(tr("Author", "作者")) { Text(it, style = TrefoilType.preview, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis) } }
         if (overview.additions != null || overview.changedFiles != null) Fact(tr("Changes", "变更")) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                overview.changedFiles?.let { Text(if (it == 1) tr("1 file", "1 个文件") else tr("$it files", "$it 个文件"), style = TrefoilType.meta, color = c.text) }
-                overview.additions?.let { Text("+$it", style = TrefoilType.mono, color = c.green) }
-                overview.deletions?.let { Text("−$it", style = TrefoilType.mono, color = c.red) }
+                overview.changedFiles?.let { RollingNumericText(if (it == 1) tr("1 file", "1 个文件") else tr("$it files", "$it 个文件"), style = TrefoilType.meta, color = c.text) }
+                overview.additions?.let { RollingNumberText(value = it, prefix = "+", style = TrefoilType.mono, color = c.green) }
+                overview.deletions?.let { RollingNumberText(value = it, prefix = "−", style = TrefoilType.mono, color = c.red) }
             }
         }
         if (mergeability != null) Fact(tr("Merge", "合并")) {
@@ -460,7 +462,7 @@ private fun OverviewSection(overview: PrOverview, panel: PrPanelState, env: PrPa
             Fact(tr("Checks", "检查项"), onClick = { onSection(PrSection.Checks) }) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     ChecksDot(tone)
-                    Text(checksSummary(panel.visibleChecks) ?: prChecksToneLabelTr(tone), style = TrefoilType.preview, color = c.text)
+                    RollingNumericText(checksSummary(panel.visibleChecks) ?: prChecksToneLabelTr(tone), style = TrefoilType.preview, color = c.text)
                 }
             }
         }
@@ -519,7 +521,7 @@ private fun ChecksSection(panel: PrPanelState, env: PrPanelEnv, open: (String) -
                 style = TrefoilType.preview, color = c.muted, modifier = Modifier.padding(16.dp),
             )
             else -> {
-                if (summary != null) Text(summary, style = TrefoilType.meta, color = c.muted, modifier = Modifier.padding(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 4.dp))
+                if (summary != null) RollingNumericText(summary, modifier = Modifier.padding(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 4.dp), style = TrefoilType.meta, color = c.muted)
                 ordered.forEachIndexed { i, check ->
                     CheckRow(check, open)
                     if (i != ordered.lastIndex) HorizontalDivider(color = c.line, modifier = Modifier.padding(start = 48.dp))
@@ -579,8 +581,8 @@ internal fun PullRequestChipContent(model: PrChipModel, onClick: () -> Unit, mod
     ) {
         Row(Modifier.heightIn(min = 32.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             model.state?.let { StatusDot(prStateColor(it), size = 8.dp) } ?: Icon(TfIcons.Branch, null, Modifier.size(14.dp))
-            Text("#${model.number}", style = TrefoilType.meta.copy(color = c.text), maxLines = 1)
-            if (model.extra > 0) Text("+${model.extra}", style = TrefoilType.meta.copy(color = c.muted), maxLines = 1)
+            RollingNumberText(value = model.number, prefix = "#", style = TrefoilType.meta, color = c.text)
+            if (model.extra > 0) RollingNumberText(value = model.extra, prefix = "+", style = TrefoilType.meta, color = c.muted)
             ChecksDot(model.checks, Modifier.clip(CircleShape))
         }
     }

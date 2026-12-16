@@ -878,8 +878,8 @@ private fun FileDiffDetailSection(
             Spacer(Modifier.weight(1f))
         }
         stats?.let { (added, removed) ->
-            Text("+$added", style = TrefoilType.mono.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold), color = c.green)
-            Text("−$removed", style = TrefoilType.mono.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold), color = c.red)
+            RollingNumberText(value = added, style = TrefoilType.mono.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold), color = c.green, prefix = "+")
+            RollingNumberText(value = removed, style = TrefoilType.mono.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold), color = c.red, prefix = "−")
         }
         CompactCopyButton(copyText.isNotBlank(), copied, onCopy)
     }

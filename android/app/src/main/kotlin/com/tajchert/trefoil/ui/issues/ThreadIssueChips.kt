@@ -35,6 +35,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.ThreadIssueLink
+import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.TrefoilType
@@ -86,7 +87,7 @@ fun ThreadIssueChip(links: List<ThreadIssueLink>, onClick: () -> Unit, modifier:
     ) {
         Row(Modifier.height(32.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Icon(TfIcons.Link, null, Modifier.size(16.dp))
-            Text(issueChipLabel(links), style = TrefoilType.meta.copy(color = c.text), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            RollingNumericText(issueChipLabel(links), style = TrefoilType.meta, color = c.text, overflow = TextOverflow.Ellipsis, allowTrailingEllipsis = true)
         }
     }
 }

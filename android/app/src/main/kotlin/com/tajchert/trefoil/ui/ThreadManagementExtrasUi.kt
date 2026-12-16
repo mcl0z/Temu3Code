@@ -140,12 +140,10 @@ internal fun SnoozeTimeBadge(
                 modifier = Modifier.size(12.dp),
                 tint = c.blue,
             )
-            Text(
+            RollingNumericText(
                 text = label,
                 style = TrefoilType.meta.copy(fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold),
                 color = c.blue,
-                maxLines = 1,
-                softWrap = false,
             )
         }
     }
@@ -299,12 +297,10 @@ internal fun ThreadFindBar(
                 )
             }
             if (countLabel.isNotEmpty()) {
-                Text(
+                RollingNumericText(
                     text = countLabel,
                     style = TrefoilType.meta.copy(fontSize = 12.sp),
                     color = if (noResults) c.red else c.muted,
-                    maxLines = 1,
-                    softWrap = false,
                     modifier = Modifier.padding(horizontal = 4.dp),
                 )
             }

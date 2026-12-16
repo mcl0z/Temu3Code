@@ -278,7 +278,7 @@ internal fun WatchUsageScreen(
 
             (freshness as? UsageFreshness.Shared)?.let { shared ->
                 item(key = "wu-freshness", contentType = "note") {
-                    Text(
+                    RollingNumericText(
                         text = shared.text,
                         style = TrefoilType.meta.copy(fontSize = 10.sp),
                         color = c.muted,
@@ -350,15 +350,14 @@ private fun WatchProviderLimitCard(
                 )
                 if (lowest != null && cardPace != null) {
                     val tint = cardPace.color(c)
-                    Text(
-                        text = "$lowest%",
+                    RollingNumberText(
+                        value = lowest,
+                        suffix = "%",
                         style = TrefoilType.meta.copy(
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
-                            fontFeatureSettings = "tnum",
                         ),
                         color = tint,
-                        maxLines = 1,
                     )
                 }
             }
@@ -379,7 +378,7 @@ private fun WatchProviderLimitCard(
 
             if (showCheckedAgo) {
                 usageCheckedAgo(limits.checkedAt, now)?.let { ago ->
-                    Text(
+                    RollingNumericText(
                         text = ago,
                         style = TrefoilType.meta.copy(fontSize = 9.5.sp),
                         color = c.muted,
@@ -393,9 +392,10 @@ private fun WatchProviderLimitCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text(
-                        text = "#${orderIndex + 1}",
-                        style = TrefoilType.meta.copy(fontSize = 10.sp, fontFeatureSettings = "tnum"),
+                    RollingNumberText(
+                        value = orderIndex + 1,
+                        prefix = "#",
+                        style = TrefoilType.meta.copy(fontSize = 10.sp),
                         color = c.muted,
                     )
                     Row(
@@ -478,15 +478,13 @@ private fun WatchLimitWindowRow(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            Text(
+            RollingNumericText(
                 text = remainingLabel,
                 style = TrefoilType.meta.copy(
                     fontSize = 10.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    fontFeatureSettings = "tnum",
                 ),
                 color = tint,
-                maxLines = 1,
             )
         }
         WatchQuotaBar(
@@ -496,12 +494,12 @@ private fun WatchLimitWindowRow(
             height = 5.dp,
         )
         if (!detailLine.isNullOrBlank()) {
-            Text(
+            RollingNumericText(
                 text = detailLine,
                 style = TrefoilType.meta.copy(fontSize = 9.5.sp),
                 color = if (reached) c.text.copy(alpha = 0.85f) else c.muted,
-                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                allowTrailingEllipsis = true,
             )
         }
     }
@@ -581,23 +579,21 @@ internal fun WatchProviderQuotaStrip(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
-                        Text(
+                        RollingNumericText(
                             text = if (reached) tr("0% · full", "0%") else "$remaining%",
                             style = TrefoilType.meta.copy(
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                fontFeatureSettings = "tnum",
                             ),
                             color = tint,
-                            maxLines = 1,
                         )
                         if (!reset.isNullOrBlank()) {
-                            Text(
+                            RollingNumericText(
                                 text = "· $reset",
                                 style = TrefoilType.meta.copy(fontSize = 9.5.sp),
                                 color = c.muted,
-                                maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                                allowTrailingEllipsis = true,
                             )
                         }
                     }

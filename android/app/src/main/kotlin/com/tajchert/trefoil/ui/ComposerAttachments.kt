@@ -223,15 +223,15 @@ internal fun AttachmentUploadProgressBar(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = "${progress.percent}%",
+            RollingNumberText(
+                value = progress.percent,
                 style = TrefoilType.mono.copy(
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.Medium,
-                    fontFeatureSettings = "tnum",
                     color = c.blue,
                 ),
-                maxLines = 1,
+                color = c.blue,
+                suffix = "%",
             )
         }
         Box(

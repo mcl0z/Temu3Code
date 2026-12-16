@@ -289,16 +289,15 @@ private fun ComposerWorkTimerLeaf(startedAt: Long) {
     val now = rememberThreadWorkClock(true)
     val elapsed = workingTimerLabel(now - startedAt)
     val accessibility = tr("Working for $elapsed", "已工作 $elapsed")
-    Text(
+    RollingNumericText(
         text = elapsed,
-        modifier = Modifier.semantics { contentDescription = accessibility },
         style = TrefoilType.meta.copy(
             fontSize = 11.sp,
             fontWeight = FontWeight.Medium,
             fontFeatureSettings = "tnum",
         ),
         color = c.text.copy(alpha = 0.86f),
-        maxLines = 1,
+        contentDescription = accessibility,
     )
 }
 
@@ -313,11 +312,10 @@ private fun SubagentGroupElapsedLeaf(
     val now = rememberThreadWorkClock(live)
     val latest = if (live) now else settledEndMs ?: return
     val text = (latest - earliestStartMs).coerceAtLeast(0L).takeIf { it > 0L }?.let(::formatSubagentDuration) ?: return
-    Text(
+    RollingNumericText(
         text = text,
         style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Normal, fontFeatureSettings = "tnum"),
         color = c.muted,
-        maxLines = 1,
     )
 }
 
@@ -334,7 +332,7 @@ private fun SubagentElapsedLeaf(
     val now = rememberThreadWorkClock(ticking)
     val end = if (ticking) now else endMs ?: return
     val text = (end - startMs).coerceAtLeast(0L).takeIf { it > 0L }?.let(::formatSubagentDuration) ?: return
-    Text(text, style = style, color = c.muted, maxLines = 1)
+    RollingNumericText(text = text, style = style, color = c.muted)
 }
 
 /**
@@ -422,7 +420,7 @@ internal fun ComposerAgentsPill(
                 modifier = Modifier.size(12.dp),
                 tint = if (running) c.blue else c.muted,
             )
-            Text(
+            RollingNumericText(
                 text = displayLabel,
                 style = TrefoilType.meta.copy(
                     fontSize = 11.sp,
@@ -430,7 +428,6 @@ internal fun ComposerAgentsPill(
                     fontFeatureSettings = "tnum",
                 ),
                 color = c.text.copy(alpha = 0.86f),
-                maxLines = 1,
             )
         }
     }
@@ -525,14 +522,14 @@ internal fun BackgroundWorkRow(
             ) {
                 SubagentAvatarStack(agents = matchedAgents, ringColor = c.bg)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                    Text(
+                    RollingNumericText(
                         text = countLabel,
                         style = TrefoilType.meta.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
                         color = c.text,
-                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        allowTrailingEllipsis = true,
                     )
-                    Text(
+                    RollingNumericText(
                         text = statusSummary,
                         style = TrefoilType.meta.copy(
                             fontSize = 12.sp,
@@ -544,8 +541,8 @@ internal fun BackgroundWorkRow(
                             anyActive -> c.blue
                             else -> c.muted
                         },
-                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        allowTrailingEllipsis = true,
                     )
                 }
                 SubagentGroupElapsedLeaf(earliestStartMs = earliestStartMs, settledEndMs = settledEndMs, live = anyActive)
@@ -918,15 +915,15 @@ internal fun SubagentGroupRows(
         ) {
             SubagentAvatarStack(agents = agents, ringColor = c.bg)
             Column(Modifier.weight(1f).graphicsLayer { alpha = headerAlpha }, verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                Text(
+                RollingNumericText(
                     text = label,
                     style = TrefoilType.meta.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
                     color = c.text,
-                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    allowTrailingEllipsis = true,
                 )
                 if (statusSummary.isNotEmpty()) {
-                    Text(
+                    RollingNumericText(
                         text = statusSummary,
                         style = TrefoilType.meta.copy(
                             fontSize = 11.5.sp,
@@ -939,8 +936,8 @@ internal fun SubagentGroupRows(
                             anyFailed -> c.red.copy(alpha = 0.85f)
                             else -> c.muted
                         },
-                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        allowTrailingEllipsis = true,
                     )
                 }
             }
@@ -1028,11 +1025,11 @@ private fun SubagentAvatarStack(agents: List<Subagent>, ringColor: androidx.comp
                     .border(1.dp, c.line, CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = "+$overflow",
-                    style = TrefoilType.meta.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"),
+                RollingNumberText(
+                    value = overflow,
+                    style = TrefoilType.meta.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
                     color = c.muted,
-                    maxLines = 1,
+                    prefix = "+",
                 )
             }
         }
@@ -1108,7 +1105,7 @@ internal fun SubagentTimelineRowContent(
         }
         if (row.showStatus) Text(row.statusLabel, style = trailing, color = if (row.failed) failedColor else c.muted, maxLines = 1)
         if (elapsedContent != null) elapsedContent()
-        else if (row.elapsed != null) Text(row.elapsed, style = trailing, color = c.muted, maxLines = 1)
+        else if (row.elapsed != null) RollingNumericText(text = row.elapsed, style = trailing, color = c.muted)
         if (onClick != null) Icon(TfIcons.ChevronRight, null, Modifier.size(14.dp), tint = if (pending != null) c.amber else c.muted.copy(alpha = .7f))
     }
 }

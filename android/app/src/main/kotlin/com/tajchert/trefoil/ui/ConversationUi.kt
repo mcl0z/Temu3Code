@@ -1586,7 +1586,7 @@ private fun ConversationHeader(
             else if (onBack != null) TfTooltip(backDescription(otherNeedsYou)) {
                 IconButton(onClick = onBack, modifier = Modifier.size(backSize).focusRing().handPointer()) {
                     BadgedBox(badge = {
-                        if (otherNeedsYou > 0) Badge(Modifier.clearAndSetSemantics {}, containerColor = c.amber, contentColor = c.onAccent) { Text(if (otherNeedsYou > 9) "9+" else otherNeedsYou.toString()) }
+                        if (otherNeedsYou > 0) Badge(Modifier.clearAndSetSemantics {}, containerColor = c.amber, contentColor = c.onAccent) { RollingNumericText(if (otherNeedsYou > 9) "9+" else otherNeedsYou.toString()) }
                     }) { Icon(TfIcons.Back, backDescription(otherNeedsYou), Modifier.size(22.dp)) }
                 }
             }

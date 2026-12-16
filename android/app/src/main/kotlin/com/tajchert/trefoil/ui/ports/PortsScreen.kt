@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.core.model.PortForward
 import com.tajchert.trefoil.core.model.PortForwardError
 import com.tajchert.trefoil.core.model.PortForwardStatus
+import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.SectionLabel
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfIcons
@@ -304,9 +305,14 @@ private fun ForwardStateLine(forward: PortForward?) {
         forward.activeConnections > 0 -> c.green to tr("Forwarded to localhost:${local!!} · ${forward.activeConnections} open", "已转发至 localhost:$local · ${forward.activeConnections} 个连接")
         else -> c.green to tr("Forwarded to localhost:${local!!}", "已转发至 localhost:$local")
     }
+    val isLiveCountLine = forward != null && forward.status != PortForwardStatus.Failed && forward.status != PortForwardStatus.Starting && error == null
     Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Box(Modifier.padding(top = 6.dp).size(8.dp).background(color, CircleShape))
-        Text(text, style = TrefoilType.meta, color = if (forward == null) c.muted else color, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        if (isLiveCountLine) {
+            RollingNumericText(text, style = TrefoilType.meta, color = color, overflow = TextOverflow.Ellipsis, allowTrailingEllipsis = true)
+        } else {
+            Text(text, style = TrefoilType.meta, color = if (forward == null) c.muted else color, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        }
     }
 }
 

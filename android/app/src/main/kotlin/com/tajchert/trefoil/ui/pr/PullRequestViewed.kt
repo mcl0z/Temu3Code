@@ -29,6 +29,7 @@ import com.tajchert.trefoil.core.model.ConnectionStatus
 import com.tajchert.trefoil.core.model.DiffDocument
 import com.tajchert.trefoil.core.model.DiffRow
 import com.tajchert.trefoil.core.model.PrFilesViewed
+import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfChip
 import com.tajchert.trefoil.ui.TrefoilType
@@ -271,11 +272,14 @@ internal fun ViewedFilesBar(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
+            RollingNumericText(
                 // A truncated host list may omit viewed files, so the count is a lower bound.
-                summary,
-                style = TrefoilType.meta, color = c.muted,
-                modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                text = summary,
+                modifier = Modifier.weight(1f),
+                style = TrefoilType.meta,
+                color = c.muted,
+                overflow = TextOverflow.Ellipsis,
+                allowTrailingEllipsis = true,
             )
             TfChip(tr("Hide viewed", "隐藏已查看"), onClick = { onHideViewedChange(!hideViewed) }, selected = hideViewed, dense = true)
             TfChip(tr("Mark files", "标记文件"), onClick = { listOpen = !listOpen }, selected = listOpen, dense = true)

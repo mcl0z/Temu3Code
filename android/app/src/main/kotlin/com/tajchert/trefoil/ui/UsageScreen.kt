@@ -599,7 +599,7 @@ private fun UsageWindow(window: UsageLimitWindow, now: Long) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(window.label, Modifier.weight(1f), style = TrefoilType.meta, color = c.text)
-            Text(remainingLabel, style = TrefoilType.meta, color = color)
+            RollingNumericText(text = remainingLabel, style = TrefoilType.meta, color = color)
         }
         // A reached limit shows a full red bar: the pace tick says nothing once nothing is left.
         UsageBar(if (reached) 1f else remaining / 100f, color, Modifier.semantics { stateDescription = remainingLabel },
@@ -703,7 +703,11 @@ private fun UsageHero(report: UsageReport, cost: Boolean, modifier: Modifier = M
     val estimatedText = tr("Estimated from model pricing", "根据模型定价估算")
     val cacheSavedText = tr("Cache saved ${formatUsageUsd(report.cacheSavingsUsd)}", "缓存已节省 ${formatUsageUsd(report.cacheSavingsUsd)}")
     Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(if (cost) formatUsageUsd(report.totalCostUsd) else formatUsageTokens(report.tokens.total), style = MaterialTheme.typography.headlineLarge, color = c.text)
+        RollingNumericText(
+            text = if (cost) formatUsageUsd(report.totalCostUsd) else formatUsageTokens(report.tokens.total),
+            style = MaterialTheme.typography.headlineLarge,
+            color = c.text,
+        )
         if (cost && wide) {
             // One wrapped line instead of two stacked notes.
             Text(buildAnnotatedString {
@@ -745,11 +749,13 @@ private fun UsageHistoryCard(report: UsageReport, cost: Boolean, range: UsageRan
 private fun UsageDayReadout(day: UsageDayTotal?, cost: Boolean, format: UsageDayFormat, modifier: Modifier = Modifier) {
     val c = Tf.colors
     val hintText = if (cost) tr("Tap a bar to see a day's cost", "点击柱条查看当日费用") else tr("Tap a bar to see a day's tokens", "点击柱条查看当日 Token")
-    Text(
-        day?.let { "${usageDayTitle(it.day, format.locale, format.patterns)} · ${usageDayAmount(it, cost)}" } ?: hintText,
-        modifier.semantics { liveRegion = LiveRegionMode.Polite }
+    val readoutText = day?.let { "${usageDayTitle(it.day, format.locale, format.patterns)} · ${usageDayAmount(it, cost)}" } ?: hintText
+    RollingNumericText(
+        text = readoutText,
+        modifier = modifier.semantics { liveRegion = LiveRegionMode.Polite }
             .then(if (day != null) Modifier.background(c.accentSoft, RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 6.dp) else Modifier),
-        style = TrefoilType.meta, color = if (day != null) c.accent else c.muted,
+        style = TrefoilType.meta,
+        color = if (day != null) c.accent else c.muted,
     )
 }
 
@@ -802,7 +808,11 @@ private fun UsageBreakdownRow(row: UsageBreakdown, report: UsageReport, cost: Bo
             ProviderMark(usageProviderDriver(row.provider), null, Modifier.size(18.dp))
             Text(row.model ?: usageProviderLabel(row.provider), Modifier.weight(1f), style = TrefoilType.meta, color = Tf.colors.text,
                 maxLines = if (singleLine) 1 else Int.MAX_VALUE, overflow = if (singleLine) TextOverflow.Ellipsis else TextOverflow.Clip)
-            Text(usageBreakdownValue(if (cost) formatUsageUsd(row.costUsd) else formatUsageTokens(row.tokens.total), value, total), style = TrefoilType.mono, color = Tf.colors.text)
+            RollingNumericText(
+                text = usageBreakdownValue(if (cost) formatUsageUsd(row.costUsd) else formatUsageTokens(row.tokens.total), value, total),
+                style = TrefoilType.mono,
+                color = Tf.colors.text,
+            )
         }
         UsageBar(usageShare(value, total), Tf.colors.green)
     }
@@ -837,10 +847,11 @@ private fun UsageDailyChart(
     val color = Tf.colors.green
     val baseline = Tf.colors.line
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (readout) Text(
-            selected?.let { "${usageDayTitle(it.day, locale, patterns)} · ${amount(it)}" } ?: tapHint,
-            Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-            style = TrefoilType.meta, color = if (selected != null) Tf.colors.text else Tf.colors.muted,
+        if (readout) RollingNumericText(
+            text = selected?.let { "${usageDayTitle(it.day, locale, patterns)} · ${amount(it)}" } ?: tapHint,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            style = TrefoilType.meta,
+            color = if (selected != null) Tf.colors.text else Tf.colors.muted,
         )
         Row(Modifier.fillMaxWidth().height(height).semantics { contentDescription = description }) {
             days.forEach { day ->

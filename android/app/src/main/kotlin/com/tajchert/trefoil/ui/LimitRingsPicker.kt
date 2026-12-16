@@ -341,10 +341,11 @@ internal fun LimitRingsPickerDialog(
                                             )
                                         }
                                     }
-                                    Text(
-                                        "${option.arc.remainingPercent}%",
-                                        style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"),
+                                    RollingNumberText(
+                                        value = option.arc.remainingPercent,
+                                        style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold),
                                         color = paceColor,
+                                        suffix = "%",
                                     )
                                     if (isChosenHere) {
                                         Icon(TfIcons.Check, null, Modifier.size(16.dp), tint = c.accent)
@@ -464,11 +465,11 @@ private fun LimitRingSlotRow(
                             overflow = TextOverflow.Ellipsis,
                         )
                         if (arc != null && paceColor != null) {
-                            Text(
-                                "${arc.remainingPercent}%",
-                                style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"),
+                            RollingNumberText(
+                                value = arc.remainingPercent,
+                                style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold),
                                 color = paceColor,
-                                maxLines = 1,
+                                suffix = "%",
                             )
                         }
                     } else {
@@ -670,10 +671,11 @@ internal fun LimitRingsOverviewCard(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Text(
-                                "${arc.remainingPercent}%",
-                                style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"),
+                            RollingNumberText(
+                                value = arc.remainingPercent,
+                                style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
                                 color = paceColor,
+                                suffix = "%",
                             )
                         }
                     }
