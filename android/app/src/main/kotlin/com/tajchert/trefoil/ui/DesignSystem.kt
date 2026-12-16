@@ -332,43 +332,37 @@ fun StatusDot(color: Color, modifier: Modifier = Modifier, size: Dp = 8.dp) {
     Box(modifier.size(size).background(color, CircleShape))
 }
 
-/** Optional shared rotation clock (0f..360f) for active [WorkingSpinner] instances in the same subtree. */
+/** Optional shared morphing phase clock (0f..Md3MorphShapeCount) for active [WorkingSpinner] instances in the same subtree. */
 val LocalSharedWorkingSpinnerAngle = compositionLocalOf<State<Float>?> { null }
 
-/** Runs a single shared 1.1s 0°..360° rotation clock when [active] and animations are enabled, or returns null. */
+/** Runs a single shared MD3 Expressive morph clock when [active] and animations are enabled, or returns null. */
 @Composable
 internal fun rememberSharedWorkingSpinnerAngle(active: Boolean): State<Float>? =
     if (active && !rememberAnimationsOff()) {
         rememberInfiniteTransition(label = "sharedSpinner").animateFloat(
             initialValue = 0f,
-            targetValue = 360f,
-            animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart),
-            label = "sharedSpinnerAngle",
+            targetValue = Md3MorphShapeCount.toFloat(),
+            animationSpec = infiniteRepeatable(
+                tween(MD3_MORPH_STEP_MS * Md3MorphShapeCount, easing = LinearEasing),
+                RepeatMode.Restart,
+            ),
+            label = "sharedSpinnerPhase",
         )
     } else {
         null
     }
 
-/** The design's working spinner: a 216° arc rotating once per 1.1s, blue by default. */
+/** App-wide working/loading indicator powered by the Material 3 Expressive morphing indicator. */
 @Composable
 fun WorkingSpinner(modifier: Modifier = Modifier, size: Dp = 16.dp, color: Color = Tf.colors.blue, animated: Boolean = true) {
-    val sharedAngle = if (animated) LocalSharedWorkingSpinnerAngle.current else null
-    val angleState: State<Float>? = if (animated) {
-        sharedAngle ?: rememberInfiniteTransition(label = "spinner").animateFloat(
-            0f,
-            360f,
-            infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart),
-            label = "angle",
-        )
-    } else null
-    Canvas(modifier.size(size).graphicsLayer { rotationZ = angleState?.value ?: -54f }) {
-        val stroke = this.size.minDimension * 2.6f / 24f
-        val inset = this.size.minDimension * 4f / 24f
-        drawArc(color, startAngle = 0f, sweepAngle = 216f, useCenter = false,
-            topLeft = androidx.compose.ui.geometry.Offset(inset, inset),
-            size = androidx.compose.ui.geometry.Size(this.size.width - 2 * inset, this.size.height - 2 * inset),
-            style = Stroke(stroke, cap = StrokeCap.Round))
-    }
+    val sharedPhase = if (animated) LocalSharedWorkingSpinnerAngle.current else null
+    Md3MorphingLoadingIndicator(
+        modifier = modifier,
+        size = size,
+        color = color,
+        animated = animated,
+        sharedPhase = sharedPhase,
+    )
 }
 
 /* ---------- Chips, pills, labels ---------- */
@@ -401,11 +395,11 @@ fun TfChip(
         Row(Modifier.height(36.dp).padding(horizontal = if (dense) 10.dp else 14.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(if (dense) 5.dp else 8.dp)) {
             leading?.invoke()
-            Text(label, fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.Medium, fontSize = 14.sp, maxLines = 1)
+            Text(label, color = contentColor, fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.Medium, fontSize = 14.sp, maxLines = 1)
             if (count != null) RollingNumberText(
                 value = count,
                 style = TrefoilType.meta.copy(fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 12.sp),
-                color = LocalContentColor.current.copy(alpha = .72f),
+                color = contentColor.copy(alpha = .78f),
             )
             trailing?.invoke()
         }

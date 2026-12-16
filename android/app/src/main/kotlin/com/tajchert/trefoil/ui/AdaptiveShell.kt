@@ -183,15 +183,26 @@ internal fun ColumnScope.ShellMenuItems(state: ClientState, actions: ShellAction
 @Composable
 internal fun ConnectionBanner(state: ClientState, reconnect: () -> Unit, modifier: Modifier = Modifier) {
     val failed = state.error != null
+    val connected = state.connection == ConnectionStatus.Connected
     val connecting = state.connection == ConnectionStatus.Connecting || state.connection == ConnectionStatus.Reconnecting
     var delayed by remember(state.environment?.id, connecting) { mutableStateOf(false) }
     LaunchedEffect(state.environment?.id, connecting) {
         if (connecting) { delay(1_500); delayed = true }
     }
-    if (!failed && (state.connection == ConnectionStatus.Connected || state.environment == null || (connecting && !delayed))) return
+    // Transient action notices (e.g. "The thread changed; try again") while the socket itself is still Connected
+    // should not sit permanently as a scary red reconnect banner.
+    var dismissedNotice by remember(state.error, connected) { mutableStateOf(false) }
+    LaunchedEffect(state.error, connected) {
+        if (connected && state.error != null) {
+            delay(4_500)
+            dismissedNotice = true
+        }
+    }
+    if (connected && dismissedNotice) return
+    if (!failed && (connected || state.environment == null || (connecting && !delayed))) return
     val c = Tf.colors
-    val tone = if (failed) c.red else c.amber
-    val background = if (failed) c.red.copy(alpha = if (c.isDark) .16f else .10f).compositeOver(c.bg) else c.amberSoft
+    val tone = if (failed && !connected) c.red else c.amber
+    val background = if (failed && !connected) c.red.copy(alpha = if (c.isDark) .16f else .10f).compositeOver(c.bg) else c.amberSoft
     val message = state.error ?: when {
         state.connection == ConnectionStatus.Reconnecting -> tr("Reconnecting…", "正在重连…")
         state.connection == ConnectionStatus.Connecting -> tr("Connecting…", "正在连接…")
@@ -201,7 +212,15 @@ internal fun ConnectionBanner(state: ClientState, reconnect: () -> Unit, modifie
         .height(48.dp).padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         if (connecting) WorkingSpinner(size = 16.dp, color = tone) else StatusDot(tone)
         Text(message, Modifier.weight(1f).padding(vertical = 8.dp), style = TrefoilType.meta, color = c.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        if (state.environment != null) TextButton(onClick = reconnect, enabled = !connecting && !state.busy, colors = ButtonDefaults.textButtonColors(contentColor = tone),
-            contentPadding = PaddingValues(horizontal = 12.dp)) { Text(tr("Reconnect", "重新连接"), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 14.sp) }
+        if (connected && failed) {
+            TextButton(
+                onClick = { dismissedNotice = true },
+                colors = ButtonDefaults.textButtonColors(contentColor = tone),
+                contentPadding = PaddingValues(horizontal = 12.dp),
+            ) { Text(tr("Dismiss", "知道了"), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 14.sp) }
+        } else if (state.environment != null) {
+            TextButton(onClick = reconnect, enabled = !connecting && !state.busy, colors = ButtonDefaults.textButtonColors(contentColor = tone),
+                contentPadding = PaddingValues(horizontal = 12.dp)) { Text(tr("Reconnect", "重新连接"), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 14.sp) }
+        }
     }
 }

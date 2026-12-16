@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-private const val FRESH_THREAD_WAIT_MS = 3_000L
+private const val FRESH_THREAD_WAIT_MS = 6_000L
 /** After a route verifies, how long better-ranked routes still in flight may take to answer before it is chosen. */
 internal const val ROUTE_HEAD_START_MS = 500L
 private const val LINK_STATE_TIMEOUT_MS = 5_000L
@@ -31,13 +31,13 @@ internal const val THREAD_REFRESH_INTERVAL_MS = 400L
 /** Minimum gap between UI projection publishes for consecutive pure `text-delta` chunks; non-delta events and `done` flush immediately. */
 internal const val THREAD_TEXT_DELTA_BATCH_MS = 32L
 /** T3 `UNANSWERED_REQUEST_CHECK_EVERY`: a request no frame has followed for this long checks the socket ([probeStalledSocket]). */
-internal const val UNANSWERED_REQUEST_MS = 1_000L
+internal const val UNANSWERED_REQUEST_MS = 1_500L
 /** T3 `SILENT_SOCKET_CHECK_AFTER`: a socket probe still unanswered this long asks the host over HTTP. */
-internal const val SILENT_SOCKET_CHECK_AFTER_MS = 500L
+internal const val SILENT_SOCKET_CHECK_AFTER_MS = 1_000L
 /** T3 `SILENT_SOCKET_RECHECK_EVERY`: a radio still waking up or a stale pooled connection can fail one host check. */
-private const val SILENT_SOCKET_RECHECK_MS = 1_000L
-/** T3 `REMOTE_SILENT_SOCKET_AFTER`: off the LAN one lost packet can stall a live socket for a second. */
-internal const val REMOTE_SILENT_SOCKET_AFTER_MS = 2_500L
+private const val SILENT_SOCKET_RECHECK_MS = 1_500L
+/** T3 `REMOTE_SILENT_SOCKET_AFTER`: off the LAN (e.g. 5G/tunnel), tolerate brief TCP stalls and large snapshot replies before dropping a live socket. */
+internal const val REMOTE_SILENT_SOCKET_AFTER_MS = 7_500L
 private const val UNSUPPORTED_PROTOCOL = "This environment does not support orchestration protocol 2"
 /** Maximum characters kept in memory for one live command-output stream (`orchestration.subscribeCommandOutput`). */
 private const val MAX_COMMAND_OUTPUT_CHARS = 120_000
@@ -112,7 +112,7 @@ class T3Client(
      * Ping interval. T3 `PING_TIMEOUT`: a server busy for a few seconds stops answering pings, so the socket is dropped
      * only when a whole interval (15 s) after a ping brought no frame of any kind.
      */
-    private val heartbeatIntervalMillis: Long = 15_000,
+    private val heartbeatIntervalMillis: Long = 25_000,
     /** T3 `CONNECTION_PROBE_TIMEOUT`: how long [probeStalledSocket] waits for any frame when the host check cannot decide. */
     private val socketProbeTimeoutMillis: Long = 15_000,
     /**

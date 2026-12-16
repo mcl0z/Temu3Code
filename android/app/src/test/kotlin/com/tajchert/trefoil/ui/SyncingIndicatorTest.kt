@@ -141,6 +141,24 @@ class SyncingIndicatorTest {
             ),
         )
 
+        // Active live streaming run on a connected live shell does NOT falsely flash syncing during routine event refetch
+        assertFalse(
+            conversationSyncing(
+                ClientState(
+                    environment = env,
+                    connection = ConnectionStatus.Connected,
+                    selectedThreadId = "t1",
+                    shellLoaded = true,
+                    shellLive = true,
+                    activeRunId = "run-1",
+                    canRead = false,
+                    canWrite = false,
+                    messages = listOf(ConversationMessage("m1", "assistant", "Working…")),
+                ),
+                isDraft = false,
+            ),
+        )
+
         // Fully synced conversation is NOT syncing
         assertFalse(
             conversationSyncing(

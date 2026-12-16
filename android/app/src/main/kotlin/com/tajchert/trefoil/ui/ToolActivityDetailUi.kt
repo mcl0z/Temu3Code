@@ -399,21 +399,12 @@ internal fun ToolActivityDetailCard(
         inNestedBranch -> 0.dp
         else -> 20.dp
     }
-    val innerPadH = if (watchMode) 10.dp else 12.dp
-    val innerPadV = if (watchMode) 8.dp else 10.dp
+    val innerPadH = if (inNestedBranch) 0.dp else if (watchMode) 10.dp else 12.dp
+    val innerPadV = if (inNestedBranch) 2.dp else if (watchMode) 8.dp else 10.dp
     val hasRawJson = inputObj != null || outputObj != null
     var showRawJson by remember(activity.id) { mutableStateOf(false) }
 
-    Surface(
-        shape = cardShape,
-        color = c.s1,
-        contentColor = c.text,
-        border = BorderStroke(
-            1.dp,
-            if (activity.displayFailure) c.red.copy(alpha = 0.35f) else c.line.copy(alpha = 0.85f),
-        ),
-        modifier = Modifier.fillMaxWidth().padding(start = startPad, top = 4.dp, bottom = 6.dp),
-    ) {
+    val detailBody: @Composable () -> Unit = {
         Column(
             Modifier.fillMaxWidth().padding(horizontal = innerPadH, vertical = innerPadV),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -605,6 +596,25 @@ internal fun ToolActivityDetailCard(
                     }
                 }
             }
+        }
+    }
+
+    if (inNestedBranch) {
+        Box(Modifier.fillMaxWidth().padding(start = startPad, top = 2.dp, bottom = 4.dp)) {
+            detailBody()
+        }
+    } else {
+        Surface(
+            shape = cardShape,
+            color = c.s1,
+            contentColor = c.text,
+            border = BorderStroke(
+                1.dp,
+                if (activity.displayFailure) c.red.copy(alpha = 0.35f) else c.line.copy(alpha = 0.85f),
+            ),
+            modifier = Modifier.fillMaxWidth().padding(start = startPad, top = 4.dp, bottom = 6.dp),
+        ) {
+            detailBody()
         }
     }
 }
@@ -858,21 +868,19 @@ private fun FileDiffDetailSection(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (!activity.fileName.isNullOrBlank()) {
-            Surface(shape = RoundedCornerShape(7.dp), color = c.s2, modifier = Modifier.weight(1f, fill = false)) {
-                Row(
-                    Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Icon(TfIcons.File, null, Modifier.size(12.dp), tint = c.muted)
-                    Text(
-                        text = activity.fileName.orEmpty(),
-                        style = TrefoilType.mono.copy(fontSize = 11.5.sp),
-                        color = c.text,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+            Row(
+                Modifier.weight(1f, fill = false).padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(TfIcons.File, null, Modifier.size(12.dp), tint = c.muted)
+                Text(
+                    text = activity.fileName.orEmpty(),
+                    style = TrefoilType.mono.copy(fontSize = 11.5.sp),
+                    color = c.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         } else {
             Spacer(Modifier.weight(1f))
@@ -1177,26 +1185,24 @@ private fun SearchDetailSection(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (!query.isNullOrBlank()) {
-            Surface(shape = RoundedCornerShape(8.dp), color = c.s2, modifier = Modifier.weight(1f, fill = false)) {
-                Row(
-                    Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Icon(
-                        if (iconKind == WorkIcon.WebSearch) TfIcons.Globe else TfIcons.Search,
-                        null,
-                        Modifier.size(13.dp),
-                        tint = c.accent,
-                    )
-                    Text(
-                        text = query,
-                        style = TrefoilType.mono.copy(fontSize = 12.sp),
-                        color = c.text,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+            Row(
+                Modifier.weight(1f, fill = false).padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    if (iconKind == WorkIcon.WebSearch) TfIcons.Globe else TfIcons.Search,
+                    null,
+                    Modifier.size(13.dp),
+                    tint = c.accent,
+                )
+                Text(
+                    text = query,
+                    style = TrefoilType.mono.copy(fontSize = 12.sp),
+                    color = c.text,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         } else {
             Spacer(Modifier.weight(1f))
@@ -1334,21 +1340,19 @@ private fun GenericToolDetailSection(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (!activity.fileName.isNullOrBlank()) {
-            Surface(shape = RoundedCornerShape(7.dp), color = c.s2, modifier = Modifier.weight(1f, fill = false)) {
-                Row(
-                    Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Icon(TfIcons.File, null, Modifier.size(12.dp), tint = c.muted)
-                    Text(
-                        text = activity.fileName.orEmpty(),
-                        style = TrefoilType.mono.copy(fontSize = 11.5.sp),
-                        color = c.text,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+            Row(
+                Modifier.weight(1f, fill = false).padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(TfIcons.File, null, Modifier.size(12.dp), tint = c.muted)
+                Text(
+                    text = activity.fileName.orEmpty(),
+                    style = TrefoilType.mono.copy(fontSize = 11.5.sp),
+                    color = c.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         } else {
             Spacer(Modifier.weight(1f))

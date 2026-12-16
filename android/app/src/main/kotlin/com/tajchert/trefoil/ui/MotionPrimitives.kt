@@ -26,8 +26,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInParent
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
 /**
@@ -148,6 +150,7 @@ internal fun <K : Any> Modifier.slidingPillIndicator(
     state: SlidingPillIndicatorState<K>,
     selectedKey: K?,
     color: Color,
+    pillHeight: Dp = 36.dp,
 ): Modifier = composed {
     val animationsOff = rememberAnimationsOff()
     val target = state.boundsFor(selectedKey)
@@ -191,14 +194,17 @@ internal fun <K : Any> Modifier.slidingPillIndicator(
 
     this.drawBehind {
         val width = widthState.value
-        val height = heightState.value
+        val measuredHeight = heightState.value
         val alpha = alphaState.value
-        if (width <= 0.5f || height <= 0.5f || alpha <= 0.01f) return@drawBehind
-        val corner = height / 2f
+        if (width <= 0.5f || measuredHeight <= 0.5f || alpha <= 0.01f) return@drawBehind
+        // Material3 interactive Surfaces inflate touch targets to 48dp; centre the visible pill to its true height.
+        val visibleHeight = minOf(measuredHeight, pillHeight.toPx())
+        val topOffset = topState.value + (measuredHeight - visibleHeight) * 0.5f
+        val corner = visibleHeight / 2f
         drawRoundRect(
             color = color.copy(alpha = color.alpha * alpha),
-            topLeft = Offset(leftState.value, topState.value),
-            size = Size(width, height),
+            topLeft = Offset(leftState.value, topOffset),
+            size = Size(width, visibleHeight),
             cornerRadius = CornerRadius(corner, corner),
         )
     }

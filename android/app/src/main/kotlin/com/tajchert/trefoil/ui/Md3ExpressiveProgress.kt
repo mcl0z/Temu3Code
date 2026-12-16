@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,7 +57,21 @@ private val Md3ExpressiveShapes = listOf(
 )
 
 private const val MORPH_SAMPLES = 48
-private const val MORPH_STEP_MS = 650
+internal const val MD3_MORPH_STEP_MS = 650
+internal val Md3MorphShapeCount: Int = Md3ExpressiveShapes.size
+
+private val PrecomputedMd3Shapes: List<FloatArray> by lazy(LazyThreadSafetyMode.NONE) {
+    val step = (2.0 * PI / MORPH_SAMPLES).toFloat()
+    Md3ExpressiveShapes.map { shape ->
+        FloatArray(MORPH_SAMPLES * 2).also { arr ->
+            for (i in 0 until MORPH_SAMPLES) {
+                val (x, y) = sampleMorphPoint(shape, i * step)
+                arr[i * 2] = x
+                arr[i * 2 + 1] = y
+            }
+        }
+    }
+}
 
 private fun sampleMorphPoint(shape: Md3MorphShape, theta: Float): Pair<Float, Float> {
     val wave = cos(shape.lobes * (theta + shape.phase))
@@ -86,41 +101,33 @@ internal fun Md3MorphingLoadingIndicator(
     modifier: Modifier = Modifier,
     size: Dp = 20.dp,
     color: Color = Tf.colors.accent,
+    animated: Boolean = true,
+    sharedPhase: State<Float>? = null,
 ) {
-    val animationsOff = rememberAnimationsOff()
-    val shapeCount = Md3ExpressiveShapes.size
+    val animationsOff = !animated || rememberAnimationsOff()
+    val shapeCount = Md3MorphShapeCount
     val cycleState = if (animationsOff) {
         null
     } else {
-        rememberInfiniteTransition(label = "md3-morph").animateFloat(
+        sharedPhase ?: rememberInfiniteTransition(label = "md3-morph").animateFloat(
             initialValue = 0f,
             targetValue = shapeCount.toFloat(),
             animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = MORPH_STEP_MS * shapeCount, easing = LinearEasing),
+                animation = tween(durationMillis = MD3_MORPH_STEP_MS * shapeCount, easing = LinearEasing),
                 repeatMode = RepeatMode.Restart,
             ),
             label = "md3-morph-phase",
         )
     }
 
-    val precomputed = remember {
-        val step = (2.0 * PI / MORPH_SAMPLES).toFloat()
-        Md3ExpressiveShapes.map { shape ->
-            FloatArray(MORPH_SAMPLES * 2).also { arr ->
-                for (i in 0 until MORPH_SAMPLES) {
-                    val (x, y) = sampleMorphPoint(shape, i * step)
-                    arr[i * 2] = x
-                    arr[i * 2 + 1] = y
-                }
-            }
-        }
-    }
+    val precomputed = PrecomputedMd3Shapes
     val path = remember { Path() }
     val interpX = remember { FloatArray(MORPH_SAMPLES) }
     val interpY = remember { FloatArray(MORPH_SAMPLES) }
 
     Canvas(modifier.size(size)) {
-        val phase = cycleState?.value ?: 0f
+        val rawPhase = cycleState?.value ?: 0f
+        val phase = ((rawPhase % shapeCount) + shapeCount) % shapeCount
         val idx = phase.toInt().coerceIn(0, shapeCount - 1)
         val nextIdx = (idx + 1) % shapeCount
         val localFraction = (phase - idx).coerceIn(0f, 1f)

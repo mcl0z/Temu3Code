@@ -3263,6 +3263,12 @@ internal fun conversationSyncing(state: ClientState, isDraft: Boolean): Boolean 
     if (state.connection == ConnectionStatus.Connecting || state.connection == ConnectionStatus.Reconnecting) return true
     if (state.connection == ConnectionStatus.Connected) {
         if (state.shellLoaded && !state.shellLive) return true
+        // When a run is already live on a connected live shell with messages on screen, brief
+        // event-triggered refetches momentarily drop canRead/canWrite; do not flash "Syncing…" at the bottom.
+        val activelyStreamingRun = state.shellLive &&
+            state.messages.isNotEmpty() &&
+            (state.activeRunId != null || state.runs.any { !it.turnEnded })
+        if (activelyStreamingRun) return false
         // Real T3Client holds canRead=false & canWrite=false while fetching the thread's live
         // snapshot (both when messages are empty AND when stale cached messages are displayed).
         val awaitingThreadSync = !state.canRead && !state.canWrite &&
