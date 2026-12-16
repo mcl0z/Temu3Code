@@ -501,17 +501,19 @@ internal fun ThreadFilterChips(filter: ThreadFilter, counts: Map<ThreadFilter, I
     val c = Tf.colors
     var projectsOpen by remember { mutableStateOf(false) }
     val scroll = rememberScrollState()
+    val pillState = rememberSlidingPillIndicatorState<ThreadFilter>()
     // The 48dp strip is unchanged (4 + 36 + 8): centring the chips lets their 48dp touch area fit inside it without adding header height.
     Row(Modifier.fillMaxWidth()
         .then(if (tabletChrome) Modifier.scrollEdgeFades(scroll, c.bg, ChipFadeWidth) else Modifier)
         .horizontalScroll(scroll)
-        .padding(start = if (tabletChrome) 8.dp else 16.dp, end = if (tabletChrome) 8.dp else 16.dp, top = if (tabletChrome) 6.dp else 4.dp, bottom = if (tabletChrome) 6.dp else 8.dp),
+        .padding(start = if (tabletChrome) 8.dp else 16.dp, end = if (tabletChrome) 8.dp else 16.dp, top = if (tabletChrome) 6.dp else 4.dp, bottom = if (tabletChrome) 6.dp else 8.dp)
+        .slidingPillIndicator(pillState, filter, c.text),
         horizontalArrangement = Arrangement.spacedBy(if (tabletChrome) 5.dp else 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        TfChip(tr("All", "全部"), { onFilter(ThreadFilter.All) }, selected = filter == ThreadFilter.All, count = counts[ThreadFilter.All], dense = tabletChrome)
-        TfChip(tr("Needs you", "需要处理"), { onFilter(if (filter == ThreadFilter.NeedsYou) ThreadFilter.All else ThreadFilter.NeedsYou) }, selected = filter == ThreadFilter.NeedsYou,
-            count = counts[ThreadFilter.NeedsYou], leading = { StatusDot(c.amber) }, dense = tabletChrome)
-        TfChip(tr("Working", "处理中"), { onFilter(if (filter == ThreadFilter.Working) ThreadFilter.All else ThreadFilter.Working) }, selected = filter == ThreadFilter.Working,
-            count = counts[ThreadFilter.Working], leading = { StatusDot(c.blue) }, dense = tabletChrome)
+        TfChip(tr("All", "全部"), { onFilter(ThreadFilter.All) }, Modifier.slidingPillItem(pillState, ThreadFilter.All), selected = filter == ThreadFilter.All, count = counts[ThreadFilter.All], dense = tabletChrome, drawSelectedContainer = false)
+        TfChip(tr("Needs you", "需要处理"), { onFilter(if (filter == ThreadFilter.NeedsYou) ThreadFilter.All else ThreadFilter.NeedsYou) }, Modifier.slidingPillItem(pillState, ThreadFilter.NeedsYou), selected = filter == ThreadFilter.NeedsYou,
+            count = counts[ThreadFilter.NeedsYou], leading = { StatusDot(c.amber) }, dense = tabletChrome, drawSelectedContainer = false)
+        TfChip(tr("Working", "处理中"), { onFilter(if (filter == ThreadFilter.Working) ThreadFilter.All else ThreadFilter.Working) }, Modifier.slidingPillItem(pillState, ThreadFilter.Working), selected = filter == ThreadFilter.Working,
+            count = counts[ThreadFilter.Working], leading = { StatusDot(c.blue) }, dense = tabletChrome, drawSelectedContainer = false)
         if (projects.isNotEmpty()) Box {
             TfChip(project?.title ?: tr("Project", "项目"), { projectsOpen = true }, selected = project != null,
                 trailing = { Icon(TfIcons.ChevronDown, null, Modifier.size(14.dp)) }, dense = tabletChrome)
@@ -1423,7 +1425,7 @@ internal fun NewThreadFab(enabled: Boolean, onClick: () -> Unit, modifier: Modif
     Box(modifier) {
         TfTooltip(tooltipWithShortcut(newThreadLabel, ShortcutId.NewThread)) {
             Surface(onClick = onClick, enabled = enabled, shape = shape, color = if (enabled) c.accent else c.s2, contentColor = if (enabled) c.onAccent else c.muted,
-                modifier = Modifier.shadow(if (enabled) 8.dp else 0.dp, shape).focusRing(shape).handPointer(enabled).semantics { contentDescription = newThreadLabel; role = Role.Button }) {
+                modifier = Modifier.tactileSpringPress(enabled = enabled, pressedScale = 0.92f).shadow(if (enabled) 8.dp else 0.dp, shape).focusRing(shape).handPointer(enabled).semantics { contentDescription = newThreadLabel; role = Role.Button }) {
                 Box(Modifier.size(56.dp), contentAlignment = Alignment.Center) { Icon(TfIcons.Plus, null, Modifier.size(24.dp)) }
             }
         }

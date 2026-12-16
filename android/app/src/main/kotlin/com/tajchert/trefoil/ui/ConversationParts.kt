@@ -729,7 +729,7 @@ internal fun NestedTreeBranch(
                 .fillMaxWidth()
                 .then(
                     if (animateSize && !animationsOff) {
-                        Modifier.animateContentSize(tween(200, easing = ComposerEmphasizedDecelerate))
+                        Modifier.animateContentSize(TfMotion.SpatialIntSizeSpring)
                     } else {
                         Modifier
                     },
@@ -776,7 +776,7 @@ private fun DisclosureAnimatedContent(
     val animationsOff = rememberAnimationsOff()
     AnimatedVisibility(
         visible = visible,
-        enter = if (animationsOff) EnterTransition.None else expandVertically(tween(200, easing = ComposerEmphasizedDecelerate), expandFrom = expandFrom) + fadeIn(tween(150)),
+        enter = if (animationsOff) EnterTransition.None else expandVertically(TfMotion.SpatialIntSizeSpring, expandFrom = expandFrom) + fadeIn(tween(150)),
         exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(170, easing = ComposerEmphasizedAccelerate), shrinkTowards = expandFrom) + fadeOut(tween(110)),
     ) {
         content()

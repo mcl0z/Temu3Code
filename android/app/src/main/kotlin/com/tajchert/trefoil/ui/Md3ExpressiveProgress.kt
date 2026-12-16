@@ -55,7 +55,7 @@ private val Md3ExpressiveShapes = listOf(
     Md3MorphShape(lobes = 2, amplitude = 0.02f, scaleX = 1.02f, scaleY = 0.84f),// Soft Oval
 )
 
-private const val MORPH_SAMPLES = 72
+private const val MORPH_SAMPLES = 48
 private const val MORPH_STEP_MS = 650
 
 private fun sampleMorphPoint(shape: Md3MorphShape, theta: Float): Pair<Float, Float> {
@@ -248,11 +248,12 @@ internal fun Md3WavyLinearProgressIndicator(
 
         if (endX - startX > 2f) {
             wavePath.reset()
-            val stepPx = 2.5f
+            val stepPx = maxOf(3f, wlPx / 10f)
+            val freq = (2.0 * PI).toFloat() / wlPx
             var x = startX
             var first = true
             while (x <= endX) {
-                val y = cy + sin((x / wlPx) * (2.0 * PI).toFloat() - phase) * amp
+                val y = cy + sin(x * freq - phase) * amp
                 if (first) {
                     wavePath.moveTo(x, y)
                     first = false
@@ -261,7 +262,7 @@ internal fun Md3WavyLinearProgressIndicator(
                 }
                 x += stepPx
             }
-            val endY = cy + sin((endX / wlPx) * (2.0 * PI).toFloat() - phase) * amp
+            val endY = cy + sin(endX * freq - phase) * amp
             wavePath.lineTo(endX, endY)
             drawPath(
                 path = wavePath,

@@ -191,22 +191,24 @@ internal fun contentTransformFor(motion: TransitionMotion, animationsOff: Boolea
     return when (motion) {
         TransitionMotion.None -> ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
         TransitionMotion.Push -> ContentTransform(
-            targetContentEnter = slideInHorizontally(tween(PUSH_DURATION_MS, easing = EmphasizedDecelerate)) { it },
-            initialContentExit = slideOutHorizontally(tween(PUSH_DURATION_MS, easing = EmphasizedDecelerate)) { -(it * BACKGROUND_SLIDE_FRACTION).roundToInt() } +
+            targetContentEnter = slideInHorizontally(TfMotion.SpatialIntOffsetSpring) { it },
+            initialContentExit = slideOutHorizontally(TfMotion.SpatialIntOffsetSpring) { -(it * BACKGROUND_SLIDE_FRACTION).roundToInt() } +
+                scaleOut(TfMotion.DepthScaleSpring, targetScale = 0.97f) +
                 fadeOut(tween(PUSH_DURATION_MS, easing = EmphasizedDecelerate), targetAlpha = BACKGROUND_DIM_ALPHA),
             targetContentZIndex = 1f,
             sizeTransform = null,
         )
         TransitionMotion.Pop -> ContentTransform(
-            targetContentEnter = slideInHorizontally(tween(POP_DURATION_MS, easing = EmphasizedDecelerate)) { -(it * BACKGROUND_SLIDE_FRACTION).roundToInt() } +
+            targetContentEnter = slideInHorizontally(TfMotion.SpatialIntOffsetSpring) { -(it * BACKGROUND_SLIDE_FRACTION).roundToInt() } +
+                scaleIn(TfMotion.DepthScaleSpring, initialScale = 0.97f) +
                 fadeIn(tween(POP_DURATION_MS, easing = EmphasizedDecelerate), initialAlpha = BACKGROUND_DIM_ALPHA),
-            initialContentExit = slideOutHorizontally(tween(POP_DURATION_MS, easing = EmphasizedDecelerate)) { it },
+            initialContentExit = slideOutHorizontally(TfMotion.SpatialIntOffsetSpring) { it },
             targetContentZIndex = -1f,
             sizeTransform = null,
         )
         TransitionMotion.Lateral -> ContentTransform(
             targetContentEnter = fadeIn(tween(LATERAL_FADE_IN_MS, delayMillis = LATERAL_FADE_IN_DELAY_MS, easing = EmphasizedDecelerate)) +
-                scaleIn(tween(LATERAL_SCALE_IN_MS, easing = EmphasizedDecelerate), initialScale = 0.975f),
+                scaleIn(TfMotion.RevealSpring, initialScale = 0.975f),
             initialContentExit = fadeOut(tween(LATERAL_FADE_OUT_MS, easing = EmphasizedAccelerate)),
             targetContentZIndex = 0f,
             sizeTransform = null,
@@ -233,16 +235,18 @@ internal fun threadTransitionTransform(motion: TransitionMotion, animationsOff: 
     return when (motion) {
         TransitionMotion.None -> ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
         TransitionMotion.Push -> ContentTransform(
-            targetContentEnter = slideInHorizontally(tween(THREAD_SLIDE_DURATION_MS, easing = EmphasizedDecelerate)) { it },
-            initialContentExit = slideOutHorizontally(tween(THREAD_SLIDE_DURATION_MS, easing = EmphasizedDecelerate)) { -(it * THREAD_SLIDE_PARALLAX_FRACTION).roundToInt() } +
+            targetContentEnter = slideInHorizontally(TfMotion.SpatialIntOffsetSpring) { it },
+            initialContentExit = slideOutHorizontally(TfMotion.SpatialIntOffsetSpring) { -(it * THREAD_SLIDE_PARALLAX_FRACTION).roundToInt() } +
+                scaleOut(TfMotion.DepthScaleSpring, targetScale = 0.975f) +
                 fadeOut(tween(THREAD_SLIDE_DURATION_MS, easing = EmphasizedDecelerate), targetAlpha = BACKGROUND_DIM_ALPHA),
             targetContentZIndex = 1f,
             sizeTransform = null,
         )
         TransitionMotion.Pop -> ContentTransform(
-            targetContentEnter = slideInHorizontally(tween(THREAD_SLIDE_DURATION_MS, easing = EmphasizedDecelerate)) { -(it * THREAD_SLIDE_PARALLAX_FRACTION).roundToInt() } +
+            targetContentEnter = slideInHorizontally(TfMotion.SpatialIntOffsetSpring) { -(it * THREAD_SLIDE_PARALLAX_FRACTION).roundToInt() } +
+                scaleIn(TfMotion.DepthScaleSpring, initialScale = 0.975f) +
                 fadeIn(tween(THREAD_SLIDE_DURATION_MS, easing = EmphasizedDecelerate), initialAlpha = BACKGROUND_DIM_ALPHA),
-            initialContentExit = slideOutHorizontally(tween(THREAD_SLIDE_DURATION_MS, easing = EmphasizedDecelerate)) { it },
+            initialContentExit = slideOutHorizontally(TfMotion.SpatialIntOffsetSpring) { it },
             targetContentZIndex = -1f,
             sizeTransform = null,
         )
@@ -258,7 +262,7 @@ internal fun threadTransitionTransform(motion: TransitionMotion, animationsOff: 
 /** Horizontal reveal when docking the right-hand side panel beside the conversation. */
 internal fun sidePanelExpandEnter(animationsOff: Boolean): EnterTransition =
     if (animationsOff) EnterTransition.None
-    else expandHorizontally(tween(SIDE_PANEL_EXPAND_MS, easing = FastOutSlowInEasing), expandFrom = Alignment.Start) +
+    else expandHorizontally(TfMotion.SpatialIntSizeSpring, expandFrom = Alignment.Start) +
         fadeIn(tween(SIDE_PANEL_EXPAND_MS, easing = FastOutSlowInEasing))
 
 /** Horizontal collapse when closing the right-hand side panel. */

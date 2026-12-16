@@ -84,28 +84,28 @@ private fun watchRouteTransform(motion: WatchTransitionMotion, animationsOff: Bo
     return when (motion) {
         WatchTransitionMotion.Instant -> ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
         WatchTransitionMotion.Push -> ContentTransform(
-            targetContentEnter = slideInHorizontally(tween(220, easing = EmphasizedDecelerate)) { (it * 0.28f).roundToInt() } +
-                scaleIn(tween(220, easing = EmphasizedDecelerate), initialScale = 0.94f) +
+            targetContentEnter = slideInHorizontally(TfMotion.SpatialIntOffsetSpring) { (it * 0.28f).roundToInt() } +
+                scaleIn(TfMotion.RevealSpring, initialScale = 0.94f) +
                 fadeIn(tween(170, easing = EmphasizedDecelerate)),
-            initialContentExit = slideOutHorizontally(tween(180, easing = EmphasizedAccelerate)) { -(it * 0.16f).roundToInt() } +
-                scaleOut(tween(180, easing = EmphasizedAccelerate), targetScale = 0.94f) +
+            initialContentExit = slideOutHorizontally(TfMotion.SpatialIntOffsetSpring) { -(it * 0.16f).roundToInt() } +
+                scaleOut(TfMotion.DepthScaleSpring, targetScale = 0.94f) +
                 fadeOut(tween(140, easing = EmphasizedAccelerate)),
             targetContentZIndex = 1f,
             sizeTransform = null,
         )
         WatchTransitionMotion.Pop -> ContentTransform(
-            targetContentEnter = slideInHorizontally(tween(200, easing = EmphasizedDecelerate)) { -(it * 0.16f).roundToInt() } +
-                scaleIn(tween(200, easing = EmphasizedDecelerate), initialScale = 0.94f) +
+            targetContentEnter = slideInHorizontally(TfMotion.SpatialIntOffsetSpring) { -(it * 0.16f).roundToInt() } +
+                scaleIn(TfMotion.DepthScaleSpring, initialScale = 0.94f) +
                 fadeIn(tween(160, easing = EmphasizedDecelerate)),
-            initialContentExit = slideOutHorizontally(tween(180, easing = EmphasizedAccelerate)) { (it * 0.28f).roundToInt() } +
-                scaleOut(tween(180, easing = EmphasizedAccelerate), targetScale = 0.94f) +
+            initialContentExit = slideOutHorizontally(TfMotion.SpatialIntOffsetSpring) { (it * 0.28f).roundToInt() } +
+                scaleOut(TfMotion.DepthScaleSpring, targetScale = 0.94f) +
                 fadeOut(tween(140, easing = EmphasizedAccelerate)),
             targetContentZIndex = -1f,
             sizeTransform = null,
         )
         WatchTransitionMotion.Replace -> ContentTransform(
             targetContentEnter = fadeIn(tween(170, easing = EmphasizedDecelerate)) +
-                scaleIn(tween(180, easing = EmphasizedDecelerate), initialScale = 0.96f),
+                scaleIn(TfMotion.RevealSpring, initialScale = 0.96f),
             initialContentExit = fadeOut(tween(120, easing = EmphasizedAccelerate)),
             targetContentZIndex = 0f,
             sizeTransform = null,

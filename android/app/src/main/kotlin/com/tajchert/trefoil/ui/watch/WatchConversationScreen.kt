@@ -348,8 +348,8 @@ private fun BoxScope.WatchTopBarsOverlay(
     AnimatedVisibility(
         visible = watchChrome.barsVisible,
         modifier = Modifier.align(Alignment.TopCenter),
-        enter = slideInVertically { -it } + fadeIn(),
-        exit = slideOutVertically { -it } + fadeOut(),
+        enter = slideInVertically(TfMotion.SpatialIntOffsetSpring) { -it } + fadeIn(tween(150)),
+        exit = slideOutVertically { -it } + fadeOut(tween(120)),
     ) {
         WatchCompactChatHeader(
             title = title,

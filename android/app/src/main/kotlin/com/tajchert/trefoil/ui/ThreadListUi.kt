@@ -825,7 +825,7 @@ internal fun ThreadList(
             visible = searching || query.isNotEmpty(),
             enter = if (animationsOff) EnterTransition.None
             else expandVertically(
-                animationSpec = tween(200, easing = FastOutSlowInEasing),
+                animationSpec = TfMotion.SpatialIntSizeSpring,
                 expandFrom = Alignment.Top,
             ) + fadeIn(tween(160)),
             exit = if (animationsOff) ExitTransition.None

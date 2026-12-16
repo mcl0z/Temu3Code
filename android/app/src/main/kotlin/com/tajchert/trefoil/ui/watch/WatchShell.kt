@@ -35,6 +35,7 @@ import com.tajchert.trefoil.core.model.ThreadSummary
 import com.tajchert.trefoil.ui.Md3ContainedLoadingIndicator
 import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.WorkingSpinner
+import com.tajchert.trefoil.ui.tactileSpringPress
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.TrefoilType
@@ -343,7 +344,7 @@ internal fun WatchActionPill(
         color = if (enabled) bg else bg.copy(alpha = 0.5f),
         contentColor = if (enabled) fg else c.muted,
         border = borderColor?.let { BorderStroke(1.dp, it) },
-        modifier = modifier.fillMaxWidth().heightIn(min = 44.dp),
+        modifier = modifier.fillMaxWidth().heightIn(min = 44.dp).tactileSpringPress(enabled = enabled, pressedScale = 0.95f),
     ) {
         Row(
             Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
@@ -389,6 +390,7 @@ internal fun WatchMetricChip(
     Surface(
         modifier = modifier
             .height(28.dp)
+            .tactileSpringPress(pressedScale = 0.94f)
             .clip(CircleShape)
             .clickable(onClick = onClick),
         shape = CircleShape,

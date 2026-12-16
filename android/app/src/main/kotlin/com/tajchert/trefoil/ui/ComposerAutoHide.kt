@@ -231,7 +231,7 @@ internal fun SentMessageReveal(
                 launch {
                     progress.animateTo(
                         targetValue = 1f,
-                        animationSpec = tween(ASSISTANT_REPLY_DURATION_MS, easing = ComposerEmphasizedDecelerate),
+                        animationSpec = TfMotion.RevealSpring,
                     )
                 }
                 launch {
@@ -257,6 +257,10 @@ internal fun SentMessageReveal(
                 }
                 MessageEntranceStyle.AssistantReply -> {
                     translationY = (1f - p) * replyOffsetY
+                    val s = 0.985f + 0.015f * p
+                    scaleX = s
+                    scaleY = s
+                    transformOrigin = TransformOrigin(0.12f, 0f)
                 }
             }
             this.alpha = alpha.value

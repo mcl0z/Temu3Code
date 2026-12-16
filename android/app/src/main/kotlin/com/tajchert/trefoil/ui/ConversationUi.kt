@@ -551,6 +551,7 @@ internal fun Conversation(
             if (matchedKey != null) rawNewlyAppendedStyles - matchedKey else rawNewlyAppendedStyles
         }
     }
+    val lastTrackedEntries = remember(state.environment?.id, composerKey) { arrayOf<List<ConversationEntry>?>(null) }
     SideEffect {
         val prevOptimistic = optimisticShownText[0]
         if (prevOptimistic != null && rawNewlyAppendedStyles.size != newlyAppendedStyles.size) {
@@ -562,10 +563,15 @@ internal fun Conversation(
             if (MessageEntranceStyle.UserSend in newlyAppendedStyles.values) expectingSentBubble[0] = false
         }
         if (entries.isNotEmpty()) hadInitialSnapshot[0] = true
-        entries.forEach { seenEntryKeys.add(it.key) }
+        if (lastTrackedEntries[0] !== entries) {
+            lastTrackedEntries[0] = entries
+            if (seenEntryKeys.size < entries.size || newlyAppendedStyles.isNotEmpty()) {
+                entries.forEach { seenEntryKeys.add(it.key) }
+            }
+        }
     }
     val roster = remember(state.runs, effectiveAgents, draft) { if (draft == null) subagentRoster(state.runs, effectiveAgents) else null }
-    val streaming = state.messages.any { it.streaming }
+    val streaming = remember(state.messages) { state.messages.any { it.streaming } }
     val liveTurn = remember(entries, state.activeRunId, roster, effectiveAgents, streaming, state.requests.isNotEmpty(), turnEnded) {
         liveTurnLayout(entries, state.activeRunId, roster, effectiveAgents, streaming, state.requests.isNotEmpty(), turnEnded)
     }
@@ -577,7 +583,7 @@ internal fun Conversation(
     // entering or re-entering a thread starts from the latest turns.
     var turnWindow by remember(currentEnvId, composerKey) { mutableStateOf(TurnWindowState()) }
     val turnCount = remember(entries) { entries.count { it.startsUserTurn } }
-    val liveIndex = liveTimelineIndex(entries, state.activeRunId, liveTurn.headerIndex)
+    val liveIndex = remember(entries, state.activeRunId, liveTurn.headerIndex) { liveTimelineIndex(entries, state.activeRunId, liveTurn.headerIndex) }
     val window = remember(entries, turnWindow, turnCount, liveIndex) { windowConversationTimeline(entries, turnWindow.visibleTurns(turnCount), liveIndex) }
     // Record what is on screen: the first load, rewinds, and live work that widened the window (so it stays put after).
     SideEffect { turnWindow.settled(turnCount, window).let { if (it != turnWindow) turnWindow = it } }
@@ -1422,7 +1428,7 @@ internal fun Conversation(
                                         ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
                                     } else {
                                         ContentTransform(
-                                            targetContentEnter = fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) + scaleIn(tween(150, easing = ComposerEmphasizedDecelerate), initialScale = 0.94f),
+                                            targetContentEnter = fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) + scaleIn(TfMotion.RevealSpring, initialScale = 0.92f),
                                             initialContentExit = fadeOut(tween(100, easing = ComposerEmphasizedAccelerate)),
                                             sizeTransform = null,
                                         )
@@ -1432,7 +1438,7 @@ internal fun Conversation(
                             ) { needsAction ->
                                 if (needsAction) {
                                     Surface(
-                                        modifier = Modifier.focusRing(RoundedCornerShape(16.dp)).handPointer().clip(RoundedCornerShape(16.dp)).clickable(onClick = jumpToLatest),
+                                        modifier = Modifier.tactileSpringPress(pressedScale = 0.94f).focusRing(RoundedCornerShape(16.dp)).handPointer().clip(RoundedCornerShape(16.dp)).clickable(onClick = jumpToLatest),
                                         shape = RoundedCornerShape(16.dp), color = c.amberSoft, contentColor = c.amber, border = BorderStroke(1.dp, c.amber.copy(alpha = 0.55f)), shadowElevation = 2.dp,
                                     ) {
                                         Row(Modifier.height(floatingPillHeight).padding(horizontal = if (watchChrome != null) 10.dp else 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -1442,7 +1448,7 @@ internal fun Conversation(
                                     }
                                 } else {
                                     Surface(
-                                        modifier = Modifier.focusRing(RoundedCornerShape(16.dp)).handPointer().clip(RoundedCornerShape(16.dp)).clickable(onClick = jumpToLatest),
+                                        modifier = Modifier.tactileSpringPress(pressedScale = 0.94f).focusRing(RoundedCornerShape(16.dp)).handPointer().clip(RoundedCornerShape(16.dp)).clickable(onClick = jumpToLatest),
                                         shape = RoundedCornerShape(16.dp), color = c.s2, contentColor = c.text, border = BorderStroke(1.dp, c.line), shadowElevation = 2.dp,
                                     ) {
                                         Row(Modifier.height(floatingPillHeight).padding(horizontal = if (watchChrome != null) 10.dp else 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -3236,7 +3242,7 @@ private fun ExpandComposerPillSlot(
     AnimatedVisibility(visible = isCollapsed(), enter = enter, exit = exit) {
         Surface(
             onClick = onExpand,
-            modifier = Modifier.testTag("expand-composer-pill").focusRing(RoundedCornerShape(16.dp)).handPointer(),
+            modifier = Modifier.tactileSpringPress(pressedScale = 0.94f).testTag("expand-composer-pill").focusRing(RoundedCornerShape(16.dp)).handPointer(),
             shape = RoundedCornerShape(16.dp), color = c.s2, contentColor = c.text, border = BorderStroke(1.dp, c.line), shadowElevation = 2.dp,
         ) {
             Row(Modifier.height(32.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {

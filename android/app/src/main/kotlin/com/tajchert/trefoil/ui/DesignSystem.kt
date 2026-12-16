@@ -378,31 +378,35 @@ fun WorkingSpinner(modifier: Modifier = Modifier, size: Dp = 16.dp, color: Color
 fun TfChip(
     label: String, onClick: () -> Unit, modifier: Modifier = Modifier, selected: Boolean = false, count: Int? = null,
     enabled: Boolean = true, leading: (@Composable () -> Unit)? = null, trailing: (@Composable () -> Unit)? = null, dense: Boolean = false,
+    drawSelectedContainer: Boolean = true,
 ) {
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
-    val targetContainer = if (selected) c.text else Color.Transparent
+    val targetContainer = if (selected && drawSelectedContainer) c.text else Color.Transparent
     val targetContent = if (selected) c.bg else c.text
-    val containerColor = if (animationsOff) targetContainer else animateColorAsState(
+    val containerColor = if (animationsOff || !drawSelectedContainer) targetContainer else animateColorAsState(
         targetValue = targetContainer,
-        animationSpec = tween(120),
+        animationSpec = tween(140),
         label = "chipContainer",
     ).value
     val contentColor = if (animationsOff) targetContent else animateColorAsState(
         targetValue = targetContent,
-        animationSpec = tween(120),
+        animationSpec = tween(140),
         label = "chipContent",
     ).value
     Surface(onClick = onClick, enabled = enabled, shape = ChipShape,
         color = containerColor, contentColor = contentColor,
         border = if (selected) null else BorderStroke(1.dp, c.line),
-        modifier = modifier.focusRing(ChipShape).handPointer(enabled).semantics { this.selected = selected; role = Role.Tab }) {
+        modifier = modifier.tactileSpringPress(enabled = enabled, pressedScale = 0.94f).focusRing(ChipShape).handPointer(enabled).semantics { this.selected = selected; role = Role.Tab }) {
         Row(Modifier.height(36.dp).padding(horizontal = if (dense) 10.dp else 14.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(if (dense) 5.dp else 8.dp)) {
             leading?.invoke()
             Text(label, fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.Medium, fontSize = 14.sp, maxLines = 1)
-            if (count != null) Text(count.toString(), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 12.sp,
-                color = LocalContentColor.current.copy(alpha = .72f))
+            if (count != null) RollingNumberText(
+                value = count,
+                style = TrefoilType.meta.copy(fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 12.sp),
+                color = LocalContentColor.current.copy(alpha = .72f),
+            )
             trailing?.invoke()
         }
     }
@@ -422,7 +426,7 @@ fun TfPill(
 ) {
     val c = Tf.colors
     Surface(onClick = onClick, enabled = enabled, shape = PillShape, color = c.s2, contentColor = c.text,
-        modifier = modifier.then(if (contentDescription != null) Modifier.semantics { this.contentDescription = contentDescription } else Modifier)) {
+        modifier = modifier.tactileSpringPress(enabled = enabled, pressedScale = 0.94f).then(if (contentDescription != null) Modifier.semantics { this.contentDescription = contentDescription } else Modifier)) {
         Row(Modifier.height(32.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             if (leading != null) leading() else if (icon != null) Icon(icon, null, Modifier.size(14.dp))
             Text(label, style = if (mono) TrefoilType.mono else TrefoilType.meta.copy(color = c.text), maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -436,7 +440,7 @@ fun TfIconPill(icon: ImageVector, onClick: () -> Unit, contentDescription: Strin
     val c = Tf.colors
     com.tajchert.trefoil.ui.adaptive.TfTooltip(contentDescription) {
         Surface(onClick = onClick, enabled = enabled, shape = PillShape, color = c.s2, contentColor = c.text,
-            modifier = modifier.focusRing(PillShape).handPointer(enabled).semantics { this.contentDescription = contentDescription }) {
+            modifier = modifier.tactileSpringPress(enabled = enabled, pressedScale = 0.93f).focusRing(PillShape).handPointer(enabled).semantics { this.contentDescription = contentDescription }) {
             Box(Modifier.size(40.dp, 32.dp), contentAlignment = Alignment.Center) { Icon(icon, null, Modifier.size(16.dp)) }
         }
     }
