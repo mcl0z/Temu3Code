@@ -236,9 +236,10 @@ class FileDownloadCardsTest {
             }
         }
 
-        // APK stays outside as a full DownloadFileCard.
+        // APK stays outside as a compact DownloadFileCard with variant tag instead of redundant "Android package".
         compose.onNodeWithText("app-release.apk").assertExists()
-        compose.onNodeWithText("Android package").assertExists()
+        compose.onNodeWithText("release").assertExists()
+        compose.onNodeWithText("Android package").assertDoesNotExist()
         compose.onNodeWithContentDescription("Download app-release.apk").assertExists()
 
         // Remaining 5 .kt files are collapsed into one group card.
@@ -268,9 +269,14 @@ class FileDownloadCardsTest {
                 }
             }
         }
-        compose.onNodeWithTag("file-group-toggle").assertExists()
-        compose.onNodeWithText("3 files").assertExists()
+        compose.onNodeWithTag("file-tray").assertExists()
+        compose.onNodeWithTag("file-tray-more-heroes").assertExists()
+        compose.onNodeWithText("a.apk").assertExists()
+        compose.onNodeWithText("b.apk").assertExists()
+        compose.onNodeWithText("c.apk").assertDoesNotExist()
         compose.onNodeWithText("Android package").assertDoesNotExist()
+        compose.onNodeWithTag("file-tray-more-heroes").performClick()
+        compose.onNodeWithText("c.apk").assertExists()
     }
 
     @Test fun compactGroupRowsSupportDownloadCancelAndCompletedActions() {
@@ -375,6 +381,34 @@ class FileDownloadCardsTest {
         compose.onNodeWithText("2 files").assertExists()
         compose.onNodeWithTag("file-tray-save-all").performClick()
         assertEquals(listOf("win.msi", "win.zip", "A.kt", "B.kt"), requested)
+    }
+
+    @Test fun multiArchitectureApksPrioritizeArm64AndUniversalAndCollapseOverflow() {
+        Locale.setDefault(Locale.US)
+        val enConfig = Configuration().apply { setLocale(Locale.US) }
+        val message = ConversationMessage(
+            "multi-apk",
+            "assistant",
+            "Built `/build/app-armeabi-v7a-release.apk`, `/build/app-x86-release.apk`, `/build/app-arm64-v8a-release.apk`, `/build/app-universal-release.apk`, `/build/app-release.apk` with `/src/A.kt` `/src/B.kt`",
+        )
+        compose.setContent {
+            CompositionLocalProvider(LocalConfiguration provides enConfig) {
+                TrefoilTheme {
+                    CompositionLocalProvider(LocalFileDownloadUi provides FileDownloadUi("environment", "thread", true)) {
+                        MessageFileCards(message)
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("file-tray").assertExists()
+        // Top 2 prioritized builds (arm64-v8a & universal) are shown immediately; remaining 3 fold behind overflow toggle.
+        compose.onNodeWithText("app-arm64-v8a-release.apk").assertExists()
+        compose.onNodeWithText("app-universal-release.apk").assertExists()
+        compose.onNodeWithText("app-armeabi-v7a-release.apk").assertDoesNotExist()
+        compose.onNodeWithTag("file-tray-more-heroes").assertExists().performClick()
+        compose.onNodeWithText("app-armeabi-v7a-release.apk").assertExists()
+        compose.onNodeWithText("app-x86-release.apk").assertExists()
+        compose.onNodeWithText("app-release.apk").assertExists()
     }
 
     @Test fun threadSheetFiltersByKindAndMarksOlderBuildsSuperseded() {

@@ -62,6 +62,41 @@ internal val LocalFileDownloadUi = compositionLocalOf { FileDownloadUi() }
 
 private const val COMPACT_GROUP_PREVIEW_LIMIT = 6
 private const val COMPACT_HEADER_PREVIEW_NAMES = 2
+private const val HERO_COLLAPSE_LIMIT = 2
+
+private val ARTIFACT_VARIANT_PATTERNS: List<Pair<Regex, String>> = listOf(
+    Regex("(?i)(?:^|[-_.])arm64[-_]?v8a(?:$|[-_.])") to "arm64-v8a",
+    Regex("(?i)(?:^|[-_.])armeabi[-_]?v7a(?:$|[-_.])") to "armeabi-v7a",
+    Regex("(?i)(?:^|[-_.])universal(?:$|[-_.])") to "universal",
+    Regex("(?i)(?:^|[-_.])x86_64(?:$|[-_.])") to "x86_64",
+    Regex("(?i)(?:^|[-_.])x86(?:$|[-_.])") to "x86",
+    Regex("(?i)(?:^|[-_.])aarch64(?:$|[-_.])") to "arm64",
+    Regex("(?i)(?:^|[-_.])win(?:dows)?[-_]?x?64(?:$|[-_.])") to "win-x64",
+    Regex("(?i)(?:^|[-_.])macos[-_]?arm64(?:$|[-_.])") to "mac-arm64",
+    Regex("(?i)(?:^|[-_.])debug(?:$|[-_.])") to "debug",
+    Regex("(?i)(?:^|[-_.])release(?:$|[-_.])") to "release",
+)
+
+/** Extracts a concise ABI/variant chip (e.g. `arm64-v8a`, `universal`, `release`) from a deliverable file name. */
+internal fun artifactVariantLabel(fileName: String): String? =
+    ARTIFACT_VARIANT_PATTERNS.firstOrNull { (regex, _) -> regex.containsMatchIn(fileName) }?.second
+
+/** Orders multi-ABI deliverables so the most common targets (arm64-v8a, universal, generic release) surface first. */
+internal fun prioritizeDeliverables(files: List<RemoteFileReference>): List<RemoteFileReference> {
+    if (files.size <= 1) return files
+    fun rank(file: RemoteFileReference): Int = when (artifactVariantLabel(file.fileName)) {
+        "arm64-v8a", "arm64", "mac-arm64" -> 0
+        "universal" -> 1
+        "release", "win-x64" -> 2
+        null -> 3
+        "armeabi-v7a" -> 4
+        "x86_64" -> 5
+        "x86" -> 6
+        "debug" -> 7
+        else -> 3
+    }
+    return files.withIndex().sortedWith(compareBy({ rank(it.value) }, { it.index })).map { it.value }
+}
 
 internal data class FileCardPartition(
     val inlineFiles: List<RemoteFileReference>,
@@ -307,85 +342,174 @@ internal fun trayLayout(partition: FileCardPartition): TrayLayout {
     )
 }
 
-/** One turn's output: priority builds as hero cards, other files as tiles, images side by side, the rest folded into one row. */
+/** One turn's output: single clean container with divider-separated compact rows, smart multi-build folding, and no nested card borders. */
 @Composable
 internal fun ArtifactTray(files: List<RemoteFileReference>, partition: FileCardPartition, modifier: Modifier = Modifier) {
     val ui = LocalFileDownloadUi.current
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val summary = remember(files) { summarizeArtifacts(files) }
     val unsaved = remember(ui.downloads, ui.environmentId, ui.threadId, files) { ui.unsavedFiles(files) }
     val layout = remember(partition) { trayLayout(partition) }
+    val orderedHeroes = remember(layout.heroes) { prioritizeDeliverables(layout.heroes) }
+    val trayKey = remember(files) { files.joinToString("\u0000") { it.identity } }
+    var heroesExpanded by rememberSaveable(trayKey) { mutableStateOf(false) }
+
+    val primaryHeroes = if (heroesExpanded || orderedHeroes.size <= HERO_COLLAPSE_LIMIT) {
+        orderedHeroes
+    } else {
+        orderedHeroes.take(HERO_COLLAPSE_LIMIT)
+    }
+    val hiddenHeroCount = (orderedHeroes.size - HERO_COLLAPSE_LIMIT).coerceAtLeast(0)
+    val heroChevronRotation = animateFloatAsState(
+        targetValue = if (heroesExpanded) 90f else 0f,
+        animationSpec = tween(durationMillis = if (animationsOff) 0 else 180, easing = ComposerEmphasizedDecelerate),
+        label = "hero-overflow-chevron",
+    )
+
     Surface(
         modifier.fillMaxWidth().testTag("file-tray"),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(16.dp),
         color = c.s1,
         contentColor = c.text,
-        border = BorderStroke(1.dp, c.line),
+        border = BorderStroke(1.dp, c.line.copy(alpha = 0.75f)),
     ) {
-        Column {
+        Column(
+            if (animationsOff) Modifier else Modifier.animateContentSize(TfMotion.SpatialIntSizeSpring),
+        ) {
+            // Compact unified header
             Row(
-                Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp).heightIn(min = 44.dp),
+                Modifier.fillMaxWidth().padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Box(Modifier.size(28.dp).background(c.accentSoft, RoundedCornerShape(9.dp)), contentAlignment = Alignment.Center) {
-                    Icon(Icons.Outlined.Inventory2, null, Modifier.size(16.dp), tint = c.accent)
-                }
+                Icon(Icons.Outlined.Inventory2, null, Modifier.size(16.dp), tint = c.accent)
                 Column(Modifier.weight(1f)) {
-                    Text(tr("Deliverables", "本轮产物"), style = TrefoilType.meta.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold), color = c.text)
-                    Text(
-                        artifactSummaryText(summary),
-                        style = TrefoilType.meta.copy(fontSize = 11.sp),
-                        color = c.muted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            tr("Deliverables", "本轮产物"),
+                            style = TrefoilType.meta.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+                            color = c.text,
+                        )
+                        RollingNumericText(
+                            text = artifactSummaryText(summary),
+                            style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                            color = c.muted,
+                            overflow = TextOverflow.Ellipsis,
+                            allowTrailingEllipsis = true,
+                        )
+                    }
                 }
                 if (unsaved.isNotEmpty()) {
-                    TextButton(
+                    val saveAllEnabled = ui.canDownload && ui.environmentId != null && ui.threadId != null
+                    Surface(
                         onClick = { unsaved.forEach { ui.dispatch(it, ui.onDownload) } },
-                        modifier = Modifier.testTag("file-tray-save-all").handPointer(),
-                        enabled = ui.canDownload && ui.environmentId != null && ui.threadId != null,
-                        contentPadding = PaddingValues(horizontal = 10.dp),
-                        colors = ButtonDefaults.textButtonColors(contentColor = c.accent),
+                        enabled = saveAllEnabled,
+                        shape = RoundedCornerShape(999.dp),
+                        color = c.accent.copy(alpha = if (saveAllEnabled) 0.13f else 0.06f),
+                        contentColor = if (saveAllEnabled) c.accent else c.muted,
+                        modifier = Modifier
+                            .testTag("file-tray-save-all")
+                            .tactileSpringPress(enabled = saveAllEnabled, pressedScale = 0.94f)
+                            .handPointer(saveAllEnabled),
                     ) {
-                        Icon(Icons.Default.Download, null, Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(tr("Save all", "全部保存"), style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold))
+                        Row(
+                            Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.Default.Download, null, Modifier.size(13.dp))
+                            Text(
+                                tr("Save all", "全部保存"),
+                                style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+                            )
+                        }
                     }
                 }
             }
-            HorizontalDivider(color = c.line)
+
+            val hairLine = c.line.copy(alpha = 0.48f)
+            if (primaryHeroes.isNotEmpty()) {
+                HorizontalDivider(color = hairLine)
+                primaryHeroes.forEachIndexed { index, reference ->
+                    if (index > 0) HorizontalDivider(Modifier.padding(start = 54.dp), color = hairLine)
+                    key(reference.identity) { DownloadFileCard(reference, embedded = true) }
+                }
+                if (hiddenHeroCount > 0) {
+                    HorizontalDivider(color = hairLine)
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .testTag("file-tray-more-heroes")
+                            .handPointer()
+                            .clickable { heroesExpanded = !heroesExpanded }
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            if (heroesExpanded) {
+                                tr("Show fewer packages", "收起其余安装包")
+                            } else {
+                                tr("Show $hiddenHeroCount more packages", "展开其余 $hiddenHeroCount 个安装包")
+                            },
+                            Modifier.weight(1f),
+                            style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                            color = c.accent,
+                        )
+                        Icon(
+                            TfIcons.ChevronRight,
+                            null,
+                            Modifier.size(14.dp).graphicsLayer { rotationZ = heroChevronRotation.value },
+                            tint = c.accent,
+                        )
+                    }
+                }
+            }
+
             val singleColumn = LocalWatchEnv.current.isWatchHardware ||
                 LocalWatchConversationChrome.current != null ||
                 platformScreenWidthDp() < 220
-            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                layout.heroes.forEach { reference -> key(reference.identity) { DownloadFileCard(reference) } }
-                if (singleColumn) {
-                    layout.tiles.forEach { reference -> key(reference.identity) { FileTile(reference, Modifier.fillMaxWidth()) } }
-                    layout.images.forEach { reference -> key(reference.identity) { InlineOrCard(reference, Modifier.fillMaxWidth()) } }
-                } else {
-                    layout.tiles.chunked(2).forEach { row ->
-                        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            row.forEach { reference -> key(reference.identity) { FileTile(reference, Modifier.weight(1f).fillMaxHeight()) } }
-                            if (row.size == 1) Spacer(Modifier.weight(1f))
+            if (layout.tiles.isNotEmpty() || layout.images.isNotEmpty()) {
+                HorizontalDivider(color = hairLine)
+                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (singleColumn) {
+                        layout.tiles.forEach { reference -> key(reference.identity) { FileTile(reference, Modifier.fillMaxWidth()) } }
+                        layout.images.forEach { reference -> key(reference.identity) { InlineOrCard(reference, Modifier.fillMaxWidth()) } }
+                    } else {
+                        layout.tiles.chunked(2).forEach { row ->
+                            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                row.forEach { reference -> key(reference.identity) { FileTile(reference, Modifier.weight(1f).fillMaxHeight()) } }
+                                if (row.size == 1) Spacer(Modifier.weight(1f))
+                            }
                         }
-                    }
-                    layout.images.chunked(2).forEach { row ->
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            row.forEach { reference -> key(reference.identity) { Box(Modifier.weight(1f)) { InlineOrCard(reference) } } }
-                            if (row.size == 1) Spacer(Modifier.weight(1f))
+                        layout.images.chunked(2).forEach { row ->
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                row.forEach { reference -> key(reference.identity) { Box(Modifier.weight(1f)) { InlineOrCard(reference) } } }
+                                if (row.size == 1) Spacer(Modifier.weight(1f))
+                            }
                         }
                     }
                 }
-                if (layout.grouped.isNotEmpty()) CompactFileGroupCard(layout.grouped)
+            }
+
+            if (layout.grouped.isNotEmpty()) {
+                HorizontalDivider(color = hairLine)
+                CompactFileGroupCard(layout.grouped, embedded = true)
             }
         }
     }
 }
 
 @Composable
-internal fun CompactFileGroupCard(files: List<RemoteFileReference>, modifier: Modifier = Modifier) {
+internal fun CompactFileGroupCard(
+    files: List<RemoteFileReference>,
+    modifier: Modifier = Modifier,
+    embedded: Boolean = false,
+) {
     if (files.isEmpty()) return
     val ui = LocalFileDownloadUi.current
     val c = Tf.colors
@@ -415,25 +539,20 @@ internal fun CompactFileGroupCard(files: List<RemoteFileReference>, modifier: Mo
     // Up to three distinct type badges, overlapped, stand in for the generic file icon.
     val badgeFiles = remember(files) { files.distinctBy { it.badgeLabel() }.take(3) }
     val shape = RoundedCornerShape(14.dp)
+    val badgeBacking = if (embedded) c.s1 else c.s2
     val chevronRotation = animateFloatAsState(
         targetValue = if (expanded) 90f else 0f,
         animationSpec = tween(durationMillis = if (animationsOff) 0 else 180, easing = ComposerEmphasizedDecelerate),
         label = "file-group-chevron",
     )
 
-    Surface(
-        modifier.fillMaxWidth(),
-        shape = shape,
-        color = c.s2,
-        contentColor = c.text,
-        border = BorderStroke(1.dp, c.line),
-    ) {
+    val groupBody: @Composable () -> Unit = {
         Column {
             Row(
                 Modifier
                     .fillMaxWidth()
                     .testTag("file-group-toggle")
-                    .focusRing(shape)
+                    .then(if (embedded) Modifier else Modifier.focusRing(shape))
                     .handPointer()
                     .clickable(onClickLabel = if (expanded) tr("Collapse files", "折叠文件列表") else tr("Expand files", "展开文件列表")) {
                         expanded = !expanded
@@ -444,7 +563,7 @@ internal fun CompactFileGroupCard(files: List<RemoteFileReference>, modifier: Mo
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy((-4).dp)) {
                     badgeFiles.forEach { reference ->
-                        FileTypeBadge(reference, Modifier.background(c.s2, RoundedCornerShape(7.dp)).padding(1.dp))
+                        FileTypeBadge(reference, Modifier.background(badgeBacking, RoundedCornerShape(7.dp)).padding(1.dp))
                     }
                 }
                 Column(Modifier.weight(1f)) {
@@ -474,20 +593,20 @@ internal fun CompactFileGroupCard(files: List<RemoteFileReference>, modifier: Mo
             }
             AnimatedVisibility(
                 visible = expanded,
-                enter = if (animationsOff) EnterTransition.None else expandVertically(tween(200, easing = ComposerEmphasizedDecelerate)) + fadeIn(tween(150)),
+                enter = if (animationsOff) EnterTransition.None else expandVertically(TfMotion.SpatialIntSizeSpring) + fadeIn(tween(150)),
                 exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(170, easing = ComposerEmphasizedAccelerate)) + fadeOut(tween(110)),
             ) {
                 Column(
-                    if (animationsOff) Modifier else Modifier.animateContentSize(tween(180, easing = ComposerEmphasizedDecelerate)),
+                    if (animationsOff) Modifier else Modifier.animateContentSize(TfMotion.SpatialIntSizeSpring),
                 ) {
-                    HorizontalDivider(color = c.line)
+                    HorizontalDivider(color = c.line.copy(alpha = 0.48f))
                     val visibleFiles = if (showAll || files.size <= COMPACT_GROUP_PREVIEW_LIMIT) files else files.take(COMPACT_GROUP_PREVIEW_LIMIT)
                     visibleFiles.forEachIndexed { index, reference ->
-                        if (index > 0) HorizontalDivider(color = c.line.copy(alpha = 0.6f))
+                        if (index > 0) HorizontalDivider(Modifier.padding(start = 54.dp), color = c.line.copy(alpha = 0.4f))
                         key(reference.identity) { CompactFileRow(reference) }
                     }
                     if (!showAll && files.size > COMPACT_GROUP_PREVIEW_LIMIT) {
-                        HorizontalDivider(color = c.line.copy(alpha = 0.6f))
+                        HorizontalDivider(color = c.line.copy(alpha = 0.48f))
                         Box(
                             Modifier
                                 .fillMaxWidth()
@@ -505,6 +624,20 @@ internal fun CompactFileGroupCard(files: List<RemoteFileReference>, modifier: Mo
                     }
                 }
             }
+        }
+    }
+
+    if (embedded) {
+        Box(modifier.fillMaxWidth()) { groupBody() }
+    } else {
+        Surface(
+            modifier.fillMaxWidth(),
+            shape = shape,
+            color = c.s2,
+            contentColor = c.text,
+            border = BorderStroke(1.dp, c.line.copy(alpha = 0.75f)),
+        ) {
+            groupBody()
         }
     }
 }
@@ -565,9 +698,10 @@ private fun compactFileSubtitle(reference: RemoteFileReference, state: FileDownl
         state?.status == DownloadStatus.Downloading -> transferProgressLabel(state.bytesDownloaded, state.totalBytes, bytesPerSecond)
         state?.status == DownloadStatus.Failed -> state.error ?: tr("Download failed", "下载失败")
         state?.status == DownloadStatus.Cancelled -> state.error ?: tr("Download cancelled", "下载已取消")
-        reference.isApkFile() -> listOfNotNull(tr("Android package", "Android 安装包"), reference.sizeBytes?.let(::fileByteLabel)).joinToString(" · ")
-        reference.sizeBytes != null -> fileByteLabel(reference.sizeBytes!!)
-        else -> null
+        else -> listOfNotNull(
+            artifactVariantLabel(reference.fileName),
+            reference.sizeBytes?.let(::fileByteLabel),
+        ).joinToString(" · ").takeIf { it.isNotEmpty() }
     }
 }
 
@@ -590,7 +724,14 @@ private fun TransferBar(state: FileDownloadState, modifier: Modifier = Modifier)
             drawStopIndicator = {},
         )
     } else {
-        LinearProgressIndicator(modifier.fillMaxWidth().height(3.dp), color = Tf.colors.blue, trackColor = Tf.colors.s3)
+        Md3WavyLinearProgressIndicator(
+            modifier = modifier.fillMaxWidth(),
+            color = Tf.colors.blue,
+            trackColor = Tf.colors.s3,
+            height = 5.dp,
+            wavelength = 16.dp,
+            strokeWidth = 2.dp,
+        )
     }
 }
 
@@ -660,22 +801,21 @@ internal fun FileTile(reference: RemoteFileReference, modifier: Modifier = Modif
     val failedOrCancelled = state?.status in setOf(DownloadStatus.Failed, DownloadStatus.Cancelled)
     val rate = rememberTransferRate(reference.identity, state?.bytesDownloaded ?: 0L, downloading)
     val subtitle = compactFileSubtitle(reference, state, rate)
-    val tileBorder by animateColorAsState(
+    val tileContainer by animateColorAsState(
         targetValue = when {
-            completed != null -> c.accent.copy(alpha = 0.35f)
-            failedOrCancelled -> c.red.copy(alpha = 0.35f)
-            downloading -> c.blue.copy(alpha = 0.45f)
-            else -> c.line
+            completed != null -> c.accentSoft.copy(alpha = if (c.isDark) 0.45f else 0.65f)
+            failedOrCancelled -> c.red.copy(alpha = 0.08f)
+            downloading -> c.blueSoft.copy(alpha = 0.45f)
+            else -> c.s2.copy(alpha = 0.72f)
         },
         animationSpec = tween(durationMillis = if (animationsOff) 0 else 180, easing = ComposerEmphasizedDecelerate),
-        label = "file-tile-border",
+        label = "file-tile-container",
     )
     Surface(
         modifier.testTag("file-tile"),
         shape = RoundedCornerShape(12.dp),
-        color = c.s2,
+        color = tileContainer,
         contentColor = c.text,
-        border = BorderStroke(1.dp, tileBorder),
     ) {
         Column(Modifier.padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -724,10 +864,10 @@ private fun ArtifactTile(reference: RemoteFileReference, state: FileDownloadStat
     val colorSpec = tween<Color>(durationMillis = if (animationsOff) 0 else 180, easing = ComposerEmphasizedDecelerate)
     val bg by animateColorAsState(targetBg, colorSpec, label = "artifact-tile-bg")
     val fg by animateColorAsState(targetFg, colorSpec, label = "artifact-tile-fg")
-    Box(Modifier.size(44.dp).background(bg, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
+    Box(Modifier.size(36.dp).background(bg, RoundedCornerShape(10.dp)), contentAlignment = Alignment.Center) {
         RollingNumericText(
             text = label,
-            style = TrefoilType.mono.copy(fontSize = if (label.length > 3) 10.5.sp else 12.sp, fontWeight = FontWeight.Bold),
+            style = TrefoilType.mono.copy(fontSize = if (label.length > 3) 9.5.sp else 11.sp, fontWeight = FontWeight.Bold),
             color = fg,
         )
     }
@@ -737,8 +877,8 @@ private fun ArtifactTile(reference: RemoteFileReference, state: FileDownloadStat
 private fun HeroTag(text: String, color: androidx.compose.ui.graphics.Color, background: androidx.compose.ui.graphics.Color) {
     Text(
         text,
-        Modifier.background(background, RoundedCornerShape(6.dp)).padding(horizontal = 7.dp, vertical = 2.dp),
-        style = TrefoilType.meta.copy(fontSize = 10.5.sp),
+        Modifier.background(background, RoundedCornerShape(5.dp)).padding(horizontal = 5.dp, vertical = 1.dp),
+        style = TrefoilType.meta.copy(fontSize = 10.sp),
         color = color,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
@@ -746,12 +886,16 @@ private fun HeroTag(text: String, color: androidx.compose.ui.graphics.Color, bac
 }
 
 /**
- * The hero card for a priority deliverable (APK, attachment, tool output) or any lone file: type tile, name, tags, then one clear
- * next step: download, watch progress (with speed and time left) and cancel, install/open, or retry.
+ * Compact, border-minimal deliverable row/card: type badge + file name & concise variant/size meta +
+ * inline tactile pill action (download, cancel, or install/open + share/re-download).
+ * When [embedded] is true (inside [ArtifactTray]), renders borderless as a clean list row.
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun DownloadFileCard(reference: RemoteFileReference, modifier: Modifier = Modifier) {
+internal fun DownloadFileCard(
+    reference: RemoteFileReference,
+    modifier: Modifier = Modifier,
+    embedded: Boolean = false,
+) {
     val ui = LocalFileDownloadUi.current
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
@@ -760,13 +904,13 @@ internal fun DownloadFileCard(reference: RemoteFileReference, modifier: Modifier
     val completed = state?.completed?.takeIf { state.status == DownloadStatus.Complete }
     val downloading = state?.status == DownloadStatus.Downloading
     val failed = state?.status in setOf(DownloadStatus.Failed, DownloadStatus.Cancelled)
-    val apk = reference.isApkFile()
     val rate = rememberTransferRate(reference.identity, state?.bytesDownloaded ?: 0L, downloading)
     val colorSpec = tween<Color>(durationMillis = if (animationsOff) 0 else 200, easing = ComposerEmphasizedDecelerate)
     val container by animateColorAsState(
         targetValue = when {
-            completed != null -> c.accentSoft.copy(alpha = if (c.isDark) .55f else .7f)
+            completed != null -> c.accentSoft.copy(alpha = if (embedded) 0.30f else if (c.isDark) .50f else .65f)
             failed -> c.red.copy(alpha = .07f)
+            embedded -> Color.Transparent
             else -> c.s1
         },
         animationSpec = colorSpec,
@@ -777,103 +921,199 @@ internal fun DownloadFileCard(reference: RemoteFileReference, modifier: Modifier
             completed != null -> c.accent.copy(alpha = .35f)
             failed -> c.red.copy(alpha = .35f)
             downloading -> c.blue.copy(alpha = .45f)
-            else -> c.line
+            else -> c.line.copy(alpha = 0.75f)
         },
         animationSpec = colorSpec,
         label = "file-card-border",
     )
-    Surface(
-        modifier.fillMaxWidth().testTag("file-hero-card"),
-        shape = RoundedCornerShape(16.dp),
-        color = container,
-        contentColor = c.text,
-        border = BorderStroke(1.dp, border),
-    ) {
-        Column(Modifier.padding(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+    val variant = remember(reference.fileName) { artifactVariantLabel(reference.fileName) }
+    val sizeLabel = remember(completed?.sizeBytes, reference.sizeBytes) {
+        (completed?.sizeBytes ?: reference.sizeBytes)?.let(::fileByteLabel)
+    }
+
+    val rowContent: @Composable () -> Unit = {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .background(if (embedded) container else Color.Transparent)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 ArtifactTile(reference, state)
-                Column(Modifier.weight(1f)) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(
                         completed?.displayName ?: reference.fileName,
                         style = TrefoilType.mono.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+                        color = c.text,
                         maxLines = 1,
                         overflow = TextOverflow.MiddleEllipsis,
                     )
-                    FlowRow(
-                        Modifier.padding(top = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        if (apk) HeroTag(tr("Android package", "Android 安装包"), c.muted, c.text.copy(alpha = .06f))
-                        val size = completed?.sizeBytes ?: reference.sizeBytes
-                        if (size != null && !downloading) HeroTag(fileByteLabel(size), c.muted, c.text.copy(alpha = .06f))
-                        when {
-                            completed != null -> HeroTag(tr("✓ Saved to Downloads/Temu3Code", "✓ 已保存到 Downloads/Temu3Code"), c.accent, c.accentSoft)
-                            state?.status == DownloadStatus.Failed -> HeroTag(state.error ?: tr("Download failed", "下载失败"), c.red, c.red.copy(alpha = .12f))
-                            state?.status == DownloadStatus.Cancelled -> HeroTag(state.error ?: tr("Download cancelled", "下载已取消"), c.red, c.red.copy(alpha = .12f))
+                    when {
+                        downloading -> {
+                            RollingNumericText(
+                                text = transferProgressLabel(state.bytesDownloaded, state.totalBytes, rate),
+                                style = TrefoilType.meta.copy(fontSize = 11.sp),
+                                color = c.blue,
+                                overflow = TextOverflow.Ellipsis,
+                                allowTrailingEllipsis = true,
+                            )
+                        }
+                        completed != null -> {
+                            val savedMeta = listOfNotNull(
+                                tr("Saved", "已保存"),
+                                sizeLabel,
+                            ).joinToString(" · ")
+                            Text(
+                                "✓ $savedMeta",
+                                style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                                color = c.accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        failed -> {
+                            Text(
+                                state?.error ?: if (state?.status == DownloadStatus.Cancelled) {
+                                    tr("Download cancelled", "下载已取消")
+                                } else {
+                                    tr("Download failed", "下载失败")
+                                },
+                                style = TrefoilType.meta.copy(fontSize = 11.sp),
+                                color = c.red,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        variant != null || sizeLabel != null -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (variant != null) {
+                                    HeroTag(variant, c.muted, c.text.copy(alpha = 0.07f))
+                                }
+                                if (sizeLabel != null) {
+                                    Text(
+                                        sizeLabel,
+                                        style = TrefoilType.meta.copy(fontSize = 11.sp),
+                                        color = c.muted,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
-            }
-            when {
-                downloading -> {
-                    TransferBar(state, Modifier.padding(top = 12.dp))
-                    Row(Modifier.fillMaxWidth().padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                        RollingNumericText(
-                            text = transferProgressLabel(state.bytesDownloaded, state.totalBytes, rate),
-                            modifier = Modifier.weight(1f),
-                            style = TrefoilType.meta.copy(fontSize = 11.5.sp),
-                            color = c.muted,
-                            overflow = TextOverflow.Ellipsis,
-                            allowTrailingEllipsis = true,
-                        )
+                when {
+                    downloading -> {
                         TfIconButton(
                             Icons.Default.Close,
                             tr("Cancel download ${reference.fileName}", "取消下载 ${reference.fileName}"),
                             { ui.dispatch(reference, ui.onCancel) },
-                            modifier = Modifier.size(34.dp),
-                            iconSize = 17.dp,
+                            modifier = Modifier.size(32.dp),
+                            iconSize = 16.dp,
                         )
                     }
-                }
-                completed != null -> Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Button(
-                        onClick = { if (completed.isApk) ui.onInstall(completed) else ui.onOpen(completed) },
-                        modifier = Modifier.weight(1f).height(40.dp).handPointer(),
-                        shape = RoundedCornerShape(11.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
-                    ) {
-                        Icon(if (completed.isApk) Icons.Default.InstallMobile else Icons.Default.OpenInNew, null, Modifier.size(17.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (completed.isApk) tr("Install", "安装") else tr("Open", "打开"), fontWeight = FontWeight.SemiBold)
+                    completed != null -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Surface(
+                                onClick = { if (completed.isApk) ui.onInstall(completed) else ui.onOpen(completed) },
+                                shape = RoundedCornerShape(999.dp),
+                                color = c.accent,
+                                contentColor = c.onAccent,
+                                modifier = Modifier
+                                    .tactileSpringPress(pressedScale = 0.93f)
+                                    .handPointer(),
+                            ) {
+                                Row(
+                                    Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(if (completed.isApk) Icons.Default.InstallMobile else Icons.Default.OpenInNew, null, Modifier.size(14.dp))
+                                    Text(
+                                        if (completed.isApk) tr("Install", "安装") else tr("Open", "打开"),
+                                        style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                                    )
+                                }
+                            }
+                            TfIconButton(
+                                Icons.Default.Share,
+                                tr("Share ${reference.fileName}", "分享 ${reference.fileName}"),
+                                { ui.onShare(completed) },
+                                modifier = Modifier.size(30.dp),
+                                iconSize = 16.dp,
+                            )
+                            TfIconButton(
+                                Icons.Default.Refresh,
+                                tr("Download fresh copy of ${reference.fileName}", "重新下载 ${reference.fileName}"),
+                                { ui.dispatch(reference, ui.onDownload) },
+                                modifier = Modifier.size(30.dp),
+                                iconSize = 16.dp,
+                                enabled = ui.canDownload && key != null,
+                            )
+                        }
                     }
-                    TfIconButton(Icons.Default.Share, tr("Share ${reference.fileName}", "分享 ${reference.fileName}"), { ui.onShare(completed) }, modifier = Modifier.size(40.dp), iconSize = 18.dp)
-                    TfIconButton(
-                        Icons.Default.Refresh,
-                        tr("Download fresh copy of ${reference.fileName}", "重新下载 ${reference.fileName}"),
-                        { ui.dispatch(reference, ui.onDownload) },
-                        modifier = Modifier.size(40.dp),
-                        iconSize = 18.dp,
-                        enabled = ui.canDownload && key != null,
-                    )
-                }
-                else -> {
-                    val label = if (failed) tr("Retry download ${reference.fileName}", "重试下载 ${reference.fileName}") else tr("Download ${reference.fileName}", "下载 ${reference.fileName}")
-                    val accent = if (failed) c.red else c.accent
-                    OutlinedButton(
-                        onClick = { ui.dispatch(reference, ui.onDownload) },
-                        modifier = Modifier.fillMaxWidth().padding(top = 12.dp).height(40.dp).handPointer().semantics { contentDescription = label },
-                        enabled = ui.canDownload && key != null,
-                        shape = RoundedCornerShape(11.dp),
-                        border = BorderStroke(1.dp, accent.copy(alpha = if (ui.canDownload && key != null) .5f else .2f)),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = accent),
-                    ) {
-                        Icon(if (failed) Icons.Default.Refresh else Icons.Default.Download, null, Modifier.size(17.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (failed) tr("Retry", "重试") else tr("Download", "下载"), fontWeight = FontWeight.SemiBold)
+                    else -> {
+                        val label = if (failed) {
+                            tr("Retry download ${reference.fileName}", "重试下载 ${reference.fileName}")
+                        } else {
+                            tr("Download ${reference.fileName}", "下载 ${reference.fileName}")
+                        }
+                        val canTap = ui.canDownload && key != null
+                        val tint = if (failed) c.red else c.accent
+                        Surface(
+                            onClick = { ui.dispatch(reference, ui.onDownload) },
+                            enabled = canTap,
+                            shape = RoundedCornerShape(999.dp),
+                            color = tint.copy(alpha = if (canTap) 0.14f else 0.06f),
+                            contentColor = if (canTap) tint else c.muted,
+                            modifier = Modifier
+                                .tactileSpringPress(enabled = canTap, pressedScale = 0.93f)
+                                .handPointer(canTap)
+                                .semantics { contentDescription = label },
+                        ) {
+                            Row(
+                                Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(if (failed) Icons.Default.Refresh else Icons.Default.Download, null, Modifier.size(14.dp))
+                                Text(
+                                    if (failed) tr("Retry", "重试") else tr("Download", "下载"),
+                                    style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                                )
+                            }
+                        }
                     }
                 }
             }
+            if (downloading) {
+                TransferBar(state, Modifier.padding(top = 8.dp))
+            }
+        }
+    }
+
+    if (embedded) {
+        Box(modifier.fillMaxWidth().testTag("file-hero-card")) {
+            rowContent()
+        }
+    } else {
+        Surface(
+            modifier.fillMaxWidth().testTag("file-hero-card"),
+            shape = RoundedCornerShape(14.dp),
+            color = container,
+            contentColor = c.text,
+            border = BorderStroke(1.dp, border),
+        ) {
+            rowContent()
         }
     }
 }
