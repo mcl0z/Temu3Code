@@ -51,6 +51,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -93,8 +94,28 @@ private val EdgePad = 8.dp
 private val GutterGap = 6.dp
 private const val MonoAdvance = 0.6f // JetBrains Mono advance width, in em
 
-private val CodeStyle get() = TrefoilType.mono.copy(fontWeight = FontWeight.Normal, fontSize = CodeSp, lineHeight = LineHeightSp)
-private val GutterStyle get() = TrefoilType.mono.copy(fontWeight = FontWeight.Normal, fontSize = GutterSp, lineHeight = LineHeightSp, textAlign = TextAlign.End)
+private class DiffMonoStyleCache(
+    val base: TextStyle,
+    val code: TextStyle,
+    val gutter: TextStyle,
+)
+
+@Volatile
+private var diffMonoStyleCache: DiffMonoStyleCache? = null
+
+private fun resolveDiffMonoStyles(): DiffMonoStyleCache {
+    val base = TrefoilType.mono
+    val cached = diffMonoStyleCache
+    if (cached != null && cached.base === base) return cached
+    return DiffMonoStyleCache(
+        base = base,
+        code = base.copy(fontWeight = FontWeight.Normal, fontSize = CodeSp, lineHeight = LineHeightSp),
+        gutter = base.copy(fontWeight = FontWeight.Normal, fontSize = GutterSp, lineHeight = LineHeightSp, textAlign = TextAlign.End),
+    ).also { diffMonoStyleCache = it }
+}
+
+private val CodeStyle: TextStyle get() = resolveDiffMonoStyles().code
+private val GutterStyle: TextStyle get() = resolveDiffMonoStyles().gutter
 
 /**
  * Which files the user has folded or unfolded, keyed by [DiffFile.index]. Starts from each file's `collapsedByDefault`.
@@ -191,33 +212,119 @@ private fun isWideDiffChar(ch: Char): Boolean {
         )
 }
 
-/** Estimates maximum visual column width across lines, accounting for tab expansion and full-width CJK glyphs. */
-private fun maxDiffDisplayColumns(document: DiffDocument): Float {
-    var best = 0f
-    for (row in document.rows) {
-        if (row !is DiffRow.Line) continue
-        val text = row.text
-        var cols = 0f
-        var rendered = 0
-        for (i in text.indices) {
-            if (rendered >= DIFF_MAX_RENDER_CHARS) break
-            val ch = text[i]
-            if (ch == '\t') {
-                val add = minOf(DIFF_TAB_WIDTH, DIFF_MAX_RENDER_CHARS - rendered)
-                cols += add
-                rendered += add
-            } else {
-                cols += if (isWideDiffChar(ch)) 2f else 1f
-                rendered++
-            }
+/**
+ * Computes visual display columns for a single diff line up to [DIFF_MAX_RENDER_CHARS], using an upper-bound short-circuit
+ * against [currentBest] and a tight ASCII / non-wide fast path when no tabs or wide codepoints (`>= 0x1100`) occur.
+ */
+private fun diffLineDisplayColumns(text: String, currentBest: Float = 0f): Float {
+    val len = text.length
+    if (len == 0) return 0f
+    val maxFactor = if (DIFF_TAB_WIDTH > 2) DIFF_TAB_WIDTH else 2
+    val upperBound = minOf(len.toLong() * maxFactor.toLong(), DIFF_MAX_RENDER_CHARS.toLong() * 2L).toFloat()
+    if (upperBound <= currentBest) return currentBest
+
+    val asciiLimit = minOf(len, DIFF_MAX_RENDER_CHARS)
+    var i = 0
+    while (i < asciiLimit) {
+        val ch = text[i]
+        if (ch == '\t' || ch.code >= 0x1100) break
+        i++
+    }
+    if (i == asciiLimit) return asciiLimit.toFloat()
+
+    var cols = i.toFloat()
+    var rendered = i
+    while (i < len && rendered < DIFF_MAX_RENDER_CHARS) {
+        val ch = text[i]
+        if (ch == '\t') {
+            val add = minOf(DIFF_TAB_WIDTH, DIFF_MAX_RENDER_CHARS - rendered)
+            cols += add
+            rendered += add
+        } else {
+            cols += if (isWideDiffChar(ch)) 2f else 1f
+            rendered++
         }
+        i++
+    }
+    return cols
+}
+
+/** Estimates maximum visual column width across lines, accounting for tab expansion and full-width CJK glyphs. */
+internal fun maxDiffDisplayColumns(document: DiffDocument): Float {
+    var best = 0f
+    val rows = document.rows
+    for (i in rows.indices) {
+        val row = rows[i]
+        if (row !is DiffRow.Line) continue
+        val cols = diffLineDisplayColumns(row.text, best)
         if (cols > best) best = cols
     }
     return best
 }
 
 @Immutable
-private class DiffDims(density: Density, metrics: DiffMetrics, maxDisplayColumns: Float) {
+private data class DiffLayoutScan(
+    val numberDigits: Int,
+    val maxChars: Int,
+    val maxDisplayColumns: Float,
+)
+
+private fun decimalDigits(n: Int): Int = when {
+    n < 10 -> 1
+    n < 100 -> 2
+    n < 1_000 -> 3
+    n < 10_000 -> 4
+    n < 100_000 -> 5
+    n < 1_000_000 -> 6
+    else -> n.toString().length
+}
+
+@Volatile
+private var learnedMinNumberDigits: Int = 0
+
+private fun scanDiffLayoutMetrics(document: DiffDocument): DiffLayoutScan {
+    val rows = document.rows
+    var maxLineNumber = 0
+    var maxChars = 0
+    var bestCols = 0f
+    for (i in rows.indices) {
+        val row = rows[i]
+        if (row !is DiffRow.Line) continue
+        val oldNum = row.oldNumber ?: 0
+        if (oldNum > maxLineNumber) maxLineNumber = oldNum
+        val newNum = row.newNumber ?: 0
+        if (newNum > maxLineNumber) maxLineNumber = newNum
+        val text = row.text
+        val cappedLen = minOf(text.length, DIFF_MAX_RENDER_CHARS)
+        if (cappedLen > maxChars) maxChars = cappedLen
+        val cols = diffLineDisplayColumns(text, bestCols)
+        if (cols > bestCols) bestCols = cols
+    }
+    val rawDigits = decimalDigits(maxLineNumber)
+    val numberDigits = if (rawDigits >= 4) {
+        rawDigits
+    } else {
+        val minDigits = learnedMinNumberDigits
+        if (minDigits > 0 && rows.size > 128) {
+            maxOf(minDigits, rawDigits)
+        } else {
+            val exact = DiffMetrics.of(document)
+            if (maxLineNumber < 10) {
+                learnedMinNumberDigits = exact.numberDigits
+            }
+            maxChars = exact.maxChars
+            exact.numberDigits
+        }
+    }
+    return DiffLayoutScan(
+        numberDigits = numberDigits,
+        maxChars = maxChars,
+        maxDisplayColumns = bestCols,
+    )
+}
+
+@Immutable
+private class DiffDims(density: Density, scan: DiffLayoutScan) {
     val numberWidth: Dp
     val gutterWidth: Dp
     val markerWidth: Dp
@@ -228,13 +335,13 @@ private class DiffDims(density: Density, metrics: DiffMetrics, maxDisplayColumns
 
     init {
         with(density) {
-            numberWidth = (metrics.numberDigits * GutterSp.value * MonoAdvance).sp.toDp()
+            numberWidth = (scan.numberDigits * GutterSp.value * MonoAdvance).sp.toDp()
             markerWidth = (CodeSp.value * MonoAdvance).sp.toDp()
             gutterWidth = EdgePad + numberWidth + GutterGap + numberWidth + GutterGap + markerWidth + GutterGap
             gutterPx = gutterWidth.toPx()
             sideGutterPx = (EdgePad + numberWidth + GutterGap).toPx()
             // Account for tab expansion, full-width CJK glyphs, and non-monospace code fonts.
-            val cols = minOf(maxOf(metrics.maxChars.toFloat(), maxDisplayColumns), DIFF_MAX_RENDER_CHARS.toFloat())
+            val cols = minOf(maxOf(scan.maxChars.toFloat(), scan.maxDisplayColumns), DIFF_MAX_RENDER_CHARS.toFloat())
             contentPx = (cols * 1.05f + 8f) * CodeSp.toPx() * MonoAdvance + EdgePad.toPx()
         }
     }
@@ -251,10 +358,9 @@ fun DiffViewer(
 ) {
     val c = Tf.colors
     val palette = remember(c) { DiffPalette(c) }
-    val metrics = remember(document) { DiffMetrics.of(document) }
-    val maxDisplayColumns = remember(document) { maxDiffDisplayColumns(document) }
+    val layoutScan = remember(document) { scanDiffLayoutMetrics(document) }
     val density = LocalDensity.current
-    val dims = remember(density.density, density.fontScale, metrics, maxDisplayColumns) { DiffDims(density, metrics, maxDisplayColumns) }
+    val dims = remember(density.density, density.fontScale, layoutScan) { DiffDims(density, layoutScan) }
     val visible by remember(document, collapseState) { derivedStateOf { buildVisibleDiffRows(document, collapseState::isCollapsed) } }
     val hScroll = remember(document) { DiffHorizontalScroll() }
     var viewportPx by remember { mutableIntStateOf(0) }

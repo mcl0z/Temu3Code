@@ -146,27 +146,25 @@ internal object ThreadEventApply {
         val done = delta.flagTrue("done")
         return when (delta.string("target")) {
             "message" -> {
-                val messages = projection.objects("messages")
-                val index = messages.indexOfLast { it.string("id") == id }
-                val existing = messages.getOrNull(index) ?: return null
+                val messages = projection["messages"] as? JsonArray ?: return null
+                val (index, existing) = findLastById(messages, "id", id) ?: return null
                 if (!existing.flagTrue("streaming") || existing.string("text").length.toLong() != offset) return null
                 val updatedAt = delta["updatedAt"] ?: occurredAt
                 var message = existing.with("text", JsonPrimitive(existing.string("text") + chunk)).with("updatedAt", updatedAt)
                 if (done) message = message.with("streaming", JsonPrimitive(false))
-                val next = projection.with("updatedAt", occurredAt).with("messages", JsonArray(messages.toMutableList().also { it[index] = message }))
+                val next = projection.with("updatedAt", occurredAt).with("messages", replaceAt(messages, index, message))
                 val mirror = delta.string("mirrorItemId").ifEmpty { return next }
                 applyTurnItemTextDelta(next, mirror, "assistant_message", id, offset, chunk, occurredAt, delta["mirrorUpdatedAt"] ?: updatedAt, done, options)
             }
             "turn-item" -> applyTurnItemTextDelta(projection, id, null, null, offset, chunk, occurredAt, delta["updatedAt"] ?: occurredAt, done, options)
             "plan" -> {
-                val plans = projection.objects("plans")
-                val index = plans.indexOfLast { it.string("id") == id }
-                val existing = plans.getOrNull(index) ?: return null
+                val plans = projection["plans"] as? JsonArray ?: return null
+                val (index, existing) = findLastById(plans, "id", id) ?: return null
                 if (existing.string("kind") != "proposed_plan" || existing.string("status") !in setOf("draft", "active") ||
                     existing.string("markdown").length.toLong() != offset
                 ) return null
                 val plan = existing.with("markdown", JsonPrimitive(existing.string("markdown") + chunk))
-                val next = projection.with("updatedAt", occurredAt).with("plans", JsonArray(plans.toMutableList().also { it[index] = plan }))
+                val next = projection.with("updatedAt", occurredAt).with("plans", replaceAt(plans, index, plan))
                 val mirror = delta.string("mirrorItemId").ifEmpty { return next }
                 applyTurnItemTextDelta(next, mirror, "proposed_plan", id, offset, chunk, occurredAt, delta["mirrorUpdatedAt"] ?: occurredAt, false, options)
             }
@@ -178,9 +176,8 @@ internal object ThreadEventApply {
         projection: JsonObject, id: String, expectedType: String?, expectedRecordId: String?, offset: Long, chunk: String,
         occurredAt: JsonElement, updatedAt: JsonElement, done: Boolean, options: Options,
     ): JsonObject? {
-        val turnItems = projection.objects("turnItems")
-        val index = turnItems.indexOfLast { it.string("id") == id }
-        val existing = turnItems.getOrNull(index) ?: return null
+        val turnItems = projection["turnItems"] as? JsonArray ?: return null
+        val (index, existing) = findLastById(turnItems, "id", id) ?: return null
         val type = existing.string("type")
         if (type !in STREAMED_TEXT_TYPES) return null
         if (expectedType != null && type != expectedType) return null
@@ -192,10 +189,46 @@ internal object ThreadEventApply {
         if (previousText.length.toLong() != offset) return null
         var item = existing.with(field, JsonPrimitive(previousText + chunk)).with("updatedAt", updatedAt)
         if (done) item = item.with("status", JsonPrimitive("completed")).with("streaming", JsonPrimitive(false)).with("completedAt", updatedAt)
-        val next = projection.with("updatedAt", occurredAt).with("turnItems", JsonArray(turnItems.toMutableList().also { it[index] = item }))
+        val next = projection.with("updatedAt", occurredAt).with("turnItems", replaceAt(turnItems, index, item))
+        val visibleArray = next["visibleTurnItems"] as? JsonArray
+        val existingVisible = findLastById(visibleArray, "sourceItemId", id)
+        if (visibleArray != null && existingVisible != null) {
+            val (visIndex, prevRow) = existingVisible
+            val threadId = item["threadId"] ?: JsonNull
+            if (prevRow.string("visibility") == "local" && prevRow["sourceThreadId"] == threadId &&
+                prevRow.obj("item").longField("ordinal") == item.longField("ordinal")
+            ) {
+                if (prevRow["item"] == item) return next
+                val updatedRow = JsonObject(linkedMapOf(
+                    "position" to JsonPrimitive(prevRow.position() ?: visIndex),
+                    "visibility" to JsonPrimitive("local"),
+                    "sourceThreadId" to threadId,
+                    "sourceItemId" to JsonPrimitive(id),
+                    "item" to item,
+                ))
+                return next.with("visibleTurnItems", replaceAt(visibleArray, visIndex, updatedRow))
+            }
+        }
         val rows = if (isVisible(next, item)) upsertVisibleTurnItem(next, item, options.partialTimeline, options.latestLocalTurnOrdinal)
         else removeVisibleItem(rows(next), id)
         return next.with("visibleTurnItems", JsonArray(rows))
+    }
+
+    private fun findLastById(array: JsonArray?, idKey: String, id: String): Pair<Int, JsonObject>? {
+        if (array == null) return null
+        for (i in array.lastIndex downTo 0) {
+            val obj = array[i] as? JsonObject ?: continue
+            if (obj.string(idKey) == id) return i to obj
+        }
+        return null
+    }
+
+    private fun replaceAt(array: JsonArray, index: Int, replacement: JsonObject): JsonArray {
+        val list = ArrayList<JsonElement>(array.size)
+        for (i in array.indices) {
+            list.add(if (i == index) replacement else array[i])
+        }
+        return JsonArray(list)
     }
 
     // --- T3 orchestrationV2Timeline visibility ---------------------------------------------------------------------
@@ -367,6 +400,7 @@ internal class ThreadLiveApply {
     /** A local apply failed (or the sequence is unknown): only the refetch can repair the projection. */
     var stale = true; private set
     private var fetching = false
+    val isFetching: Boolean get() = fetching
     private val pending = ArrayList<JsonObject>()
     private var lost = false
 

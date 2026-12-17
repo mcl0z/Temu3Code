@@ -75,13 +75,20 @@ internal enum class MachineStatus(val label: String) {
     val inProgress: Boolean get() = this == Connecting || this == Checking
 }
 
-internal fun machineStatus(state: ClientState): MachineStatus = when {
-    state.environment == null -> MachineStatus.Offline
-    state.busy || state.connection == ConnectionStatus.Connecting || state.connection == ConnectionStatus.Reconnecting -> MachineStatus.Connecting
-    state.connection == ConnectionStatus.Error -> MachineStatus.Failed
-    state.connection == ConnectionStatus.Connected -> MachineStatus.Online
+internal fun machineStatus(
+    environment: SavedEnvironment?,
+    busy: Boolean,
+    connection: ConnectionStatus,
+): MachineStatus = when {
+    environment == null -> MachineStatus.Offline
+    busy || connection == ConnectionStatus.Connecting || connection == ConnectionStatus.Reconnecting -> MachineStatus.Connecting
+    connection == ConnectionStatus.Error -> MachineStatus.Failed
+    connection == ConnectionStatus.Connected -> MachineStatus.Online
     else -> MachineStatus.Offline
 }
+
+internal fun machineStatus(state: ClientState): MachineStatus =
+    machineStatus(state.environment, state.busy, state.connection)
 
 internal fun MachineProbe.status(): MachineStatus = when (this) {
     MachineProbe.Unknown -> MachineStatus.Unknown
@@ -124,6 +131,25 @@ internal fun ShellMenuButton(
     onSelectThreads: (() -> Unit)? = null,
     selectLabel: String = tr("Select threads", "批量选择"),
 ) {
+    ShellMenuButton(
+        busy = state.busy,
+        actions = actions,
+        tint = tint,
+        buttonSize = buttonSize,
+        onSelectThreads = onSelectThreads,
+        selectLabel = selectLabel,
+    )
+}
+
+@Composable
+internal fun ShellMenuButton(
+    busy: Boolean,
+    actions: ShellActions,
+    tint: Color,
+    buttonSize: Dp = 48.dp,
+    onSelectThreads: (() -> Unit)? = null,
+    selectLabel: String = tr("Select threads", "批量选择"),
+) {
     var open by remember { mutableStateOf(false) }
     Box {
         TfIconButton(TfIcons.More, tr("More", "更多"), { open = true }, Modifier.size(buttonSize), iconSize = 22.dp, tint = tint, tooltip = tr("App menu", "应用菜单"))
@@ -136,7 +162,7 @@ internal fun ShellMenuButton(
                 )
                 HorizontalDivider(Modifier.padding(vertical = 4.dp))
             }
-            ShellMenuItems(state, actions) { open = false }
+            ShellMenuItems(busy, actions) { open = false }
         }
     }
 }
@@ -144,15 +170,20 @@ internal fun ShellMenuButton(
 /** Items of the overflow menu; split out so previews can render them without a popup window. */
 @Composable
 internal fun ColumnScope.ShellMenuItems(state: ClientState, actions: ShellActions, close: () -> Unit) {
+    ShellMenuItems(busy = state.busy, actions = actions, close = close)
+}
+
+@Composable
+internal fun ColumnScope.ShellMenuItems(busy: Boolean, actions: ShellActions, close: () -> Unit) {
     if (actions.onInbox != null) DropdownMenuItem(text = { Text(tr("Inbox", "收件箱")) },
         leadingIcon = { Icon(TfIcons.Inbox, null, Modifier.size(20.dp)) },
         trailingIcon = if (actions.inboxNeedsYou > 0) ({ Text(actions.inboxNeedsYou.toString(), style = TrefoilType.meta, color = Tf.colors.amber) }) else null,
         onClick = { close(); actions.onInbox.invoke() })
-    if (actions.onScreens != null) DropdownMenuItem(text = { Text(tr("Screen sessions", "屏幕会话")) }, enabled = !state.busy,
+    if (actions.onScreens != null) DropdownMenuItem(text = { Text(tr("Screen sessions", "屏幕会话")) }, enabled = !busy,
         leadingIcon = { Icon(TfIcons.Screens, null, Modifier.size(20.dp)) }, onClick = { close(); actions.onScreens.invoke() })
-    if (actions.onDevServers != null) DropdownMenuItem(text = { Text(tr("Dev servers", "开发服务")) }, enabled = !state.busy,
+    if (actions.onDevServers != null) DropdownMenuItem(text = { Text(tr("Dev servers", "开发服务")) }, enabled = !busy,
         leadingIcon = { Icon(TfIcons.Globe, null, Modifier.size(20.dp)) }, onClick = { close(); actions.onDevServers.invoke() })
-    if (actions.onIssues != null) DropdownMenuItem(text = { Text(tr("Issues", "议题")) }, enabled = !state.busy,
+    if (actions.onIssues != null) DropdownMenuItem(text = { Text(tr("Issues", "议题")) }, enabled = !busy,
         leadingIcon = { Icon(TfIcons.Issues, null, Modifier.size(20.dp)) }, onClick = { close(); actions.onIssues.invoke() })
     if (actions.onUsage != null) DropdownMenuItem(text = { Text(tr("Limits & usage", "额度与用量")) },
         leadingIcon = { Icon(TfIcons.Gauge, null, Modifier.size(20.dp)) }, onClick = { close(); actions.onUsage.invoke() })
@@ -160,7 +191,7 @@ internal fun ColumnScope.ShellMenuItems(state: ClientState, actions: ShellAction
         leadingIcon = { Icon(TfIcons.Settings, null, Modifier.size(20.dp)) }, onClick = { close(); actions.onSettings.invoke() })
     DropdownMenuItem(text = { Text(tr("Machines", "设备列表")) }, leadingIcon = { Icon(TfIcons.Desktop, null, Modifier.size(20.dp)) },
         onClick = { close(); actions.onMachines() })
-    DropdownMenuItem(text = { Text(tr("Connect machine", "连接新设备")) }, enabled = !state.busy, leadingIcon = { Icon(TfIcons.Plus, null, Modifier.size(20.dp)) },
+    DropdownMenuItem(text = { Text(tr("Connect machine", "连接新设备")) }, enabled = !busy, leadingIcon = { Icon(TfIcons.Plus, null, Modifier.size(20.dp)) },
         onClick = { close(); actions.onConnectMachine() })
     val showKeepConnected = !actions.isDesktop && actions.onKeepConnectedChange != null
     val showAgentNotifications = !actions.isDesktop && actions.onAgentNotificationsChange != null

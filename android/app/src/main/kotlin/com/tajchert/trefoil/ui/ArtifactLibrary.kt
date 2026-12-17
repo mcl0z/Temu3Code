@@ -40,20 +40,103 @@ internal data class ThreadArtifactGroup(val messageId: String, val createdAt: St
  * Extraction is cached per message so a long thread is not re-parsed on every streaming update.
  */
 internal class ThreadArtifactIndex {
-    private val cache = HashMap<String, Pair<Int, List<RemoteFileReference>>>()
+    private class CachedMessageFiles(
+        val messageRef: ConversationMessage,
+        val text: String,
+        val attachments: List<*>,
+        val files: List<RemoteFileReference>,
+    )
 
-    fun collect(messages: List<ConversationMessage>): List<ThreadArtifactGroup> {
+    private val cache = HashMap<String, CachedMessageFiles>()
+    private var hasSnapshot: Boolean = false
+    private var lastSettledCount: Int = -1
+    private var lastPrefixAllSettled: Boolean = false
+    private var lastFirstSettled: ConversationMessage? = null
+    private var lastMidSettled: ConversationMessage? = null
+    private var lastFinalSettled: ConversationMessage? = null
+    private var lastDrawsInline: Boolean = false
+    private var lastGroups: List<ThreadArtifactGroup> = emptyList()
+
+    fun collect(
+        messages: List<ConversationMessage>,
+        drawsInline: Boolean = false,
+    ): List<ThreadArtifactGroup> {
+        if (canShortCircuitStreamingTail(messages, drawsInline)) {
+            return lastGroups
+        }
+
+        var settledCount = 0
+        var firstSettled: ConversationMessage? = null
+        var finalSettled: ConversationMessage? = null
+        var seenStreamingBeforeSettled = false
+        var sawStreaming = false
+        for (i in messages.indices) {
+            val msg = messages[i]
+            if (msg.streaming) {
+                sawStreaming = true
+            } else {
+                if (sawStreaming) seenStreamingBeforeSettled = true
+                if (firstSettled == null) firstSettled = msg
+                finalSettled = msg
+                settledCount++
+            }
+        }
+        val prefixAllSettled = !seenStreamingBeforeSettled
+        val midSettled = if (prefixAllSettled && settledCount > 2) messages[settledCount / 2] else null
+
         val seen = HashSet<String>()
         val groups = ArrayList<ThreadArtifactGroup>()
         for (message in messages.asReversed()) {
             if (message.role != "assistant" || message.streaming) continue
-            val stamp = message.hashCode()
-            val files = cache[message.id]?.takeIf { it.first == stamp }?.second
-                ?: message.remoteFiles().also { cache[message.id] = stamp to it }
+            val cached = cache[message.id]
+            val files = if (cached != null &&
+                (cached.messageRef === message || (cached.text == message.text && cached.attachments == message.attachments))
+            ) {
+                cached.files
+            } else {
+                message.remoteFiles().also { extracted ->
+                    cache[message.id] = CachedMessageFiles(
+                        messageRef = message,
+                        text = message.text,
+                        attachments = message.attachments,
+                        files = extracted,
+                    )
+                }
+            }
             val fresh = files.filter { seen.add(it.identity) }
             if (fresh.isNotEmpty()) groups += ThreadArtifactGroup(message.id, message.createdAt, fresh)
         }
-        return groups
+
+        val resolvedGroups: List<ThreadArtifactGroup> = when {
+            groups.isEmpty() -> emptyList()
+            groups == lastGroups -> lastGroups
+            else -> groups
+        }
+        hasSnapshot = true
+        lastSettledCount = settledCount
+        lastPrefixAllSettled = prefixAllSettled
+        lastFirstSettled = firstSettled
+        lastMidSettled = midSettled
+        lastFinalSettled = finalSettled
+        lastDrawsInline = drawsInline
+        lastGroups = resolvedGroups
+        return resolvedGroups
+    }
+
+    private fun canShortCircuitStreamingTail(
+        messages: List<ConversationMessage>,
+        drawsInline: Boolean,
+    ): Boolean {
+        if (!hasSnapshot || drawsInline != lastDrawsInline || !lastPrefixAllSettled) return false
+        val settled = lastSettledCount
+        if (messages.size <= settled) return false
+        for (i in settled until messages.size) {
+            if (!messages[i].streaming) return false
+        }
+        if (settled == 0) return true
+        if (messages[0] !== lastFirstSettled || messages[settled - 1] !== lastFinalSettled) return false
+        if (settled > 2 && messages[settled / 2] !== lastMidSettled) return false
+        return true
     }
 }
 
@@ -98,9 +181,10 @@ internal fun ThreadArtifactsAction(
     messages: List<ConversationMessage>,
 ) {
     if (!enabled) return
+    val drawsInline = LocalFileDownloadUi.current.imageLoader != null
     val index = remember(environmentId, threadId) { ThreadArtifactIndex() }
-    val groups = remember(index, messages) { index.collect(messages) }
-    val count = groups.sumOf { it.files.size }
+    val groups = remember(index, messages, drawsInline) { index.collect(messages, drawsInline) }
+    val count = remember(groups) { groups.sumOf { it.files.size } }
     if (count == 0) return
     var open by rememberSaveable(environmentId, threadId) { mutableStateOf(false) }
     ArtifactsHeaderButton(count, onClick = { open = true })

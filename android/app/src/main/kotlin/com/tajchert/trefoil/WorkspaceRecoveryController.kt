@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 /** The last `filesystem.getMetadata` check of a missing workspace folder. */
@@ -81,7 +82,17 @@ class WorkspaceRecoveryController(
     val state: StateFlow<WorkspaceMissing?> = published.asStateFlow()
 
     init {
-        scope.launch { client.state.collect(::onSnapshot) }
+        scope.launch {
+            client.state
+                .distinctUntilChanged { old, new ->
+                    old.environment?.id == new.environment?.id &&
+                        old.selectedThreadId == new.selectedThreadId &&
+                        old.connection == new.connection &&
+                        old.threads === new.threads &&
+                        old.projects === new.projects
+                }
+                .collect(::onSnapshot)
+        }
     }
 
     /**

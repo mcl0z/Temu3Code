@@ -470,17 +470,19 @@ internal fun Conversation(
             }
         }
         // A follow-up behind a running turn shows up in the queue (or steers straight into the timeline), not as a new message.
-        LaunchedEffect(state.messages, state.queuedMessages) {
-            val pending = submitted
-            if (pending != null && pending.isNotBlank() && sendAccepted(pending, state, idsAtSend)) {
-                // A matching message may be another client's. A correlated send frees the composer but keeps its submission, so its own
-                // outcome still decides: a later failure brings the text back (unless it was edited meanwhile).
-                if (submissionId == null) settle(clear = true)
-                else {
-                    if (textHolder.editRevision == revisionAtSend) textHolder.text = ""
-                    submitted = null
-                    submittedAt = null
-                    submittedFreshContext = false
+        if (submitted != null) {
+            LaunchedEffect(submitted, state.messages, state.queuedMessages) {
+                val pending = submitted
+                if (pending != null && pending.isNotBlank() && sendAccepted(pending, state, idsAtSend)) {
+                    // A matching message may be another client's. A correlated send frees the composer but keeps its submission, so its own
+                    // outcome still decides: a later failure brings the text back (unless it was edited meanwhile).
+                    if (submissionId == null) settle(clear = true)
+                    else {
+                        if (textHolder.editRevision == revisionAtSend) textHolder.text = ""
+                        submitted = null
+                        submittedAt = null
+                        submittedFreshContext = false
+                    }
                 }
             }
         }
@@ -720,7 +722,10 @@ internal fun Conversation(
         }
     }
     // Once per timeline change instead of a scan of every row for each composed message row.
-    val metadataIds = remember(entries, state.messages, state.activeRunId) { messageMetadataIds(entries, state.messages, state.activeRunId) }
+    val metadataIdsMemo = remember(currentEnvId, composerKey) { StableSetMemo<String>() }
+    val metadataIds = remember(metadataIdsMemo, entries, state.messages, state.activeRunId) {
+        metadataIdsMemo.stabilize(messageMetadataIds(entries, state.messages, state.activeRunId))
+    }
     /** Reveals [TURN_WINDOW_PAGE] more turns and keeps the entry the reader was looking at in place (prepend anchoring). */
     fun loadEarlier() {
         val anchor = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key != LOAD_EARLIER_KEY }
@@ -885,14 +890,16 @@ internal fun Conversation(
     val trailingTurnWorking = conversationWorking || backgroundWork != null || state.backgroundWork.isNotEmpty() ||
         (roster?.liveCount ?: 0) > 0 || state.requests.isNotEmpty()
     val drawsInlineArtifacts = fileDownloadUi.imageLoader != null
+    val assistantArtifactMemo = remember(currentEnvId, composerKey) { AssistantTurnArtifactMemo() }
     val assistantTurnArtifacts = remember(
+        assistantArtifactMemo,
         state.messages,
         trailingTurnWorking,
         state.activeRunId,
         state.runs,
         drawsInlineArtifacts,
     ) {
-        resolveAssistantTurnArtifacts(
+        assistantArtifactMemo.resolve(
             messages = state.messages,
             trailingTurnWorking = trailingTurnWorking,
             activeRunId = state.activeRunId,
@@ -1067,8 +1074,9 @@ internal fun Conversation(
                             providerSubagent = providerSubagent,
                         )
                     }
-                    val userDeliveryStatuses = remember(state.messages, state.runs, state.activeRunId, state.activities) {
-                        resolveUserMessageDeliveryStatuses(
+                    val userDeliveryStatusMemo = remember(currentEnvId, composerKey) { UserMessageDeliveryStatusMemo() }
+                    val userDeliveryStatuses = remember(userDeliveryStatusMemo, state.messages, state.runs, state.activeRunId, state.activities) {
+                        userDeliveryStatusMemo.resolve(
                             messages = state.messages,
                             runs = state.runs,
                             activeRunId = state.activeRunId,
@@ -1079,11 +1087,13 @@ internal fun Conversation(
                     val headerAt = remember(liveTurn.headerIndex, window.hiddenCount, shown.size) {
                         liveTurn.headerIndex?.minus(window.hiddenCount)?.coerceIn(0, shown.size)
                     }
-                    val shownBefore = remember(shown, headerAt) {
-                        if (headerAt == null) shown else shown.subList(0, headerAt)
+                    val shownBeforeMemo = remember(currentEnvId, composerKey) { TimelineSliceMemo() }
+                    val shownBefore = remember(shownBeforeMemo, shown, headerAt) {
+                        shownBeforeMemo.slice(shown, 0, headerAt ?: shown.size)
                     }
-                    val shownAfter = remember(shown, headerAt) {
-                        if (headerAt != null) shown.subList(headerAt, shown.size) else emptyList()
+                    val shownAfterMemo = remember(currentEnvId, composerKey) { TimelineSliceMemo() }
+                    val shownAfter = remember(shownAfterMemo, shown, headerAt) {
+                        if (headerAt != null) shownAfterMemo.slice(shown, headerAt, shown.size) else emptyList()
                     }
                     val beforeSpacings = remember(shownBefore) { computeTimelineTopSpacings(shownBefore) }
                     val afterSpacings = remember(shownAfter) { computeTimelineTopSpacings(shownAfter) }
@@ -1221,29 +1231,18 @@ internal fun Conversation(
                                 TimelineEntryItem(
                                     entry = entry,
                                     topSpacing = beforeSpacings[index],
-                                    entranceStyle = newlyAppendedStyles[entry.key] ?: animatedMessageStyles[entry.key],
-                                    reducedMotion = reducedMotion,
-                                    showMetadata = entryShowsMetadata(entry, metadataIds),
-                                    showStreamingIndicator = showStreamingIndicator,
-                                    deliveryStatus = entryDeliveryStatus(entry, userDeliveryStatuses),
-                                    shareTitle = threadShareTitle,
                                     handoff = handoff,
                                     readOnly = readOnly,
                                     canInteractRequests = canInteractRequests,
                                     connected = connectedNow,
                                     selectedThreadId = state.selectedThreadId,
                                     activeRunId = state.activeRunId,
-                                    runs = state.runs,
-                                    turnEnded = turnEnded,
-                                    activeRunStartOrdinal = activeRunStartOrdinal,
-                                    lastMessageId = lastMessageId,
                                     providerSubagent = providerSubagent,
                                     effectiveAgents = effectiveAgents,
                                     canLoadActivity = canLoadActivity,
                                     onLoadActivity = onLoadActivity,
                                     onOpenThread = onOpenThread,
                                     onOpenAgents = onOpenAgents,
-                                    assistantTurnArtifacts = assistantTurnArtifacts,
                                     isTrailingLiveGroup = entry.key == trailingLiveGroupKey,
                                 )
                             }
@@ -1291,29 +1290,18 @@ internal fun Conversation(
                                     TimelineEntryItem(
                                         entry = entry,
                                         topSpacing = afterSpacings[index],
-                                        entranceStyle = newlyAppendedStyles[entry.key] ?: animatedMessageStyles[entry.key],
-                                        reducedMotion = reducedMotion,
-                                        showMetadata = entryShowsMetadata(entry, metadataIds),
-                                        showStreamingIndicator = showStreamingIndicator,
-                                        deliveryStatus = entryDeliveryStatus(entry, userDeliveryStatuses),
-                                        shareTitle = threadShareTitle,
                                         handoff = handoff,
                                         readOnly = readOnly,
                                         canInteractRequests = canInteractRequests,
                                         connected = connectedNow,
                                         selectedThreadId = state.selectedThreadId,
                                         activeRunId = state.activeRunId,
-                                        runs = state.runs,
-                                        turnEnded = turnEnded,
-                                        activeRunStartOrdinal = activeRunStartOrdinal,
-                                        lastMessageId = lastMessageId,
                                         providerSubagent = providerSubagent,
                                         effectiveAgents = effectiveAgents,
                                         canLoadActivity = canLoadActivity,
                                         onLoadActivity = onLoadActivity,
                                         onOpenThread = onOpenThread,
                                         onOpenAgents = onOpenAgents,
-                                        assistantTurnArtifacts = assistantTurnArtifacts,
                                         isTrailingLiveGroup = entry.key == trailingLiveGroupKey,
                                     )
                                 }
@@ -3349,63 +3337,24 @@ private fun HeaderWorkingStatusSlot(
 private fun TimelineEntryItem(
     entry: ConversationEntry,
     topSpacing: Dp,
-    entranceStyle: MessageEntranceStyle?,
-    reducedMotion: Boolean,
-    showMetadata: Boolean,
-    showStreamingIndicator: Boolean,
-    deliveryStatus: UserMessageDeliveryStatus?,
-    shareTitle: String?,
     handoff: HandoffUi,
     readOnly: Boolean,
     canInteractRequests: Boolean,
     connected: Boolean,
     selectedThreadId: String?,
     activeRunId: String?,
-    runs: List<ConversationRun>,
-    turnEnded: Boolean,
-    activeRunStartOrdinal: Int?,
-    lastMessageId: String?,
     providerSubagent: Boolean,
     effectiveAgents: List<Subagent>,
     canLoadActivity: Boolean,
     onLoadActivity: (String) -> Unit,
     onOpenThread: ((String) -> Unit)?,
     onOpenAgents: (() -> Unit)?,
-    assistantTurnArtifacts: Map<String, List<RemoteFileReference>> = emptyMap(),
     isTrailingLiveGroup: Boolean = false,
 ) {
     val spacingModifier = if (topSpacing > 0.dp && !entry.isInvisibleEmptyWorkGroup()) Modifier.padding(top = topSpacing) else Modifier
     Box(spacingModifier) {
         when (entry) {
-            is ConversationEntry.Message -> if (entry.message.role == "user" && isThreadMoveMessage(entry.message.id, entry.message.linkedSender)) {
-                ProseBlock { ThreadMovedDivider(entry.message.linkedSenderEnvironmentId?.let(handoff.machineNames::get)) }
-            } else {
-                val isAssistant = entry.message.role == "assistant"
-                val aggregatedFiles = if (isAssistant) assistantTurnArtifacts[entry.message.id].orEmpty() else null
-                SentMessageReveal(entranceStyle, reducedMotion) {
-                    MessageRow(
-                        entry.message,
-                        entry.stacked,
-                        showMetadata = showMetadata,
-                        showStreamingIndicator = showStreamingIndicator,
-                        deliveryStatus = deliveryStatus,
-                        shareTitle = shareTitle,
-                        deferArtifacts = if (isAssistant) {
-                            aggregatedFiles.isNullOrEmpty()
-                        } else {
-                            shouldDeferMessageArtifacts(
-                                message = entry.message,
-                                activeRunId = activeRunId,
-                                runs = runs,
-                                turnEnded = turnEnded,
-                                activeRunStartOrdinal = activeRunStartOrdinal,
-                                isTrailingMessage = entry.message.id == lastMessageId,
-                            )
-                        },
-                        overrideArtifactFiles = aggregatedFiles,
-                    )
-                }
-            }
+            is ConversationEntry.Message -> Unit
             is ConversationEntry.Activities -> {
                 val single = entry.activities.singleOrNull()
                 val handoffReq = single?.handoffRequest
@@ -4177,3 +4126,57 @@ private class ComposerChipRowSnapshot(
     var references: List<ThreadReference>,
     var attachments: List<PendingComposerAttachment>,
 )
+
+/** Reuses the previous `Set` reference (`===`) when content is equal across streaming recompositions. */
+private class StableSetMemo<T> {
+    private var lastSet: Set<T> = emptySet()
+    private var initialized: Boolean = false
+
+    fun stabilize(next: Set<T>): Set<T> {
+        if (initialized && (next === lastSet || next == lastSet)) {
+            return lastSet
+        }
+        initialized = true
+        lastSet = next
+        return next
+    }
+}
+
+/**
+ * Reuses the previous `List<ConversationEntry>` slice reference (`===`) whenever every element in
+ * `[fromIndex, toIndex)` is referentially identical (`===`), scanning from the trailing end first so
+ * streaming tail updates mismatch in O(1) while settled prefixes short-circuit downstream `remember(shownBefore)`.
+ */
+private class TimelineSliceMemo {
+    private var lastSlice: List<ConversationEntry> = emptyList()
+
+    fun slice(source: List<ConversationEntry>, fromIndex: Int, toIndex: Int): List<ConversationEntry> {
+        val targetSize = (toIndex - fromIndex).coerceAtLeast(0)
+        if (targetSize == 0) {
+            if (lastSlice.isNotEmpty()) lastSlice = emptyList()
+            return emptyList()
+        }
+        val prev = lastSlice
+        if (prev.size == targetSize && sameSliceReferencesFromEnd(prev, source, fromIndex, targetSize)) {
+            return prev
+        }
+        val fresh = ArrayList<ConversationEntry>(targetSize)
+        for (i in fromIndex until (fromIndex + targetSize)) {
+            fresh.add(source[i])
+        }
+        lastSlice = fresh
+        return fresh
+    }
+
+    private fun sameSliceReferencesFromEnd(
+        prev: List<ConversationEntry>,
+        source: List<ConversationEntry>,
+        fromIndex: Int,
+        size: Int,
+    ): Boolean {
+        for (offset in (size - 1) downTo 0) {
+            if (prev[offset] !== source[fromIndex + offset]) return false
+        }
+        return true
+    }
+}

@@ -133,9 +133,19 @@ class T3Client(
     private val mutable = MutableStateFlow(ClientState())
     override val state: StateFlow<ClientState> = mutable.asStateFlow()
     private val childApprovalWatcher: Job = scope.launch {
-        mutable.map(::childApprovalTargetSignature).distinctUntilChanged().collectLatest { targets ->
-            refreshChildApprovals(targets)
-        }
+        mutable
+            .distinctUntilChanged { old, new ->
+                old.environment?.id == new.environment?.id &&
+                    old.connection == new.connection &&
+                    old.selectedThreadId == new.selectedThreadId &&
+                    old.subagents === new.subagents &&
+                    old.threads === new.threads
+            }
+            .map(::childApprovalTargetSignature)
+            .distinctUntilChanged()
+            .collectLatest { targets ->
+                refreshChildApprovals(targets)
+            }
     }
     private val ownsPool = http == null
     private val http = (http ?: OkHttpClient()).newBuilder().followRedirects(false).followSslRedirects(false).build()
@@ -1765,14 +1775,27 @@ class T3Client(
         var appliedSnapshotVersion = 0L
         var eventPending = false
         var pendingDeltaPublish = false
+        var pendingPureTextDelta = true
+        val pendingDirtyTargets = LinkedHashSet<DirtyTextTarget>(4)
         var lastPublishAtNanos = 0L
+        fun clearPendingDeltaState() {
+            pendingDeltaPublish = false
+            pendingPureTextDelta = true
+            pendingDirtyTargets.clear()
+        }
         fun flushPendingDelta() {
             deltaFlushJob?.cancel()
             deltaFlushJob = null
             if (!pendingDeltaPublish) return
             pendingDeltaPublish = false
+            val canTryIncremental = pendingPureTextDelta && pendingDirtyTargets.isNotEmpty()
             lastPublishAtNanos = System.nanoTime()
-            showProjection(projection, threadPresentation(projection), threadId)
+            val appliedIncrementally = canTryIncremental && tryShowIncrementalTextDelta(projection, threadId, pendingDirtyTargets)
+            pendingPureTextDelta = true
+            pendingDirtyTargets.clear()
+            if (!appliedIncrementally) {
+                showProjection(projection, threadPresentation(projection), threadId)
+            }
             writable()
         }
         fun scheduleDeltaFlush(delayMillis: Long) {
@@ -1841,7 +1864,7 @@ class T3Client(
                                     // A newer snapshot superseded this one while deriving off-lock; next loop iteration applies it.
                                 } else {
                                     // Items that arrived while the read/derivation ran and that the window predates are replayed onto it.
-                                    pendingDeltaPublish = false
+                                    clearPendingDeltaState()
                                     deltaFlushJob?.cancel(); deltaFlushJob = null
                                     lastPublishAtNanos = System.nanoTime()
                                     val replayed = live.window(window.projection, window.sequence, window.latestLocalTurnOrdinal, window.hasMore || window.cursor != null)
@@ -1871,11 +1894,15 @@ class T3Client(
             if (generation == epoch && selection == threadGeneration && state.value.selectedThreadId == threadId) {
                 var appliedInChunk = false
                 var needsImmediatePublish = false
-                for (item in items) {
+                var index = 0
+                while (index < items.size) {
                     if (generation != epoch || selection != threadGeneration || state.value.selectedThreadId != threadId) break
+                    val canCoalesce = appliedSnapshotVersion == snapshotVersion && !live.isFetching && !live.stale && live.sequence != null
+                    val (item, nextIndex) = coalesceTextDeltas(items, index, canCoalesce, live.sequence)
+                    index = nextIndex
                     when (item.string("kind")) {
                         "snapshot" -> {
-                            pendingDeltaPublish = false
+                            clearPendingDeltaState()
                             deltaFlushJob?.cancel(); deltaFlushJob = null
                             appliedInChunk = false
                             needsImmediatePublish = false
@@ -1913,12 +1940,21 @@ class T3Client(
                             ThreadLiveApply.Outcome.Skip -> Unit
                             is ThreadLiveApply.Outcome.Applied -> {
                                 val isTextDelta = item.string("kind") == "text-delta"
+                                val isDone = isTextDelta && item.flagTrue("done")
                                 projectionRevision++
                                 projectionLive = true
                                 projection = if (isTextDelta) outcome.projection else retainHydratedActivities(outcome.projection, projection)
                                 historyWindow = if (heldHistory.expanded) outcome.window else projection
                                 appliedInChunk = true
-                                val deferrable = textDeltaBatchMillis > 0L && isTextDelta && !item.flagTrue("done")
+                                if (isTextDelta && !isDone) {
+                                    if (pendingPureTextDelta) {
+                                        pendingDirtyTargets.add(DirtyTextTarget(item.string("target"), item.string("id"), item.string("mirrorItemId")))
+                                    }
+                                } else {
+                                    pendingPureTextDelta = false
+                                    pendingDirtyTargets.clear()
+                                }
+                                val deferrable = textDeltaBatchMillis > 0L && isTextDelta && !isDone
                                 if (!deferrable) needsImmediatePublish = true
                             }
                             ThreadLiveApply.Outcome.Refetch -> {
@@ -2706,6 +2742,231 @@ class T3Client(
             contextWindow = contextWindow) }
         reconcilePendingModelSelections(threadId)
         publishHistory()
+    }
+
+    private data class DirtyTextTarget(val target: String, val id: String, val mirrorItemId: String)
+
+    /**
+     * Merges adjacent `text-delta` items in [items] starting at [startIndex] when they target the same
+     * `(target, id, mirrorItemId)`, have contiguous `offset == prevOffset + prevChunk.length`, and each predecessor has
+     * `done != true`. Preserves the first item's `offset` and the last item's `sequence`/`occurredAt`/`updatedAt`/`done`.
+     */
+    private fun coalesceTextDeltas(
+        items: List<JsonObject>,
+        startIndex: Int,
+        canCoalesce: Boolean,
+        knownSequence: Long?,
+    ): Pair<JsonObject, Int> {
+        val first = items[startIndex]
+        if (!canCoalesce || startIndex + 1 >= items.size || first.string("kind") != "text-delta" || first.flagTrue("done")) {
+            return first to (startIndex + 1)
+        }
+        val firstSeq = first.longField("sequence") ?: return first to (startIndex + 1)
+        if (knownSequence != null && firstSeq <= knownSequence) return first to (startIndex + 1)
+        val target = first.string("target").ifEmpty { return first to (startIndex + 1) }
+        val id = first.string("id").ifEmpty { return first to (startIndex + 1) }
+        val mirror = first.string("mirrorItemId")
+        val firstOffset = first.longField("offset") ?: return first to (startIndex + 1)
+        val firstChunk = (first["chunk"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return first to (startIndex + 1)
+        if (first["occurredAt"] == null) return first to (startIndex + 1)
+
+        var expectedOffset = firstOffset + firstChunk.length.toLong()
+        var lastSeq = firstSeq
+        var lastItem = first
+        var sb: StringBuilder? = null
+        var nextIndex = startIndex + 1
+        while (nextIndex < items.size) {
+            val candidate = items[nextIndex]
+            if (candidate.string("kind") != "text-delta") break
+            if (candidate.string("target") != target || candidate.string("id") != id || candidate.string("mirrorItemId") != mirror) break
+            val candSeq = candidate.longField("sequence") ?: break
+            if (candSeq <= lastSeq) break
+            val candOffset = candidate.longField("offset") ?: break
+            if (candOffset != expectedOffset) break
+            val candChunk = (candidate["chunk"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: break
+            if (candidate["occurredAt"] == null) break
+            val builder = sb ?: StringBuilder(firstChunk.length + candChunk.length + 64).also {
+                it.append(firstChunk)
+                sb = it
+            }
+            builder.append(candChunk)
+            expectedOffset += candChunk.length.toLong()
+            lastSeq = candSeq
+            lastItem = candidate
+            nextIndex++
+            if (candidate.flagTrue("done")) break
+        }
+        val mergedBuilder = sb ?: return first to (startIndex + 1)
+        val mergedMap = LinkedHashMap<String, JsonElement>(lastItem.size + 2)
+        mergedMap.putAll(lastItem)
+        mergedMap["offset"] = first.getValue("offset")
+        mergedMap["chunk"] = JsonPrimitive(mergedBuilder.toString())
+        return JsonObject(mergedMap) to nextIndex
+    }
+
+    /**
+     * Fast path for pure streaming `text-delta` batches (`done != true`, no interleaved events): updates only the affected
+     * rows in [ClientState.messages] / [ClientState.activities] and [threadProjections] without re-deriving runs, attempts,
+     * subagents, requests, background work, queued messages, checkpoints, pull requests, context window, or unchanged rows.
+     * Returns false whenever any precondition or target lookup misses, letting the caller fall back to full [threadPresentation].
+     * Caller holds [lifecycleLock].
+     */
+    private fun tryShowIncrementalTextDelta(
+        value: JsonObject,
+        threadId: String,
+        targets: Set<DirtyTextTarget>,
+    ): Boolean {
+        if (!projectionLive || targets.isEmpty()) return false
+        val current = state.value
+        if (current.selectedThreadId != threadId) return false
+        val environmentId = current.environment?.id ?: return false
+        val cached = threadProjections[environmentId to threadId] ?: return false
+        if (cached.presentation.messages !== current.messages || cached.presentation.activities !== current.activities) return false
+        val visibleRows = value["visibleTurnItems"] as? JsonArray ?: return false
+        val messagesArray = value["messages"] as? JsonArray
+        val threadObj = value.obj("thread")
+        val threadIdOpt = threadObj.string("id").takeIf { it.isNotBlank() }
+        val threadIdStr = threadObj.string("id")
+
+        fun findLastJsonById(array: JsonArray?, id: String): JsonObject? {
+            if (array == null) return null
+            for (i in array.lastIndex downTo 0) {
+                val obj = array[i] as? JsonObject ?: continue
+                if (obj.string("id") == id) return obj
+            }
+            return null
+        }
+
+        fun findVisibleItemById(itemId: String): JsonObject? {
+            for (i in visibleRows.lastIndex downTo 0) {
+                val row = visibleRows[i] as? JsonObject ?: continue
+                val rowItem = row["item"] as? JsonObject
+                if (row.string("sourceItemId") == itemId || rowItem?.string("id") == itemId) {
+                    return presentationItemFromVisibleRow(row)
+                }
+            }
+            return null
+        }
+
+        fun findVisibleItemByMessageId(messageId: String): JsonObject? {
+            for (i in visibleRows.lastIndex downTo 0) {
+                val row = visibleRows[i] as? JsonObject ?: continue
+                val rowItem = row["item"] as? JsonObject ?: continue
+                if (rowItem.string("messageId") == messageId) {
+                    return presentationItemFromVisibleRow(row)
+                }
+            }
+            return null
+        }
+
+        var mutableMessages: ArrayList<ConversationMessage>? = null
+        var mutableActivities: ArrayList<ToolActivity>? = null
+
+        fun updateMessage(messageId: String, messageJson: JsonObject, visibleItem: JsonObject?): Boolean {
+            val base = mutableMessages ?: current.messages
+            var foundIndex = -1
+            for (i in base.lastIndex downTo 0) {
+                if (base[i].id == messageId) {
+                    foundIndex = i
+                    break
+                }
+            }
+            if (foundIndex == -1) return false
+            val existing = base[foundIndex]
+            if (existing.role == "user") return false
+            val updated = projectConversationMessage(messageJson, visibleItem, freshContext = false, runAttemptId = existing.runAttemptId)
+            if (updated != existing) {
+                val list = mutableMessages ?: ArrayList(current.messages).also { mutableMessages = it }
+                list[foundIndex] = updated
+            }
+            return true
+        }
+
+        fun updateActivity(visibleItem: JsonObject): Boolean {
+            if (!isToolActivityItem(visibleItem)) return false
+            val actId = visibleItem.string("id")
+            if (actId.isEmpty()) return false
+            val base = mutableActivities ?: current.activities
+            var foundIndex = -1
+            for (i in base.lastIndex downTo 0) {
+                if (base[i].id == actId) {
+                    foundIndex = i
+                    break
+                }
+            }
+            if (foundIndex == -1) return false
+            val existing = base[foundIndex]
+            val updated = projectToolActivity(visibleItem, threadIdOpt, threadIdStr, existing.runAttemptId)
+            if (updated != existing) {
+                val list = mutableActivities ?: ArrayList(current.activities).also { mutableActivities = it }
+                list[foundIndex] = updated
+            }
+            return true
+        }
+
+        for (dirty in targets) {
+            when (dirty.target) {
+                "message" -> {
+                    val messageJson = findLastJsonById(messagesArray, dirty.id) ?: return false
+                    val visibleItem = if (dirty.mirrorItemId.isNotEmpty()) {
+                        findVisibleItemById(dirty.mirrorItemId) ?: return false
+                    } else {
+                        findVisibleItemByMessageId(dirty.id)
+                    }
+                    if (!updateMessage(dirty.id, messageJson, visibleItem)) return false
+                }
+                "turn-item" -> {
+                    val visibleItem = findVisibleItemById(dirty.id) ?: return false
+                    when (visibleItem.string("type")) {
+                        "assistant_message" -> {
+                            val refMsgId = visibleItem.string("messageId").takeIf { it.isNotBlank() }
+                            val messageJson = (if (refMsgId != null) findLastJsonById(messagesArray, refMsgId) else null)
+                                ?: syntheticMessageFromTurnItem(visibleItem)
+                            val targetMsgId = messageJson.string("id")
+                            val itemForMsg = visibleItem.takeIf { refMsgId != null }
+                            if (!updateMessage(targetMsgId, messageJson, itemForMsg)) return false
+                        }
+                        "reasoning", "proposed_plan" -> {
+                            if (!updateActivity(visibleItem)) return false
+                        }
+                        else -> return false
+                    }
+                }
+                "plan" -> {
+                    if (dirty.mirrorItemId.isEmpty()) return false
+                    val visibleItem = findVisibleItemById(dirty.mirrorItemId) ?: return false
+                    if (visibleItem.string("type") != "proposed_plan") return false
+                    if (!updateActivity(visibleItem)) return false
+                }
+                else -> return false
+            }
+        }
+
+        projection = value
+        val nextMessages = mutableMessages ?: current.messages
+        val nextActivities = mutableActivities ?: current.activities
+        val shown = if (nextMessages === current.messages && nextActivities === current.activities) {
+            cached.presentation
+        } else {
+            cached.presentation.copy(messages = nextMessages, activities = nextActivities)
+        }
+        threadProjections.put(environmentId to threadId, CachedThread(value, shown))
+        threadSnapshots.tryEmit(environmentId to threadId)
+        val live = current.connection == ConnectionStatus.Connected && projectionLive
+        update {
+            it.copy(
+                selectedThreadId = threadId,
+                canWrite = it.canWrite && threadReady,
+                canRead = it.canRead && threadReady,
+                messages = shown.messages,
+                activities = shown.activities,
+                canSteer = live && shown.steerable,
+                canStop = live && shown.stoppable,
+            )
+        }
+        reconcilePendingModelSelections(threadId)
+        publishHistory()
+        return true
     }
     /** T3 `thread.modelSelection {instanceId, model}`; prefers the server catalog entry for its label. */
     private fun selectedModel(selection: JsonObject?, models: List<ModelOption>): ModelOption? {

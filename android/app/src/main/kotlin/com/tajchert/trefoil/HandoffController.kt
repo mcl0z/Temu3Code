@@ -132,12 +132,19 @@ internal fun handoffBlockedReason(state: ClientState): String? = when {
 }
 
 /** The conversation's view of [state]; machines are named from the saved [environments] (names only, never their tokens). */
-internal fun handoffUi(state: HandoffControllerState, environments: List<SavedEnvironment>, client: ClientState, controller: HandoffController,
-    openThere: (environmentId: String, threadId: String) -> Unit): HandoffUi = HandoffUi(
-    canMove = canAnswerThreadHandoff(client), blockedReason = handoffBlockedReason(client), options = state.options, busy = state.busy, machineNames = environments.associate { it.id to it.name },
+internal fun handoffUi(
+    state: HandoffControllerState,
+    environments: List<SavedEnvironment>,
+    client: ClientState,
+    controller: HandoffController,
+    openThere: (environmentId: String, threadId: String) -> Unit,
+    machineNames: Map<String, String> = environments.associate { it.id to it.name },
+    adoption: ThreadAdoption? = threadAdoption(state, client),
+): HandoffUi = HandoffUi(
+    canMove = canAnswerThreadHandoff(client), blockedReason = handoffBlockedReason(client), options = state.options, busy = state.busy, machineNames = machineNames,
     onLoadOptions = { controller.loadOptions(it) }, onStart = controller::start, onCancel = controller::cancel, onOpenThere = openThere,
     onContinueElsewhere = controller::openSheet, sheetThreadId = state.sheet?.threadId, sheetError = state.sheet?.error, onCloseSheet = controller::closeSheet,
-    adoption = threadAdoption(state, client), canAdopt = canAdoptThread(client), adoptBlockedReason = adoptBlockedReason(client), onAdopt = controller::adopt,
+    adoption = adoption, canAdopt = canAdoptThread(client), adoptBlockedReason = adoptBlockedReason(client), onAdopt = controller::adopt,
 )
 
 /**
@@ -155,12 +162,31 @@ class HandoffController(
 
     init {
         scope.launch {
-            client.state.map { it.environment?.id to (it.connection == ConnectionStatus.Connected) }.distinctUntilChanged().collect { (environmentId, _) ->
-                // A new or dropped connection may reach other machines: earlier options and the open sheet no longer apply.
-                _state.update { HandoffControllerState(environmentId = environmentId, busy = it.busy, claims = it.claims, moves = it.moves, follows = it.follows) }
-            }
+            client.state
+                .distinctUntilChanged { old, new ->
+                    old.environment?.id == new.environment?.id &&
+                        (old.connection == ConnectionStatus.Connected) == (new.connection == ConnectionStatus.Connected)
+                }
+                .map { it.environment?.id to (it.connection == ConnectionStatus.Connected) }
+                .distinctUntilChanged()
+                .collect { (environmentId, _) ->
+                    // A new or dropped connection may reach other machines: earlier options and the open sheet no longer apply.
+                    _state.update { HandoffControllerState(environmentId = environmentId, busy = it.busy, claims = it.claims, moves = it.moves, follows = it.follows) }
+                }
         }
-        scope.launch { client.state.collect(::observe) }
+        scope.launch {
+            client.state
+                .distinctUntilChanged { old, new ->
+                    old.environment?.id == new.environment?.id &&
+                        old.connection == new.connection &&
+                        old.shellLive == new.shellLive &&
+                        old.canWriteThreads == new.canWriteThreads &&
+                        old.selectedThreadId == new.selectedThreadId &&
+                        old.selectedThreadHandoff == new.selectedThreadHandoff &&
+                        old.threads === new.threads
+                }
+                .collect(::observe)
+        }
     }
 
     /**

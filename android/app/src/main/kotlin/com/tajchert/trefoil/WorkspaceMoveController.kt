@@ -11,6 +11,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -103,7 +104,14 @@ class WorkspaceMoveController(
     init {
         scope.launch {
             var previous: ClientState? = null
-            client.state.collect { current ->
+            client.state
+                .distinctUntilChanged { old, new ->
+                    old.environment?.id == new.environment?.id &&
+                        old.shellLive == new.shellLive &&
+                        old.connection == new.connection &&
+                        old.threads === new.threads
+                }
+                .collect { current ->
                 val environmentId = current.environment?.id
                 // A shell that becomes live again for the same environment is a fresh, synchronized snapshot.
                 val freshSnapshot = previous?.let { it.environment?.id == environmentId && !it.shellLive } == true && current.shellLive

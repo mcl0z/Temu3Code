@@ -1,9 +1,13 @@
 package com.tajchert.trefoil.ui
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.ExperimentalAnimationApi
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.rememberTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -13,7 +17,6 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
@@ -323,18 +326,24 @@ internal fun RollingNumericText(
     val currentDigitSlots = remember(tokens) {
         tokens.filterIsInstance<RollingNumericToken.Digits>().map { it.digits }
     }
-    val directions = resolveRollingSlotDirections(tokens, history.prevSlots, history.prevDirections)
-    val prevMaxDigitsSnapshot = history.maxSeenDigitsPerSlot.copyOf()
+    val directions = remember(tokens) {
+        resolveRollingSlotDirections(tokens, history.prevSlots, history.prevDirections)
+    }
+    val prevMaxDigitsSnapshot = remember(tokens) { history.maxSeenDigitsPerSlot }
 
     SideEffect {
         history.prevSlots = currentDigitSlots
         history.prevDirections = directions
-        val nextMax = IntArray(currentDigitSlots.size) { idx ->
-            val currLen = currentDigitSlots[idx].length
-            val prevMax = history.maxSeenDigitsPerSlot.getOrElse(idx) { currLen }
-            maxOf(prevMax, currLen)
+        val existingMax = history.maxSeenDigitsPerSlot
+        val needsMaxUpdate = existingMax.size != currentDigitSlots.size ||
+            currentDigitSlots.indices.any { idx -> currentDigitSlots[idx].length > existingMax[idx] }
+        if (needsMaxUpdate) {
+            history.maxSeenDigitsPerSlot = IntArray(currentDigitSlots.size) { idx ->
+                val currLen = currentDigitSlots[idx].length
+                val prevMax = existingMax.getOrElse(idx) { currLen }
+                maxOf(prevMax, currLen)
+            }
         }
-        history.maxSeenDigitsPerSlot = nextMax
     }
 
     val lastTokenIndex = tokens.lastIndex
@@ -396,6 +405,11 @@ internal fun RollingNumericText(
     }
 }
 
+private class LazyDigitTransitionHolder(val initialChar: Char) {
+    var transitionState: MutableTransitionState<Char>? = null
+}
+
+@OptIn(ExperimentalAnimationApi::class)
 @Composable
 private fun RollingDigitSlot(
     digitChar: Char,
@@ -406,16 +420,24 @@ private fun RollingDigitSlot(
     color: Color,
 ) {
     // When a carry adds a new higher place (e.g. `9 -> 10`), roll the new digit in smoothly instead of popping.
-    val mountProgress = remember { Animatable(if (animateInitialMount) 0f else 1f) }
-    val mountRollUp = remember { increasingState.value }
-    LaunchedEffect(Unit) {
-        if (mountProgress.value < 1f) {
-            mountProgress.animateTo(1f, spring(dampingRatio = 0.82f, stiffness = 240f))
+    // Normal initial mounts skip Animatable allocation, LaunchedEffect startup, and resident identity graphicsLayer.
+    val shouldAnimateMount = remember { animateInitialMount }
+    val mountProgress: Animatable<Float, AnimationVector1D>? = remember {
+        if (shouldAnimateMount) Animatable(0f) else null
+    }
+    val mountRollUp = remember { if (shouldAnimateMount) increasingState.value else true }
+    if (mountProgress != null) {
+        LaunchedEffect(mountProgress) {
+            if (mountProgress.value < 1f) {
+                mountProgress.animateTo(1f, spring(dampingRatio = 0.82f, stiffness = 240f))
+            }
         }
     }
-    Box(
-        modifier = Modifier.graphicsLayer {
-            val p = mountProgress.value
+    val isMounting = mountProgress != null && mountProgress.value < 1f
+    val mountModifier = if (isMounting) {
+        val anim = mountProgress!!
+        Modifier.graphicsLayer {
+            val p = anim.value
             if (p < 1f) {
                 val sign = if (mountRollUp) 1f else -1f
                 translationY = (1f - p) * size.height * 1.05f * sign
@@ -424,10 +446,34 @@ private fun RollingDigitSlot(
                 scaleX = s
                 scaleY = s
             }
-        },
-    ) {
-        AnimatedContent(
-            targetState = digitChar,
+        }
+    } else {
+        Modifier
+    }
+
+    // Lazily upgrade from a single-layer Text to Transition + AnimatedContent only when this digit actually changes.
+    val holder = remember { LazyDigitTransitionHolder(digitChar) }
+    val activeTransitionState = if (holder.transitionState != null || digitChar != holder.initialChar) {
+        (holder.transitionState ?: MutableTransitionState(holder.initialChar).also { holder.transitionState = it }).also {
+            it.targetState = digitChar
+        }
+    } else {
+        null
+    }
+
+    if (activeTransitionState == null) {
+        Text(
+            text = digitChar.toString(),
+            modifier = mountModifier,
+            style = style,
+            color = color,
+            maxLines = 1,
+            softWrap = false,
+        )
+    } else {
+        val transition = rememberTransition(activeTransitionState, label = "rolling-digit-$placeFromRight")
+        transition.AnimatedContent(
+            modifier = mountModifier,
             transitionSpec = {
                 val moveSpec = spring<IntOffset>(dampingRatio = 0.82f, stiffness = 240f)
                 val scaleSpec = spring<Float>(dampingRatio = 0.84f, stiffness = 280f)
@@ -450,7 +496,6 @@ private fun RollingDigitSlot(
                 }
                 transform using SizeTransform(clip = true)
             },
-            label = "rolling-digit-$placeFromRight",
         ) { ch ->
             Text(
                 text = ch.toString(),

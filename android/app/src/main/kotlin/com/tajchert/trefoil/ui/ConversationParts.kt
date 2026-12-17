@@ -169,6 +169,68 @@ internal fun resolveUserMessageDeliveryStatuses(
     }
 }
 
+/**
+ * Session-scoped memo around [resolveUserMessageDeliveryStatuses] that short-circuits trailing non-user
+ * streaming text deltas and preserves the exact `Map` reference (`===`) whenever resolved statuses do not change.
+ */
+internal class UserMessageDeliveryStatusMemo {
+    private var lastMessages: List<ConversationMessage> = emptyList()
+    private var lastRuns: List<ConversationRun> = emptyList()
+    private var lastActiveRunId: String? = null
+    private var lastActivities: List<ToolActivity> = emptyList()
+    private var lastResult: Map<String, UserMessageDeliveryStatus> = emptyMap()
+    private var initialized: Boolean = false
+
+    fun resolve(
+        messages: List<ConversationMessage>,
+        runs: List<ConversationRun>,
+        activeRunId: String? = null,
+        activities: List<ToolActivity> = emptyList(),
+    ): Map<String, UserMessageDeliveryStatus> {
+        if (initialized && canReuseForStreamingTail(messages, runs, activeRunId, activities)) {
+            lastMessages = messages
+            return lastResult
+        }
+        val computed = resolveUserMessageDeliveryStatuses(
+            messages = messages,
+            runs = runs,
+            activeRunId = activeRunId,
+            activities = activities,
+        )
+        val stable = if (initialized && computed == lastResult) lastResult else computed
+        initialized = true
+        lastMessages = messages
+        lastRuns = runs
+        lastActiveRunId = activeRunId
+        lastActivities = activities
+        lastResult = stable
+        return stable
+    }
+
+    private fun canReuseForStreamingTail(
+        messages: List<ConversationMessage>,
+        runs: List<ConversationRun>,
+        activeRunId: String?,
+        activities: List<ToolActivity>,
+    ): Boolean {
+        if (runs !== lastRuns || activeRunId != lastActiveRunId || activities !== lastActivities) return false
+        val prev = lastMessages
+        if (messages === prev) return true
+        val size = messages.size
+        if (size == 0 || size != prev.size) return false
+        val lastCurr = messages[size - 1]
+        val lastPrev = prev[size - 1]
+        if (lastCurr !== lastPrev) {
+            if (lastCurr.role == "user" || lastPrev.role == "user") return false
+            if (lastCurr.runId != lastPrev.runId || lastCurr.ordinal != lastPrev.ordinal) return false
+        }
+        for (i in (size - 2) downTo 0) {
+            if (messages[i] !== prev[i]) return false
+        }
+        return true
+    }
+}
+
 internal fun resolveUserMessageDeliveryStatus(
     message: ConversationMessage,
     runs: List<ConversationRun>,
@@ -303,9 +365,9 @@ internal fun MessageRow(
     val layout = LocalConversationLayout.current
     // Both phone and wide columns shrink-wrap user bubbles up to their cap at the column's end; files sit under it (user) or at prose width.
     val cardWidth = if (!layout.wide) Modifier.fillMaxWidth(if (user) .86f else 1f) else Modifier.widthIn(max = (if (user) layout.bubbleMax else layout.proseMax).dp).fillMaxWidth()
-    val hasImageMarker = !user && message.text.contains("![")
-    val inlineImagePaths = remember(if (hasImageMarker) message.text else "", user) {
-        if (hasImageMarker) inlineMarkdownImagePaths(message.text) else emptySet()
+    val needsInlineImageExclusion = !user && !message.streaming && !deferArtifacts && overrideArtifactFiles == null && message.text.contains("![")
+    val inlineImagePaths = remember(if (needsInlineImageExclusion) message.text else "", needsInlineImageExclusion) {
+        if (needsInlineImageExclusion) inlineMarkdownImagePaths(message.text) else emptySet()
     }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = if (user) Alignment.End else Alignment.Start) {
         if (user && message.freshContext) {

@@ -1,20 +1,20 @@
 package com.tajchert.trefoil.ui
 
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.SpringSpec
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
@@ -22,14 +22,25 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.layout.boundsInParent
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
+import androidx.compose.ui.node.LayoutModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.PointerInputModifierNode
+import androidx.compose.ui.platform.InspectorInfo
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.tajchert.trefoil.ui.platform.platformIsReducedMotion
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
@@ -81,36 +92,166 @@ internal object TfMotion {
 }
 
 /**
- * Pure GPU-layer tactile press micro-interaction: compresses smoothly on finger/pointer down
- * and springs back on release or scroll cancellation without consuming pointer events, so
- * clickable(), combinedClickable(), and scrollable ancestors remain 100% unaffected.
+ * Pure GPU-layer tactile press micro-interaction implemented as a lightweight [Modifier.Node]:
+ * - Zero `Modifier.composed` subcomposition overhead, zero eager `Animatable` allocation, and zero
+ *   resident `graphicsLayer` at rest (`currentScale == 1f` places directly via `placeRelative(0, 0)`).
+ * - Compresses smoothly on finger/pointer down and springs back on release or scroll cancellation
+ *   without consuming pointer events, leaving `clickable()`, `combinedClickable()`, and scrollable
+ *   ancestors 100% unaffected.
  */
 internal fun Modifier.tactileSpringPress(
     enabled: Boolean = true,
     pressedScale: Float = 0.96f,
-): Modifier = composed {
-    val animationsOff = rememberAnimationsOff()
-    if (!enabled || animationsOff) return@composed this
-    val scale = remember { Animatable(1f) }
-    val scope = rememberCoroutineScope()
+): Modifier = if (!enabled || pressedScale == 1f) {
     this
-        .pointerInput(enabled, pressedScale) {
-            awaitEachGesture {
-                awaitFirstDown(requireUnconsumed = false)
-                scope.launch {
-                    scale.animateTo(pressedScale, TfMotion.PressDownSpring)
+} else {
+    this.then(TactileSpringPressElement(enabled = true, pressedScale = pressedScale))
+}
+
+private data class TactileSpringPressElement(
+    val enabled: Boolean,
+    val pressedScale: Float,
+) : ModifierNodeElement<TactileSpringPressNode>() {
+    override fun create(): TactileSpringPressNode =
+        TactileSpringPressNode(enabled = enabled, pressedScale = pressedScale)
+
+    override fun update(node: TactileSpringPressNode) {
+        node.update(enabled = enabled, pressedScale = pressedScale)
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "tactileSpringPress"
+        properties["enabled"] = enabled
+        properties["pressedScale"] = pressedScale
+    }
+}
+
+private class TactileSpringPressNode(
+    private var enabled: Boolean,
+    private var pressedScale: Float,
+) : Modifier.Node(),
+    PointerInputModifierNode,
+    LayoutModifierNode,
+    CompositionLocalConsumerModifierNode {
+
+    private var pointerDown: Boolean = false
+    private var scaleAnimatable: Animatable<Float, AnimationVector1D>? = null
+    private var currentScale: Float by mutableFloatStateOf(1f)
+    private var animJob: Job? = null
+
+    fun update(enabled: Boolean, pressedScale: Float) {
+        val disabledNow = this.enabled && !enabled
+        this.enabled = enabled
+        this.pressedScale = pressedScale
+        if (disabledNow && (pointerDown || currentScale != 1f)) {
+            pointerDown = false
+            animateToScale(1f, TfMotion.TactileSpring)
+        }
+    }
+
+    private fun isAnimationsOff(): Boolean =
+        !isAttached ||
+            platformIsReducedMotion() ||
+            coroutineScope.coroutineContext[MotionDurationScale]?.scaleFactor == 0f
+
+    override fun onPointerEvent(
+        pointerEvent: PointerEvent,
+        pass: PointerEventPass,
+        bounds: IntSize,
+    ) {
+        val changes = pointerEvent.changes
+        if (changes.isEmpty()) return
+        when (pass) {
+            PointerEventPass.Main -> {
+                if (!pointerDown) {
+                    if (!enabled || pressedScale == 1f || isAnimationsOff()) return
+                    if (changes.all { !it.previousPressed && it.pressed }) {
+                        pointerDown = true
+                        animateToScale(pressedScale, TfMotion.PressDownSpring)
+                    }
+                } else {
+                    val allUp = changes.all { !it.pressed }
+                    val outOfBounds = !allUp && changes.any { change ->
+                        change.pressed && (
+                            change.position.x < 0f ||
+                                change.position.x > bounds.width ||
+                                change.position.y < 0f ||
+                                change.position.y > bounds.height
+                            )
+                    }
+                    if (allUp || outOfBounds) {
+                        pointerDown = false
+                        animateToScale(1f, TfMotion.TactileSpring)
+                    }
                 }
-                waitForUpOrCancellation()
-                scope.launch {
-                    scale.animateTo(1f, TfMotion.TactileSpring)
+            }
+
+            PointerEventPass.Final -> {
+                if (pointerDown) {
+                    val allUp = changes.all { !it.pressed }
+                    val isInitialDownBatch = changes.all { !it.previousPressed && it.pressed }
+                    val consumedByAncestor = !isInitialDownBatch && changes.any { it.isConsumed }
+                    if (allUp || consumedByAncestor) {
+                        pointerDown = false
+                        animateToScale(1f, TfMotion.TactileSpring)
+                    }
+                }
+            }
+
+            PointerEventPass.Initial -> Unit
+        }
+    }
+
+    override fun onCancelPointerInput() {
+        if (pointerDown) {
+            pointerDown = false
+            animateToScale(1f, TfMotion.TactileSpring)
+        }
+    }
+
+    override fun MeasureScope.measure(
+        measurable: Measurable,
+        constraints: Constraints,
+    ): MeasureResult {
+        val placeable = measurable.measure(constraints)
+        return layout(placeable.width, placeable.height) {
+            val s = currentScale
+            if (s == 1f) {
+                placeable.placeRelative(0, 0)
+            } else {
+                placeable.placeWithLayer(0, 0) {
+                    scaleX = s
+                    scaleY = s
                 }
             }
         }
-        .graphicsLayer {
-            val s = scale.value
-            scaleX = s
-            scaleY = s
+    }
+
+    override fun onDetach() {
+        pointerDown = false
+        animJob?.cancel()
+        animJob = null
+        scaleAnimatable = null
+        currentScale = 1f
+    }
+
+    private fun animateToScale(target: Float, spec: SpringSpec<Float>) {
+        if (!isAttached || isAnimationsOff()) {
+            animJob?.cancel()
+            animJob = null
+            scaleAnimatable = null
+            currentScale = 1f
+            return
         }
+        val anim = scaleAnimatable ?: Animatable(currentScale).also { scaleAnimatable = it }
+        animJob?.cancel()
+        animJob = coroutineScope.launch {
+            anim.animateTo(target, spec) {
+                currentScale = value
+            }
+            currentScale = anim.value
+        }
+    }
 }
 
 /**

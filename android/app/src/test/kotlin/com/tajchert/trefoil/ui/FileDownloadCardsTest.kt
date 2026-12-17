@@ -436,4 +436,46 @@ class FileDownloadCardsTest {
         compose.onNodeWithText("NOTES.md").assertDoesNotExist()
         compose.onNodeWithText("app-36-release.apk").assertExists()
     }
+
+    @Test fun assistantTurnArtifactMemoAndDeliveryMemoKeepMapReferenceAcrossStreamingDeltas() {
+        val runs = listOf(
+            com.tajchert.trefoil.core.model.ConversationRun("r1", "completed", turnEnded = true),
+            com.tajchert.trefoil.core.model.ConversationRun("r2", "running", turnEnded = false),
+        )
+        val u1 = ConversationMessage("u1", "user", "Build v1", runId = "r1", ordinal = 0)
+        val a1 = ConversationMessage("a1", "assistant", "Built `/build/v1.apk` and ![Preview](/tmp/p.png)", runId = "r1", ordinal = 1)
+        val u2 = ConversationMessage("u2", "user", "Build v2", runId = "r2", ordinal = 2)
+        val artifactMemo = AssistantTurnArtifactMemo()
+        val deliveryMemo = UserMessageDeliveryStatusMemo()
+
+        val baseMessages = listOf(u1, a1, u2, ConversationMessage("a2", "assistant", "Working on ", streaming = true, runId = "r2", ordinal = 3))
+        val firstArtifacts = artifactMemo.resolve(baseMessages, trailingTurnWorking = true, activeRunId = "r2", runs = runs, drawsInline = true)
+        val firstDeliveries = deliveryMemo.resolve(baseMessages, runs = runs, activeRunId = "r2")
+        assertEquals(
+            resolveAssistantTurnArtifacts(baseMessages, trailingTurnWorking = true, activeRunId = "r2", runs = runs, drawsInline = true),
+            firstArtifacts,
+        )
+
+        for (chunk in listOf("Working on `/build/", "Working on `/build/v2.apk`", "Working on `/build/v2.apk` almost done")) {
+            val tickMessages = listOf(u1, a1, u2, ConversationMessage("a2", "assistant", chunk, streaming = true, runId = "r2", ordinal = 3))
+            val nextArtifacts = artifactMemo.resolve(tickMessages, trailingTurnWorking = true, activeRunId = "r2", runs = runs, drawsInline = true)
+            val nextDeliveries = deliveryMemo.resolve(tickMessages, runs = runs, activeRunId = "r2")
+            assertSame(firstArtifacts, nextArtifacts)
+            assertSame(firstArtifacts["a1"], nextArtifacts["a1"])
+            assertSame(firstDeliveries, nextDeliveries)
+        }
+
+        val settledRuns = listOf(
+            com.tajchert.trefoil.core.model.ConversationRun("r1", "completed", turnEnded = true),
+            com.tajchert.trefoil.core.model.ConversationRun("r2", "completed", turnEnded = true),
+        )
+        val settledMessages = listOf(u1, a1, u2, ConversationMessage("a2", "assistant", "Done `/build/v2.apk`", streaming = false, runId = "r2", ordinal = 3))
+        val settledArtifacts = artifactMemo.resolve(settledMessages, trailingTurnWorking = false, activeRunId = null, runs = settledRuns, drawsInline = true)
+        assertEquals(
+            resolveAssistantTurnArtifacts(settledMessages, trailingTurnWorking = false, activeRunId = null, runs = settledRuns, drawsInline = true),
+            settledArtifacts,
+        )
+        assertSame(firstArtifacts["a1"], settledArtifacts["a1"])
+        assertTrue(settledArtifacts.containsKey("a2"))
+    }
 }

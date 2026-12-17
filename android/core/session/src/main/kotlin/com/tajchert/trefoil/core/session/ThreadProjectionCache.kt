@@ -165,12 +165,49 @@ internal class ThreadProjectionCache(private val maxThreads: Int = 20, private v
  */
 internal fun <T : Any> stableRows(previous: List<T>, next: List<T>, id: (T) -> Any?): List<T> {
     if (previous === next || previous.isEmpty() || next.isEmpty()) return next
-    if (previous == next) return previous
-    val byId = HashMap<Any?, T>(previous.size * 2)
-    previous.forEach { byId[id(it)] = it }
+    var byId: HashMap<Any?, T>? = null
+    var merged: ArrayList<T>? = null
     var reused = false
-    val merged = next.map { row -> byId[id(row)]?.takeIf { it == row }?.also { reused = true } ?: row }
-    return if (reused) merged else next
+    var allSamePosition = previous.size == next.size
+    for (i in next.indices) {
+        val wasAllSamePosition = allSamePosition
+        val row = next[i]
+        val rowId = id(row)
+        val prev = previous.getOrNull(i)
+        val chosen: T = if (prev != null && id(prev) == rowId) {
+            if (prev === row || prev == row) {
+                reused = true
+                prev
+            } else {
+                allSamePosition = false
+                row
+            }
+        } else {
+            allSamePosition = false
+            val map = byId ?: HashMap<Any?, T>(previous.size * 2).also { m ->
+                for (p in previous) m[id(p)] = p
+                byId = m
+            }
+            val matched = map[rowId]
+            if (matched != null && (matched === row || matched == row)) {
+                reused = true
+                matched
+            } else {
+                row
+            }
+        }
+        if (merged != null) {
+            merged.add(chosen)
+        } else if (!allSamePosition && reused) {
+            val source = if (wasAllSamePosition) previous else next
+            merged = ArrayList<T>(next.size).apply {
+                for (j in 0 until i) add(source[j])
+                add(chosen)
+            }
+        }
+    }
+    if (allSamePosition) return previous
+    return if (reused) merged!! else next
 }
 
 /** [next] when it differs from [previous], else [previous]'s instance. */

@@ -493,21 +493,23 @@ private fun pendingBackgroundWorkHoldsCompletion(tasks: List<JsonObject>): Boole
         task.optionalText("kind") !in NON_HOLDING_BACKGROUND_KINDS
 }
 
+internal fun presentationItemFromVisibleRow(row: JsonObject): JsonObject? {
+    val item = row["item"] as? JsonObject ?: return null
+    return JsonObject(item + listOfNotNull(
+        row["position"]?.let { "ordinal" to it },
+        row["sourceThreadId"]?.let { "sourceThreadId" to it },
+        row["sourceItemId"]?.let { "sourceItemId" to it },
+        row["visibility"]?.let { "_trefoilVisibility" to it },
+        item["id"]?.let { "id" to it } ?: row["sourceItemId"]?.let { "id" to it },
+    ).toMap())
+}
+
 /** Projected position spans inherited and local items; native ordinals do not. */
 internal fun presentationItems(projection: JsonObject): List<JsonObject> {
     if (projection["visibleTurnItems"] !is JsonArray) return projection.objects("turnItems")
     return projection.objects("visibleTurnItems")
         .sortedBy { (it["position"] as? JsonPrimitive)?.intOrNull ?: Int.MAX_VALUE }
-        .mapNotNull { row ->
-            val item = row["item"] as? JsonObject ?: return@mapNotNull null
-            JsonObject(item + listOfNotNull(
-                row["position"]?.let { "ordinal" to it },
-                row["sourceThreadId"]?.let { "sourceThreadId" to it },
-                row["sourceItemId"]?.let { "sourceItemId" to it },
-                row["visibility"]?.let { "_trefoilVisibility" to it },
-                item["id"]?.let { "id" to it } ?: row["sourceItemId"]?.let { "id" to it },
-            ).toMap())
-        }
+        .mapNotNull(::presentationItemFromVisibleRow)
 }
 
 private fun JsonObject.detailsLoaded() = (this["_trefoilDetailsLoaded"] as? JsonPrimitive)?.booleanOrNull == true
@@ -704,6 +706,62 @@ internal fun attemptResolver(projection: JsonObject): AttemptResolver {
     return resolver
 }
 
+internal fun syntheticMessageFromTurnItem(item: JsonObject): JsonObject = buildJsonObject {
+    put("id", item.string("messageId").ifBlank { item.string("id") })
+    put("role", if (item.string("type") == "user_message") "user" else "assistant")
+    put("text", item.string("text"))
+    item["streaming"]?.let { put("streaming", it) }
+    item["startedAt"]?.let { put("createdAt", it) }
+    item["updatedAt"]?.let { put("updatedAt", it) }
+    item["runId"]?.let { put("runId", it) }
+    item["attachments"]?.let { put("attachments", it) }
+    item["linkedSender"]?.let { put("linkedSender", it) }
+    item["freshContext"]?.let { put("freshContext", it) }
+    item["createdBy"]?.let { put("createdBy", it) }
+    item["workflowScript"]?.let { put("workflowScript", it) }
+    item["notification"]?.let { put("notification", it) }
+}
+
+internal fun projectConversationMessage(
+    message: JsonObject,
+    item: JsonObject?,
+    freshContext: Boolean,
+    runAttemptId: String?,
+): ConversationMessage {
+    val messageId = message.string("id")
+    val role = message.string("role")
+    val runId = message.optionalText("runId") ?: item?.optionalText("runId")
+    val notification = (message["notification"] as? JsonObject) ?: (item?.get("notification") as? JsonObject)
+    val resolvedText = message.string("text")
+        .ifBlank { item?.string("text").orEmpty() }
+        .ifBlank {
+            listOfNotNull(notification?.optionalText("summary"), notification?.optionalText("detail"))
+                .joinToString("\n\n")
+        }
+    return ConversationMessage(
+        id = messageId, role = role, text = resolvedText,
+        streaming = (message["streaming"] as? JsonPrimitive)?.booleanOrNull == true,
+        createdAt = message.optionalText("createdAt"), updatedAt = message.optionalText("updatedAt"),
+        runId = runId, ordinal = item?.ordinal(),
+        nodeId = item?.optionalText("nodeId"), providerTurnId = item?.optionalText("providerTurnId"),
+        runAttemptId = runAttemptId,
+        inputIntent = message.optionalText("inputIntent") ?: item?.optionalText("inputIntent"),
+        status = item?.optionalText("status") ?: message.optionalText("status"),
+        linkedSender = message["linkedSender"] is JsonObject || item?.get("linkedSender") is JsonObject,
+        linkedSenderEnvironmentId = ((message["linkedSender"] ?: item?.get("linkedSender")) as? JsonObject)?.optionalText("environmentId"),
+        freshContext = freshContext,
+        createdBy = message.optionalText("createdBy") ?: item?.optionalText("createdBy"),
+        workflowScript = (message["workflowScript"] as? JsonPrimitive)?.booleanOrNull
+            ?: (item?.get("workflowScript") as? JsonPrimitive)?.booleanOrNull,
+        attachments = ((message["attachments"] as? JsonArray) ?: (item?.get("attachments") as? JsonArray)).orEmpty().mapNotNull { element ->
+            val attachment = element as? JsonObject ?: return@mapNotNull null
+            val id = attachment.optionalText("id") ?: return@mapNotNull null
+            val name = attachment.optionalText("name") ?: return@mapNotNull null
+            RemoteFileReference(attachmentId = id, fileName = name, mimeType = attachment.optionalText("mimeType"), sizeBytes = (attachment["sizeBytes"] as? JsonPrimitive)?.longOrNull)
+        },
+    )
+}
+
 /** [items] is [presentationItems] of [projection], passed in when the caller already built it. */
 internal fun conversationMessages(
     projection: JsonObject,
@@ -718,21 +776,7 @@ internal fun conversationMessages(
     val orderedMessages = if (projection["visibleTurnItems"] is JsonArray) {
         val byId = messages.associateBy { it.string("id") }
         items.filter { it.string("type") in MESSAGE_ITEM_TYPES }.map { item ->
-            byId[item.string("messageId")] ?: buildJsonObject {
-                put("id", item.string("messageId").ifBlank { item.string("id") })
-                put("role", if (item.string("type") == "user_message") "user" else "assistant")
-                put("text", item.string("text"))
-                item["streaming"]?.let { put("streaming", it) }
-                item["startedAt"]?.let { put("createdAt", it) }
-                item["updatedAt"]?.let { put("updatedAt", it) }
-                item["runId"]?.let { put("runId", it) }
-                item["attachments"]?.let { put("attachments", it) }
-                item["linkedSender"]?.let { put("linkedSender", it) }
-                item["freshContext"]?.let { put("freshContext", it) }
-                item["createdBy"]?.let { put("createdBy", it) }
-                item["workflowScript"]?.let { put("workflowScript", it) }
-                item["notification"]?.let { put("notification", it) }
-            }
+            byId[item.string("messageId")] ?: syntheticMessageFromTurnItem(item)
         }
     } else messages
     return orderedMessages.map { message ->
@@ -747,35 +791,7 @@ internal fun conversationMessages(
                 (item?.get("freshContext") as? JsonPrimitive)?.booleanOrNull == true ||
                 (matchedRun?.get("freshContext") as? JsonPrimitive)?.booleanOrNull == true
             )
-        val notification = (message["notification"] as? JsonObject) ?: (item?.get("notification") as? JsonObject)
-        val resolvedText = message.string("text")
-            .ifBlank { item?.string("text").orEmpty() }
-            .ifBlank {
-                listOfNotNull(notification?.optionalText("summary"), notification?.optionalText("detail"))
-                    .joinToString("\n\n")
-            }
-        ConversationMessage(
-            id = messageId, role = role, text = resolvedText,
-            streaming = (message["streaming"] as? JsonPrimitive)?.booleanOrNull == true,
-            createdAt = message.optionalText("createdAt"), updatedAt = message.optionalText("updatedAt"),
-            runId = runId, ordinal = item?.ordinal(),
-            nodeId = item?.optionalText("nodeId"), providerTurnId = item?.optionalText("providerTurnId"),
-            runAttemptId = item?.let(resolver::resolve),
-            inputIntent = message.optionalText("inputIntent") ?: item?.optionalText("inputIntent"),
-            status = item?.optionalText("status") ?: message.optionalText("status"),
-            linkedSender = message["linkedSender"] is JsonObject || item?.get("linkedSender") is JsonObject,
-            linkedSenderEnvironmentId = ((message["linkedSender"] ?: item?.get("linkedSender")) as? JsonObject)?.optionalText("environmentId"),
-            freshContext = freshContext,
-            createdBy = message.optionalText("createdBy") ?: item?.optionalText("createdBy"),
-            workflowScript = (message["workflowScript"] as? JsonPrimitive)?.booleanOrNull
-                ?: (item?.get("workflowScript") as? JsonPrimitive)?.booleanOrNull,
-            attachments = ((message["attachments"] as? JsonArray) ?: (item?.get("attachments") as? JsonArray)).orEmpty().mapNotNull { element ->
-                val attachment = element as? JsonObject ?: return@mapNotNull null
-                val id = attachment.optionalText("id") ?: return@mapNotNull null
-                val name = attachment.optionalText("name") ?: return@mapNotNull null
-                RemoteFileReference(attachmentId = id, fileName = name, mimeType = attachment.optionalText("mimeType"), sizeBytes = (attachment["sizeBytes"] as? JsonPrimitive)?.longOrNull)
-            },
-        )
+        projectConversationMessage(message, item, freshContext, item?.let(resolver::resolve))
     }
 }
 
@@ -860,6 +876,100 @@ private fun toolImageRevision(item: JsonObject): String {
     return java.security.MessageDigest.getInstance("SHA-256").digest(body.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
 }
 
+internal fun isToolActivityItem(item: JsonObject): Boolean = when (item.string("type")) {
+    "message", "user_message", "assistant_message", "approval_request" -> false
+    "user_input_request" -> item["questionAnswer"] is JsonObject
+    else -> true
+}
+
+internal fun projectToolActivity(
+    item: JsonObject,
+    threadIdOpt: String?,
+    threadIdStr: String,
+    runAttemptId: String?,
+): ToolActivity {
+    val kind = item.string("type")
+    // Normalize image payloads at most once per item (zero-copy fast path when no image block is present).
+    // Raw [item] stays intact for htmlRender, toolImageMimes, toolImageRevision and fileDetailsOmitted.
+    val normalized = withoutImageDataFields(item)
+    // A rendered page is shown by its own card; its input (the HTML) and output envelope never become text.
+    val htmlRender = htmlRenderFromToolItem(kind, item.string("status"), item.optionalText("toolName"), item["output"])
+    // T3 notifications carry their body as `detail` (the label is `summary`).
+    val primaryKeys = if (kind == "notification") NOTIFICATION_PRIMARY_KEYS else TOOL_PRIMARY_KEYS
+    val primary = if (htmlRender != null) "" else primaryKeys.firstNotNullOfOrNull { normalized.normalizedDetailText(it) }.orEmpty()
+    val output = when {
+        htmlRender != null -> null
+        kind == "subagent" -> normalized.normalizedDetailText("output") ?: normalized.normalizedDetailText("result") ?: normalized.normalizedDetailText("progress")
+        else -> normalized.normalizedDetailText("output")
+    }
+    val sourceThreadId = item.optionalText("sourceThreadId") ?: threadIdOpt
+    val sourceItemId = item.optionalText("sourceItemId") ?: item.optionalText("id")
+    val imageMimes = if (kind == "dynamic_tool") toolImageMimes(item["output"]) else emptyList()
+    val viewedPath = if (kind == "dynamic_tool") (item["viewedImagePath"] as? JsonPrimitive)?.contentOrNull?.let(::normalizeViewedImagePath) else null
+    val imageRevision = if (viewedPath != null || imageMimes.isNotEmpty()) toolImageRevision(item) else null
+    val images = buildList {
+        if (viewedPath != null) add(RemoteFileReference(path = viewedPath, fileName = viewedPath.substringAfterLast('/'), mimeType = imageMime(viewedPath), sourceThreadId = sourceThreadId, revision = imageRevision))
+        imageMimes.forEachIndexed { index, mime -> add(RemoteFileReference(
+            fileName = "tool-output-${index + 1}.${mime.substringAfter('/')}", mimeType = mime,
+            toolOutputItemId = sourceItemId, toolOutputIndex = index, revision = imageRevision, sourceThreadId = sourceThreadId,
+        )) }
+    }
+    val failure = (normalized["failure"] as? JsonObject)?.optionalText("message") ?: normalized.normalizedDetailText("failure")
+    val diffStrDirect = normalized.normalizedDetailText("diffStr")
+    val oldStrText = normalized.normalizedDetailText("oldStr")
+    val newStrText = normalized.normalizedDetailText("newStr")
+    val resultsText = normalized.normalizedDetailText("results")
+    val diff = diffStrDirect ?: listOfNotNull(oldStrText, newStrText)
+        .joinToString("\n\n").takeIf { it.isNotBlank() }
+    val compactionInfo = if (kind == "compaction") parseCompactionInfo(normalized) else null
+    return ToolActivity(
+        id = item.string("id"), title = item.optionalText("title") ?: item.optionalText("toolName")
+            ?: (if (kind == "notification") item.optionalText("summary") else null)
+            ?: (if (kind == "secret_request") item.optionalText("label") else null)
+            ?: (if (kind == "link_request") item.optionalText("label") ?: item.optionalText("url") else null)
+            ?: (if (kind == "feedback_request") (item["preview"] as? JsonObject)?.optionalText("subject") else null)
+            ?: kind.replace('_', ' '),
+        detail = listOfNotNull(primary.takeIf { it.isNotBlank() }, output, diff, normalized.normalizedDetailText("changes"),
+            resultsText, failure).distinct().joinToString("\n\n"),
+        kind = kind, status = compactionInfo?.status ?: item.string("status"), startedAt = item.optionalText("startedAt"),
+        completedAt = item.optionalText("completedAt"), runId = item.optionalText("runId"), ordinal = item.ordinal(),
+        runAttemptId = runAttemptId, nodeId = item.optionalText("nodeId"), providerTurnId = item.optionalText("providerTurnId"),
+        parentItemId = item.optionalText("parentItemId"),
+        input = when {
+            htmlRender != null -> null
+            kind == "subagent" -> normalized.normalizedDetailText("input") ?: normalized.normalizedDetailText("prompt")
+            else -> normalized.normalizedDetailText("input") ?: normalized.normalizedDetailText("pattern") ?: normalized.normalizedDetailText("patterns")
+        },
+        output = output, exitCode = (item["exitCode"] as? JsonPrimitive)?.intOrNull,
+        outputIndicatesFailure = (item["outputIndicatesFailure"] as? JsonPrimitive)?.booleanOrNull,
+        outputOmitted = (item["outputOmitted"] as? JsonPrimitive)?.booleanOrNull == true,
+        detailsOmitted = fileDetailsOmitted(item),
+        fileName = item.optionalText("fileName"), diffStr = diffStrDirect ?: normalized.objects("changes").mapNotNull { it.normalizedDetailText("diffStr") }.takeIf { it.isNotEmpty() }?.joinToString("\n\n"),
+        oldStr = oldStrText, newStr = newStrText,
+        searchResults = resultsText, failure = failure,
+        sourceThreadId = item.optionalText("sourceThreadId"), sourceItemId = item.optionalText("sourceItemId"),
+        images = images, htmlRender = htmlRender,
+        subagentId = if (kind == "subagent") item.optionalText("subagentId") else null,
+        subagentDriver = if (kind == "subagent") item.optionalText("driver") else null,
+        subagentChildThreadId = if (kind == "subagent") item.optionalText("childThreadId") else null,
+        updatedAt = item.optionalText("updatedAt"),
+        noticeLevel = if (kind == "system_notice") item.optionalText("level") else null,
+        detailTruncated = notificationDetailTruncated(item),
+        mcpSignIn = mcpSignInTarget(kind, item, threadIdOpt),
+        handoffRequest = if (kind == "handoff_request") handoffRequest(item, threadIdStr, item.optionalText("_trefoilVisibility")) else null,
+        secretRequest = if (kind == "secret_request") secretRequest(item, threadIdStr, item.optionalText("_trefoilVisibility")) else null,
+        linkRequest = if (kind == "link_request") linkRequest(item, threadIdStr, item.optionalText("_trefoilVisibility")) else null,
+        feedbackRequest = if (kind == "feedback_request") feedbackRequest(item, threadIdStr, item.optionalText("_trefoilVisibility")) else null,
+        answeredUserInput = if (kind == "user_input_request") answeredUserInput(item) else null,
+        todoList = if (kind == "todo_list") parseTodoListItem(item) else null,
+        structuredFailure = if (kind == "error") parseStructuredFailure(item) else null,
+        compactionInfo = compactionInfo,
+        contextHandoff = if (kind == "handoff") parseContextHandoffInfo(item) else null,
+        threadJump = if (kind == "thread_created" || kind == "fork") parseThreadJumpInfo(kind, item) else null,
+        unresponsiveAt = if (kind == "run_interrupt_request") item.optionalText("unresponsiveAt") else null,
+    )
+}
+
 /** [items] is [presentationItems] of [projection], passed in when the caller already built it. */
 internal fun toolActivities(
     projection: JsonObject,
@@ -870,96 +980,8 @@ internal fun toolActivities(
     val threadIdOpt = threadObj.optionalText("id")
     val threadIdStr = threadObj.string("id")
     return items
-    .filter { item ->
-        val type = item.string("type")
-        when (type) {
-            "message", "user_message", "assistant_message", "approval_request" -> false
-            "user_input_request" -> item["questionAnswer"] is JsonObject
-            else -> true
-        }
-    }
-    .map { item ->
-        val kind = item.string("type")
-        // Normalize image payloads at most once per item (zero-copy fast path when no image block is present).
-        // Raw [item] stays intact for htmlRender, toolImageMimes, toolImageRevision and fileDetailsOmitted.
-        val normalized = withoutImageDataFields(item)
-        // A rendered page is shown by its own card; its input (the HTML) and output envelope never become text.
-        val htmlRender = htmlRenderFromToolItem(kind, item.string("status"), item.optionalText("toolName"), item["output"])
-        // T3 notifications carry their body as `detail` (the label is `summary`).
-        val primaryKeys = if (kind == "notification") NOTIFICATION_PRIMARY_KEYS else TOOL_PRIMARY_KEYS
-        val primary = if (htmlRender != null) "" else primaryKeys.firstNotNullOfOrNull { normalized.normalizedDetailText(it) }.orEmpty()
-        val output = when {
-            htmlRender != null -> null
-            kind == "subagent" -> normalized.normalizedDetailText("output") ?: normalized.normalizedDetailText("result") ?: normalized.normalizedDetailText("progress")
-            else -> normalized.normalizedDetailText("output")
-        }
-        val sourceThreadId = item.optionalText("sourceThreadId") ?: threadIdOpt
-        val sourceItemId = item.optionalText("sourceItemId") ?: item.optionalText("id")
-        val imageMimes = if (kind == "dynamic_tool") toolImageMimes(item["output"]) else emptyList()
-        val viewedPath = if (kind == "dynamic_tool") (item["viewedImagePath"] as? JsonPrimitive)?.contentOrNull?.let(::normalizeViewedImagePath) else null
-        val imageRevision = if (viewedPath != null || imageMimes.isNotEmpty()) toolImageRevision(item) else null
-        val images = buildList {
-            if (viewedPath != null) add(RemoteFileReference(path = viewedPath, fileName = viewedPath.substringAfterLast('/'), mimeType = imageMime(viewedPath), sourceThreadId = sourceThreadId, revision = imageRevision))
-            imageMimes.forEachIndexed { index, mime -> add(RemoteFileReference(
-                fileName = "tool-output-${index + 1}.${mime.substringAfter('/')}", mimeType = mime,
-                toolOutputItemId = sourceItemId, toolOutputIndex = index, revision = imageRevision, sourceThreadId = sourceThreadId,
-            )) }
-        }
-        val failure = (normalized["failure"] as? JsonObject)?.optionalText("message") ?: normalized.normalizedDetailText("failure")
-        val diffStrDirect = normalized.normalizedDetailText("diffStr")
-        val oldStrText = normalized.normalizedDetailText("oldStr")
-        val newStrText = normalized.normalizedDetailText("newStr")
-        val resultsText = normalized.normalizedDetailText("results")
-        val diff = diffStrDirect ?: listOfNotNull(oldStrText, newStrText)
-            .joinToString("\n\n").takeIf { it.isNotBlank() }
-        val compactionInfo = if (kind == "compaction") parseCompactionInfo(normalized) else null
-        ToolActivity(
-            id = item.string("id"), title = item.optionalText("title") ?: item.optionalText("toolName")
-                ?: (if (kind == "notification") item.optionalText("summary") else null)
-                ?: (if (kind == "secret_request") item.optionalText("label") else null)
-                ?: (if (kind == "link_request") item.optionalText("label") ?: item.optionalText("url") else null)
-                ?: (if (kind == "feedback_request") (item["preview"] as? JsonObject)?.optionalText("subject") else null)
-                ?: kind.replace('_', ' '),
-            detail = listOfNotNull(primary.takeIf { it.isNotBlank() }, output, diff, normalized.normalizedDetailText("changes"),
-                resultsText, failure).distinct().joinToString("\n\n"),
-            kind = kind, status = compactionInfo?.status ?: item.string("status"), startedAt = item.optionalText("startedAt"),
-            completedAt = item.optionalText("completedAt"), runId = item.optionalText("runId"), ordinal = item.ordinal(),
-            runAttemptId = resolver.resolve(item), nodeId = item.optionalText("nodeId"), providerTurnId = item.optionalText("providerTurnId"),
-            parentItemId = item.optionalText("parentItemId"),
-            input = when {
-                htmlRender != null -> null
-                kind == "subagent" -> normalized.normalizedDetailText("input") ?: normalized.normalizedDetailText("prompt")
-                else -> normalized.normalizedDetailText("input") ?: normalized.normalizedDetailText("pattern") ?: normalized.normalizedDetailText("patterns")
-            },
-            output = output, exitCode = (item["exitCode"] as? JsonPrimitive)?.intOrNull,
-            outputIndicatesFailure = (item["outputIndicatesFailure"] as? JsonPrimitive)?.booleanOrNull,
-            outputOmitted = (item["outputOmitted"] as? JsonPrimitive)?.booleanOrNull == true,
-            detailsOmitted = fileDetailsOmitted(item),
-            fileName = item.optionalText("fileName"), diffStr = diffStrDirect ?: normalized.objects("changes").mapNotNull { it.normalizedDetailText("diffStr") }.takeIf { it.isNotEmpty() }?.joinToString("\n\n"),
-            oldStr = oldStrText, newStr = newStrText,
-            searchResults = resultsText, failure = failure,
-            sourceThreadId = item.optionalText("sourceThreadId"), sourceItemId = item.optionalText("sourceItemId"),
-            images = images, htmlRender = htmlRender,
-            subagentId = if (kind == "subagent") item.optionalText("subagentId") else null,
-            subagentDriver = if (kind == "subagent") item.optionalText("driver") else null,
-            subagentChildThreadId = if (kind == "subagent") item.optionalText("childThreadId") else null,
-            updatedAt = item.optionalText("updatedAt"),
-            noticeLevel = if (kind == "system_notice") item.optionalText("level") else null,
-            detailTruncated = notificationDetailTruncated(item),
-            mcpSignIn = mcpSignInTarget(kind, item, threadIdOpt),
-            handoffRequest = if (kind == "handoff_request") handoffRequest(item, threadIdStr, item.optionalText("_trefoilVisibility")) else null,
-            secretRequest = if (kind == "secret_request") secretRequest(item, threadIdStr, item.optionalText("_trefoilVisibility")) else null,
-            linkRequest = if (kind == "link_request") linkRequest(item, threadIdStr, item.optionalText("_trefoilVisibility")) else null,
-            feedbackRequest = if (kind == "feedback_request") feedbackRequest(item, threadIdStr, item.optionalText("_trefoilVisibility")) else null,
-            answeredUserInput = if (kind == "user_input_request") answeredUserInput(item) else null,
-            todoList = if (kind == "todo_list") parseTodoListItem(item) else null,
-            structuredFailure = if (kind == "error") parseStructuredFailure(item) else null,
-            compactionInfo = compactionInfo,
-            contextHandoff = if (kind == "handoff") parseContextHandoffInfo(item) else null,
-            threadJump = if (kind == "thread_created" || kind == "fork") parseThreadJumpInfo(kind, item) else null,
-            unresponsiveAt = if (kind == "run_interrupt_request") item.optionalText("unresponsiveAt") else null,
-        )
-    }
+        .filter(::isToolActivityItem)
+        .map { item -> projectToolActivity(item, threadIdOpt, threadIdStr, resolver.resolve(item)) }
 }
 
 private fun parseTodoListItem(item: JsonObject): TodoListItem? {

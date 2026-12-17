@@ -13,6 +13,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusTarget
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.platform.LocalDensity
@@ -158,6 +159,45 @@ import com.tajchert.trefoil.ui.inbox.LocalInboxUi
 
 /** Detail-pane bottom insets: the composer rides above the navigation bar and the keyboard. */
 private val BottomBarsAndIme @Composable get() = WindowInsets.navigationBars.union(WindowInsets.ime).only(WindowInsetsSides.Bottom)
+
+private val EmptyListBanner: @Composable () -> Unit = {}
+
+private class StableShortcutHandlers(
+    val showShortcuts: () -> Boolean,
+    val dismiss: () -> Boolean,
+    val newThread: () -> Boolean,
+    val nextThread: () -> Boolean,
+    val previousThread: () -> Boolean,
+    val nextNeedsYou: () -> Boolean,
+    val goThreads: () -> Boolean,
+    val goScreens: () -> Boolean,
+    val goServers: () -> Boolean,
+    val goUsage: () -> Boolean,
+    val toggleThreadList: () -> Boolean,
+    val toggleSidePanel: () -> Boolean,
+    val openAgents: () -> Boolean,
+    val refresh: () -> Boolean,
+    val visible: (ShortcutId) -> Boolean,
+    val modalOpen: () -> Boolean,
+    val onKeyEvent: (KeyEvent) -> Boolean,
+) {
+    fun buildBindings(mask: Int): Map<ShortcutId, () -> Boolean> = buildMap(14) {
+        put(ShortcutId.ShowShortcuts, showShortcuts)
+        put(ShortcutId.Dismiss, dismiss)
+        if ((mask and (1 shl 0)) != 0) put(ShortcutId.NewThread, newThread)
+        put(ShortcutId.NextThread, nextThread)
+        put(ShortcutId.PreviousThread, previousThread)
+        if ((mask and (1 shl 1)) != 0) put(ShortcutId.NextNeedsYou, nextNeedsYou)
+        if ((mask and (1 shl 2)) != 0) put(ShortcutId.GoThreads, goThreads)
+        if ((mask and (1 shl 3)) != 0) put(ShortcutId.GoScreens, goScreens)
+        if ((mask and (1 shl 4)) != 0) put(ShortcutId.GoServers, goServers)
+        if ((mask and (1 shl 5)) != 0) put(ShortcutId.GoUsage, goUsage)
+        if ((mask and (1 shl 6)) != 0) put(ShortcutId.ToggleThreadList, toggleThreadList)
+        if ((mask and (1 shl 7)) != 0) put(ShortcutId.ToggleSidePanel, toggleSidePanel)
+        if ((mask and (1 shl 8)) != 0) put(ShortcutId.OpenAgents, openAgents)
+        if ((mask and (1 shl 9)) != 0) put(ShortcutId.Refresh, refresh)
+    }
+}
 
 /** Initial navigation state for previews and tests: opens destinations that otherwise need UI interaction. */
 data class ShellStart(
@@ -360,10 +400,14 @@ fun TrefoilApp(
         var creatingProject by rememberSaveable { mutableStateOf<String?>(null) }
         val uiScope = rememberCoroutineScope()
         val draftDiscardedMsg by rememberUpdatedState(tr("Draft discarded", "草稿已丢弃"))
-        val discardDraft: (com.tajchert.trefoil.core.session.ComposerDraft) -> Unit = { discarded ->
-            // The token restores only while nothing replaced the draft meanwhile.
-            val undo = composerDrafts.discard(discarded.key)
-            if (undo != null) uiScope.launch { if (snackbar.showSnackbar(draftDiscardedMsg, undoLabel, duration = SnackbarDuration.Long) == SnackbarResult.ActionPerformed) composerDrafts.restore(undo) }
+        val latestComposerDrafts by rememberUpdatedState(composerDrafts)
+        val discardDraft: (com.tajchert.trefoil.core.session.ComposerDraft) -> Unit = remember(uiScope, snackbar) {
+            { discarded ->
+                // The token restores only while nothing replaced the draft meanwhile.
+                val drafts = latestComposerDrafts
+                val undo = drafts.discard(discarded.key)
+                if (undo != null) uiScope.launch { if (snackbar.showSnackbar(draftDiscardedMsg, undoLabel, duration = SnackbarDuration.Long) == SnackbarResult.ActionPerformed) drafts.restore(undo) }
+            }
         }
         // First prompt typed in the new-thread sheet; the draft conversation sends it via its composer.
         var seedPrompt by rememberSaveable { mutableStateOf<String?>(null) }
@@ -765,7 +809,15 @@ fun TrefoilApp(
                 // Destinations that are not the thread list and conversation; the full-window screen viewer stays full-window even beside a hinge.
                 val secondaryHosted = isSecondaryHosted(showInbox, showUsage, machines, browserHosted, showPorts, portsAvailable, showScreens, showIssues) || destination == ShellDestination.Settings
                 // On a hinged window the collapsed flag is the conversation's full screen; other destinations keep the list's region beside them.
-                val panes = resolvePanes(policy, listState.startWidth.value, listState.collapsed && !(split && secondaryHosted), sidePanelOpen = docked)
+                val effectiveListCollapsed = listState.collapsed && !(split && secondaryHosted)
+                val panesState = remember(policy, listState, effectiveListCollapsed, docked) {
+                    derivedStateOf {
+                        resolvePanes(policy, listState.startWidth.value, effectiveListCollapsed, sidePanelOpen = docked)
+                    }
+                }
+                val listHidden by remember(twoPane, panesState) {
+                    derivedStateOf { twoPane && panesState.value.list == 0f }
+                }
                 val nav = navChrome(policy.rail, twoPane, policy.compactHeight, connected)
                 val besideRail = nav == NavChrome.Rail
                 SideEffect { besideChrome = besideRail || docked; inPanel = docked; canDockBrowser = canDock && !docked && hasConversation && connected }
@@ -810,7 +862,7 @@ fun TrefoilApp(
                 val issueFromPanel = panelTab == SidePanelTab.Issue && presentation.destination == ShellDestination.Issues
                 val issueOpen = (issueDetailOpen || issuesTwoPane || issueFromPanel) && issues.detail.ref != null && issues.detail.environmentId == environmentId
                 val back = shellBack(destination, connected, browserHosted, twoPane, showThread, backParent != null, panelDocked = docked, besideRail = besideRail, inspectorOpen = inspectorShown,
-                    issueDetailOpen = showIssues && issueOpen && !issuesTwoPane, listHidden = twoPane && panes.list == 0f)
+                    issueDetailOpen = showIssues && issueOpen && !issuesTwoPane, listHidden = listHidden)
                 PlatformBackHandler(back != null) {
                     when (back) {
                         ShellBack.ToThreads -> navigate(ShellDestination.Threads)
@@ -844,7 +896,6 @@ fun TrefoilApp(
                     onNewThread = onNavNewThread,
                     onShortcuts = onNavShortcuts,
                     onSelectMachine = onNavSelectMachine)
-                val listHidden = twoPane && panes.list == 0f
                 // "Show thread list": a list the panel replaced comes back by closing the panel; a collapsed one by expanding it.
                 val showList: () -> Unit = {
                     // On a hinge a collapsed flag is full screen behind the panel: one press brings the list back, not full screen.
@@ -868,8 +919,36 @@ fun TrefoilApp(
                 // A hinge in full screen without a thread would centre the empty state across the hinge: the list comes back instead.
                 val emptyFullScreen = connected && split && !secondaryHosted && !hasConversation && listState.collapsed
                 LaunchedEffect(emptyFullScreen) { if (emptyFullScreen) listState.collapsed = false }
-                val budget = headerBudget(maxWidth.value, panes.conversation, density.fontScale, pill != null, portsAvailable && threadPorts.isNotEmpty(), dockable, panelOpen = docked,
-                    issues = issueLinks.isNotEmpty(), fullScreen = canFullScreen)
+                val windowWidthDp = maxWidth.value
+                val fontScale = density.fontScale
+                val hasPill = pill != null
+                val hasThreadPorts = portsAvailable && threadPorts.isNotEmpty()
+                val hasIssues = issueLinks.isNotEmpty()
+                val budget by remember(
+                    windowWidthDp,
+                    panesState,
+                    fontScale,
+                    hasPill,
+                    hasThreadPorts,
+                    dockable,
+                    docked,
+                    hasIssues,
+                    canFullScreen,
+                ) {
+                    derivedStateOf {
+                        headerBudget(
+                            windowWidthDp,
+                            panesState.value.conversation,
+                            fontScale,
+                            hasPill,
+                            hasThreadPorts,
+                            dockable,
+                            panelOpen = docked,
+                            issues = hasIssues,
+                            fullScreen = canFullScreen,
+                        )
+                    }
+                }
                 val openAgents: () -> Unit = if (canDock) ({ openPanelTab(SidePanelTab.Agents) }) else ({ showAgents = true })
                 val openServers: () -> Unit = if (canDock) ({ openPanelTab(SidePanelTab.Preview) }) else ({ navigate(ShellDestination.Servers) })
                 val openScreens: () -> Unit = if (canDock) ({ openPanelTab(SidePanelTab.Screens) }) else ({ navigate(ShellDestination.Screens) })
@@ -884,7 +963,11 @@ fun TrefoilApp(
                 val hasPullRequests = state.threadPullRequests.isNotEmpty()
                 val openPullRequest: () -> Unit = { if (canDock) openPanelTab(SidePanelTab.PullRequest) else openPanel(SidePanelTab.PullRequest) }
                 // From 460dp panes (and in windows narrower than 600dp, which keep every chip) the chip stays; below that it leads the thread menu.
-                val prChipInHeader = hasPullRequests && (maxWidth.value < 600f || panes.conversation >= HeaderChipsBelow)
+                val prChipInHeader by remember(hasPullRequests, windowWidthDp, panesState) {
+                    derivedStateOf {
+                        hasPullRequests && (windowWidthDp < 600f || panesState.value.conversation >= HeaderChipsBelow)
+                    }
+                }
                 val changesEntry = remember(hasCheckpoints) { if (hasCheckpoints) ChangesEntry { runId -> latestOpenChanges(runId) } else null }
                 val changesSurface: @Composable (Modifier, (() -> Unit)?) -> Unit = { modifier, onClose ->
                     ChangesScreen(state, changes, changesTurn, { changesTurn = it }, onClose, modifier)
@@ -913,96 +996,215 @@ fun TrefoilApp(
                     (showPorts && portsAvailable && !besideChrome) ||
                     (showScreens && (!besideChrome || screenFullscreen || screenViewer.target != null)) ||
                     !drawerState.isClosed
-                SideEffect {
-                    val bindings = mutableMapOf<ShortcutId, () -> Boolean>()
-                    bindings[ShortcutId.ShowShortcuts] = { shortcutsOpen = true; true }
-                    // Escape is system Back: the same dispatcher, so the same stack. With nothing enabled the activity would finish, so Escape stays unhandled.
-                    bindings[ShortcutId.Dismiss] = { if (canNavigateBack) backAction?.let { it(); true } ?: false else false }
-                    if (navModel.entries.newThreadEnabled) bindings[ShortcutId.NewThread] = { creatingProject = null; creating = true; true }
-                    bindings[ShortcutId.NextThread] = { stepThread(1) }
-                    bindings[ShortcutId.PreviousThread] = { stepThread(-1) }
-                    if (live) bindings[ShortcutId.NextNeedsYou] = {
-                        nextNeedsYouId(needsYouThreads.map { it.id }, openThreadId)?.let { openAttention(it); true } ?: false
-                    }
-                    if (railOrDrawer) {
-                        bindings[ShortcutId.GoThreads] = { navModel.onThreads(); true }
-                        if (entries.screens && entries.screensEnabled) shell.onScreens?.let { go -> bindings[ShortcutId.GoScreens] = { go(); true } }
-                        if (entries.servers && entries.serversEnabled) shell.onDevServers?.let { go -> bindings[ShortcutId.GoServers] = { go(); true } }
-                        if (entries.usage) shell.onUsage?.let { go -> bindings[ShortcutId.GoUsage] = { go(); true } }
-                    }
-                    if (showThreadList) bindings[ShortcutId.ToggleThreadList] = { if (listHidden) showList() else listState.collapsed = true; true }
-                    if (budget.toggle && hasConversation && live && conversationActions) bindings[ShortcutId.ToggleSidePanel] = { toggleOpen(); true }
-                    if (roster != null && live && conversationActions) bindings[ShortcutId.OpenAgents] = { openAgents(); true }
-                    // Refresh follows the screen in front and the same enabled rule as its refresh button.
-                    when {
-                        machines || browserHosted || (showPorts && portsAvailable) -> Unit
-                        showInbox -> if (!inboxUi.isRefreshing) bindings[ShortcutId.Refresh] = { inboxUi.onRefreshAll(); true }
-                        showUsage -> if (usageOfflineNotice(state.connection, state.canReadUsage) == null) bindings[ShortcutId.Refresh] = { onRefreshUsage(); true }
-                        showIssues -> if (live && !issues.list.refreshing && !issues.list.loading) bindings[ShortcutId.Refresh] = { issues.onRefreshList(); true }
-                        showScreens -> if (!screenFullscreen && live && (state.canRead || state.canWrite) && !state.screens.loading) bindings[ShortcutId.Refresh] = { onRefreshScreens(); true }
-                        live && !isRefreshing && (twoPane || !showThread) -> bindings[ShortcutId.Refresh] = { onRefresh(); true }
-                    }
-                    shortcutHost.bindings = bindings
-                    shortcutHost.visible = { id -> registeredShortcutVisible(id, listHidden, transient) }
+                // Refresh follows the screen in front and the same enabled rule as its refresh button.
+                val refreshMode = when {
+                    machines || browserHosted || (showPorts && portsAvailable) -> 0
+                    showInbox -> if (!inboxUi.isRefreshing) 1 else 0
+                    showUsage -> if (usageOfflineNotice(state.connection, state.canReadUsage) == null) 2 else 0
+                    showIssues -> if (live && !issues.list.refreshing && !issues.list.loading) 3 else 0
+                    showScreens -> if (!screenFullscreen && live && (state.canRead || state.canWrite) && !state.screens.loading) 4 else 0
+                    live && !isRefreshing && (twoPane || !showThread) -> 5
+                    else -> 0
+                }
+                var shortcutMask = 0
+                if (navModel.entries.newThreadEnabled) shortcutMask = shortcutMask or (1 shl 0)
+                if (live) shortcutMask = shortcutMask or (1 shl 1)
+                if (railOrDrawer) {
+                    shortcutMask = shortcutMask or (1 shl 2)
+                    if (entries.screens && entries.screensEnabled && shell.onScreens != null) shortcutMask = shortcutMask or (1 shl 3)
+                    if (entries.servers && entries.serversEnabled && shell.onDevServers != null) shortcutMask = shortcutMask or (1 shl 4)
+                    if (entries.usage && shell.onUsage != null) shortcutMask = shortcutMask or (1 shl 5)
+                }
+                if (showThreadList) shortcutMask = shortcutMask or (1 shl 6)
+                if (budget.toggle && hasConversation && live && conversationActions) shortcutMask = shortcutMask or (1 shl 7)
+                if (roster != null && live && conversationActions) shortcutMask = shortcutMask or (1 shl 8)
+                if (refreshMode != 0) shortcutMask = shortcutMask or (1 shl 9)
+
+                val latestCanNavigateBack = rememberUpdatedState(canNavigateBack)
+                val latestBackAction = rememberUpdatedState(backAction)
+                val latestNewThreadEnabled = rememberUpdatedState(navModel.entries.newThreadEnabled)
+                val latestShortcutStepThread = rememberUpdatedState(stepThread)
+                val latestLive = rememberUpdatedState(live)
+                val latestNeedsYouThreads = rememberUpdatedState(needsYouThreads)
+                val latestOpenThreadId = rememberUpdatedState(openThreadId)
+                val latestShell = rememberUpdatedState(shell)
+                val latestListHidden = rememberUpdatedState(listHidden)
+                val latestShowList = rememberUpdatedState(showList)
+                val latestListState = rememberUpdatedState(listState)
+                val latestToggleOpen = rememberUpdatedState(toggleOpen)
+                val latestShortcutOpenAgents = rememberUpdatedState(openAgents)
+                val latestRefreshMode = rememberUpdatedState(refreshMode)
+                val latestInboxUi = rememberUpdatedState(inboxUi)
+                val latestOnRefreshUsage = rememberUpdatedState(onRefreshUsage)
+                val latestShortcutIssues = rememberUpdatedState(issues)
+                val latestOnRefreshScreens = rememberUpdatedState(onRefreshScreens)
+                val latestOnRefresh = rememberUpdatedState(onRefresh)
+                val latestTransient = rememberUpdatedState(transient)
+                val latestSshLogin = rememberUpdatedState(sshLogin)
+                val latestSshHostKey = rememberUpdatedState(sshHostKey)
+                val latestShowIssueLinks = rememberUpdatedState(showIssueLinks)
+                val latestShortcutIssueLinks = rememberUpdatedState(issueLinks)
+                val latestPresentation = rememberUpdatedState(presentation)
+                val latestHasRoster = rememberUpdatedState(hasRoster)
+                val latestHasPullRequests = rememberUpdatedState(hasPullRequests)
+                val latestDrawerState = rememberUpdatedState(drawerState)
+                val latestRecentSwitcher = rememberUpdatedState(recentSwitcher)
+                val latestSetRecentSwitcher = rememberUpdatedState<(RecentSwitcherOpen?) -> Unit> { recentSwitcher = it }
+                val latestRecentVisits = rememberUpdatedState(recentVisits)
+                val latestSwitchRecentThread = rememberUpdatedState(switchRecentThread)
+
+                val stableShortcuts = remember(shortcutHost) {
                     val modalOpenCheck: () -> Boolean = {
-                        creating || adding || sshConnecting || sshLogin != null || sshHostKey != null || pairing || shortcutsOpen || showAgents || (showIssueLinks && issueLinks.isNotEmpty()) ||
-                            (presentation.agentsSheet && roster != null) || (presentation.prSheet && hasPullRequests) || !drawerState.isClosed || recentSwitcher?.shown == true
+                        creating || adding || sshConnecting || latestSshLogin.value != null || latestSshHostKey.value != null || pairing ||
+                            shortcutsOpen || showAgents || (latestShowIssueLinks.value && latestShortcutIssueLinks.value.isNotEmpty()) ||
+                            (latestPresentation.value.agentsSheet && latestHasRoster.value) ||
+                            (latestPresentation.value.prSheet && latestHasPullRequests.value) ||
+                            !latestDrawerState.value.isClosed || latestRecentSwitcher.value?.shown == true
                     }
-                    shortcutHost.modalOpen = modalOpenCheck
-                    shortcutHost.onKeyEvent = { keyEvent ->
-                        val curSwitcher = recentSwitcher
-                        when (val action = classifyRecentSwitcherKeyEvent(keyEvent, isOpen = curSwitcher != null)) {
-                            null -> false
-                            is RecentSwitcherKeyAction.Open -> {
-                                if (!live || modalOpenCheck()) {
-                                    false
-                                } else {
-                                    val order = recentThreadOrder(recentVisits, state.threads, openThreadId ?: state.selectedThreadId)
-                                    val result = openRecentSwitcher(
-                                        order = order.ids,
-                                        backwards = action.backwards,
-                                        covered = openThreadId == null,
-                                        ownCount = order.ownCount,
-                                    )
-                                    if (result.state != null) {
-                                        recentSwitcher = result.state
-                                        true
-                                    } else {
+                    StableShortcutHandlers(
+                        showShortcuts = { shortcutsOpen = true; true },
+                        // Escape is system Back: the same dispatcher, so the same stack. With nothing enabled the activity would finish, so Escape stays unhandled.
+                        dismiss = { if (latestCanNavigateBack.value) latestBackAction.value?.let { it(); true } ?: false else false },
+                        newThread = { if (latestNewThreadEnabled.value) { creatingProject = null; creating = true; true } else false },
+                        nextThread = { latestShortcutStepThread.value(1) },
+                        previousThread = { latestShortcutStepThread.value(-1) },
+                        nextNeedsYou = {
+                            if (!latestLive.value) false
+                            else nextNeedsYouId(latestNeedsYouThreads.value.map { it.id }, latestOpenThreadId.value)?.let { openAttention(it); true } ?: false
+                        },
+                        goThreads = { onNavThreads(); true },
+                        goScreens = { latestShell.value.onScreens?.let { it(); true } ?: false },
+                        goServers = { latestShell.value.onDevServers?.let { it(); true } ?: false },
+                        goUsage = { latestShell.value.onUsage?.let { it(); true } ?: false },
+                        toggleThreadList = {
+                            if (latestListHidden.value) latestShowList.value() else latestListState.value.collapsed = true
+                            true
+                        },
+                        toggleSidePanel = { latestToggleOpen.value(); true },
+                        openAgents = { latestShortcutOpenAgents.value(); true },
+                        refresh = {
+                            when (latestRefreshMode.value) {
+                                1 -> { latestInboxUi.value.onRefreshAll(); true }
+                                2 -> { latestOnRefreshUsage.value(); true }
+                                3 -> { latestShortcutIssues.value.onRefreshList(); true }
+                                4 -> { latestOnRefreshScreens.value(); true }
+                                5 -> { latestOnRefresh.value(); true }
+                                else -> false
+                            }
+                        },
+                        visible = { id -> registeredShortcutVisible(id, latestListHidden.value, latestTransient.value) },
+                        modalOpen = modalOpenCheck,
+                        onKeyEvent = { keyEvent ->
+                            val curSwitcher = latestRecentSwitcher.value
+                            when (val action = classifyRecentSwitcherKeyEvent(keyEvent, isOpen = curSwitcher != null)) {
+                                null -> false
+                                is RecentSwitcherKeyAction.Open -> {
+                                    if (!latestLive.value || modalOpenCheck()) {
                                         false
+                                    } else {
+                                        val curState = latestState
+                                        val curOpenId = latestOpenThreadId.value
+                                        val order = recentThreadOrder(latestRecentVisits.value, curState.threads, curOpenId ?: curState.selectedThreadId)
+                                        val result = openRecentSwitcher(
+                                            order = order.ids,
+                                            backwards = action.backwards,
+                                            covered = curOpenId == null,
+                                            ownCount = order.ownCount,
+                                        )
+                                        if (result.state != null) {
+                                            latestSetRecentSwitcher.value(result.state)
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                }
+                                is RecentSwitcherKeyAction.Dispatch -> {
+                                    val current = latestRecentSwitcher.value
+                                    if (current == null) {
+                                        false
+                                    } else {
+                                        val result = updateRecentSwitcher(current, action.event)
+                                        latestSetRecentSwitcher.value(result.state)
+                                        result.switchTo?.let(latestSwitchRecentThread.value)
+                                        true
                                     }
                                 }
                             }
-                            is RecentSwitcherKeyAction.Dispatch -> {
-                                val current = recentSwitcher
-                                if (current == null) {
-                                    false
-                                } else {
-                                    val result = updateRecentSwitcher(current, action.event)
-                                    recentSwitcher = result.state
-                                    result.switchTo?.let(switchRecentThread)
-                                    true
-                                }
-                            }
-                        }
-                    }
+                        },
+                    )
                 }
-                val listChrome = if (nav == NavChrome.Header) ThreadListChrome() else ThreadListChrome(
-                    onCollapse = if (policy.listCollapsible) ({ listState.collapsed = true }) else null,
-                    onOpenNavigation = if (nav == NavChrome.Drawer) ({ uiScope.launch { drawerState.open() } }) else null,
-                    railPresent = policy.rail)
+                val activeShortcutBindings = remember(stableShortcuts, shortcutMask) {
+                    stableShortcuts.buildBindings(shortcutMask)
+                }
+                SideEffect {
+                    shortcutHost.bindings = activeShortcutBindings
+                    shortcutHost.visible = stableShortcuts.visible
+                    shortcutHost.modalOpen = stableShortcuts.modalOpen
+                    shortcutHost.onKeyEvent = stableShortcuts.onKeyEvent
+                }
+                val collapseListAction: () -> Unit = remember(listState) { { listState.collapsed = true } }
+                val openDrawerAction: () -> Unit = remember(uiScope, drawerState) { { uiScope.launch { drawerState.open() } } }
+                val listChrome = remember(nav, policy.listCollapsible, policy.rail, collapseListAction, openDrawerAction) {
+                    if (nav == NavChrome.Header) ThreadListChrome() else ThreadListChrome(
+                        onCollapse = if (policy.listCollapsible) collapseListAction else null,
+                        onOpenNavigation = if (nav == NavChrome.Drawer) openDrawerAction else null,
+                        railPresent = policy.rail,
+                    )
+                }
                 // A pick from the list beside another destination goes to Threads with that thread, as the rail's Threads entry does.
                 // Beside a hinge that list is shown despite full screen, so picking from it leaves full screen too.
                 val listSelect: (String) -> Unit = if (secondaryHosted) ({ id -> if (split) listState.collapsed = false; navigate(ShellDestination.Threads); onClosePortBrowser(); select(id) }) else select
+                val latestListSelect by rememberUpdatedState(listSelect)
+                val stableListSelect: (String) -> Unit = remember { { id -> latestListSelect(id) } }
+                val onOpenDraftProject: (String) -> Unit = remember { { projectId -> creatingProject = projectId; creating = true } }
+                val sidebarThreadGroupTint = state.serverSettings.sidebarThreadGroupTint
+                val threadListSlice = remember(
+                    state.environment,
+                    state.connection,
+                    state.activeRoute,
+                    state.busy,
+                    state.shellLoaded,
+                    state.shellLive,
+                    state.threads,
+                    state.projects,
+                    hasModels,
+                    state.providers,
+                    state.olderSettled,
+                    state.canLaunchThreads,
+                    state.canWriteThreads,
+                    state.threadActionsConfigured,
+                    sidebarThreadGroupTint,
+                    state.hostPressure,
+                ) {
+                    ThreadListStateSlice.from(state)
+                }
+                val readThreadListMenuState: () -> ClientState = remember { { latestState } }
+                val listBanner: @Composable () -> Unit = if (twoPane) EmptyListBanner else ({
+                    ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
+                })
+                val listSelectedId = if (twoPane && draft == null) state.selectedThreadId else null
                 val list: @Composable (Modifier) -> Unit = { modifier ->
                     Box(modifier.statusBarsPadding().then(if (twoPane) Modifier.paneGroup(tr("Thread list", "对话列表"), PaneOrder.List).then(trackFocus(PaneFocus.List)) else Modifier)) {
-                        conversationState.SaveableStateProvider("thread-list:${state.environment?.id}") {
-                            ThreadList(state, listSelect, { creatingProject = null; creating = true }, onThreadAction,
-                                selectedId = if (twoPane && draft == null) state.selectedThreadId else null,
+                        conversationState.SaveableStateProvider("thread-list:${threadListSlice.environment?.id}") {
+                            ThreadList(
+                                slice = threadListSlice,
+                                readMenuState = readThreadListMenuState,
+                                select = stableListSelect,
+                                create = onNavNewThread,
+                                onAction = onThreadAction,
+                                selectedId = listSelectedId,
                                 shell = shell,
-                                isRefreshing = isRefreshing, onRefresh = onRefresh, onLoadOlder = onLoadOlderThreads,
-                                composerDrafts = composerDrafts, onOpenDraft = { creatingProject = it; creating = true }, onDiscardDraft = discardDraft,
+                                isRefreshing = isRefreshing,
+                                onRefresh = onRefresh,
+                                onLoadOlder = onLoadOlderThreads,
+                                composerDrafts = composerDrafts,
+                                onOpenDraft = onOpenDraftProject,
+                                onDiscardDraft = discardDraft,
                                 // Two panes show one banner above both panes (ShellPanes); the phone keeps it in the list.
-                                banner = { if (!twoPane) ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain) }, chrome = listChrome)
+                                banner = listBanner,
+                                chrome = listChrome,
+                            )
                         }
                     }
                 }
@@ -1306,10 +1508,10 @@ fun TrefoilApp(
                     when (target) {
                         // A separating hinge splits every destination: Threads' start region on the left (a brand panel without a machine), the destination on the right.
                         // Issues beside the rail or drawer: the list and the opened issue side by side, with a width of their own (not the thread list's).
-                        ShellRoute.IssuesTwoPane -> ShellPanes(policy.copy(listCollapsible = false), panes, issuesPaneState, banner = { ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain) },
+                        ShellRoute.IssuesTwoPane -> ShellPanes(policy.copy(listCollapsible = false), panesState.value, issuesPaneState, banner = { ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain) },
                             list = { issueList(Modifier.fillMaxSize().statusBarsPadding().paneGroup(tr("Issues", "议题"), PaneOrder.List)) },
                             detail = { issueDetail(Modifier.fillMaxSize().statusBarsPadding().windowInsetsPadding(BottomBarsAndIme).paneGroup(detailPaneTitle(destination, null), PaneOrder.Detail)) })
-                        is ShellRoute.SecondarySplit -> ShellPanes(policy, panes, listState, banner = {},
+                        is ShellRoute.SecondarySplit -> ShellPanes(policy, panesState.value, listState, banner = {},
                             list = { if (connected) list(Modifier.fillMaxSize()) else BrandPanel(Modifier.fillMaxSize()) }, detail = { secondary(secondaryModifier, target.route) })
                         is ShellRoute.Secondary -> secondary(secondaryModifier, target.route)
                         // Narrow windows: Changes is a full-screen route over the conversation, with a back arrow.
@@ -1317,7 +1519,7 @@ fun TrefoilApp(
                             ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
                             changesSurface(Modifier.weight(1f), closePanel)
                         }
-                        ShellRoute.TwoPane -> ShellPanes(policy, panes, listState, banner = { ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain) },
+                        ShellRoute.TwoPane -> ShellPanes(policy, panesState.value, listState, banner = { ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain) },
                             list = { list(Modifier.fillMaxSize()) }, detail = { detail(Modifier.fillMaxSize()) }, transient = transient,
                             sidePanel = if (docked && panelTab != null) ({
                                 SidePanel(panelTabs, panelTab, panelDisabled, openPanelTab, closePanelToToggle, panelTabsFocus,
@@ -1379,12 +1581,13 @@ fun TrefoilApp(
                         }
                     }
                 } } }
+                val railWidth by remember(panesState) { derivedStateOf { panesState.value.rail } }
                 CompositionLocalProvider(LocalCompactHeight provides policy.compactHeight) {
                     when (nav) {
                         // The rail takes the start, top and bottom insets; content beside it must not apply the start side again.
                         NavChrome.Rail -> Row(Modifier.fillMaxSize()) {
                             ShellNavigationRail(navModel)
-                            content(Modifier.weight(1f).fillMaxHeight().consumeWindowInsets(PaddingValues(start = panes.rail.dp))
+                            content(Modifier.weight(1f).fillMaxHeight().consumeWindowInsets(PaddingValues(start = railWidth.dp))
                                 .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.End)))
                         }
                         NavChrome.Drawer -> ModalNavigationDrawer(drawerContent = { ShellDrawerSheet(navModel, drawerState) { uiScope.launch { drawerState.close() } } },
@@ -1396,10 +1599,16 @@ fun TrefoilApp(
                     }
                 }
                 // Beside a hinge the snackbar belongs to the region of the destination, not to the window centre.
-                val snackbarRegion = when {
-                    !split -> PaddingValues()
-                    panes.hingeAt == HingeAt.BeforeSidePanel -> PaddingValues(start = panes.rail.dp, end = (panes.hinge + panes.sidePanel).dp)
-                    else -> PaddingValues(start = (panes.rail + panes.list + panes.hinge).dp)
+                val snackbarRegion by remember(split, panesState) {
+                    derivedStateOf {
+                        if (!split) {
+                            PaddingValues()
+                        } else {
+                            val p = panesState.value
+                            if (p.hingeAt == HingeAt.BeforeSidePanel) PaddingValues(start = p.rail.dp, end = (p.hinge + p.sidePanel).dp)
+                            else PaddingValues(start = (p.rail + p.list + p.hinge).dp)
+                        }
+                    }
                 }
                 Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(snackbarRegion), contentAlignment = Alignment.BottomCenter) {
                     SnackbarHost(snackbar, Modifier.navigationBarsPadding().imePadding().onGloballyPositioned { snackbarHostBounds = it.boundsInRoot() })

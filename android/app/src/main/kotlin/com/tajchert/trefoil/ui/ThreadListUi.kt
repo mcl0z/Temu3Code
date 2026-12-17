@@ -33,10 +33,12 @@ import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -341,31 +343,153 @@ internal data class ThreadSection(val title: String, val threads: List<ThreadSum
 
 internal fun threadNeedsYou(thread: ThreadSummary): Boolean = threadIndicator(thread).kind in NeedsYouIndicatorKinds
 
+private fun normalizeThreadSectionGroups(rows: List<ThreadSummary>): List<ThreadSummary> {
+    if (rows.size <= 2) return rows
+    var grouped = 0
+    for (i in rows.indices) {
+        if (rows[i].group != null && ++grouped > 1) return adjacentGroupMembers(rows)
+    }
+    return rows
+}
+
+private fun filterOpenThreads(rows: List<ThreadSummary>, excludedIds: Set<String>): List<ThreadSummary> {
+    if (rows.isEmpty()) return emptyList()
+    if (excludedIds.isEmpty()) return normalizeThreadSectionGroups(rows)
+    var excludedCount = 0
+    for (i in rows.indices) {
+        if (rows[i].id in excludedIds) excludedCount++
+    }
+    if (excludedCount == 0) return normalizeThreadSectionGroups(rows)
+    if (excludedCount == rows.size) return emptyList()
+    val filtered = ArrayList<ThreadSummary>(rows.size - excludedCount)
+    for (i in rows.indices) {
+        val row = rows[i]
+        if (row.id !in excludedIds) filtered.add(row)
+    }
+    return normalizeThreadSectionGroups(filtered)
+}
+
 /**
  * Maps T3's shelves onto the design's grouping without changing membership rules: open threads that need a
  * reply are pulled up into "Needs you"; the inbox shelf ("Threads") is presented as "Recent"; Settled and
  * Archived fold into expandable rows. Settled and snoozed threads are never pulled up.
  */
 internal fun threadSections(shelves: List<ThreadShelf>, filter: ThreadFilter = ThreadFilter.All): List<ThreadSection> {
-    val shelf = shelves.associate { it.title to it.threads }
-    val pinned = shelf["Pinned"].orEmpty()
-    val working = shelf["Working"].orEmpty()
-    val inbox = shelf["Threads"].orEmpty()
-    val needs = adjacentGroupMembers((pinned + inbox + working).filter(::threadNeedsYou))
-    val needIds = needs.mapTo(HashSet()) { it.id }
-    val needsGroupIds = needs.mapNotNullTo(HashSet()) { it.group?.id }
-    val allNeeds = if (needsGroupIds.isEmpty()) needs else adjacentGroupMembers((pinned + inbox + working).filter { it.id in needIds || it.group?.id in needsGroupIds })
-    val allNeedIds = allNeeds.mapTo(HashSet()) { it.id }
-    fun open(rows: List<ThreadSummary>, excludedIds: Set<String>) = adjacentGroupMembers(rows.filter { it.id !in excludedIds })
-    val sections = when (filter) {
-        ThreadFilter.NeedsYou -> listOf(ThreadSection("Needs you", needs))
-        ThreadFilter.Working -> listOf(ThreadSection("Working", adjacentGroupMembers((open(pinned, needIds) + open(working, needIds)).filter(::threadIsWorking))))
-        ThreadFilter.All -> listOf(
-            ThreadSection("Needs you", allNeeds), ThreadSection("Pinned", open(pinned, allNeedIds)), ThreadSection("Working", open(working, allNeedIds)),
-            ThreadSection("Recent", open(inbox, allNeedIds)), ThreadSection("Snoozed", shelf["Snoozed"].orEmpty()),
-            ThreadSection("Settled", shelf["Settled"].orEmpty(), folded = true), ThreadSection("Archived", shelf["Archived"].orEmpty(), folded = true))
+    var pinned: List<ThreadSummary> = emptyList()
+    var working: List<ThreadSummary> = emptyList()
+    var inbox: List<ThreadSummary> = emptyList()
+    var snoozed: List<ThreadSummary> = emptyList()
+    var settled: List<ThreadSummary> = emptyList()
+    var archived: List<ThreadSummary> = emptyList()
+    for (i in shelves.indices) {
+        val s = shelves[i]
+        when (s.title) {
+            "Pinned" -> pinned = s.threads
+            "Working" -> working = s.threads
+            "Threads" -> inbox = s.threads
+            "Snoozed" -> snoozed = s.threads
+            "Settled" -> settled = s.threads
+            "Archived" -> archived = s.threads
+        }
     }
-    return sections.filter { it.threads.isNotEmpty() }
+
+    var rawNeeds: MutableList<ThreadSummary>? = null
+    fun collectNeedsFrom(rows: List<ThreadSummary>) {
+        for (i in rows.indices) {
+            val row = rows[i]
+            if (threadNeedsYou(row)) {
+                (rawNeeds ?: ArrayList<ThreadSummary>().also { rawNeeds = it }).add(row)
+            }
+        }
+    }
+    collectNeedsFrom(pinned)
+    collectNeedsFrom(inbox)
+    collectNeedsFrom(working)
+
+    val needs = rawNeeds?.let(::normalizeThreadSectionGroups) ?: emptyList()
+
+    return when (filter) {
+        ThreadFilter.NeedsYou -> {
+            if (needs.isEmpty()) emptyList() else listOf(ThreadSection("Needs you", needs))
+        }
+        ThreadFilter.Working -> {
+            val needIds: Set<String> = if (needs.isEmpty()) emptySet() else needs.mapTo(HashSet(needs.size * 2)) { it.id }
+            val openPinned = filterOpenThreads(pinned, needIds)
+            val openWorking = filterOpenThreads(working, needIds)
+            val workingRows = ArrayList<ThreadSummary>(openPinned.size + openWorking.size)
+            for (i in openPinned.indices) {
+                val row = openPinned[i]
+                if (threadIsWorking(row)) workingRows.add(row)
+            }
+            for (i in openWorking.indices) {
+                val row = openWorking[i]
+                if (threadIsWorking(row)) workingRows.add(row)
+            }
+            val normalized = normalizeThreadSectionGroups(workingRows)
+            if (normalized.isEmpty()) emptyList() else listOf(ThreadSection("Working", normalized))
+        }
+        ThreadFilter.All -> {
+            val needIds: HashSet<String>?
+            val needsGroupIds: HashSet<String>?
+            if (needs.isEmpty()) {
+                needIds = null
+                needsGroupIds = null
+            } else {
+                val ids = HashSet<String>(needs.size * 2)
+                var groupIds: HashSet<String>? = null
+                for (i in needs.indices) {
+                    val row = needs[i]
+                    ids.add(row.id)
+                    val gid = row.group?.id
+                    if (gid != null) {
+                        (groupIds ?: HashSet<String>().also { groupIds = it }).add(gid)
+                    }
+                }
+                needIds = ids
+                needsGroupIds = groupIds
+            }
+
+            val allNeeds: List<ThreadSummary>
+            val allNeedIds: Set<String>
+            if (needIds == null) {
+                allNeeds = emptyList()
+                allNeedIds = emptySet()
+            } else if (needsGroupIds == null) {
+                allNeeds = needs
+                allNeedIds = needIds
+            } else {
+                val expandedNeeds = ArrayList<ThreadSummary>(needs.size + 4)
+                val expandedIds = HashSet<String>(needIds.size * 2)
+                fun collectGroupNeedsFrom(rows: List<ThreadSummary>) {
+                    for (i in rows.indices) {
+                        val row = rows[i]
+                        if (row.id in needIds || row.group?.id in needsGroupIds) {
+                            expandedNeeds.add(row)
+                            expandedIds.add(row.id)
+                        }
+                    }
+                }
+                collectGroupNeedsFrom(pinned)
+                collectGroupNeedsFrom(inbox)
+                collectGroupNeedsFrom(working)
+                allNeeds = normalizeThreadSectionGroups(expandedNeeds)
+                allNeedIds = expandedIds
+            }
+
+            val result = ArrayList<ThreadSection>(7)
+            fun addIfNotEmpty(title: String, rows: List<ThreadSummary>, folded: Boolean = false) {
+                if (rows.isNotEmpty()) result.add(ThreadSection(title, rows, folded = folded))
+            }
+            addIfNotEmpty("Needs you", allNeeds)
+            addIfNotEmpty("Pinned", filterOpenThreads(pinned, allNeedIds))
+            addIfNotEmpty("Working", filterOpenThreads(working, allNeedIds))
+            addIfNotEmpty("Recent", filterOpenThreads(inbox, allNeedIds))
+            addIfNotEmpty("Snoozed", snoozed)
+            addIfNotEmpty("Settled", settled, folded = true)
+            addIfNotEmpty("Archived", archived, folded = true)
+            result
+        }
+    }
 }
 
 /**
@@ -447,12 +571,94 @@ internal fun threadDraftRows(drafts: Map<ComposerDraftKey, ComposerDraft>, envir
     }.sortedByDescending { it.first.updatedAtMillis }
 }
 
+@Immutable
+internal class ActiveRouteSlice private constructor(
+    private val raw: Any,
+    val renderViaText: @Composable () -> String,
+    val renderIcon: @Composable (tint: Color) -> Unit,
+) {
+    override fun equals(other: Any?): Boolean = other is ActiveRouteSlice && raw == other.raw
+    override fun hashCode(): Int = raw.hashCode()
+    override fun toString(): String = raw.toString()
+
+    companion object {
+        fun from(state: ClientState): ActiveRouteSlice? = state.activeRoute?.let { r ->
+            ActiveRouteSlice(
+                raw = r,
+                renderViaText = { tr("via ${routeKindLabel(r.kind)}", "通过 ${routeKindLabel(r.kind)}") },
+                renderIcon = { tint -> Icon(routeKindIcon(r.kind), null, Modifier.size(14.dp), tint = tint) },
+            )
+        }
+    }
+}
+
+/**
+ * Narrow immutable slice of [ClientState] containing only list-level fields read by [ThreadList], [ThreadListHeader],
+ * [MachinePill], [HostPressureHostItem] and [ShellMenuButton], isolating the list from detail-pane streaming updates.
+ */
+@Immutable
+internal data class ThreadListStateSlice(
+    val environment: SavedEnvironment?,
+    val connection: ConnectionStatus,
+    val activeRoute: ActiveRouteSlice?,
+    val busy: Boolean,
+    val shellLoaded: Boolean,
+    val shellLive: Boolean,
+    val threads: List<ThreadSummary>,
+    val projects: List<Project>,
+    val hasModels: Boolean,
+    val providers: List<ProviderInstance>,
+    val olderSettled: OlderSettledThreads?,
+    val canLaunchThreads: Boolean,
+    val canWriteThreads: Boolean,
+    val threadActionsConfigured: Boolean,
+    val sidebarThreadGroupTint: Boolean,
+    val hostPressure: HostPressure?,
+) {
+    fun hasShellRows(): Boolean = shellLoaded || threads.isNotEmpty()
+
+    fun toThreadRowEnv(): ThreadRowEnv = ThreadRowEnv(
+        environmentId = environment?.id,
+        connection = connection,
+        canWriteThreads = canWriteThreads,
+        busy = busy,
+        threadActionsConfigured = threadActionsConfigured,
+        providers = providers,
+        sidebarThreadGroupTint = sidebarThreadGroupTint,
+        hostPressure = hostPressure,
+    )
+
+    companion object {
+        fun from(state: ClientState): ThreadListStateSlice = ThreadListStateSlice(
+            environment = state.environment,
+            connection = state.connection,
+            activeRoute = ActiveRouteSlice.from(state),
+            busy = state.busy,
+            shellLoaded = state.shellLoaded,
+            shellLive = state.shellLive,
+            threads = state.threads,
+            projects = state.projects,
+            hasModels = state.models.isNotEmpty(),
+            providers = state.providers,
+            olderSettled = state.olderSettled,
+            canLaunchThreads = state.canLaunchThreads,
+            canWriteThreads = state.canWriteThreads,
+            threadActionsConfigured = state.threadActionsConfigured,
+            sidebarThreadGroupTint = state.serverSettings.sidebarThreadGroupTint,
+            hostPressure = state.hostPressure,
+        )
+    }
+}
+
 /**
  * The machine has no shell snapshot yet ([ClientState.shellLoaded]) while a connection is being made or is live: the
  * list shows placeholder rows, never "no threads", until the first snapshot arrives.
  */
 internal fun threadListLoading(state: ClientState): Boolean = !state.hasShellRows() &&
     state.connection in ActiveConnections
+
+internal fun threadListLoading(slice: ThreadListStateSlice): Boolean = !slice.hasShellRows() &&
+    slice.connection in ActiveConnections
 
 /**
  * Rows on screen are not live yet: kept from an earlier connection or restored from the on-device cache while the
@@ -461,8 +667,13 @@ internal fun threadListLoading(state: ClientState): Boolean = !state.hasShellRow
 internal fun threadListUpdating(state: ClientState): Boolean = state.shellLoaded && !state.shellLive && state.threads.isNotEmpty() &&
     state.connection in ActiveConnections
 
+internal fun threadListUpdating(slice: ThreadListStateSlice): Boolean = slice.shellLoaded && !slice.shellLive && slice.threads.isNotEmpty() &&
+    slice.connection in ActiveConnections
+
 /** "No threads" is a fact only about a loaded shell; while it is loading or never loaded the list stays blank. */
 internal fun threadListShowsEmpty(state: ClientState): Boolean = state.hasShellRows() && !state.busy
+
+internal fun threadListShowsEmpty(slice: ThreadListStateSlice): Boolean = slice.hasShellRows() && !slice.busy
 
 /**
  * True whenever the thread list is actively connecting, reconnecting, refreshing, or waiting for the
@@ -477,10 +688,27 @@ internal fun threadListSyncing(state: ClientState, isRefreshing: Boolean = false
         state.connection == ConnectionStatus.Reconnecting ||
         (state.connection == ConnectionStatus.Connected && state.shellLoaded && !state.shellLive)
 
+internal fun threadListSyncing(slice: ThreadListStateSlice, isRefreshing: Boolean = false): Boolean =
+    isRefreshing ||
+        slice.busy ||
+        threadListLoading(slice) ||
+        threadListUpdating(slice) ||
+        slice.connection == ConnectionStatus.Connecting ||
+        slice.connection == ConnectionStatus.Reconnecting ||
+        (slice.connection == ConnectionStatus.Connected && slice.shellLoaded && !slice.shellLive)
+
 internal fun threadListSyncLabel(state: ClientState, isRefreshing: Boolean = false): String = when {
     state.connection == ConnectionStatus.Connecting -> l10n("Connecting & syncing…", "正在连接并同步…")
     state.connection == ConnectionStatus.Reconnecting -> l10n("Reconnecting & syncing…", "正在重连并同步…")
     state.threads.isNotEmpty() && state.shellLoaded && !state.shellLive -> l10n("Syncing latest status…", "正在同步最新状态…")
+    isRefreshing -> l10n("Syncing…", "正在同步…")
+    else -> l10n("Syncing threads…", "正在同步会话…")
+}
+
+internal fun threadListSyncLabel(slice: ThreadListStateSlice, isRefreshing: Boolean = false): String = when {
+    slice.connection == ConnectionStatus.Connecting -> l10n("Connecting & syncing…", "正在连接并同步…")
+    slice.connection == ConnectionStatus.Reconnecting -> l10n("Reconnecting & syncing…", "正在重连并同步…")
+    slice.threads.isNotEmpty() && slice.shellLoaded && !slice.shellLive -> l10n("Syncing latest status…", "正在同步最新状态…")
     isRefreshing -> l10n("Syncing…", "正在同步…")
     else -> l10n("Syncing threads…", "正在同步会话…")
 }
@@ -506,7 +734,7 @@ internal fun BulkSelectionState.toggle(threadId: String, selectableIds: Set<Stri
 
 internal fun BulkSelectionState.toggleSelectAll(selectableIds: Collection<String>): BulkSelectionState {
     if (!active) return this
-    val eligible = selectableIds.toSet()
+    val eligible = if (selectableIds is Set<String>) selectableIds else selectableIds.toSet()
     val allSelected = eligible.isNotEmpty() && eligible.all { it in selectedIds }
     return copy(selectedIds = if (allSelected) emptySet() else eligible)
 }
@@ -521,22 +749,29 @@ internal fun BulkSelectionState.reconcile(
     return if (retained == selectedIds) this else copy(selectedIds = retained)
 }
 
+private fun isBulkSelectableThread(thread: ThreadSummary): Boolean =
+    thread.deletedAt == null &&
+        !thread.archived &&
+        thread.archivedAt == null &&
+        thread.relationshipToParent != "subagent" &&
+        !thread.sideChat &&
+        !thread.workflowStep
+
+private fun collectBulkSelectableThreadIdSet(threads: List<ThreadSummary>): Set<String> {
+    if (threads.isEmpty()) return emptySet()
+    val out = LinkedHashSet<String>(threads.size)
+    for (i in threads.indices) {
+        val thread = threads[i]
+        if (isBulkSelectableThread(thread)) out.add(thread.id)
+    }
+    return if (out.isEmpty()) emptySet() else out
+}
+
 /**
  * Visible main threads eligible for bulk selection: excludes subagents, side chats, deleted, and archived threads.
  */
 internal fun bulkSelectableThreadIds(threads: List<ThreadSummary>): List<String> =
-    threads.asSequence()
-        .filter {
-            it.deletedAt == null &&
-                !it.archived &&
-                it.archivedAt == null &&
-                it.relationshipToParent != "subagent" &&
-                !it.sideChat &&
-                !it.workflowStep
-        }
-        .map { it.id }
-        .distinct()
-        .toList()
+    collectBulkSelectableThreadIdSet(threads).toList()
 
 /** Pin all if any selected thread is unpinned; unpin all only when every selected thread is already pinned. */
 internal fun bulkPinAction(selected: List<ThreadSummary>): ThreadAction =
@@ -546,7 +781,6 @@ internal fun bulkPinAction(selected: List<ThreadSummary>): ThreadAction =
  * Threads list: header (machine pill or machine title on the rail layout), inline search, filter chips,
  * grouped rows and the New action. [selectedId] highlights a row only where the detail pane is visible.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ThreadList(
     state: ClientState, select: (String) -> Unit, create: () -> Unit,
@@ -562,18 +796,81 @@ internal fun ThreadList(
     chrome: ThreadListChrome = ThreadListChrome(),
     onLoadOlder: (String?) -> Unit = {},
 ) {
-    var query by rememberSaveable(state.environment?.id) { mutableStateOf("") }
-    var searching by rememberSaveable(state.environment?.id) { mutableStateOf(false) }
+    val hasModels = state.models.isNotEmpty()
+    val sidebarThreadGroupTint = state.serverSettings.sidebarThreadGroupTint
+    val slice = remember(
+        state.environment,
+        state.connection,
+        state.activeRoute,
+        state.busy,
+        state.shellLoaded,
+        state.shellLive,
+        state.threads,
+        state.projects,
+        hasModels,
+        state.providers,
+        state.olderSettled,
+        state.canLaunchThreads,
+        state.canWriteThreads,
+        state.threadActionsConfigured,
+        sidebarThreadGroupTint,
+        state.hostPressure,
+    ) {
+        ThreadListStateSlice.from(state)
+    }
+    val latestMenuState by rememberUpdatedState(state)
+    val readMenuState = remember { { latestMenuState } }
+    ThreadList(
+        slice = slice,
+        readMenuState = readMenuState,
+        select = select,
+        create = create,
+        onAction = onAction,
+        selectedId = selectedId,
+        shell = shell,
+        banner = banner,
+        isRefreshing = isRefreshing,
+        onRefresh = onRefresh,
+        composerDrafts = composerDrafts,
+        onOpenDraft = onOpenDraft,
+        onDiscardDraft = onDiscardDraft,
+        chrome = chrome,
+        onLoadOlder = onLoadOlder,
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ThreadList(
+    slice: ThreadListStateSlice,
+    readMenuState: () -> ClientState,
+    select: (String) -> Unit,
+    create: () -> Unit,
+    onAction: (ThreadTarget, ThreadAction, String?) -> Unit = { _, _, _ -> },
+    selectedId: String? = null,
+    shell: ShellActions? = null,
+    banner: @Composable () -> Unit = {},
+    isRefreshing: Boolean = false,
+    onRefresh: () -> Unit = {},
+    composerDrafts: ComposerDraftUi = ComposerDraftUi(),
+    onOpenDraft: (String) -> Unit = {},
+    onDiscardDraft: (ComposerDraft) -> Unit = {},
+    chrome: ThreadListChrome = ThreadListChrome(),
+    onLoadOlder: (String?) -> Unit = {},
+) {
+    val envId = slice.environment?.id
+    var query by rememberSaveable(envId) { mutableStateOf("") }
+    var searching by rememberSaveable(envId) { mutableStateOf(false) }
     // Ctrl+K / Ctrl+F: the Search button's state change, then the query field takes focus (an open field is just focused, not closed).
     val searchFocus = remember { FocusRequester() }
     RegisterShortcut(ShortcutId.SearchThreads) {
         if (searching || query.isNotEmpty()) runCatching { searchFocus.requestFocus() } else searching = true
     }
-    var projectId by rememberSaveable(state.environment?.id) { mutableStateOf<String?>(null) }
-    var filter by rememberSaveable(state.environment?.id) { mutableStateOf(ThreadFilter.All) }
-    val projects = remember(state.projects) { state.projects.associateBy { it.id } }
+    var projectId by rememberSaveable(envId) { mutableStateOf<String?>(null) }
+    var filter by rememberSaveable(envId) { mutableStateOf(ThreadFilter.All) }
+    val projects = remember(slice.projects) { slice.projects.associateBy { it.id } }
     LaunchedEffect(projects, projectId) { if (projectId != null && projectId !in projects) projectId = null }
-    val listed = remember(state.threads, state.environment?.id) { threadListRows(state.threads, state.environment?.id) }
+    val listed = remember(slice.threads, envId) { threadListRows(slice.threads, envId) }
     val inProject = remember(listed, projectId) { listed.filter { projectId == null || it.projectId == projectId } }
     val trimmedQuery = query.trim()
     val filtered = remember(trimmedQuery, inProject, projects) {
@@ -585,7 +882,7 @@ internal fun ThreadList(
                 thread.branch?.contains(trimmedQuery, ignoreCase = true) == true
         }
     }
-    var expanded by rememberSaveable(state.environment?.id) { mutableStateOf(defaultExpanded) }
+    var expanded by rememberSaveable(envId) { mutableStateOf(defaultExpanded) }
     val fixedClock = LocalFixedClock.current
     val sharedMinuteClock = remember(fixedClock) { mutableLongStateOf(fixedClock ?: System.currentTimeMillis()) }
     PlatformForegroundEffect(fixedClock) {
@@ -626,19 +923,33 @@ internal fun ThreadList(
     val shelves = remember(filtered, fixedClock, snoozeTick) {
         threadShelves(filtered, fixedClock ?: System.currentTimeMillis())
     }
-    val older = state.olderSettled
+    val older = slice.olderSettled
     val rawSections = remember(shelves, filter) { threadSections(shelves, filter) }
-    val sections = remember(rawSections, older, projectId, state.threads, filter, trimmedQuery) {
-        olderSettledSections(rawSections, older, projectId, state.threads, filter, trimmedQuery)
+    val sections = remember(rawSections, older, projectId, slice.threads, filter, trimmedQuery) {
+        olderSettledSections(rawSections, older, projectId, slice.threads, filter, trimmedQuery)
     }
-    val olderUnloaded = remember(older, projectId, state.threads) { older?.unloaded(projectId, state.threads) ?: 0 }
+    val olderUnloaded = remember(older, projectId, slice.threads) { older?.unloaded(projectId, slice.threads) ?: 0 }
     // Held rows below the frontier are not listed yet but belong to the shelf's count (a search lists them).
-    val olderHidden = remember(older, projectId, state.threads, trimmedQuery) { if (trimmedQuery.isEmpty()) older?.hidden(projectId, state.threads) ?: 0 else 0 }
+    val olderHidden = remember(older, projectId, slice.threads, trimmedQuery) { if (trimmedQuery.isEmpty()) older?.hidden(projectId, slice.threads) ?: 0 else 0 }
     // Drafts belong to "All": the Needs you and Working chips are about threads.
     // Keyed on the new-thread drafts only (equal maps): typing a reply does not rebuild the shelf.
     val newThreadDrafts = remember(composerDrafts.drafts) { composerDrafts.drafts.filterKeys { it is ComposerDraftKey.NewThread } }
-    val draftRows = remember(newThreadDrafts, state.environment?.id, projects, projectId, trimmedQuery, filter) {
-        if (filter == ThreadFilter.All) threadDraftRows(newThreadDrafts, state.environment?.id, projects, projectId, trimmedQuery) else emptyList()
+    val draftRows = remember(newThreadDrafts, envId, projects, projectId, trimmedQuery, filter) {
+        if (filter == ThreadFilter.All) threadDraftRows(newThreadDrafts, envId, projects, projectId, trimmedQuery) else emptyList()
+    }
+    val replyDraftsByThreadId: Map<String, ComposerDraft> = remember(composerDrafts.drafts, envId) {
+        if (composerDrafts.drafts.isEmpty()) {
+            emptyMap()
+        } else {
+            val targetEnvId = envId.orEmpty()
+            buildMap {
+                for ((key, draft) in composerDrafts.drafts) {
+                    if (key is ComposerDraftKey.Reply && key.environmentId == targetEnvId && draft.hasContent()) {
+                        put(key.threadId, draft)
+                    }
+                }
+            }
+        }
     }
     // "All" also counts older settled threads still on the server (slim shells); the shelves hold only loaded rows.
     val counts = remember(shelves, olderUnloaded, trimmedQuery) {
@@ -646,18 +957,36 @@ internal fun ThreadList(
     }
     val forceExpanded = trimmedQuery.isNotEmpty() || filter != ThreadFilter.All
     val visibleThreads = remember(sections, expanded, forceExpanded) {
-        sections.flatMap { section ->
-            val open = forceExpanded || section.title in expanded
-            if (open) section.threads else emptyList()
+        var singleOpen: List<ThreadSummary>? = null
+        var totalSize = 0
+        var openSections = 0
+        for (i in sections.indices) {
+            val section = sections[i]
+            if ((forceExpanded || section.title in expanded) && section.threads.isNotEmpty()) {
+                openSections++
+                singleOpen = section.threads
+                totalSize += section.threads.size
+            }
+        }
+        when (openSections) {
+            0 -> emptyList()
+            1 -> singleOpen!!
+            else -> ArrayList<ThreadSummary>(totalSize).also { out ->
+                for (i in sections.indices) {
+                    val section = sections[i]
+                    if ((forceExpanded || section.title in expanded) && section.threads.isNotEmpty()) {
+                        out.addAll(section.threads)
+                    }
+                }
+            }
         }
     }
-    val visibleSelectableIds = remember(visibleThreads) { bulkSelectableThreadIds(visibleThreads) }
-    val selectableIdSet = remember(visibleSelectableIds) { visibleSelectableIds.toSet() }
-    val canBulkSelect = state.connection == ConnectionStatus.Connected &&
-        state.canWriteThreads &&
-        state.environment != null &&
-        visibleSelectableIds.isNotEmpty()
-    var bulkSelection by remember(state.environment?.id) { mutableStateOf(BulkSelectionState()) }
+    val selectableIdSet = remember(visibleThreads) { collectBulkSelectableThreadIdSet(visibleThreads) }
+    val canBulkSelect = slice.connection == ConnectionStatus.Connected &&
+        slice.canWriteThreads &&
+        slice.environment != null &&
+        selectableIdSet.isNotEmpty()
+    var bulkSelection by remember(envId) { mutableStateOf(BulkSelectionState()) }
     LaunchedEffect(selectableIdSet, canBulkSelect) {
         val reconciled = bulkSelection.reconcile(selectableIdSet, canBulkSelect)
         if (reconciled != bulkSelection) bulkSelection = reconciled
@@ -666,20 +995,19 @@ internal fun ThreadList(
         if (bulkSelection.selectedIds.isEmpty()) emptyList()
         else visibleThreads.filter { it.id in bulkSelection.selectedIds }
     }
-    val allSelected = visibleSelectableIds.isNotEmpty() && visibleSelectableIds.all { it in bulkSelection.selectedIds }
+    val allSelected = selectableIdSet.isNotEmpty() && selectableIdSet.all { it in bulkSelection.selectedIds }
     fun executeBulkAction(targets: List<ThreadSummary>, action: ThreadAction, value: String? = null) {
-        val envId = state.environment?.id ?: return
+        val currentEnvId = envId ?: return
         if (targets.isEmpty()) return
-        targets.forEach { thread -> onAction(ThreadTarget(envId, thread.id), action, value) }
+        targets.forEach { thread -> onAction(ThreadTarget(currentEnvId, thread.id), action, value) }
         bulkSelection = bulkSelection.exit()
     }
     // Creating a thread depends on the shell; users can choose any working directory even before any project exists.
-    val canCreate = state.canLaunchThreads && state.models.isNotEmpty()
+    val canCreate = slice.canLaunchThreads && slice.hasModels
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     val compactHeight = LocalCompactHeight.current
     val readUi = LocalThreadReadUi.current
-    val envId = state.environment?.id
     val recentSection = remember(sections) { sections.firstOrNull { it.title == "Recent" } }
     val recentUnreadIds = remember(recentSection, envId, readUi.readWatermarks, fixedClock) {
         val now = fixedClock ?: System.currentTimeMillis()
@@ -689,38 +1017,44 @@ internal fun ThreadList(
             ?: emptySet()
     }
     val recentUnreadCount = recentUnreadIds.size
-    val sectionOutlines = remember(sections, expanded, forceExpanded) {
+    val sectionOutlines = remember(sections) {
         buildMap(sections.size) {
             for (section in sections) {
-                if (forceExpanded || section.title in expanded) {
+                if (section.threads.isNotEmpty()) {
                     put(section.title, threadGroupRows(section.threads))
                 }
             }
         }
     }
-    var editingGroup by remember(state.environment?.id) { mutableStateOf<ThreadGroupRow?>(null) }
+    var editingGroup by remember(envId) { mutableStateOf<ThreadGroupRow?>(null) }
     val onUpdateGroup = shell?.onUpdateThreadGroup
-    val hasActiveSpinner = remember(visibleThreads, state.connection) {
+    val hasActiveSpinner = remember(visibleThreads, slice.connection) {
         visibleThreads.any { thread ->
-            val mark = threadRowMark(thread, state.connection)
+            val mark = threadRowMark(thread, slice.connection)
             mark == RowMark.Working || mark == RowMark.Waiting
         }
     }
     val sharedSpinnerAngle = rememberSharedWorkingSpinnerAngle(hasActiveSpinner)
     val rowEnv = remember(
-        state.environment?.id,
-        state.connection,
-        state.canWriteThreads,
-        state.busy,
-        state.threadActionsConfigured,
-        state.providers,
-        state.serverSettings.sidebarThreadGroupTint,
-        state.hostPressure,
+        envId,
+        slice.connection,
+        slice.canWriteThreads,
+        slice.busy,
+        slice.threadActionsConfigured,
+        slice.providers,
+        slice.sidebarThreadGroupTint,
+        slice.hostPressure,
     ) {
-        state.toThreadRowEnv()
+        slice.toThreadRowEnv()
     }
-    val latestState = rememberUpdatedState(state)
-    val readMenuState = remember { { latestState.value } }
+    val latestForceExpanded = rememberUpdatedState(forceExpanded)
+    val onToggleSection: (String) -> Unit = remember(envId) {
+        { title: String ->
+            if (!latestForceExpanded.value) {
+                expanded = if (title in expanded) expanded - title else expanded + title
+            }
+        }
+    }
     val latestBulkSelection = rememberUpdatedState(bulkSelection)
     val latestSelectableIdSet = rememberUpdatedState(selectableIdSet)
     val latestSelect = rememberUpdatedState(select)
@@ -806,12 +1140,12 @@ internal fun ThreadList(
                     selectedCount = selectedThreads.size,
                     allSelected = allSelected,
                     onClose = { bulkSelection = bulkSelection.exit() },
-                    onToggleSelectAll = { bulkSelection = bulkSelection.toggleSelectAll(visibleSelectableIds) },
+                    onToggleSelectAll = { bulkSelection = bulkSelection.toggleSelectAll(selectableIdSet) },
                     compactHeight = compactHeight,
                 )
             } else {
                 ThreadListHeader(
-                    state,
+                    slice,
                     shell,
                     onSearch = { if (searching || query.isNotEmpty()) { searching = false; query = "" } else searching = true },
                     chrome = chrome,
@@ -838,11 +1172,11 @@ internal fun ThreadList(
                 ThreadSearchField(query, { query = it }) { query = ""; searching = false }
             }
         }
-        ThreadFilterChips(filter, counts, state.projects, projects[projectId], { filter = it }, { projectId = it },
+        ThreadFilterChips(filter, counts, slice.projects, projects[projectId], { filter = it }, { projectId = it },
             tabletChrome = isTabletChrome)
-        val loading = threadListLoading(state)
-        val syncing = threadListSyncing(state, isRefreshing)
-        val syncLabel = threadListSyncLabel(state, isRefreshing)
+        val loading = threadListLoading(slice)
+        val syncing = threadListSyncing(slice, isRefreshing)
+        val syncLabel = threadListSyncLabel(slice, isRefreshing)
         ThreadListSyncBanner(visible = syncing, label = syncLabel)
         PullToRefreshBox(isRefreshing, onRefresh, Modifier.weight(1f).fillMaxWidth()) {
             val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -864,9 +1198,9 @@ internal fun ThreadList(
             val canEditGroups = onUpdateGroup != null
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = listBottomPadding)) {
                 if (sections.isEmpty() && draftRows.isEmpty()) {
-                    if (loading || (syncing && state.threads.isEmpty())) {
+                    if (loading || (syncing && slice.threads.isEmpty())) {
                         item(key = "loading", contentType = "loading") { ThreadListLoading() }
-                    } else if (state.environment != null && state.connection != ConnectionStatus.Connected && state.threads.isEmpty()) {
+                    } else if (slice.environment != null && slice.connection != ConnectionStatus.Connected && slice.threads.isEmpty()) {
                         item(key = "offline-empty", contentType = "offline-empty") {
                             Column(
                                 Modifier.fillMaxWidth().padding(horizontal = 40.dp, vertical = 56.dp).testTag("thread-list-offline-empty"),
@@ -878,7 +1212,7 @@ internal fun ThreadList(
                                 Text(tr("Reconnect to sync your threads.", "重新连接后将自动同步会话列表。"), style = TrefoilType.preview, color = c.muted)
                             }
                         }
-                    } else if (threadListShowsEmpty(state)) {
+                    } else if (threadListShowsEmpty(slice)) {
                         item(key = "empty", contentType = "empty") {
                             ThreadListEmpty(searching = trimmedQuery.isNotEmpty() || filter != ThreadFilter.All || projectId != null)
                         }
@@ -899,7 +1233,7 @@ internal fun ThreadList(
                                 fadeOutSpec = itemFadeOutSpec,
                             ),
                         ) {
-                            if (!forceExpanded) expanded = if ("Drafts" in expanded) expanded - "Drafts" else expanded + "Drafts"
+                            onToggleSection("Drafts")
                         }
                     }
                     if (draftsOpen) items(draftRows, key = { (draft, _) -> "draft:${(draft.key as ComposerDraftKey.NewThread).projectId}" }, contentType = { "draft" }) { (draft, project) ->
@@ -919,11 +1253,7 @@ internal fun ThreadList(
                 }
                 sections.forEach { section ->
                     val open = forceExpanded || section.title in expanded
-                    val toggle = {
-                        if (!forceExpanded) {
-                            expanded = if (section.title in expanded) expanded - section.title else expanded + section.title
-                        }
-                    }
+                    val toggle = { onToggleSection(section.title) }
                     val isRecentSection = section.title == "Recent"
                     val sectionUnreadCount = if (isRecentSection) recentUnreadCount else 0
                     item(key = "shelf:${section.title}", contentType = "shelf") {
@@ -967,7 +1297,7 @@ internal fun ThreadList(
                                 selected = thread.id == selectedId,
                                 onAction = onRowAction,
                                 readMenuState = readMenuState,
-                                replyDraft = composerDrafts.drafts[ComposerDraftKey.Reply(envId.orEmpty(), thread.id)]?.takeIf { it.hasContent() },
+                                replyDraft = replyDraftsByThreadId[thread.id],
                                 tabletChrome = isTabletChrome,
                                 outline = outlines[thread],
                                 selectionMode = bulkSelection.active,
@@ -987,12 +1317,12 @@ internal fun ThreadList(
                                 onSelect = onRowClick,
                             )
                         }
-                        if (section.title == "Settled" && older != null && older.canLoadMore(projectId, state.threads)) {
+                        if (section.title == "Settled" && older != null && older.canLoadMore(projectId, slice.threads)) {
                             item(key = "older:${projectId.orEmpty()}", contentType = "older") {
                                 LoadOlderThreadsRow(
                                     unloaded = olderUnloaded,
                                     status = older.pages[projectId]?.status ?: OlderSettledStatus.Ready,
-                                    enabled = state.connection == ConnectionStatus.Connected,
+                                    enabled = slice.connection == ConnectionStatus.Connected,
                                     modifier = Modifier.animateItem(
                                         fadeInSpec = itemFadeInSpec,
                                         placementSpec = itemPlacementSpec,
@@ -1006,7 +1336,7 @@ internal fun ThreadList(
             }
             // The FAB sits at the end; the pill leaves room for it and for the system bars.
             androidx.compose.animation.AnimatedVisibility(
-                visible = !bulkSelection.active && state.hostPressure != null && state.connection == ConnectionStatus.Connected,
+                visible = !bulkSelection.active && slice.hostPressure != null && slice.connection == ConnectionStatus.Connected,
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .navigationBarsPadding()
@@ -1017,7 +1347,7 @@ internal fun ThreadList(
                 exit = if (animationsOff) ExitTransition.None
                 else slideOutVertically(tween(150, easing = FastOutSlowInEasing)) { it / 2 } + fadeOut(tween(130)),
             ) {
-                HostPressureHostItem(state, sharedMinuteClock, select)
+                HostPressureHostItem(slice, readMenuState, sharedMinuteClock, select)
             }
             if (!railBeside) {
                 androidx.compose.animation.AnimatedVisibility(
@@ -1045,9 +1375,9 @@ internal fun ThreadList(
             ) {
                 ThreadBulkActionBar(
                     pinAction = if (selectedThreads.isNotEmpty()) currentPinAction else lastBulkPinAction,
-                    actionsConfigured = state.threadActionsConfigured,
+                    actionsConfigured = slice.threadActionsConfigured,
                     canSnooze = if (selectedThreads.isNotEmpty()) snoozeableThreads.isNotEmpty() else lastBulkCanSnooze,
-                    busy = state.busy,
+                    busy = slice.busy,
                     onPinToggle = { executeBulkAction(selectedThreads, currentPinAction) },
                     onSnooze = { preset -> executeBulkAction(snoozeableThreads, ThreadAction.Snooze, snoozePresetUntil(preset)) },
                     onSettle = { executeBulkAction(selectedThreads, ThreadAction.Settle) },
@@ -1063,7 +1393,7 @@ internal fun ThreadList(
             initialName = groupToEdit.groupName,
             memberCount = groupToEdit.memberCount,
             initialIcon = groupToEdit.icon,
-            tintEnabled = state.serverSettings.sidebarThreadGroupTint,
+            tintEnabled = slice.sidebarThreadGroupTint,
             onDismiss = { editingGroup = null },
             onSave = { groupId, name, icon -> onUpdateGroup(groupId, name, icon) },
         )
@@ -1201,13 +1531,15 @@ private fun ThreadListSyncBanner(visible: Boolean, label: String) {
 
 @Composable
 private fun HostPressureHostItem(
-    state: ClientState,
+    slice: ThreadListStateSlice,
+    readState: () -> ClientState,
     minuteClock: State<Long>,
     onOpenThread: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    if (state.hostPressure == null || state.connection != ConnectionStatus.Connected) return
+    if (slice.hostPressure == null || slice.connection != ConnectionStatus.Connected) return
     val fixedClock = LocalFixedClock.current
     val now = fixedClock ?: minuteClock.value
-    HostPressureHost(state, now, onOpenThread, modifier)
+    val hostState = remember(slice) { Snapshot.withoutReadObservation(readState) }
+    HostPressureHost(hostState, now, onOpenThread, modifier)
 }

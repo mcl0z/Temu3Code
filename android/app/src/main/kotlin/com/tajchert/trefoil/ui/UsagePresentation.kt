@@ -5,6 +5,7 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 internal fun formatUsageUsd(value: Double): String = when {
     value == 0.0 -> "$0"
@@ -182,8 +183,18 @@ internal fun usageProviderDriver(provider: String): String = if (provider == "cl
 /** Date patterns for the daily chart; the screen swaps in the device's best-fit patterns, tests use the English defaults. */
 internal data class UsageDatePatterns(val monthDay: String = "MMM d", val weekday: String = "EEE", val weekdayMonthDay: String = "EEE, MMM d")
 
+private val usageDateFormatters = ConcurrentHashMap<Pair<String, Locale>, DateTimeFormatter>()
+
+private fun cachedUsageDateFormatter(pattern: String, locale: Locale): DateTimeFormatter {
+    val key = pattern to locale
+    usageDateFormatters[key]?.let { return it }
+    val created = DateTimeFormatter.ofPattern(pattern, locale)
+    if (usageDateFormatters.size >= 64) usageDateFormatters.clear()
+    return usageDateFormatters.putIfAbsent(key, created) ?: created
+}
+
 private fun usageDayFormat(day: String, pattern: String, locale: Locale): String = try {
-    LocalDate.parse(day).format(DateTimeFormatter.ofPattern(pattern, locale))
+    LocalDate.parse(day).format(cachedUsageDateFormatter(pattern, locale))
 } catch (_: Exception) { day }
 
 /** Axis label for a day: weekday for the 7-day range, short date otherwise. */

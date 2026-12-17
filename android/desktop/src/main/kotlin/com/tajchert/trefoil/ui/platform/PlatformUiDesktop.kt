@@ -11,6 +11,7 @@ import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.loadXmlImageVector
 import androidx.compose.ui.text.font.FontFamily
@@ -141,6 +142,8 @@ internal fun platformHasHardwareKeyboard(): Boolean = true
 
 @Composable
 internal fun platformReducedMotion(): Boolean = false
+
+internal fun CompositionLocalConsumerModifierNode.platformIsReducedMotion(): Boolean = false
 
 @Composable
 internal fun platformIs24HourFormat(): Boolean = true

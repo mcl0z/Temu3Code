@@ -66,4 +66,26 @@ class ThreadProjectionCacheTest {
         val unrelated = listOf(ConversationMessage("x", "user", "other thread"))
         assertSame(unrelated, stableRows(old, unrelated) { it.id })
     }
+
+    @Test fun stableRowsHandlesShiftedInsertionAndStreamingTailWithReferenceStability() {
+        val m1 = ConversationMessage("1", "user", "prompt")
+        val m2 = ConversationMessage("2", "assistant", "first answer")
+        val m3 = ConversationMessage("3", "assistant", "stream", streaming = true)
+        val base = listOf(m1, m2, m3)
+
+        // Streaming tail fast path: index-aligned prefix reuses exact instances without HashMap fallback.
+        val m3Next = m3.copy(text = "streaming more")
+        val streamed = stableRows(base, listOf(m1.copy(), m2.copy(), m3Next)) { it.id }
+        assertSame(m1, streamed[0])
+        assertSame(m2, streamed[1])
+        assertSame(m3Next, streamed[2])
+
+        // Shifted insertion fallback path: prepended history row still reuses shifted m1/m2/m3 instances.
+        val prepended = ConversationMessage("0", "user", "older history")
+        val shifted = stableRows(base, listOf(prepended, m1.copy(), m2.copy(), m3.copy())) { it.id }
+        assertSame(prepended, shifted[0])
+        assertSame(m1, shifted[1])
+        assertSame(m2, shifted[2])
+        assertSame(m3, shifted[3])
+    }
 }

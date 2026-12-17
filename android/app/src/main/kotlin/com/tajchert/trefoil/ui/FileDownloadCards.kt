@@ -231,16 +231,8 @@ internal fun resolveAssistantTurnArtifacts(
 
         val aggregated = LinkedHashMap<String, RemoteFileReference>()
         for (msg in group) {
-            val rawFiles = msg.remoteFiles()
-            if (rawFiles.isEmpty()) continue
-            val excluded = if (drawsInline && msg.text.contains("![")) {
-                inlineMarkdownImagePaths(msg.text)
-            } else emptySet()
-            for (ref in rawFiles) {
-                if (excluded.isNotEmpty() && ref.isInlineImage()) {
-                    val normalizedPath = ref.path?.let { markdownImageHostPath(it) ?: it }
-                    if (normalizedPath != null && normalizedPath in excluded) continue
-                }
+            val filtered = extractAssistantMessageArtifacts(msg, drawsInline)
+            for (ref in filtered) {
                 aggregated.putIfAbsent(ref.identity, ref)
             }
         }
@@ -250,6 +242,175 @@ internal fun resolveAssistantTurnArtifacts(
         }
     }
     return result
+}
+
+private fun extractAssistantMessageArtifacts(
+    msg: ConversationMessage,
+    drawsInline: Boolean,
+): List<RemoteFileReference> {
+    val rawFiles = msg.remoteFiles()
+    if (rawFiles.isEmpty()) return emptyList()
+    val excluded = if (drawsInline && msg.text.contains("![")) {
+        inlineMarkdownImagePaths(msg.text)
+    } else emptySet()
+    if (excluded.isEmpty()) return rawFiles
+    return rawFiles.filterNot { ref ->
+        if (!ref.isInlineImage()) return@filterNot false
+        val normalizedPath = ref.path?.let { markdownImageHostPath(it) ?: it }
+        normalizedPath != null && normalizedPath in excluded
+    }
+}
+
+/**
+ * Session-scoped incremental memo for [resolveAssistantTurnArtifacts]:
+ * - Caches per-settled-message file extraction + `inlineMarkdownImagePaths` keyed by `(text, attachments, drawsInline)`
+ *   so streaming deltas never re-run full-text regexes or `parseMarkdown` over settled history messages.
+ * - Reuses the exact `List<RemoteFileReference>` instance (`===`) for unchanged completed turns.
+ * - Reuses the exact `Map<String, List<RemoteFileReference>>` instance (`===`) when all entries and value references
+ *   match the previous pass (e.g. while only the active trailing turn is streaming).
+ */
+internal class AssistantTurnArtifactMemo {
+    private class CachedMessageEntry(
+        val id: String,
+        val text: String,
+        val attachments: List<*>,
+        val drawsInline: Boolean,
+        val nonBlankOrHasAttachments: Boolean,
+        val files: List<RemoteFileReference>,
+    )
+
+    private class CachedTurnEntry(
+        val members: Array<CachedMessageEntry>,
+        val anchorId: String,
+        val files: List<RemoteFileReference>,
+    )
+
+    private val messageCache = HashMap<String, CachedMessageEntry>()
+    private val turnCache = HashMap<String, CachedTurnEntry>()
+    private var lastResult: Map<String, List<RemoteFileReference>> = emptyMap()
+
+    fun resolve(
+        messages: List<ConversationMessage>,
+        trailingTurnWorking: Boolean,
+        activeRunId: String?,
+        runs: List<com.tajchert.trefoil.core.model.ConversationRun>,
+        drawsInline: Boolean,
+    ): Map<String, List<RemoteFileReference>> {
+        if (messages.isEmpty()) {
+            if (lastResult.isNotEmpty()) lastResult = emptyMap()
+            return lastResult
+        }
+        val runsById = if (runs.isEmpty()) emptyMap() else runs.associateBy { it.id }
+        val groups = ArrayList<ArrayList<ConversationMessage>>()
+        var current = ArrayList<ConversationMessage>()
+        for (msg in messages) {
+            if (msg.role == "user") {
+                if (current.isNotEmpty()) {
+                    groups += current
+                    current = ArrayList()
+                }
+            } else if (msg.role == "assistant") {
+                current += msg
+            }
+        }
+        if (current.isNotEmpty()) groups += current
+        if (groups.isEmpty()) {
+            if (lastResult.isNotEmpty()) lastResult = emptyMap()
+            return lastResult
+        }
+
+        val hasTrailingUserMessage = messages.lastOrNull()?.role == "user"
+        val result = HashMap<String, List<RemoteFileReference>>(groups.size)
+        for (index in groups.indices) {
+            val group = groups[index]
+            val isTrailingAssistantGroup = index == groups.lastIndex && !hasTrailingUserMessage
+            val groupActive = (isTrailingAssistantGroup && (trailingTurnWorking || activeRunId != null)) ||
+                group.any { msg ->
+                    if (msg.streaming) return@any true
+                    val run = msg.runId?.let(runsById::get)
+                    run != null && !run.turnEnded && run.status in ACTIVE_ARTIFACT_RUN_STATUSES
+                }
+            if (groupActive) continue
+
+            val memberEntries = Array(group.size) { memberIndex ->
+                settledEntryFor(group[memberIndex], drawsInline)
+            }
+            val turnKey = memberEntries.last().id
+            val cachedTurn = turnCache[turnKey]
+            if (cachedTurn != null && sameMembers(cachedTurn.members, memberEntries)) {
+                if (cachedTurn.files.isNotEmpty()) {
+                    result[cachedTurn.anchorId] = cachedTurn.files
+                }
+                continue
+            }
+
+            val aggregated = LinkedHashMap<String, RemoteFileReference>()
+            for (entry in memberEntries) {
+                for (ref in entry.files) {
+                    aggregated.putIfAbsent(ref.identity, ref)
+                }
+            }
+            val anchorId = (memberEntries.lastOrNull { it.nonBlankOrHasAttachments } ?: memberEntries.last()).id
+            val nextFiles = if (aggregated.isEmpty()) {
+                emptyList()
+            } else {
+                val candidate = aggregated.values.toList()
+                val prevFiles = lastResult[anchorId] ?: cachedTurn?.takeIf { it.anchorId == anchorId }?.files
+                if (prevFiles != null && prevFiles.isNotEmpty() && prevFiles == candidate) prevFiles else candidate
+            }
+            turnCache[turnKey] = CachedTurnEntry(memberEntries, anchorId, nextFiles)
+            if (nextFiles.isNotEmpty()) {
+                result[anchorId] = nextFiles
+            }
+        }
+
+        if (sameArtifactMapReferences(lastResult, result)) {
+            return lastResult
+        }
+        val settledMap: Map<String, List<RemoteFileReference>> = if (result.isEmpty()) emptyMap() else result
+        lastResult = settledMap
+        return settledMap
+    }
+
+    private fun settledEntryFor(msg: ConversationMessage, drawsInline: Boolean): CachedMessageEntry {
+        val cached = messageCache[msg.id]
+        if (cached != null &&
+            cached.drawsInline == drawsInline &&
+            cached.text == msg.text &&
+            cached.attachments == msg.attachments
+        ) {
+            return cached
+        }
+        val extracted = extractAssistantMessageArtifacts(msg, drawsInline)
+        return CachedMessageEntry(
+            id = msg.id,
+            text = msg.text,
+            attachments = msg.attachments,
+            drawsInline = drawsInline,
+            nonBlankOrHasAttachments = msg.text.isNotBlank() || msg.attachments.isNotEmpty(),
+            files = extracted,
+        ).also { messageCache[msg.id] = it }
+    }
+
+    private fun sameMembers(a: Array<CachedMessageEntry>, b: Array<CachedMessageEntry>): Boolean {
+        if (a.size != b.size) return false
+        for (i in a.indices) {
+            if (a[i] !== b[i]) return false
+        }
+        return true
+    }
+
+    private fun sameArtifactMapReferences(
+        prev: Map<String, List<RemoteFileReference>>,
+        next: Map<String, List<RemoteFileReference>>,
+    ): Boolean {
+        if (prev.size != next.size) return false
+        if (prev.isEmpty()) return true
+        for ((key, value) in next) {
+            if (prev[key] !== value) return false
+        }
+        return true
+    }
 }
 
 @Composable

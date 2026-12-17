@@ -23,6 +23,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -253,8 +254,8 @@ private fun UsageLimits(
     var pendingOrder by remember { mutableStateOf<List<String>?>(null) }
     SideEffect { if (pendingOrder == order) pendingOrder = null }
     val currentOrder = pendingOrder ?: order
-    val visible = orderLimitProviders(providers, currentOrder)
-    val visibleIds = visible.map { it.instanceId }
+    val visible = remember(providers, currentOrder) { orderLimitProviders(providers, currentOrder) }
+    val visibleIds = remember(visible) { visible.map { it.instanceId } }
     val reorderable = onOrderChange != null && visible.size >= 2
     val reorder = remember { LimitReorderState() }
     val gapPx = with(LocalDensity.current) { 12.dp.toPx() }
@@ -287,24 +288,35 @@ private fun UsageLimits(
             kotlinx.coroutines.delay(60_000)
         }
     }
-    val freshness = usageFreshness(visible.mapNotNull { it.usageLimits }, now)
+    val freshness = remember(visible, now) { usageFreshness(visible.mapNotNull { it.usageLimits }, now) }
     val ringArcs = remember(providers, currentOrder, now) { limitArcs(providers, currentOrder, now) }
     val customRings = remember(currentOrder) { hasCustomLimitRings(currentOrder) }
     val showRingsOverviewTop = onConfigureRings != null && visible.isNotEmpty() && title == null
     val showRingsOverviewBottom = onConfigureRings != null && visible.isNotEmpty() && title != null
     val emptyNotice = if (offline) tr("No limits cached yet.", "暂无缓存的额度数据。") else tr("No provider limits reported.", "暂无服务商上报的额度数据。")
-    val leading = listOfNotNull(error, emptyNotice.takeIf { visible.isEmpty() }).map { LimitEntry.Note(it) }
-    val hint = listOfNotNull(
-        LimitEntry.Note(
-            if (customRings) tr("Drag cards to reorder. Header rings use your custom per-ring selection.", "拖动可调整卡片顺序，顶部同心圆环当前按自定义各圈显示。")
-            else tr("Drag to reorder. The top agent is the outer ring.", "拖动可调整顺序，排在最前的服务商对应最外圈圆环。"),
-        ).takeIf { reorderable },
-    )
+    val hintText = if (!reorderable) null else if (customRings) {
+        tr("Drag cards to reorder. Header rings use your custom per-ring selection.", "拖动可调整卡片顺序，顶部同心圆环当前按自定义各圈显示。")
+    } else {
+        tr("Drag to reorder. The top agent is the outer ring.", "拖动可调整顺序，排在最前的服务商对应最外圈圆环。")
+    }
     // Cards fill rows left to right, so the reading order of the grid is the order of the rings.
-    val rows = visible.chunked(columns.coerceAtLeast(1)).mapIndexed { index, cards -> LimitEntry.Cards(index, cards) }
-    val entries = leading + hint + rows + listOfNotNull((freshness as? UsageFreshness.Shared)?.let { LimitEntry.Note(it.text) })
+    val rows = remember(visible, columns) {
+        visible.chunked(columns.coerceAtLeast(1)).mapIndexed { index, cards -> LimitEntry.Cards(index, cards) }
+    }
+    val isEmptyVisible = visible.isEmpty()
+    val entries = remember(error, isEmptyVisible, emptyNotice, hintText, rows, freshness) {
+        buildList {
+            if (error != null) add(LimitEntry.Note(error))
+            if (isEmptyVisible) add(LimitEntry.Note(emptyNotice))
+            if (hintText != null) add(LimitEntry.Note(hintText))
+            addAll(rows)
+            if (freshness is UsageFreshness.Shared) add(LimitEntry.Note(freshness.text))
+        }
+    }
     // Rows are keyed by position: a reorder changes what a row holds, not which rows exist, so the list does not jump.
-    val entryKey: (LimitEntry) -> Any = { when (it) { is LimitEntry.Note -> "note:${it.text}"; is LimitEntry.Cards -> "cards:${it.row}" } }
+    val entryKey: (LimitEntry) -> Any = remember {
+        { when (it) { is LimitEntry.Note -> "note:${it.text}"; is LimitEntry.Cards -> "cards:${it.row}" } }
+    }
     LazyColumn(container, listState, contentPadding = contentPadding, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         title?.let { item { SectionLabel(it, titleModifier) } }
         header?.let { item(key = "usage-access") { it() } }
@@ -453,18 +465,30 @@ internal class LimitReorderState {
 
     /** Where card [id] slides to while another card is dragged. */
     fun shift(id: String): Offset {
-        val from = ids.indexOf(dragging ?: return Offset.Zero)
+        val draggedId = dragging ?: return Offset.Zero
+        if (id == draggedId) return Offset.Zero
         val to = target
-        if (from < 0 || to !in ids.indices || from == to || id == dragging) return Offset.Zero
-        val moved = ids.toMutableList().apply { add(to, removeAt(from)) }
-        val index = moved.indexOf(id)
-        if (index < 0 || index == ids.indexOf(id)) return Offset.Zero
+        val from = ids.indexOf(draggedId)
+        if (from < 0 || to !in ids.indices || from == to) return Offset.Zero
+        val origIndex = ids.indexOf(id)
+        if (origIndex < 0) return Offset.Zero
+        val index = when {
+            from < to && origIndex in (from + 1)..to -> origIndex - 1
+            from > to && origIndex in to until from -> origIndex + 1
+            else -> return Offset.Zero
+        }
         val own = slots[id] ?: return Offset.Zero
         // A grid card takes the slot of the card that was at its new index; list cards restack, since heights differ.
         if (!singleColumn) return (slots[ids[index]] ?: return Offset.Zero).topLeft - own.topLeft
         val first = minOf(from, to)
         var top = slots[ids[first]]?.top ?: return Offset.Zero
-        for (k in first until index) top += (slots[moved[k]]?.height ?: return Offset.Zero) + gapPx
+        for (k in first until index) {
+            val movedId = when {
+                from < to -> if (k < to) ids[k + 1] else ids[from]
+                else -> if (k == to) ids[from] else ids[k - 1]
+            }
+            top += (slots[movedId]?.height ?: return Offset.Zero) + gapPx
+        }
         return Offset(0f, top - own.top)
     }
 }
@@ -474,13 +498,17 @@ private val LimitCardShape = RoundedCornerShape(16.dp)
 /** A limit card that can be picked up with a long press (or at once by its handle) and dropped on another card's place. */
 @Composable
 private fun ReorderableLimitCard(id: String, reorder: LimitReorderState, modifier: Modifier = Modifier, content: @Composable (lifted: Boolean) -> Unit) {
-    val dragged = reorder.dragging == id
+    val dragged by remember(id, reorder) { derivedStateOf { reorder.dragging == id } }
+    val anyDragging by remember(reorder) { derivedStateOf { reorder.dragging != null } }
+    val targetShift by remember(id, reorder) {
+        derivedStateOf { if (reorder.dragging == id) Offset.Zero else reorder.shift(id) }
+    }
     // Sliding is animated only during a drag; on release the list itself has the new order.
-    val shift by animateOffsetAsState(
-        if (dragged) Offset.Zero else reorder.shift(id),
-        if (reorder.dragging != null) spring(stiffness = Spring.StiffnessMediumLow) else snap(), label = "limit-card-shift",
+    val shiftState = animateOffsetAsState(
+        targetShift,
+        if (anyDragging) spring(stiffness = Spring.StiffnessMediumLow) else snap(), label = "limit-card-shift",
     )
-    val lift by animateDpAsState(if (dragged) 10.dp else 0.dp, label = "limit-card-lift")
+    val liftState = animateDpAsState(if (dragged) 10.dp else 0.dp, label = "limit-card-lift")
     val haptics = LocalHapticFeedback.current
     DisposableEffect(id) { onDispose { reorder.dispose(id) } }
     Box(
@@ -488,10 +516,10 @@ private fun ReorderableLimitCard(id: String, reorder: LimitReorderState, modifie
             .onGloballyPositioned { reorder.slots[id] = Rect(it.positionInRoot(), it.size.toSize()) }
             .graphicsLayer {
                 // Nothing is translated outside a drag: the frame that lays out the new order must not also slide.
-                val by = when (reorder.dragging) { null -> Offset.Zero; id -> reorder.offset; else -> shift }
+                val by = when (reorder.dragging) { null -> Offset.Zero; id -> reorder.offset; else -> shiftState.value }
                 translationX = by.x
                 translationY = by.y
-                shadowElevation = lift.toPx()
+                shadowElevation = liftState.value.toPx()
                 shape = LimitCardShape
             }
             .pointerInput(id) {
@@ -818,6 +846,26 @@ private fun UsageBreakdownRow(row: UsageBreakdown, report: UsageReport, cost: Bo
     }
 }
 
+@Immutable
+private class UsageChartBarSpec(
+    val dayKey: String,
+    val title: String,
+    val amount: String,
+    val readout: String,
+    val empty: Boolean,
+    val share: Float,
+    val axisLabel: String,
+)
+
+@Immutable
+private class UsageChartPrepared(
+    val bars: List<UsageChartBarSpec>,
+    val barsByDay: Map<String, UsageChartBarSpec>,
+    val peak: UsageChartBarSpec?,
+    val firstAxisLabel: String,
+    val lastAxisLabel: String,
+)
+
 @Composable
 private fun UsageDailyChart(
     days: List<UsageDayTotal>, cost: Boolean, range: UsageRange, height: Dp = 112.dp,
@@ -829,63 +877,153 @@ private fun UsageDailyChart(
     val format = rememberUsageDayFormat()
     val locale = format.locale
     val patterns = format.patterns
-    fun value(day: UsageDayTotal) = if (cost) day.costUsd else day.tokens.toDouble()
-    fun amount(day: UsageDayTotal) = usageDayAmount(day, cost)
+    val prepared = remember(days, cost, range, locale, patterns) {
+        var max = 0.0
+        var peakIndex = -1
+        for (i in days.indices) {
+            val v = if (cost) days[i].costUsd else days[i].tokens.toDouble()
+            if (v > max) {
+                max = v
+                peakIndex = i
+            }
+        }
+        val bars = ArrayList<UsageChartBarSpec>(days.size)
+        val byDay = HashMap<String, UsageChartBarSpec>(days.size * 2)
+        for (i in days.indices) {
+            val day = days[i]
+            val v = if (cost) day.costUsd else day.tokens.toDouble()
+            val title = usageDayTitle(day.day, locale, patterns)
+            val amount = usageDayAmount(day, cost)
+            val empty = v <= 0
+            val spec = UsageChartBarSpec(
+                dayKey = day.day,
+                title = title,
+                amount = amount,
+                readout = "$title · $amount",
+                empty = empty,
+                share = if (empty) 0f else usageShare(v, max),
+                axisLabel = if (range == UsageRange.Week) usageDayLabel(day.day, range, locale, patterns) else "",
+            )
+            bars.add(spec)
+            byDay[day.day] = spec
+        }
+        val firstAxis = if (range == UsageRange.Week) "" else days.firstOrNull()?.let { usageDayLabel(it.day, range, locale, patterns) }.orEmpty()
+        val lastAxis = if (range == UsageRange.Week) "" else days.lastOrNull()?.let { usageDayLabel(it.day, range, locale, patterns) }.orEmpty()
+        UsageChartPrepared(
+            bars = bars,
+            barsByDay = byDay,
+            peak = if (peakIndex >= 0) bars[peakIndex] else null,
+            firstAxisLabel = firstAxis,
+            lastAxisLabel = lastAxis,
+        )
+    }
     val ownSelection = rememberSaveable(range) { mutableStateOf<String?>(null) }
-    var selectedDay by (selection ?: ownSelection)
-    val selected = days.firstOrNull { it.day == selectedDay }
-    val max = days.maxOfOrNull { value(it) } ?: 0.0
-    val peak = days.maxByOrNull { value(it) }?.takeIf { value(it) > 0 }
+    val activeSelection = selection ?: ownSelection
+    val selectedDay = activeSelection.value
+    val latestSelection = rememberUpdatedState(activeSelection)
+    val onToggleDay: (String) -> Unit = remember {
+        { dayKey ->
+            val target = latestSelection.value
+            target.value = if (target.value == dayKey) null else dayKey
+        }
+    }
+    val selected = selectedDay?.let { prepared.barsByDay[it] }
     val what = if (cost) tr("cost", "费用") else tr("tokens", "Token")
     val rangeText = usageRangeTr(range)
-    val description = peak?.let {
-        tr("Daily $what, $rangeText. Peak ${usageDayTitle(it.day, locale, patterns)}: ${amount(it)}",
-            "每日$what（$rangeText）。峰值 ${usageDayTitle(it.day, locale, patterns)}：${amount(it)}")
+    val description = prepared.peak?.let {
+        tr("Daily $what, $rangeText. Peak ${it.title}: ${it.amount}",
+            "每日$what（$rangeText）。峰值 ${it.title}：${it.amount}")
     } ?: tr("No daily usage", "暂无每日用量")
     val tapHint = if (cost) tr("Tap a bar to see a day's cost", "点击柱条查看当日费用") else tr("Tap a bar to see a day's tokens", "点击柱条查看当日 Token")
     val showValueLabel = tr("Show value", "查看数值")
     val color = Tf.colors.green
     val baseline = Tf.colors.line
+    val hasSelection = selectedDay != null
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (readout) RollingNumericText(
-            text = selected?.let { "${usageDayTitle(it.day, locale, patterns)} · ${amount(it)}" } ?: tapHint,
+            text = selected?.readout ?: tapHint,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             style = TrefoilType.meta,
             color = if (selected != null) Tf.colors.text else Tf.colors.muted,
         )
         Row(Modifier.fillMaxWidth().height(height).semantics { contentDescription = description }) {
-            days.forEach { day ->
-                val isSelected = day.day == selectedDay
-                val dayDesc = tr("${usageDayTitle(day.day, locale, patterns)}: ${amount(day)}", "${usageDayTitle(day.day, locale, patterns)}：${amount(day)}")
-                Box(
-                    Modifier.weight(1f).fillMaxHeight()
-                        .semantics { contentDescription = dayDesc; this.selected = isSelected }
-                        .focusRing().handPointer().clickable(onClickLabel = showValueLabel, role = Role.Button) { selectedDay = if (isSelected) null else day.day },
-                ) {
-                    Canvas(Modifier.fillMaxSize()) {
-                        drawLine(baseline, Offset(0f, size.height), Offset(size.width, size.height))
-                        val capped = maxBarWidth.isSpecified && maxBarWidth.toPx() < size.width * .7f
-                        val barWidth = if (capped) maxBarWidth.toPx() else size.width * .7f
-                        val left = if (capped) (size.width - barWidth) / 2f else size.width * .15f
-                        val empty = value(day) <= 0
-                        val height = if (empty) 3.dp.toPx() else (size.height * usageShare(value(day), max)).coerceAtLeast(3.dp.toPx())
-                        val radius = CornerRadius(minOf(4.dp.toPx(), barWidth / 2, height))
-                        val bar = Path().apply { addRoundRect(RoundRect(Rect(left, size.height - height, left + barWidth, size.height), radius, radius, CornerRadius.Zero, CornerRadius.Zero)) }
-                        // Empty days keep a faint stub so the axis stays readable; with a selection the others step back.
-                        drawPath(bar, color.copy(alpha = if (empty) .25f else if (selectedDay != null && !isSelected) .45f else 1f))
-                    }
-                }
+            prepared.bars.forEach { bar ->
+                val isSelected = bar.dayKey == selectedDay
+                val dayDesc = tr("${bar.title}: ${bar.amount}", "${bar.title}：${bar.amount}")
+                UsageDailyBar(
+                    bar = bar,
+                    isSelected = isSelected,
+                    hasSelection = hasSelection,
+                    maxBarWidth = maxBarWidth,
+                    color = color,
+                    baseline = baseline,
+                    dayDesc = dayDesc,
+                    showValueLabel = showValueLabel,
+                    onToggleSelect = onToggleDay,
+                )
             }
         }
         // The labels repeat what each bar already announces, so TalkBack skips them.
         Row(Modifier.fillMaxWidth().clearAndSetSemantics {}, horizontalArrangement = Arrangement.SpaceBetween) {
-            if (range == UsageRange.Week) days.forEach {
-                Text(usageDayLabel(it.day, range, locale, patterns), Modifier.weight(1f), style = TrefoilType.meta, color = Tf.colors.muted, textAlign = TextAlign.Center, maxLines = 1)
+            if (range == UsageRange.Week) prepared.bars.forEach {
+                Text(it.axisLabel, Modifier.weight(1f), style = TrefoilType.meta, color = Tf.colors.muted, textAlign = TextAlign.Center, maxLines = 1)
             } else {
-                Text(days.firstOrNull()?.let { usageDayLabel(it.day, range, locale, patterns) }.orEmpty(), style = TrefoilType.meta, color = Tf.colors.muted)
-                Text(days.lastOrNull()?.let { usageDayLabel(it.day, range, locale, patterns) }.orEmpty(), style = TrefoilType.meta, color = Tf.colors.muted)
+                Text(prepared.firstAxisLabel, style = TrefoilType.meta, color = Tf.colors.muted)
+                Text(prepared.lastAxisLabel, style = TrefoilType.meta, color = Tf.colors.muted)
             }
         }
+    }
+}
+
+@Composable
+private fun RowScope.UsageDailyBar(
+    bar: UsageChartBarSpec,
+    isSelected: Boolean,
+    hasSelection: Boolean,
+    maxBarWidth: Dp,
+    color: Color,
+    baseline: Color,
+    dayDesc: String,
+    showValueLabel: String,
+    onToggleSelect: (String) -> Unit,
+) {
+    // Empty days keep a faint stub so the axis stays readable; with a selection the others step back.
+    val barAlpha = if (bar.empty) .25f else if (hasSelection && !isSelected) .45f else 1f
+    val alphaState = rememberUpdatedState(barAlpha)
+    val cachedPath = remember { Path() }
+    val drawModifier = remember(bar.empty, bar.share, maxBarWidth, color, baseline) {
+        Modifier.fillMaxSize().drawWithCache {
+            val capped = maxBarWidth.isSpecified && maxBarWidth.toPx() < size.width * .7f
+            val barWidth = if (capped) maxBarWidth.toPx() else size.width * .7f
+            val left = if (capped) (size.width - barWidth) / 2f else size.width * .15f
+            val minHeight = 3.dp.toPx()
+            val barHeight = if (bar.empty) minHeight else (size.height * bar.share).coerceAtLeast(minHeight)
+            val radius = CornerRadius(minOf(4.dp.toPx(), barWidth / 2f, barHeight))
+            cachedPath.reset()
+            cachedPath.addRoundRect(
+                RoundRect(
+                    Rect(left, size.height - barHeight, left + barWidth, size.height),
+                    radius,
+                    radius,
+                    CornerRadius.Zero,
+                    CornerRadius.Zero,
+                ),
+            )
+            val baselineStart = Offset(0f, size.height)
+            val baselineEnd = Offset(size.width, size.height)
+            onDrawBehind {
+                drawLine(baseline, baselineStart, baselineEnd)
+                drawPath(cachedPath, color.copy(alpha = alphaState.value))
+            }
+        }
+    }
+    Box(
+        Modifier.weight(1f).fillMaxHeight()
+            .semantics { contentDescription = dayDesc; this.selected = isSelected }
+            .focusRing().handPointer()
+            .clickable(onClickLabel = showValueLabel, role = Role.Button) { onToggleSelect(bar.dayKey) },
+    ) {
+        Spacer(drawModifier)
     }
 }
 

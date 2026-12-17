@@ -108,11 +108,49 @@ internal fun ThreadListHeader(
     chrome: ThreadListChrome = ThreadListChrome(), compactHeight: Boolean = false,
     onStartSelection: (() -> Unit)? = null,
 ) {
+    val hasModels = state.models.isNotEmpty()
+    val sidebarThreadGroupTint = state.serverSettings.sidebarThreadGroupTint
+    val slice = remember(
+        state.environment,
+        state.connection,
+        state.activeRoute,
+        state.busy,
+        state.shellLoaded,
+        state.shellLive,
+        state.threads,
+        state.projects,
+        hasModels,
+        state.providers,
+        state.olderSettled,
+        state.canLaunchThreads,
+        state.canWriteThreads,
+        state.threadActionsConfigured,
+        sidebarThreadGroupTint,
+        state.hostPressure,
+    ) {
+        ThreadListStateSlice.from(state)
+    }
+    ThreadListHeader(
+        slice = slice,
+        shell = shell,
+        onSearch = onSearch,
+        chrome = chrome,
+        compactHeight = compactHeight,
+        onStartSelection = onStartSelection,
+    )
+}
+
+@Composable
+internal fun ThreadListHeader(
+    slice: ThreadListStateSlice, shell: ShellActions?, onSearch: () -> Unit,
+    chrome: ThreadListChrome = ThreadListChrome(), compactHeight: Boolean = false,
+    onStartSelection: (() -> Unit)? = null,
+) {
     val c = Tf.colors
     var ringPickerOpen by remember { mutableStateOf(false) }
     val onLimitOrderChange = shell?.onLimitOrderChange
-    val canConfigureRings = remember(onLimitOrderChange, state.providers) {
-        onLimitOrderChange != null && state.providers.any { it.enabled && it.usageLimits?.windows?.any { w -> w.usedPercent.isFinite() } == true }
+    val canConfigureRings = remember(onLimitOrderChange, slice.providers) {
+        onLimitOrderChange != null && slice.providers.any { it.enabled && it.usageLimits?.windows?.any { w -> w.usedPercent.isFinite() } == true }
     }
     BoxWithConstraints {
         val minHeight = if (compactHeight) 48.dp else 64.dp
@@ -121,7 +159,7 @@ internal fun ThreadListHeader(
         when {
             chrome.railPresent -> Row(Modifier.fillMaxWidth().heightIn(min = minHeight).padding(start = 12.dp, end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(state.environment?.name ?: tr("Threads", "对话"), Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.headlineSmall,
+                Text(slice.environment?.name ?: tr("Threads", "对话"), Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.headlineSmall,
                     color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 TfIconButton(TfIcons.Search, tr("Search", "搜索"), onSearch, iconSize = 22.dp, tint = c.text, tooltip = tooltipWithShortcut(tr("Search threads", "搜索对话"), ShortcutId.SearchThreads))
                 if (onStartSelection != null) TfIconButton(TfIcons.Checklist, selectLabel, onStartSelection, iconSize = 20.dp, tint = c.text, tooltip = selectLabel)
@@ -135,9 +173,9 @@ internal fun ThreadListHeader(
                 Row(Modifier.fillMaxWidth().heightIn(min = minHeight).padding(start = if (navigation != null) 4.dp else 14.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     if (navigation != null) TfIconButton(TfIcons.Menu, tr("Open navigation", "打开导航"), navigation, iconSize = 22.dp, tint = c.text, tooltip = tr("Navigation menu", "导航菜单"))
-                    Box(Modifier.weight(1f)) { MachinePill(state, onClick = { shell?.onMachines?.invoke() }, showRoute = listWidth >= RouteIconMinWidth) }
+                    Box(Modifier.weight(1f)) { MachinePill(slice, onClick = { shell?.onMachines?.invoke() }, showRoute = listWidth >= RouteIconMinWidth) }
                     shell?.onUsage?.let { openUsage ->
-                        val arcs = rememberLimitArcs(state.providers, shell.limitOrder)
+                        val arcs = rememberLimitArcs(slice.providers, shell.limitOrder)
                         val tooltip = rememberLimitArcsTooltip(arcs)
                         TfTooltip(tooltip) {
                             LimitChip(
@@ -153,7 +191,7 @@ internal fun ThreadListHeader(
                     if (collapse != null && listWidth >= CollapseMinWidth) {
                         val hideLabel = tr("Hide thread list", "隐藏对话列表")
                         TfIconButton(TfIcons.PanelLeft, hideLabel, collapse, iconSize = 22.dp, tint = c.text, tooltip = tooltipWithShortcut(hideLabel, ShortcutId.ToggleThreadList))
-                    } else if (navigation == null && shell != null) ShellMenuButton(state, shell, c.text)
+                    } else if (navigation == null && shell != null) ShellMenuButton(slice.busy, shell, c.text)
                 }
             }
             else -> {
@@ -166,7 +204,7 @@ internal fun ThreadListHeader(
                 ) {
                     Box(Modifier.weight(1f)) {
                         MachinePill(
-                            state,
+                            slice,
                             onClick = { shell?.onMachines?.invoke() },
                             showRoute = listWidth >= RouteIconMinWidth && !compactBar,
                             compact = compactBar,
@@ -174,7 +212,7 @@ internal fun ThreadListHeader(
                     }
                     shell?.onInbox?.let { openInbox -> InboxHeaderButton(shell.inboxNeedsYou, openInbox, size = if (compactBar) 38.dp else 44.dp) }
                     shell?.onUsage?.let { openUsage ->
-                        val arcs = rememberLimitArcs(state.providers, shell.limitOrder)
+                        val arcs = rememberLimitArcs(slice.providers, shell.limitOrder)
                         val tooltip = rememberLimitArcsTooltip(arcs)
                         TfTooltip(tooltip) {
                             LimitChip(
@@ -195,7 +233,7 @@ internal fun ThreadListHeader(
                     )
                     if (shell != null) {
                         ShellMenuButton(
-                            state,
+                            slice.busy,
                             shell,
                             c.text,
                             buttonSize = iconButtonSize,
@@ -211,7 +249,7 @@ internal fun ThreadListHeader(
     }
     if (ringPickerOpen && onLimitOrderChange != null) {
         LimitRingsPickerDialog(
-            providers = state.providers,
+            providers = slice.providers,
             limitOrder = shell.limitOrder,
             onLimitOrderChange = onLimitOrderChange,
             onDismiss = { ringPickerOpen = false },
@@ -443,14 +481,49 @@ private fun InboxHeaderButton(needsYou: Int, onClick: () -> Unit, size: Dp = 44.
 
 @Composable
 internal fun MachinePill(state: ClientState, onClick: () -> Unit, showRoute: Boolean = true, compact: Boolean = false) {
+    val activeRoute = remember(state.activeRoute) { ActiveRouteSlice.from(state) }
+    MachinePillContent(
+        environment = state.environment,
+        busy = state.busy,
+        connection = state.connection,
+        activeRoute = activeRoute,
+        onClick = onClick,
+        showRoute = showRoute,
+        compact = compact,
+    )
+}
+
+@Composable
+internal fun MachinePill(slice: ThreadListStateSlice, onClick: () -> Unit, showRoute: Boolean = true, compact: Boolean = false) {
+    MachinePillContent(
+        environment = slice.environment,
+        busy = slice.busy,
+        connection = slice.connection,
+        activeRoute = slice.activeRoute,
+        onClick = onClick,
+        showRoute = showRoute,
+        compact = compact,
+    )
+}
+
+@Composable
+private fun MachinePillContent(
+    environment: SavedEnvironment?,
+    busy: Boolean,
+    connection: ConnectionStatus,
+    activeRoute: ActiveRouteSlice?,
+    onClick: () -> Unit,
+    showRoute: Boolean,
+    compact: Boolean,
+) {
     val c = Tf.colors
-    val status = machineStatus(state)
-    val route = state.activeRoute?.takeIf { state.connection == ConnectionStatus.Connected }
+    val status = machineStatus(environment, busy, connection)
+    val route = activeRoute?.takeIf { connection == ConnectionStatus.Connected }
     val switchLabel = tr("Switch machine", "切换设备")
     val pillState = listOfNotNull(
-        state.environment?.name ?: tr("No machine", "无设备"),
+        environment?.name ?: tr("No machine", "无设备"),
         status.label,
-        route?.let { tr("via ${routeKindLabel(it.kind)}", "通过 ${routeKindLabel(it.kind)}") },
+        route?.renderViaText?.invoke(),
     ).joinToString(tr(", ", "，"))
     Surface(onClick = onClick, shape = RoundedCornerShape(20.dp), color = c.s2, contentColor = c.text,
         modifier = Modifier.focusRing(RoundedCornerShape(20.dp)).handPointer().semantics {
@@ -463,9 +536,9 @@ internal fun MachinePill(state: ClientState, onClick: () -> Unit, showRoute: Boo
             horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
         ) {
             StatusDot(status.color(c))
-            Text(state.environment?.name ?: tr("Machines", "设备"), Modifier.weight(1f, fill = false), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = if (compact) 14.sp else 15.sp,
+            Text(environment?.name ?: tr("Machines", "设备"), Modifier.weight(1f, fill = false), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = if (compact) 14.sp else 15.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (route != null && showRoute) Icon(routeKindIcon(route.kind), null, Modifier.size(14.dp), tint = c.muted)
+            if (route != null && showRoute) route.renderIcon(c.muted)
             Icon(TfIcons.ChevronDown, null, Modifier.size(16.dp))
         }
     }

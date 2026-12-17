@@ -27,6 +27,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -453,8 +454,28 @@ private val SideGutterSp = 11.sp
 private val SideLineHeightSp = 18.sp
 private val SideEdgePad = 8.dp
 private val SideGutterGap = 6.dp
-private val SideCodeStyle get() = TrefoilType.mono.copy(fontWeight = FontWeight.Normal, fontSize = SideCodeSp, lineHeight = SideLineHeightSp)
-private val SideGutterStyle get() = TrefoilType.mono.copy(fontWeight = FontWeight.Normal, fontSize = SideGutterSp, lineHeight = SideLineHeightSp, textAlign = TextAlign.End)
+private class SideMonoStyleCache(
+    val base: TextStyle,
+    val code: TextStyle,
+    val gutter: TextStyle,
+)
+
+@Volatile
+private var sideMonoStyleCache: SideMonoStyleCache? = null
+
+private fun resolveSideMonoStyles(): SideMonoStyleCache {
+    val base = TrefoilType.mono
+    val cached = sideMonoStyleCache
+    if (cached != null && cached.base === base) return cached
+    return SideMonoStyleCache(
+        base = base,
+        code = base.copy(fontWeight = FontWeight.Normal, fontSize = SideCodeSp, lineHeight = SideLineHeightSp),
+        gutter = base.copy(fontWeight = FontWeight.Normal, fontSize = SideGutterSp, lineHeight = SideLineHeightSp, textAlign = TextAlign.End),
+    ).also { sideMonoStyleCache = it }
+}
+
+private val SideCodeStyle: TextStyle get() = resolveSideMonoStyles().code
+private val SideGutterStyle: TextStyle get() = resolveSideMonoStyles().gutter
 
 @Composable
 internal fun SideBySideLineRow(

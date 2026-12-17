@@ -76,6 +76,8 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.channels.Channel
 import kotlin.coroutines.coroutineContext
 
 internal const val BACKGROUND_CONNECTION_GRACE_MS = 60_000L
@@ -287,10 +289,26 @@ class TrefoilViewModel internal constructor(
             val pendingLaunchKeys = composerDraftStore.drafts
                 .map { all -> all.entries.mapNotNull { (k, d) -> if (d.pendingLaunch != null) k else null }.toSet() }
                 .distinctUntilChanged()
-            client.state.map(::launchEvidence)
-                .distinctUntilChanged()
-                .combine(pendingLaunchKeys) { snapshot, keys -> if (keys.isEmpty()) null else snapshot }
-                .collect { snapshot -> snapshot?.let { (environmentId, threadIds) -> composerDraftStore.reconcileLaunches(environmentId, threadIds) } }
+            @OptIn(ExperimentalCoroutinesApi::class)
+            pendingLaunchKeys
+                .flatMapLatest { keys ->
+                    if (keys.isEmpty()) {
+                        emptyFlow()
+                    } else {
+                        client.state
+                            .distinctUntilChanged { old, new ->
+                                old.environment?.id == new.environment?.id &&
+                                    old.connection == new.connection &&
+                                    old.shellLive == new.shellLive &&
+                                    old.threads === new.threads
+                            }
+                            .map(::launchEvidence)
+                            .distinctUntilChanged()
+                    }
+                }
+                .collect { snapshot ->
+                    snapshot?.let { (environmentId, threadIds) -> composerDraftStore.reconcileLaunches(environmentId, threadIds) }
+                }
         }
     }
     private val _sshHostKey = MutableStateFlow<SshHostKey?>(null)
@@ -350,7 +368,13 @@ class TrefoilViewModel internal constructor(
     private val _limitOrder = MutableStateFlow(decodeLimitOrder(prefs.getString(LIMIT_ARC_ORDER, null)))
     /** Device-local: provider instance ids in the order of the limit rings, outermost first; shared by all machines. */
     val limitOrder: StateFlow<List<String>> = _limitOrder.asStateFlow()
-    private val _appearance = MutableStateFlow(loadAppearanceSettings())
+    private val _appearance: MutableStateFlow<ClientAppearanceSettings>
+    private val _threadIcons: MutableStateFlow<Map<String, ThreadIconSpec>>
+    init {
+        val initialPrefs = prefs.all
+        _appearance = MutableStateFlow(loadAppearanceSettings(initialPrefs))
+        _threadIcons = MutableStateFlow(loadThreadIcons(initialPrefs))
+    }
     val appearance: StateFlow<ClientAppearanceSettings> = _appearance.asStateFlow()
     private val _promptTemplates = MutableStateFlow(loadPromptTemplates())
     val promptTemplates: StateFlow<List<PromptTemplate>> = _promptTemplates.asStateFlow()
@@ -446,7 +470,6 @@ class TrefoilViewModel internal constructor(
                 }
         }
     }
-    private val _threadIcons = MutableStateFlow(loadThreadIcons())
     val threadIcons: StateFlow<Map<String, ThreadIconSpec>> = _threadIcons.asStateFlow()
     private val _providerActionBusy = MutableStateFlow<Set<String>>(emptySet())
     val providerActionBusy: StateFlow<Set<String>> = _providerActionBusy.asStateFlow()
@@ -455,9 +478,9 @@ class TrefoilViewModel internal constructor(
     private val _serverUpdate = MutableStateFlow(com.tajchert.trefoil.ui.ServerUpdateUiState())
     val serverUpdate: StateFlow<com.tajchert.trefoil.ui.ServerUpdateUiState> = _serverUpdate.asStateFlow()
 
-    private fun loadAppearanceSettings(): ClientAppearanceSettings {
+    private fun loadAppearanceSettings(allPrefs: Map<String, *> = prefs.all): ClientAppearanceSettings {
         val map = buildMap {
-            for ((k, v) in prefs.all) {
+            for ((k, v) in allPrefs) {
                 if (k.startsWith(APPEARANCE_PREFIX) && v is String) put(k.removePrefix(APPEARANCE_PREFIX), v)
             }
         }
@@ -666,8 +689,8 @@ class TrefoilViewModel internal constructor(
         }
     }
 
-    private fun loadThreadIcons(): Map<String, ThreadIconSpec> = buildMap {
-        for ((k, v) in prefs.all) {
+    private fun loadThreadIcons(allPrefs: Map<String, *> = prefs.all): Map<String, ThreadIconSpec> = buildMap {
+        for ((k, v) in allPrefs) {
             if (k.startsWith(THREAD_ICON_PREFIX) && v is String) {
                 val iconKey = k.removePrefix(THREAD_ICON_PREFIX)
                 val spec = decodeThreadIconSpec(v)
@@ -1172,7 +1195,10 @@ class TrefoilViewModel internal constructor(
     private val shellCacheReading = mutableSetOf<String>()
     /** Encrypted snapshots of the most recently viewed threads for 0ms cold-start / reopen rendering. */
     private val threadSnapshotStore = EncryptedThreadSnapshotStore.get(application)
-    private var threadSnapshotSaveJob: Job? = null
+    private data class ThreadSnapshotSaveRequest(val environmentId: String, val threadId: String, val generation: Long)
+    private val threadSnapshotSaveChannel = Channel<ThreadSnapshotSaveRequest>(Channel.CONFLATED)
+    private val threadSnapshotGeneration = AtomicLong(0L)
+    @Volatile private var lastObservedSnapshotTarget: Pair<String, String>? = null
     private val restoredThreadSnapshots = mutableSetOf<Pair<String, String>>()
 
     private fun restoreThreadSnapshotInBackground(environmentId: String, threadId: String) {
@@ -1204,21 +1230,38 @@ class TrefoilViewModel internal constructor(
             if (vaultRead) shellCacheWriter.retainOnly(_environments.value.mapTo(HashSet()) { it.id })
         }
         // Persist the active thread's lightweight bounded projection off-thread (debounced 1.5s) for instant cold-start reopen.
-        viewModelScope.launch {
-            client.threadSnapshotUpdated.collect { (environmentId, threadId) ->
-                if (_environments.value.none { it.id == environmentId }) return@collect
-                val prefKey = "$LAST_THREAD_PREFIX$environmentId"
-                if (prefs.getString(prefKey, null) != threadId) {
-                    prefs.edit().putString(prefKey, threadId).apply()
-                }
-                threadSnapshotSaveJob?.cancel()
-                threadSnapshotSaveJob = viewModelScope.launch(Dispatchers.Default) {
+        viewModelScope.launch(Dispatchers.Default) {
+            for (first in threadSnapshotSaveChannel) {
+                var latest = first
+                while (true) {
                     delay(THREAD_SNAPSHOT_SAVE_DEBOUNCE_MS)
-                    if (_environments.value.none { it.id == environmentId }) return@launch
-                    val bytes = client.exportThreadSnapshot(environmentId, threadId) ?: return@launch
-                    if (_environments.value.none { it.id == environmentId }) return@launch
-                    threadSnapshotStore.writeAsync(environmentId, threadId, bytes)
+                    val newer = threadSnapshotSaveChannel.tryReceive().getOrNull()
+                    if (newer != null) {
+                        latest = newer
+                        continue
+                    }
+                    break
                 }
+                if (threadSnapshotGeneration.get() != latest.generation) continue
+                if (_environments.value.none { it.id == latest.environmentId }) continue
+                val bytes = client.exportThreadSnapshot(latest.environmentId, latest.threadId) ?: continue
+                if (threadSnapshotGeneration.get() != latest.generation) continue
+                if (_environments.value.none { it.id == latest.environmentId }) continue
+                threadSnapshotStore.writeAsync(latest.environmentId, latest.threadId, bytes)
+            }
+        }
+        viewModelScope.launch {
+            client.threadSnapshotUpdated.collect { target ->
+                val (environmentId, threadId) = target
+                if (_environments.value.none { it.id == environmentId }) return@collect
+                if (lastObservedSnapshotTarget != target) {
+                    lastObservedSnapshotTarget = target
+                    val prefKey = "$LAST_THREAD_PREFIX$environmentId"
+                    if (prefs.getString(prefKey, null) != threadId) {
+                        prefs.edit().putString(prefKey, threadId).apply()
+                    }
+                }
+                threadSnapshotSaveChannel.trySend(ThreadSnapshotSaveRequest(environmentId, threadId, threadSnapshotGeneration.get()))
             }
         }
         // Only synchronized shell state is cached: a checkpoint schedules a write, and a dropped connection writes the
@@ -1383,8 +1426,10 @@ class TrefoilViewModel internal constructor(
         _environments.value = stored
         // A forgotten machine, or a new pairing over a vault never readable here: its rows must not stay on the device.
         if (removed || newPairing) {
+            threadSnapshotGeneration.incrementAndGet()
             shellCacheWriter.retainOnly(stored.mapTo(HashSet()) { it.id })
             removedIds.forEach { id ->
+                if (lastObservedSnapshotTarget?.first == id) lastObservedSnapshotTarget = null
                 threadSnapshotStore.clearAsync(id)
                 prefs.edit().remove("$LAST_THREAD_PREFIX$id").apply()
             }
@@ -2499,7 +2544,8 @@ class TrefoilViewModel internal constructor(
     fun forget(environment: SavedEnvironment) = action("Could not remove saved credentials.") {
         // Before anything suspends: a cache read or debounced snapshot write for this machine is cancelled immediately.
         shellCacheRead += environment.id
-        threadSnapshotSaveJob?.cancel(); threadSnapshotSaveJob = null
+        threadSnapshotGeneration.incrementAndGet()
+        if (lastObservedSnapshotTarget?.first == environment.id) lastObservedSnapshotTarget = null
         threadSnapshotStore.clearAsync(environment.id)
         purgeWatchCacheForEnvironment(environment.id)
         val envPrefix = "${environment.id}:"
