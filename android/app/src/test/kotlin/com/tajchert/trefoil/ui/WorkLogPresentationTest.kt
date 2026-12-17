@@ -229,24 +229,51 @@ class WorkLogPresentationTest {
                 oldStr = "line1\nline2",
                 newStr = "line1\nline2\nline3",
             )
+            val r1 = read("/repo/a.kt")
+            val r2 = read("/repo/b.kt")
+            val t1 = thought("Inspecting layout")
+            val t2 = thought("Checking state")
+            val c1 = command(exitCode = 0)
+            val c2 = command(exitCode = 1)
             val lines = summarizeWorkGroupBranch(
                 listOf(
-                    read("/repo/a.kt"),
-                    read("/repo/b.kt"),
-                    thought("Inspecting layout"),
-                    thought("Checking state"),
-                    command(exitCode = 0),
-                    command(exitCode = 1),
+                    r1,
+                    r2,
+                    t1,
+                    t2,
+                    c1,
+                    c2,
                     editWithDiff,
                     editWithStrings,
                 ),
             )
             assertEquals(
                 listOf(
-                    WorkGroupBranchLine("read", WorkIcon.Read, "Read ", 2, " files"),
-                    WorkGroupBranchLine("reasoning", WorkIcon.Reasoning, "Thought ", 2, " times"),
-                    WorkGroupBranchLine("command", WorkIcon.Command, "Ran ", 2, " commands", failedCount = 1),
-                    WorkGroupBranchLine("edit", WorkIcon.Edit, "Edited ", 2, " files", addedLines = 5, removedLines = 3),
+                    WorkGroupBranchLine(
+                        "read", WorkIcon.Read, "Read ", 2, " files",
+                        recentItems = listOf(
+                            WorkGroupBranchPreviewItem(r2.id, "b.kt"),
+                            WorkGroupBranchPreviewItem(r1.id, "a.kt"),
+                        ),
+                    ),
+                    WorkGroupBranchLine(
+                        "reasoning", WorkIcon.Reasoning, "Thought ", 2, " times",
+                        recentItems = listOf(WorkGroupBranchPreviewItem(t2.id, "Checking state")),
+                    ),
+                    WorkGroupBranchLine(
+                        "command", WorkIcon.Command, "Ran ", 2, " commands", failedCount = 1,
+                        recentItems = listOf(
+                            WorkGroupBranchPreviewItem(c2.id, "gradlew"),
+                            WorkGroupBranchPreviewItem(c1.id, "gradlew"),
+                        ),
+                    ),
+                    WorkGroupBranchLine(
+                        "edit", WorkIcon.Edit, "Edited ", 2, " files", addedLines = 5, removedLines = 3,
+                        recentItems = listOf(
+                            WorkGroupBranchPreviewItem(editWithStrings.id, "Reader.kt"),
+                            WorkGroupBranchPreviewItem(editWithDiff.id, "DetailScreen.kt"),
+                        ),
+                    ),
                 ),
                 lines,
             )
@@ -277,6 +304,40 @@ class WorkLogPresentationTest {
             assertEquals("Ran 1 command", lines[1].text)
             assertEquals("Edited 1 file", lines[2].text)
             assertEquals("3 other actions", lines[3].text)
+        } finally {
+            java.util.Locale.setDefault(prevLocale)
+        }
+    }
+
+    @Test fun branchSummaryPreviewsShiftNewFilesAndCommandVerbsAndEvictOldOnes() {
+        val prevLocale = java.util.Locale.getDefault()
+        java.util.Locale.setDefault(java.util.Locale.US)
+        try {
+            val reads = listOf(
+                read("/src/First.kt"),
+                read("/src/Second.kt"),
+                read("/src/Third.kt"),
+                read("/src/Second.kt"),
+                read("/src/Fourth.kt"),
+            )
+            val commands = listOf(
+                command("git status"),
+                command("cd /tmp && FOO=1 curl -s https://example.com"),
+                command("echo hello world"),
+                command("""{"command":"sudo /usr/bin/rg pattern src/"}"""),
+                command("curl -I https://example.com"),
+            )
+            val lines = summarizeWorkGroupBranch(reads + commands)
+            val readLine = lines.first { it.key == "read" }
+            val cmdLine = lines.first { it.key == "command" }
+
+            // Newest-first, deduplicated by filename, capped at 3 (First.kt and Third.kt evicted / shifted appropriately).
+            assertEquals(listOf("Fourth.kt", "Second.kt", "Third.kt"), readLine.recentItems.map { it.label })
+            assertEquals(reads[3].id, readLine.recentItems[1].id)
+
+            // Commands unwrap cd/env/sudo/JSON, keep distinct occurrence IDs, newest-first, evicting older commands.
+            assertEquals(listOf("curl", "rg", "echo"), cmdLine.recentItems.map { it.label })
+            assertEquals(listOf(commands[4].id, commands[3].id, commands[2].id), cmdLine.recentItems.map { it.id })
         } finally {
             java.util.Locale.setDefault(prevLocale)
         }

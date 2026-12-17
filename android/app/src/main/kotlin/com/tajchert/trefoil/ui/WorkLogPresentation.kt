@@ -31,6 +31,12 @@ internal enum class WorkIcon { Read, Edit, Command, CodeSearch, WebSearch, Brows
 /** Header for a multi-entry tool group ("Ran 1 command and read 2 files"). [hasFailure] is for accessibility only. */
 internal data class WorkGroupSummary(val label: String, val icon: WorkIcon, val hasFailure: Boolean)
 
+/** One compact live preview chip shown in the trailing ticker of a [WorkGroupBranchLine]. */
+internal data class WorkGroupBranchPreviewItem(
+    val id: String,
+    val label: String,
+)
+
 /** One categorized summary line rendered under the rounded `╰─` branch rail of a collapsed live [WorkGroup]. */
 internal data class WorkGroupBranchLine(
     val key: String,
@@ -41,6 +47,7 @@ internal data class WorkGroupBranchLine(
     val addedLines: Int = 0,
     val removedLines: Int = 0,
     val failedCount: Int = 0,
+    val recentItems: List<WorkGroupBranchPreviewItem> = emptyList(),
 ) {
     val text: String get() = if (count != null) "$prefix$count$suffix" else prefix
 }
@@ -194,6 +201,82 @@ private fun shortToolDisplayName(activity: ToolActivity): String? {
     return cleaned
 }
 
+private fun shortenBranchPreview(raw: String, maxChars: Int): String? {
+    val collapsed = raw.replace(whitespace, " ").trim()
+    if (collapsed.isEmpty()) return null
+    if (collapsed.length <= maxChars) return collapsed
+    val cut = if (collapsed[maxChars - 2].isHighSurrogate()) maxChars - 2 else maxChars - 1
+    return collapsed.take(cut).trimEnd() + "…"
+}
+
+private fun commandPreviewWord(activity: ToolActivity): String? {
+    val rawInput = activity.input?.trim()?.takeIf { it.isNotEmpty() }
+    val commandText = rawInput?.let { raw ->
+        if (raw.startsWith("{")) jsonStrings(raw, listOf("command", "cmd", "CommandLine", "commandLine")) ?: raw else raw
+    }
+    if (!commandText.isNullOrBlank()) {
+        commandProgramName(commandText)?.let { return shortenBranchPreview(it, 20) }
+        val fallback = commandText.lineSequence()
+            .map(String::trim)
+            .firstOrNull(String::isNotEmpty)
+            ?.split(whitespace)
+            ?.firstOrNull()
+            ?.substringAfterLast('/')
+            ?.substringAfterLast('\\')
+            ?.trim('"', '\'', ';', '&', '|', '(', ')')
+            ?.removeSuffix(".exe")
+            ?.removeSuffix(".EXE")
+            ?.takeIf { it.isNotBlank() }
+        if (fallback != null) return shortenBranchPreview(fallback, 20)
+    }
+    return activity.meaningfulTitle
+        ?.split(whitespace)
+        ?.firstOrNull()
+        ?.trim('"', '\'', '`')
+        ?.takeIf { it.isNotBlank() }
+        ?.let { shortenBranchPreview(it, 20) }
+}
+
+private fun searchPreviewTerm(activity: ToolActivity): String? {
+    val fromInput = activity.input?.let { input ->
+        jsonStrings(input, listOf("pattern", "query", "glob", "search_term"))
+            ?: input.trim().takeIf { it.isNotEmpty() && !it.startsWith("{") }
+    }
+    val raw = fromInput ?: activity.meaningfulTitle
+        ?.takeIf { !searchToolTitle.matches(it) }
+        ?.removePrefix("Searched ")
+        ?.removePrefix("已搜索 ")
+    return raw?.let { shortenBranchPreview(it, 18) }
+}
+
+private fun reasoningPreviewChip(activity: ToolActivity): String? {
+    val preview = thoughtPreview(activity.reasoningText)
+    return if (preview.isBlank()) null else shortenBranchPreview(preview, 24)
+}
+
+/**
+ * Collects up to [maxItems] most-recent preview chips in newest-first order so newly arriving tools
+ * slide into index 0 and push older chips off the trailing edge.
+ */
+private fun collectRecentBranchPreviews(
+    list: List<ToolActivity>,
+    maxItems: Int,
+    deduplicateByLabel: Boolean,
+    extract: (ToolActivity) -> String?,
+): List<WorkGroupBranchPreviewItem> {
+    if (list.isEmpty() || maxItems <= 0) return emptyList()
+    val out = ArrayList<WorkGroupBranchPreviewItem>(minOf(maxItems, list.size))
+    val seen = if (deduplicateByLabel) HashSet<String>(maxItems * 2) else null
+    for (i in list.lastIndex downTo 0) {
+        val activity = list[i]
+        val label = extract(activity)?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+        if (seen != null && !seen.add(label)) continue
+        out.add(WorkGroupBranchPreviewItem(id = activity.id, label = label))
+        if (out.size >= maxItems) break
+    }
+    return out
+}
+
 /**
  * Categorized multi-line summary for a collapsed live [WorkGroup]'s `╰─` branch rail:
  * counts reads, edits (with cumulative `+added / -removed` line deltas), commands (with failure count),
@@ -265,6 +348,9 @@ internal fun summarizeWorkGroupBranch(
                     addedLines = added,
                     removedLines = removed,
                     failedCount = failed,
+                    recentItems = collectRecentBranchPreviews(list, maxItems = 3, deduplicateByLabel = true) {
+                        it.conciseTargetFileName()?.let { name -> shortenBranchPreview(name, 22) }
+                    },
                 )
             }
             BranchBucketKind.Command -> {
@@ -276,6 +362,7 @@ internal fun summarizeWorkGroupBranch(
                     count = n,
                     suffix = l10n(if (n == 1) " command" else " commands", " 条命令"),
                     failedCount = failed,
+                    recentItems = collectRecentBranchPreviews(list, maxItems = 3, deduplicateByLabel = false, extract = ::commandPreviewWord),
                 )
             }
             BranchBucketKind.Read -> WorkGroupBranchLine(
@@ -284,6 +371,9 @@ internal fun summarizeWorkGroupBranch(
                 prefix = l10n("Read ", "读取了 "),
                 count = n,
                 suffix = l10n(if (n == 1) " file" else " files", " 个文件"),
+                recentItems = collectRecentBranchPreviews(list, maxItems = 3, deduplicateByLabel = true) {
+                    it.conciseTargetFileName()?.let { name -> shortenBranchPreview(name, 22) }
+                },
             )
             BranchBucketKind.Reasoning -> WorkGroupBranchLine(
                 key = "reasoning",
@@ -291,6 +381,7 @@ internal fun summarizeWorkGroupBranch(
                 prefix = l10n("Thought ", "进行了 "),
                 count = n,
                 suffix = l10n(if (n == 1) " time" else " times", " 次思考"),
+                recentItems = collectRecentBranchPreviews(list, maxItems = 1, deduplicateByLabel = false, extract = ::reasoningPreviewChip),
             )
             BranchBucketKind.CodeSearch -> WorkGroupBranchLine(
                 key = "code_search",
@@ -298,6 +389,7 @@ internal fun summarizeWorkGroupBranch(
                 prefix = l10n("Searched code ", "搜索代码 "),
                 count = n,
                 suffix = l10n(if (n == 1) " time" else " times", " 次"),
+                recentItems = collectRecentBranchPreviews(list, maxItems = 2, deduplicateByLabel = true, extract = ::searchPreviewTerm),
             )
             BranchBucketKind.WebSearch -> WorkGroupBranchLine(
                 key = "web_search",
@@ -305,6 +397,7 @@ internal fun summarizeWorkGroupBranch(
                 prefix = l10n("Searched the web ", "网页搜索 "),
                 count = n,
                 suffix = l10n(if (n == 1) " time" else " times", " 次"),
+                recentItems = collectRecentBranchPreviews(list, maxItems = 2, deduplicateByLabel = true, extract = ::searchPreviewTerm),
             )
             BranchBucketKind.Subagent -> WorkGroupBranchLine(
                 key = "subagent",
@@ -312,6 +405,9 @@ internal fun summarizeWorkGroupBranch(
                 prefix = l10n("Ran ", "派发了 "),
                 count = n,
                 suffix = l10n(if (n == 1) " subagent" else " subagents", " 个子代理"),
+                recentItems = collectRecentBranchPreviews(list, maxItems = 2, deduplicateByLabel = true) {
+                    it.meaningfulTitle?.let { name -> shortenBranchPreview(name, 18) }
+                },
             )
             BranchBucketKind.Browser -> WorkGroupBranchLine(
                 key = "browser",

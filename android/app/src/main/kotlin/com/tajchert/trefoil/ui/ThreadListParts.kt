@@ -641,8 +641,13 @@ internal fun ShelfLabel(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            SectionLabel(displayTitle, Modifier.weight(1f, fill = false), dot = dot)
+            SectionLabel(displayTitle, dot = dot)
             if (unreadCount > 0) ShelfUnreadBadge(unreadCount)
+            HorizontalDivider(
+                modifier = Modifier.weight(1f),
+                thickness = 0.75.dp,
+                color = c.line.copy(alpha = if (c.isDark) 0.65f else 0.80f),
+            )
         }
         if (!open) {
             RollingNumberText(count, style = TrefoilType.section, color = c.muted)
@@ -681,7 +686,11 @@ internal fun FoldedShelfRow(
             style = LocalTextStyle.current.copy(fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 12.sp),
             color = c.muted.copy(alpha = .72f),
         )
-        Spacer(Modifier.weight(1f))
+        HorizontalDivider(
+            modifier = Modifier.weight(1f),
+            thickness = 0.75.dp,
+            color = c.line.copy(alpha = if (c.isDark) 0.45f else 0.62f),
+        )
         Icon(
             TfIcons.ChevronRight,
             null,

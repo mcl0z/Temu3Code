@@ -12,6 +12,7 @@ import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -50,14 +51,23 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
+import kotlinx.coroutines.launch
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -1103,6 +1113,12 @@ private fun WorkGroupLiveBranch(
     val statStyle = remember(TrefoilType.mono) {
         TrefoilType.mono.copy(fontSize = 11.5.sp, lineHeight = 16.sp)
     }
+    val previewMonoStyle = remember(TrefoilType.mono) {
+        TrefoilType.mono.copy(fontSize = 10.5.sp, lineHeight = 14.sp, fontWeight = FontWeight.Normal)
+    }
+    val previewMetaStyle = remember(TrefoilType.meta) {
+        TrefoilType.meta.copy(fontSize = 10.5.sp, lineHeight = 14.sp, fontWeight = FontWeight.Normal)
+    }
     val density = LocalDensity.current
     val lastLineMidOffset = with(density) { 8.sp.toDp() } + 4.dp
     NestedTreeBranch(
@@ -1127,6 +1143,8 @@ private fun WorkGroupLiveBranch(
                     lineColor = lineColor,
                     lineStyle = lineStyle,
                     statStyle = statStyle,
+                    previewMonoStyle = previewMonoStyle,
+                    previewMetaStyle = previewMetaStyle,
                 )
             }
         }
@@ -1141,6 +1159,8 @@ private fun WorkGroupBranchRow(
     lineColor: Color,
     lineStyle: androidx.compose.ui.text.TextStyle,
     statStyle: androidx.compose.ui.text.TextStyle,
+    previewMonoStyle: androidx.compose.ui.text.TextStyle,
+    previewMetaStyle: androidx.compose.ui.text.TextStyle,
 ) {
     val c = Tf.colors
     val entranceProgress = remember { Animatable(if (animationsOff) 1f else 0f) }
@@ -1154,6 +1174,7 @@ private fun WorkGroupBranchRow(
     val density = LocalDensity.current
     val slideOffsetPx = with(density) { 4.dp.toPx() }
     val rowTint = if (item.failedCount > 0) c.red.copy(alpha = 0.72f) else iconColor
+    val hasPreviews = item.recentItems.isNotEmpty()
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1180,7 +1201,7 @@ private fun WorkGroupBranchRow(
             tint = rowTint,
         )
         Row(
-            modifier = Modifier.weight(1f, fill = false),
+            modifier = if (hasPreviews) Modifier else Modifier.weight(1f, fill = false),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (item.count != null) {
@@ -1191,7 +1212,7 @@ private fun WorkGroupBranchRow(
                         color = lineColor,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
+                        modifier = if (hasPreviews) Modifier else Modifier.weight(1f, fill = false),
                     )
                 }
                 RollingNumberText(
@@ -1253,6 +1274,272 @@ private fun WorkGroupBranchRow(
                     color = c.red.copy(alpha = 0.82f),
                     maxLines = 1,
                 )
+            }
+        }
+        if (hasPreviews) {
+            val useMono = item.icon != WorkIcon.Reasoning && item.icon != WorkIcon.Agent
+            BranchPreviewTicker(
+                items = item.recentItems,
+                animationsOff = animationsOff,
+                style = if (useMono) previewMonoStyle else previewMetaStyle,
+                chipMaxWidth = if (useMono) 116.dp else 168.dp,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+private class BranchTickerSlot(
+    val item: WorkGroupBranchPreviewItem,
+    targetIndex: Int,
+    exiting: Boolean,
+    val animateEnter: Boolean,
+    initialX: Float,
+) {
+    var targetIndex by mutableIntStateOf(targetIndex)
+    var exiting by mutableStateOf(exiting)
+    var targetX by mutableFloatStateOf(0f)
+    var xInitialized by mutableStateOf(false)
+    val xAnim = Animatable(initialX)
+    val alphaAnim = Animatable(if (animateEnter) 0f else 1f)
+    val scaleAnim = Animatable(if (animateEnter) 0.92f else 1f)
+}
+
+private val BranchChipShape = RoundedCornerShape(4.dp)
+
+/**
+ * Live trailing ticker for a collapsed [WorkGroupBranchRow]:
+ * newly arriving chips slide in from the leading edge, existing chips glide right to make room
+ * with fading recency tiers, and displaced chips slide off and fade out on the trailing edge.
+ */
+@Composable
+private fun BranchPreviewTicker(
+    items: List<WorkGroupBranchPreviewItem>,
+    animationsOff: Boolean,
+    style: androidx.compose.ui.text.TextStyle,
+    chipMaxWidth: Dp,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    val density = LocalDensity.current
+    val gapPx = with(density) { 4.dp.toPx() }
+    val enterShiftPx = with(density) { 10.dp.toPx() }
+    val exitShiftPx = with(density) { 14.dp.toPx() }
+    val minVisibleWidthPx = with(density) { 28.dp.toPx() }
+    val fadeEdgePx = with(density) { 18.dp.toPx() }
+    val chipBg = remember(c) { c.s2.copy(alpha = if (c.isDark) 0.70f else 0.78f) }
+    val chipBorder = remember(c) { c.line.copy(alpha = if (c.isDark) 0.45f else 0.56f) }
+
+    val slots = remember { mutableStateListOf<BranchTickerSlot>() }
+    val mounted = remember { booleanArrayOf(false) }
+
+    // Synchronously reconcile active vs. displaced slots so measurement immediately reflects the new order.
+    remember(items, animationsOff) {
+        if (animationsOff) {
+            slots.clear()
+            items.forEachIndexed { idx, item ->
+                slots.add(BranchTickerSlot(item = item, targetIndex = idx, exiting = false, animateEnter = false, initialX = 0f))
+            }
+        } else {
+            val isUpdate = mounted[0]
+            val incomingIndexById = HashMap<String, Int>(items.size * 2)
+            items.forEachIndexed { idx, item -> incomingIndexById[item.id] = idx }
+
+            val existingById = HashMap<String, BranchTickerSlot>(slots.size * 2)
+            for (slot in slots) existingById[slot.item.id] = slot
+
+            val nextOrder = ArrayList<BranchTickerSlot>(items.size + 2)
+            items.forEachIndexed { idx, item ->
+                val reused = existingById[item.id]
+                if (reused != null) {
+                    reused.targetIndex = idx
+                    reused.exiting = false
+                    nextOrder.add(reused)
+                } else {
+                    nextOrder.add(
+                        BranchTickerSlot(
+                            item = item,
+                            targetIndex = idx,
+                            exiting = false,
+                            animateEnter = isUpdate,
+                            initialX = if (isUpdate) -enterShiftPx else 0f,
+                        ),
+                    )
+                }
+            }
+            var exitingKept = 0
+            for (slot in slots) {
+                if (slot.item.id !in incomingIndexById && exitingKept < 2) {
+                    slot.exiting = true
+                    nextOrder.add(slot)
+                    exitingKept++
+                }
+            }
+            slots.clear()
+            slots.addAll(nextOrder)
+        }
+        mounted[0] = true
+        Unit
+    }
+
+    val overflowRef = remember { booleanArrayOf(false) }
+
+    // Drive enter/shift/exit animations per slot in LaunchedEffect without mutating state in measure.
+    for (slot in slots) {
+        key(slot.item.id) {
+            LaunchedEffect(slot, slot.exiting, slot.xInitialized, slot.targetX, animationsOff) {
+                if (animationsOff) {
+                    slot.xAnim.snapTo(slot.targetX)
+                    slot.alphaAnim.snapTo(1f)
+                    slot.scaleAnim.snapTo(1f)
+                    return@LaunchedEffect
+                }
+                if (slot.exiting) {
+                    val slideJob = launch {
+                        slot.xAnim.animateTo(
+                            targetValue = slot.xAnim.value + exitShiftPx,
+                            animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                        )
+                    }
+                    slot.alphaAnim.animateTo(0f, tween(durationMillis = 160, easing = FastOutSlowInEasing))
+                    slideJob.join()
+                    slots.remove(slot)
+                } else if (slot.xInitialized) {
+                    if (!slot.animateEnter && slot.xAnim.value == 0f && slot.targetX != 0f && slot.alphaAnim.value == 1f) {
+                        slot.xAnim.snapTo(slot.targetX)
+                    } else if (slot.xAnim.value != slot.targetX) {
+                        launch {
+                            slot.xAnim.animateTo(slot.targetX, spring(dampingRatio = 0.84f, stiffness = 520f))
+                        }
+                    }
+                    if (slot.alphaAnim.value < 1f) {
+                        launch {
+                            slot.alphaAnim.animateTo(1f, tween(durationMillis = 190, easing = ComposerEmphasizedDecelerate))
+                        }
+                    }
+                    if (slot.scaleAnim.value < 1f) {
+                        launch {
+                            slot.scaleAnim.animateTo(1f, spring(dampingRatio = 0.82f, stiffness = 560f))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val contentModifier = modifier
+        .padding(start = 2.dp)
+        .clipToBounds()
+        .graphicsLayer {
+            compositingStrategy = if (overflowRef[0]) CompositingStrategy.Offscreen else CompositingStrategy.Auto
+        }
+        .drawWithContent {
+            drawContent()
+            if (overflowRef[0]) {
+                val w = size.width
+                if (w > fadeEdgePx) {
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(Color.Black, Color.Transparent),
+                            startX = w - fadeEdgePx,
+                            endX = w,
+                        ),
+                        topLeft = Offset(w - fadeEdgePx, 0f),
+                        size = Size(fadeEdgePx, size.height),
+                        blendMode = BlendMode.DstIn,
+                    )
+                }
+            }
+        }
+
+    Layout(
+        modifier = contentModifier,
+        content = {
+            for (slot in slots) {
+                key(slot.item.id) {
+                    val tierAlpha = when (slot.targetIndex) {
+                        0 -> 0.88f
+                        1 -> 0.62f
+                        else -> 0.40f
+                    }
+                    val animatedTierAlpha by animateFloatAsState(
+                        targetValue = tierAlpha,
+                        animationSpec = if (animationsOff) tween(0) else tween(200, easing = FastOutSlowInEasing),
+                        label = "branchPreviewTierAlpha",
+                    )
+                    Surface(
+                        shape = BranchChipShape,
+                        color = chipBg,
+                        border = BorderStroke(0.5.dp, chipBorder),
+                        modifier = Modifier.widthIn(max = chipMaxWidth),
+                    ) {
+                        Text(
+                            text = slot.item.label,
+                            style = style,
+                            color = c.muted.copy(alpha = animatedTierAlpha),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 0.5.dp),
+                        )
+                    }
+                }
+            }
+        },
+    ) { measurables, constraints ->
+        val availableWidth = constraints.maxWidth
+        if (availableWidth < minVisibleWidthPx.roundToInt() || measurables.isEmpty()) {
+            overflowRef[0] = false
+            return@Layout layout(0, 0) {}
+        }
+        val childConstraints = Constraints(
+            minWidth = 0,
+            maxWidth = availableWidth,
+            minHeight = 0,
+            maxHeight = constraints.maxHeight,
+        )
+        val placeables = measurables.map { it.measure(childConstraints) }
+        val maxH = placeables.maxOfOrNull { it.height } ?: 0
+        val count = minOf(placeables.size, slots.size)
+
+        // Compute target X for active slots in newest-first order.
+        var cursorX = 0f
+        for (i in 0 until count) {
+            val slot = slots[i]
+            val p = placeables[i]
+            if (!slot.exiting) {
+                val nextX = cursorX
+                if (!slot.xInitialized || slot.targetX != nextX) {
+                    slot.targetX = nextX
+                    slot.xInitialized = true
+                }
+                cursorX += p.width + gapPx
+            }
+        }
+        val activeContentWidth = if (cursorX > 0f) cursorX - gapPx else 0f
+        overflowRef[0] = activeContentWidth > availableWidth.toFloat() + 1f
+
+        layout(availableWidth, maxH) {
+            for (i in 0 until count) {
+                val slot = slots[i]
+                val p = placeables[i]
+                val y = (maxH - p.height) / 2
+                val x = when {
+                    animationsOff -> slot.targetX
+                    !slot.animateEnter && slot.xAnim.value == 0f && slot.targetX > 0f -> slot.targetX
+                    else -> slot.xAnim.value
+                }
+                val a = if (animationsOff) 1f else slot.alphaAnim.value
+                val s = if (animationsOff) 1f else slot.scaleAnim.value
+                if (a <= 0.01f || x >= availableWidth.toFloat()) continue
+                if (animationsOff || (a >= 0.999f && s >= 0.999f)) {
+                    p.placeRelative(x.roundToInt(), y)
+                } else {
+                    p.placeWithLayer(x.roundToInt(), y) {
+                        alpha = a
+                        scaleX = s
+                        scaleY = s
+                    }
+                }
             }
         }
     }
