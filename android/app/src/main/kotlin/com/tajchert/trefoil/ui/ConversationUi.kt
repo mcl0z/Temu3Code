@@ -2052,7 +2052,7 @@ internal fun ConversationComposer(
                     Text(conversationSyncLabel(state), style = noticeStyle.copy(color = c.accent))
                 }
             } else {
-                ComposerConnectingNotice(noticeStyle = noticeStyle, animationsOff = reducedMotion)
+                ComposerConnectingNotice(noticeStyle = noticeStyle)
             }
         }
         if (sendHeldNotice != null && state.canWrite) Text(sendHeldNotice, Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("send-held-notice"), style = noticeStyle.copy(color = c.amber))
@@ -3046,7 +3046,6 @@ internal fun LoadEarlierHistoryRow(state: HistoryRowState, message: String?, onC
 @Composable
 private fun ComposerConnectingNotice(
     noticeStyle: androidx.compose.ui.text.TextStyle,
-    animationsOff: Boolean,
 ) {
     val c = Tf.colors
     Row(
@@ -3054,20 +3053,7 @@ private fun ComposerConnectingNotice(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        if (animationsOff) {
-            CircularProgressIndicator(
-                progress = { 0.72f },
-                modifier = Modifier.size(13.dp),
-                strokeWidth = 1.6.dp,
-                color = c.accent,
-            )
-        } else {
-            CircularProgressIndicator(
-                modifier = Modifier.size(13.dp),
-                strokeWidth = 1.6.dp,
-                color = c.accent,
-            )
-        }
+        Md3MorphingLoadingIndicator(size = 14.dp, color = c.accent)
         Text(tr("Connecting…", "连接中…"), style = noticeStyle.copy(color = c.accent))
     }
 }
@@ -4042,7 +4028,7 @@ private fun AnswerComposerBar(
                     Text(conversationSyncLabel(state), style = noticeStyle.copy(color = c.accent))
                 }
             } else {
-                ComposerConnectingNotice(noticeStyle = noticeStyle, animationsOff = rememberAnimationsOff())
+                ComposerConnectingNotice(noticeStyle = noticeStyle)
             }
         }
         if (waiting) Text(tr("Waiting for server confirmation…", "正在等待服务端确认…"), Modifier.padding(start = 6.dp, bottom = 6.dp), style = noticeStyle)
