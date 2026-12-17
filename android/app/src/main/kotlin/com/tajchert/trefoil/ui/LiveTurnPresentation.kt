@@ -30,9 +30,9 @@ internal fun liveTurnLayout(
 /** The live header's LazyColumn key: the key the run's fold takes once it settles (see [ConversationEntry.Work]). */
 internal fun workingHeaderKey(activeRunId: String) = "run:$activeRunId"
 
-/** T3 `timelineEntryStartsResponse`: a user prompt, or a notification that wakes the agent. */
+/** T3 `timelineEntryStartsResponse`: a non-steer user prompt, or a notification that wakes the agent. */
 private val ConversationEntry.startsResponse: Boolean get() = when (this) {
-    is ConversationEntry.Message -> message.role == "user"
+    is ConversationEntry.Message -> message.role == "user" && message.inputIntent !in steerIntents
     is ConversationEntry.Activities -> activities.first().kind == "notification"
     else -> false
 }

@@ -90,8 +90,30 @@ internal fun conversationTimeline(
             known.add(index, item)
         }
         known
-    } else if (all.all { it.time != null }) all.sortedBy { it.time }
-    else all // Legacy snapshots retain server message order; don't fabricate timestamps.
+    } else if (all.all { it.time != null }) all.sortedBy { it.time }.toMutableList()
+    else all.toMutableList() // Legacy snapshots retain server message order; don't fabricate timestamps.
+    // Re-anchor late-persisted steer user messages within the same run: providers can emit the reasoning/reply
+    // triggered by an injected steer a few milliseconds before the server appends the steer's user_message row.
+    // Moving the steer ahead of strictly-later items of the same run restores causal order without crossing prompts.
+    for (i in 1 until ordered.size) {
+        val msg = ordered[i].message ?: continue
+        if (msg.role != "user" || msg.inputIntent !in steerIntents) continue
+        val steerRunId = msg.runId ?: continue
+        val steerTime = ordered[i].time ?: continue
+        var target = i
+        while (target > 0) {
+            val prev = ordered[target - 1]
+            val prevRunId = prev.message?.runId ?: prev.activity?.runId
+            if (prevRunId != steerRunId) break
+            if (prev.message?.role == "user") break
+            val prevTime = prev.time ?: timelineInstant(prev.message?.updatedAt ?: prev.activity?.updatedAt) ?: break
+            if (prevTime > steerTime) target-- else break
+        }
+        if (target < i) {
+            val steerItem = ordered.removeAt(i)
+            ordered.add(target, steerItem)
+        }
+    }
     val result = mutableListOf<ConversationEntry>()
     var pendingActivities: MutableList<ToolActivity>? = null
     fun flushActivities() {
@@ -463,7 +485,7 @@ internal fun foldConversationTimeline(
 }
 
 private val liveRunStatuses = setOf("preparing", "starting", "running", "waiting")
-private val steerIntents = setOf("steer", "promoted_queued_to_steer")
+internal val steerIntents = setOf("steer", "promoted_queued_to_steer")
 
 /** T3 `latestUnheldRun` skips a run that a steer cancelled before it started. */
 private fun outlivedBeforeStart(run: ConversationRun, runs: List<ConversationRun>): Boolean {

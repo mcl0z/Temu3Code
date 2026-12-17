@@ -768,21 +768,23 @@ internal fun conversationMessages(
     items: List<JsonObject> = presentationItems(projection),
     resolver: AttemptResolver = attemptResolver(projection),
 ): List<ConversationMessage> {
-    val messageItems = items.filter { it.optionalText("messageId") != null }.associateBy { it.string("messageId") }
     val runs = projection.objects("runs")
     val runsById = runs.associateBy { it.string("id") }
     val runsByUserMessageId = runs.filter { it.optionalText("userMessageId") != null }.associateBy { it.string("userMessageId") }
     val messages = projection.objects("messages")
-    val orderedMessages = if (projection["visibleTurnItems"] is JsonArray) {
+    val orderedPairs: List<Pair<JsonObject, JsonObject?>> = if (projection["visibleTurnItems"] is JsonArray) {
         val byId = messages.associateBy { it.string("id") }
         items.filter { it.string("type") in MESSAGE_ITEM_TYPES }.map { item ->
-            byId[item.string("messageId")] ?: syntheticMessageFromTurnItem(item)
+            val message = byId[item.string("messageId")] ?: syntheticMessageFromTurnItem(item)
+            message to item
         }
-    } else messages
-    return orderedMessages.map { message ->
+    } else {
+        val messageItems = items.filter { it.optionalText("messageId") != null }.associateBy { it.string("messageId") }
+        messages.map { message -> message to messageItems[message.string("id")] }
+    }
+    return orderedPairs.map { (message, item) ->
         val messageId = message.string("id")
         val role = message.string("role")
-        val item = messageItems[messageId]
         val runId = message.optionalText("runId") ?: item?.optionalText("runId")
         val matchedRun = runsByUserMessageId[messageId]
             ?: runId?.let { runsById[it] }?.takeIf { it.optionalText("userMessageId").let { uid -> uid == null || uid == messageId } }

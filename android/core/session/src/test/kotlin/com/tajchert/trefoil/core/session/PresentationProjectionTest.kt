@@ -360,6 +360,17 @@ class PresentationProjectionTest {
         assertTrue(toolActivities(projection).isEmpty())
     }
 
+    @Test fun syntheticVisibleMessageWithoutMessageIdPreservesPositionOrdinal() {
+        val projection = fixture("""{"messages":[],"visibleTurnItems":[
+            {"position":7,"visibility":"local","sourceThreadId":"t","sourceItemId":"item-synth","item":{"id":"item-synth","type":"assistant_message","text":"Synthetic reply","runId":"r1","nodeId":"n1","providerTurnId":"pt1","status":"completed"}}
+        ]}""")
+        val msg = conversationMessages(projection).single()
+        assertEquals("item-synth", msg.id)
+        assertEquals(7, msg.ordinal)
+        assertEquals("n1", msg.nodeId)
+        assertEquals("pt1", msg.providerTurnId)
+    }
+
     @Test fun shellDistinguishesThreadWaitFromRuntimeApprovalAndPreservesActivityStatus() {
         val waiting = threadSummary(fixture("""{"status":"completed","activityRunStatus":"waiting","blockedOnThreadWait":true}"""))
         assertEquals("completed", waiting.status)

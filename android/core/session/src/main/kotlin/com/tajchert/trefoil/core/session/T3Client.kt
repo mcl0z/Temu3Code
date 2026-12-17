@@ -2874,6 +2874,7 @@ class T3Client(
             if (foundIndex == -1) return false
             val existing = base[foundIndex]
             if (existing.role == "user") return false
+            if (visibleItem == null && existing.ordinal != null) return false
             val updated = projectConversationMessage(messageJson, visibleItem, freshContext = false, runAttemptId = existing.runAttemptId)
             if (updated != existing) {
                 val list = mutableMessages ?: ArrayList(current.messages).also { mutableMessages = it }
@@ -2923,8 +2924,7 @@ class T3Client(
                             val messageJson = (if (refMsgId != null) findLastJsonById(messagesArray, refMsgId) else null)
                                 ?: syntheticMessageFromTurnItem(visibleItem)
                             val targetMsgId = messageJson.string("id")
-                            val itemForMsg = visibleItem.takeIf { refMsgId != null }
-                            if (!updateMessage(targetMsgId, messageJson, itemForMsg)) return false
+                            if (!updateMessage(targetMsgId, messageJson, visibleItem)) return false
                         }
                         "reasoning", "proposed_plan" -> {
                             if (!updateActivity(visibleItem)) return false

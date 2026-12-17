@@ -229,4 +229,30 @@ class LiveTurnPresentationTest {
         assertFalse(formattedCode.isSystemEnvelope)
         assertEquals(codeBlock.text, formattedCode.text)
     }
+
+    @Test fun steerUserMessageDoesNotMoveActiveTurnHeaderAndReanchorsBeforeLatePersistedReply() {
+        val entries = conversationTimeline(
+            messages = listOf(
+                ConversationMessage("u1", "user", "Start task", ordinal = 1, runId = "r1", createdAt = "2026-12-17T10:25:00Z"),
+                ConversationMessage("a1", "assistant", "Inspecting logs", ordinal = 2, runId = "r1", createdAt = "2026-12-17T10:26:30Z"),
+                ConversationMessage("a2", "assistant", "Unpublishing right away", ordinal = 5, runId = "r1", createdAt = "2026-12-17T10:26:49.550Z"),
+                ConversationMessage("u2", "user", "Unpublish it first", ordinal = 6, runId = "r1", inputIntent = "steer", createdAt = "2026-12-17T10:26:45.000Z"),
+                ConversationMessage("a3", "assistant", "Checking browser", ordinal = 8, runId = "r1", createdAt = "2026-12-17T10:26:55.000Z"),
+            ),
+            activities = listOf(
+                ToolActivity("t1", "Read", kind = "file_read", status = "completed", runId = "r1", ordinal = 3, startedAt = "2026-12-17T10:26:42Z"),
+                ToolActivity("t2", "Reasoning", kind = "reasoning", status = "completed", detail = "Switching to unpublish", runId = "r1", ordinal = 4, startedAt = "2026-12-17T10:26:48Z"),
+                ToolActivity("t3", "Tool search", kind = "dynamic_tool", status = "completed", runId = "r1", ordinal = 7, startedAt = "2026-12-17T10:26:50Z"),
+            ),
+        )
+        // Steer u2 re-anchors ahead of t2 (reasoning) and a2 (reply) that began after u2.createdAt, while staying after t1.
+        assertEquals(
+            listOf("message:u1", "message:a1", "activity:t1", "message:u2", "activity:t2", "message:a2", "activity:t3", "message:a3"),
+            entries.map { it.key },
+        )
+        // Active turn header stays anchored after the original user prompt u1, never jumping below steer u2.
+        val headerIndex = activeTurnHeaderIndex(entries, "r1")!!
+        assertEquals("message:u1", entries[headerIndex - 1].key)
+        assertEquals("message:a1", entries[headerIndex].key)
+    }
 }
