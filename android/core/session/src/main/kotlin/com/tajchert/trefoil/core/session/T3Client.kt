@@ -1955,7 +1955,7 @@ class T3Client(
         syncPromptSuggestion()
         syncHtmlPreviewTheme()
     }
-    private fun showEmptySelection(threadId: String?) { update { projectionLive = false; it.copy(selectedThreadId = threadId, messages = emptyList(), requests = emptyList(), activities = emptyList(), runs = emptyList(), attempts = emptyList(), subagents = emptyList(), backgroundWork = emptyList(), queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, activeRunId = null, canWrite = false, selectedRuntimeMode = null, selectedModel = null, selectedModelOptions = emptyMap(), selectedProviderLocked = false, checkpoints = emptyList(), threadPullRequests = emptyList(), selectedThreadHandoff = null, contextWindow = null) }; publishHistory() }
+    private fun showEmptySelection(threadId: String?) { update { projectionLive = false; it.copy(selectedThreadId = threadId, messages = emptyList(), requests = emptyList(), activities = emptyList(), runs = emptyList(), attempts = emptyList(), subagents = emptyList(), backgroundWork = emptyList(), queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, activeRunId = null, canRead = false, canWrite = false, selectedRuntimeMode = null, selectedModel = null, selectedModelOptions = emptyMap(), selectedProviderLocked = false, checkpoints = emptyList(), threadPullRequests = emptyList(), selectedThreadHandoff = null, contextWindow = null) }; publishHistory() }
     /** Drops the selection of a thread the synchronized shell no longer lists, without touching the connection. Caller holds [lifecycleLock]. */
     private fun clearThreadSelection() {
         threadSubscription?.let { streams.remove(it); runCatching { send(EffectRpc.signal("Interrupt", it)) } }

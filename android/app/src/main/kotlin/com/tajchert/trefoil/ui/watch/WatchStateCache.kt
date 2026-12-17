@@ -349,18 +349,49 @@ internal class WatchStateCache(
             }
         }
         val targetTid = activeThreadId ?: merged.selectedThreadId
-        if (!targetTid.isNullOrBlank() && merged.messages.isEmpty() && merged.activities.isEmpty()) {
-            val cachedThread = synchronized(threadSnapshots) { threadSnapshots["$envId:$targetTid"] }
-            if (cachedThread != null) {
-                merged = merged.copy(
-                    selectedThreadId = targetTid,
-                    messages = cachedThread.messages,
-                    activities = cachedThread.activities,
-                    runs = if (merged.runs.isEmpty()) cachedThread.runs else merged.runs,
-                    selectedModel = merged.selectedModel ?: cachedThread.selectedModel,
-                    selectedModelOptions = if (merged.selectedModelOptions.isEmpty()) cachedThread.selectedModelOptions else merged.selectedModelOptions,
-                    selectedRuntimeMode = merged.selectedRuntimeMode ?: cachedThread.selectedRuntimeMode,
-                )
+        if (!targetTid.isNullOrBlank()) {
+            val switchingThread = activeThreadId != null && merged.selectedThreadId != activeThreadId
+            if (switchingThread) {
+                val cachedThread = synchronized(threadSnapshots) { threadSnapshots["$envId:$targetTid"] }
+                merged = if (cachedThread != null) {
+                    merged.copy(
+                        selectedThreadId = targetTid,
+                        canRead = false,
+                        canWrite = false,
+                        messages = cachedThread.messages,
+                        activities = cachedThread.activities,
+                        runs = cachedThread.runs,
+                        requests = emptyList(),
+                        activeRunId = null,
+                        selectedModel = cachedThread.selectedModel ?: merged.selectedModel,
+                        selectedModelOptions = cachedThread.selectedModelOptions,
+                        selectedRuntimeMode = cachedThread.selectedRuntimeMode ?: merged.selectedRuntimeMode,
+                    )
+                } else {
+                    merged.copy(
+                        selectedThreadId = targetTid,
+                        canRead = false,
+                        canWrite = false,
+                        messages = emptyList(),
+                        activities = emptyList(),
+                        runs = emptyList(),
+                        requests = emptyList(),
+                        activeRunId = null,
+                    )
+                }
+            } else if (merged.messages.isEmpty() && merged.activities.isEmpty()) {
+                val cachedThread = synchronized(threadSnapshots) { threadSnapshots["$envId:$targetTid"] }
+                if (cachedThread != null) {
+                    merged = merged.copy(
+                        selectedThreadId = targetTid,
+                        messages = cachedThread.messages,
+                        activities = cachedThread.activities,
+                        runs = if (merged.runs.isEmpty()) cachedThread.runs else merged.runs,
+                        selectedModel = merged.selectedModel ?: cachedThread.selectedModel,
+                        selectedModelOptions = if (merged.selectedModelOptions.isEmpty()) cachedThread.selectedModelOptions else merged.selectedModelOptions,
+                        selectedRuntimeMode = merged.selectedRuntimeMode ?: cachedThread.selectedRuntimeMode,
+                    )
+                }
             }
         }
         return merged

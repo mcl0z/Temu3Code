@@ -283,4 +283,62 @@ class SyncingIndicatorTest {
         rule.onNodeWithText("Read only · reconnect to continue").assertDoesNotExist()
         rule.onNodeWithText("只读 · 重新连接以继续").assertDoesNotExist()
     }
+
+    @Test
+    fun newlyOpenedThreadWithStaleCanReadStillShowsLoadingInsteadOfEmptyHistory() {
+        rule.mainClock.autoAdvance = false
+        val openingThread = ClientState(
+            environment = SavedEnvironment(id = "e1", name = "Mac", baseUrl = "https://example.invalid", accessToken = "tok"),
+            connection = ConnectionStatus.Connected,
+            shellLoaded = true,
+            shellLive = true,
+            canRead = true,
+            canWrite = false,
+            canWriteThreads = true,
+            selectedThreadId = "t2",
+            projects = listOf(Project("p1", "Proj")),
+            threads = listOf(sampleThread, ThreadSummary("t2", "p1", "Other thread", "completed")),
+            messages = emptyList(),
+            activities = emptyList(),
+        )
+        assertTrue(conversationSyncing(openingThread, isDraft = false))
+        rule.setContent {
+            TrefoilTheme {
+                Conversation(
+                    rawState = openingThread,
+                    send = {},
+                    interrupt = {},
+                    respond = { _, _, _ -> },
+                )
+            }
+        }
+        rule.mainClock.advanceTimeBy(300)
+        rule.onNodeWithTag("conversation-syncing-empty").assertIsDisplayed()
+        rule.onNodeWithText("Nothing here yet").assertDoesNotExist()
+        rule.onNodeWithText("暂无内容").assertDoesNotExist()
+    }
+
+    @Test
+    fun watchCacheMergeImmediatelyEntersLoadingWhenSwitchingToUncachedThread() {
+        val env = SavedEnvironment(id = "e1", name = "Mac", baseUrl = "https://example.invalid", accessToken = "tok")
+        val cache = com.tajchert.trefoil.ui.watch.WatchStateCache()
+        val previous = ClientState(
+            environment = env,
+            connection = ConnectionStatus.Connected,
+            shellLoaded = true,
+            shellLive = true,
+            canRead = true,
+            canWrite = true,
+            canWriteThreads = true,
+            selectedThreadId = "t1",
+            threads = listOf(sampleThread, ThreadSummary("t2", "p1", "Second thread", "completed")),
+            messages = listOf(ConversationMessage("m1", "assistant", "Old thread message")),
+        )
+        val merged = cache.merge(previous, activeThreadId = "t2", savedEnvironments = listOf(env))
+        assertTrue(merged.selectedThreadId == "t2")
+        assertTrue(merged.messages.isEmpty())
+        assertFalse(merged.canRead)
+        assertFalse(merged.canWrite)
+        assertTrue(conversationSyncing(merged, isDraft = false))
+    }
 }

@@ -1134,7 +1134,7 @@ internal fun Conversation(
                                     color = c.text,
                                 )
                                 Text(
-                                    tr("Syncing latest conversation state…", "正在同步最新对话状态…"),
+                                    tr("Loading conversation history…", "正在加载对话记录…"),
                                     style = TrefoilType.preview,
                                     color = c.muted,
                                 )
@@ -3282,8 +3282,10 @@ internal fun conversationSyncing(state: ClientState, isDraft: Boolean): Boolean 
         if (activelyStreamingRun) return false
         // Real T3Client holds canRead=false & canWrite=false while fetching the thread's live
         // snapshot (both when messages are empty AND when stale cached messages are displayed).
-        val awaitingThreadSync = !state.canRead && !state.canWrite &&
-            (state.environment != null || state.shellLoaded || (state.messages.isEmpty() && state.activities.isEmpty()))
+        // Also guard the case where an empty existing thread has not reached canWrite yet on a writable shell.
+        val awaitingThreadSync = (!state.canRead && !state.canWrite &&
+            (state.environment != null || state.shellLoaded || (state.messages.isEmpty() && state.activities.isEmpty()))) ||
+            (state.messages.isEmpty() && state.activities.isEmpty() && (!state.canRead || (!state.canWrite && state.canWriteThreads)))
         if (awaitingThreadSync) return true
     }
     return false
@@ -3301,7 +3303,7 @@ internal fun conversationOfflineEmpty(state: ClientState, isDraft: Boolean): Boo
 internal fun conversationSyncLabel(state: ClientState): String = when (state.connection) {
     ConnectionStatus.Connecting -> l10n("Connecting…", "正在连接…")
     ConnectionStatus.Reconnecting -> l10n("Reconnecting…", "正在重连同步…")
-    else -> l10n("Syncing…", "正在同步…")
+    else -> l10n("Loading…", "正在加载…")
 }
 
 @Composable

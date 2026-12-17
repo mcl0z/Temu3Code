@@ -450,8 +450,17 @@ fun TrefoilApp(
         val cancelDraft: () -> Unit = { if (draft != null) onCancelDraft() }
         // Records (parentId -> childId) on explicit child entry so newly spawned subagents still get Push motion.
         var pushedChildPair by remember { mutableStateOf<Pair<String, String>?>(null) }
+        // Holds the clicked thread id across the async gap before client.selectThread publishes it, so the opened page
+        // immediately renders "Loading…" instead of flashing the previous thread or an empty-history placeholder.
+        var openingThreadId by remember(state.environment?.id) { mutableStateOf<String?>(null) }
+        LaunchedEffect(state.selectedThreadId, draft, openingThreadId) {
+            if (openingThreadId != null && (state.selectedThreadId == openingThreadId || draft != null)) {
+                openingThreadId = null
+            }
+        }
         val select: (String) -> Unit = { id ->
             if (pushedChildPair?.second != id) pushedChildPair = null
+            if (state.selectedThreadId != id) openingThreadId = id
             cancelDraft(); onSelectThread(id); showThread = true
         }
         var showAgents by rememberSaveable { mutableStateOf(false) }
@@ -1004,9 +1013,34 @@ fun TrefoilApp(
                         .then(if (twoPane) Modifier.paneGroup(detailPaneTitle(destination, detailTitle), PaneOrder.Detail).then(trackFocus(PaneFocus.Conversation)) else Modifier)) {
                         if (!twoPane || split) ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
                         Box(Modifier.weight(1f)) {
+                            val pendingOpenId = if (draft == null && openingThreadId != null && state.selectedThreadId != openingThreadId) openingThreadId else null
+                            val detailState = remember(state, pendingOpenId) {
+                                if (pendingOpenId == null) state
+                                else state.copy(
+                                    selectedThreadId = pendingOpenId,
+                                    messages = emptyList(),
+                                    activities = emptyList(),
+                                    requests = emptyList(),
+                                    runs = emptyList(),
+                                    attempts = emptyList(),
+                                    subagents = emptyList(),
+                                    backgroundWork = emptyList(),
+                                    queuedMessages = emptyList(),
+                                    queueHeld = false,
+                                    canSteer = false,
+                                    canStop = false,
+                                    activeRunId = null,
+                                    canRead = false,
+                                    canWrite = false,
+                                    checkpoints = emptyList(),
+                                    threadPullRequests = emptyList(),
+                                    selectedThreadHandoff = null,
+                                    contextWindow = null,
+                                )
+                            }
                             val routeKey = ConversationRouteKey(
-                                environmentId = state.environment?.id,
-                                threadId = if (draft == null) state.selectedThreadId else null,
+                                environmentId = detailState.environment?.id,
+                                threadId = if (draft == null) detailState.selectedThreadId else null,
                                 draftKey = draft?.let(::draftComposerKey),
                             )
                             val latestSnapshot = remember { arrayOf<Pair<ConversationRouteKey, ClientState>?>(null) }
@@ -1015,7 +1049,7 @@ fun TrefoilApp(
                             if (previous != null && previous.first != routeKey) {
                                 exitSnapshot = previous
                             }
-                            latestSnapshot[0] = routeKey to state
+                            latestSnapshot[0] = routeKey to detailState
                             val latestSelect by rememberUpdatedState(select)
                             val latestCancelDraft by rememberUpdatedState(cancelDraft)
                             val latestOpenAgents by rememberUpdatedState(openAgents)
@@ -1025,7 +1059,7 @@ fun TrefoilApp(
                             val latestIssues by rememberUpdatedState(issues)
                             val clearReferenceInsert = remember { { referenceInsert = null } }
                             val consumeSeedPrompt = remember { { seedPrompt = null } }
-                            val closeConversationToList = remember { { latestCancelDraft(); showThread = false } }
+                            val closeConversationToList = remember { { latestCancelDraft(); openingThreadId = null; showThread = false } }
                             val stableOpenAgents = remember { { latestOpenAgents() } }
                             val stableOpenSideThread = remember { { id: String -> latestOpenSideThread(id) } }
                             val conversationOpenIssueLink: ((String) -> Boolean)? = remember(issuesAvailable, environmentId, draft != null, canDock) {
@@ -1069,7 +1103,7 @@ fun TrefoilApp(
                                     label = "conversationThreadTransition",
                                 ) { target ->
                                     val isCurrent = target == routeKey
-                                    val targetState = if (isCurrent) state else exitSnapshot?.takeIf { it.first == target }?.second ?: state
+                                    val targetState = if (isCurrent) detailState else exitSnapshot?.takeIf { it.first == target }?.second ?: detailState
                                     val targetDraft = if (isCurrent) draft else null
                                     val targetThread = remember(targetState.threads, target.threadId) {
                                         target.threadId?.let { tid -> targetState.threads.firstOrNull { it.id == tid } }
