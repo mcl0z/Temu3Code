@@ -9,6 +9,8 @@ import android.net.NetworkCapabilities
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
 import android.content.Intent
 import android.view.KeyboardShortcutGroup
 import android.view.Menu
@@ -163,9 +165,33 @@ class MainActivity : ComponentActivity() {
         model.setAgentNotifications(enabled)
         if (enabled) requestNotificationPermission()
     }
+    private var ignoringBatteryOptimizations by mutableStateOf(false)
+    private fun queryIgnoringBatteryOptimizations(): Boolean = try {
+        getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(packageName) == true
+    } catch (_: Exception) {
+        false
+    }
+    private fun openBatteryOptimizationSettings() {
+        val intents = listOf(
+            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
+        )
+        for (intent in intents) {
+            try {
+                startActivity(intent)
+                return
+            } catch (_: Exception) {
+                // Fall back to app details if the watch ROM omits battery optimization settings.
+            }
+        }
+    }
     override fun onStart() {
         super.onStart(); model.resume()
         registerNetworkCallback()
+    }
+    override fun onResume() {
+        super.onResume()
+        ignoringBatteryOptimizations = queryIgnoringBatteryOptimizations()
     }
     override fun onStop() {
         model.pause()
@@ -494,6 +520,9 @@ class MainActivity : ComponentActivity() {
         val threadIcons by model.threadIcons.collectAsStateWithLifecycle()
         val openedThread by model.openedThread.collectAsStateWithLifecycle()
         val limitOrder by model.limitOrder.collectAsStateWithLifecycle()
+        val keepConnected by model.keepConnected.collectAsStateWithLifecycle()
+        val keepAliveActive by model.keepAliveActive.collectAsStateWithLifecycle()
+        val agentNotifications by model.agentNotifications.collectAsStateWithLifecycle()
         val threadIconStore = remember(threadIcons, model) {
             ThreadIconStoreUi(
                 icons = threadIcons,
@@ -585,6 +614,13 @@ class MainActivity : ComponentActivity() {
                         openedThread = openedThread,
                         onOpenedThreadShown = model::consumeOpenedThread,
                         onSendWithAttachments = model::sendWithAttachments,
+                        keepConnected = keepConnected,
+                        keepAliveActive = keepAliveActive,
+                        onKeepConnectedChange = ::onKeepConnectedChange,
+                        agentNotifications = agentNotifications,
+                        onAgentNotificationsChange = ::onAgentNotificationsChange,
+                        ignoringBatteryOptimizations = ignoringBatteryOptimizations,
+                        onOpenBatteryOptimizationSettings = ::openBatteryOptimizationSettings,
                     )
                 }
             }

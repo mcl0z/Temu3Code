@@ -181,6 +181,13 @@ fun WatchApp(
     openedThread: OpenThreadRequest? = null,
     onOpenedThreadShown: () -> Unit = {},
     onSendWithAttachments: ((String, List<PendingComposerAttachment>, String?) -> Unit)? = null,
+    keepConnected: Boolean = false,
+    keepAliveActive: Boolean = false,
+    onKeepConnectedChange: ((Boolean) -> Unit)? = null,
+    agentNotifications: Boolean = true,
+    onAgentNotificationsChange: ((Boolean) -> Unit)? = null,
+    ignoringBatteryOptimizations: Boolean? = null,
+    onOpenBatteryOptimizationSettings: (() -> Unit)? = null,
 ) {
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
@@ -756,6 +763,13 @@ fun WatchApp(
                                     rawAppearance = rawAppearance,
                                     onUpdateAppearance = onUpdateAppearance,
                                     connectionAttempt = connectionAttempt,
+                                    keepConnected = keepConnected,
+                                    keepAliveActive = keepAliveActive,
+                                    onKeepConnectedChange = onKeepConnectedChange,
+                                    agentNotifications = agentNotifications,
+                                    onAgentNotificationsChange = onAgentNotificationsChange,
+                                    ignoringBatteryOptimizations = ignoringBatteryOptimizations,
+                                    onOpenBatteryOptimizationSettings = onOpenBatteryOptimizationSettings,
                                 )
 
                                 WatchRoute.Usage -> WatchUsageScreen(

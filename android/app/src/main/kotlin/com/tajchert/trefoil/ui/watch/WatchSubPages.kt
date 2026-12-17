@@ -515,6 +515,13 @@ internal fun WatchMachinesScreen(
     rawAppearance: ClientAppearanceSettings = LocalClientAppearance.current,
     onUpdateAppearance: (ClientAppearanceSettings) -> Unit = {},
     connectionAttempt: ConnectionAttempt = ConnectionAttempt(),
+    keepConnected: Boolean = false,
+    keepAliveActive: Boolean = false,
+    onKeepConnectedChange: ((Boolean) -> Unit)? = null,
+    agentNotifications: Boolean = true,
+    onAgentNotificationsChange: ((Boolean) -> Unit)? = null,
+    ignoringBatteryOptimizations: Boolean? = null,
+    onOpenBatteryOptimizationSettings: (() -> Unit)? = null,
 ) {
     val c = Tf.colors
     val env = LocalWatchEnv.current
@@ -823,6 +830,64 @@ internal fun WatchMachinesScreen(
                                 },
                             )
                         }
+                    }
+                }
+            }
+
+            if (onKeepConnectedChange != null || onAgentNotificationsChange != null) {
+                item(key = "watch-background-header") { WatchSectionTitle(tr("Background & alerts", "后台与通知")) }
+                if (onKeepConnectedChange != null) {
+                    item(key = "watch-keep-alive-toggle") {
+                        val statusSubtitle = when {
+                            keepConnected && keepAliveActive -> tr("Active · Keeping connection open", "保活运行中 · 熄屏保持连接")
+                            keepConnected -> tr("Enabled · Starts when connected", "已开启 · 连上设备后自动保活")
+                            else -> tr("Off · May disconnect in background", "已关闭 · 切后台后可能断开")
+                        }
+                        WatchTogglePill(
+                            label = tr("Background keep-alive", "后台保活"),
+                            subtitle = statusSubtitle,
+                            icon = TfIcons.Bolt,
+                            checked = keepConnected,
+                            highlightColor = if (keepAliveActive) c.green else c.accent,
+                            onCheckedChange = onKeepConnectedChange,
+                        )
+                    }
+                    if (keepConnected && onOpenBatteryOptimizationSettings != null) {
+                        item(key = "watch-battery-optimization") {
+                            val unrestricted = ignoringBatteryOptimizations == true
+                            WatchActionPill(
+                                label = if (unrestricted) {
+                                    tr("Battery unrestricted", "已忽略电池优化")
+                                } else {
+                                    tr("Ignore battery limits", "允许后台无限制运行")
+                                },
+                                subtitle = if (unrestricted) {
+                                    tr("Protected from background kills", "已放行后台限制，保活更稳")
+                                } else {
+                                    tr("Recommended on watches to stay alive", "手表建议开启，防止熄屏被杀")
+                                },
+                                icon = if (unrestricted) TfIcons.ShieldCheck else TfIcons.Shield,
+                                containerColor = if (unrestricted) c.green.copy(alpha = 0.14f) else c.amber.copy(alpha = 0.16f),
+                                contentColor = if (unrestricted) c.green else c.amber,
+                                borderColor = if (unrestricted) c.green.copy(alpha = 0.4f) else c.amber.copy(alpha = 0.5f),
+                                onClick = onOpenBatteryOptimizationSettings,
+                            )
+                        }
+                    }
+                }
+                if (onAgentNotificationsChange != null) {
+                    item(key = "watch-agent-notifications-toggle") {
+                        WatchTogglePill(
+                            label = tr("Agent alerts", "代理状态通知"),
+                            subtitle = if (agentNotifications) {
+                                tr("Notify on approval or finish", "需要审批或任务完成时提醒")
+                            } else {
+                                tr("Muted", "已关闭提醒")
+                            },
+                            icon = TfIcons.Sparkle,
+                            checked = agentNotifications,
+                            onCheckedChange = onAgentNotificationsChange,
+                        )
                     }
                 }
             }

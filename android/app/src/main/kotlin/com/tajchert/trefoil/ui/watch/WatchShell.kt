@@ -19,8 +19,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -376,6 +382,84 @@ internal fun WatchActionPill(
                     )
                 }
             }
+        }
+    }
+}
+
+/** Pill-shaped full-width watch toggle row with whole-row tap target and spring feedback. */
+@Composable
+internal fun WatchTogglePill(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+    subtitle: String? = null,
+    highlightColor: Color? = null,
+    enabled: Boolean = true,
+) {
+    val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
+    val colorSpec = remember(animationsOff) {
+        if (animationsOff) snap<Color>() else tween<Color>(160, easing = EmphasizedDecelerate)
+    }
+    val activeAccent = highlightColor ?: c.accent
+    val rawBg = if (checked) activeAccent.copy(alpha = 0.16f) else c.s2
+    val rawFg = if (checked) activeAccent else c.text
+    val targetBg = if (enabled) rawBg else rawBg.copy(alpha = 0.5f)
+    val targetFg = if (enabled) rawFg else c.muted
+    val targetBorder = if (checked && enabled) activeAccent.copy(alpha = 0.55f) else Color.Transparent
+    val animatedBg by animateColorAsState(targetBg, animationSpec = colorSpec, label = "watchToggleBg")
+    val animatedFg by animateColorAsState(targetFg, animationSpec = colorSpec, label = "watchToggleFg")
+    val animatedBorder by animateColorAsState(targetBorder, animationSpec = colorSpec, label = "watchToggleBorder")
+    Surface(
+        onClick = { onCheckedChange(!checked) },
+        enabled = enabled,
+        shape = RoundedCornerShape(22.dp),
+        color = animatedBg,
+        contentColor = animatedFg,
+        border = if (animatedBorder.alpha > 0.01f) BorderStroke(1.dp, animatedBorder) else null,
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 44.dp)
+            .tactileSpringPress(enabled = enabled, pressedScale = 0.96f)
+            .semantics {
+                role = Role.Switch
+                toggleableState = ToggleableState(checked)
+            },
+    ) {
+        Row(
+            Modifier.padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (icon != null) {
+                Icon(icon, null, Modifier.size(17.dp), tint = animatedFg)
+            }
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = label,
+                    style = TrefoilType.rowTitle.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                    color = if (enabled) c.text else c.muted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = TrefoilType.meta.copy(fontSize = 10.5.sp),
+                        color = if (checked && enabled) animatedFg.copy(alpha = 0.9f) else c.muted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Switch(
+                checked = checked,
+                onCheckedChange = null,
+                enabled = enabled,
+                modifier = Modifier.scale(0.82f),
+            )
         }
     }
 }
