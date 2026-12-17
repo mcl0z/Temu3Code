@@ -235,6 +235,8 @@ fun TrefoilApp(
     onAnswerUsageAccess: (List<UsageAccessAnswer>) -> Unit = {},
     usageOpenRequest: Pair<Long, com.tajchert.trefoil.widget.UsageWidgetTab>? = null,
     pairLinkRequest: Pair<Long, String>? = null,
+    /** Saved machines whose sign-in the host rejected, with its reason; the current one shows a persistent Pair again banner. */
+    authRejected: Map<String, String> = emptyMap(),
     onAllowLocalNetworkHttp: (String, Boolean) -> Unit = { _, _ -> },
     isRefreshing: Boolean = false,
     onRefresh: () -> Unit = {},
@@ -427,6 +429,9 @@ fun TrefoilApp(
         }
         var submittedSsh by remember { mutableStateOf(false) }
         var submittedPair by remember { mutableStateOf(false) }
+        // The current machine's sign-in was rejected: its banner opens the pair dialog (a new link replaces the token).
+        val signInRejection = state.environment?.id?.let(authRejected::get)
+        val pairAgain: (() -> Unit)? = if (signInRejection != null) ({ adding = false; submittedPair = false; pairing = true }) else null
         LaunchedEffect(pairLinkRequest) {
             if (pairLinkRequest != null) {
                 // Replace the dialog's link rather than stack another one; a never-submitted SSH form is closed like its Cancel button,
@@ -988,7 +993,7 @@ fun TrefoilApp(
                                 isRefreshing = isRefreshing, onRefresh = onRefresh, onLoadOlder = onLoadOlderThreads,
                                 composerDrafts = composerDrafts, onOpenDraft = { creatingProject = it; creating = true }, onDiscardDraft = discardDraft,
                                 // Two panes show one banner above both panes (ShellPanes); the phone keeps it in the list.
-                                banner = { if (!twoPane) ConnectionBanner(state, onReconnect) }, chrome = listChrome)
+                                banner = { if (!twoPane) ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain) }, chrome = listChrome)
                         }
                     }
                 }
@@ -997,7 +1002,7 @@ fun TrefoilApp(
                 val detail: @Composable (Modifier) -> Unit = { modifier ->
                     Column(modifier.statusBarsPadding().windowInsetsPadding(BottomBarsAndIme)
                         .then(if (twoPane) Modifier.paneGroup(detailPaneTitle(destination, detailTitle), PaneOrder.Detail).then(trackFocus(PaneFocus.Conversation)) else Modifier)) {
-                        if (!twoPane || split) ConnectionBanner(state, onReconnect)
+                        if (!twoPane || split) ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
                         Box(Modifier.weight(1f)) {
                             val routeKey = ConversationRouteKey(
                                 environmentId = state.environment?.id,
@@ -1247,6 +1252,8 @@ fun TrefoilApp(
                         onRetryUsage = onRetryUsage,
                         onAnswerUsageAccess = onAnswerUsageAccess,
                         onReconnect = onReconnect,
+                        signInRejection = signInRejection,
+                        pairAgain = pairAgain,
                         onConnect = onConnect,
                         onForget = onForget,
                         onStartPairing = { pairing = true },
@@ -1265,7 +1272,7 @@ fun TrefoilApp(
                     when (target) {
                         // A separating hinge splits every destination: Threads' start region on the left (a brand panel without a machine), the destination on the right.
                         // Issues beside the rail or drawer: the list and the opened issue side by side, with a width of their own (not the thread list's).
-                        ShellRoute.IssuesTwoPane -> ShellPanes(policy.copy(listCollapsible = false), panes, issuesPaneState, banner = { ConnectionBanner(state, onReconnect) },
+                        ShellRoute.IssuesTwoPane -> ShellPanes(policy.copy(listCollapsible = false), panes, issuesPaneState, banner = { ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain) },
                             list = { issueList(Modifier.fillMaxSize().statusBarsPadding().paneGroup(tr("Issues", "议题"), PaneOrder.List)) },
                             detail = { issueDetail(Modifier.fillMaxSize().statusBarsPadding().windowInsetsPadding(BottomBarsAndIme).paneGroup(detailPaneTitle(destination, null), PaneOrder.Detail)) })
                         is ShellRoute.SecondarySplit -> ShellPanes(policy, panes, listState, banner = {},
@@ -1273,10 +1280,10 @@ fun TrefoilApp(
                         is ShellRoute.Secondary -> secondary(secondaryModifier, target.route)
                         // Narrow windows: Changes is a full-screen route over the conversation, with a back arrow.
                         ShellRoute.Changes -> Column(Modifier.fillMaxSize().statusBarsPadding().windowInsetsPadding(BottomBarsAndIme)) {
-                            ConnectionBanner(state, onReconnect)
+                            ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
                             changesSurface(Modifier.weight(1f), closePanel)
                         }
-                        ShellRoute.TwoPane -> ShellPanes(policy, panes, listState, banner = { ConnectionBanner(state, onReconnect) },
+                        ShellRoute.TwoPane -> ShellPanes(policy, panes, listState, banner = { ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain) },
                             list = { list(Modifier.fillMaxSize()) }, detail = { detail(Modifier.fillMaxSize()) }, transient = transient,
                             sidePanel = if (docked && panelTab != null) ({
                                 SidePanel(panelTabs, panelTab, panelDisabled, openPanelTab, closePanelToToggle, panelTabsFocus,
@@ -1463,6 +1470,8 @@ private fun TrefoilSecondaryRoute(
     onRetryUsage: () -> Unit,
     onAnswerUsageAccess: (List<UsageAccessAnswer>) -> Unit,
     onReconnect: () -> Unit,
+    signInRejection: String?,
+    pairAgain: (() -> Unit)?,
     onConnect: (SavedEnvironment) -> Unit,
     onForget: (SavedEnvironment) -> Unit,
     onStartPairing: () -> Unit,
@@ -1491,7 +1500,7 @@ private fun TrefoilSecondaryRoute(
                 limitOrder = limitOrder, onLimitOrderChange = onLimitOrderChange)
         }
         SecondaryRoute.Machines -> Column(modifier.statusBarsPadding()) {
-            ConnectionBanner(state, onReconnect)
+            ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
             MachinesScreen(state, savedEnvironments, { navigate(ShellDestination.Threads); onConnect(it) }, onForget, onStartPairing, onStartSsh,
                 onDisconnectMachine,
                 onBack = if (connected && !besideRail) ({ navigate(ShellDestination.Threads) }) else null,
@@ -1499,11 +1508,11 @@ private fun TrefoilSecondaryRoute(
                 onAllowLocalHttp = { environment, allowed -> onAllowLocalNetworkHttp(environment.id, allowed) }, onOpenUsage = shell.onUsage)
         }
         SecondaryRoute.DevServers -> Column(modifier.windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical))) {
-            ConnectionBanner(state, onReconnect)
+            ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
             devServersSurface(Modifier.weight(1f))
         }
         SecondaryRoute.Issues -> Column(modifier.windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical))) {
-            ConnectionBanner(state, onReconnect)
+            ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
             AnimatedContent(
                 targetState = issueOpen,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -1518,7 +1527,7 @@ private fun TrefoilSecondaryRoute(
             }
         }
         SecondaryRoute.Screens -> Column(modifier.then(if (screenFullscreen) Modifier else Modifier.windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical)))) {
-            if (!screenFullscreen) ConnectionBanner(state, onReconnect)
+            if (!screenFullscreen) ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
             screensSurface(Modifier.weight(1f))
         }
         SecondaryRoute.Settings -> SettingsScreen(

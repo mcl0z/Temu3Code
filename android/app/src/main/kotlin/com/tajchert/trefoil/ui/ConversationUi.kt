@@ -2264,15 +2264,26 @@ internal fun ConversationComposer(
                                 )
                             }
                         }
+                        val fieldScroll = rememberMultilineFieldScroll(
+                            value = value,
+                            maxLines = if (compactHeight) 2 else 6,
+                            textStyle = MaterialTheme.typography.bodyLarge,
+                            verticalPadding = fieldTopPadding + fieldBottomPadding,
+                        )
                         BasicTextField(
-                            value = value, onValueChange = ::edited, maxLines = if (!composerExpanded) 1 else if (compactHeight) 2 else 6,
-                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = fieldColor), cursorBrush = SolidColor(c.accent),
+                            value = value,
+                            onValueChange = ::edited,
+                            maxLines = if (!composerExpanded) 1 else Int.MAX_VALUE,
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = fieldColor),
+                            cursorBrush = SolidColor(c.accent),
+                            onTextLayout = fieldScroll.onTextLayout,
                             modifier = pasteAttachmentKeys.then(slashKeys).then(suggestionKeys).then(enterKeys).then(suggestionSwipe)
                                 .focusRequester(focus)
                                 .onFocusChanged { fieldFocused = it.isFocused }
                                 // Keep size animation only for hint line wraps once expanded so it never fights the stage 1<->2 transition.
                                 .then(if (composerExpanded && text.isEmpty() && !reducedMotion) Modifier.animateContentSize(tween(160, easing = stageEasing)) else Modifier)
                                 .weight(1f)
+                                .then(if (composerExpanded) fieldScroll.modifier else Modifier)
                                 .padding(start = fieldStartPadding, end = fieldEndPadding, top = fieldTopPadding, bottom = fieldBottomPadding),
                             decorationBox = { inner ->
                                 Box {
@@ -2295,7 +2306,7 @@ internal fun ConversationComposer(
                                             )
                                         }
                                     }
-                                    Box(Modifier.padding(start = fieldIndent)) { inner() }
+                                    Box(Modifier.padding(start = fieldIndent).then(if (composerExpanded) fieldScroll.textModifier else Modifier)) { inner() }
                                 }
                             },
                         )

@@ -50,6 +50,14 @@ private fun parseValidHexAccentColor(raw: String?): Color? {
     return parsePlatformHexColor(trimmed)
 }
 
+private val KNOWN_PROVIDER_MARK_DRIVERS = setOf(
+    "codex", "claudeAgent", "cursor", "grok", "xai",
+    "opencode", "antigravity", "fx", "kiro", "muse", "pi", "acpRegistry",
+)
+
+/** Drivers that have a dedicated provider mark icon across Android and Desktop. */
+internal fun hasKnownProviderMark(driver: String): Boolean = driver in KNOWN_PROVIDER_MARK_DRIVERS
+
 @Composable
 internal fun ProviderMark(driver: String, description: String?, modifier: Modifier = Modifier) {
     val color = platformProviderColorPainter(driver)

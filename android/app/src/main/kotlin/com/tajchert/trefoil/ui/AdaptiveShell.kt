@@ -179,9 +179,26 @@ internal fun ColumnScope.ShellMenuItems(state: ClientState, actions: ShellAction
         leadingIcon = { Icon(TfIcons.Disconnect, null, Modifier.size(20.dp)) }, onClick = { close(); actions.onDisconnect.invoke() })
 }
 
-/** Slim connection notice under the list header: amber while connecting/offline, red on errors. */
+/**
+ * Slim connection notice under the list header: amber while connecting/offline, red on errors. With [signInRejection]
+ * (the host's reason for rejecting the current machine's sign-in) and [pairAgain] it stays red with that reason and a
+ * Pair again action until the machine connects or pairs again, instead of following each attempt: nothing reconnects
+ * such a machine on its own. A later attempt that fails for another reason shows its own error with Reconnect, and Pair
+ * again stays.
+ */
 @Composable
-internal fun ConnectionBanner(state: ClientState, reconnect: () -> Unit, modifier: Modifier = Modifier) {
+internal fun ConnectionBanner(
+    state: ClientState,
+    reconnect: () -> Unit,
+    modifier: Modifier = Modifier,
+    signInRejection: String? = null,
+    pairAgain: (() -> Unit)? = null,
+) {
+    val rejected = signInRejection != null && pairAgain != null && state.environment != null && state.connection != ConnectionStatus.Connected
+    if (rejected && (state.error == null || state.error == signInRejection)) {
+        SignInRejectedBanner(signInRejection, state.busy, pairAgain, modifier)
+        return
+    }
     val failed = state.error != null
     val connected = state.connection == ConnectionStatus.Connected
     val connecting = state.connection == ConnectionStatus.Connecting || state.connection == ConnectionStatus.Reconnecting
@@ -209,7 +226,7 @@ internal fun ConnectionBanner(state: ClientState, reconnect: () -> Unit, modifie
         else -> tr("Offline. Drafts stay here.", "当前离线，草稿已保留在本地。")
     }
     Row(modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).background(background, RoundedCornerShape(12.dp))
-        .height(48.dp).padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        .heightIn(min = 48.dp).padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         if (connecting) WorkingSpinner(size = 16.dp, color = tone) else StatusDot(tone)
         Text(message, Modifier.weight(1f).padding(vertical = 8.dp), style = TrefoilType.meta, color = c.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
         if (connected && failed) {
@@ -222,5 +239,31 @@ internal fun ConnectionBanner(state: ClientState, reconnect: () -> Unit, modifie
             TextButton(onClick = reconnect, enabled = !connecting && !state.busy, colors = ButtonDefaults.textButtonColors(contentColor = tone),
                 contentPadding = PaddingValues(horizontal = 12.dp)) { Text(tr("Reconnect", "重新连接"), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 14.sp) }
         }
+        if (rejected) PairAgainButton(state.busy, pairAgain)
+    }
+}
+
+@Composable
+private fun PairAgainButton(busy: Boolean, pairAgain: () -> Unit) =
+    TextButton(
+        onClick = pairAgain,
+        enabled = !busy,
+        colors = ButtonDefaults.textButtonColors(contentColor = Tf.colors.red),
+        contentPadding = PaddingValues(horizontal = 12.dp),
+    ) { Text(tr("Pair again", "重新配对"), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 14.sp) }
+
+@Composable
+private fun SignInRejectedBanner(reason: String, busy: Boolean, pairAgain: () -> Unit, modifier: Modifier = Modifier) {
+    val c = Tf.colors
+    val background = c.red.copy(alpha = if (c.isDark) .16f else .10f).compositeOver(c.bg)
+    Row(
+        modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).background(background, RoundedCornerShape(12.dp))
+            .heightIn(min = 48.dp).padding(start = 12.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        StatusDot(c.red)
+        Text(reason, Modifier.weight(1f).padding(vertical = 8.dp), style = TrefoilType.meta, color = c.text)
+        PairAgainButton(busy, pairAgain)
     }
 }

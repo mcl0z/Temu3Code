@@ -1095,6 +1095,16 @@ class TrefoilViewModel internal constructor(
     private var autoReconnectWaiting = false
     /** The [connectionEpoch] the active episode expects; once a user action moves the epoch on, the episode is obsolete. */
     private var autoReconnectEpoch = 0L
+    private val _authRejected = MutableStateFlow<Map<String, String>>(emptyMap())
+    /**
+     * Saved machines whose T3 host itself rejected the saved sign-in ([ConnectFailure.AuthRejected]: expired, revoked,
+     * not authenticated), with the host's reason as shown to the user. Nothing reconnects them automatically (backoff,
+     * network change, resume, cold start); a connect the user starts still runs. A successful connect, a probe that
+     * passes the session check or a new pairing of the machine clears it; other machines are unaffected.
+     */
+    val authRejected: StateFlow<Map<String, String>> = _authRejected.asStateFlow()
+    private fun signInRejected(environmentId: String) = environmentId in _authRejected.value
+    private fun clearSignInRejected(environmentId: String) = _authRejected.update { it - environmentId }
     /** A drop while offline reconnects when a default network appears. */
     private var reconnectWhenOnline: SavedEnvironment? = null
         set(value) { field = value; postKeepAliveCheck() }
@@ -1290,6 +1300,7 @@ class TrefoilViewModel internal constructor(
                             _sshLogin.value = null
                             if (state.value.connection == ConnectionStatus.Connected) liveEnvironment = selectedEnvironment ?: state.value.environment?.forStorage()
                             (selectedEnvironment ?: state.value.environment)?.id?.let { id ->
+                                if (state.value.connection == ConnectionStatus.Connected) clearSignInRejected(id)
                                 prefs.edit().putString(LAST_ENVIRONMENT, id).apply()
                                 _machineProbes.update { it + (id to MachineProbe.Online) }
                             }
@@ -1460,6 +1471,8 @@ class TrefoilViewModel internal constructor(
             save(newPairing = true) { saved -> saved.filterNot { it.id == paired.id } + paired.withLearnedRoutesOf(saved) }
             _environments.value.first { it.id == paired.id }
         }
+        // A new token: the rejected sign-in it replaces no longer holds back reconnects.
+        clearSignInRejected(paired.id)
         selectedEnvironment = environment
         connectionStage("Opening T3 session…")
         client.connect(environment)
@@ -1566,10 +1579,11 @@ class TrefoilViewModel internal constructor(
             catch (e: CancellationException) { throw e } catch (e: MachineRemovedException) { throw e } catch (e: SshHostKeyException) { throw e }
             catch (e: Exception) { failure = e; null }
             if (outcome != PlanOutcome.Connected && skipped.isNotEmpty() && cellularOnly != true) {
-                // Left out on plain cellular (only LAN and Tailnet routes are), and the network changed since.
+                // Left out on plain cellular (only LAN and Tailnet routes are), and the network changed since. Its rejection
+                // of the saved sign-in is reported like the main walk's; any other failure keeps the main walk's.
                 outcome = try { walkConnectionPlan(skipped, false, ::connectionStage, direct, ssh = {}) }
                 catch (e: CancellationException) { throw e } catch (e: MachineRemovedException) { throw e }
-                catch (_: Exception) { outcome }
+                catch (e: Exception) { failure = failure.orRejection(e); outcome }
             }
             when (outcome) {
                 PlanOutcome.Connected -> return
@@ -1579,6 +1593,7 @@ class TrefoilViewModel internal constructor(
                 }
                 null -> {
                     val error = checkNotNull(failure)
+                    if (error.isAuthRejectedFailure()) _authRejected.update { it + (environment.id to (error.message ?: "Session expired; pair again.")) }
                     // Quiet only when the connect itself failed to reach the machine: a sign-in rejected, an address refused by
                     // the URL policy or anything after a successful session check is shown, whatever the probe found.
                     if (reachability != null && error.isUnreachableFailure() && reachability.await() == MachineProbe.Unreachable && quiet?.invoke() == true)
@@ -1629,6 +1644,7 @@ class TrefoilViewModel internal constructor(
                     else stored.withReconnected(configured)
                 }
             }
+            if (saved == null) clearSignInRejected(configured.id)
             // Forgotten while this reconnect was in flight: do not adopt a session for a machine that is no longer saved
             // (the finally block closes the tunnel and the client), and do not let the plan try another route.
             if (_environments.value.none { it.id == configured.id }) throw MachineRemovedException()
@@ -2498,6 +2514,7 @@ class TrefoilViewModel internal constructor(
         if (selectedEnvironment?.id == environment.id || state.value.environment?.id == environment.id) { cancelSsh(); keepAliveLatched = true; agentAlerts.cancelAll() }
         if (resumeEnvironment?.id == environment.id) resumeEnvironment = null
         _machineProbes.update { it - environment.id }
+        clearSignInRejected(environment.id)
         if (prefs.getString(LAST_ENVIRONMENT, null) == environment.id) prefs.edit().remove(LAST_ENVIRONMENT).apply()
         if (environment.id in _pinnedEnvironmentIds.value) persistPinnedEnvironmentIds(_pinnedEnvironmentIds.value - environment.id)
         connectionMutex.withLock {
@@ -2636,7 +2653,7 @@ class TrefoilViewModel internal constructor(
         val target = environment ?: autoReconnectEnvironment?.takeIf { episode -> takeOverEpisode && _environments.value.any { it.id == episode.id } }
         if (takeOverEpisode && target != null) { autoReconnectJob?.cancel(); autoReconnectJob = null }
         val reconnectInFlight = _working.value || autoReconnectJob?.isActive == true
-        if (target != null && _sshLogin.value == null && !reconnectInFlight &&
+        if (target != null && _sshLogin.value == null && !reconnectInFlight && !signInRejected(target.id) &&
             (state.value.connection != ConnectionStatus.Connected || state.value.environment?.id != target.id ||
                 (client.millisSinceLastPong()?.let { it > RETAINED_CONNECTION_FRESHNESS_MS } != false))) connect(target)
         else if (environment != null && !reconnectInFlight && state.value.environment?.id == environment.id) refreshRetainedShell()
@@ -2644,7 +2661,8 @@ class TrefoilViewModel internal constructor(
         // loading; once, and only while the machine it is about is the one shown. A loss published after this point is
         // announced by the stoppedNotices collector.
         announceStoppedForwards()
-        probeMachines(skipId = target?.id, connectLastUsedFirst = target == null && !reconnectInFlight)
+        // A machine with a rejected sign-in did not connect above: its probe may find it signed in again.
+        probeMachines(skipId = target?.id?.takeUnless(::signInRejected), connectLastUsedFirst = target == null && !reconnectInFlight)
     }
 
     /**
@@ -2685,8 +2703,8 @@ class TrefoilViewModel internal constructor(
                     state.value.connection in setOf(ConnectionStatus.Connected, ConnectionStatus.Connecting, ConnectionStatus.Reconnecting)) {
                     autoConnectPending = false; return
                 }
-                val lastUsed = prefs.getString(LAST_ENVIRONMENT, null)?.takeIf { it != failedLastUsed }
-                val candidates = _environments.value.filter { it.id != failedLastUsed }
+                val lastUsed = prefs.getString(LAST_ENVIRONMENT, null)?.takeIf { it != failedLastUsed && !signInRejected(it) }
+                val candidates = _environments.value.filter { it.id != failedLastUsed && !signInRejected(it.id) }
                 when (val decision = autoConnectDecision(lastUsed, candidates, _machineProbes.value)) {
                     AutoConnectDecision.Wait -> {}
                     AutoConnectDecision.None -> autoConnectPending = false
@@ -2701,6 +2719,8 @@ class TrefoilViewModel internal constructor(
                     launch {
                         val result = machineProbe(environment, keys)
                         _machineProbes.update { probes -> if (environment.id in probes) probes + (environment.id to result) else probes }
+                        // Its session check passed: the sign-in works again (paired on the host meanwhile).
+                        if (result == MachineProbe.Online) clearSignInRejected(environment.id)
                         considerAutoConnect()
                     }
                 }
@@ -2717,7 +2737,7 @@ class TrefoilViewModel internal constructor(
         if (_sshLogin.value != null || _sshHostKey.value != null) return null
         if (state.value.connection in setOf(ConnectionStatus.Connected, ConnectionStatus.Connecting, ConnectionStatus.Reconnecting)) return null
         val lastUsedId = prefs.getString(LAST_ENVIRONMENT, null) ?: return null
-        val environment = _environments.value.firstOrNull { it.id == lastUsedId } ?: return null
+        val environment = _environments.value.firstOrNull { it.id == lastUsedId }?.takeIf { !signInRejected(it.id) } ?: return null
         val attempt = startConnect(environment, quiet = true) ?: return null
         return Triple(environment.id, attempt, connectionEpoch)
     }
@@ -2797,6 +2817,8 @@ class TrefoilViewModel internal constructor(
      */
     private fun scheduleAutoReconnect(environment: SavedEnvironment, immediate: Boolean = false) {
         autoReconnectJob?.cancel(); autoReconnectJob = null
+        // A rejected sign-in only gets worse with retries: the user pairs again or connects on purpose.
+        if (signInRejected(environment.id)) { if (reconnectWhenOnline?.id == environment.id) reconnectWhenOnline = null; return }
         if (!networkAvailable) { reconnectWhenOnline = environment; return }
         reconnectWhenOnline = null
         var epoch = connectionEpoch
@@ -2807,7 +2829,8 @@ class TrefoilViewModel internal constructor(
                 autoReconnectWaiting = true
                 delay(wait)
                 autoReconnectWaiting = false
-                if (!(foreground || keepAlive) || epoch != connectionEpoch || _sshLogin.value != null || _environments.value.none { it.id == environment.id }) return@launch
+                if (!(foreground || keepAlive) || epoch != connectionEpoch || _sshLogin.value != null || _environments.value.none { it.id == environment.id } ||
+                    signInRejected(environment.id)) return@launch
                 if (!networkAvailable) { reconnectWhenOnline = environment; return@launch }
                 val attempt = connectionAction("Connection lost. Check the network and server, then reconnect.") {
                     connectThroughPlan(environment, interactive = false)
@@ -2816,6 +2839,7 @@ class TrefoilViewModel internal constructor(
                 attempt.join()
                 if (epoch != connectionEpoch) return@launch
                 if (state.value.connection == ConnectionStatus.Connected && state.value.environment?.id == environment.id) return@launch
+                if (signInRejected(environment.id)) return@launch
             }
         }
     }
@@ -3014,6 +3038,10 @@ internal fun launchEvidence(state: ClientState): Pair<String, Set<String>>? =
     state.environment?.id?.takeIf { state.connection == ConnectionStatus.Connected && state.shellLive }?.let { it to state.threads.mapTo(HashSet()) { t -> t.id } }
 /** A direct connect that never got as far as a successful session check, for reachability reasons only ([ConnectFailure]). */
 internal fun Exception.isUnreachableFailure(): Boolean = this is PairingException && failure == ConnectFailure.Unreachable
+/** The host rejected the saved sign-in: the same token fails on every route, so only pairing again can help. */
+internal fun Exception.isAuthRejectedFailure(): Boolean = this is PairingException && failure == ConnectFailure.AuthRejected
+/** [this] failure, unless only [other] is the host's rejection of the saved sign-in: that needs the user, so it is reported. */
+internal fun Exception?.orRejection(other: Exception?): Exception? = if (this?.isAuthRejectedFailure() != true && other?.isAuthRejectedFailure() == true) other else this
 
 /** Every route before SSH failed, SSH is the last option and its login is not saved. */
 internal class SshLoginRequired(val input: SshConnectionInput) : Exception("SSH login required")
@@ -3060,7 +3088,7 @@ internal suspend fun walkConnectionPlan(
             catch (e: CancellationException) { throw e }
             catch (e: SshHostKeyException) { throw e }
             catch (e: MachineRemovedException) { throw e }
-            catch (e: Exception) { failure = e }
+            catch (e: Exception) { failure = e.orRejection(failure) }
         } else {
             val run = plan.drop(index).takeWhile { it.kind != RouteKind.Ssh }
             index += run.size
@@ -3068,7 +3096,7 @@ internal suspend fun walkConnectionPlan(
             try { direct(run); return PlanOutcome.Connected }
             catch (e: CancellationException) { throw e }
             catch (e: MachineRemovedException) { throw e }
-            catch (e: Exception) { failure = e }
+            catch (e: Exception) { failure = e.orRejection(failure) }
         }
     }
     throw failure ?: PairingException("Could not connect")

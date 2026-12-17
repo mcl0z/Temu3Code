@@ -25,9 +25,11 @@ import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.tr
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.focusRing
+import com.tajchert.trefoil.ui.adaptive.TfTooltip
 
 /**
- * Thread-header entry point for the ports screen: "Dev server :5173", or "N dev servers" for several.
+ * Thread-header entry point for the ports screen: the globe and ":5173", or the globe and the count for several.
+ * The full wording ("2 dev servers") is the content description and the tooltip.
  * [servers] are the ones owned by this thread; the chip draws nothing when there are none.
  */
 @Composable
@@ -35,15 +37,17 @@ fun ThreadPortsChip(servers: List<DiscoveredLocalServer>, onClick: () -> Unit, m
     val ports = chipPorts(servers)
     if (ports.isEmpty()) return
     val c = Tf.colors
-    val label = if (ports.size == 1) tr("Dev server :${ports[0]}", "开发服务 :${ports[0]}") else tr("${ports.size} dev servers", "${ports.size} 个开发服务")
+    val label = if (ports.size == 1) ":${ports[0]}" else "${ports.size}"
     val description = if (ports.size == 1) tr("Dev server on port ${ports[0]}. Show dev servers.", "端口 ${ports[0]} 上的开发服务，查看开发服务。") else tr("${ports.size} dev servers running. Show dev servers.", "运行中的 ${ports.size} 个开发服务，查看开发服务。")
-    Surface(
-        onClick = onClick, shape = RoundedCornerShape(16.dp), color = c.s2, contentColor = c.text,
-        modifier = modifier.padding(end = 2.dp).focusRing(RoundedCornerShape(16.dp)).handPointer().semantics { contentDescription = description; role = Role.Button },
-    ) {
-        Row(Modifier.height(32.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Icon(TfIcons.Globe, null, Modifier.size(16.dp))
-            RollingNumericText(label, style = TrefoilType.meta, color = c.text)
+    TfTooltip(description) {
+        Surface(
+            onClick = onClick, shape = RoundedCornerShape(16.dp), color = c.s2, contentColor = c.text,
+            modifier = modifier.padding(end = 2.dp).focusRing(RoundedCornerShape(16.dp)).handPointer().semantics { contentDescription = description; role = Role.Button },
+        ) {
+            Row(Modifier.height(32.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Icon(TfIcons.Globe, null, Modifier.size(16.dp))
+                RollingNumericText(label, style = TrefoilType.meta, color = c.text)
+            }
         }
     }
 }

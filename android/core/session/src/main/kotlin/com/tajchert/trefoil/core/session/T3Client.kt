@@ -528,6 +528,8 @@ class T3Client(
      * [credentialFailureReason]: why a 401 rejected the credential; a known reason replaces the generic text.
      */
     private class HttpFailure(val status: Int, val dpopRetry: Boolean = false, val body: JsonObject? = null, val credentialFailureReason: String? = null) : IllegalStateException(when {
+        // A replay or clock miss that survived its one retry with a fresh proof: not a verdict on the sign-in.
+        dpopRetry -> DPOP_PROOF_REFUSED
         status == 401 && credentialFailureReason in KNOWN_CREDENTIAL_FAILURES -> credentialFailureMessage(credentialFailureReason)
         status == 401 || status == 403 -> "Authorization expired or denied; pair again"
         else -> "Server HTTP error $status"
@@ -683,14 +685,20 @@ class T3Client(
                 val session = try { authorizedFetch(environment, "GET", base.resolve("/api/auth/session")!!) }
                 catch (error: CancellationException) { throw error }
                 catch (error: HttpFailure) {
-                    if (error.status == 401 || error.status == 403) throw RouteSelectionFailed(ConnectFailure.AuthRejected, error)
-                    failures[index] = error; kinds[index] = ConnectFailure.Unreachable; answered[index] = true; continue
+                    // T3's own verdict on the credential holds on every route; a bare refusal may be a proxy on this one.
+                    if (error.status == 401 && error.credentialFailureReason != null) throw RouteSelectionFailed(ConnectFailure.AuthRejected, error)
+                    val refused = (error.status == 401 || error.status == 403) && !error.dpopRetry
+                    failures[index] = error; kinds[index] = if (refused) ConnectFailure.Denied else ConnectFailure.Unreachable; answered[index] = true; continue
                 }
-                catch (error: DpopKeyUnavailable) { throw RouteSelectionFailed(ConnectFailure.AuthRejected, error) }
-                catch (error: TokenRenewalRejected) { throw RouteSelectionFailed(ConnectFailure.AuthRejected, error) }
+                // This device's key is a local problem, the same on every route; it may come back (a locked keystore).
+                catch (error: DpopKeyUnavailable) { throw RouteSelectionFailed(ConnectFailure.Other, error) }
+                catch (error: TokenRenewalRejected) {
+                    if (error.credentialFailureReason != null) throw RouteSelectionFailed(ConnectFailure.AuthRejected, error)
+                    failures[index] = error; kinds[index] = ConnectFailure.Denied; answered[index] = true; continue
+                }
                 catch (error: Exception) { failures[index] = error; kinds[index] = ConnectFailure.Unreachable; answered[index] = true; continue }
                 if (session["authenticated"]?.jsonPrimitive?.booleanOrNull != true)
-                    throw RouteSelectionFailed(ConnectFailure.AuthRejected, IllegalArgumentException("Authorization expired; pair again"))
+                    throw RouteSelectionFailed(ConnectFailure.AuthRejected, PairingException(credentialFailureMessage(null), ConnectFailure.AuthRejected))
                 return@coroutineScope SelectedRoute(routes[index], base, session, ackWindows.get(index), slimShells.get(index) == 1)
             }
             routes.indices.forEach { index ->

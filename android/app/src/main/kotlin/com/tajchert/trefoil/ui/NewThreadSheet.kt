@@ -9,17 +9,22 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.LocalTextSelectionColors
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.KeyEventType
@@ -27,6 +32,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import com.tajchert.trefoil.ui.shell.isStartThreadChord
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -35,6 +41,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -195,7 +202,7 @@ private val NEW_THREAD_TWO_PANE_HEIGHT = 520.dp
 private val NEW_THREAD_DIRECTORY_COLUMN_WIDTH = 296.dp
 
 /** Sheet body, separate from the [ModalBottomSheet] chrome so it renders and tests standalone. */
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 internal fun NewThreadSheetContent(
     state: ClientState, dismiss: () -> Unit, start: (ThreadDraft, String) -> Unit, modifier: Modifier = Modifier, initiallyCollapsed: Boolean? = null,
@@ -493,16 +500,42 @@ internal fun NewThreadSheetContent(
             }
         }
         Column(Modifier.padding(top = if (activeSlash != null && (sheetSlashItems.isNotEmpty() || sheetSlashScanning)) 0.dp else top).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(c.s1).border(1.dp, c.line, RoundedCornerShape(24.dp))) {
-            TextField(
-                promptValue, { promptEdit = it; if (it.text != prompt) { prompt = it.text; touched = true; persist(text = it.text) } }, Modifier.fillMaxWidth().heightIn(min = 140.dp).onFocusChanged { if (it.isFocused && collapsesPicker && hasDirectory) collapsePicker() }, minLines = 5, maxLines = 10, enabled = !state.busy && !launchingProject && loaded,
-                textStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 17.sp, lineHeight = 24.sp),
-                placeholder = { Text(tr("What should the agent do?", "让代理帮你做什么？"), fontSize = 17.sp, lineHeight = 24.sp) },
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent, disabledContainerColor = Color.Transparent,
-                    focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent, disabledIndicatorColor = Color.Transparent,
-                    cursorColor = c.accent, focusedPlaceholderColor = c.muted, unfocusedPlaceholderColor = c.muted,
-                ),
+            val promptEditable = !state.busy && !launchingProject && loaded
+            val promptStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 17.sp, lineHeight = 24.sp)
+            val promptColors = TextFieldDefaults.colors(
+                focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent, disabledContainerColor = Color.Transparent,
+                focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent, disabledIndicatorColor = Color.Transparent,
+                cursorColor = c.accent, focusedPlaceholderColor = c.muted, unfocusedPlaceholderColor = c.muted,
             )
+            val promptInteraction = remember { MutableInteractionSource() }
+            val promptFocused by promptInteraction.collectIsFocusedAsState()
+            val promptScroll = rememberMultilineFieldScroll(promptValue, 10, promptStyle, verticalPadding = 32.dp)
+            CompositionLocalProvider(LocalTextSelectionColors provides promptColors.textSelectionColors) {
+                BasicTextField(
+                    value = promptValue,
+                    onValueChange = { promptEdit = it; if (it.text != prompt) { prompt = it.text; touched = true; persist(text = it.text) } },
+                    modifier = Modifier.fillMaxWidth().defaultMinSize(TextFieldDefaults.MinWidth, TextFieldDefaults.MinHeight).heightIn(min = 140.dp).then(promptScroll.modifier)
+                        .onFocusChanged { if (it.isFocused && collapsesPicker && hasDirectory) collapsePicker() },
+                    enabled = promptEditable,
+                    minLines = 5,
+                    interactionSource = promptInteraction,
+                    onTextLayout = promptScroll.onTextLayout,
+                    textStyle = promptStyle.copy(color = when { !promptEditable -> promptColors.disabledTextColor; promptFocused -> promptColors.focusedTextColor; else -> promptColors.unfocusedTextColor }),
+                    cursorBrush = SolidColor(promptColors.cursorColor),
+                    decorationBox = { inner ->
+                        TextFieldDefaults.DecorationBox(
+                            value = promptValue.text,
+                            innerTextField = { Box(promptScroll.textModifier) { inner() } },
+                            enabled = promptEditable,
+                            singleLine = false,
+                            visualTransformation = VisualTransformation.None,
+                            interactionSource = promptInteraction,
+                            placeholder = { Text(tr("What should the agent do?", "让代理帮你做什么？"), fontSize = 17.sp, lineHeight = 24.sp) },
+                            colors = promptColors,
+                        )
+                    },
+                )
+            }
             Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 8.dp, top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                 Spacer(Modifier.weight(1f))
                 val startLabel = tr("Start", "开始")
@@ -524,7 +557,14 @@ internal fun NewThreadSheetContent(
             var modeMenu by remember { mutableStateOf(false) }
             Box {
                 val modelsLoading = modelPickerLoading(state.models, state.connection)
-                SheetPill(modelPillLabel(model, explicitOptions, modelsLoading, empty = tr("No models", "暂无模型")), TfIcons.Sparkle, modelPillDescription(model, explicitOptions, modelsLoading), enabled = state.models.isNotEmpty() || modelsLoading) { modelMenu = true }
+                val driver = modelDriver(model, state.providers)
+                SheetPill(
+                    label = modelPillLabel(model, explicitOptions, modelsLoading, empty = tr("No models", "暂无模型")),
+                    icon = TfIcons.Sparkle,
+                    description = modelPillDescription(model, explicitOptions, modelsLoading),
+                    enabled = state.models.isNotEmpty() || modelsLoading,
+                    leading = { ModelPillIcon(driver, 16.dp) },
+                ) { modelMenu = true }
             }
             if (model != null && reasoning != null) {
                 val choices = reasoning.selectableChoices
@@ -655,7 +695,7 @@ internal fun ProjectRow(project: Project, selected: Boolean, lastActive: String?
 }
 
 @Composable
-private fun SheetPill(label: String?, icon: ImageVector, description: String, enabled: Boolean = true, onClick: () -> Unit) {
+private fun SheetPill(label: String?, icon: ImageVector, description: String, enabled: Boolean = true, leading: (@Composable () -> Unit)? = null, onClick: () -> Unit) {
     val c = Tf.colors
     val shape = RoundedCornerShape(18.dp)
     Row(
@@ -663,7 +703,8 @@ private fun SheetPill(label: String?, icon: ImageVector, description: String, en
             .semantics(mergeDescendants = true) { contentDescription = description }.padding(horizontal = if (label == null) 10.dp else 12.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (label == null) 4.dp else 6.dp),
     ) {
-        Icon(icon, null, Modifier.size(if (label == null) 18.dp else 14.dp), tint = if (enabled) c.text else c.muted)
+        if (leading != null) Box(Modifier.alpha(if (enabled) 1f else .5f)) { leading() }
+        else Icon(icon, null, Modifier.size(if (label == null) 18.dp else 14.dp), tint = if (enabled) c.text else c.muted)
         if (label != null) Text(label, Modifier.weight(1f, fill = false), style = TrefoilType.meta, color = if (enabled) c.text else c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Icon(TfIcons.ChevronDown, null, Modifier.size(14.dp), tint = c.muted)
     }

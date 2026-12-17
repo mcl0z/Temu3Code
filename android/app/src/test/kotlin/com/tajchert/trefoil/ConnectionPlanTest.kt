@@ -98,6 +98,41 @@ class ConnectionPlanTest {
         assertTrue(walk.calls.isEmpty())
     }
 
+    @Test fun aRejectedSignInIsReportedOverALaterRoutesFailure() = runBlocking {
+        val rejected = PairingException("This device was revoked; pair again.", ConnectFailure.AuthRejected)
+        val unreachable = PairingException("T3 connection timed out.", ConnectFailure.Unreachable)
+        // SSH rejected, then the tunnel unreachable: the rejection is what the user must act on.
+        val calls = mutableListOf<String>()
+        val viaSsh = runCatching {
+            walkConnectionPlan(listOf(lan, ssh, tunnel), true, {},
+                direct = { routes -> calls += routes.joinToString(",") { it.kind.name }; throw unreachable },
+                ssh = { calls += "ssh"; throw rejected })
+        }.exceptionOrNull()
+        assertSame(rejected, viaSsh)
+        assertEquals("Every route is still tried", listOf("Lan", "ssh", "Tunnel"), calls)
+        // A direct rejection, then a failing SSH step: the same.
+        val direct = runCatching {
+            walkConnectionPlan(listOf(lan, ssh), true, {}, direct = { throw rejected }, ssh = { throw IllegalStateException("SSH tunnel closed") })
+        }.exceptionOrNull()
+        assertSame(rejected, direct)
+        // A later route that connects wins over an earlier rejection.
+        assertEquals(PlanOutcome.Connected, walkConnectionPlan(listOf(lan, ssh), true, {}, direct = { throw rejected }, ssh = {}))
+        // A bare refusal (perhaps a proxy) is an ordinary failed step.
+        val denied = PairingException("Authorization expired or denied; pair again", ConnectFailure.Denied)
+        assertSame(unreachable, runCatching { walkConnectionPlan(listOf(lan, ssh), true, {}, direct = { throw denied }, ssh = { throw unreachable }) }.exceptionOrNull())
+    }
+
+    @Test fun aRejectionOutranksAnyOtherFailureWhicheverCameFirst() {
+        val rejected = PairingException("Session expired; pair again.", ConnectFailure.AuthRejected)
+        val other = PairingException("T3 connection timed out.", ConnectFailure.Unreachable)
+        val later = IllegalStateException("later")
+        assertSame(rejected, rejected.orRejection(later))
+        assertSame(rejected, other.orRejection(rejected))
+        assertSame(other, other.orRejection(later))
+        assertSame(rejected, (null as Exception?).orRejection(rejected))
+        assertNull((null as Exception?).orRejection(later))
+    }
+
     @Test fun hintsArePersistedOnlyWhenTheyChangeTheMachine() {
         val env = SavedEnvironment("env", "Mac", "https://mac.example/", "token")
         val other = SavedEnvironment("other", "Other", "https://other.example/", "token")

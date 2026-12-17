@@ -217,17 +217,33 @@ class RouteConnectTest {
         assertFalse("The bearer never reaches a route that answered as another machine", stranger.tokenSent())
     }
 
-    @Test fun rejectedTokenStopsBeforeLaterRoutes() = runBlocking {
-        val lan = Host(session = json("""{"error":"unauthorized"}""", 401)); val tunnel = Host()
-        val client = client()
-        try { client.connect(environment(lan.url), listOf(lan.route(RouteKind.Lan, RouteSource.Paired), tunnel.route(RouteKind.Tunnel))); fail("A rejected token must stop") }
-        catch (error: PairingException) { assertEquals("Authorization expired or denied; pair again", error.message) }
-        assertFalse("The token is dead on every route of the host", tunnel.tokenSent())
-        assertEquals(ConnectionStatus.Error, client.state.value.connection)
-        assertNull(client.state.value.activeRoute)
-        val forbidden = Host(session = json("{}", 403)); val other = Host()
-        try { client.connect(environment(forbidden.url), listOf(forbidden.route(RouteKind.Lan), other.route(RouteKind.Tunnel))); fail("403 must stop") } catch (_: PairingException) { }
-        assertFalse(other.tokenSent())
+    @Test fun aHostRejectionStopsBeforeLaterRoutes() = runBlocking {
+        // T3 itself refused the credential (its `credentialFailureReason`, or an unauthenticated session): dead on every route.
+        val revoked = json("""{"_tag":"EnvironmentAuthInvalidError","code":"auth_invalid","reason":"invalid_credential","credentialFailureReason":"session_revoked"}""", 401)
+        for (session in listOf(revoked, json("""{"authenticated":false}"""))) {
+            val lan = Host(session = session); val tunnel = Host()
+            val client = client()
+            try { client.connect(environment(lan.url), listOf(lan.route(RouteKind.Lan, RouteSource.Paired), tunnel.route(RouteKind.Tunnel))); fail("A rejected token must stop") }
+            catch (error: PairingException) { assertEquals(ConnectFailure.AuthRejected, error.failure) }
+            assertFalse("The token is dead on every route of the host", tunnel.tokenSent())
+            assertEquals(ConnectionStatus.Error, client.state.value.connection)
+            assertNull(client.state.value.activeRoute)
+        }
+    }
+
+    @Test fun aBareRefusalOnOneRouteFallsBackToTheNextRoute() = runBlocking {
+        // A proxy guarding /api/* on one route (Cloudflare Access, a WAF) says nothing about the saved sign-in.
+        for (refusal in listOf(json("""{"error":"unauthorized"}""", 401), json("{}", 403))) {
+            val lan = Host(session = refusal); val tunnel = Host()
+            val client = client()
+            client.connect(environment(lan.url), listOf(lan.route(RouteKind.Lan, RouteSource.Paired), tunnel.route(RouteKind.Tunnel)))
+            assertEquals(RouteKind.Tunnel, client.state.value.activeRoute?.kind)
+            assertEquals(ConnectionStatus.Connected, client.state.value.connection)
+        }
+        // Refused on its only route: reported, but not as a rejected sign-in.
+        val guarded = Host(session = json("""{"error":"unauthorized"}""", 401))
+        try { client().connect(environment(guarded.url), listOf(guarded.route(RouteKind.Lan))); fail("Refused") }
+        catch (error: PairingException) { assertEquals(ConnectFailure.Denied, error.failure); assertEquals("Authorization expired or denied; pair again", error.message) }
     }
 
     @Test fun aSilentRouteNeverHidesARefusalAndATunnelRefusalNeverOutranksTheDirectRoutes() = runBlocking {
@@ -274,8 +290,10 @@ class RouteConnectTest {
         assertEquals(ConnectFailure.Unreachable, failure(environment(broken.url), listOf(broken.route(RouteKind.Lan), closed.route(RouteKind.Tunnel))))
         val failingSession = Host(session = json("oops", 500))
         assertEquals(ConnectFailure.Unreachable, failure(environment(failingSession.url), listOf(failingSession.route(RouteKind.Lan))))
-        // The descriptor answers in time but the saved sign-in is rejected: actionable, never "offline".
-        val rejected = Host(session = json("""{"error":"unauthorized"}""", 401))
+        // The descriptor answers in time but the session check is refused: actionable, never "offline".
+        val refused = Host(session = json("""{"error":"unauthorized"}""", 401))
+        assertEquals(ConnectFailure.Denied, failure(environment(refused.url), listOf(refused.route(RouteKind.Lan))))
+        val rejected = Host(session = json("""{"reason":"invalid_credential","credentialFailureReason":"session_expired"}""", 401))
         assertEquals(ConnectFailure.AuthRejected, failure(environment(rejected.url), listOf(rejected.route(RouteKind.Lan))))
         val signedOut = Host(session = json("""{"authenticated":false}"""))
         assertEquals(ConnectFailure.AuthRejected, failure(environment(signedOut.url), listOf(signedOut.route(RouteKind.Lan))))

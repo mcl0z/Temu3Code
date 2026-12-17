@@ -646,6 +646,7 @@ class MainActivity : ComponentActivity() {
         val sshLogin by model.sshLogin.collectAsStateWithLifecycle()
         val connectionAttempt by model.connectionAttempt.collectAsStateWithLifecycle()
         val machineProbes by model.machineProbes.collectAsStateWithLifecycle()
+        val authRejected by model.authRejected.collectAsStateWithLifecycle()
         val usage by model.usage.collectAsStateWithLifecycle()
         val issueList by model.issues.collectAsStateWithLifecycle()
         val issueDetail by model.issueDetail.collectAsStateWithLifecycle()
@@ -930,6 +931,7 @@ class MainActivity : ComponentActivity() {
                     onHtmlPreviewTheme = model::setHtmlPreviewTheme,
                     usageOpenRequest = usageRequest,
                     pairLinkRequest = pairLinkRequest,
+                    authRejected = authRejected,
                     openedThread = openedThread,
                     onOpenedThreadShown = model::consumeOpenedThread,
                     usage = usage,
