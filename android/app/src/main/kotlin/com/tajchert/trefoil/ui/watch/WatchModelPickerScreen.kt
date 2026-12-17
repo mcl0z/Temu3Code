@@ -1,6 +1,16 @@
 package com.tajchert.trefoil.ui.watch
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,8 +29,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -92,13 +103,32 @@ internal fun WatchModelPickerScreen(
     }
 
     val activeTitle = highlighted?.let { it.shortName ?: it.label }
-    val quotaProvider = remember(multiProvider, activeTab, catalog.sections, highlighted, state.providers) {
+    val providersById = remember(state.providers) { state.providers.associateBy { it.instanceId } }
+    val driverByInstanceId = remember(state.providers) {
+        buildMap(state.providers.size) {
+            state.providers.forEach { p ->
+                put(p.instanceId, providerDriver(p.instanceId, state.providers))
+            }
+        }
+    }
+    val headerByInstanceId = remember(state.providers) {
+        buildMap(state.providers.size) {
+            state.providers.forEach { p ->
+                put(p.instanceId, instanceHeader(p.instanceId, state.providers))
+            }
+        }
+    }
+    val animationsOff = rememberAnimationsOff()
+    val colorSpec = remember(animationsOff) {
+        if (animationsOff) snap<Color>() else tween<Color>(160, easing = EmphasizedDecelerate)
+    }
+    val quotaProvider = remember(multiProvider, activeTab, catalog.sections, highlighted, providersById) {
         val targetId = when {
             !multiProvider -> catalog.sections.firstOrNull()?.instanceId
             activeTab != FAVOURITES_TAB -> activeTab
             else -> highlighted?.instanceId
         }
-        targetId?.let { id -> state.providers.firstOrNull { it.instanceId == id } }
+        targetId?.let { providersById[it] }
             ?.takeIf { it.usageLimits?.windows?.isNotEmpty() == true }
     }
     WatchPageScaffold(
@@ -153,11 +183,19 @@ internal fun WatchModelPickerScreen(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     val favSelected = activeTab == FAVOURITES_TAB
+                    val favBg by animateColorAsState(if (favSelected) c.accent else c.s2, colorSpec, label = "wmFavBg")
+                    val favBorder by animateColorAsState(if (favSelected) c.accent else c.line, colorSpec, label = "wmFavBorder")
+                    val favFg by animateColorAsState(if (favSelected) c.onAccent else c.text, colorSpec, label = "wmFavFg")
+                    val favIcon by animateColorAsState(if (favSelected) c.onAccent else c.amber, colorSpec, label = "wmFavIcon")
                     Surface(
-                        modifier = Modifier.height(28.dp).clip(CircleShape).clickable { selectedTab = FAVOURITES_TAB },
+                        modifier = Modifier
+                            .height(28.dp)
+                            .tactileSpringPress(pressedScale = 0.93f)
+                            .clip(CircleShape)
+                            .clickable { selectedTab = FAVOURITES_TAB },
                         shape = CircleShape,
-                        color = if (favSelected) c.accent else c.s2,
-                        border = BorderStroke(1.dp, if (favSelected) c.accent else c.line),
+                        color = favBg,
+                        border = BorderStroke(1.dp, favBorder),
                     ) {
                         Row(
                             Modifier.padding(horizontal = 9.dp),
@@ -168,25 +206,32 @@ internal fun WatchModelPickerScreen(
                                 TfIcons.StarFilled,
                                 null,
                                 Modifier.size(12.dp),
-                                tint = if (favSelected) c.onAccent else c.amber,
+                                tint = favIcon,
                             )
                             Text(
                                 text = tr("Fav", "收藏") + if (catalog.favorites.isNotEmpty()) " ${catalog.favorites.size}" else "",
                                 style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
-                                color = if (favSelected) c.onAccent else c.text,
+                                color = favFg,
                                 maxLines = 1,
                             )
                         }
                     }
                     catalog.sections.forEach { section ->
                         val tabSel = activeTab == section.instanceId
-                        val providerObj = state.providers.firstOrNull { it.instanceId == section.instanceId }
+                        val providerObj = providersById[section.instanceId]
                         val tabQuota = remember(providerObj) { providerObj?.let(::watchProviderTightestPercent) }
+                        val tabBg by animateColorAsState(if (tabSel) c.accent else c.s2, colorSpec, label = "wmTabBg")
+                        val tabBorder by animateColorAsState(if (tabSel) c.accent else c.line, colorSpec, label = "wmTabBorder")
+                        val tabFg by animateColorAsState(if (tabSel) c.onAccent else c.text, colorSpec, label = "wmTabFg")
                         Surface(
-                            modifier = Modifier.height(28.dp).clip(CircleShape).clickable { selectedTab = section.instanceId },
+                            modifier = Modifier
+                                .height(28.dp)
+                                .tactileSpringPress(pressedScale = 0.93f)
+                                .clip(CircleShape)
+                                .clickable { selectedTab = section.instanceId },
                             shape = CircleShape,
-                            color = if (tabSel) c.accent else c.s2,
-                            border = BorderStroke(1.dp, if (tabSel) c.accent else c.line),
+                            color = tabBg,
+                            border = BorderStroke(1.dp, tabBorder),
                         ) {
                             Row(
                                 Modifier.padding(horizontal = 9.dp),
@@ -197,7 +242,7 @@ internal fun WatchModelPickerScreen(
                                 Text(
                                     text = section.title,
                                     style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
-                                    color = if (tabSel) c.onAccent else c.text,
+                                    color = tabFg,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -263,8 +308,8 @@ internal fun WatchModelPickerScreen(
                     items(searchResults, key = { "wms:${it.instanceId}:${it.model}" }) { opt ->
                         WatchFlatModelRow(
                             option = opt,
-                            providerLabel = instanceHeader(opt.instanceId, state.providers).takeIf { multiProvider },
-                            driver = providerDriver(opt.instanceId, state.providers),
+                            providerLabel = (headerByInstanceId[opt.instanceId] ?: instanceHeader(opt.instanceId, state.providers)).takeIf { multiProvider },
+                            driver = driverByInstanceId[opt.instanceId] ?: providerDriver(opt.instanceId, state.providers),
                             selected = opt.sameModelAs(highlighted),
                             starred = state.modelPreferences.isFavorite(opt),
                             canStar = state.canWriteSettings,
@@ -282,7 +327,7 @@ internal fun WatchModelPickerScreen(
                         WatchFlatModelRow(
                             option = opt,
                             providerLabel = null,
-                            driver = providerDriver(opt.instanceId, state.providers),
+                            driver = driverByInstanceId[opt.instanceId] ?: providerDriver(opt.instanceId, state.providers),
                             selected = opt.sameModelAs(highlighted),
                             starred = true,
                             canStar = state.canWriteSettings,
@@ -308,8 +353,8 @@ internal fun WatchModelPickerScreen(
                     items(catalog.favorites, key = { "wmf:${it.instanceId}:${it.model}" }) { opt ->
                         WatchFlatModelRow(
                             option = opt,
-                            providerLabel = instanceHeader(opt.instanceId, state.providers),
-                            driver = providerDriver(opt.instanceId, state.providers),
+                            providerLabel = headerByInstanceId[opt.instanceId] ?: instanceHeader(opt.instanceId, state.providers),
+                            driver = driverByInstanceId[opt.instanceId] ?: providerDriver(opt.instanceId, state.providers),
                             selected = opt.sameModelAs(highlighted),
                             starred = true,
                             canStar = state.canWriteSettings,
@@ -339,6 +384,10 @@ internal fun WatchModelOptionsCard(
     onDone: (() -> Unit)? = null,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
+    val colorSpec = remember(animationsOff) {
+        if (animationsOff) snap<Color>() else tween<Color>(160, easing = EmphasizedDecelerate)
+    }
     val driver = remember(model, providers) { providerDriver(model.instanceId, providers) }
     val reasoning = model.reasoning?.takeIf { it.selectableChoices.isNotEmpty() }
     val fast = model.fastMode
@@ -366,7 +415,10 @@ internal fun WatchModelOptionsCard(
                 )
                 if (onDone != null) {
                     Surface(
-                        modifier = Modifier.clip(CircleShape).clickable(onClick = onDone),
+                        modifier = Modifier
+                            .tactileSpringPress(pressedScale = 0.92f)
+                            .clip(CircleShape)
+                            .clickable(onClick = onDone),
                         shape = CircleShape,
                         color = c.accent,
                         contentColor = c.onAccent,
@@ -390,14 +442,19 @@ internal fun WatchModelOptionsCard(
                     choices.forEachIndexed { idx, choice ->
                         val active = choice.id == resolved
                         val bars = effortBarCount(idx, choices.size)
+                        val chipBg by animateColorAsState(if (active) c.accent else c.s2, colorSpec, label = "wmEffortBg")
+                        val chipBorder by animateColorAsState(if (active) c.accent else c.line, colorSpec, label = "wmEffortBorder")
+                        val chipIcon by animateColorAsState(if (active) c.onAccent else c.muted, colorSpec, label = "wmEffortIcon")
+                        val chipText by animateColorAsState(if (active) c.onAccent else c.text, colorSpec, label = "wmEffortText")
                         Surface(
                             modifier = Modifier
                                 .height(26.dp)
+                                .tactileSpringPress(enabled = enabled, pressedScale = 0.93f)
                                 .clip(CircleShape)
                                 .clickable(enabled = enabled) { onSetOption(reasoning.id, choice.id) },
                             shape = CircleShape,
-                            color = if (active) c.accent else c.s2,
-                            border = BorderStroke(1.dp, if (active) c.accent else c.line),
+                            color = chipBg,
+                            border = BorderStroke(1.dp, chipBorder),
                         ) {
                             Row(
                                 Modifier.padding(horizontal = 8.dp),
@@ -408,12 +465,12 @@ internal fun WatchModelOptionsCard(
                                     TfIcons.effort(bars),
                                     null,
                                     Modifier.size(12.dp),
-                                    tint = if (active) c.onAccent else c.muted,
+                                    tint = chipIcon,
                                 )
                                 Text(
                                     text = watchCompactEffortLabel(choice.id, choice.label),
                                     style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
-                                    color = if (active) c.onAccent else c.text,
+                                    color = chipText,
                                     maxLines = 1,
                                 )
                             }
@@ -462,6 +519,10 @@ private fun LazyListScope.watchFamilyItems(
         }
         item(key = "wmfam:${section.instanceId}:${family.key}") {
             val c = Tf.colors
+            val animationsOff = rememberAnimationsOff()
+            val colorSpec = remember(animationsOff) {
+                if (animationsOff) snap<Color>() else tween<Color>(160, easing = EmphasizedDecelerate)
+            }
             val multi = family.versions.size > 1
             val selectedMember = family.versions.firstOrNull { it.sameModelAs(highlighted) }
             val shown = selectedMember ?: family.latest
@@ -470,13 +531,29 @@ private fun LazyListScope.watchFamilyItems(
             val title = if (multi) family.name else (family.latest.shortName ?: family.latest.label)
             val verText = versionLabel(shown) ?: shown.shortName ?: shown.label
             val starred = prefs.isFavorite(shown)
+            val isSelected = selectedMember != null
+            val rowBg by animateColorAsState(if (isSelected) c.accent.copy(alpha = 0.20f) else c.s2, colorSpec, label = "wmFamBg")
+            val rowBorder by animateColorAsState(if (isSelected) c.accent else Color.Transparent, colorSpec, label = "wmFamBorder")
+            val chevronDeg by animateFloatAsState(
+                targetValue = if (expanded) 180f else 0f,
+                animationSpec = if (animationsOff) snap() else TfMotion.SpatialSpring,
+                label = "wmFamChevron",
+            )
+            val versionsEnter = remember(animationsOff) {
+                if (animationsOff) EnterTransition.None
+                else expandVertically(TfMotion.SpatialIntSizeSpring) + fadeIn(tween(150, easing = EmphasizedDecelerate))
+            }
+            val versionsExit = remember(animationsOff) {
+                if (animationsOff) ExitTransition.None
+                else shrinkVertically(TfMotion.SpatialIntSizeSpring) + fadeOut(tween(110, easing = EmphasizedAccelerate))
+            }
 
             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Surface(
                     onClick = { onPick(shown) },
                     shape = RoundedCornerShape(18.dp),
-                    color = if (selectedMember != null) c.accent.copy(alpha = 0.20f) else c.s2,
-                    border = if (selectedMember != null) BorderStroke(1.dp, c.accent) else null,
+                    color = rowBg,
+                    border = if (isSelected || rowBorder.alpha > 0.01f) BorderStroke(1.dp, rowBorder) else null,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
                 ) {
                     Row(
@@ -488,8 +565,8 @@ private fun LazyListScope.watchFamilyItems(
                         Column(Modifier.weight(1f)) {
                             Text(
                                 text = title,
-                                style = TrefoilType.rowTitle.copy(fontSize = 12.sp, fontWeight = if (selectedMember != null) FontWeight.SemiBold else FontWeight.Medium),
-                                color = if (selectedMember != null) c.accent else c.text,
+                                style = TrefoilType.rowTitle.copy(fontSize = 12.sp, fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium),
+                                color = if (isSelected) c.accent else c.text,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -497,7 +574,7 @@ private fun LazyListScope.watchFamilyItems(
                                 Text(
                                     text = verText,
                                     style = TrefoilType.meta.copy(fontSize = 10.sp),
-                                    color = if (selectedMember != null) c.accent.copy(alpha = 0.85f) else c.muted,
+                                    color = if (isSelected) c.accent.copy(alpha = 0.85f) else c.muted,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -507,6 +584,7 @@ private fun LazyListScope.watchFamilyItems(
                             Box(
                                 Modifier
                                     .size(26.dp)
+                                    .tactileSpringPress(pressedScale = 0.90f)
                                     .clip(CircleShape)
                                     .background(c.s1)
                                     .clickable { expandedFamilies[stateKey] = !expanded },
@@ -515,7 +593,7 @@ private fun LazyListScope.watchFamilyItems(
                                 Icon(
                                     imageVector = TfIcons.ChevronDown,
                                     contentDescription = tr("Versions", "版本"),
-                                    modifier = Modifier.size(13.dp).rotate(if (expanded) 180f else 0f),
+                                    modifier = Modifier.size(13.dp).graphicsLayer { rotationZ = chevronDeg },
                                     tint = c.muted,
                                 )
                             }
@@ -524,6 +602,7 @@ private fun LazyListScope.watchFamilyItems(
                             Box(
                                 Modifier
                                     .size(26.dp)
+                                    .tactileSpringPress(pressedScale = 0.90f)
                                     .clip(CircleShape)
                                     .clickable { onToggleFavorite(ModelKey.of(shown), !starred) },
                                 contentAlignment = Alignment.Center,
@@ -538,7 +617,11 @@ private fun LazyListScope.watchFamilyItems(
                         }
                     }
                 }
-                AnimatedVisibility(visible = multi && expanded) {
+                AnimatedVisibility(
+                    visible = multi && expanded,
+                    enter = versionsEnter,
+                    exit = versionsExit,
+                ) {
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -559,6 +642,7 @@ private fun LazyListScope.watchFamilyItems(
                                 shape = RoundedCornerShape(12.dp),
                                 color = if (isSel) c.accentSoft else c.s1,
                                 border = BorderStroke(1.dp, if (isSel) c.accent else c.line),
+                                modifier = Modifier.tactileSpringPress(pressedScale = 0.93f),
                             ) {
                                 Row(
                                     Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
@@ -597,12 +681,18 @@ private fun WatchFlatModelRow(
     onToggleStar: () -> Unit,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
+    val colorSpec = remember(animationsOff) {
+        if (animationsOff) snap<Color>() else tween<Color>(160, easing = EmphasizedDecelerate)
+    }
+    val rowBg by animateColorAsState(if (selected) c.accent.copy(alpha = 0.20f) else c.s2, colorSpec, label = "wmFlatBg")
+    val rowBorder by animateColorAsState(if (selected) c.accent else Color.Transparent, colorSpec, label = "wmFlatBorder")
     val title = option.shortName ?: option.label
     Surface(
         onClick = onPick,
         shape = RoundedCornerShape(18.dp),
-        color = if (selected) c.accent.copy(alpha = 0.20f) else c.s2,
-        border = if (selected) BorderStroke(1.dp, c.accent) else null,
+        color = rowBg,
+        border = if (selected || rowBorder.alpha > 0.01f) BorderStroke(1.dp, rowBorder) else null,
         modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
     ) {
         Row(
@@ -631,7 +721,11 @@ private fun WatchFlatModelRow(
             }
             if (canStar) {
                 Box(
-                    Modifier.size(26.dp).clip(CircleShape).clickable(onClick = onToggleStar),
+                    Modifier
+                        .size(26.dp)
+                        .tactileSpringPress(pressedScale = 0.90f)
+                        .clip(CircleShape)
+                        .clickable(onClick = onToggleStar),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -682,7 +776,12 @@ internal fun WatchCompactSearchField(
             }
             if (value.isNotEmpty()) {
                 Box(
-                    Modifier.size(20.dp).clip(CircleShape).background(c.s2).clickable { onValueChange("") },
+                    Modifier
+                        .size(20.dp)
+                        .tactileSpringPress(pressedScale = 0.90f)
+                        .clip(CircleShape)
+                        .background(c.s2)
+                        .clickable { onValueChange("") },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(TfIcons.Close, tr("Clear", "清除"), Modifier.size(11.dp), tint = c.muted)

@@ -532,11 +532,20 @@ fun WatchApp(
     val sshOverlayVisible = sshHostKey != null || (sshLogin != null && current !is WatchRoute.Ssh)
     val overlayEnter = remember(animationsOff) {
         if (animationsOff) EnterTransition.None
-        else fadeIn(tween(180, easing = EmphasizedDecelerate)) + scaleIn(tween(180, easing = EmphasizedDecelerate), initialScale = 0.95f)
+        else fadeIn(tween(160, easing = EmphasizedDecelerate)) + scaleIn(TfMotion.RevealSpring, initialScale = 0.94f)
     }
     val overlayExit = remember(animationsOff) {
         if (animationsOff) ExitTransition.None
-        else fadeOut(tween(140, easing = EmphasizedAccelerate)) + scaleOut(tween(140, easing = EmphasizedAccelerate), targetScale = 0.95f)
+        else fadeOut(tween(130, easing = EmphasizedAccelerate)) + scaleOut(TfMotion.DepthScaleSpring, targetScale = 0.95f)
+    }
+    val exitingInputBlocker = remember {
+        Modifier.pointerInput(Unit) {
+            awaitPointerEventScope {
+                while (true) {
+                    awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                }
+            }
+        }
     }
 
     var dismissedError by remember { mutableStateOf<String?>(null) }
@@ -572,17 +581,7 @@ fun WatchApp(
                 val isCurrent = route == current
                 val routeState = if (isCurrent) effectiveState else exitSnapshot?.takeIf { it.first == route }?.second ?: effectiveState
                 val pauseRotary = !isCurrent || sshOverlayVisible
-                val blockExitingInput = if (!isCurrent) {
-                    Modifier.pointerInput(Unit) {
-                        awaitPointerEventScope {
-                            while (true) {
-                                awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
-                            }
-                        }
-                    }
-                } else {
-                    Modifier
-                }
+                val blockExitingInput = if (!isCurrent) exitingInputBlocker else Modifier
                 CompositionLocalProvider(LocalWatchRotaryPaused provides pauseRotary) {
                     Box(Modifier.fillMaxSize().background(c.bg).then(blockExitingInput)) {
                         stateHolder.SaveableStateProvider(watchRouteSlotKey(route)) {
@@ -677,7 +676,7 @@ fun WatchApp(
                                     val conversationExtras = LocalConversationExtras.current
                                     val onCompactFromInfo = remember(route.threadId) {
                                         {
-                                            onSend("/compact")
+                                            latestOnSend("/compact")
                                             onPop()
                                         }
                                     }
@@ -778,7 +777,7 @@ fun WatchApp(
                                 WatchRoute.Ssh -> WatchSshConnectScreen(
                                     busy = routeState.busy,
                                     initial = sshLogin,
-                                    attempt = connectionAttempt.takeIf { it.kind == ConnectionKind.Ssh } ?: ConnectionAttempt(),
+                                    attempt = connectionAttempt.takeIf { it.kind == ConnectionKind.Ssh } ?: EMPTY_WATCH_CONNECTION_ATTEMPT,
                                     onBack = onCancelSshAndPop,
                                     onSubmit = onSubmitSsh,
                                 )
@@ -859,7 +858,7 @@ fun WatchApp(
                     WatchSshConnectScreen(
                         busy = effectiveState.busy,
                         initial = login,
-                        attempt = connectionAttempt.takeIf { it.kind == ConnectionKind.Ssh } ?: ConnectionAttempt(),
+                        attempt = connectionAttempt.takeIf { it.kind == ConnectionKind.Ssh } ?: EMPTY_WATCH_CONNECTION_ATTEMPT,
                         onBack = onCancelSshOverlay,
                         onSubmit = onSubmitSsh,
                     )
@@ -869,6 +868,8 @@ fun WatchApp(
     }
 }
 
+
+private val EMPTY_WATCH_CONNECTION_ATTEMPT = ConnectionAttempt()
 
 private fun matchingWatchDraft(draft: ThreadDraft?, threadId: String): ThreadDraft? =
     if (draft != null && draft.threadId == threadId) draft else null

@@ -1,5 +1,8 @@
 package com.tajchert.trefoil.ui.watch
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -16,6 +19,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -32,6 +36,7 @@ import com.tajchert.trefoil.ui.*
 import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -104,12 +109,14 @@ internal fun WatchNewThreadScreen(
     }
     val reasoning = model?.reasoning?.takeIf { it.selectableChoices.isNotEmpty() }
     val baseOptions = if (model != null && model.sameModelAs(defaults.model)) defaults.options else emptyMap()
-    val explicitOptions: ModelOptionValues = model?.validOptions(
-        baseOptions + listOfNotNull(
-            reasoning?.id?.let { id -> chosenEffort?.let { id to it } },
-            chosenFast?.let { FAST_MODE_OPTION_ID to it },
-        ),
-    ).orEmpty()
+    val explicitOptions: ModelOptionValues = remember(model, baseOptions, reasoning, chosenEffort, chosenFast) {
+        model?.validOptions(
+            baseOptions + listOfNotNull(
+                reasoning?.id?.let { id -> chosenEffort?.let { id to it } },
+                chosenFast?.let { FAST_MODE_OPTION_ID to it },
+            ),
+        ).orEmpty()
+    }
 
     LaunchedEffect(model, reasoning) {
         if (chosenEffort != null && (reasoning == null || model.validOptions(mapOf(reasoning.id to chosenEffort!!)).isEmpty())) {
@@ -185,18 +192,25 @@ internal fun WatchNewThreadScreen(
     }
 
     val activity = remember(state.threads) { projectActivity(state.threads) }
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val animationsOff = rememberAnimationsOff()
+    val colorSpec = remember(animationsOff) {
+        if (animationsOff) snap<Color>() else tween<Color>(160, easing = EmphasizedDecelerate)
+    }
+    // Isolated minute clock so parent WatchNewThreadScreen never recomposes on minute ticks.
+    val minuteClock = remember { mutableLongStateOf(System.currentTimeMillis()) }
     PlatformForegroundEffect(Unit) {
-        while (true) {
+        while (isActive) {
             val currentMs = System.currentTimeMillis()
-            now = currentMs
-            val remainingMs = (60_000L - (currentMs % 60_000L)).coerceIn(1_000L, 60_000L)
+            minuteClock.longValue = currentMs
+            val remainingMs = (60_000L - Math.floorMod(currentMs, 60_000L)).coerceIn(1_000L, 60_000L)
             delay(remainingMs)
         }
     }
     val sortedProjects = remember(state.projects, activity) { projectsByRecentActivity(state.projects, activity) }
     val matchedProjects = remember(sortedProjects, directoryQuery) { searchProjects(sortedProjects, directoryQuery) }
-    val shownProjects = if (directoryQuery.isNotBlank() || showAllProjects) matchedProjects else matchedProjects.take(RECENT_PROJECT_LIMIT)
+    val shownProjects = remember(matchedProjects, directoryQuery, showAllProjects) {
+        if (directoryQuery.isNotBlank() || showAllProjects) matchedProjects else matchedProjects.take(RECENT_PROJECT_LIMIT)
+    }
     val queryLooksLikePath = remember(directoryQuery) { looksLikeDirectoryPath(directoryQuery) }
     val canStart = state.canLaunchThreads && !state.busy && !launchingProject && hasDirectory && model != null
     val defaultCreateError = tr("Could not register this directory as a project.", "无法将该路径添加为项目目录。")
@@ -270,7 +284,7 @@ internal fun WatchNewThreadScreen(
                     shape = RoundedCornerShape(18.dp),
                     color = c.accent.copy(alpha = 0.16f),
                     border = BorderStroke(1.dp, c.accent.copy(alpha = 0.65f)),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().tactileSpringPress(enabled = !launchingProject, pressedScale = 0.96f),
                 ) {
                     Row(
                         Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
@@ -367,27 +381,13 @@ internal fun WatchNewThreadScreen(
                 }
             } else {
                 items(shownProjects, key = { "nt-proj:${it.id}" }) { proj ->
-                    val isSel = proj.id == effectiveProjectId
-                    val shortPath = shortProjectPath(proj.path)
-                    val lastActive = activity[proj.id]?.let { ts ->
-                        val minutes = ((now - ts).coerceAtLeast(0L) / 60_000L)
-                        when {
-                            minutes < 1 -> l10n("now", "刚刚")
-                            minutes < 60 -> l10n("${minutes}m", "${minutes}分前")
-                            minutes < 1440 -> l10n("${minutes / 60}h", "${minutes / 60}时前")
-                            else -> l10n("${minutes / 1440}d", "${minutes / 1440}天前")
-                        }
-                    }
-                    val sub = listOfNotNull(shortPath.takeIf { it.isNotBlank() }, lastActive).joinToString(" · ")
-                    WatchActionPill(
-                        label = proj.title,
-                        subtitle = sub.takeIf { it.isNotBlank() },
-                        icon = if (isSel) TfIcons.Check else TfIcons.Folder,
-                        containerColor = if (isSel) c.accent.copy(alpha = 0.2f) else c.s2,
-                        contentColor = if (isSel) c.accent else c.text,
-                        borderColor = if (isSel) c.accent else null,
+                    WatchNewThreadProjectRow(
+                        project = proj,
+                        selected = proj.id == effectiveProjectId,
+                        lastActiveAt = activity[proj.id],
+                        minuteClock = minuteClock,
                         enabled = !launchingProject,
-                        onClick = { chooseDirectory(proj.path, proj.id) },
+                        onSelect = { chooseDirectory(proj.path, proj.id) },
                     )
                 }
                 if (directoryQuery.isBlank() && !showAllProjects && matchedProjects.size > RECENT_PROJECT_LIMIT) {
@@ -412,23 +412,32 @@ internal fun WatchNewThreadScreen(
                 ) {
                     ThreadEnvMode.entries.forEach { option ->
                         val active = envMode == option
+                        val chipBg by animateColorAsState(if (active) c.accent else c.s2, colorSpec, label = "ntEnvBg")
+                        val chipBorder by animateColorAsState(if (active) c.accent else c.line, colorSpec, label = "ntEnvBorder")
+                        val chipIcon by animateColorAsState(if (active) c.onAccent else c.muted, colorSpec, label = "ntEnvIcon")
+                        val chipText by animateColorAsState(if (active) c.onAccent else c.text, colorSpec, label = "ntEnvText")
                         Surface(
-                            modifier = Modifier.weight(1f).height(34.dp).clip(RoundedCornerShape(16.dp)).clickable(enabled = !launchingProject) { chosenEnvWire = option.wire },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(34.dp)
+                                .tactileSpringPress(enabled = !launchingProject, pressedScale = 0.93f)
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable(enabled = !launchingProject) { chosenEnvWire = option.wire },
                             shape = RoundedCornerShape(16.dp),
-                            color = if (active) c.accent else c.s2,
-                            border = BorderStroke(1.dp, if (active) c.accent else c.line),
+                            color = chipBg,
+                            border = BorderStroke(1.dp, chipBorder),
                         ) {
                             Row(
                                 Modifier.padding(horizontal = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center,
                             ) {
-                                Icon(option.icon, null, Modifier.size(13.dp), tint = if (active) c.onAccent else c.muted)
+                                Icon(option.icon, null, Modifier.size(13.dp), tint = chipIcon)
                                 Spacer(Modifier.width(4.dp))
                                 Text(
                                     text = option.localizedLabel(),
                                     style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
-                                    color = if (active) c.onAccent else c.text,
+                                    color = chipText,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -451,7 +460,10 @@ internal fun WatchNewThreadScreen(
                     enabled = !launchingProject && state.models.isNotEmpty(),
                     shape = RoundedCornerShape(20.dp),
                     color = c.s2,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp)
+                        .tactileSpringPress(enabled = !launchingProject && state.models.isNotEmpty(), pressedScale = 0.96f),
                 ) {
                     Row(
                         Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
@@ -501,22 +513,30 @@ internal fun WatchNewThreadScreen(
                 ) {
                     allowedModes.forEach { m ->
                         val active = runtimeMode == m
+                        val chipBg by animateColorAsState(if (active) c.accent else c.s2, colorSpec, label = "ntModeBg")
+                        val chipBorder by animateColorAsState(if (active) c.accent else c.line, colorSpec, label = "ntModeBorder")
+                        val chipIcon by animateColorAsState(if (active) c.onAccent else c.muted, colorSpec, label = "ntModeIcon")
+                        val chipText by animateColorAsState(if (active) c.onAccent else c.text, colorSpec, label = "ntModeText")
                         Surface(
-                            modifier = Modifier.height(28.dp).clip(CircleShape).clickable(enabled = !launchingProject) { chosenModeWire = m.wire },
+                            modifier = Modifier
+                                .height(28.dp)
+                                .tactileSpringPress(enabled = !launchingProject, pressedScale = 0.93f)
+                                .clip(CircleShape)
+                                .clickable(enabled = !launchingProject) { chosenModeWire = m.wire },
                             shape = CircleShape,
-                            color = if (active) c.accent else c.s2,
-                            border = BorderStroke(1.dp, if (active) c.accent else c.line),
+                            color = chipBg,
+                            border = BorderStroke(1.dp, chipBorder),
                         ) {
                             Row(
                                 Modifier.padding(horizontal = 9.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                Icon(m.icon, null, Modifier.size(12.dp), tint = if (active) c.onAccent else c.muted)
+                                Icon(m.icon, null, Modifier.size(12.dp), tint = chipIcon)
                                 Text(
                                     text = watchRuntimeModeLabel(m),
                                     style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
-                                    color = if (active) c.onAccent else c.text,
+                                    color = chipText,
                                     maxLines = 1,
                                 )
                             }
@@ -588,6 +608,44 @@ internal fun WatchNewThreadScreen(
             }
         }
     }
+}
+
+@Composable
+private fun WatchNewThreadProjectRow(
+    project: Project,
+    selected: Boolean,
+    lastActiveAt: Long?,
+    minuteClock: State<Long>,
+    enabled: Boolean,
+    onSelect: () -> Unit,
+) {
+    val c = Tf.colors
+    val shortPath = remember(project.path) { shortProjectPath(project.path) }
+    val now = if (lastActiveAt != null) minuteClock.value else 0L
+    val lastActive = remember(lastActiveAt, now) {
+        lastActiveAt?.let { ts ->
+            val minutes = ((now - ts).coerceAtLeast(0L) / 60_000L)
+            when {
+                minutes < 1 -> l10n("now", "刚刚")
+                minutes < 60 -> l10n("${minutes}m", "${minutes}分前")
+                minutes < 1440 -> l10n("${minutes / 60}h", "${minutes / 60}时前")
+                else -> l10n("${minutes / 1440}d", "${minutes / 1440}天前")
+            }
+        }
+    }
+    val sub = remember(shortPath, lastActive) {
+        listOfNotNull(shortPath.takeIf { it.isNotBlank() }, lastActive).joinToString(" · ")
+    }
+    WatchActionPill(
+        label = project.title,
+        subtitle = sub.takeIf { it.isNotBlank() },
+        icon = if (selected) TfIcons.Check else TfIcons.Folder,
+        containerColor = if (selected) c.accent.copy(alpha = 0.2f) else c.s2,
+        contentColor = if (selected) c.accent else c.text,
+        borderColor = if (selected) c.accent else null,
+        enabled = enabled,
+        onClick = onSelect,
+    )
 }
 
 /** Remote host directory browser tailored for small round/square watch screens. */

@@ -1,9 +1,13 @@
 package com.tajchert.trefoil.desktop
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -64,6 +68,10 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.launch
 
+private val NoOpBooleanCallback: (Boolean) -> Unit = {}
+private val DropOverlayCardShape = RoundedCornerShape(18.dp)
+private val DropOverlayDashEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f)
+
 fun main() {
     System.setProperty("awt.useSystemAAFontSettings", "on")
     System.setProperty("swing.aatext", "true")
@@ -90,10 +98,17 @@ fun main() {
             title = "Temu3Code",
             icon = appIcon,
         ) {
-            var draggingFiles by remember { mutableStateOf(false) }
+            val draggingFilesState = remember { mutableStateOf(false) }
             val threadVisibleOnScreenRef = remember { AtomicBoolean(false) }
             val scope = rememberCoroutineScope()
             DisposableEffect(window, model, scope, threadVisibleOnScreenRef) {
+                val draggingRef = AtomicBoolean(false)
+                fun setDragging(active: Boolean) {
+                    if (draggingRef.getAndSet(active) != active) {
+                        scope.launch { draggingFilesState.value = active }
+                    }
+                }
+
                 fun canAcceptFileDrop(): Boolean {
                     val currentState = model.state.value
                     if (currentState.busy || model.working.value || model.attachmentUploading.value) return false
@@ -114,29 +129,29 @@ fun main() {
                     override fun dragEnter(dtde: DropTargetDragEvent) {
                         if (dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor) && canAcceptFileDrop()) {
                             dtde.acceptDrag(DnDConstants.ACTION_COPY)
-                            scope.launch { draggingFiles = true }
+                            setDragging(true)
                         } else {
                             dtde.rejectDrag()
-                            scope.launch { draggingFiles = false }
+                            setDragging(false)
                         }
                     }
 
                     override fun dragOver(dtde: DropTargetDragEvent) {
                         if (dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor) && canAcceptFileDrop()) {
                             dtde.acceptDrag(DnDConstants.ACTION_COPY)
-                            if (!draggingFiles) scope.launch { draggingFiles = true }
+                            setDragging(true)
                         } else {
                             dtde.rejectDrag()
-                            if (draggingFiles) scope.launch { draggingFiles = false }
+                            setDragging(false)
                         }
                     }
 
                     override fun dragExit(dte: DropTargetEvent) {
-                        scope.launch { draggingFiles = false }
+                        setDragging(false)
                     }
 
                     override fun drop(dtde: DropTargetDropEvent) {
-                        scope.launch { draggingFiles = false }
+                        setDragging(false)
                         if (!dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor) || !canAcceptFileDrop()) {
                             dtde.rejectDrop()
                             return
@@ -181,16 +196,16 @@ fun main() {
                 stripCtrlTabTraversal(window.contentPane)
                 window.dropTarget = DropTarget(window, DnDConstants.ACTION_COPY, listener, true)
                 onDispose {
-                    draggingFiles = false
+                    draggingRef.set(false)
+                    draggingFilesState.value = false
                     window.dropTarget = null
                 }
             }
             BoxWithConstraints(Modifier.fillMaxSize()) {
-                val metrics = remember(maxWidth, maxHeight) {
-                    DesktopWindowMetrics(
-                        widthDp = maxWidth.value.toInt().coerceAtLeast(360),
-                        heightDp = maxHeight.value.toInt().coerceAtLeast(480),
-                    )
+                val widthDp = maxWidth.value.toInt().coerceAtLeast(360)
+                val heightDp = maxHeight.value.toInt().coerceAtLeast(480)
+                val metrics = remember(widthDp, heightDp) {
+                    DesktopWindowMetrics(widthDp = widthDp, heightDp = heightDp)
                 }
                 val backDispatcher = remember { DesktopBackDispatcher() }
                 val appearance by model.appearance.collectAsState()
@@ -202,22 +217,192 @@ fun main() {
                     LocalDesktopBackDispatcher provides backDispatcher,
                 ) {
                     Box(Modifier.fillMaxSize()) {
-                        DesktopAppContent(model, appearance, onThreadVisibleChanged)
-                        AnimatedVisibility(
-                            visible = draggingFiles,
-                            enter = fadeIn(tween(120)),
-                            exit = fadeOut(tween(100)),
-                            modifier = Modifier.fillMaxSize(),
-                        ) {
-                            TrefoilTheme(appearance = appearance) {
-                                DesktopDropFilesOverlay()
-                            }
+                        ProvideDesktopLocals(model) {
+                            DesktopAppContent(model, appearance, onThreadVisibleChanged)
                         }
+                        DesktopDropFilesHost(draggingFilesState, appearance)
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun DesktopDropFilesHost(
+    draggingFilesState: State<Boolean>,
+    appearance: ClientAppearanceSettings,
+) {
+    val animationsOff = rememberAnimationsOff()
+    val enterTransition = remember(animationsOff) {
+        if (animationsOff) EnterTransition.None
+        else fadeIn(tween(140, easing = EmphasizedDecelerate)) +
+            scaleIn(TfMotion.RevealSpring, initialScale = 0.96f)
+    }
+    val exitTransition = remember(animationsOff) {
+        if (animationsOff) ExitTransition.None
+        else fadeOut(tween(100, easing = EmphasizedAccelerate)) +
+            scaleOut(tween(100, easing = EmphasizedAccelerate), targetScale = 0.97f)
+    }
+    AnimatedVisibility(
+        visible = draggingFilesState.value,
+        enter = enterTransition,
+        exit = exitTransition,
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        TrefoilTheme(appearance = appearance) {
+            DesktopDropFilesOverlay()
+        }
+    }
+}
+
+/**
+ * Isolates CompositionLocal-backed StateFlow collections from [DesktopAppContent] so background updates
+ * (inbox polling, host resource snapshots, read watermarks, pending answers, etc.) only recompose the
+ * leaf composables reading those locals rather than re-evaluating the top-level shell arguments.
+ */
+@Composable
+private fun ProvideDesktopLocals(
+    model: DesktopAppModel,
+    content: @Composable () -> Unit,
+) {
+    val promptTemplates by model.promptTemplates.collectAsState()
+    val promptTemplateChipsVisible by model.promptTemplateChipsVisible.collectAsState()
+    val promptTemplatesUi = remember(promptTemplates, promptTemplateChipsVisible, model) {
+        PromptTemplatesUi(
+            templates = promptTemplates,
+            chipsVisible = promptTemplateChipsVisible,
+            onSetChipsVisible = model::setPromptTemplateChipsVisible,
+            onSave = model::savePromptTemplate,
+            onDelete = model::deletePromptTemplate,
+            onMove = model::movePromptTemplate,
+            onResetDefaults = model::resetPromptTemplates,
+        )
+    }
+    val threadIcons by model.threadIcons.collectAsState()
+    val threadIconStore = remember(threadIcons, model) {
+        ThreadIconStoreUi(
+            icons = threadIcons,
+            onSave = model::saveThreadIcon,
+            onClear = model::clearThreadIcon,
+            onImportImage = model::importThreadIconImage,
+        )
+    }
+    val conversationExtrasUi = remember(model) {
+        ConversationExtrasUi(
+            onSetRuntimeMode = model::setRuntimeMode,
+            onSetInteractionMode = model::setInteractionMode,
+            onApproveProposedPlan = model::approveProposedPlan,
+            onAnswerSecretRequest = model::answerSecretRequest,
+            onAnswerLinkRequest = model::answerLinkRequest,
+            onAnswerFeedbackRequest = model::answerFeedbackRequest,
+            onRespondWithFeedback = model::respondWithFeedback,
+            onDismissUserInput = model::dismissUserInput,
+            onRespondChildApproval = model::respondChildApproval,
+            observeCommandOutput = model::observeCommandOutput,
+            onForceStopThread = model::forceStopThread,
+            onSetTodoBarTucked = model::setTodoBarTucked,
+            resolveRollbackTarget = model::resolveRollbackTarget,
+            onRollbackCheckpoint = model::rollbackCheckpoint,
+            onEditQueuedMessage = model::editQueued,
+            onSearchProjectEntries = model::searchProjectEntries,
+            onSearchThreadMessages = model::searchThreadMessages,
+            onBrowseFilesystem = model::browseFilesystem,
+            onEnsureProjectForDirectory = model::ensureProjectForDirectory,
+            onRefreshProviderWorkspaceCommands = model::refreshProviderWorkspaceCommands,
+            onForkThread = model::forkThread,
+        )
+    }
+    val threadEnvModeUi = remember(model) {
+        ThreadEnvModeUi(onSetEnvMode = model::setEnvMode)
+    }
+    CompositionLocalProvider(
+        LocalConversationExtras provides conversationExtrasUi,
+        LocalThreadIcons provides threadIconStore,
+        LocalPromptTemplates provides promptTemplatesUi,
+        LocalThreadEnvModeUi provides threadEnvModeUi,
+    ) {
+        ProvideDynamicDesktopLocals(model, content)
+    }
+}
+
+@Composable
+private fun ProvideDynamicDesktopLocals(
+    model: DesktopAppModel,
+    content: @Composable () -> Unit,
+) {
+    val inboxAggregation by model.inbox.collectAsState()
+    val inboxRefreshing by model.inboxRefreshing.collectAsState()
+    val inboxOpening by model.inboxOpening.collectAsState()
+    val inboxOpenError by model.inboxOpenError.collectAsState()
+    val inboxUi = remember(inboxAggregation, inboxRefreshing, inboxOpening, inboxOpenError, model) {
+        com.tajchert.trefoil.ui.inbox.InboxUi(
+            aggregation = inboxAggregation,
+            isRefreshing = inboxRefreshing,
+            onSetVisible = model.inboxController::setVisible,
+            onRefreshAll = model.inboxController::refreshAll,
+            onRefreshMachine = model.inboxController::refreshMachine,
+            onOpenEntry = model::openInboxThread,
+            openingEnvironmentId = inboxOpening?.environmentId,
+            openingThreadId = inboxOpening?.threadId,
+            openError = inboxOpenError,
+            onDismissOpenError = model::dismissInboxOpenError,
+        )
+    }
+    val hostResources by model.hostResources.collectAsState()
+    val pinnedEnvironmentIds by model.pinnedEnvironmentIds.collectAsState()
+    val serverUpdateState by model.serverUpdate.collectAsState()
+    val providerActionBusy by model.providerActionBusy.collectAsState()
+    val settingsNotice by model.settingsNotice.collectAsState()
+    val machineExtrasUi = remember(hostResources, pinnedEnvironmentIds, serverUpdateState, providerActionBusy, settingsNotice, model) {
+        MachineExtrasUi(
+            onRename = model::renameEnvironment,
+            hostResources = hostResources,
+            onRefreshHostResources = model::refreshHostResources,
+            pinnedEnvironmentIds = pinnedEnvironmentIds,
+            onTogglePin = model::togglePinEnvironment,
+            serverUpdate = serverUpdateState,
+            providerActionBusy = providerActionBusy,
+            providerNotice = settingsNotice,
+            onCheckServerUpdate = model::checkServerUpdate,
+            onApplyServerUpdate = model::applyServerUpdate,
+            onRefreshProviders = model::refreshProviders,
+            onUpdateProvider = model::updateProvider,
+            onUpdateAllProviders = model::updateAllProviders,
+        )
+    }
+    val pinnedBrowserHeaderThreads by model.pinnedBrowserHeaderThreads.collectAsState()
+    val hiddenBrowserHeaderThreads by model.hiddenBrowserHeaderThreads.collectAsState()
+    val threadBrowserUi = remember(pinnedBrowserHeaderThreads, hiddenBrowserHeaderThreads, model) {
+        com.tajchert.trefoil.ui.screens.ThreadBrowserUi(
+            pinnedThreadIds = pinnedBrowserHeaderThreads,
+            hiddenThreadIds = hiddenBrowserHeaderThreads,
+            onSetHeaderVisible = model::setThreadBrowserHeaderVisible,
+            onJumpToThread = model::selectThread,
+        )
+    }
+    val threadReadWatermarks by model.threadReadWatermarks.collectAsState()
+    val threadReadUi = remember(threadReadWatermarks, model) {
+        com.tajchert.trefoil.ui.ThreadReadUi(
+            readWatermarks = threadReadWatermarks,
+            onMarkRead = model::markThreadRead,
+        )
+    }
+    val answersPending by model.answersPending.collectAsState()
+    val pendingAnswerUi = remember(answersPending, model) {
+        PendingAnswerUi(
+            onAnswer = model::answer,
+            pendingIds = answersPending,
+        )
+    }
+    CompositionLocalProvider(
+        com.tajchert.trefoil.ui.inbox.LocalInboxUi provides inboxUi,
+        LocalMachineExtras provides machineExtrasUi,
+        LocalPendingAnswerUi provides pendingAnswerUi,
+        com.tajchert.trefoil.ui.screens.LocalThreadBrowserUi provides threadBrowserUi,
+        com.tajchert.trefoil.ui.LocalThreadReadUi provides threadReadUi,
+        content = content,
+    )
 }
 
 @Composable
@@ -265,35 +450,6 @@ private fun DesktopAppContent(
     val workspaceMissing by model.workspaceRecovery.state.collectAsState()
     val workspaceMoves by model.workspaceMoves.state.collectAsState()
     val mcpSignInState by model.mcpSignIn.state.collectAsState()
-    val promptTemplates by model.promptTemplates.collectAsState()
-    val promptTemplateChipsVisible by model.promptTemplateChipsVisible.collectAsState()
-    val promptTemplatesUi = remember(promptTemplates, promptTemplateChipsVisible, model) {
-        PromptTemplatesUi(
-            templates = promptTemplates,
-            chipsVisible = promptTemplateChipsVisible,
-            onSetChipsVisible = model::setPromptTemplateChipsVisible,
-            onSave = model::savePromptTemplate,
-            onDelete = model::deletePromptTemplate,
-            onMove = model::movePromptTemplate,
-            onResetDefaults = model::resetPromptTemplates,
-        )
-    }
-    val inboxAggregation by model.inbox.collectAsState()
-    val inboxRefreshing by model.inboxRefreshing.collectAsState()
-    val inboxOpening by model.inboxOpening.collectAsState()
-    val inboxOpenError by model.inboxOpenError.collectAsState()
-    val hostResources by model.hostResources.collectAsState()
-    val pinnedEnvironmentIds by model.pinnedEnvironmentIds.collectAsState()
-    val pinnedBrowserHeaderThreads by model.pinnedBrowserHeaderThreads.collectAsState()
-    val hiddenBrowserHeaderThreads by model.hiddenBrowserHeaderThreads.collectAsState()
-    val threadReadWatermarks by model.threadReadWatermarks.collectAsState()
-    val answersPending by model.answersPending.collectAsState()
-    val threadReadUi = remember(threadReadWatermarks, model) {
-        com.tajchert.trefoil.ui.ThreadReadUi(
-            readWatermarks = threadReadWatermarks,
-            onMarkRead = model::markThreadRead,
-        )
-    }
     var threadVisibleOnScreen by remember { mutableStateOf(false) }
     val activeThread = remember(state.selectedThreadId, state.threads) {
         val tid = state.selectedThreadId
@@ -323,67 +479,17 @@ private fun DesktopAppContent(
             model.markThreadRead(activeThreadReadAnchor.first, activeThreadReadAnchor.second, activeThreadReadAnchor.third)
         }
     }
-    val threadBrowserUi = remember(pinnedBrowserHeaderThreads, hiddenBrowserHeaderThreads, model) {
-        com.tajchert.trefoil.ui.screens.ThreadBrowserUi(
-            pinnedThreadIds = pinnedBrowserHeaderThreads,
-            hiddenThreadIds = hiddenBrowserHeaderThreads,
-            onSetHeaderVisible = model::setThreadBrowserHeaderVisible,
-            onJumpToThread = model::selectThread,
-        )
-    }
-    val pendingAnswerUi = remember(answersPending, model) {
-        PendingAnswerUi(
-            onAnswer = model::answer,
-            pendingIds = answersPending,
-        )
-    }
-    val threadEnvModeUi = remember(model) {
-        ThreadEnvModeUi(onSetEnvMode = model::setEnvMode)
-    }
     val providerActionBusy by model.providerActionBusy.collectAsState()
     val settingsNotice by model.settingsNotice.collectAsState()
-    val serverUpdateState by model.serverUpdate.collectAsState()
-    val machineExtrasUi = remember(hostResources, pinnedEnvironmentIds, serverUpdateState, providerActionBusy, settingsNotice, model) {
-        MachineExtrasUi(
-            onRename = model::renameEnvironment,
-            hostResources = hostResources,
-            onRefreshHostResources = model::refreshHostResources,
-            pinnedEnvironmentIds = pinnedEnvironmentIds,
-            onTogglePin = model::togglePinEnvironment,
-            serverUpdate = serverUpdateState,
-            providerActionBusy = providerActionBusy,
-            providerNotice = settingsNotice,
-            onCheckServerUpdate = model::checkServerUpdate,
-            onApplyServerUpdate = model::applyServerUpdate,
-            onRefreshProviders = model::refreshProviders,
-            onUpdateProvider = model::updateProvider,
-            onUpdateAllProviders = model::updateAllProviders,
-        )
-    }
-    val inboxUi = remember(inboxAggregation, inboxRefreshing, inboxOpening, inboxOpenError, model) {
-        com.tajchert.trefoil.ui.inbox.InboxUi(
-            aggregation = inboxAggregation,
-            isRefreshing = inboxRefreshing,
-            onSetVisible = model.inboxController::setVisible,
-            onRefreshAll = model.inboxController::refreshAll,
-            onRefreshMachine = model.inboxController::refreshMachine,
-            onOpenEntry = model::openInboxThread,
-            openingEnvironmentId = inboxOpening?.environmentId,
-            openingThreadId = inboxOpening?.threadId,
-            openError = inboxOpenError,
-            onDismissOpenError = model::dismissInboxOpenError,
-        )
-    }
     val openedThread by model.openedThread.collectAsState()
-    val threadIcons by model.threadIcons.collectAsState()
-    val settingsActions = remember(hideTestFiles, providerActionBusy, settingsNotice) {
+    val settingsActions = remember(hideTestFiles, providerActionBusy, settingsNotice, model) {
         SettingsActions(
             onUpdateAppearance = model::updateAppearance,
             onResetAppearance = model::resetAppearance,
             keepConnected = false,
-            onKeepConnectedChange = {},
+            onKeepConnectedChange = NoOpBooleanCallback,
             agentNotifications = false,
-            onAgentNotificationsChange = {},
+            onAgentNotificationsChange = NoOpBooleanCallback,
             hideTestFiles = hideTestFiles,
             onHideTestFilesChange = model::setHideTestFiles,
             isDesktop = true,
@@ -402,7 +508,7 @@ private fun DesktopAppContent(
         )
     }
 
-    val issuesUi = remember(issueList, issueDetail, issueLinkPending, issueStart, issueLinkNotice) {
+    val issuesUi = remember(issueList, issueDetail, issueLinkPending, issueStart, issueLinkNotice, model) {
         IssuesUi(
             issueList, issueDetail, model.issuesController::open, model.issuesController::setQuery, model.issuesController::refresh,
             model.issuesController::loadMore, model.issuesController::retry, model.issueDetailController::open,
@@ -412,8 +518,8 @@ private fun DesktopAppContent(
             issueLinkNotice, model::retryIssueLink, model::dismissIssueLinkNotice, onRetryTracker = model.issuesController::retryTracker,
         )
     }
-    val changesUi = remember(hideTestFiles) { ChangesUi(model::loadTurnDiff, hideTestFiles, model::setHideTestFiles) }
-    val pullRequestUi = remember {
+    val changesUi = remember(hideTestFiles, model) { ChangesUi(model::loadTurnDiff, hideTestFiles, model::setHideTestFiles) }
+    val pullRequestUi = remember(model) {
         PullRequestUi(
             model::prPanel, model::refreshPullRequest, model::loadPullRequestDiff, model::runPullRequestAction, model::commentOnPullRequest,
             model.pullRequestBusy, model.pullRequestErrors, model::dismissPullRequestError,
@@ -421,14 +527,14 @@ private fun DesktopAppContent(
             hideViewed = model.hideViewedFiles, onHideViewedChange = model::setHideViewedFiles,
         )
     }
-    val composerDraftUi = remember(newThreadDrafts, replyPreviews, draftsLoaded) {
+    val composerDraftUi = remember(newThreadDrafts, replyPreviews, draftsLoaded, model) {
         ComposerDraftUi(
             newThreadDrafts + replyPreviews, model::composerDraft, model::updateComposerDraft, model::clearComposerDraft,
             model::discardComposerDraft, model::restoreComposerDraft, model::moveComposerDraft, model::updateComposerDraftText, draftsLoaded,
             updateWithEnv = model::updateComposerDraftWithEnv,
         )
     }
-    val composerAttachmentUi = remember(composerAttachmentsMap, Triple(attachmentUploading, attachmentUploadProgress, attachmentError)) {
+    val composerAttachmentUi = remember(composerAttachmentsMap, attachmentUploading, attachmentUploadProgress, attachmentError, model) {
         ComposerAttachmentUi(
             pendingForKey = { key -> composerAttachmentsMap[key].orEmpty() },
             uploading = attachmentUploading,
@@ -440,58 +546,38 @@ private fun DesktopAppContent(
             onReplace = model::replaceComposerAttachment,
         )
     }
-    val sideChatUi = remember(sideChatState) {
+    val sideChatUi = remember(sideChatState, model) {
         SideChatUi(sideChatState.inFlight, sideChatState.result, model::startSideChat, model::consumeSideChatResult, model::deleteSideChat)
     }
-    val adoption = threadAdoption(handoffState, state)
+    val adoption = remember(handoffState, state.environment?.id, state.selectedThreadId, state.selectedHandoff, state.threads) {
+        threadAdoption(handoffState, state)
+    }
     val environmentIdentities = remember(environments) { environments.associate { it.id to it.name } }
-    val handoffUi = remember(handoffState, environmentIdentities, state.threadHandoffSupported, state.canWriteThreads, state.connection, state.shellLive, adoption) {
+    val handoffUi = remember(handoffState, environmentIdentities, state.threadHandoffSupported, state.canWriteThreads, state.connection, state.shellLive, adoption, model) {
         handoffUi(handoffState, environments, state, model.handoff, model::openHandoffThread)
     }
-    val canMoveWorkspace = workspaceMoves.allows(state)
-    val workspaceUi = remember(workspaceMissing, workspaceMoves, canMoveWorkspace) {
+    val canMoveWorkspace = remember(
+        workspaceMoves,
+        state.threadWorkspaceMovesSupported,
+        state.connection,
+        state.canWriteThreads,
+        state.shellLive,
+        state.environment?.id,
+        state.selectedThreadId,
+        state.selectedHandoff,
+        state.threads,
+    ) {
+        workspaceMoves.allows(state)
+    }
+    val workspaceUi = remember(workspaceMissing, workspaceMoves, canMoveWorkspace, model) {
         ThreadWorkspaceUi(
             workspaceMissing, canMoveWorkspace, workspaceMoves.sheet, workspaceMoves.busy,
             model.workspaceRecovery::checkAgain, model.workspaceMoves::openSheet, model.workspaceMoves::move, model.workspaceMoves::closeSheet,
         )
     }
-    val promptSuggestionUi = remember(dismissedSuggestions) { PromptSuggestionUi(dismissedSuggestions, model::dismissPromptSuggestion) }
-    val mcpSignInUi = remember(mcpSignInState, state.environment?.id, state.connection, state.canManageProviders) {
+    val promptSuggestionUi = remember(dismissedSuggestions, model) { PromptSuggestionUi(dismissedSuggestions, model::dismissPromptSuggestion) }
+    val mcpSignInUi = remember(mcpSignInState, state.environment?.id, state.connection, state.canManageProviders, model) {
         mcpSignInUi(mcpSignInState, state, model.mcpSignIn)
-    }
-    val conversationExtrasUi = remember(model) {
-        ConversationExtrasUi(
-            onSetRuntimeMode = model::setRuntimeMode,
-            onSetInteractionMode = model::setInteractionMode,
-            onApproveProposedPlan = model::approveProposedPlan,
-            onAnswerSecretRequest = model::answerSecretRequest,
-            onAnswerLinkRequest = model::answerLinkRequest,
-            onAnswerFeedbackRequest = model::answerFeedbackRequest,
-            onRespondWithFeedback = model::respondWithFeedback,
-            onDismissUserInput = model::dismissUserInput,
-            onRespondChildApproval = model::respondChildApproval,
-            observeCommandOutput = model::observeCommandOutput,
-            onForceStopThread = model::forceStopThread,
-            onSetTodoBarTucked = model::setTodoBarTucked,
-            resolveRollbackTarget = model::resolveRollbackTarget,
-            onRollbackCheckpoint = model::rollbackCheckpoint,
-            onEditQueuedMessage = model::editQueued,
-            onSearchProjectEntries = model::searchProjectEntries,
-            onSearchThreadMessages = model::searchThreadMessages,
-            onBrowseFilesystem = model::browseFilesystem,
-            onEnsureProjectForDirectory = model::ensureProjectForDirectory,
-            onRefreshProviderWorkspaceCommands = model::refreshProviderWorkspaceCommands,
-            onForkThread = model::forkThread,
-        )
-    }
-
-    val threadIconStore = remember(threadIcons, model) {
-        ThreadIconStoreUi(
-            icons = threadIcons,
-            onSave = model::saveThreadIcon,
-            onClear = model::clearThreadIcon,
-            onImportImage = model::importThreadIconImage,
-        )
     }
 
     val canDownload = state.connection == ConnectionStatus.Connected && (state.canRead || state.canWrite)
@@ -543,15 +629,6 @@ private fun DesktopAppContent(
     ProvideWindowFold {
         CompositionLocalProvider(
             LocalMcpSignIn provides mcpSignInUi,
-            LocalConversationExtras provides conversationExtrasUi,
-            LocalThreadIcons provides threadIconStore,
-            LocalPromptTemplates provides promptTemplatesUi,
-            com.tajchert.trefoil.ui.inbox.LocalInboxUi provides inboxUi,
-            LocalMachineExtras provides machineExtrasUi,
-            LocalPendingAnswerUi provides pendingAnswerUi,
-            LocalThreadEnvModeUi provides threadEnvModeUi,
-            com.tajchert.trefoil.ui.screens.LocalThreadBrowserUi provides threadBrowserUi,
-            com.tajchert.trefoil.ui.LocalThreadReadUi provides threadReadUi,
         ) {
             TrefoilApp(
                 onThreadShown = onThreadShown,
@@ -634,13 +711,13 @@ private fun DesktopAppContent(
                 onCancelSsh = model::cancelSsh,
                 sshLogin = sshLogin,
                 connectionAttempt = connectionAttempt,
-                onSshKeyPickerActive = {},
+                onSshKeyPickerActive = NoOpBooleanCallback,
                 machineProbes = machineProbes,
                 onAllowLocalNetworkHttp = model::allowLocalNetworkHttp,
                 keepConnected = false,
-                onKeepConnectedChange = {},
+                onKeepConnectedChange = NoOpBooleanCallback,
                 agentNotifications = false,
-                onAgentNotificationsChange = {},
+                onAgentNotificationsChange = NoOpBooleanCallback,
                 limitOrder = limitOrder,
                 onLimitOrderChange = model::setLimitOrder,
                 onUpdateThreadGroup = model::updateThreadGroup,
@@ -656,7 +733,7 @@ private fun DesktopAppContent(
 @Composable
 private fun DesktopDropFilesOverlay() {
     val c = Tf.colors
-    val cardShape = RoundedCornerShape(18.dp)
+    val dashColor = remember(c.accent) { c.accent.copy(alpha = 0.72f) }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -665,22 +742,22 @@ private fun DesktopDropFilesOverlay() {
         contentAlignment = Alignment.Center,
     ) {
         Surface(
-            shape = cardShape,
+            shape = DropOverlayCardShape,
             color = c.sheet.copy(alpha = 0.94f),
             tonalElevation = 2.dp,
             shadowElevation = 6.dp,
             modifier = Modifier
-                .clip(cardShape)
+                .clip(DropOverlayCardShape)
                 .drawWithContent {
                     drawContent()
                     val strokePx = 1.5.dp.toPx()
                     val radiusPx = 18.dp.toPx()
                     drawRoundRect(
-                        color = c.accent.copy(alpha = 0.72f),
+                        color = dashColor,
                         cornerRadius = CornerRadius(radiusPx, radiusPx),
                         style = Stroke(
                             width = strokePx,
-                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f),
+                            pathEffect = DropOverlayDashEffect,
                         ),
                     )
                 },

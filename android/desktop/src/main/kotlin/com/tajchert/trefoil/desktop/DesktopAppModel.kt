@@ -1,5 +1,6 @@
 package com.tajchert.trefoil.desktop
 
+import androidx.compose.runtime.Stable
 import com.tajchert.trefoil.*
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.core.session.*
@@ -45,6 +46,7 @@ import org.jetbrains.skia.Image as SkiaImage
  * Desktop application state & session controller driving the exact same shared [TrefoilApp] UI
  * as Android, backed by [T3Client], shared pure-JVM controllers, and [DesktopStorage].
  */
+@Stable
 internal class DesktopAppModel(
     private val dataDir: File = defaultDesktopDataDir(),
     private val http: OkHttpClient = AppHttp.client,
@@ -111,7 +113,9 @@ internal class DesktopAppModel(
     private val answerSubmissions = AnswerSubmissions().also { guard ->
         scope.launch {
             client.state
-                .distinctUntilChangedBy { it.selectedThreadId to it.requests }
+                .distinctUntilChanged { old, new ->
+                    old.selectedThreadId == new.selectedThreadId && old.requests === new.requests
+                }
                 .collect { st -> guard.reconcile(st.selectedThreadId, st.requests.mapTo(HashSet()) { it.id }) }
         }
     }
@@ -140,6 +144,8 @@ internal class DesktopAppModel(
     private val threadIconsFile = File(dataDir, "thread-icons.properties")
     private val threadIconsDir = File(dataDir, "thread_icons")
     private val threadIconsLock = Any()
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val threadIconsPersistDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val _threadIcons = MutableStateFlow(loadThreadIcons())
     val threadIcons: StateFlow<Map<String, ThreadIconSpec>> = _threadIcons.asStateFlow()
     private val _providerActionBusy = MutableStateFlow<Set<String>>(emptySet())
@@ -465,17 +471,23 @@ internal class DesktopAppModel(
         }
     }
 
+    private fun persistThreadIconsAsync(map: Map<String, ThreadIconSpec>) {
+        scope.launch(threadIconsPersistDispatcher + NonCancellable) {
+            persistThreadIcons(map)
+        }
+    }
+
     fun saveThreadIcon(environmentId: String?, threadId: String, spec: ThreadIconSpec) {
         val key = threadIconKey(environmentId, threadId)
         val next = _threadIcons.updateAndGet { it + (key to spec) }
-        persistThreadIcons(next)
+        persistThreadIconsAsync(next)
     }
 
     fun clearThreadIcon(environmentId: String?, threadId: String) {
         val key = threadIconKey(environmentId, threadId)
         val fallbackKey = threadIconKey(null, threadId)
         val next = _threadIcons.updateAndGet { it - key - fallbackKey }
-        persistThreadIcons(next)
+        persistThreadIconsAsync(next)
     }
 
     suspend fun importThreadIconImage(sourcePath: String): Result<String> = withContext(Dispatchers.IO) {
@@ -818,7 +830,9 @@ internal class DesktopAppModel(
     val composerDrafts = composerDraftStore.drafts
     val composerDraftsLoaded = composerDraftStore.loaded
     val newThreadComposerDrafts = composerDraftStore.records
-        .map { all -> all.filterKeys { it is ComposerDraftKey.NewThread } }.distinctUntilChanged()
+        .map { all -> all.filterKeys { it is ComposerDraftKey.NewThread } }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
         .stateIn(scope, SharingStarted.Eagerly, emptyMap())
     val replyDraftPreviews = composerDraftStore.drafts
         .map { all ->
@@ -827,7 +841,9 @@ internal class DesktopAppModel(
                 d.copy(text = preview, updatedAtMillis = 0)
             }
         }
-        .distinctUntilChanged().stateIn(scope, SharingStarted.Eagerly, emptyMap())
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+        .stateIn(scope, SharingStarted.Eagerly, emptyMap())
     private val issueStartController = IssueStartController(scope, { client.state.value },
         { key -> composerDraftStore.get(key)?.text }, { key, text -> composerDraftStore.updateText(key, text) }, { composerDraftStore.awaitLoaded() })
     val issueStart = issueStartController.request
@@ -939,7 +955,14 @@ internal class DesktopAppModel(
         client.setAppForeground(true)
         scope.launch { drafts.sendFailed.collect { _sendFailed.tryEmit(Unit) } }
         scope.launch {
-            client.state.map(::desktopLaunchEvidence)
+            client.state
+                .distinctUntilChanged { old, new ->
+                    old.environment?.id == new.environment?.id &&
+                        old.connection == new.connection &&
+                        old.shellLive == new.shellLive &&
+                        old.threads === new.threads
+                }
+                .map(::desktopLaunchEvidence)
                 .distinctUntilChanged()
                 .combine(composerDraftStore.drafts) { snapshot, _ -> snapshot }
                 .collect { snapshot ->
@@ -1578,6 +1601,7 @@ internal class DesktopAppModel(
         try {
             items.forEachIndexed { index, item ->
                 val isImage = item.spec.kind == OutgoingAttachmentKind.Image
+                val completedSnapshot = completedIds.toSet()
                 var lastPct = -1L
                 _attachmentUploadProgress.value = UiAttachmentUploadProgress(
                     activeLocalId = item.localId,
@@ -1587,7 +1611,7 @@ internal class DesktopAppModel(
                     totalCount = items.size,
                     bytesUploaded = 0L,
                     totalBytes = item.spec.sizeBytes,
-                    completedIds = completedIds.toSet(),
+                    completedIds = completedSnapshot,
                 )
                 val file = File(item.uriString)
                 val result = client.uploadAttachment(
@@ -1608,7 +1632,7 @@ internal class DesktopAppModel(
                                 totalCount = items.size,
                                 bytesUploaded = p.bytesUploaded.coerceAtMost(total.coerceAtLeast(p.bytesUploaded)),
                                 totalBytes = total,
-                                completedIds = completedIds.toSet(),
+                                completedIds = completedSnapshot,
                             )
                         }
                     },

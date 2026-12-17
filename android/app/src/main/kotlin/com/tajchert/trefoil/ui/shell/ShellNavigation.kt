@@ -1,5 +1,8 @@
 package com.tajchert.trefoil.ui.shell
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -16,6 +19,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -35,6 +39,7 @@ import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.MachineProbe
 import com.tajchert.trefoil.core.model.SavedEnvironment
+import com.tajchert.trefoil.ui.EmphasizedDecelerate
 import com.tajchert.trefoil.ui.LimitArc
 import com.tajchert.trefoil.ui.LimitRings
 import com.tajchert.trefoil.ui.MachineStatusIndicator
@@ -44,6 +49,7 @@ import com.tajchert.trefoil.ui.ShellActions
 import com.tajchert.trefoil.ui.ShellMenuItems
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfIcons
+import com.tajchert.trefoil.ui.TfMotion
 import com.tajchert.trefoil.ui.TrefoilMark
 import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.adaptive.AdaptiveSpec
@@ -53,8 +59,10 @@ import com.tajchert.trefoil.ui.backDescription
 import com.tajchert.trefoil.ui.color
 import com.tajchert.trefoil.ui.limitArcsDescription
 import com.tajchert.trefoil.ui.machineStatus
+import com.tajchert.trefoil.ui.rememberAnimationsOff
 import com.tajchert.trefoil.ui.rememberLimitArcs
 import com.tajchert.trefoil.ui.shownLimitArcs
+import com.tajchert.trefoil.ui.tactileSpringPress
 import com.tajchert.trefoil.ui.tightestLimitArc
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.focusRing
@@ -145,15 +153,44 @@ private fun badgeText(count: Int) = if (count > 99) "99+" else count.toString()
 /** The text size a badge (11sp) stops at: 12dp of text, so a large font cannot swell the badge over the 22dp icon it sits on. */
 internal val BadgeTextCap = 12.dp
 
+private val RailTileShape = RoundedCornerShape(12.dp)
+private val NewThreadButtonShape = RoundedCornerShape(16.dp)
+
 /** Badge label that scales with the font up to [BadgeTextCap] (line height up to 16dp); at font scale 1.0 it is the badge's own label style. */
 @Composable
 internal fun BadgeText(text: String) {
     val base = MaterialTheme.typography.labelSmall
-    val (size, line) = with(LocalDensity.current) { minOf(base.fontSize.toDp(), BadgeTextCap).toSp() to minOf(base.lineHeight.toDp(), BadgeTextCap + 4.dp).toSp() }
+    val density = LocalDensity.current
+    val (size, line) = remember(density, base.fontSize, base.lineHeight) {
+        with(density) { minOf(base.fontSize.toDp(), BadgeTextCap).toSp() to minOf(base.lineHeight.toDp(), BadgeTextCap + 4.dp).toSp() }
+    }
     RollingNumericText(
         text = text,
         style = LocalTextStyle.current.copy(fontSize = size, lineHeight = line),
     )
+}
+
+@Composable
+private fun RailItemIcon(selected: Boolean, animationsOff: Boolean, content: @Composable () -> Unit) {
+    if (animationsOff) {
+        content()
+        return
+    }
+    val scale = animateFloatAsState(
+        targetValue = if (selected) 1.06f else 1f,
+        animationSpec = TfMotion.TactileSpring,
+        label = "railItemIconScale",
+    )
+    Box(
+        Modifier.graphicsLayer {
+            val s = scale.value
+            scaleX = s
+            scaleY = s
+        },
+        contentAlignment = Alignment.Center,
+    ) {
+        content()
+    }
 }
 
 /** 80dp navigation rail: brand, New thread, Threads / Screens / Servers / Usage, machine switcher and the app menu. */
@@ -161,13 +198,14 @@ internal fun BadgeText(text: String) {
 internal fun ShellNavigationRail(model: ShellNavModel, modifier: Modifier = Modifier) {
     val c = Tf.colors
     val entries = model.entries
+    val animationsOff = rememberAnimationsOff()
     Box(modifier.width(AdaptiveSpec.RailWidth.dp).fillMaxHeight().background(c.rail).paneGroup(tr("Navigation", "导航"), PaneOrder.Navigation)) {
         NavigationRail(
             modifier = Modifier.fillMaxSize(), containerColor = c.rail, contentColor = c.text, windowInsets = RailInsets,
             header = {
                 val trefoilShowThreads = tr("Temu3Code, show threads", "Temu3Code，显示对话")
                 TfTooltip(tr("Threads", "对话")) {
-                    Box(Modifier.size(48.dp, 40.dp).clip(RoundedCornerShape(12.dp)).focusRing().handPointer().clickable(role = Role.Button, onClickLabel = tr("Show threads", "显示对话"), onClick = model.onThreads)
+                    Box(Modifier.size(48.dp, 40.dp).tactileSpringPress(pressedScale = 0.92f).clip(RailTileShape).focusRing().handPointer().clickable(role = Role.Button, onClickLabel = tr("Show threads", "显示对话"), onClick = model.onThreads)
                         .semantics { contentDescription = trefoilShowThreads }, contentAlignment = Alignment.Center) {
                         TrefoilMark(Modifier.size(28.dp), color = c.accent)
                     }
@@ -182,32 +220,52 @@ internal fun ShellNavigationRail(model: ShellNavModel, modifier: Modifier = Modi
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 val inboxCount = model.actions.inboxNeedsYou
                 val inboxNeedState = if (inboxCount > 0) tr("$inboxCount need you across machines", "跨主机 $inboxCount 个需要处理") else null
-                if (entries.inbox) NavigationRailItem(model.selected(ShellDestination.Inbox), { model.actions.onInbox?.invoke() }, colors = colors,
-                    icon = { CountBadge(inboxCount, c.amber) { Icon(TfIcons.Inbox, null, Modifier.size(22.dp)) } },
-                    label = { RailLabel(tr("Inbox", "收件箱")) },
-                    modifier = Modifier.semantics { if (inboxNeedState != null) stateDescription = inboxNeedState })
+                if (entries.inbox) {
+                    val inboxSelected = model.selected(ShellDestination.Inbox)
+                    NavigationRailItem(inboxSelected, { model.actions.onInbox?.invoke() }, colors = colors,
+                        icon = { RailItemIcon(inboxSelected, animationsOff) { CountBadge(inboxCount, c.amber) { Icon(TfIcons.Inbox, null, Modifier.size(22.dp)) } } },
+                        label = { RailLabel(tr("Inbox", "收件箱")) },
+                        modifier = Modifier.tactileSpringPress(pressedScale = 0.94f).semantics { if (inboxNeedState != null) stateDescription = inboxNeedState })
+                }
                 val needYouState = if (model.needsYou > 0) tr("${model.needsYou} need you", "${model.needsYou} 个需要处理") else null
-                NavigationRailItem(model.selected(ShellDestination.Threads), model.onThreads, colors = colors,
-                    icon = { CountBadge(model.needsYou, c.amber) { Icon(TfIcons.Threads, null, Modifier.size(22.dp)) } },
+                val threadsSelected = model.selected(ShellDestination.Threads)
+                NavigationRailItem(threadsSelected, model.onThreads, colors = colors,
+                    icon = { RailItemIcon(threadsSelected, animationsOff) { CountBadge(model.needsYou, c.amber) { Icon(TfIcons.Threads, null, Modifier.size(22.dp)) } } },
                     label = { RailLabel(tr("Threads", "对话")) },
-                    modifier = Modifier.semantics { if (needYouState != null) stateDescription = needYouState })
-                if (entries.screens) NavigationRailItem(model.selected(ShellDestination.Screens), { model.actions.onScreens?.invoke() }, enabled = entries.screensEnabled,
-                    colors = colors, icon = { Icon(TfIcons.Screens, null, Modifier.size(22.dp)) }, label = { RailLabel(tr("Screens", "屏幕")) })
+                    modifier = Modifier.tactileSpringPress(pressedScale = 0.94f).semantics { if (needYouState != null) stateDescription = needYouState })
+                if (entries.screens) {
+                    val screensSelected = model.selected(ShellDestination.Screens)
+                    NavigationRailItem(screensSelected, { model.actions.onScreens?.invoke() }, enabled = entries.screensEnabled,
+                        colors = colors, icon = { RailItemIcon(screensSelected, animationsOff) { Icon(TfIcons.Screens, null, Modifier.size(22.dp)) } }, label = { RailLabel(tr("Screens", "屏幕")) },
+                        modifier = Modifier.tactileSpringPress(enabled = entries.screensEnabled, pressedScale = 0.94f))
+                }
                 val forwardedState = if (model.forwards > 0) tr("${model.forwards} forwarded", "已转发 ${model.forwards} 个") else null
-                if (entries.servers) NavigationRailItem(model.selected(ShellDestination.Servers), { model.actions.onDevServers?.invoke() }, enabled = entries.serversEnabled,
-                    colors = colors, icon = { CountBadge(model.forwards, c.accent) { Icon(TfIcons.Globe, null, Modifier.size(22.dp)) } },
-                    label = { RailLabel(tr("Servers", "服务")) },
-                    modifier = Modifier.semantics { if (forwardedState != null) stateDescription = forwardedState })
-                if (entries.issues) NavigationRailItem(model.selected(ShellDestination.Issues), { model.actions.onIssues?.invoke() }, enabled = entries.issuesEnabled,
-                    colors = colors, icon = { Icon(TfIcons.Issues, null, Modifier.size(22.dp)) }, label = { RailLabel(tr("Issues", "议题")) })
+                if (entries.servers) {
+                    val serversSelected = model.selected(ShellDestination.Servers)
+                    NavigationRailItem(serversSelected, { model.actions.onDevServers?.invoke() }, enabled = entries.serversEnabled,
+                        colors = colors, icon = { RailItemIcon(serversSelected, animationsOff) { CountBadge(model.forwards, c.accent) { Icon(TfIcons.Globe, null, Modifier.size(22.dp)) } } },
+                        label = { RailLabel(tr("Servers", "服务")) },
+                        modifier = Modifier.tactileSpringPress(enabled = entries.serversEnabled, pressedScale = 0.94f).semantics { if (forwardedState != null) stateDescription = forwardedState })
+                }
+                if (entries.issues) {
+                    val issuesSelected = model.selected(ShellDestination.Issues)
+                    NavigationRailItem(issuesSelected, { model.actions.onIssues?.invoke() }, enabled = entries.issuesEnabled,
+                        colors = colors, icon = { RailItemIcon(issuesSelected, animationsOff) { Icon(TfIcons.Issues, null, Modifier.size(22.dp)) } }, label = { RailLabel(tr("Issues", "议题")) },
+                        modifier = Modifier.tactileSpringPress(enabled = entries.issuesEnabled, pressedScale = 0.94f))
+                }
                 if (entries.usage) {
                     val arcs = rememberLimitArcs(model.state.providers, model.actions.limitOrder)
-                    NavigationRailItem(model.selected(ShellDestination.Usage), { model.actions.onUsage?.invoke() }, colors = colors,
-                        icon = { UsageIcon(arcs) }, label = { RailLabel(tr("Usage", "用量")) },
-                        modifier = Modifier.semantics { stateDescription = limitArcsDescription(arcs) })
+                    val usageSelected = model.selected(ShellDestination.Usage)
+                    NavigationRailItem(usageSelected, { model.actions.onUsage?.invoke() }, colors = colors,
+                        icon = { RailItemIcon(usageSelected, animationsOff) { UsageIcon(arcs) } }, label = { RailLabel(tr("Usage", "用量")) },
+                        modifier = Modifier.tactileSpringPress(pressedScale = 0.94f).semantics { stateDescription = limitArcsDescription(arcs) })
                 }
-                if (model.actions.onSettings != null) NavigationRailItem(model.selected(ShellDestination.Settings), { model.actions.onSettings.invoke() }, colors = colors,
-                    icon = { Icon(TfIcons.Settings, null, Modifier.size(22.dp)) }, label = { RailLabel(tr("Settings", "设置")) })
+                if (model.actions.onSettings != null) {
+                    val settingsSelected = model.selected(ShellDestination.Settings)
+                    NavigationRailItem(settingsSelected, { model.actions.onSettings.invoke() }, colors = colors,
+                        icon = { RailItemIcon(settingsSelected, animationsOff) { Icon(TfIcons.Settings, null, Modifier.size(22.dp)) } }, label = { RailLabel(tr("Settings", "设置")) },
+                        modifier = Modifier.tactileSpringPress(pressedScale = 0.94f))
+                }
             }
             HorizontalDivider(Modifier.width(32.dp).padding(bottom = 4.dp), color = c.line)
             MachineSwitcher(model)
@@ -232,8 +290,9 @@ private fun RailLabel(text: String) {
     // The 80dp rail cannot widen with the font, so the scaled label stops at 14dp: "Threads", "Screens" and "Servers" stay whole at
     // font scale 2 instead of ellipsizing. Up to about 1.27x the label scales as usual.
     val density = LocalDensity.current
-    val size = with(density) { minOf(11.sp.toDp(), 14.dp).toSp() }
-    val line = with(density) { minOf(14.sp.toDp(), 20.dp).toSp() }
+    val (size, line) = remember(density) {
+        with(density) { minOf(11.sp.toDp(), 14.dp).toSp() to minOf(14.sp.toDp(), 20.dp).toSp() }
+    }
     Text(text, Modifier.widthIn(max = 72.dp), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = size, lineHeight = line, maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
@@ -247,10 +306,26 @@ private fun CountBadge(count: Int, color: Color, content: @Composable () -> Unit
 @Composable
 private fun NewThreadRailButton(enabled: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
+    val targetBg = if (enabled) c.accent else c.s2
+    val targetContent = if (enabled) c.onAccent else c.muted
+    val bgColor = if (animationsOff) targetBg else animateColorAsState(targetBg, tween(160, easing = EmphasizedDecelerate), label = "newThreadRailBg").value
+    val contentColor = if (animationsOff) targetContent else animateColorAsState(targetContent, tween(160, easing = EmphasizedDecelerate), label = "newThreadRailContent").value
     val label = tr("New thread", "新建对话")
     TfTooltip(tooltipWithShortcut(label, ShortcutId.NewThread)) {
-        Surface(onClick = onClick, enabled = enabled, shape = RoundedCornerShape(16.dp), color = if (enabled) c.accent else c.s2,
-            contentColor = if (enabled) c.onAccent else c.muted, modifier = modifier.size(56.dp).focusRing(RoundedCornerShape(16.dp)).handPointer(enabled).semantics { contentDescription = label }) {
+        Surface(
+            onClick = onClick,
+            enabled = enabled,
+            shape = NewThreadButtonShape,
+            color = bgColor,
+            contentColor = contentColor,
+            modifier = modifier
+                .size(56.dp)
+                .tactileSpringPress(enabled = enabled, pressedScale = 0.93f)
+                .focusRing(NewThreadButtonShape)
+                .handPointer(enabled)
+                .semantics { contentDescription = label },
+        ) {
             Box(contentAlignment = Alignment.Center) { Icon(TfIcons.Plus, null, Modifier.size(24.dp)) }
         }
     }
@@ -268,22 +343,26 @@ private fun UsageIcon(arcs: List<LimitArc>) {
 private fun MachineSwitcher(model: ShellNavModel) {
     val environment = model.state.environment ?: return
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val status = machineStatus(model.state)
     val active = model.destination == ShellDestination.Machines
     val fontScale = LocalDensity.current.fontScale
     var open by remember { mutableStateOf(false) }
+    val targetBg = if (active) c.accentSoft else c.s2
+    val targetBorder = if (active) c.accent else Color.Transparent
+    val avatarBg = if (animationsOff) targetBg else animateColorAsState(targetBg, tween(160, easing = EmphasizedDecelerate), label = "machineSwitcherBg").value
+    val avatarBorder = if (animationsOff) targetBorder else animateColorAsState(targetBorder, tween(160, easing = EmphasizedDecelerate), label = "machineSwitcherBorder").value
     // Ctrl+Shift+M opens this menu (the rail is the only place it lives); not again while it is open.
     RegisterShortcut(ShortcutId.MachineSwitcher, enabled = !open) { open = true }
     Box {
         TfTooltip(tooltipWithShortcut("${environment.name} · ${status.label}", ShortcutId.MachineSwitcher)) {
-            Column(Modifier.width(72.dp).heightIn(min = 56.dp).clip(RoundedCornerShape(12.dp))
+            Column(Modifier.width(72.dp).heightIn(min = 56.dp).tactileSpringPress(pressedScale = 0.94f).clip(RailTileShape)
                 .focusRing().handPointer().clickable(role = Role.Button, onClickLabel = tr("Switch machine", "切换设备")) { open = true }
                 .semantics(mergeDescendants = true) { contentDescription = environment.name; stateDescription = status.label }
                 .padding(vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Box(Modifier.size(44.dp)) {
-                    val shape = RoundedCornerShape(12.dp)
-                    Box(Modifier.align(Alignment.Center).size(40.dp).clip(shape).background(if (active) c.accentSoft else c.s2)
-                        .then(if (active) Modifier.border(1.5.dp, c.accent, shape) else Modifier), contentAlignment = Alignment.Center) {
+                    Box(Modifier.align(Alignment.Center).size(40.dp).clip(RailTileShape).background(avatarBg)
+                        .then(if (avatarBorder.alpha > 0.005f) Modifier.border(1.5.dp, avatarBorder, RailTileShape) else Modifier), contentAlignment = Alignment.Center) {
                         Icon(if (environment.ssh != null) TfIcons.Server else TfIcons.Desktop, null, Modifier.size(20.dp), tint = c.text)
                     }
                     Box(Modifier.align(Alignment.BottomEnd).size(14.dp).background(c.rail, CircleShape), contentAlignment = Alignment.Center) {
@@ -306,7 +385,9 @@ internal fun ColumnScope.MachineMenuItems(model: ShellNavModel, close: () -> Uni
     val state = model.state
     val c = Tf.colors
     val active = state.environment
-    val machines = if (active != null && model.saved.none { it.id == active.id }) listOf(active) + model.saved else model.saved
+    val machines = remember(active, model.saved) {
+        if (active != null && model.saved.none { it.id == active.id }) listOf(active) + model.saved else model.saved
+    }
     machines.forEach { environment ->
         val current = environment.id == active?.id
         val status = if (current) machineStatus(state) else machineStatus(environment, state, model.probes)
@@ -407,15 +488,47 @@ private fun DrawerItem(
     badge: (@Composable () -> Unit)? = null, state: String? = null,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
+    val effectiveColors = if (animationsOff) {
+        colors
+    } else {
+        val container = animateColorAsState(
+            targetValue = if (selected) c.accentSoft else Color.Transparent,
+            animationSpec = tween(160, easing = EmphasizedDecelerate),
+            label = "drawerItemContainer",
+        ).value
+        val iconColor = animateColorAsState(
+            targetValue = if (selected) c.text else c.muted,
+            animationSpec = tween(160, easing = EmphasizedDecelerate),
+            label = "drawerItemIcon",
+        ).value
+        val badgeColor = animateColorAsState(
+            targetValue = if (selected) c.text else c.muted,
+            animationSpec = tween(160, easing = EmphasizedDecelerate),
+            label = "drawerItemBadge",
+        ).value
+        NavigationDrawerItemDefaults.colors(
+            selectedContainerColor = container,
+            unselectedContainerColor = container,
+            selectedIconColor = iconColor,
+            unselectedIconColor = iconColor,
+            selectedTextColor = c.text,
+            unselectedTextColor = c.text,
+            selectedBadgeColor = badgeColor,
+            unselectedBadgeColor = badgeColor,
+        )
+    }
     // NavigationDrawerItem has no enabled flag: a disabled entry is dimmed and ignores taps.
     NavigationDrawerItem(
         label = { Text(label, color = if (enabled) Color.Unspecified else c.muted.copy(alpha = .38f)) },
-        selected = selected, onClick = { if (enabled) onClick() }, colors = colors, badge = badge,
+        selected = selected, onClick = { if (enabled) onClick() }, colors = effectiveColors, badge = badge,
         icon = { Icon(icon, null, Modifier.size(22.dp), tint = if (enabled) LocalContentColor.current else c.muted.copy(alpha = .38f)) },
-        modifier = Modifier.semantics {
-            if (state != null) stateDescription = state
-            if (!enabled) disabled()
-        },
+        modifier = Modifier
+            .tactileSpringPress(enabled = enabled, pressedScale = 0.97f)
+            .semantics {
+                if (state != null) stateDescription = state
+                if (!enabled) disabled()
+            },
     )
 }
 
@@ -430,7 +543,7 @@ private fun DrawerCount(count: Int, color: Color) {
 internal fun ParentBackButton(otherNeedsYou: Int, onClick: () -> Unit) {
     val c = Tf.colors
     TfTooltip(backDescription(otherNeedsYou)) {
-        IconButton(onClick = onClick, modifier = Modifier.size(44.dp)) {
+        IconButton(onClick = onClick, modifier = Modifier.size(44.dp).tactileSpringPress(pressedScale = 0.93f)) {
             BadgedBox(badge = {
                 if (otherNeedsYou > 0) Badge(Modifier.clearAndSetSemantics {}, containerColor = c.amber, contentColor = c.onAccent) { RollingNumericText(if (otherNeedsYou > 9) "9+" else otherNeedsYou.toString()) }
             }) { Icon(TfIcons.Back, backDescription(otherNeedsYou), Modifier.size(22.dp)) }
@@ -444,7 +557,7 @@ internal fun ShowThreadListButton(needsYou: Int, onClick: () -> Unit, focus: Foc
     val c = Tf.colors
     val label = if (needsYou > 0) tr("Show thread list, $needsYou need you", "显示对话列表，$needsYou 个需要处理") else tr("Show thread list", "显示对话列表")
     TfTooltip(tooltipWithShortcut(tr("Show thread list", "显示对话列表"), ShortcutId.ToggleThreadList)) {
-        IconButton(onClick = onClick, modifier = Modifier.size(48.dp).then(if (focus != null) Modifier.focusRequester(focus) else Modifier)) {
+        IconButton(onClick = onClick, modifier = Modifier.size(48.dp).tactileSpringPress(pressedScale = 0.93f).then(if (focus != null) Modifier.focusRequester(focus) else Modifier)) {
             BadgedBox(badge = {
                 if (needsYou > 0) Badge(Modifier.clearAndSetSemantics {}, containerColor = c.amber, contentColor = c.onAccent) { BadgeText(if (needsYou > 9) "9+" else needsYou.toString()) }
             }) { Icon(TfIcons.PanelLeft, label, Modifier.size(22.dp)) }
@@ -462,6 +575,6 @@ internal const val FullScreenLabel = "Full screen"
 @Composable
 internal fun FullScreenButton(onClick: () -> Unit) {
     val label = tr(FullScreenLabel, "全屏")
-    TfIconButton(TfIcons.Expand, label, onClick, Modifier.size(48.dp), iconSize = 22.dp,
+    TfIconButton(TfIcons.Expand, label, onClick, Modifier.size(48.dp).tactileSpringPress(pressedScale = 0.93f), iconSize = 22.dp,
         tooltip = tooltipWithShortcut(label, ShortcutId.ToggleThreadList))
 }

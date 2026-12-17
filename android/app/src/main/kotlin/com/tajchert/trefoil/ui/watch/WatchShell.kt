@@ -1,5 +1,8 @@
 package com.tajchert.trefoil.ui.watch
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -18,8 +21,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -32,9 +33,11 @@ import com.tajchert.trefoil.core.model.SavedEnvironment
 import com.tajchert.trefoil.core.model.ScreenAccess
 import com.tajchert.trefoil.core.model.ScreenTarget
 import com.tajchert.trefoil.core.model.ThreadSummary
+import com.tajchert.trefoil.ui.EmphasizedDecelerate
 import com.tajchert.trefoil.ui.Md3ContainedLoadingIndicator
 import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.WorkingSpinner
+import com.tajchert.trefoil.ui.rememberAnimationsOff
 import com.tajchert.trefoil.ui.tactileSpringPress
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfIcons
@@ -208,18 +211,14 @@ internal fun WatchPageScaffold(
     val headerExtraSidePad = if (env.isRound) 10.dp else 0.dp
     val topPad = if (env.isRound) maxOf(18.dp, screenH * 0.08f) else 6.dp
     val bottomPad = watchBottomScrollPadding(env.isRound, screenH)
+    val contentPadding = remember(hPad, topPad, bottomPad) {
+        PaddingValues(start = hPad, end = hPad, top = topPad, bottom = bottomPad)
+    }
 
     Box(
         Modifier
             .fillMaxSize()
             .background(c.bg)
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        awaitPointerEvent(PointerEventPass.Main)
-                    }
-                }
-            }
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical)),
         contentAlignment = Alignment.TopCenter,
     ) {
@@ -229,12 +228,7 @@ internal fun WatchPageScaffold(
                 .fillMaxSize()
                 .widthIn(max = 360.dp)
                 .then(env.rotaryScroll(listState)),
-            contentPadding = PaddingValues(
-                start = hPad,
-                end = hPad,
-                top = topPad,
-                bottom = bottomPad,
-            ),
+            contentPadding = contentPadding,
             verticalArrangement = Arrangement.spacedBy(itemSpacing),
         ) {
             item(key = "watch-scaffold-header", contentType = "watch-header") {
@@ -262,6 +256,7 @@ internal fun WatchPageScaffold(
                             Box(
                                 Modifier
                                     .size(30.dp)
+                                    .tactileSpringPress(pressedScale = 0.92f)
                                     .clip(CircleShape)
                                     .background(c.s2)
                                     .clickable(onClick = onBack),
@@ -335,15 +330,24 @@ internal fun WatchActionPill(
     enabled: Boolean = true,
 ) {
     val c = Tf.colors
-    val bg = containerColor ?: c.s2
-    val fg = contentColor ?: c.text
+    val animationsOff = rememberAnimationsOff()
+    val colorSpec = remember(animationsOff) {
+        if (animationsOff) snap<Color>() else tween<Color>(160, easing = EmphasizedDecelerate)
+    }
+    val rawBg = containerColor ?: c.s2
+    val rawFg = contentColor ?: c.text
+    val targetBg = if (enabled) rawBg else rawBg.copy(alpha = 0.5f)
+    val targetFg = if (enabled) rawFg else c.muted
+    val animatedBg by animateColorAsState(targetBg, animationSpec = colorSpec, label = "watchPillBg")
+    val animatedFg by animateColorAsState(targetFg, animationSpec = colorSpec, label = "watchPillFg")
+    val animatedBorder by animateColorAsState(borderColor ?: Color.Transparent, animationSpec = colorSpec, label = "watchPillBorder")
     Surface(
         onClick = onClick,
         enabled = enabled,
         shape = RoundedCornerShape(22.dp),
-        color = if (enabled) bg else bg.copy(alpha = 0.5f),
-        contentColor = if (enabled) fg else c.muted,
-        border = borderColor?.let { BorderStroke(1.dp, it) },
+        color = animatedBg,
+        contentColor = animatedFg,
+        border = if (borderColor != null || animatedBorder.alpha > 0.01f) BorderStroke(1.dp, animatedBorder) else null,
         modifier = modifier.fillMaxWidth().heightIn(min = 44.dp).tactileSpringPress(enabled = enabled, pressedScale = 0.95f),
     ) {
         Row(
@@ -352,13 +356,13 @@ internal fun WatchActionPill(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (icon != null) {
-                Icon(icon, null, Modifier.size(17.dp), tint = if (enabled) fg else c.muted)
+                Icon(icon, null, Modifier.size(17.dp), tint = animatedFg)
             }
             Column(Modifier.weight(1f)) {
                 Text(
                     text = label,
                     style = TrefoilType.rowTitle.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
-                    color = if (enabled) fg else c.muted,
+                    color = animatedFg,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -366,7 +370,7 @@ internal fun WatchActionPill(
                     Text(
                         text = subtitle,
                         style = TrefoilType.meta.copy(fontSize = 11.sp),
-                        color = if (enabled) fg.copy(alpha = 0.72f) else c.muted,
+                        color = if (enabled) animatedFg.copy(alpha = 0.72f) else c.muted,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -387,6 +391,32 @@ internal fun WatchMetricChip(
     modifier: Modifier = Modifier,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
+    val colorSpec = remember(animationsOff) {
+        if (animationsOff) snap<Color>() else tween<Color>(160, easing = EmphasizedDecelerate)
+    }
+    val chipBg by animateColorAsState(
+        targetValue = if (selected) dotColor.copy(alpha = 0.22f) else c.s2,
+        animationSpec = colorSpec,
+        label = "watchChipBg",
+    )
+    val chipBorder by animateColorAsState(
+        targetValue = if (selected) dotColor else c.line.copy(alpha = 0.7f),
+        animationSpec = colorSpec,
+        label = "watchChipBorder",
+    )
+    val chipText by animateColorAsState(
+        targetValue = if (selected) dotColor else c.text,
+        animationSpec = colorSpec,
+        label = "watchChipText",
+    )
+    val chipStyle = remember(TrefoilType.meta, selected) {
+        TrefoilType.meta.copy(
+            fontSize = 11.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            fontFeatureSettings = "tnum",
+        )
+    }
     Surface(
         modifier = modifier
             .height(28.dp)
@@ -394,8 +424,8 @@ internal fun WatchMetricChip(
             .clip(CircleShape)
             .clickable(onClick = onClick),
         shape = CircleShape,
-        color = if (selected) dotColor.copy(alpha = 0.22f) else c.s2,
-        border = BorderStroke(1.dp, if (selected) dotColor else c.line.copy(alpha = 0.7f)),
+        color = chipBg,
+        border = BorderStroke(1.dp, chipBorder),
     ) {
         Row(
             Modifier.padding(horizontal = 9.dp),
@@ -406,12 +436,8 @@ internal fun WatchMetricChip(
             Spacer(Modifier.width(4.dp))
             RollingNumericText(
                 text = if (count != null) "$label $count" else label,
-                style = TrefoilType.meta.copy(
-                    fontSize = 11.sp,
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    fontFeatureSettings = "tnum",
-                ),
-                color = if (selected) dotColor else c.text,
+                style = chipStyle,
+                color = chipText,
                 overflow = TextOverflow.Ellipsis,
                 allowTrailingEllipsis = true,
             )

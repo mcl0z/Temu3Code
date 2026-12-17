@@ -259,15 +259,16 @@ private fun WatchLiveBrowserViewer(
             // Floating compact top bar over the live stream (uses cached watch screen metrics & bezel-safe padding)
             val screenW = LocalWatchScreenMetrics.current.widthDp
             val sidePad = if (env.isRound) maxOf(24.dp, screenW * 0.13f) else 8.dp
+            val topScrim = remember(c.bg) {
+                Brush.verticalGradient(
+                    colors = listOf(c.bg.copy(alpha = 0.94f), c.bg.copy(alpha = 0.65f), Color.Transparent),
+                )
+            }
             Box(
                 Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(c.bg.copy(alpha = 0.94f), c.bg.copy(alpha = 0.65f), Color.Transparent),
-                        ),
-                    )
+                    .background(topScrim)
                     .pointerInput(Unit) {
                         awaitPointerEventScope {
                             while (true) {
@@ -287,6 +288,7 @@ private fun WatchLiveBrowserViewer(
                     Box(
                         Modifier
                             .size(36.dp)
+                            .tactileSpringPress(pressedScale = 0.90f)
                             .clip(CircleShape)
                             .clickable(onClick = onClose),
                         contentAlignment = Alignment.Center,
@@ -311,6 +313,7 @@ private fun WatchLiveBrowserViewer(
                     Box(
                         Modifier
                             .size(36.dp)
+                            .tactileSpringPress(pressedScale = 0.90f)
                             .clip(CircleShape)
                             .clickable(onClick = onReload),
                         contentAlignment = Alignment.Center,

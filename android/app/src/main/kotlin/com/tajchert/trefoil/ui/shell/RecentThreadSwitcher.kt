@@ -3,6 +3,9 @@
  */
 package com.tajchert.trefoil.ui.shell
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -17,11 +20,13 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
@@ -47,10 +52,13 @@ import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.RowMark
 import com.tajchert.trefoil.ui.StatusDot
 import com.tajchert.trefoil.ui.Tf
+import com.tajchert.trefoil.ui.TfMotion
 import com.tajchert.trefoil.ui.ThreadGroupIconView
 import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.relativeThreadTime
+import com.tajchert.trefoil.ui.rememberAnimationsOff
+import com.tajchert.trefoil.ui.tactileSpringPress
 import com.tajchert.trefoil.ui.threadGroupColorSpec
 import com.tajchert.trefoil.ui.threadGroupIconColor
 import com.tajchert.trefoil.ui.threadIndicator
@@ -232,6 +240,11 @@ internal fun classifyRecentSwitcherKeyEvent(
     }
 }
 
+private val SwitcherCardShape = RoundedCornerShape(18.dp)
+private val SwitcherRowShape = RoundedCornerShape(12.dp)
+private val SwitcherKeyHintShape = RoundedCornerShape(5.dp)
+private val SwitcherHighlightSpring = spring<Color>(dampingRatio = 0.85f, stiffness = 620f)
+
 /** Centered modal overlay shown when holding Ctrl after Ctrl+Tab (or tapping Tab more than once). */
 @Composable
 internal fun RecentThreadSwitcherOverlay(
@@ -243,11 +256,21 @@ internal fun RecentThreadSwitcherOverlay(
     onDismiss: () -> Unit,
 ) {
     val c = Tf.colors
-    val now = remember(switcher) { System.currentTimeMillis() }
+    val animationsOff = rememberAnimationsOff()
+    val now = remember(switcher.order) { System.currentTimeMillis() }
     val backdropInteraction = remember { MutableInteractionSource() }
+    val enterProgress = remember { Animatable(if (animationsOff) 1f else 0f) }
+    LaunchedEffect(animationsOff) {
+        if (animationsOff) {
+            enterProgress.snapTo(1f)
+        } else {
+            enterProgress.animateTo(1f, TfMotion.RevealSpring)
+        }
+    }
     Box(
         Modifier
             .fillMaxSize()
+            .graphicsLayer { alpha = enterProgress.value.coerceIn(0f, 1f) }
             .background(c.scrim)
             .testTag("recent-thread-switcher")
             .clickable(interactionSource = backdropInteraction, indication = null, onClick = onDismiss),
@@ -259,8 +282,15 @@ internal fun RecentThreadSwitcherOverlay(
                 .padding(horizontal = 24.dp, vertical = 32.dp)
                 .widthIn(min = 320.dp, max = 520.dp)
                 .fillMaxWidth()
+                .graphicsLayer {
+                    val p = enterProgress.value
+                    val s = 0.955f + 0.045f * p
+                    scaleX = s
+                    scaleY = s
+                    translationY = (1f - p) * 10.dp.toPx()
+                }
                 .clickable(interactionSource = cardInteraction, indication = null, onClick = {}),
-            shape = RoundedCornerShape(18.dp),
+            shape = SwitcherCardShape,
             color = c.sheet,
             contentColor = c.text,
             border = BorderStroke(1.dp, c.line),
@@ -295,102 +325,16 @@ internal fun RecentThreadSwitcherOverlay(
                 ) {
                     switcher.order.forEachIndexed { index, threadId ->
                         val thread = threadsById[threadId] ?: return@forEachIndexed
-                        val project = projectsById[thread.projectId]
-                        val highlighted = index == switcher.highlight
-                        val indicator = threadIndicator(thread, connection)
-                        val mark = threadRowMark(thread, connection)
-                        val statusColor = when {
-                            indicator.kind == "attention" || indicator.kind == "input" -> c.amber
-                            mark == RowMark.Working || mark == RowMark.Waiting -> c.blue
-                            mark == RowMark.Error -> c.red
-                            mark == RowMark.Done -> c.green
-                            else -> null
-                        }
-                        val group = thread.group
-                        val groupColor = threadGroupColorSpec(threadGroupIconColor(group?.icon))?.foreground(c.isDark)
-                        val timeText = relativeThreadTime(thread.updatedAt ?: thread.latestRunCompletedAt ?: thread.createdAt, now)
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .testTag("recent-switcher-row-$threadId")
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (highlighted) c.accentSoft else Color.Transparent)
-                                .border(
-                                    width = if (highlighted) 1.dp else 0.dp,
-                                    color = if (highlighted) c.accent.copy(alpha = 0.5f) else Color.Transparent,
-                                    shape = RoundedCornerShape(12.dp),
-                                )
-                                .handPointer()
-                                .clickable(role = Role.Button) { onChoose(index) }
-                                .semantics { selected = highlighted }
-                                .padding(horizontal = 10.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            ProjectTile(project?.title ?: "?", size = 28.dp, key = thread.projectId)
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text(
-                                        text = thread.title.ifBlank { tr("Untitled conversation", "未命名对话") },
-                                        style = TrefoilType.meta.copy(
-                                            fontSize = 13.5.sp,
-                                            fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Medium,
-                                        ),
-                                        color = c.text,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false),
-                                    )
-                                    if (index == 0 && !switcher.covered) {
-                                        Box(
-                                            Modifier
-                                                .background(c.s2, CircleShape)
-                                                .padding(horizontal = 6.dp, vertical = 1.dp),
-                                        ) {
-                                            Text(
-                                                tr("Current", "当前"),
-                                                style = TrefoilType.meta.copy(fontSize = 10.sp),
-                                                color = c.muted,
-                                            )
-                                        }
-                                    }
-                                }
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                ) {
-                                    project?.title?.takeIf { it.isNotBlank() }?.let { proj ->
-                                        Text(proj, style = TrefoilType.meta.copy(fontSize = 11.5.sp), color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                    if (group != null) {
-                                        Text("·", style = TrefoilType.meta, color = c.muted)
-                                        if (group.icon != null) {
-                                            ThreadGroupIconView(group.icon, size = 13.dp)
-                                        }
-                                        Text(
-                                            group.name,
-                                            style = TrefoilType.meta.copy(fontSize = 11.5.sp),
-                                            color = groupColor ?: c.muted,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                            }
-                            if (statusColor != null) {
-                                StatusDot(statusColor, size = 7.dp)
-                            }
-                            if (timeText.isNotEmpty()) {
-                                RollingNumericText(
-                                    text = timeText,
-                                    style = TrefoilType.meta.copy(fontSize = 11.5.sp),
-                                    color = c.muted,
-                                )
-                            }
-                        }
+                        RecentSwitcherRow(
+                            thread = thread,
+                            project = projectsById[thread.projectId],
+                            connection = connection,
+                            now = now,
+                            highlighted = index == switcher.highlight,
+                            isCurrent = index == 0 && !switcher.covered,
+                            animationsOff = animationsOff,
+                            onClick = { onChoose(index) },
+                        )
                     }
                 }
                 HorizontalDivider(color = c.line)
@@ -412,13 +356,131 @@ internal fun RecentThreadSwitcherOverlay(
 }
 
 @Composable
+private fun RecentSwitcherRow(
+    thread: ThreadSummary,
+    project: Project?,
+    connection: ConnectionStatus,
+    now: Long,
+    highlighted: Boolean,
+    isCurrent: Boolean,
+    animationsOff: Boolean,
+    onClick: () -> Unit,
+) {
+    val c = Tf.colors
+    val statusColor = remember(thread, connection, c.amber, c.blue, c.red, c.green) {
+        val indicator = threadIndicator(thread, connection)
+        val mark = threadRowMark(thread, connection)
+        when {
+            indicator.kind == "attention" || indicator.kind == "input" -> c.amber
+            mark == RowMark.Working || mark == RowMark.Waiting -> c.blue
+            mark == RowMark.Error -> c.red
+            mark == RowMark.Done -> c.green
+            else -> null
+        }
+    }
+    val group = thread.group
+    val groupColor = remember(group?.icon, c.isDark) {
+        threadGroupColorSpec(threadGroupIconColor(group?.icon))?.foreground(c.isDark)
+    }
+    val timeText = remember(thread.updatedAt, thread.latestRunCompletedAt, thread.createdAt, now) {
+        relativeThreadTime(thread.updatedAt ?: thread.latestRunCompletedAt ?: thread.createdAt, now)
+    }
+    val targetBg = if (highlighted) c.accentSoft else Color.Transparent
+    val targetBorder = if (highlighted) c.accent.copy(alpha = 0.5f) else Color.Transparent
+    val rowBg = if (animationsOff) targetBg else animateColorAsState(targetBg, SwitcherHighlightSpring, label = "switcherRowBg").value
+    val rowBorder = if (animationsOff) targetBorder else animateColorAsState(targetBorder, SwitcherHighlightSpring, label = "switcherRowBorder").value
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .testTag("recent-switcher-row-${thread.id}")
+            .tactileSpringPress(pressedScale = 0.985f)
+            .clip(SwitcherRowShape)
+            .background(rowBg)
+            .then(
+                if (rowBorder.alpha > 0.005f) Modifier.border(width = 1.dp, color = rowBorder, shape = SwitcherRowShape)
+                else Modifier,
+            )
+            .handPointer()
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { selected = highlighted }
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        ProjectTile(project?.title ?: "?", size = 28.dp, key = thread.projectId)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = thread.title.ifBlank { tr("Untitled conversation", "未命名对话") },
+                    style = TrefoilType.meta.copy(
+                        fontSize = 13.5.sp,
+                        fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    color = c.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (isCurrent) {
+                    Box(
+                        Modifier
+                            .background(c.s2, CircleShape)
+                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            tr("Current", "当前"),
+                            style = TrefoilType.meta.copy(fontSize = 10.sp),
+                            color = c.muted,
+                        )
+                    }
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                project?.title?.takeIf { it.isNotBlank() }?.let { proj ->
+                    Text(proj, style = TrefoilType.meta.copy(fontSize = 11.5.sp), color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (group != null) {
+                    Text("·", style = TrefoilType.meta, color = c.muted)
+                    if (group.icon != null) {
+                        ThreadGroupIconView(group.icon, size = 13.dp)
+                    }
+                    Text(
+                        group.name,
+                        style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                        color = groupColor ?: c.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+        if (statusColor != null) {
+            StatusDot(statusColor, size = 7.dp)
+        }
+        if (timeText.isNotEmpty()) {
+            RollingNumericText(
+                text = timeText,
+                style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                color = c.muted,
+            )
+        }
+    }
+}
+
+@Composable
 private fun SwitcherKeyHint(keys: String, label: String) {
     val c = Tf.colors
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         Box(
             Modifier
-                .background(c.s2, RoundedCornerShape(5.dp))
-                .border(0.75.dp, c.line, RoundedCornerShape(5.dp))
+                .background(c.s2, SwitcherKeyHintShape)
+                .border(0.75.dp, c.line, SwitcherKeyHintShape)
                 .padding(horizontal = 5.dp, vertical = 1.5.dp),
         ) {
             Text(keys, style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium), color = c.text)

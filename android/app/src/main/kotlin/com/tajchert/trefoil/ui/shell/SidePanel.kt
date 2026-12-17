@@ -1,6 +1,8 @@
 package com.tajchert.trefoil.ui.shell
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -20,6 +22,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -27,6 +30,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,6 +51,7 @@ import com.tajchert.trefoil.core.model.ThreadSummary
 import com.tajchert.trefoil.ui.effectiveSubagents
 import com.tajchert.trefoil.core.model.SideThreadKind
 import com.tajchert.trefoil.ui.AGENT_STOP_REQUEST_TIMEOUT_MS
+import com.tajchert.trefoil.ui.EmphasizedDecelerate
 import com.tajchert.trefoil.ui.LocalFixedClock
 import com.tajchert.trefoil.ui.SubagentRoster
 import com.tajchert.trefoil.ui.Tf
@@ -60,7 +65,11 @@ import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.agentRows
 import com.tajchert.trefoil.ui.markRowsStopping
 import com.tajchert.trefoil.ui.rememberAnimationsOff
+import com.tajchert.trefoil.ui.rememberSlidingPillIndicatorState
 import com.tajchert.trefoil.ui.sidePanelTabTransform
+import com.tajchert.trefoil.ui.slidingPillIndicator
+import com.tajchert.trefoil.ui.slidingPillItem
+import com.tajchert.trefoil.ui.tactileSpringPress
 import kotlinx.coroutines.delay
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.focusRing
@@ -159,6 +168,8 @@ internal fun sidePanelPresentation(destination: ShellDestination, tab: SidePanel
     }
 }
 
+private val SidePanelTabPillShape = RoundedCornerShape(16.dp)
+
 /**
  * Panel chrome: a 64dp header (the conversation header's height) with one pill per tab, the selected tab's [actions] (at most
  * [SidePanelHost.MAX_ACTIONS], left to right) and Close, then the selected tab's content filling the rest. [threadLabel] names the Thread tab.
@@ -172,14 +183,39 @@ internal fun SidePanel(
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     val headerHeight = if (LocalCompactHeight.current) 48.dp else 64.dp
+    val indicatorState = rememberSlidingPillIndicatorState<SidePanelTab>()
+    val visibleActions = remember(actions) { actions.take(SidePanelHost.MAX_ACTIONS) }
     fun labelOf(tab: SidePanelTab) = if (tab == SidePanelTab.Thread) threadLabel else tab.label
     val selectedLabel = labelOf(selected)
     Column(modifier.fillMaxSize().background(c.bg).paneGroup(tr("$selectedLabel side panel", "${selectedLabel}侧边栏"), PaneOrder.SidePanel)) {
         Row(Modifier.fillMaxWidth().height(headerHeight).background(c.s1).padding(start = 8.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()).focusRequester(tabsFocus).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                tabs.forEach { tab -> SidePanelTabPill(labelOf(tab), tab == selected, tab !in disabled) { onSelect(tab) } }
+            Row(
+                Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState())
+                    .slidingPillIndicator(
+                        state = indicatorState,
+                        selectedKey = selected,
+                        color = c.s3,
+                        pillHeight = 28.dp,
+                    )
+                    .focusRequester(tabsFocus)
+                    .selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                tabs.forEach { tab ->
+                    SidePanelTabPill(
+                        label = labelOf(tab),
+                        selected = tab == selected,
+                        enabled = tab !in disabled,
+                        animationsOff = animationsOff,
+                        modifier = Modifier.slidingPillItem(indicatorState, tab),
+                        onClick = { onSelect(tab) },
+                    )
+                }
             }
-            actions.take(SidePanelHost.MAX_ACTIONS).forEach { action ->
+            visibleActions.forEach { action ->
                 TfIconButton(action.icon, action.description, action.onClick, Modifier.size(48.dp), enabled = action.enabled, iconSize = 22.dp, tint = if (action.enabled) c.text else c.muted)
                 Spacer(Modifier.width(4.dp))
             }
@@ -198,11 +234,40 @@ internal fun SidePanel(
 }
 
 @Composable
-private fun SidePanelTabPill(label: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+private fun SidePanelTabPill(
+    label: String,
+    selected: Boolean,
+    enabled: Boolean,
+    animationsOff: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
     val c = Tf.colors
-    Box(Modifier.heightIn(min = 48.dp).focusRing().handPointer(enabled).selectable(selected, enabled = enabled, role = Role.Tab, onClick = onClick), contentAlignment = Alignment.Center) {
-        Box(Modifier.clip(RoundedCornerShape(16.dp)).background(if (selected) c.s3 else c.s1).padding(horizontal = 12.dp, vertical = 6.dp)) {
-            Text(label, style = TrefoilType.meta.copy(color = when { !enabled -> c.muted.copy(alpha = .5f); selected -> c.text; else -> c.muted }), maxLines = 1)
+    val targetTextColor = when {
+        !enabled -> c.muted.copy(alpha = .5f)
+        selected -> c.text
+        else -> c.muted
+    }
+    val textColor = if (animationsOff) {
+        targetTextColor
+    } else {
+        animateColorAsState(
+            targetValue = targetTextColor,
+            animationSpec = tween(150, easing = EmphasizedDecelerate),
+            label = "sidePanelTabTextColor",
+        ).value
+    }
+    Box(
+        modifier
+            .heightIn(min = 48.dp)
+            .tactileSpringPress(enabled = enabled, pressedScale = 0.94f)
+            .focusRing()
+            .handPointer(enabled)
+            .selectable(selected, enabled = enabled, role = Role.Tab, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(Modifier.clip(SidePanelTabPillShape).padding(horizontal = 12.dp, vertical = 6.dp)) {
+            Text(label, style = TrefoilType.meta.copy(color = textColor), maxLines = 1)
         }
     }
 }
@@ -214,14 +279,42 @@ private fun SidePanelTabPill(label: String, selected: Boolean, enabled: Boolean,
 @Composable
 internal fun SidePanelToggle(open: Boolean, onClick: () -> Unit, focus: FocusRequester) {
     val c = Tf.colors
-    val tile = c.accentSoft
-    val active = if (open) Modifier.drawBehind {
+    val animationsOff = rememberAnimationsOff()
+    val targetTile = if (open) c.accentSoft else Color.Transparent
+    val tileColor = if (animationsOff) {
+        targetTile
+    } else {
+        animateColorAsState(
+            targetValue = targetTile,
+            animationSpec = tween(160, easing = EmphasizedDecelerate),
+            label = "sidePanelToggleTile",
+        ).value
+    }
+    val defaultTint = LocalContentColor.current
+    val targetTint = if (open) c.accent else defaultTint
+    val iconTint = if (animationsOff) {
+        if (open) c.accent else Color.Unspecified
+    } else {
+        animateColorAsState(
+            targetValue = targetTint,
+            animationSpec = tween(160, easing = EmphasizedDecelerate),
+            label = "sidePanelToggleTint",
+        ).value
+    }
+    val active = if (tileColor.alpha > 0.005f) Modifier.drawBehind {
         val side = 36.dp.toPx()
-        drawRoundRect(tile, Offset((size.width - side) / 2f, (size.height - side) / 2f), Size(side, side), CornerRadius(10.dp.toPx()))
+        drawRoundRect(tileColor, Offset((size.width - side) / 2f, (size.height - side) / 2f), Size(side, side), CornerRadius(10.dp.toPx()))
     } else Modifier
     val toggleLabel = if (open) tr("Close side panel", "关闭侧边栏") else tr("Open side panel", "打开侧边栏")
-    TfIconButton(TfIcons.PanelRight, toggleLabel, onClick, Modifier.size(48.dp).focusRequester(focus).then(active),
-        tint = if (open) c.accent else Color.Unspecified, iconSize = 22.dp, tooltip = tooltipWithShortcut(toggleLabel, ShortcutId.ToggleSidePanel))
+    TfIconButton(
+        TfIcons.PanelRight,
+        toggleLabel,
+        onClick,
+        Modifier.size(48.dp).tactileSpringPress(pressedScale = 0.93f).focusRequester(focus).then(active),
+        tint = iconTint,
+        iconSize = 22.dp,
+        tooltip = tooltipWithShortcut(toggleLabel, ShortcutId.ToggleSidePanel),
+    )
 }
 
 /**
@@ -242,9 +335,13 @@ internal fun SidePanelAgents(
         effectiveSubagents(roster.subagents, threads, childApprovals).any { it.isActive }
     }
     var now by remember { mutableLongStateOf(fixedClock ?: System.currentTimeMillis()) }
-    LaunchedEffect(anyActive) {
+    LaunchedEffect(anyActive, fixedClock) {
         now = fixedClock ?: System.currentTimeMillis()
-        while (anyActive) { delay(1000); now = fixedClock ?: System.currentTimeMillis() }
+        if (fixedClock != null) return@LaunchedEffect
+        while (anyActive) {
+            delay(1000)
+            now = System.currentTimeMillis()
+        }
     }
     var requestedDeadlines by remember(effectiveThreadId) { mutableStateOf<Map<String, Long>>(emptyMap()) }
     LaunchedEffect(requestedDeadlines) {
@@ -256,14 +353,18 @@ internal fun SidePanelAgents(
     val rows = remember(roster, providers, models, now, canWrite, requestedDeadlines.keys, threads, childApprovals) {
         markRowsStopping(agentRows(roster, providers, models, now, canWrite, threads, childApprovals), requestedDeadlines.keys)
     }
+    val currentOnStop by rememberUpdatedState(onStop)
+    val handleStop = remember(effectiveThreadId) {
+        { id: String ->
+            requestedDeadlines = requestedDeadlines + (id to (System.currentTimeMillis() + AGENT_STOP_REQUEST_TIMEOUT_MS))
+            currentOnStop(id)
+        }
+    }
     // The tab names the list already: no second "Agents" heading, and the first row starts 8dp under the tab bar.
     ThreadAgentsSheetContent(
         rows = rows,
         onOpen = onOpen,
-        onStop = { id ->
-            requestedDeadlines = requestedDeadlines + (id to (System.currentTimeMillis() + AGENT_STOP_REQUEST_TIMEOUT_MS))
-            onStop(id)
-        },
+        onStop = handleStop,
         modifier = modifier.padding(top = 8.dp),
         showHeading = false,
         threadId = effectiveThreadId,

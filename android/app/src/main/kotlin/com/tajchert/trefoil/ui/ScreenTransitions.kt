@@ -14,6 +14,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.ui.Alignment
@@ -216,12 +217,13 @@ internal fun contentTransformFor(motion: TransitionMotion, animationsOff: Boolea
     }
 }
 
-/** Lightweight crossfade with subtle lift for switching tabs inside the docked side panel. */
+/** Lightweight crossfade with spring lift for switching tabs inside the docked side panel. */
 internal fun sidePanelTabTransform(animationsOff: Boolean): ContentTransform {
     if (animationsOff) return EnterTransition.None togetherWith ExitTransition.None
     return ContentTransform(
         targetContentEnter = fadeIn(tween(TAB_FADE_IN_MS, easing = EmphasizedDecelerate)) +
-            scaleIn(tween(TAB_FADE_IN_MS, easing = EmphasizedDecelerate), initialScale = 0.985f),
+            scaleIn(TfMotion.RevealSpring, initialScale = 0.985f) +
+            slideInVertically(TfMotion.SpatialIntOffsetSpring) { (it / 48).coerceIn(0, 10) },
         initialContentExit = fadeOut(tween(TAB_FADE_OUT_MS, easing = EmphasizedAccelerate)),
         sizeTransform = null,
     )

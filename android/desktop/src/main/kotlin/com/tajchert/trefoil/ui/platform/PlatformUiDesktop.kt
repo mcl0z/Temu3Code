@@ -52,7 +52,6 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FilenameFilter
 import java.net.URI
-import java.util.Calendar
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import javax.imageio.ImageIO
@@ -169,10 +168,14 @@ internal fun rememberPlatformShareText(): (String) -> Boolean = remember {
     }
 }
 
+private val MARKDOWN_INVALID_CHARS = Regex("[<>:\"/\\\\|?*\\p{Cntrl}]")
+private val MARKDOWN_WHITESPACE = Regex("\\s+")
+private val HTML_FILENAME_INVALID_CHARS = Regex("[^a-zA-Z0-9._-]")
+
 private fun sanitizeMarkdownFileName(suggestedTitle: String?): String {
     val cleaned = suggestedTitle.orEmpty()
-        .replace(Regex("[<>:\"/\\\\|?*\\p{Cntrl}]"), "_")
-        .replace(Regex("\\s+"), " ")
+        .replace(MARKDOWN_INVALID_CHARS, "_")
+        .replace(MARKDOWN_WHITESPACE, " ")
         .trim()
         .trim('.')
         .take(60)
@@ -324,16 +327,14 @@ internal fun rememberPlatformLocalImageBitmap(uriString: String, maxEdgePx: Int)
             runCatching {
                 val file = resolveDesktopFile(uriString)
                 if (!file.isFile || file.length() > 40L * 1024L * 1024L) return@runCatching null
-                val buffered = ImageIO.read(file)
-                if (buffered != null) {
+                platformDecodeImageBitmap(file.readBytes(), maxEdgePx) ?: run {
+                    val buffered = ImageIO.read(file) ?: return@run null
                     val scaled = if (maxOf(buffered.width, buffered.height) > maxEdgePx) {
                         scaleBufferedImage(buffered, maxEdgePx)
                     } else {
                         buffered
                     }
                     scaled.toComposeImageBitmap()
-                } else {
-                    platformDecodeImageBitmap(file.readBytes(), maxEdgePx)
                 }
             }.getOrNull()
         }
@@ -546,7 +547,6 @@ internal fun PlatformSnoozeDateTimeDialog(
     onDismiss: () -> Unit,
     onConfirm: (Long) -> Unit,
 ) {
-    val cal = remember(initialMillis) { Calendar.getInstance().apply { timeInMillis = initialMillis } }
     var hoursText by remember(initialMillis) { mutableStateOf("1") }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -734,57 +734,60 @@ internal fun platformCustomUiFontFamily(): FontFamily? = desktopCustomUiFontFami
 internal fun rememberPlatformCustomFontPicker(onResult: (Result<String>) -> Unit): () -> Unit {
     val scope = rememberCoroutineScope()
     val latestOnResult by rememberUpdatedState(onResult)
-    return {
-        SwingUtilities.invokeLater {
-            val dialog = FileDialog(null as Frame?, l10n("Import Font (.ttf / .otf)", "导入自定义字体 (.ttf / .otf)"), FileDialog.LOAD).apply {
-                filenameFilter = FilenameFilter { _, name ->
-                    val lower = name.lowercase(Locale.ROOT)
-                    lower.endsWith(".ttf") || lower.endsWith(".otf") || lower.endsWith(".ttc")
+    return remember(scope) {
+        {
+            SwingUtilities.invokeLater {
+                val dialog = FileDialog(null as Frame?, l10n("Import Font (.ttf / .otf)", "导入自定义字体 (.ttf / .otf)"), FileDialog.LOAD).apply {
+                    filenameFilter = FilenameFilter { _, name ->
+                        val lower = name.lowercase(Locale.ROOT)
+                        lower.endsWith(".ttf") || lower.endsWith(".otf") || lower.endsWith(".ttc")
+                    }
+                    isVisible = true
                 }
-                isVisible = true
-            }
-            val dir = dialog.directory
-            val fileName = dialog.file
-            if (dir.isNullOrBlank() || fileName.isNullOrBlank()) return@invokeLater
-            val src = File(dir, fileName)
-            scope.launch {
-                val imported = withContext(Dispatchers.IO) {
-                    runCatching {
-                        if (!src.isFile) throw IllegalArgumentException(l10n("Selected file does not exist.", "所选文件不存在。"))
-                        if (src.length() > CUSTOM_FONT_MAX_BYTES) {
-                            throw IllegalArgumentException(l10n("Font file exceeds 48 MB limit.", "字体文件超过 48 MB 上限。"))
-                        }
-                        val header = ByteArray(4)
-                        val read = src.inputStream().use { it.read(header) }
-                        if (read < 4 || !isSupportedFontMagic(header)) {
-                            throw IllegalArgumentException(l10n("Unsupported font file. Please choose a .ttf, .otf, or .ttc font.", "不支持的字体格式，请选择 .ttf、.otf 或 .ttc 字体文件。"))
-                        }
-                        val targetDir = File(defaultDesktopDataDir(), "custom_fonts").apply { mkdirs() }
-                        val tmp = File(targetDir, "ui_custom_font.tmp")
-                        try {
-                            src.copyTo(tmp, overwrite = true)
-                            val family = loadDesktopCustomFont(tmp)
-                                ?: throw IllegalArgumentException(l10n("Desktop engine could not parse this font file.", "桌面端无法解析该字体文件。"))
-                            val dst = desktopCustomFontFile()
-                            if (dst.exists()) dst.delete()
-                            if (!tmp.renameTo(dst)) {
-                                tmp.copyTo(dst, overwrite = true)
-                                tmp.delete()
+                val dir = dialog.directory
+                val fileName = dialog.file
+                dialog.dispose()
+                if (dir.isNullOrBlank() || fileName.isNullOrBlank()) return@invokeLater
+                val src = File(dir, fileName)
+                scope.launch {
+                    val imported = withContext(Dispatchers.IO) {
+                        runCatching {
+                            if (!src.isFile) throw IllegalArgumentException(l10n("Selected file does not exist.", "所选文件不存在。"))
+                            if (src.length() > CUSTOM_FONT_MAX_BYTES) {
+                                throw IllegalArgumentException(l10n("Font file exceeds 48 MB limit.", "字体文件超过 48 MB 上限。"))
                             }
-                            val finalFamily = loadDesktopCustomFont(dst) ?: family
-                            finalFamily to formatImportedFontDisplayName(src.name)
-                        } catch (err: Throwable) {
-                            tmp.delete()
-                            throw err
+                            val header = ByteArray(4)
+                            val read = src.inputStream().use { it.read(header) }
+                            if (read < 4 || !isSupportedFontMagic(header)) {
+                                throw IllegalArgumentException(l10n("Unsupported font file. Please choose a .ttf, .otf, or .ttc font.", "不支持的字体格式，请选择 .ttf、.otf 或 .ttc 字体文件。"))
+                            }
+                            val targetDir = File(defaultDesktopDataDir(), "custom_fonts").apply { mkdirs() }
+                            val tmp = File(targetDir, "ui_custom_font.tmp")
+                            try {
+                                src.copyTo(tmp, overwrite = true)
+                                val family = loadDesktopCustomFont(tmp)
+                                    ?: throw IllegalArgumentException(l10n("Desktop engine could not parse this font file.", "桌面端无法解析该字体文件。"))
+                                val dst = desktopCustomFontFile()
+                                if (dst.exists()) dst.delete()
+                                if (!tmp.renameTo(dst)) {
+                                    tmp.copyTo(dst, overwrite = true)
+                                    tmp.delete()
+                                }
+                                val finalFamily = loadDesktopCustomFont(dst) ?: family
+                                finalFamily to formatImportedFontDisplayName(src.name)
+                            } catch (err: Throwable) {
+                                tmp.delete()
+                                throw err
+                            }
                         }
                     }
-                }
-                imported.onSuccess { (family, name) ->
-                    desktopCustomUiFontLoaded = true
-                    desktopCustomUiFontFamily = family
-                    latestOnResult(Result.success(name))
-                }.onFailure { err ->
-                    latestOnResult(Result.failure(err))
+                    imported.onSuccess { (family, name) ->
+                        desktopCustomUiFontLoaded = true
+                        desktopCustomUiFontFamily = family
+                        latestOnResult(Result.success(name))
+                    }.onFailure { err ->
+                        latestOnResult(Result.failure(err))
+                    }
                 }
             }
         }
@@ -794,11 +797,13 @@ internal fun rememberPlatformCustomFontPicker(onResult: (Result<String>) -> Unit
 @Composable
 internal fun rememberPlatformClearCustomFont(): () -> Unit {
     val scope = rememberCoroutineScope()
-    return {
-        desktopCustomUiFontLoaded = true
-        desktopCustomUiFontFamily = null
-        scope.launch(Dispatchers.IO) {
-            runCatching { desktopCustomFontFile().delete() }
+    return remember(scope) {
+        {
+            desktopCustomUiFontLoaded = true
+            desktopCustomUiFontFamily = null
+            scope.launch(Dispatchers.IO) {
+                runCatching { desktopCustomFontFile().delete() }
+            }
         }
     }
 }
@@ -888,7 +893,7 @@ internal fun platformOpenExternalUrl(url: String): Boolean = runCatching {
 }.getOrDefault(false)
 
 internal fun platformOpenLocalHtml(title: String, html: String): Boolean = runCatching {
-    val safeName = title.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(32).ifBlank { "preview" }
+    val safeName = title.replace(HTML_FILENAME_INVALID_CHARS, "_").take(32).ifBlank { "preview" }
     val temp = File.createTempFile("trefoil-$safeName-", ".html")
     temp.deleteOnExit()
     temp.writeText(html)

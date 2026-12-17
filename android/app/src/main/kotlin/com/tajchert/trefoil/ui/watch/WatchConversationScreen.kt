@@ -3,6 +3,8 @@ package com.tajchert.trefoil.ui.watch
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
@@ -64,6 +66,7 @@ import com.tajchert.trefoil.ui.platform.rememberPlatformMultiFilePicker
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 @Immutable
@@ -326,13 +329,35 @@ private fun BoxScope.WatchTopBarsOverlay(
         }
     }
 
+    val animationsOff = rememberAnimationsOff()
+    val arcBarEnter = remember(animationsOff) {
+        if (animationsOff) EnterTransition.None
+        else fadeIn(tween(160, easing = EmphasizedDecelerate)) +
+            slideInVertically(TfMotion.SpatialIntOffsetSpring) { -it / 3 }
+    }
+    val arcBarExit = remember(animationsOff) {
+        if (animationsOff) ExitTransition.None
+        else fadeOut(tween(120, easing = EmphasizedAccelerate)) +
+            slideOutVertically(TfMotion.SpatialIntOffsetSpring) { -it / 3 }
+    }
+    val headerEnter = remember(animationsOff) {
+        if (animationsOff) EnterTransition.None
+        else slideInVertically(TfMotion.SpatialIntOffsetSpring) { -it } +
+            fadeIn(tween(160, easing = EmphasizedDecelerate))
+    }
+    val headerExit = remember(animationsOff) {
+        if (animationsOff) ExitTransition.None
+        else slideOutVertically(TfMotion.SpatialIntOffsetSpring) { -it } +
+            fadeOut(tween(120, easing = EmphasizedAccelerate))
+    }
+
     // Top arc-positioned status + clock bar (clock isolated in WatchClockText leaf composable)
     val chromeState = LocalWatchChatChromeState.current
     AnimatedVisibility(
         visible = !watchChrome.barsVisible,
         modifier = Modifier.align(Alignment.TopCenter),
-        enter = fadeIn(),
-        exit = fadeOut(),
+        enter = arcBarEnter,
+        exit = arcBarExit,
     ) {
         WatchTopStatusArcBar(
             statusText = topStatusText,
@@ -348,8 +373,8 @@ private fun BoxScope.WatchTopBarsOverlay(
     AnimatedVisibility(
         visible = watchChrome.barsVisible,
         modifier = Modifier.align(Alignment.TopCenter),
-        enter = slideInVertically(TfMotion.SpatialIntOffsetSpring) { -it } + fadeIn(tween(150)),
-        exit = slideOutVertically { -it } + fadeOut(tween(120)),
+        enter = headerEnter,
+        exit = headerExit,
     ) {
         WatchCompactChatHeader(
             title = title,
@@ -440,10 +465,40 @@ private fun BoxScope.WatchBottomBarHost(
         }
     }
 
-    if (showLivePills || showBottomAction) {
+    val animationsOff = rememberAnimationsOff()
+    val bottomBarEnter = remember(animationsOff) {
+        if (animationsOff) EnterTransition.None
+        else slideInVertically(TfMotion.SpatialIntOffsetSpring) { it } +
+            fadeIn(tween(160, easing = EmphasizedDecelerate))
+    }
+    val bottomBarExit = remember(animationsOff) {
+        if (animationsOff) ExitTransition.None
+        else slideOutVertically(TfMotion.SpatialIntOffsetSpring) { it } +
+            fadeOut(tween(120, easing = EmphasizedAccelerate))
+    }
+    val actionPillEnter = remember(animationsOff) {
+        if (animationsOff) EnterTransition.None
+        else expandHorizontally(TfMotion.SpatialIntSizeSpring, expandFrom = Alignment.End) +
+            scaleIn(TfMotion.RevealSpring, initialScale = 0.88f) +
+            fadeIn(tween(150, easing = EmphasizedDecelerate))
+    }
+    val actionPillExit = remember(animationsOff) {
+        if (animationsOff) ExitTransition.None
+        else shrinkHorizontally(TfMotion.SpatialIntSizeSpring, shrinkTowards = Alignment.End) +
+            scaleOut(TfMotion.DepthScaleSpring, targetScale = 0.88f) +
+            fadeOut(tween(110, easing = EmphasizedAccelerate))
+    }
+
+    AnimatedVisibility(
+        visible = showLivePills || showBottomAction,
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .fillMaxWidth(),
+        enter = bottomBarEnter,
+        exit = bottomBarExit,
+    ) {
         Box(
             modifier = Modifier
-                .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .background(bottomGradient)
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
@@ -476,8 +531,8 @@ private fun BoxScope.WatchBottomBarHost(
                 }
                 AnimatedVisibility(
                     visible = showBottomAction,
-                    enter = expandHorizontally(expandFrom = Alignment.End) + fadeIn(),
-                    exit = shrinkHorizontally(shrinkTowards = Alignment.End) + fadeOut(),
+                    enter = actionPillEnter,
+                    exit = actionPillExit,
                 ) {
                     WatchBottomActionPill(
                         isWorking = isWorking,
@@ -492,18 +547,17 @@ private fun BoxScope.WatchBottomBarHost(
         }
     }
 
-    val animationsOff = rememberAnimationsOff()
     val sheetEnter = remember(animationsOff) {
         if (animationsOff) EnterTransition.None
-        else slideInVertically(tween(200, easing = EmphasizedDecelerate)) { it / 6 } +
-            scaleIn(tween(200, easing = EmphasizedDecelerate), initialScale = 0.95f) +
-            fadeIn(tween(170, easing = EmphasizedDecelerate))
+        else slideInVertically(TfMotion.SpatialIntOffsetSpring) { it / 6 } +
+            scaleIn(TfMotion.RevealSpring, initialScale = 0.94f) +
+            fadeIn(tween(160, easing = EmphasizedDecelerate))
     }
     val sheetExit = remember(animationsOff) {
         if (animationsOff) ExitTransition.None
-        else slideOutVertically(tween(160, easing = EmphasizedAccelerate)) { it / 6 } +
-            scaleOut(tween(160, easing = EmphasizedAccelerate), targetScale = 0.95f) +
-            fadeOut(tween(140, easing = EmphasizedAccelerate))
+        else slideOutVertically(TfMotion.SpatialIntOffsetSpring) { it / 6 } +
+            scaleOut(TfMotion.DepthScaleSpring, targetScale = 0.95f) +
+            fadeOut(tween(130, easing = EmphasizedAccelerate))
     }
 
     // Keep last non-null snapshots so AnimatedVisibility exit transitions stay populated instead of flashing blank.
@@ -602,11 +656,45 @@ private fun WatchWorkTimerPill(
     maxUnitOnly: Boolean,
 ) {
     val c = Tf.colors
+    val baseMeta = TrefoilType.meta
+    val labelStyle = remember(baseMeta) {
+        baseMeta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+    }
+    Surface(
+        shape = CircleShape,
+        color = c.s2,
+        border = BorderStroke(1.dp, c.line),
+        shadowElevation = 1.dp,
+    ) {
+        Row(
+            Modifier.height(26.dp).padding(horizontal = if (maxUnitOnly) 7.dp else 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(if (maxUnitOnly) 4.dp else 5.dp),
+        ) {
+            Box(Modifier.size(6.dp).background(c.accent, CircleShape))
+            WatchWorkTimerLabel(
+                startedAt = startedAt,
+                maxUnitOnly = maxUnitOnly,
+                style = labelStyle,
+                color = c.text.copy(alpha = 0.9f),
+            )
+        }
+    }
+}
+
+/** Isolated 1s ticking leaf so timer updates never recompose the surrounding Surface/Row. */
+@Composable
+private fun WatchWorkTimerLabel(
+    startedAt: Long,
+    maxUnitOnly: Boolean,
+    style: androidx.compose.ui.text.TextStyle,
+    color: Color,
+) {
     var elapsedSec by remember(startedAt) {
         mutableIntStateOf(((System.currentTimeMillis() - startedAt).coerceAtLeast(0L) / 1_000L).toInt())
     }
     PlatformForegroundEffect(startedAt, maxUnitOnly) {
-        while (true) {
+        while (isActive) {
             val sec = ((System.currentTimeMillis() - startedAt).coerceAtLeast(0L) / 1_000L).toInt()
             elapsedSec = sec
             delay(if (maxUnitOnly && sec >= 60) 5_000L else 1_000L)
@@ -630,28 +718,11 @@ private fun WatchWorkTimerPill(
             }
         }
     }
-    Surface(
-        shape = CircleShape,
-        color = c.s2,
-        border = BorderStroke(1.dp, c.line),
-        shadowElevation = 1.dp,
-    ) {
-        Row(
-            Modifier.height(26.dp).padding(horizontal = if (maxUnitOnly) 7.dp else 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(if (maxUnitOnly) 4.dp else 5.dp),
-        ) {
-            Box(Modifier.size(6.dp).background(c.accent, CircleShape))
-            RollingNumericText(
-                text = text,
-                style = TrefoilType.meta.copy(
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Medium,
-                ),
-                color = c.text.copy(alpha = 0.9f),
-            )
-        }
-    }
+    RollingNumericText(
+        text = text,
+        style = style,
+        color = color,
+    )
 }
 
 /**
@@ -674,6 +745,13 @@ private fun WatchBottomLiveProgressPills(
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     val pillH = 26.dp
+    val baseMeta = TrefoilType.meta
+    val semiBoldPillStyle = remember(baseMeta) {
+        baseMeta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+    }
+    val mediumPillStyle = remember(baseMeta) {
+        baseMeta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+    }
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(if (crowded) 4.dp else 5.dp),
@@ -684,7 +762,10 @@ private fun WatchBottomLiveProgressPills(
         if (queuedCount > 0 || queueHeld) {
             val badgeColor = if (queueHeld) c.amber else c.accent
             Surface(
-                modifier = Modifier.clip(CircleShape).clickable(onClick = onOpenQueue),
+                modifier = Modifier
+                    .tactileSpringPress(pressedScale = 0.92f)
+                    .clip(CircleShape)
+                    .clickable(onClick = onOpenQueue),
                 shape = CircleShape,
                 color = if (queueHeld) c.amber.copy(alpha = 0.16f) else c.s2,
                 contentColor = c.text,
@@ -708,21 +789,21 @@ private fun WatchBottomLiveProgressPills(
                             queueHeld -> tr("Paused $queuedCount", "暂停 $queuedCount")
                             else -> tr("Queued $queuedCount", "待发 $queuedCount")
                         },
-                        style = TrefoilType.meta.copy(
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        ),
+                        style = semiBoldPillStyle,
                         color = badgeColor,
                     )
                 }
             }
         }
         if (todoList != null && todoList.steps.isNotEmpty()) {
-            val doneCount = todoList.steps.count { it.status == "completed" }
+            val doneCount = remember(todoList.steps) { todoList.steps.count { it.status == "completed" } }
             val totalCount = todoList.steps.size
             val allDone = doneCount == totalCount
             Surface(
-                modifier = Modifier.clip(CircleShape).clickable(onClick = onOpenTodo),
+                modifier = Modifier
+                    .tactileSpringPress(pressedScale = 0.92f)
+                    .clip(CircleShape)
+                    .clickable(onClick = onOpenTodo),
                 shape = CircleShape,
                 color = c.s2,
                 contentColor = c.text,
@@ -742,10 +823,7 @@ private fun WatchBottomLiveProgressPills(
                     )
                     RollingNumericText(
                         text = "$doneCount/$totalCount",
-                        style = TrefoilType.meta.copy(
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.Medium,
-                        ),
+                        style = mediumPillStyle,
                         color = c.text.copy(alpha = 0.9f),
                     )
                 }
@@ -757,7 +835,7 @@ private fun WatchBottomLiveProgressPills(
             val attentionCount = subagentBadge.attentionCount
             val needsAttention = attentionCount > 0
             val isLive = liveCount > 0
-            val anyFailed = subagentRoster.subagents.any { it.status == "failed" }
+            val anyFailed = remember(subagentRoster.subagents) { subagentRoster.subagents.any { it.status == "failed" } }
             val tint = when {
                 needsAttention -> c.amber
                 isLive -> c.blue
@@ -773,7 +851,10 @@ private fun WatchBottomLiveProgressPills(
                 else -> localizedSubagentPillLabel(subagentBadge.label)
             }
             Surface(
-                modifier = Modifier.clip(CircleShape).clickable(onClick = onOpenSubagents),
+                modifier = Modifier
+                    .tactileSpringPress(pressedScale = 0.92f)
+                    .clip(CircleShape)
+                    .clickable(onClick = onOpenSubagents),
                 shape = CircleShape,
                 color = when {
                     needsAttention -> c.amberSoft
@@ -808,10 +889,7 @@ private fun WatchBottomLiveProgressPills(
                     }
                     RollingNumericText(
                         text = labelText,
-                        style = TrefoilType.meta.copy(
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        ),
+                        style = semiBoldPillStyle,
                         color = tint,
                     )
                 }
@@ -846,9 +924,13 @@ private fun WatchSubagentsOverlay(
             if (next.size != stoppingIds.size) stoppingIds = next
         }
     }
-    val anyFailed = roster.subagents.any { it.status == "failed" }
-    val attentionCount = roster.subagents.count { subagentPendingRequest(it) != null }
-    val hasSecret = roster.subagents.any { subagentPendingRequest(it)?.isSecret == true }
+    val anyFailed = remember(roster.subagents) { roster.subagents.any { it.status == "failed" } }
+    val attentionCount = remember(roster.subagents) { roster.subagents.count { subagentPendingRequest(it) != null } }
+    val hasSecret = remember(roster.subagents) { roster.subagents.any { subagentPendingRequest(it)?.isSecret == true } }
+    val baseMeta = TrefoilType.meta
+    val cardTitleStyle = remember(baseMeta) { baseMeta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold) }
+    val cardModelStyle = remember(baseMeta) { baseMeta.copy(fontSize = 10.sp) }
+    val cardDetailStyle = remember(baseMeta) { baseMeta.copy(fontSize = 10.5.sp) }
     val subtitle = when {
         attentionCount > 0 && hasSecret -> tr("$attentionCount requesting secret", "$attentionCount 个请求隐私密钥")
         attentionCount > 0 -> tr("$attentionCount need attention", "$attentionCount 个待处理")
@@ -947,10 +1029,7 @@ private fun WatchSubagentsOverlay(
                             }
                             Text(
                                 text = title,
-                                style = TrefoilType.meta.copy(
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                ),
+                                style = cardTitleStyle,
                                 color = c.text,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
@@ -988,7 +1067,7 @@ private fun WatchSubagentsOverlay(
                         if (!modelLine.isNullOrBlank()) {
                             Text(
                                 text = modelLine,
-                                style = TrefoilType.meta.copy(fontSize = 10.sp),
+                                style = cardModelStyle,
                                 color = c.muted,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -997,7 +1076,7 @@ private fun WatchSubagentsOverlay(
                         if (!detail.isNullOrBlank()) {
                             Text(
                                 text = detail,
-                                style = TrefoilType.meta.copy(fontSize = 10.5.sp),
+                                style = cardDetailStyle,
                                 color = c.text.copy(alpha = 0.82f),
                                 maxLines = 3,
                                 overflow = TextOverflow.Ellipsis,
@@ -1035,7 +1114,7 @@ private fun WatchSubagentMetaLine(
     var nowMs by remember(subagent.id, isLive) { mutableLongStateOf(System.currentTimeMillis()) }
     if (isLive && hasStarted) {
         PlatformForegroundEffect(subagent.id, subagent.startedAt) {
-            while (true) {
+            while (isActive) {
                 nowMs = System.currentTimeMillis()
                 delay(1_000L)
             }
@@ -1047,13 +1126,17 @@ private fun WatchSubagentMetaLine(
     val metaLine = remember(statusLabel, elapsedText, workflowText) {
         listOfNotNull(statusLabel, elapsedText, workflowText).joinToString(" · ")
     }
+    val isEmphasized = tone == SubagentTone.Working || tone == SubagentTone.NeedsAttention
+    val metaStyle = remember(TrefoilType.meta, isEmphasized) {
+        TrefoilType.meta.copy(
+            fontSize = 10.sp,
+            fontWeight = if (isEmphasized) FontWeight.SemiBold else FontWeight.Normal,
+        )
+    }
     if (metaLine.isNotEmpty()) {
         RollingNumericText(
             text = metaLine,
-            style = TrefoilType.meta.copy(
-                fontSize = 10.sp,
-                fontWeight = if (tone == SubagentTone.Working || tone == SubagentTone.NeedsAttention) FontWeight.SemiBold else FontWeight.Normal,
-            ),
+            style = metaStyle,
             color = accent,
             overflow = TextOverflow.Ellipsis,
             allowTrailingEllipsis = true,
@@ -1077,6 +1160,7 @@ private fun WatchCompactStopSubagentButton(
     Box(
         modifier = Modifier
             .size(36.dp)
+            .tactileSpringPress(enabled = !stopping, pressedScale = 0.90f)
             .clip(CircleShape)
             .semantics {
                 contentDescription = label
@@ -1265,7 +1349,10 @@ private fun WatchTodoChecklistOverlay(
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     val listState = rememberLazyListState()
-    val doneCount = todoList.steps.count { it.status == "completed" }
+    val doneCount = remember(todoList.steps) { todoList.steps.count { it.status == "completed" } }
+    val baseMeta = TrefoilType.meta
+    val stepRunningStyle = remember(baseMeta) { baseMeta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold) }
+    val stepNormalStyle = remember(baseMeta) { baseMeta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Normal) }
     WatchPageScaffold(
         title = tr("Tasks", "任务进度"),
         subtitle = "$doneCount/${todoList.steps.size}",
@@ -1302,10 +1389,7 @@ private fun WatchTodoChecklistOverlay(
                     }
                     Text(
                         text = step.text,
-                        style = TrefoilType.meta.copy(
-                            fontSize = 11.5.sp,
-                            fontWeight = if (isRunning) FontWeight.SemiBold else FontWeight.Normal,
-                        ),
+                        style = if (isRunning) stepRunningStyle else stepNormalStyle,
                         color = if (isDone) c.muted else c.text,
                         maxLines = 3,
                         overflow = TextOverflow.Ellipsis,
@@ -1340,6 +1424,16 @@ private fun WatchTopStatusArcBar(
             colors = listOf(c.bg.copy(alpha = 0.94f), c.bg.copy(alpha = 0.72f), Color.Transparent),
         )
     }
+    val colorSpec = remember(animationsOff) {
+        if (animationsOff) snap<Color>() else tween<Color>(180, easing = EmphasizedDecelerate)
+    }
+    val animatedDotColor by animateColorAsState(dotColor, animationSpec = colorSpec, label = "watchArcDotColor")
+    val baseMeta = TrefoilType.meta
+    val statusStyle = remember(baseMeta) { baseMeta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold) }
+    val sepStyle = remember(baseMeta) { baseMeta.copy(fontSize = 11.sp) }
+    val clockStyle = remember(baseMeta) { baseMeta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium) }
+    val ctxNormalStyle = remember(baseMeta) { baseMeta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium) }
+    val ctxWarnStyle = remember(baseMeta) { baseMeta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold) }
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -1360,14 +1454,14 @@ private fun WatchTopStatusArcBar(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             when {
-                syncing -> Md3MorphingLoadingIndicator(size = 13.dp, color = dotColor)
+                syncing -> Md3MorphingLoadingIndicator(size = 13.dp, color = animatedDotColor)
                 working -> WorkingSpinner(size = 10.dp, animated = !animationsOff)
-                else -> Box(Modifier.size(6.dp).background(dotColor, CircleShape))
+                else -> Box(Modifier.size(6.dp).background(animatedDotColor, CircleShape))
             }
             Text(
                 text = statusText,
-                style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
-                color = dotColor,
+                style = statusStyle,
+                color = animatedDotColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
@@ -1381,25 +1475,22 @@ private fun WatchTopStatusArcBar(
                 }
                 Text(
                     text = "·",
-                    style = TrefoilType.meta.copy(fontSize = 11.sp),
+                    style = sepStyle,
                     color = c.muted,
                 )
                 RollingNumericText(
                     text = contextWindowSummaryLabel(contextWindow),
-                    style = TrefoilType.meta.copy(
-                        fontSize = 10.5.sp,
-                        fontWeight = if (tone == ContextWindowTone.Normal) FontWeight.Medium else FontWeight.SemiBold,
-                    ),
+                    style = if (tone == ContextWindowTone.Normal) ctxNormalStyle else ctxWarnStyle,
                     color = ctxColor,
                 )
             }
             Text(
                 text = "·",
-                style = TrefoilType.meta.copy(fontSize = 11.sp),
+                style = sepStyle,
                 color = c.muted,
             )
             WatchClockText(
-                style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                style = clockStyle,
                 color = c.text.copy(alpha = 0.9f),
             )
         }
@@ -1421,15 +1512,20 @@ private fun WatchBottomActionPill(
     onOpenReply: () -> Unit,
 ) {
     val c = Tf.colors
-    val animationsOff = rememberAnimationsOff()
     val pillH = 26.dp
+    val actionTextStyle = remember(TrefoilType.meta) {
+        TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+    }
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(if (iconOnlyReply) 4.dp else 5.dp),
     ) {
         if (isWorking) {
             Surface(
-                modifier = Modifier.clip(CircleShape).clickable(enabled = !stopPending, onClick = onStop),
+                modifier = Modifier
+                    .tactileSpringPress(enabled = !stopPending, pressedScale = 0.92f)
+                    .clip(CircleShape)
+                    .clickable(enabled = !stopPending, onClick = onStop),
                 shape = CircleShape,
                 color = c.red.copy(alpha = 0.22f),
                 border = BorderStroke(1.dp, c.red.copy(alpha = 0.65f)),
@@ -1455,7 +1551,7 @@ private fun WatchBottomActionPill(
                         }
                         Text(
                             text = if (stopPending) tr("Stopping", "停止中") else tr("Stop", "停止"),
-                            style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                            style = actionTextStyle,
                             color = c.red,
                             maxLines = 1,
                         )
@@ -1465,7 +1561,10 @@ private fun WatchBottomActionPill(
         }
         if (canWrite) {
             Surface(
-                modifier = Modifier.clip(CircleShape).clickable(onClick = onOpenReply),
+                modifier = Modifier
+                    .tactileSpringPress(pressedScale = 0.92f)
+                    .clip(CircleShape)
+                    .clickable(onClick = onOpenReply),
                 shape = CircleShape,
                 color = c.accent,
                 contentColor = c.onAccent,
@@ -1483,7 +1582,7 @@ private fun WatchBottomActionPill(
                         Icon(TfIcons.Edit, tr("Reply", "回复"), Modifier.size(11.dp), tint = c.onAccent)
                         Text(
                             text = tr("Reply", "回复"),
-                            style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                            style = actionTextStyle,
                             color = c.onAccent,
                             maxLines = 1,
                         )
@@ -1637,6 +1736,7 @@ private fun WatchQueuedMessageCard(
                     Surface(
                         modifier = Modifier
                             .height(26.dp)
+                            .tactileSpringPress(enabled = enabled && draftText.isNotBlank(), pressedScale = 0.92f)
                             .clip(CircleShape)
                             .clickable(enabled = enabled && draftText.isNotBlank()) {
                                 val trimmed = draftText.trim()
@@ -1665,6 +1765,7 @@ private fun WatchQueuedMessageCard(
                     Surface(
                         modifier = Modifier
                             .height(26.dp)
+                            .tactileSpringPress(pressedScale = 0.92f)
                             .clip(CircleShape)
                             .clickable {
                                 draftText = queued.text
@@ -1714,6 +1815,7 @@ private fun WatchQueuedMessageCard(
                         Surface(
                             modifier = Modifier
                                 .size(32.dp)
+                                .tactileSpringPress(enabled = upEnabled, pressedScale = 0.90f)
                                 .clip(CircleShape)
                                 .clickable(enabled = upEnabled) {
                                     moves.up?.let { onReorderQueued(queued.runId, it.beforeRunId) }
@@ -1734,6 +1836,7 @@ private fun WatchQueuedMessageCard(
                         Surface(
                             modifier = Modifier
                                 .size(32.dp)
+                                .tactileSpringPress(enabled = downEnabled, pressedScale = 0.90f)
                                 .clip(CircleShape)
                                 .clickable(enabled = downEnabled) {
                                     moves.down?.let { onReorderQueued(queued.runId, it.beforeRunId) }
@@ -1756,6 +1859,7 @@ private fun WatchQueuedMessageCard(
                         Surface(
                             modifier = Modifier
                                 .height(25.dp)
+                                .tactileSpringPress(enabled = enabled, pressedScale = 0.92f)
                                 .clip(CircleShape)
                                 .clickable(enabled = enabled) { onSteerQueued(queued.runId) },
                             shape = CircleShape,
@@ -1781,6 +1885,7 @@ private fun WatchQueuedMessageCard(
                         Surface(
                             modifier = Modifier
                                 .height(25.dp)
+                                .tactileSpringPress(enabled = enabled, pressedScale = 0.92f)
                                 .clip(CircleShape)
                                 .clickable(enabled = enabled) {
                                     draftText = queued.text
@@ -1808,6 +1913,7 @@ private fun WatchQueuedMessageCard(
                     Surface(
                         modifier = Modifier
                             .height(25.dp)
+                            .tactileSpringPress(enabled = enabled, pressedScale = 0.92f)
                             .clip(CircleShape)
                             .clickable(enabled = enabled) { onCancelQueued(queued.runId) },
                         shape = CircleShape,
@@ -2051,6 +2157,7 @@ internal fun WatchCompactChatHeader(
                 Box(
                     Modifier
                         .size(26.dp)
+                        .tactileSpringPress(pressedScale = 0.90f)
                         .clip(CircleShape)
                         .background(c.s2)
                         .clickable(onClick = onBack),
@@ -2070,6 +2177,7 @@ internal fun WatchCompactChatHeader(
                     Box(
                         Modifier
                             .size(26.dp)
+                            .tactileSpringPress(pressedScale = 0.90f)
                             .clip(CircleShape)
                             .background(c.accent.copy(alpha = 0.20f))
                             .clickable(onClick = onOpenReply),
@@ -2081,6 +2189,7 @@ internal fun WatchCompactChatHeader(
                 Box(
                     Modifier
                         .size(26.dp)
+                        .tactileSpringPress(pressedScale = 0.90f)
                         .clip(CircleShape)
                         .background(c.s2)
                         .clickable(onClick = onOpenThreadInfo),
@@ -2466,23 +2575,33 @@ internal fun WatchReplyScreen(
             }
             if (isRunningFollowUp && canSteerNow) {
                 item(key = "reply-quick-mode", contentType = "toggle") {
+                    val animationsOff = rememberAnimationsOff()
+                    val colorSpec = remember(animationsOff) {
+                        if (animationsOff) snap<Color>() else tween<Color>(160, easing = EmphasizedDecelerate)
+                    }
+                    val steerSelected = !quickPhraseQueue
+                    val steerBg by animateColorAsState(if (steerSelected) c.accent.copy(alpha = 0.22f) else c.s1, colorSpec, label = "watchSteerBg")
+                    val steerBorder by animateColorAsState(if (steerSelected) c.accent else c.line, colorSpec, label = "watchSteerBorder")
+                    val steerText by animateColorAsState(if (steerSelected) c.accent else c.muted, colorSpec, label = "watchSteerText")
+                    val queueBg by animateColorAsState(if (quickPhraseQueue) c.blue.copy(alpha = 0.22f) else c.s1, colorSpec, label = "watchQueueBg")
+                    val queueBorder by animateColorAsState(if (quickPhraseQueue) c.blue else c.line, colorSpec, label = "watchQueueBorder")
+                    val queueText by animateColorAsState(if (quickPhraseQueue) c.blue else c.muted, colorSpec, label = "watchQueueText")
                     Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        val steerSelected = !quickPhraseQueue
                         Surface(
                             onClick = { quickPhraseQueue = false },
                             shape = CircleShape,
-                            color = if (steerSelected) c.accent.copy(alpha = 0.22f) else c.s1,
-                            border = BorderStroke(1.dp, if (steerSelected) c.accent else c.line),
-                            modifier = Modifier.weight(1f),
+                            color = steerBg,
+                            border = BorderStroke(1.dp, steerBorder),
+                            modifier = Modifier.weight(1f).tactileSpringPress(pressedScale = 0.94f),
                         ) {
                             Box(Modifier.padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
                                 Text(
                                     text = tr("Direct send", "直发：转向"),
                                     style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = if (steerSelected) FontWeight.SemiBold else FontWeight.Normal),
-                                    color = if (steerSelected) c.accent else c.muted,
+                                    color = steerText,
                                     maxLines = 1,
                                 )
                             }
@@ -2490,15 +2609,15 @@ internal fun WatchReplyScreen(
                         Surface(
                             onClick = { quickPhraseQueue = true },
                             shape = CircleShape,
-                            color = if (quickPhraseQueue) c.blue.copy(alpha = 0.22f) else c.s1,
-                            border = BorderStroke(1.dp, if (quickPhraseQueue) c.blue else c.line),
-                            modifier = Modifier.weight(1f),
+                            color = queueBg,
+                            border = BorderStroke(1.dp, queueBorder),
+                            modifier = Modifier.weight(1f).tactileSpringPress(pressedScale = 0.94f),
                         ) {
                             Box(Modifier.padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
                                 Text(
                                     text = tr("To queue", "直发：待发"),
                                     style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = if (quickPhraseQueue) FontWeight.SemiBold else FontWeight.Normal),
-                                    color = if (quickPhraseQueue) c.blue else c.muted,
+                                    color = queueText,
                                     maxLines = 1,
                                 )
                             }

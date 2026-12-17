@@ -1,5 +1,9 @@
 package com.tajchert.trefoil.ui.watch
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,6 +23,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -26,9 +31,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.core.session.isIndefiniteSnooze
 import com.tajchert.trefoil.ui.*
 import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 
 private enum class WatchListFilter { All, NeedsYou, Working, Unread, Settled, Archived }
 
@@ -83,13 +90,43 @@ internal fun WatchThreadListScreen(
         state.screens.effectiveAllBrowsers.size + state.screens.effectiveAllDevices.size
     }
     val overallLimitPct = remember(state.providers) { watchOverallTightestPercent(state.providers) }
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    PlatformForegroundEffect(Unit) {
-        while (true) {
+    val fixedClock = LocalFixedClock.current
+    // Isolated minute clock: parent never reads .longValue so minute ticks only recompose leaf time text nodes.
+    val sharedMinuteClock = remember(fixedClock) { mutableLongStateOf(fixedClock ?: System.currentTimeMillis()) }
+    PlatformForegroundEffect(fixedClock) {
+        if (fixedClock != null) {
+            sharedMinuteClock.longValue = fixedClock
+            return@PlatformForegroundEffect
+        }
+        while (isActive) {
             val currentMs = System.currentTimeMillis()
-            now = currentMs
-            val remainingMs = (60_000L - (currentMs % 60_000L)).coerceIn(1_000L, 60_000L)
+            sharedMinuteClock.longValue = currentMs
+            val remainingMs = (60_000L - Math.floorMod(currentMs, 60_000L)).coerceIn(1_000L, 60_000L)
             delay(remainingMs)
+        }
+    }
+    var snoozeTick by remember { mutableIntStateOf(0) }
+    val snoozeDeadlines = remember(state.threads) {
+        state.threads.mapNotNull { thread ->
+            thread.snoozedUntil?.takeUnless(::isIndefiniteSnooze)?.let(::validThreadInstant)
+        }.sorted()
+    }
+    var lastSnoozeCheckedAt by remember(state.threads, fixedClock) {
+        mutableLongStateOf(fixedClock ?: System.currentTimeMillis())
+    }
+    PlatformForegroundEffect(snoozeDeadlines, fixedClock) {
+        if (fixedClock != null || snoozeDeadlines.isEmpty()) return@PlatformForegroundEffect
+        while (isActive) {
+            val currentMs = System.currentTimeMillis()
+            if (snoozeDeadlines.any { it in (lastSnoozeCheckedAt + 1)..currentMs }) {
+                lastSnoozeCheckedAt = currentMs
+                snoozeTick++
+            }
+            val nextDeadline = snoozeDeadlines.firstOrNull { it > currentMs } ?: break
+            delay((nextDeadline - currentMs).coerceAtLeast(1L))
+            val wokeAt = System.currentTimeMillis()
+            lastSnoozeCheckedAt = wokeAt
+            snoozeTick++
         }
     }
 
@@ -100,8 +137,9 @@ internal fun WatchThreadListScreen(
     val olderStatus = older?.pages?.get(null)?.status ?: OlderSettledStatus.Ready
     val olderLoadedCount = older?.pages?.get(null)?.loaded ?: 0
 
-    val derivedShelves = remember(state.threads, older, olderCanLoadMore, envId, now) {
-        val shelves = threadShelves(state.threads, now)
+    val derivedShelves = remember(state.threads, older, olderCanLoadMore, envId, fixedClock, snoozeTick) {
+        val snapshotNow = fixedClock ?: System.currentTimeMillis()
+        val shelves = threadShelves(state.threads, snapshotNow)
         val rawAllSections = threadSections(shelves, ThreadFilter.All)
         val allSections = if (older == null) {
             rawAllSections
@@ -134,11 +172,14 @@ internal fun WatchThreadListScreen(
         allSections.filterNot { it.title == "Archived" }.sumOf { it.threads.size } + olderUnloaded + olderHidden
     }
 
-    val unreadIds = remember(recentThreads, envId, readUi.readWatermarks, now) {
+    val unreadIds = remember(recentThreads, envId, readUi.readWatermarks, fixedClock) {
         if (envId == null) emptySet()
-        else recentThreads.filter { t ->
-            isThreadUnreadInRecent(envId, t, readUi.readWatermarks, now)
-        }.mapTo(HashSet()) { it.id }
+        else {
+            val snapshotNow = fixedClock ?: System.currentTimeMillis()
+            recentThreads.filter { t ->
+                isThreadUnreadInRecent(envId, t, readUi.readWatermarks, snapshotNow)
+            }.mapTo(HashSet()) { it.id }
+        }
     }
 
     val syncing = threadListSyncing(state, isRefreshing)
@@ -192,8 +233,29 @@ internal fun WatchThreadListScreen(
             section.title to if (section.threads.size <= limit) section.threads else section.threads.take(limit)
         }
     }
-    val outlinesBySection: Map<String, Map<ThreadSummary, ThreadGroupRow>> = remember(shownThreadsBySection) {
-        shownThreadsBySection.mapValues { (_, threads) -> threadGroupRows(threads) }
+    val outlinesBySection: Map<String, Map<ThreadSummary, ThreadGroupRow>> = remember(
+        visibleSections,
+        shownThreadsBySection,
+        filter,
+        collapsedShelves,
+        settledExpanded,
+        archivedExpanded,
+    ) {
+        buildMap(visibleSections.size) {
+            for (section in visibleSections) {
+                val isQuietFolded = section.folded && filter == WatchListFilter.All
+                val isOpen = when {
+                    isQuietFolded && section.title == "Settled" -> settledExpanded
+                    isQuietFolded && section.title == "Archived" -> archivedExpanded
+                    filter == WatchListFilter.All -> section.title !in collapsedShelves
+                    else -> true
+                }
+                if (isOpen) {
+                    val threads = shownThreadsBySection[section.title].orEmpty()
+                    if (threads.isNotEmpty()) put(section.title, threadGroupRows(threads))
+                }
+            }
+        }
     }
     val hasActiveSpinners = remember(
         syncing,
@@ -259,6 +321,19 @@ internal fun WatchThreadListScreen(
         }
     }
 
+    val itemFadeInSpec = remember(animationsOff) {
+        if (animationsOff) null else tween<Float>(durationMillis = 170, easing = EmphasizedDecelerate)
+    }
+    val itemFadeOutSpec = remember(animationsOff) {
+        if (animationsOff) null else tween<Float>(durationMillis = 130, easing = EmphasizedAccelerate)
+    }
+    val itemPlacementSpec = remember(animationsOff) {
+        if (animationsOff) null else TfMotion.SpatialIntOffsetSpring
+    }
+    val chipColorSpec = remember(animationsOff) {
+        if (animationsOff) snap<Color>() else tween<Color>(160, easing = EmphasizedDecelerate)
+    }
+
     val sharedSpinnerAngle = rememberSharedWorkingSpinnerAngle(hasActiveSpinners)
     CompositionLocalProvider(LocalSharedWorkingSpinnerAngle provides sharedSpinnerAngle) {
         WatchPageScaffold(
@@ -271,6 +346,7 @@ internal fun WatchThreadListScreen(
                 Box(
                     Modifier
                         .size(30.dp)
+                        .tactileSpringPress(pressedScale = 0.92f)
                         .clip(CircleShape)
                         .background(c.s2)
                         .clickable(onClick = onOpenMachines),
@@ -324,14 +400,35 @@ internal fun WatchThreadListScreen(
             ) {
                 // "All N" inverted pill matching phone's TfChip
                 val allSelected = filter == WatchListFilter.All
+                val allBg by animateColorAsState(
+                    targetValue = if (allSelected) c.text else Color.Transparent,
+                    animationSpec = chipColorSpec,
+                    label = "watchAllBg",
+                )
+                val allBorder by animateColorAsState(
+                    targetValue = if (allSelected) Color.Transparent else c.line,
+                    animationSpec = chipColorSpec,
+                    label = "watchAllBorder",
+                )
+                val allTextColor by animateColorAsState(
+                    targetValue = if (allSelected) c.bg else c.text,
+                    animationSpec = chipColorSpec,
+                    label = "watchAllText",
+                )
+                val allCountColor by animateColorAsState(
+                    targetValue = (if (allSelected) c.bg else c.muted).copy(alpha = 0.85f),
+                    animationSpec = chipColorSpec,
+                    label = "watchAllCount",
+                )
                 Surface(
                     modifier = Modifier
                         .height(28.dp)
+                        .tactileSpringPress(pressedScale = 0.94f)
                         .clip(CircleShape)
                         .clickable { filter = WatchListFilter.All },
                     shape = CircleShape,
-                    color = if (allSelected) c.text else Color.Transparent,
-                    border = if (allSelected) null else BorderStroke(1.dp, c.line),
+                    color = allBg,
+                    border = if (allBorder.alpha > 0.01f) BorderStroke(1.dp, allBorder) else null,
                 ) {
                     Row(
                         Modifier.padding(horizontal = 10.dp),
@@ -344,7 +441,7 @@ internal fun WatchThreadListScreen(
                                 fontSize = 11.sp,
                                 fontWeight = if (allSelected) FontWeight.SemiBold else FontWeight.Medium,
                             ),
-                            color = if (allSelected) c.bg else c.text,
+                            color = allTextColor,
                             maxLines = 1,
                         )
                         if (totalActiveCount > 0) {
@@ -354,7 +451,7 @@ internal fun WatchThreadListScreen(
                                     fontSize = 10.5.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 ),
-                                color = (if (allSelected) c.bg else c.muted).copy(alpha = 0.85f),
+                                color = allCountColor,
                             )
                         }
                     }
@@ -364,6 +461,7 @@ internal fun WatchThreadListScreen(
                     Surface(
                         modifier = Modifier
                             .height(28.dp)
+                            .tactileSpringPress(pressedScale = 0.94f)
                             .clip(CircleShape)
                             .clickable(onClick = onOpenUsage),
                         shape = CircleShape,
@@ -519,6 +617,12 @@ internal fun WatchThreadListScreen(
                         quietFoldedStyle = isQuietFolded,
                         unreadCount = shelfUnread,
                         toggleEnabled = filter == WatchListFilter.All,
+                        animationsOff = animationsOff,
+                        modifier = Modifier.animateItem(
+                            fadeInSpec = itemFadeInSpec,
+                            placementSpec = itemPlacementSpec,
+                            fadeOutSpec = itemFadeOutSpec,
+                        ),
                         onToggle = {
                             when {
                                 isQuietFolded && section.title == "Settled" -> settledExpanded = !settledExpanded
@@ -565,9 +669,14 @@ internal fun WatchThreadListScreen(
                             isArchived = section.title == "Archived" || thread.archived || thread.archivedAt != null,
                             showBottomDivider = showDivider,
                             outline = rowOutline,
-                            now = now,
+                            minuteClock = sharedMinuteClock,
                             styles = rowStyles,
                             animationsOff = animationsOff,
+                            modifier = Modifier.animateItem(
+                                fadeInSpec = itemFadeInSpec,
+                                placementSpec = itemPlacementSpec,
+                                fadeOutSpec = itemFadeOutSpec,
+                            ),
                             onThreadClick = onThreadClick,
                         )
                     }
@@ -578,6 +687,11 @@ internal fun WatchThreadListScreen(
                                 status = olderStatus,
                                 enabled = connection == ConnectionStatus.Connected,
                                 animationsOff = animationsOff,
+                                modifier = Modifier.animateItem(
+                                    fadeInSpec = itemFadeInSpec,
+                                    placementSpec = itemPlacementSpec,
+                                    fadeOutSpec = itemFadeOutSpec,
+                                ),
                                 onLoadOlder = { onLoadOlderThreads(null) },
                             )
                         }
@@ -658,6 +772,7 @@ private fun WatchLoadOlderThreadsPill(
     status: OlderSettledStatus,
     enabled: Boolean,
     animationsOff: Boolean,
+    modifier: Modifier = Modifier,
     onLoadOlder: () -> Unit,
 ) {
     val c = Tf.colors
@@ -684,9 +799,10 @@ private fun WatchLoadOlderThreadsPill(
         else -> c.text
     }
     Surface(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .padding(top = 4.dp, bottom = 2.dp)
+            .tactileSpringPress(enabled = clickable, pressedScale = 0.95f)
             .clip(CircleShape)
             .clickable(enabled = clickable, onClick = onLoadOlder),
         shape = CircleShape,
@@ -784,6 +900,8 @@ private fun WatchPhoneShelfHeader(
     quietFoldedStyle: Boolean,
     unreadCount: Int,
     toggleEnabled: Boolean = true,
+    animationsOff: Boolean = false,
+    modifier: Modifier = Modifier,
     onToggle: () -> Unit,
 ) {
     val c = Tf.colors
@@ -792,9 +910,15 @@ private fun WatchPhoneShelfHeader(
         "Working" -> c.blue
         else -> null
     }
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (open) 90f else 0f,
+        animationSpec = if (animationsOff) snap() else TfMotion.SpatialSpring,
+        label = "watchShelfChevron",
+    )
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
+            .tactileSpringPress(enabled = toggleEnabled, pressedScale = 0.97f)
             .clip(RoundedCornerShape(10.dp))
             .clickable(enabled = toggleEnabled, onClick = onToggle)
             .padding(horizontal = 4.dp, vertical = if (quietFoldedStyle) 8.dp else 6.dp),
@@ -830,26 +954,52 @@ private fun WatchPhoneShelfHeader(
                 ShelfUnreadBadge(count = unreadCount)
             }
         }
-        if (quietFoldedStyle) {
-            Icon(
-                imageVector = if (open) TfIcons.ChevronDown else TfIcons.ChevronRight,
-                contentDescription = null,
-                modifier = Modifier.size(13.dp),
-                tint = c.muted,
-            )
-        } else if (!open) {
+        if (!quietFoldedStyle && !open) {
             RollingNumberText(
                 value = count,
                 style = TrefoilType.meta.copy(fontSize = 10.5.sp),
                 color = c.muted,
             )
+        }
+        if (quietFoldedStyle || toggleEnabled) {
             Icon(
                 imageVector = TfIcons.ChevronRight,
                 contentDescription = null,
-                modifier = Modifier.size(13.dp),
-                tint = c.muted,
+                modifier = Modifier
+                    .size(13.dp)
+                    .graphicsLayer { rotationZ = chevronRotation },
+                tint = if (quietFoldedStyle || !open) c.muted else c.muted.copy(alpha = 0.55f),
             )
         }
+    }
+}
+
+@Composable
+private fun WatchThreadRowTimeText(
+    thread: ThreadSummary,
+    connection: ConnectionStatus,
+    minuteClock: State<Long>,
+    working: Boolean,
+    needsYou: Boolean,
+    unread: Boolean,
+    styles: WatchThreadRowStyles,
+) {
+    val c = Tf.colors
+    val now = minuteClock.value
+    val time = remember(thread, now, connection) {
+        threadRowTime(thread, now, connection)
+    }
+    if (time.isNotEmpty()) {
+        RollingNumericText(
+            text = time,
+            style = if (working || needsYou || unread) styles.timeMedium else styles.timeNormal,
+            color = when {
+                working -> c.blue
+                needsYou -> c.amber
+                unread -> c.accent
+                else -> c.muted
+            },
+        )
     }
 }
 
@@ -872,9 +1022,10 @@ private fun WatchPhoneStyleThreadRow(
     isArchived: Boolean,
     showBottomDivider: Boolean,
     outline: ThreadGroupRow? = null,
-    now: Long,
+    minuteClock: State<Long>,
     styles: WatchThreadRowStyles,
     animationsOff: Boolean,
+    modifier: Modifier = Modifier,
     onThreadClick: (ThreadSummary) -> Unit,
 ) {
     val c = Tf.colors
@@ -882,9 +1033,6 @@ private fun WatchPhoneStyleThreadRow(
     val needsYou = indicator.kind == "attention" || indicator.kind == "input"
     val working = indicator.kind == "working"
     val offlineKind = indicator.kind in ThreadConnectionKinds
-    val time = remember(thread, now, connection) {
-        threadRowTime(thread, now, connection)
-    }
     val title = thread.title.ifBlank { tr("Untitled thread", "未命名对话") }
     val preview = remember(thread.latestMessage) { firstNonBlankLine(thread.latestMessage) }
     val accentBarColor = when {
@@ -926,7 +1074,7 @@ private fun WatchPhoneStyleThreadRow(
         }
     }
 
-    Column(Modifier.fillMaxWidth()) {
+    Column(modifier.fillMaxWidth()) {
         outline?.heading?.let { headingText ->
             Row(
                 modifier = Modifier
@@ -1004,18 +1152,15 @@ private fun WatchPhoneStyleThreadRow(
                                 needsYou -> Box(Modifier.size(6.dp).background(c.amber, CircleShape))
                                 unread -> Box(Modifier.size(6.dp).background(c.accent, CircleShape))
                             }
-                            if (time.isNotEmpty()) {
-                                RollingNumericText(
-                                    text = time,
-                                    style = if (working || needsYou || unread) styles.timeMedium else styles.timeNormal,
-                                    color = when {
-                                        working -> c.blue
-                                        needsYou -> c.amber
-                                        unread -> c.accent
-                                        else -> c.muted
-                                    },
-                                )
-                            }
+                            WatchThreadRowTimeText(
+                                thread = thread,
+                                connection = connection,
+                                minuteClock = minuteClock,
+                                working = working,
+                                needsYou = needsYou,
+                                unread = unread,
+                                styles = styles,
+                            )
                         }
                     }
 

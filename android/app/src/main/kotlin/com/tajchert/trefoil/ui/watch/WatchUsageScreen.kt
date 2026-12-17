@@ -1,5 +1,8 @@
 package com.tajchert.trefoil.ui.watch
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -20,6 +23,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -29,6 +33,7 @@ import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.*
 import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 
 /** Tightest remaining percentage across all windows of a single provider (including model-scoped windows). */
 internal fun watchProviderTightestPercent(provider: ProviderInstance): Int? =
@@ -62,9 +67,17 @@ internal fun WatchQuotaRingIcon(
     size: Dp = 13.dp,
 ) {
     val track = Tf.colors.s3
-    val sweep = (percent.coerceIn(0, 100) / 100f) * 360f
+    val animationsOff = rememberAnimationsOff()
+    val density = LocalDensity.current
+    val strokePx = remember(density) { with(density) { 2.dp.toPx() } }
+    val ringStroke = remember(strokePx) { Stroke(width = strokePx, cap = StrokeCap.Round) }
+    val targetSweep = (percent.coerceIn(0, 100) / 100f) * 360f
+    val sweep by animateFloatAsState(
+        targetValue = targetSweep,
+        animationSpec = if (animationsOff) snap() else TfMotion.SpatialSpring,
+        label = "watchQuotaRingSweep",
+    )
     Canvas(modifier.size(size)) {
-        val strokePx = 2.dp.toPx()
         val inset = strokePx / 2f
         val arcSize = Size(this.size.width - strokePx, this.size.height - strokePx)
         drawArc(
@@ -74,7 +87,7 @@ internal fun WatchQuotaRingIcon(
             useCenter = false,
             topLeft = Offset(inset, inset),
             size = arcSize,
-            style = Stroke(width = strokePx, cap = StrokeCap.Round),
+            style = ringStroke,
         )
         if (sweep > 0f) {
             drawArc(
@@ -84,7 +97,7 @@ internal fun WatchQuotaRingIcon(
                 useCenter = false,
                 topLeft = Offset(inset, inset),
                 size = arcSize,
-                style = Stroke(width = strokePx, cap = StrokeCap.Round),
+                style = ringStroke,
             )
         }
     }
@@ -100,10 +113,16 @@ private fun WatchQuotaBar(
 ) {
     val track = Tf.colors.s3
     val tickColor = Tf.colors.text.copy(alpha = 0.85f)
+    val animationsOff = rememberAnimationsOff()
+    val animatedShare by animateFloatAsState(
+        targetValue = share.coerceIn(0f, 1f),
+        animationSpec = if (animationsOff) snap() else TfMotion.SpatialSpring,
+        label = "watchQuotaBarShare",
+    )
     Canvas(modifier.fillMaxWidth().height(height)) {
         val radius = CornerRadius(height.toPx() / 2f)
         drawRoundRect(track, cornerRadius = radius)
-        val clamped = share.coerceIn(0f, 1f)
+        val clamped = animatedShare.coerceIn(0f, 1f)
         if (clamped > 0f) {
             drawRoundRect(color, size = Size(size.width * clamped, size.height), cornerRadius = radius)
         }
@@ -129,6 +148,7 @@ internal fun WatchUsageScreen(
     onLimitOrderChange: ((List<String>) -> Unit)? = null,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val listState = rememberLazyListState()
     val offlineNotice = usageOfflineNotice(state.connection, state.canReadUsage)
     val offline = offlineNotice != null
@@ -137,11 +157,14 @@ internal fun WatchUsageScreen(
         if (!offline) onOpenUsage()
     }
 
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    // Isolated minute clock aligned to minute boundaries so parent WatchUsageScreen never recomposes on ticks.
+    val minuteClock = remember { mutableLongStateOf(System.currentTimeMillis()) }
     PlatformForegroundEffect(Unit) {
-        while (true) {
-            now = System.currentTimeMillis()
-            delay(60_000L)
+        while (isActive) {
+            val currentMs = System.currentTimeMillis()
+            minuteClock.longValue = currentMs
+            val remainingMs = (60_000L - Math.floorMod(currentMs, 60_000L)).coerceIn(1_000L, 60_000L)
+            delay(remainingMs)
         }
     }
 
@@ -158,11 +181,21 @@ internal fun WatchUsageScreen(
         visibleProviders.flatMap { it.usageLimits?.windows.orEmpty() }.minByOrNull { it.remainingPercent }
     }
     val tightest = tightestWindow?.remainingPercent ?: remember(state.providers) { watchOverallTightestPercent(state.providers) }
-    val headerDotColor = tightestWindow?.let { limitPace(it, now).color(c) }
+    val snapshotNow = remember(visibleProviders) { System.currentTimeMillis() }
+    val headerDotColor = tightestWindow?.let { limitPace(it, snapshotNow).color(c) }
         ?: tightest?.let { watchLimitTint(it, c) }
         ?: c.muted
-    val freshness = remember(visibleProviders, now) {
-        usageFreshness(visibleProviders.mapNotNull { it.usageLimits }, now)
+    val showPerProviderCheckedAgo = remember(visibleProviders) {
+        usageFreshness(visibleProviders.mapNotNull { it.usageLimits }, snapshotNow) == UsageFreshness.PerProvider
+    }
+    val itemFadeInSpec = remember(animationsOff) {
+        if (animationsOff) null else tween<Float>(durationMillis = 170, easing = EmphasizedDecelerate)
+    }
+    val itemFadeOutSpec = remember(animationsOff) {
+        if (animationsOff) null else tween<Float>(durationMillis = 130, easing = EmphasizedAccelerate)
+    }
+    val itemPlacementSpec = remember(animationsOff) {
+        if (animationsOff) null else TfMotion.SpatialIntOffsetSpring
     }
 
     WatchPageScaffold(
@@ -178,13 +211,14 @@ internal fun WatchUsageScreen(
                 Box(
                     Modifier
                         .size(28.dp)
+                        .tactileSpringPress(enabled = !usage.limitsRefreshing, pressedScale = 0.90f)
                         .clip(CircleShape)
                         .background(c.s2)
                         .clickable(enabled = !usage.limitsRefreshing, onClick = onRefreshUsage),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (usage.limitsRefreshing) {
-                        WorkingSpinner(size = 13.dp, animated = !rememberAnimationsOff())
+                        WorkingSpinner(size = 13.dp, animated = !animationsOff)
                     } else {
                         Icon(TfIcons.Refresh, tr("Refresh", "刷新"), Modifier.size(14.dp), tint = c.text)
                     }
@@ -257,12 +291,17 @@ internal fun WatchUsageScreen(
             itemsIndexed(visibleProviders, key = { _, it -> "wu-prov:${it.instanceId}" }, contentType = { _, _ -> "limit-card" }) { index, provider ->
                 WatchProviderLimitCard(
                     provider = provider,
-                    showCheckedAgo = freshness == UsageFreshness.PerProvider,
-                    now = now,
+                    showCheckedAgo = showPerProviderCheckedAgo,
+                    minuteClock = minuteClock,
                     orderIndex = index,
                     reorderable = reorderable,
                     canMoveUp = reorderable && index > 0,
                     canMoveDown = reorderable && index < visibleProviders.lastIndex,
+                    modifier = Modifier.animateItem(
+                        fadeInSpec = itemFadeInSpec,
+                        placementSpec = itemPlacementSpec,
+                        fadeOutSpec = itemFadeOutSpec,
+                    ),
                     onMoveUp = {
                         val moved = moveLimitOrder(currentOrder, visibleIds, index, index - 1)
                         pendingOrder = moved
@@ -276,13 +315,11 @@ internal fun WatchUsageScreen(
                 )
             }
 
-            (freshness as? UsageFreshness.Shared)?.let { shared ->
+            if (!showPerProviderCheckedAgo) {
                 item(key = "wu-freshness", contentType = "note") {
-                    RollingNumericText(
-                        text = shared.text,
-                        style = TrefoilType.meta.copy(fontSize = 10.sp),
-                        color = c.muted,
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                    WatchSharedUsageFreshnessNote(
+                        providers = visibleProviders,
+                        minuteClock = minuteClock,
                     )
                 }
             }
@@ -302,14 +339,52 @@ internal fun WatchUsageScreen(
 }
 
 @Composable
+private fun WatchSharedUsageFreshnessNote(
+    providers: List<ProviderInstance>,
+    minuteClock: State<Long>,
+) {
+    val c = Tf.colors
+    val now = minuteClock.value
+    val shared = remember(providers, now) {
+        usageFreshness(providers.mapNotNull { it.usageLimits }, now) as? UsageFreshness.Shared
+    }
+    if (shared != null) {
+        RollingNumericText(
+            text = shared.text,
+            style = TrefoilType.meta.copy(fontSize = 10.sp),
+            color = c.muted,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+        )
+    }
+}
+
+@Composable
+private fun WatchProviderCheckedAgoNote(
+    checkedAt: String,
+    minuteClock: State<Long>,
+) {
+    val c = Tf.colors
+    val now = minuteClock.value
+    val ago = remember(checkedAt, now) { checkedAt?.let { usageCheckedAgo(it, now) } }
+    if (ago != null) {
+        RollingNumericText(
+            text = ago,
+            style = TrefoilType.meta.copy(fontSize = 9.5.sp),
+            color = c.muted,
+        )
+    }
+}
+
+@Composable
 private fun WatchProviderLimitCard(
     provider: ProviderInstance,
     showCheckedAgo: Boolean,
-    now: Long,
+    minuteClock: State<Long>,
     orderIndex: Int = 0,
     reorderable: Boolean = false,
     canMoveUp: Boolean = false,
     canMoveDown: Boolean = false,
+    modifier: Modifier = Modifier,
     onMoveUp: () -> Unit = {},
     onMoveDown: () -> Unit = {},
 ) {
@@ -317,7 +392,8 @@ private fun WatchProviderLimitCard(
     val limits = provider.usageLimits ?: return
     val tightestWindow = remember(limits) { limits.windows.minByOrNull { it.remainingPercent } }
     val lowest = tightestWindow?.remainingPercent
-    val cardPace = tightestWindow?.let { limitPace(it, now) }
+    val snapshotNow = remember(limits) { System.currentTimeMillis() }
+    val cardPace = tightestWindow?.let { limitPace(it, snapshotNow) }
     val borderTint = when (cardPace) {
         LimitPace.Reached -> c.red.copy(alpha = 0.55f)
         LimitPace.TooFast -> c.amber.copy(alpha = 0.5f)
@@ -328,7 +404,7 @@ private fun WatchProviderLimitCard(
         shape = RoundedCornerShape(18.dp),
         color = c.s1,
         border = BorderStroke(1.dp, borderTint),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
     ) {
         Column(
             Modifier.padding(horizontal = 11.dp, vertical = 10.dp),
@@ -363,7 +439,7 @@ private fun WatchProviderLimitCard(
             }
 
             limits.windows.forEach { window ->
-                WatchLimitWindowRow(window = window, now = now)
+                WatchLimitWindowRow(window = window, minuteClock = minuteClock)
             }
 
             if (limits.windows.isEmpty()) {
@@ -377,13 +453,10 @@ private fun WatchProviderLimitCard(
             }
 
             if (showCheckedAgo) {
-                usageCheckedAgo(limits.checkedAt, now)?.let { ago ->
-                    RollingNumericText(
-                        text = ago,
-                        style = TrefoilType.meta.copy(fontSize = 9.5.sp),
-                        color = c.muted,
-                    )
-                }
+                WatchProviderCheckedAgoNote(
+                    checkedAt = limits.checkedAt,
+                    minuteClock = minuteClock,
+                )
             }
 
             if (reorderable) {
@@ -405,6 +478,7 @@ private fun WatchProviderLimitCard(
                         Surface(
                             modifier = Modifier
                                 .size(32.dp)
+                                .tactileSpringPress(enabled = canMoveUp, pressedScale = 0.90f)
                                 .clip(CircleShape)
                                 .clickable(enabled = canMoveUp, onClick = onMoveUp),
                             shape = CircleShape,
@@ -423,6 +497,7 @@ private fun WatchProviderLimitCard(
                         Surface(
                             modifier = Modifier
                                 .size(32.dp)
+                                .tactileSpringPress(enabled = canMoveDown, pressedScale = 0.90f)
                                 .clip(CircleShape)
                                 .clickable(enabled = canMoveDown, onClick = onMoveDown),
                             shape = CircleShape,
@@ -448,20 +523,23 @@ private fun WatchProviderLimitCard(
 @Composable
 private fun WatchLimitWindowRow(
     window: UsageLimitWindow,
-    now: Long,
+    minuteClock: State<Long>,
 ) {
     val c = Tf.colors
+    val now = minuteClock.value
     val remaining = window.remainingPercent
     val tint = limitPace(window, now).color(c)
     val reached = usageLimitReached(window)
     val remainingLabel = usageRemainingLabel(window)
     val tick = if (reached) null else usageElapsedShare(window, now)?.let { (1.0 - it).toFloat() }
-    val detailLine = if (reached) {
-        usageResetLabel(window, now)
-    } else {
-        listOfNotNull(usagePace(window, now), formatUsageReset(window, now))
-            .joinToString(" · ")
-            .takeIf { it.isNotEmpty() }
+    val detailLine = remember(window, now, reached) {
+        if (reached) {
+            usageResetLabel(window, now)
+        } else {
+            listOfNotNull(usagePace(window, now), formatUsageReset(window, now))
+                .joinToString(" · ")
+                .takeIf { it.isNotEmpty() }
+        }
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -529,6 +607,7 @@ internal fun WatchProviderQuotaStrip(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
+            .tactileSpringPress(enabled = onOpenUsage != null, pressedScale = 0.96f)
             .clip(RoundedCornerShape(16.dp))
             .let { if (onOpenUsage != null) it.clickable(onClick = onOpenUsage) else it },
         shape = RoundedCornerShape(16.dp),

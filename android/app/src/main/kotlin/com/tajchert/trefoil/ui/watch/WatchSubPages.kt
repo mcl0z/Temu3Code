@@ -1,5 +1,9 @@
 package com.tajchert.trefoil.ui.watch
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -21,6 +25,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.testTag
@@ -95,6 +100,13 @@ internal fun WatchThreadInfoScreen(
     val envId = state.environment?.id
     val threadBrowsers = remember(state.screens, threadId) { state.screens.browsersFor(threadId) }
     val browserPhase = remember(threadBrowsers) { aggregateBrowserPhase(threadBrowsers) }
+    val hasForkableHistory = remember(thread, state.messages) {
+        thread != null && (
+            thread.latestUserMessageAt != null ||
+                thread.latestRunId != null ||
+                state.messages.any { it.role == "user" || it.role == "assistant" }
+            )
+    }
 
     WatchPageScaffold(
         title = tr("Thread details", "对话详情"),
@@ -165,7 +177,10 @@ internal fun WatchThreadInfoScreen(
                     enabled = state.models.isNotEmpty(),
                     shape = RoundedCornerShape(22.dp),
                     color = c.s2,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp)
+                        .tactileSpringPress(enabled = state.models.isNotEmpty(), pressedScale = 0.95f),
                 ) {
                     Row(
                         Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
@@ -230,9 +245,6 @@ internal fun WatchThreadInfoScreen(
                 val target = ThreadTarget(envId, thread.id)
                 val pinned = thread.pinnedAt != null
                 val archived = thread.archived || thread.archivedAt != null
-                val hasForkableHistory = thread.latestUserMessageAt != null ||
-                    thread.latestRunId != null ||
-                    state.messages.any { it.role == "user" || it.role == "assistant" }
                 val canFork = draft == null &&
                     !archived &&
                     thread.deletedAt == null &&
@@ -356,6 +368,12 @@ private fun WatchContextWindowCard(
                 }
             }
             if (usage.usedPercentage != null) {
+                val animationsOff = rememberAnimationsOff()
+                val animatedFraction by animateFloatAsState(
+                    targetValue = (usage.usedPercentage!! / 100f).coerceIn(0f, 1f),
+                    animationSpec = if (animationsOff) snap() else TfMotion.SpatialSpring,
+                    label = "watchCtxFraction",
+                )
                 Canvas(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -370,7 +388,7 @@ private fun WatchContextWindowCard(
                         size = Size(size.width, barH),
                         cornerRadius = radius,
                     )
-                    val fraction = (usage.usedPercentage!! / 100f).coerceIn(0f, 1f)
+                    val fraction = animatedFraction.coerceIn(0f, 1f)
                     val fillW = (size.width * fraction).coerceAtLeast(if (fraction > 0f) barH else 0f)
                     if (fillW > 0f) {
                         drawRoundRect(
@@ -421,6 +439,7 @@ private fun WatchContextWindowCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 36.dp)
+                        .tactileSpringPress(pressedScale = 0.95f)
                         .testTag("watch-context-compact-button"),
                 ) {
                     Box(
@@ -568,6 +587,14 @@ internal fun WatchMachinesScreen(
     }
 
     val limitPct = remember(state.providers) { watchOverallTightestPercent(state.providers) }
+    val updatableProviders = remember(state.providers) {
+        state.providers.filter {
+            it.enabled && (it.updateAvailable ||
+                it.updateStatus.equals("queued", ignoreCase = true) ||
+                it.updateStatus.equals("running", ignoreCase = true) ||
+                it.updateStatus.equals("updating", ignoreCase = true))
+        }
+    }
     val hostRes = machineExtras.hostResources
 
     WatchPageScaffold(
@@ -653,12 +680,6 @@ internal fun WatchMachinesScreen(
                             enabled = !refreshingProviders,
                             onClick = { machineExtras.onRefreshProviders.invoke() },
                         )
-                    }
-                    val updatableProviders = state.providers.filter {
-                        it.enabled && (it.updateAvailable ||
-                            it.updateStatus.equals("queued", ignoreCase = true) ||
-                            it.updateStatus.equals("running", ignoreCase = true) ||
-                            it.updateStatus.equals("updating", ignoreCase = true))
                     }
                     if (updatableProviders.isNotEmpty()) {
                         items(updatableProviders, key = { "watch-prov-upd:${it.instanceId}:${it.driver}" }) { provider ->
@@ -904,6 +925,7 @@ private fun WatchHostStatusCard(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
+            .tactileSpringPress(pressedScale = 0.96f)
             .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onOpenUsage),
         shape = RoundedCornerShape(16.dp),
@@ -944,16 +966,22 @@ private fun WatchProgressMetricRow(
     label: String,
     valueText: String,
     progress: Float,
-    color: androidx.compose.ui.graphics.Color,
+    color: Color,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
+    val animatedProgress by animateFloatAsState(
+        targetValue = progress.coerceIn(0f, 1f),
+        animationSpec = if (animationsOff) snap() else TfMotion.SpatialSpring,
+        label = "watchMetricProgress",
+    )
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(label, style = TrefoilType.meta.copy(fontSize = 11.sp), color = c.muted)
             RollingNumericText(text = valueText, style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold), color = color)
         }
         LinearProgressIndicator(
-            progress = { progress.coerceIn(0f, 1f) },
+            progress = { animatedProgress.coerceIn(0f, 1f) },
             modifier = Modifier.fillMaxWidth().height(5.dp),
             color = color,
             trackColor = c.s2,
@@ -1000,6 +1028,8 @@ internal fun watchCodeFontLabel(font: AppCodeFont): String = when (font) {
     AppCodeFont.NeoXiHei -> tr("Neo XiHei (PingFang)", "新晰黑（苹方风）")
 }
 
+private val WATCH_FONT_SCALE_PRESETS = listOf(0.85f to "85%", 1.00f to "100%", 1.15f to "115%", 1.30f to "130%")
+
 /** Dedicated full-screen watch font family & font scale settings page. */
 @Composable
 internal fun WatchFontSettingsScreen(
@@ -1008,8 +1038,15 @@ internal fun WatchFontSettingsScreen(
     onBack: () -> Unit,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
+    val colorSpec = remember(animationsOff) {
+        if (animationsOff) snap<Color>() else tween<Color>(160, easing = EmphasizedDecelerate)
+    }
     val listState = rememberLazyListState()
     val scalePct = (appearance.fontScale * 100f).roundToInt()
+    val availableUiFonts = remember(appearance.customUiFontName) {
+        AppUiFont.entries.filter { it != AppUiFont.Custom || appearance.customUiFontName.isNotBlank() }
+    }
 
     fun setScale(next: Float) {
         val stepped = ((next * 20f).roundToInt() / 20f).coerceIn(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
@@ -1050,12 +1087,14 @@ internal fun WatchFontSettingsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
+                        val canDecScale = appearance.fontScale > MIN_UI_FONT_SCALE + 0.005f
+                        val canIncScale = appearance.fontScale < MAX_UI_FONT_SCALE - 0.005f
                         Surface(
                             onClick = { setScale(appearance.fontScale - 0.05f) },
-                            enabled = appearance.fontScale > MIN_UI_FONT_SCALE + 0.005f,
+                            enabled = canDecScale,
                             shape = CircleShape,
                             color = c.s2,
-                            modifier = Modifier.size(34.dp),
+                            modifier = Modifier.size(34.dp).tactileSpringPress(enabled = canDecScale, pressedScale = 0.90f),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Text("−", style = TrefoilType.rowTitle.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold), color = c.text)
@@ -1069,10 +1108,10 @@ internal fun WatchFontSettingsScreen(
                         )
                         Surface(
                             onClick = { setScale(appearance.fontScale + 0.05f) },
-                            enabled = appearance.fontScale < MAX_UI_FONT_SCALE - 0.005f,
+                            enabled = canIncScale,
                             shape = CircleShape,
                             color = c.s2,
-                            modifier = Modifier.size(34.dp),
+                            modifier = Modifier.size(34.dp).tactileSpringPress(enabled = canIncScale, pressedScale = 0.90f),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Text("+", style = TrefoilType.rowTitle.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold), color = c.text)
@@ -1083,18 +1122,22 @@ internal fun WatchFontSettingsScreen(
                         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        listOf(0.85f to "85%", 1.00f to "100%", 1.15f to "115%", 1.30f to "130%").forEach { (preset, label) ->
+                        WATCH_FONT_SCALE_PRESETS.forEach { (preset, label) ->
                             val selected = kotlin.math.abs(appearance.fontScale - preset) < 0.025f
+                            val chipBg by animateColorAsState(if (selected) c.accent.copy(alpha = 0.22f) else c.s2, colorSpec, label = "watchScalePresetBg")
+                            val chipBorder by animateColorAsState(if (selected) c.accent else c.line, colorSpec, label = "watchScalePresetBorder")
+                            val chipText by animateColorAsState(if (selected) c.accent else c.text, colorSpec, label = "watchScalePresetText")
                             Surface(
                                 onClick = { setScale(preset) },
                                 shape = CircleShape,
-                                color = if (selected) c.accent.copy(alpha = 0.22f) else c.s2,
-                                border = BorderStroke(1.dp, if (selected) c.accent else c.line),
+                                color = chipBg,
+                                border = BorderStroke(1.dp, chipBorder),
+                                modifier = Modifier.tactileSpringPress(pressedScale = 0.93f),
                             ) {
                                 Text(
                                     text = label,
                                     style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium),
-                                    color = if (selected) c.accent else c.text,
+                                    color = chipText,
                                     modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
                                 )
                             }
@@ -1126,12 +1169,14 @@ internal fun WatchFontSettingsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
+                        val canDecWeight = weightOffset > MIN_FONT_WEIGHT_OFFSET
+                        val canIncWeight = weightOffset < MAX_FONT_WEIGHT_OFFSET
                         Surface(
                             onClick = { setWeightOffset(weightOffset - FONT_WEIGHT_OFFSET_STEP) },
-                            enabled = weightOffset > MIN_FONT_WEIGHT_OFFSET,
+                            enabled = canDecWeight,
                             shape = CircleShape,
                             color = c.s2,
-                            modifier = Modifier.size(34.dp),
+                            modifier = Modifier.size(34.dp).tactileSpringPress(enabled = canDecWeight, pressedScale = 0.90f),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Text("−", style = TrefoilType.rowTitle.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold), color = c.text)
@@ -1144,10 +1189,10 @@ internal fun WatchFontSettingsScreen(
                         )
                         Surface(
                             onClick = { setWeightOffset(weightOffset + FONT_WEIGHT_OFFSET_STEP) },
-                            enabled = weightOffset < MAX_FONT_WEIGHT_OFFSET,
+                            enabled = canIncWeight,
                             shape = CircleShape,
                             color = c.s2,
-                            modifier = Modifier.size(34.dp),
+                            modifier = Modifier.size(34.dp).tactileSpringPress(enabled = canIncWeight, pressedScale = 0.90f),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Text("+", style = TrefoilType.rowTitle.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold), color = c.text)
@@ -1165,16 +1210,20 @@ internal fun WatchFontSettingsScreen(
                             200 to tr("600", "加粗"),
                         ).forEach { (preset, label) ->
                             val selected = weightOffset == preset
+                            val chipBg by animateColorAsState(if (selected) c.accent.copy(alpha = 0.22f) else c.s2, colorSpec, label = "watchWeightPresetBg")
+                            val chipBorder by animateColorAsState(if (selected) c.accent else c.line, colorSpec, label = "watchWeightPresetBorder")
+                            val chipText by animateColorAsState(if (selected) c.accent else c.text, colorSpec, label = "watchWeightPresetText")
                             Surface(
                                 onClick = { setWeightOffset(preset) },
                                 shape = CircleShape,
-                                color = if (selected) c.accent.copy(alpha = 0.22f) else c.s2,
-                                border = BorderStroke(1.dp, if (selected) c.accent else c.line),
+                                color = chipBg,
+                                border = BorderStroke(1.dp, chipBorder),
+                                modifier = Modifier.tactileSpringPress(pressedScale = 0.93f),
                             ) {
                                 Text(
                                     text = label,
                                     style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium),
-                                    color = if (selected) c.accent else c.text,
+                                    color = chipText,
                                     modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
                                 )
                             }
@@ -1200,12 +1249,14 @@ internal fun WatchFontSettingsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
+                        val canDecCode = appearance.codeFontSizeSp > MIN_CODE_FONT_SIZE_SP
+                        val canIncCode = appearance.codeFontSizeSp < MAX_CODE_FONT_SIZE_SP
                         Surface(
                             onClick = { setCodeSp(appearance.codeFontSizeSp - 1) },
-                            enabled = appearance.codeFontSizeSp > MIN_CODE_FONT_SIZE_SP,
+                            enabled = canDecCode,
                             shape = CircleShape,
                             color = c.s2,
-                            modifier = Modifier.size(34.dp),
+                            modifier = Modifier.size(34.dp).tactileSpringPress(enabled = canDecCode, pressedScale = 0.90f),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Text("−", style = TrefoilType.rowTitle.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold), color = c.text)
@@ -1219,10 +1270,10 @@ internal fun WatchFontSettingsScreen(
                         )
                         Surface(
                             onClick = { setCodeSp(appearance.codeFontSizeSp + 1) },
-                            enabled = appearance.codeFontSizeSp < MAX_CODE_FONT_SIZE_SP,
+                            enabled = canIncCode,
                             shape = CircleShape,
                             color = c.s2,
-                            modifier = Modifier.size(34.dp),
+                            modifier = Modifier.size(34.dp).tactileSpringPress(enabled = canIncCode, pressedScale = 0.90f),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Text("+", style = TrefoilType.rowTitle.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold), color = c.text)
@@ -1243,7 +1294,7 @@ internal fun WatchFontSettingsScreen(
         item(key = "ui-font-header", contentType = "section") {
             WatchSectionTitle(tr("UI font", "界面字体"))
         }
-        items(AppUiFont.entries.filter { it != AppUiFont.Custom || appearance.customUiFontName.isNotBlank() }, key = { "uifont:${it.wire}" }, contentType = { "font-option" }) { font ->
+        items(availableUiFonts, key = { "uifont:${it.wire}" }, contentType = { "font-option" }) { font ->
             val selected = appearance.uiFont == font
             WatchActionPill(
                 label = watchUiFontLabel(font),
