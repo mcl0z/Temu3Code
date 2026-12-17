@@ -1114,10 +1114,10 @@ private fun WorkGroupLiveBranch(
         TrefoilType.mono.copy(fontSize = 11.5.sp, lineHeight = 16.sp)
     }
     val previewMonoStyle = remember(TrefoilType.mono) {
-        TrefoilType.mono.copy(fontSize = 10.5.sp, lineHeight = 14.sp, fontWeight = FontWeight.Normal)
+        TrefoilType.mono.copy(fontSize = 11.sp, lineHeight = 16.sp, fontWeight = FontWeight.Normal)
     }
     val previewMetaStyle = remember(TrefoilType.meta) {
-        TrefoilType.meta.copy(fontSize = 10.5.sp, lineHeight = 14.sp, fontWeight = FontWeight.Normal)
+        TrefoilType.meta.copy(fontSize = 11.sp, lineHeight = 16.sp, fontWeight = FontWeight.Normal)
     }
     val density = LocalDensity.current
     val lastLineMidOffset = with(density) { 8.sp.toDp() } + 4.dp
@@ -1282,7 +1282,7 @@ private fun WorkGroupBranchRow(
                 items = item.recentItems,
                 animationsOff = animationsOff,
                 style = if (useMono) previewMonoStyle else previewMetaStyle,
-                chipMaxWidth = if (useMono) 116.dp else 168.dp,
+                chipMaxWidth = if (useMono) 112.dp else 164.dp,
                 modifier = Modifier.weight(1f),
             )
         }
@@ -1305,12 +1305,10 @@ private class BranchTickerSlot(
     val scaleAnim = Animatable(if (animateEnter) 0.92f else 1f)
 }
 
-private val BranchChipShape = RoundedCornerShape(4.dp)
-
 /**
  * Live trailing ticker for a collapsed [WorkGroupBranchRow]:
- * newly arriving chips slide in from the leading edge, existing chips glide right to make room
- * with fading recency tiers, and displaced chips slide off and fade out on the trailing edge.
+ * renders clean comma-separated text (no pill background) where newly arriving items slide in from
+ * the leading edge, older items glide right with fading recency tiers, and displaced items fade out.
  */
 @Composable
 private fun BranchPreviewTicker(
@@ -1327,8 +1325,6 @@ private fun BranchPreviewTicker(
     val exitShiftPx = with(density) { 14.dp.toPx() }
     val minVisibleWidthPx = with(density) { 28.dp.toPx() }
     val fadeEdgePx = with(density) { 18.dp.toPx() }
-    val chipBg = remember(c) { c.s2.copy(alpha = if (c.isDark) 0.70f else 0.78f) }
-    val chipBorder = remember(c) { c.line.copy(alpha = if (c.isDark) 0.45f else 0.56f) }
 
     val slots = remember { mutableStateListOf<BranchTickerSlot>() }
     val mounted = remember { booleanArrayOf(false) }
@@ -1452,35 +1448,40 @@ private fun BranchPreviewTicker(
             }
         }
 
+    val activeCount = items.size
     Layout(
         modifier = contentModifier,
         content = {
             for (slot in slots) {
                 key(slot.item.id) {
                     val tierAlpha = when (slot.targetIndex) {
-                        0 -> 0.88f
-                        1 -> 0.62f
-                        else -> 0.40f
+                        0 -> 0.72f
+                        1 -> 0.50f
+                        else -> 0.34f
                     }
                     val animatedTierAlpha by animateFloatAsState(
                         targetValue = tierAlpha,
                         animationSpec = if (animationsOff) tween(0) else tween(200, easing = FastOutSlowInEasing),
                         label = "branchPreviewTierAlpha",
                     )
-                    Surface(
-                        shape = BranchChipShape,
-                        color = chipBg,
-                        border = BorderStroke(0.5.dp, chipBorder),
-                        modifier = Modifier.widthIn(max = chipMaxWidth),
-                    ) {
+                    val showComma = !slot.exiting && slot.targetIndex < activeCount - 1
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = slot.item.label,
                             style = style,
                             color = c.muted.copy(alpha = animatedTierAlpha),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 0.5.dp),
+                            modifier = Modifier.widthIn(max = chipMaxWidth),
                         )
+                        if (showComma) {
+                            Text(
+                                text = ",",
+                                style = style,
+                                color = c.muted.copy(alpha = animatedTierAlpha * 0.75f),
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }
