@@ -2052,7 +2052,7 @@ internal fun ConversationComposer(
                     Text(conversationSyncLabel(state), style = noticeStyle.copy(color = c.accent))
                 }
             } else {
-                Text(tr("Read only · reconnect to continue", "只读 · 重新连接以继续"), Modifier.padding(start = 6.dp, bottom = 6.dp), style = noticeStyle)
+                ComposerConnectingNotice(noticeStyle = noticeStyle, animationsOff = reducedMotion)
             }
         }
         if (sendHeldNotice != null && state.canWrite) Text(sendHeldNotice, Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("send-held-notice"), style = noticeStyle.copy(color = c.amber))
@@ -3043,6 +3043,35 @@ internal fun LoadEarlierHistoryRow(state: HistoryRowState, message: String?, onC
 }
 
 /** Launching a thread needs the shell (projects, models), not a fresh projection of whichever thread is open. `canWrite` implies it. */
+@Composable
+private fun ComposerConnectingNotice(
+    noticeStyle: androidx.compose.ui.text.TextStyle,
+    animationsOff: Boolean,
+) {
+    val c = Tf.colors
+    Row(
+        Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("composer-connecting-notice"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (animationsOff) {
+            CircularProgressIndicator(
+                progress = { 0.72f },
+                modifier = Modifier.size(13.dp),
+                strokeWidth = 1.6.dp,
+                color = c.accent,
+            )
+        } else {
+            CircularProgressIndicator(
+                modifier = Modifier.size(13.dp),
+                strokeWidth = 1.6.dp,
+                color = c.accent,
+            )
+        }
+        Text(tr("Connecting…", "连接中…"), style = noticeStyle.copy(color = c.accent))
+    }
+}
+
 internal val ClientState.canLaunchThreads: Boolean get() = canWrite || (canWriteThreads && connection == ConnectionStatus.Connected)
 
 private fun ConversationEntry.isCompactToolActivities(): Boolean =
@@ -4013,7 +4042,7 @@ private fun AnswerComposerBar(
                     Text(conversationSyncLabel(state), style = noticeStyle.copy(color = c.accent))
                 }
             } else {
-                Text(tr("Read only · reconnect to continue", "只读 · 重新连接以继续"), Modifier.padding(start = 6.dp, bottom = 6.dp), style = noticeStyle)
+                ComposerConnectingNotice(noticeStyle = noticeStyle, animationsOff = rememberAnimationsOff())
             }
         }
         if (waiting) Text(tr("Waiting for server confirmation…", "正在等待服务端确认…"), Modifier.padding(start = 6.dp, bottom = 6.dp), style = noticeStyle)
