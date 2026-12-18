@@ -95,6 +95,15 @@ class MarkdownContentTest {
         assertArrayEquals(intArrayOf(200, 250), tableColumnWidths(intArrayOf(280, 280), intArrayOf(200, 250), 370))
     }
 
+    @Test fun narrowTableExpandsProportionallyToFillCardWidth() {
+        val expanded = expandTableColumnWidthsToFill(intArrayOf(220, 80), 600)
+        assertEquals(600, expanded.sum())
+        assertTrue(expanded[0] > 400 && expanded[1] > 140)
+        // Already at or above available width stays untouched.
+        assertArrayEquals(intArrayOf(300, 300), expandTableColumnWidthsToFill(intArrayOf(300, 300), 600))
+        assertArrayEquals(intArrayOf(400, 300), expandTableColumnWidthsToFill(intArrayOf(400, 300), 600))
+    }
+
     @Test fun standaloneImageBecomesItsOwnBlock() {
         val nodes = parseMarkdown("Here is the clipping:\n\n![](/Users/me/h4b spisok_1910.jpg)\n\nNext.")
         assertEquals(listOf(MdNode.Paragraph("Here is the clipping:"), MdNode.Image("", "/Users/me/h4b spisok_1910.jpg"), MdNode.Paragraph("Next.")), nodes)

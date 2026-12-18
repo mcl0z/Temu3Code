@@ -1,5 +1,6 @@
 package com.tajchert.trefoil.core.session
 
+import com.tajchert.trefoil.core.model.ArchivedThreadsState
 import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.ConnectFailure
 import com.tajchert.trefoil.core.model.ConnectionStatus
@@ -11,6 +12,8 @@ import com.tajchert.trefoil.core.model.RouteHints
 import com.tajchert.trefoil.core.model.RouteKind
 import com.tajchert.trefoil.core.model.SavedEnvironment
 import com.tajchert.trefoil.core.model.SshHostKey
+import com.tajchert.trefoil.core.model.ThreadAction
+import com.tajchert.trefoil.core.model.ThreadTarget
 import com.tajchert.trefoil.core.model.candidateRoutes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -116,6 +119,7 @@ class MultiMachineInboxController(
         val projects: List<com.tajchert.trefoil.core.model.Project>,
         val threads: List<com.tajchert.trefoil.core.model.ThreadSummary>,
         val providerVisualKeys: List<String>,
+        val archived: ArchivedThreadsState,
     )
 
     private fun ClientState.toInboxProjection(): LiveInboxProjection = LiveInboxProjection(
@@ -129,6 +133,7 @@ class MultiMachineInboxController(
         projects = projects,
         threads = threads,
         providerVisualKeys = providers.map { "${it.instanceId}|${it.driver}|${it.displayName}|${it.accentColor}|${it.enabled}" },
+        archived = archived,
     )
 
     private class PooledLiveSession(
@@ -423,6 +428,26 @@ class MultiMachineInboxController(
                 session.signalWake()
             }
         }
+    }
+
+    /** Loads archived threads on demand for every live pooled machine (used by multi-machine list & Settings). */
+    fun loadArchivedForLivePool(force: Boolean = false) {
+        val sessions = synchronized(lock) { liveSessions.values.toList() }
+        for (session in sessions) {
+            val st = session.handle.client.state.value
+            if (st.connection == ConnectionStatus.Connected && st.shellLive) {
+                scope.launch(Dispatchers.IO) {
+                    runCatching { session.handle.client.loadArchivedThreads(force) }
+                }
+            }
+        }
+    }
+
+    /** Executes an archive/unarchive/delete action directly against a pooled live machine without swapping focus. */
+    suspend fun threadActionOnPooled(target: ThreadTarget, action: ThreadAction, value: String? = null): Boolean {
+        val session = synchronized(lock) { liveSessions[target.environmentId] } ?: return false
+        session.handle.client.threadAction(target, action, value)
+        return true
     }
 
     /** Manually refreshes a specific set of scoped machines (pull-to-refresh in multi-machine list). */
@@ -1088,6 +1113,10 @@ class MultiMachineInboxController(
                             isRefreshing = state.busy || state.connection == ConnectionStatus.Connecting || state.connection == ConnectionStatus.Reconnecting,
                             errorMessage = state.error,
                             providers = state.providers,
+                            archivedThreads = state.archived.threads,
+                            archivedProjects = state.archived.projects,
+                            archivedStatus = state.archived.status,
+                            archivedError = state.archived.error,
                         )
                     }
                     pooled != null -> {
@@ -1112,6 +1141,10 @@ class MultiMachineInboxController(
                             isRefreshing = connecting,
                             errorMessage = if (live) null else (machineErrors[env.id] ?: st.error),
                             providers = st.providers,
+                            archivedThreads = st.archived.threads,
+                            archivedProjects = st.archived.projects,
+                            archivedStatus = st.archived.status,
+                            archivedError = st.archived.error,
                         )
                     }
                     else -> {

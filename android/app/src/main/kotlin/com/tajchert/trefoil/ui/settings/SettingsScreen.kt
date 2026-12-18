@@ -86,6 +86,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.tajchert.trefoil.core.model.ArchivedLoadStatus
 import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.ConnectionStatus
 import com.tajchert.trefoil.core.model.ModelKey
@@ -93,6 +94,7 @@ import com.tajchert.trefoil.core.model.ModelOption
 import com.tajchert.trefoil.core.model.ProviderInstance
 import com.tajchert.trefoil.core.model.RouteKind
 import com.tajchert.trefoil.core.model.RuntimeMode
+import com.tajchert.trefoil.core.model.ThreadTarget
 import com.tajchert.trefoil.ui.BackgroundLivePreviewCard
 import com.tajchert.trefoil.ui.ProviderMark
 import com.tajchert.trefoil.ui.PromptTemplatesSettingsContent
@@ -151,6 +153,10 @@ data class SettingsActions(
     val onUpdateServerSettings: (Map<String, Any?>) -> Unit = {},
     val onSetDefaultRuntimeMode: (RuntimeMode) -> Unit = {},
     val onRunStorageCleanup: () -> Unit = {},
+    val onLoadArchivedThreads: (force: Boolean, includePooled: Boolean) -> Unit = { _, _ -> },
+    val onOpenArchivedThread: (environmentId: String, threadId: String) -> Unit = { _, _ -> },
+    val onUnarchiveThread: (ThreadTarget) -> Unit = {},
+    val onDeleteArchivedThread: (ThreadTarget) -> Unit = {},
     val providerActionBusy: Set<String> = emptySet(),
     val settingsNotice: String? = null,
     val appVersionLabel: String = "v0.28.0-custom.18",
@@ -176,6 +182,7 @@ private enum class SettingsSection(val group: SettingsGroup) {
     Templates(SettingsGroup.Workspace),
     Providers(SettingsGroup.Workspace),
     Server(SettingsGroup.Workspace),
+    Archived(SettingsGroup.Workspace),
     About(SettingsGroup.System),
 }
 
@@ -187,6 +194,7 @@ private fun SettingsSection.title(): String = when (this) {
     SettingsSection.Templates -> tr("Quick templates", "快捷模板")
     SettingsSection.Providers -> tr("Providers & models", "供应商与模型")
     SettingsSection.Server -> tr("Threads & server", "对话与服务端")
+    SettingsSection.Archived -> tr("Archived threads", "已归档对话")
     SettingsSection.About -> tr("Maintenance & about", "维护与关于")
 }
 
@@ -198,6 +206,7 @@ private fun SettingsSection.subtitle(): String = when (this) {
     SettingsSection.Templates -> tr("Composer chips, / commands & variables", "输入框胶囊、/ 模板命令与动态变量")
     SettingsSection.Providers -> tr("Runtime status, upgrades, aliases & visibility", "运行状态、升级、别名与模型管理")
     SettingsSection.Server -> tr("Default runtime mode, suggestions & server policies", "默认权限、提示词建议与服务端策略")
+    SettingsSection.Archived -> tr("Browse, restore or delete archived conversations", "查看、恢复或永久删除已归档的对话")
     SettingsSection.About -> tr("Storage cleanup, diagnostics & version", "存储清理、连接诊断与版本信息")
 }
 
@@ -208,6 +217,7 @@ private fun SettingsSection.icon(): ImageVector = when (this) {
     SettingsSection.Templates -> TfIcons.Bolt
     SettingsSection.Providers -> TfIcons.Sparkle
     SettingsSection.Server -> TfIcons.Server
+    SettingsSection.Archived -> TfIcons.Archive
     SettingsSection.About -> Icons.Default.Info
 }
 
@@ -224,6 +234,7 @@ private fun SettingsSection.badgeSummary(
     SettingsSection.Appearance -> appColorPaletteLabel(appearance.colorPalette).substringBefore("（").substringBefore(" (")
     SettingsSection.Display -> "${(normalizeUiZoom(appearance.uiZoom) * 100f).roundToInt()}%"
     SettingsSection.Providers -> state.models.size.takeIf { it > 0 }?.let { tr("$it models", "$it 模型") }
+    SettingsSection.Archived -> if (state.archived.status == ArchivedLoadStatus.Loaded && state.archived.threads.isNotEmpty()) "${state.archived.threads.size}" else null
     SettingsSection.About -> null
     else -> null
 }
@@ -269,6 +280,11 @@ private fun SettingsSection.matches(query: String, state: ClientState): Boolean 
             "prompt suggestion", "提示词建议", "provider update", "自动检查",
             "continue sessions", "继续会话", "usage limit", "限额",
             "preview tunnel", "预览隧道",
+        )
+        SettingsSection.Archived -> listOf(
+            title(), subtitle(),
+            "archived", "archive", "unarchive", "restore", "delete",
+            "归档", "已归档", "取消归档", "恢复", "回收", "历史",
         )
         SettingsSection.About -> listOf(
             title(), subtitle(),
@@ -825,6 +841,7 @@ private fun SettingsDetailPane(
                     SettingsSection.Templates -> PromptTemplatesSettingsContent()
                     SettingsSection.Providers -> ProvidersSettingsSection(state, actions, searchQuery)
                     SettingsSection.Server -> ServerSettingsSection(state, actions)
+                    SettingsSection.Archived -> ArchivedThreadsSettingsSection(state, actions)
                     SettingsSection.About -> AboutSettingsSection(state, actions)
                 }
                 Spacer(Modifier.height(16.dp))

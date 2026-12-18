@@ -58,6 +58,7 @@ data class ConversationExtrasUi(
     val onEnsureProjectForDirectory: (suspend (workspaceRoot: String, createIfMissing: Boolean) -> Result<Project>)? = null,
     val onRefreshProviderWorkspaceCommands: (suspend (instanceId: String, cwd: String, fresh: Boolean) -> Result<ProviderWorkspaceCommandSnapshot?>)? = null,
     val onForkThread: (suspend (runId: String?) -> Result<String>)? = null,
+    val onUnarchiveThread: ((com.tajchert.trefoil.core.model.ThreadTarget) -> Unit)? = null,
 )
 
 internal val LocalConversationExtras = staticCompositionLocalOf { ConversationExtrasUi() }

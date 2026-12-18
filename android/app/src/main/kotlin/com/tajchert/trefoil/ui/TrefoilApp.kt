@@ -519,8 +519,8 @@ fun TrefoilApp(
         var showAgents by rememberSaveable { mutableStateOf(false) }
         // Keyed by thread: another thread starts with the issue sheet closed.
         var showIssueLinks by rememberSaveable(state.selectedThreadId) { mutableStateOf(false) }
-        val selectedThread = remember(state.threads, state.selectedThreadId) {
-            state.threads.firstOrNull { it.id == state.selectedThreadId }
+        val selectedThread = remember(state.threads, state.archived.threads, state.selectedThreadId) {
+            state.findThread(state.selectedThreadId)
         }
         val issueLinks = if (draft == null) selectedThread?.issues.orEmpty() else emptyList()
         val uriHandler = LocalUriHandler.current
@@ -1214,6 +1214,7 @@ fun TrefoilApp(
                     hasModels,
                     state.providers,
                     state.olderSettled,
+                    state.archived,
                     state.canLaunchThreads,
                     state.canWriteThreads,
                     state.threadActionsConfigured,
@@ -1241,6 +1242,7 @@ fun TrefoilApp(
                                 isRefreshing = isRefreshing,
                                 onRefresh = onRefresh,
                                 onLoadOlder = onLoadOlderThreads,
+                                onLoadArchived = settingsActions.onLoadArchivedThreads,
                                 composerDrafts = composerDrafts,
                                 onOpenDraft = onOpenDraftProject,
                                 onDiscardDraft = discardDraft,
@@ -1440,7 +1442,7 @@ fun TrefoilApp(
                                                             if (budget.menuIssues) DropdownMenuItem(text = { Text(issuesMenuLabel(issueLinks.size)) },
                                                                 leadingIcon = { Icon(TfIcons.Link, null, Modifier.size(18.dp)) }, onClick = { close(); showIssueLinks = true })
                                                         }
-                                                        state.threads.firstOrNull { it.id == state.selectedThreadId }?.let { ThreadActionsMenu(state, it, leadingItems = demoted,
+                                                        state.findThread(state.selectedThreadId)?.let { ThreadActionsMenu(state, it, leadingItems = demoted,
                                                             onOpenAgents = if (roster != null && !budget.menuAgents) openAgents else null,
                                                             onOpenChanges = if (hasCheckpoints) ({ openChanges(null) }) else null,
                                                             onContinueElsewhere = if (canStartThreadHandoff(state)) handoff.onContinueElsewhere else null,
@@ -1843,7 +1845,19 @@ private fun TrefoilSecondaryRoute(
         SecondaryRoute.Settings -> SettingsScreen(
             state = state,
             appearance = appearance,
-            actions = settingsActions,
+            actions = remember(settingsActions, state.environment?.id, inboxUi) {
+                settingsActions.copy(
+                    onOpenArchivedThread = { targetEnvId, threadId ->
+                        navigate(ShellDestination.Threads)
+                        onClosePortBrowser()
+                        if (targetEnvId == state.environment?.id) {
+                            select(threadId)
+                        } else {
+                            inboxUi.onOpenEntry(targetEnvId, threadId)
+                        }
+                    },
+                )
+            },
             onBack = { navigate(if (connected) ShellDestination.Threads else ShellDestination.Machines) },
             showBack = !besideRail,
             modifier = modifier.windowInsetsPadding(WindowInsets.systemBars),

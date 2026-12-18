@@ -130,6 +130,7 @@ class ActiveClientSlot(
     override suspend fun refreshThreads() = client.refreshThreads()
     override suspend fun resyncThreads() = client.resyncThreads()
     override suspend fun loadOlderSettledThreads(projectId: String?) = client.loadOlderSettledThreads(projectId)
+    override suspend fun loadArchivedThreads(force: Boolean) = client.loadArchivedThreads(force)
     override suspend fun refreshScreens() = client.refreshScreens()
     override suspend fun screenAccess(target: ScreenTarget) = client.screenAccess(target)
     override fun isScreenAccessCurrent(access: ScreenAccess) = client.isScreenAccessCurrent(access)

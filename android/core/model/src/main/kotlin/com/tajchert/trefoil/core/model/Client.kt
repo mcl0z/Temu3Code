@@ -479,6 +479,8 @@ data class ClientState(
     val shellLive: Boolean = false,
     /** Older settled threads a slim shell left out ([OlderSettledThreads]); null when [threads] holds every settled thread. */
     val olderSettled: OlderSettledThreads? = null,
+    /** On-demand archived threads fetched via `orchestration.getArchivedShellSnapshot`; memory-only. */
+    val archived: ArchivedThreadsState = ArchivedThreadsState(),
     /** Dev servers T3 discovered on the environment host; see PortModels.kt. */
     val localServers: LocalServerCatalog = LocalServerCatalog(),
     /**
@@ -559,6 +561,38 @@ data class ServerSelfUpdateResultInfo(
     val updateId: String? = null,
     val desktopUpdateToken: String? = null,
 )
+
+/** Load state of on-demand archived threads (`orchestration.getArchivedShellSnapshot`). */
+enum class ArchivedLoadStatus { Idle, Loading, Loaded, Error }
+
+/**
+ * Archived threads loaded on demand from `orchestration.getArchivedShellSnapshot` (current T3 servers omit
+ * archived rows from the main `subscribeShell` snapshot). Memory-only; reset on environment switch.
+ */
+data class ArchivedThreadsState(
+    val status: ArchivedLoadStatus = ArchivedLoadStatus.Idle,
+    val threads: List<ThreadSummary> = emptyList(),
+    val projects: List<Project> = emptyList(),
+    val error: String? = null,
+    val loadedAtMillis: Long? = null,
+) {
+    /** Clears an in-flight loading state across connection drops while keeping previously fetched rows. */
+    fun idle(): ArchivedThreadsState =
+        if (status != ArchivedLoadStatus.Loading) this
+        else copy(status = if (loadedAtMillis != null) ArchivedLoadStatus.Loaded else ArchivedLoadStatus.Idle)
+}
+
+/** Finds [threadId] in the live shell first, then in on-demand archived threads. */
+fun ClientState.findThread(threadId: String?): ThreadSummary? {
+    if (threadId == null) return null
+    return threads.firstOrNull { it.id == threadId } ?: archived.threads.firstOrNull { it.id == threadId }
+}
+
+/** Finds [projectId] in the live shell projects first, then in on-demand archived snapshot projects. */
+fun ClientState.findProject(projectId: String?): Project? {
+    if (projectId == null) return null
+    return projects.firstOrNull { it.id == projectId } ?: archived.projects.firstOrNull { it.id == projectId }
+}
 
 /** State of the selected thread's server history paging (`GET /api/orchestration/threads/{id}/history`). */
 enum class HistoryLoadState { Idle, Loading, Error }
@@ -652,6 +686,12 @@ interface TrefoilClient {
      * scope (null: every project) and lists them; retries a failed page. Read-only; a no-op without a slim shell.
      */
     suspend fun loadOlderSettledThreads(projectId: String?) {}
+    /**
+     * Reads archived threads via `orchestration.getArchivedShellSnapshot` into [ClientState.archived].
+     * When [force] is false, skips if already loaded or in flight. Falls back to any archived rows already
+     * carried in the shell snapshot on older servers that lack the RPC.
+     */
+    suspend fun loadArchivedThreads(force: Boolean = false) {}
     suspend fun refreshScreens() { error("Remote screens are unavailable") }
     suspend fun screenAccess(target: ScreenTarget): ScreenAccess { error("Remote screens are unavailable") }
     fun isScreenAccessCurrent(access: ScreenAccess): Boolean = false

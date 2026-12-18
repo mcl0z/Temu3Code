@@ -807,10 +807,11 @@ internal fun ShelfLabel(
 @Composable
 internal fun FoldedShelfRow(
     title: String,
-    count: Int,
+    count: Int?,
     open: Boolean,
     toggle: () -> Unit,
     enabled: Boolean = true,
+    loading: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val c = Tf.colors
@@ -826,13 +827,17 @@ internal fun FoldedShelfRow(
     )
     Row(modifier.fillMaxWidth().focusRing().handPointer(enabled).clickable(enabled = enabled, onClick = toggle).semantics { contentDescription = shelfDescription; stateDescription = expandedState }
         .padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Icon(TfIcons.Settled, null, Modifier.size(18.dp), tint = c.muted)
+        Icon(if (title == "Archived") TfIcons.Archive else TfIcons.Settled, null, Modifier.size(18.dp), tint = c.muted)
         Text(displayTitle, fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = c.muted)
-        RollingNumberText(
-            value = count,
-            style = LocalTextStyle.current.copy(fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 12.sp),
-            color = c.muted.copy(alpha = .72f),
-        )
+        if (loading) {
+            Md3MorphingLoadingIndicator(size = 14.dp, color = c.accent)
+        } else if (count != null) {
+            RollingNumberText(
+                value = count,
+                style = LocalTextStyle.current.copy(fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 12.sp),
+                color = c.muted.copy(alpha = .72f),
+            )
+        }
         HorizontalDivider(
             modifier = Modifier.weight(1f),
             thickness = 0.75.dp,
@@ -844,6 +849,77 @@ internal fun FoldedShelfRow(
             Modifier.size(18.dp).graphicsLayer { rotationZ = angleState?.value ?: targetAngle },
             tint = c.muted,
         )
+    }
+}
+
+/** Inline status/action row shown inside an expanded on-demand Archived shelf (loading, error retry, or empty). */
+@Composable
+internal fun ArchivedShelfStatusRow(
+    loading: Boolean,
+    error: String?,
+    empty: Boolean,
+    filtered: Boolean,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        when {
+            loading -> {
+                Md3MorphingLoadingIndicator(size = 16.dp, color = c.accent)
+                Text(
+                    tr("Loading archived threads…", "正在加载已归档对话…"),
+                    style = TrefoilType.meta,
+                    color = c.muted,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            error != null -> {
+                Text(
+                    tr("Could not load archived threads.", "无法加载已归档对话。"),
+                    style = TrefoilType.meta,
+                    color = c.red,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    tr("Retry", "重试"),
+                    style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold),
+                    color = c.accent,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .handPointer()
+                        .clickable(onClick = onRefresh)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+            empty -> {
+                Text(
+                    if (filtered) tr("No matching archived threads", "没有匹配的已归档对话")
+                    else tr("No archived threads", "暂无已归档对话"),
+                    style = TrefoilType.meta,
+                    color = c.muted,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    tr("Refresh", "刷新"),
+                    style = TrefoilType.meta.copy(fontWeight = FontWeight.Medium),
+                    color = c.muted,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .handPointer()
+                        .clickable(onClick = onRefresh)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+        }
     }
 }
 

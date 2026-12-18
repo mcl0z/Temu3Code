@@ -527,8 +527,8 @@ internal fun Conversation(
     val effectiveAgents = remember(state.subagents, relevantSubagentThreads, state.childApprovals) {
         effectiveSubagents(state.subagents, relevantSubagentThreads, state.childApprovals)
     }
-    val thread = remember(draft != null, state.threads, state.selectedThreadId) {
-        if (draft != null) null else state.threads.find { it.id == state.selectedThreadId }
+    val thread = remember(draft != null, state.threads, state.archived.threads, state.selectedThreadId) {
+        if (draft != null) null else state.findThread(state.selectedThreadId)
     }
     val providerSubagent = thread != null && thread.isProviderNativeSubagentThread()
     val entries = remember(state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents, providerSubagent) {
@@ -633,8 +633,8 @@ internal fun Conversation(
     }
     // Keyed on the full timeline, not the window: revealing earlier turns must not yank the list to the bottom.
     val targetProjectId = draft?.projectId ?: thread?.projectId
-    val project = remember(state.projects, targetProjectId) {
-        targetProjectId?.let { pid -> state.projects.find { it.id == pid } }
+    val project = remember(state.projects, state.archived.projects, targetProjectId) {
+        state.findProject(targetProjectId)
     }
     // Detail reads need the fresh projection (canRead), not only a live socket: a stale one would read the wrong revision.
     val canLoadActivity = state.connection == ConnectionStatus.Connected && state.canRead && !state.busy
@@ -804,7 +804,7 @@ internal fun Conversation(
             hasRequests = state.requests.isNotEmpty(),
             hasQueued = state.queuedMessages.isNotEmpty() || state.queueHeld,
             waiting = submitted != null,
-            readOnly = readOnlyNotice != null || providerSubagent,
+            readOnly = readOnlyNotice != null || providerSubagent || (thread != null && (thread.archived || thread.archivedAt != null)),
             handoffClosesComposer = selectedHandoff?.closesComposer == true,
         )
         val latestCanAutoHide by rememberUpdatedState(canAutoHide)
@@ -1525,6 +1525,62 @@ internal fun Conversation(
 }
 
 /** Standalone timeline row for an agent HTML render; the wrapper owns the row's test tag. */
+@Composable
+private fun ArchivedThreadBottomBar(
+    canRestore: Boolean,
+    onRestore: () -> Unit,
+) {
+    val content: @Composable (Modifier) -> Unit = { mod ->
+        val c = Tf.colors
+        Surface(
+            modifier = mod.fillMaxWidth().testTag("archived-thread-readonly-bar"),
+            shape = RoundedCornerShape(24.dp),
+            color = c.s1,
+            contentColor = c.text,
+            border = BorderStroke(1.dp, c.line),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(TfIcons.Archive, null, Modifier.size(16.dp), tint = c.muted)
+                Text(
+                    tr("Archived conversation (read-only)", "此对话已归档（只读）"),
+                    style = TrefoilType.meta,
+                    color = c.muted,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (canRestore) {
+                    Surface(
+                        onClick = onRestore,
+                        shape = RoundedCornerShape(999.dp),
+                        color = c.accentSoft,
+                        modifier = Modifier.handPointer(),
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(TfIcons.Unarchive, null, Modifier.size(14.dp), tint = c.accent)
+                            Text(
+                                tr("Unarchive", "取消归档"),
+                                style = TrefoilType.meta.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold),
+                                color = c.accent,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (LocalConversationLayout.current.wide) ReadingDock(top = 4.dp, bottom = 16.dp) { content(Modifier) }
+    else content(Modifier.padding(start = 12.dp, end = 12.dp, bottom = 16.dp, top = 4.dp))
+}
+
 @Composable
 private fun ConversationHandoffAndWorkspaceBars(
     state: ClientState,
@@ -3870,6 +3926,21 @@ private fun ConversationBottomDock(
 ) {
     Column(Modifier.windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))) {
         if (ConversationHandoffAndWorkspaceBars(state, readOnly, readOnlyNotice, draft, mcpSignIn, handoff, selectedHandoff, workspace, rawState.canWriteThreads, onOpenThread)) return@Column
+        val isArchivedThread = !readOnly && draft == null && thread != null && (thread.archived || thread.archivedAt != null)
+        if (isArchivedThread) {
+            val envId = state.environment?.id
+            val onUnarchive = LocalConversationExtras.current.onUnarchiveThread
+            val canRestore = envId != null && rawState.canWriteThreads && !state.busy && onUnarchive != null
+            ArchivedThreadBottomBar(
+                canRestore = canRestore,
+                onRestore = {
+                    if (envId != null && thread != null) {
+                        onUnarchive?.invoke(ThreadTarget(envId, thread.id))
+                    }
+                },
+            )
+            return@Column
+        }
         val appearance = com.tajchert.trefoil.ui.settings.LocalClientAppearance.current
         val onSetTodoTucked = LocalConversationExtras.current.onSetTodoBarTucked
         var localTodoTucked by rememberSaveable { mutableStateOf(appearance.todoBarTucked) }

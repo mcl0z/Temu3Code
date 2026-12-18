@@ -2347,11 +2347,25 @@ class TrefoilViewModel internal constructor(
             catch (_: Exception) { }
         }
     }
+    /** Loads archived threads on demand for the current machine (and any pooled multi-machine peers when requested). */
+    fun loadArchivedThreads(force: Boolean = false, includePooled: Boolean = false) {
+        viewModelScope.launch {
+            try { shellReads.loadArchivedThreads(force) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { }
+        }
+        if (includePooled) {
+            inboxController.loadArchivedForLivePool(force)
+        }
+    }
     /** Streams a side thread of the selected thread into the inspector pane (read-only; never a mutation, so a failure only shows a notice). */
     fun openInspector(id: String) = action("Could not open the thread. Check the connection and try again.") { client.openInspector(id) }
     fun closeInspector() = client.closeInspector()
     fun stopSubagent(id: String) = mutation("Agent stop failed or its outcome is uncertain. Check the agent before trying again.") { client.stopSubagent(id) }
-    fun threadAction(target: ThreadTarget, operation: ThreadAction, value: String?) = mutation("Could not update thread. Check its status before trying again.") { client.threadAction(target, operation, value) }
+    fun threadAction(target: ThreadTarget, operation: ThreadAction, value: String?) = mutation("Could not update thread. Check its status before trying again.") {
+        if (target.environmentId != state.value.environment?.id && inboxController.threadActionOnPooled(target, operation, value)) return@mutation
+        client.threadAction(target, operation, value)
+    }
     fun deleteSideChat(target: ThreadTarget) = mutation("Could not delete the side chat. Check the thread list before trying again.") { client.deleteSideChat(target) }
     fun undoSettlement(undo: SettlementUndo) = mutation("Could not undo settlement. Check the thread status.") { client.undoSettlement(undo) }
     fun respond(id: String, decision: String, answers: Map<String,List<String>>) {

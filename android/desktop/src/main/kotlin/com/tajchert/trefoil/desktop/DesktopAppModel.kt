@@ -2087,10 +2087,23 @@ internal class DesktopAppModel(
             catch (_: Exception) { }
         }
     }
+    fun loadArchivedThreads(force: Boolean = false, includePooled: Boolean = false) {
+        scope.launch {
+            try { client.loadArchivedThreads(force) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { }
+        }
+        if (includePooled) {
+            inboxController.loadArchivedForLivePool(force)
+        }
+    }
     fun openInspector(id: String) = action(l10n("Could not open thread.", "无法打开子代理线程。")) { client.openInspector(id) }
     fun closeInspector() = client.closeInspector()
     fun stopSubagent(id: String) = mutation(l10n("Could not stop subagent.", "无法停止子代理。")) { client.stopSubagent(id) }
-    fun threadAction(target: ThreadTarget, operation: ThreadAction, value: String?) = mutation(l10n("Could not update thread.", "无法更新会话。")) { client.threadAction(target, operation, value) }
+    fun threadAction(target: ThreadTarget, operation: ThreadAction, value: String?) = mutation(l10n("Could not update thread.", "无法更新会话。")) {
+        if (target.environmentId != state.value.environment?.id && inboxController.threadActionOnPooled(target, operation, value)) return@mutation
+        client.threadAction(target, operation, value)
+    }
     fun undoSettlement(undo: SettlementUndo) = mutation(l10n("Could not undo settlement.", "无法撤销归档。")) { client.undoSettlement(undo) }
     fun respond(id: String, decision: String, answers: Map<String, List<String>>) = mutation(l10n("Could not submit response.", "提交回复失败。")) { client.respond(id, decision, answers) }
     fun answer(id: String, answers: Map<String, List<String>>, customAnswers: Map<String, String>) {

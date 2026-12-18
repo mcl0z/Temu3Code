@@ -310,6 +310,7 @@ private fun ProvideDesktopLocals(
             onEnsureProjectForDirectory = model::ensureProjectForDirectory,
             onRefreshProviderWorkspaceCommands = model::refreshProviderWorkspaceCommands,
             onForkThread = model::forkThread,
+            onUnarchiveThread = { target -> model.threadAction(target, com.tajchert.trefoil.core.model.ThreadAction.Unarchive, null) },
         )
     }
     val threadEnvModeUi = remember(model) {
@@ -516,9 +517,12 @@ private fun DesktopAppContent(
             onUpdateServerSettings = model::updateServerSettings,
             onSetDefaultRuntimeMode = model::setDefaultRuntimeMode,
             onRunStorageCleanup = model::runStorageCleanup,
+            onLoadArchivedThreads = model::loadArchivedThreads,
+            onUnarchiveThread = { target -> model.threadAction(target, com.tajchert.trefoil.core.model.ThreadAction.Unarchive, null) },
+            onDeleteArchivedThread = { target -> model.threadAction(target, com.tajchert.trefoil.core.model.ThreadAction.Delete, null) },
             providerActionBusy = providerActionBusy,
             settingsNotice = settingsNotice,
-            appVersionLabel = "v0.36.0",
+            appVersionLabel = "v0.37.33",
         )
     }
 

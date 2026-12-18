@@ -620,9 +620,12 @@ class MainActivity : ComponentActivity() {
                 onUpdateServerSettings = model::updateServerSettings,
                 onSetDefaultRuntimeMode = model::setDefaultRuntimeMode,
                 onRunStorageCleanup = model::runStorageCleanup,
+                onLoadArchivedThreads = model::loadArchivedThreads,
+                onUnarchiveThread = { target -> model.threadAction(target, com.tajchert.trefoil.core.model.ThreadAction.Unarchive, null) },
+                onDeleteArchivedThread = { target -> model.threadAction(target, com.tajchert.trefoil.core.model.ThreadAction.Delete, null) },
                 providerActionBusy = providerActionBusy,
                 settingsNotice = settingsNotice,
-                appVersionLabel = "v0.36.0",
+                appVersionLabel = "v0.37.33",
             )
         }
         val canDownload = state.connection == com.tajchert.trefoil.core.model.ConnectionStatus.Connected && (state.canRead || state.canWrite)
@@ -887,6 +890,7 @@ private fun ProvideStandardLocals(
             onEnsureProjectForDirectory = model::ensureProjectForDirectory,
             onRefreshProviderWorkspaceCommands = model::refreshProviderWorkspaceCommands,
             onForkThread = model::forkThread,
+            onUnarchiveThread = { target -> model.threadAction(target, com.tajchert.trefoil.core.model.ThreadAction.Unarchive, null) },
         )
     }
     val promptTemplates by model.promptTemplates.collectAsStateWithLifecycle()
@@ -1038,6 +1042,7 @@ private fun ProvideWatchLocals(
             onEnsureProjectForDirectory = model::ensureProjectForDirectory,
             onRefreshProviderWorkspaceCommands = model::refreshProviderWorkspaceCommands,
             onForkThread = model::forkThread,
+            onUnarchiveThread = { target -> model.threadAction(target, com.tajchert.trefoil.core.model.ThreadAction.Unarchive, null) },
         )
     }
     val promptTemplates by model.promptTemplates.collectAsStateWithLifecycle()

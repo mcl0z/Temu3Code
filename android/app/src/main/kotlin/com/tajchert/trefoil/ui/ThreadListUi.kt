@@ -660,6 +660,7 @@ internal data class ThreadListStateSlice(
     val hasModels: Boolean,
     val providers: List<ProviderInstance>,
     val olderSettled: OlderSettledThreads?,
+    val archived: ArchivedThreadsState = ArchivedThreadsState(),
     val canLaunchThreads: Boolean,
     val canWriteThreads: Boolean,
     val threadActionsConfigured: Boolean,
@@ -693,6 +694,7 @@ internal data class ThreadListStateSlice(
             hasModels = state.models.isNotEmpty(),
             providers = state.providers,
             olderSettled = state.olderSettled,
+            archived = state.archived,
             canLaunchThreads = state.canLaunchThreads,
             canWriteThreads = state.canWriteThreads,
             threadActionsConfigured = state.threadActionsConfigured,
@@ -848,6 +850,7 @@ internal fun ThreadList(
     onDiscardDraft: (ComposerDraft) -> Unit = {},
     chrome: ThreadListChrome = ThreadListChrome(),
     onLoadOlder: (String?) -> Unit = {},
+    onLoadArchived: (force: Boolean, includePooled: Boolean) -> Unit = { _, _ -> },
 ) {
     val hasModels = state.models.isNotEmpty()
     val sidebarThreadGroupTint = state.serverSettings.sidebarThreadGroupTint
@@ -863,6 +866,7 @@ internal fun ThreadList(
         hasModels,
         state.providers,
         state.olderSettled,
+        state.archived,
         state.canLaunchThreads,
         state.canWriteThreads,
         state.threadActionsConfigured,
@@ -889,6 +893,7 @@ internal fun ThreadList(
         onDiscardDraft = onDiscardDraft,
         chrome = chrome,
         onLoadOlder = onLoadOlder,
+        onLoadArchived = onLoadArchived,
     )
 }
 
@@ -910,6 +915,7 @@ internal fun ThreadList(
     onDiscardDraft: (ComposerDraft) -> Unit = {},
     chrome: ThreadListChrome = ThreadListChrome(),
     onLoadOlder: (String?) -> Unit = {},
+    onLoadArchived: (force: Boolean, includePooled: Boolean) -> Unit = { _, _ -> },
 ) {
     val envId = slice.environment?.id
     val inboxUi = LocalInboxUi.current
@@ -1134,6 +1140,143 @@ internal fun ThreadList(
         val secs = multiModel?.sections ?: return@remember emptyList<ScopedThreadSection>()
         splitUnreadFromScopedSections(secs, multiRecentUnreadKeys)
     }
+    val archivedProjectsMap = remember(projects, slice.archived.projects) {
+        if (slice.archived.projects.isEmpty()) projects
+        else projects + slice.archived.projects.associateBy { it.id }
+    }
+    val singleArchivedThreads = remember(slice.archived.threads, projectId, trimmedQuery, archivedProjectsMap) {
+        slice.archived.threads.filter { thread ->
+            thread.deletedAt == null &&
+                !(thread.parentThreadId != null && (thread.relationshipToParent == "subagent" || thread.sideChat)) &&
+                (projectId == null || thread.projectId == projectId) &&
+                (trimmedQuery.isEmpty() ||
+                    thread.title.contains(trimmedQuery, ignoreCase = true) ||
+                    thread.latestMessage.contains(trimmedQuery, ignoreCase = true) ||
+                    archivedProjectsMap[thread.projectId]?.title?.contains(trimmedQuery, ignoreCase = true) == true ||
+                    thread.branch?.contains(trimmedQuery, ignoreCase = true) == true)
+        }
+    }
+    val showSingleOnDemandArchived = !multiMachineMode &&
+        filter == ThreadFilter.All &&
+        slice.environment != null &&
+        slice.connection == ConnectionStatus.Connected &&
+        slice.shellLoaded &&
+        displaySections.none { it.title == "Archived" }
+
+    val multiArchivedEntries = remember(
+        multiMachineMode,
+        effectiveScopeIds,
+        envId,
+        slice.environment,
+        slice.archived,
+        slice.projects,
+        slice.rowProviders,
+        inboxUi.aggregation.snapshots,
+        scopedProjectKey,
+        trimmedQuery,
+    ) {
+        if (!multiMachineMode) emptyList()
+        else {
+            val out = ArrayList<ScopedThreadEntry>()
+            val seenMachines = HashSet<String>()
+            fun append(
+                machineId: String,
+                machineName: String,
+                isCurrent: Boolean,
+                isSsh: Boolean,
+                syncState: InboxMachineSyncState,
+                threads: List<ThreadSummary>,
+                machineProjects: List<Project>,
+                machineProviders: List<ProviderInstance>,
+            ) {
+                if (!seenMachines.add(machineId)) return
+                val projMap = machineProjects.associateBy { it.id }
+                val seenIds = HashSet<String>(threads.size)
+                for (thread in threads) {
+                    if (thread.deletedAt != null || !seenIds.add(thread.id)) continue
+                    if (thread.parentThreadId != null && (thread.relationshipToParent == "subagent" || thread.sideChat)) continue
+                    if (scopedProjectKey != null && scopedKey(machineId, thread.projectId) != scopedProjectKey) continue
+                    val proj = projMap[thread.projectId]
+                    if (trimmedQuery.isNotEmpty() &&
+                        !thread.title.contains(trimmedQuery, ignoreCase = true) &&
+                        !thread.latestMessage.contains(trimmedQuery, ignoreCase = true) &&
+                        proj?.title?.contains(trimmedQuery, ignoreCase = true) != true &&
+                        thread.branch?.contains(trimmedQuery, ignoreCase = true) != true &&
+                        !machineName.contains(trimmedQuery, ignoreCase = true)
+                    ) continue
+                    out += ScopedThreadEntry(
+                        environmentId = machineId,
+                        environmentName = machineName,
+                        isCurrentMachine = isCurrent,
+                        isSsh = isSsh,
+                        syncState = syncState,
+                        thread = if (thread.archived) thread else thread.copy(archived = true),
+                        project = proj,
+                        providers = machineProviders,
+                    )
+                }
+            }
+            if (envId != null && envId in effectiveScopeIds) {
+                val env = slice.environment
+                append(
+                    machineId = envId,
+                    machineName = env?.name ?: envId,
+                    isCurrent = true,
+                    isSsh = env?.ssh != null,
+                    syncState = if (slice.connection == ConnectionStatus.Connected && (slice.shellLive || slice.shellLoaded)) InboxMachineSyncState.Live else InboxMachineSyncState.Cached,
+                    threads = slice.archived.threads,
+                    machineProjects = (slice.projects + slice.archived.projects).distinctBy { it.id },
+                    machineProviders = slice.rowProviders,
+                )
+            }
+            for (snap in inboxUi.aggregation.snapshots) {
+                if (snap.environmentId !in effectiveScopeIds || snap.environmentId in seenMachines) continue
+                append(
+                    machineId = snap.environmentId,
+                    machineName = snap.environmentName,
+                    isCurrent = false,
+                    isSsh = snap.isSsh,
+                    syncState = if (snap.isLive) InboxMachineSyncState.Live else InboxMachineSyncState.Cached,
+                    threads = snap.archivedThreads,
+                    machineProjects = (snap.projects + snap.archivedProjects).distinctBy { it.id },
+                    machineProviders = stableProvidersForChrome(snap.providers),
+                )
+            }
+            out.sortedWith(
+                compareByDescending<ScopedThreadEntry> {
+                    it.thread.archivedAt ?: it.thread.updatedAt ?: it.thread.createdAt ?: ""
+                }.thenBy { it.stableKey },
+            )
+        }
+    }
+    val showMultiOnDemandArchived = multiMachineMode &&
+        filter == ThreadFilter.All &&
+        multiModel != null &&
+        multiDisplaySections.none { it.title == "Archived" }
+    val multiArchivedLoading = multiMachineMode && (
+        (envId != null && envId in effectiveScopeIds && slice.archived.status == ArchivedLoadStatus.Loading) ||
+            inboxUi.aggregation.snapshots.any { it.environmentId in effectiveScopeIds && it.archivedStatus == ArchivedLoadStatus.Loading }
+        )
+    val multiArchivedAnyLoaded = multiMachineMode && (
+        (envId != null && envId in effectiveScopeIds && slice.archived.status == ArchivedLoadStatus.Loaded) ||
+            inboxUi.aggregation.snapshots.any { it.environmentId in effectiveScopeIds && it.archivedStatus == ArchivedLoadStatus.Loaded }
+        )
+    val multiArchivedAnyIdle = multiMachineMode && (
+        (envId != null && envId in effectiveScopeIds && slice.connection == ConnectionStatus.Connected && slice.shellLoaded && slice.archived.status == ArchivedLoadStatus.Idle) ||
+            inboxUi.aggregation.snapshots.any { it.environmentId in effectiveScopeIds && it.isLive && it.archivedStatus == ArchivedLoadStatus.Idle }
+        )
+    val archivedShelfOpen = "Archived" in expanded
+    LaunchedEffect(showSingleOnDemandArchived, archivedShelfOpen, slice.archived.status) {
+        if (showSingleOnDemandArchived && archivedShelfOpen && slice.archived.status == ArchivedLoadStatus.Idle) {
+            onLoadArchived(false, false)
+        }
+    }
+    LaunchedEffect(showMultiOnDemandArchived, archivedShelfOpen, multiArchivedAnyIdle) {
+        if (showMultiOnDemandArchived && archivedShelfOpen && multiArchivedAnyIdle) {
+            onLoadArchived(false, true)
+        }
+    }
+
     val multiSectionOutlines = remember(multiDisplaySections) {
         buildMap(multiDisplaySections.size) {
             for (sec in multiDisplaySections) {
@@ -1513,6 +1656,99 @@ internal fun ThreadList(
                             }
                         }
                     }
+                    if (showMultiOnDemandArchived) {
+                        val archivedOpen = archivedShelfOpen
+                        val toggleArchived = {
+                            val opening = "Archived" !in expanded
+                            expanded = if (opening) expanded + "Archived" else expanded - "Archived"
+                            if (opening && multiArchivedAnyIdle) onLoadArchived(false, true)
+                        }
+                        item(key = "multi-shelf:Archived-ondemand", contentType = "shelf") {
+                            FoldedShelfRow(
+                                title = "Archived",
+                                count = if (multiArchivedAnyLoaded || multiArchivedEntries.isNotEmpty()) multiArchivedEntries.size else null,
+                                open = archivedOpen,
+                                loading = multiArchivedLoading && !archivedOpen,
+                                toggle = toggleArchived,
+                                modifier = Modifier.animateItem(
+                                    fadeInSpec = itemFadeInSpec,
+                                    placementSpec = itemPlacementSpec,
+                                    fadeOutSpec = itemFadeOutSpec,
+                                ),
+                            )
+                        }
+                        if (archivedOpen) {
+                            if (multiArchivedEntries.isEmpty()) {
+                                item(key = "multi-archived-status", contentType = "older") {
+                                    ArchivedShelfStatusRow(
+                                        loading = multiArchivedLoading,
+                                        error = slice.archived.error,
+                                        empty = true,
+                                        filtered = trimmedQuery.isNotEmpty() || scopedProjectKey != null,
+                                        onRefresh = { onLoadArchived(true, true) },
+                                    )
+                                }
+                            } else {
+                                items(multiArchivedEntries, key = { "scoped-archived:${it.stableKey}" }, contentType = { "thread" }) { entry ->
+                                    val isCurrent = entry.isCurrentMachine
+                                    val entryEnv = if (isCurrent) {
+                                        rowEnv
+                                    } else {
+                                        val entryConnection = if (entry.syncState == InboxMachineSyncState.Live) ConnectionStatus.Connected else ConnectionStatus.Disconnected
+                                        remember(entry.environmentId, entryConnection, entry.providers, slice.sidebarThreadGroupTint) {
+                                            ThreadRowEnv(
+                                                environmentId = entry.environmentId,
+                                                connection = entryConnection,
+                                                canWriteThreads = entry.syncState == InboxMachineSyncState.Live,
+                                                busy = false,
+                                                threadActionsConfigured = false,
+                                                providers = entry.providers,
+                                                sidebarThreadGroupTint = slice.sidebarThreadGroupTint,
+                                                hostPressure = null,
+                                            )
+                                        }
+                                    }
+                                    val isSwitching = !isCurrent &&
+                                        inboxUi.openingEnvironmentId == entry.environmentId &&
+                                        inboxUi.openingThreadId == entry.thread.id
+                                    ThreadRowItem(
+                                        env = entryEnv,
+                                        thread = entry.thread,
+                                        project = entry.project,
+                                        minuteClock = sharedMinuteClock,
+                                        selected = isCurrent && entry.thread.id == selectedId,
+                                        onAction = onRowAction,
+                                        readMenuState = readMenuState,
+                                        replyDraft = null,
+                                        tabletChrome = isTabletChrome,
+                                        outline = null,
+                                        selectionMode = false,
+                                        checked = false,
+                                        selectable = false,
+                                        unread = false,
+                                        inRecentShelf = false,
+                                        canMarkRead = false,
+                                        onMarkRead = {},
+                                        canEditGroup = false,
+                                        onEditGroup = null,
+                                        machineBadgeName = entry.environmentName,
+                                        machineBadgeIsSsh = entry.isSsh,
+                                        machineSwitching = isSwitching,
+                                        actionsMenuEnabled = isCurrent || entry.syncState == InboxMachineSyncState.Live,
+                                        modifier = Modifier.animateItem(
+                                            fadeInSpec = itemFadeInSpec,
+                                            placementSpec = itemPlacementSpec,
+                                            fadeOutSpec = itemFadeOutSpec,
+                                        ),
+                                        onSelect = { thread ->
+                                            if (isCurrent) select(thread.id)
+                                            else inboxUi.onOpenEntry(entry.environmentId, thread.id)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
                 } else {
                 if (sections.isEmpty() && draftRows.isEmpty()) {
                     if (loading || (syncing && slice.threads.isEmpty())) {
@@ -1651,6 +1887,75 @@ internal fun ThreadList(
                                         fadeOutSpec = itemFadeOutSpec,
                                     ),
                                 ) { onLoadOlder(projectId) }
+                            }
+                        }
+                    }
+                }
+                if (showSingleOnDemandArchived) {
+                    val archivedOpen = archivedShelfOpen
+                    val archivedLoading = slice.archived.status == ArchivedLoadStatus.Loading
+                    val archivedLoaded = slice.archived.status == ArchivedLoadStatus.Loaded
+                    val toggleArchived = {
+                        val opening = "Archived" !in expanded
+                        expanded = if (opening) expanded + "Archived" else expanded - "Archived"
+                        if (opening && slice.archived.status == ArchivedLoadStatus.Idle) {
+                            onLoadArchived(false, false)
+                        }
+                    }
+                    item(key = "shelf:Archived-ondemand", contentType = "shelf") {
+                        FoldedShelfRow(
+                            title = "Archived",
+                            count = if (archivedLoaded || singleArchivedThreads.isNotEmpty()) singleArchivedThreads.size else null,
+                            open = archivedOpen,
+                            loading = archivedLoading && !archivedOpen,
+                            toggle = toggleArchived,
+                            modifier = Modifier.animateItem(
+                                fadeInSpec = itemFadeInSpec,
+                                placementSpec = itemPlacementSpec,
+                                fadeOutSpec = itemFadeOutSpec,
+                            ),
+                        )
+                    }
+                    if (archivedOpen) {
+                        if (singleArchivedThreads.isEmpty()) {
+                            item(key = "archived-status", contentType = "older") {
+                                ArchivedShelfStatusRow(
+                                    loading = archivedLoading,
+                                    error = slice.archived.error,
+                                    empty = true,
+                                    filtered = trimmedQuery.isNotEmpty() || projectId != null,
+                                    onRefresh = { onLoadArchived(true, false) },
+                                )
+                            }
+                        } else {
+                            items(singleArchivedThreads, key = { "archived-thread:${it.id}" }, contentType = { "thread" }) { thread ->
+                                ThreadRowItem(
+                                    env = rowEnv,
+                                    thread = thread,
+                                    project = archivedProjectsMap[thread.projectId],
+                                    minuteClock = sharedMinuteClock,
+                                    selected = thread.id == selectedId,
+                                    onAction = onRowAction,
+                                    readMenuState = readMenuState,
+                                    replyDraft = null,
+                                    tabletChrome = isTabletChrome,
+                                    outline = null,
+                                    selectionMode = false,
+                                    checked = false,
+                                    selectable = false,
+                                    unread = false,
+                                    inRecentShelf = false,
+                                    canMarkRead = false,
+                                    onMarkRead = onRowMarkRead,
+                                    canEditGroup = false,
+                                    onEditGroup = null,
+                                    modifier = Modifier.animateItem(
+                                        fadeInSpec = itemFadeInSpec,
+                                        placementSpec = itemPlacementSpec,
+                                        fadeOutSpec = itemFadeOutSpec,
+                                    ),
+                                    onSelect = onRowClick,
+                                )
                             }
                         }
                     }

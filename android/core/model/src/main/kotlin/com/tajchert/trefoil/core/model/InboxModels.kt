@@ -80,6 +80,10 @@ data class InboxMachineSnapshot(
     val isRefreshing: Boolean = false,
     val errorMessage: String? = null,
     val providers: List<ProviderInstance> = emptyList(),
+    val archivedThreads: List<ThreadSummary> = emptyList(),
+    val archivedProjects: List<Project> = emptyList(),
+    val archivedStatus: ArchivedLoadStatus = ArchivedLoadStatus.Idle,
+    val archivedError: String? = null,
 )
 
 /** Aggregated cross-machine inbox state produced purely from machine shell snapshots. */

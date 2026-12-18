@@ -4,10 +4,12 @@ import com.tajchert.trefoil.core.model.OlderSettledCursor
 import com.tajchert.trefoil.core.model.OlderSettledPages
 import com.tajchert.trefoil.core.model.OlderSettledStatus
 import com.tajchert.trefoil.core.model.OlderSettledThreads
+import com.tajchert.trefoil.core.model.Project
 import com.tajchert.trefoil.core.model.ThreadSummary
 import com.tajchert.trefoil.core.model.isOlderSettledThread
 import com.tajchert.trefoil.core.model.olderSettledMillis
 import com.tajchert.trefoil.core.protocol.ShellWire
+import com.tajchert.trefoil.core.protocol.objects
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -68,6 +70,48 @@ internal fun olderSettledCountInput(before: String): JsonObject = buildJsonObjec
 /** `OrchestrationV2GetThreadFamilyInput`. */
 internal fun threadFamilyInput(threadId: String): JsonObject = buildJsonObject {
     put("threadId", threadId); put("compactShell", true); put("compactIds", true)
+}
+
+/** `OrchestrationV2GetArchivedShellSnapshotInput`. */
+internal fun archivedShellSnapshotInput(): JsonObject = buildJsonObject {
+    put("compactShell", true); put("compactIds", true)
+}
+
+/**
+ * Decodes an `orchestration.getArchivedShellSnapshot` reply (with optional `compactShell` + `ids` interning)
+ * into its projects and archived threads, filtering deleted rows and sorting newest-archived first.
+ */
+internal fun decodeArchivedShellSnapshot(
+    reply: JsonObject,
+    parseProject: (JsonObject) -> Project,
+    fallbackArchivedThreads: List<ThreadSummary> = emptyList(),
+): Pair<List<Project>, List<ThreadSummary>> {
+    val expanded = expandShellReply(reply)
+    val projects = expanded.objects("projects").map(parseProject)
+    val rawRows = expanded.objects("threads").map { threadSummary(it, archived = true) } +
+        expanded.objects("archivedThreads").map { threadSummary(it, archived = true) }
+    val merged = mergeArchivedThreads(rawRows, fallbackArchivedThreads)
+    return projects to merged
+}
+
+/** Deduplicates archived threads (primary wins), drops deleted/subagent-only noise if deleted, newest archived first. */
+internal fun mergeArchivedThreads(
+    primary: List<ThreadSummary>,
+    secondary: List<ThreadSummary> = emptyList(),
+): List<ThreadSummary> {
+    val byId = LinkedHashMap<String, ThreadSummary>(primary.size + secondary.size)
+    for (row in primary) {
+        if (row.deletedAt == null) byId[row.id] = if (row.archived) row else row.copy(archived = true)
+    }
+    for (row in secondary) {
+        if (row.deletedAt == null && (row.archived || row.archivedAt != null) && row.id !in byId) {
+            byId[row.id] = if (row.archived) row else row.copy(archived = true)
+        }
+    }
+    return byId.values.sortedWith(
+        compareByDescending<ThreadSummary> { it.archivedAt ?: it.updatedAt ?: it.createdAt ?: "" }
+            .thenBy { it.id },
+    )
 }
 
 /**

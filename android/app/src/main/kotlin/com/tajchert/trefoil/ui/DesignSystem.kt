@@ -142,6 +142,10 @@ object TfIcons {
     val Quote by lazy { strokeIcon("quote", "M10 7H6a1 1 0 0 0-1 1v4h5zM10 12c0 2.5-1 4-3.5 4.5", "M19 7h-4a1 1 0 0 0-1 1v4h5zM19 12c0 2.5-1 4-3.5 4.5") }
     /** Stacked lines: settled / archive shelf. */
     val Settled by lazy { strokeIcon("settled", "M4 7h16M6 12h12M9 17h6") }
+    /** Archive box: archived threads shelf & settings entry. */
+    val Archive by lazy { strokeIcon("archive", rect(3f, 4f, 18f, 4f, 1f), "M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8", "M10 12h4") }
+    /** Archive box with upward arrow: unarchive / restore thread. */
+    val Unarchive by lazy { strokeIcon("unarchive", rect(3f, 4f, 18f, 4f, 1f), "M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8", "M12 17v-5M9.5 14.5L12 12l2.5 2.5") }
     /** Checklist: docked task progress steps. */
     val Checklist by lazy { strokeIcon("checklist", "M3.5 7l1.5 1.5L7.5 6M10 7h10M3.5 12l1.5 1.5L7.5 11M10 12h10M3.5 17l1.5 1.5L7.5 16M10 17h10") }
     val Link by lazy { strokeIcon("link", "M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1") }

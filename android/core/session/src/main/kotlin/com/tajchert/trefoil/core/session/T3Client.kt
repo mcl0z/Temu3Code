@@ -404,7 +404,7 @@ class T3Client(
             retainedRawThreads.remove(id)
             retainedRawThreads[id] = rawShellThreads
             environmentStates.remove(id)
-            environmentStates[id] = current.copy(canWrite = false, canWriteThreads = false, canWriteSettings = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = null, screens = ScreenCatalog(), localServers = LocalServerCatalog(), portForwards = emptyList(), promptSuggestion = null, inspector = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, hostPressure = null, canManageProviders = false, usageAccessAnswers = null, serverSettings = ServerSettingsState(), threads = visibleShellThreads(rawShellThreads, false), olderSettled = current.olderSettled?.idle(), threadGroupsSupported = false, threadGroupsEnabled = false)
+            environmentStates[id] = current.copy(canWrite = false, canWriteThreads = false, canWriteSettings = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = null, screens = ScreenCatalog(), localServers = LocalServerCatalog(), portForwards = emptyList(), promptSuggestion = null, inspector = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, hostPressure = null, canManageProviders = false, usageAccessAnswers = null, serverSettings = ServerSettingsState(), threads = visibleShellThreads(rawShellThreads, false), olderSettled = current.olderSettled?.idle(), archived = current.archived.idle(), threadGroupsSupported = false, threadGroupsEnabled = false)
             evictRetained()
         }
     }
@@ -769,7 +769,7 @@ class T3Client(
             // The inspector's stream ended with the old connection; a reconnect to the same environment keeps its stale rows.
             val staleInspector = state.value.inspector?.takeIf { state.value.environment?.id == environment.id }?.copy(ready = false)
             update { retained.copy(inspector = staleInspector, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, hostPressure = null, canManageProviders = false, usageAccessAnswers = null, environment = environment, connection = ConnectionStatus.Connecting, canWrite = false, canWriteThreads = false, canWriteSettings = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = null, settlementUndo = null, threadActionsConfigured = false, activeRoute = null,
-                localServers = LocalServerCatalog(), previewTunnelSetting = null, previewTunnelDisabled = false, portForwards = emptyList(), promptSuggestion = null, threads = shownShellThreads(rawShellThreads, false), olderSettled = retained.olderSettled?.let { if (shellExtras.isEmpty) it.copy(pages = emptyMap()) else it.idle() }, threadGroupsSupported = false, threadGroupsEnabled = false) }
+                localServers = LocalServerCatalog(), previewTunnelSetting = null, previewTunnelDisabled = false, portForwards = emptyList(), promptSuggestion = null, threads = shownShellThreads(rawShellThreads, false), olderSettled = retained.olderSettled?.let { if (shellExtras.isEmpty) it.copy(pages = emptyMap()) else it.idle() }, archived = if (retained.environment?.id == environment.id) retained.archived.idle() else ArchivedThreadsState(), threadGroupsSupported = false, threadGroupsEnabled = false) }
         }
         // Set once the session check succeeded: any later failure is [ConnectFailure.AfterSession].
         var sessionChecked = false
@@ -1503,7 +1503,7 @@ class T3Client(
         undoPlan = null; pendingModelSelections = null; serverPreferences = ModelPreferences(); pendingFavorites.clear(); pendingHiddenModels.clear()
         olderCountJob?.cancel(); olderCountJob = null
         threadGroupsEnabled = false
-        update { it.copy(connection =ConnectionStatus.Error, canWrite = false, canWriteThreads = false, canWriteSettings = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = message, threadActionsConfigured = false, settlementUndo = null, activeRoute = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, hostPressure = null, issuesSupported = false, issueLinkedThreadsSupported = false, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false, threads = shownShellThreads(rawShellThreads, false), olderSettled = it.olderSettled?.idle()) }
+        update { it.copy(connection =ConnectionStatus.Error, canWrite = false, canWriteThreads = false, canWriteSettings = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = message, threadActionsConfigured = false, settlementUndo = null, activeRoute = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, hostPressure = null, issuesSupported = false, issueLinkedThreadsSupported = false, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false, threads = shownShellThreads(rawShellThreads, false), olderSettled = it.olderSettled?.idle(), archived = it.archived.idle()) }
         pending.values.forEach { it.completeExceptionally(IllegalStateException(message)) }; pending.clear()
         streams.clear(); endCommandOutputStreams(); heartbeat?.cancel(); stopReplyWatch(); socket?.cancel(); socket = null
         pullRequestSessionLost()
@@ -1537,7 +1537,7 @@ class T3Client(
         undoPlan = null; pendingModelSelections = null; serverPreferences = ModelPreferences(); pendingFavorites.clear(); pendingHiddenModels.clear()
         olderCountJob?.cancel(); olderCountJob = null
         threadGroupsEnabled = false
-        update { it.copy(connection =ConnectionStatus.Disconnected, canWrite = false, canWriteThreads = false, canWriteSettings = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = reason ?: it.error, threadActionsConfigured = false, settlementUndo = null, activeRoute = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, hostPressure = null, issuesSupported = false, issueLinkedThreadsSupported = false, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false, threads = shownShellThreads(rawShellThreads, false), olderSettled = it.olderSettled?.idle()) }
+        update { it.copy(connection =ConnectionStatus.Disconnected, canWrite = false, canWriteThreads = false, canWriteSettings = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = reason ?: it.error, threadActionsConfigured = false, settlementUndo = null, activeRoute = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, hostPressure = null, issuesSupported = false, issueLinkedThreadsSupported = false, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false, threads = shownShellThreads(rawShellThreads, false), olderSettled = it.olderSettled?.idle(), archived = it.archived.idle()) }
     }
 
     private fun usageEnvironment(): SavedEnvironment {
@@ -1701,7 +1701,7 @@ class T3Client(
             val current = state.value
             // Only against the live, synchronized shell: retained or cached rows may list a thread deleted meanwhile.
             if (current.environment?.id != environmentId || current.connection != ConnectionStatus.Connected || !current.shellLive) return false
-            if (current.threads.any { it.id == threadId }) { selectThreadNow(threadId); return true }
+            if (current.threads.any { it.id == threadId } || current.archived.threads.any { it.id == threadId }) { selectThreadNow(threadId); return true }
             // A slim shell leaves older settled threads and idle subagents out: the server confirms them with their family.
             if (!slimShell || socket == null) return false
             generation to shellSnapshots
@@ -2359,6 +2359,86 @@ class T3Client(
         }
     }
     /**
+     * Reads archived threads on demand via `orchestration.getArchivedShellSnapshot` into [ClientState.archived].
+     * Current T3 Code servers omit archived rows from `orchestration.subscribeShell`, so this RPC is the sole
+     * source for archived threads; older servers that lack it fall back cleanly to any archived rows already
+     * carried in [rawShellThreads].
+     */
+    override suspend fun loadArchivedThreads(force: Boolean) {
+        val epoch = synchronized(lifecycleLock) {
+            val current = state.value
+            if (socket == null || current.connection != ConnectionStatus.Connected || !shellReady) {
+                val inlineArchived = mergeArchivedThreads(rawShellThreads.filter { it.archived || it.archivedAt != null })
+                if (inlineArchived.isNotEmpty() && current.archived.status == ArchivedLoadStatus.Idle) {
+                    update { it.copy(archived = ArchivedThreadsState(status = ArchivedLoadStatus.Loaded, threads = inlineArchived, projects = current.projects, loadedAtMillis = System.currentTimeMillis())) }
+                }
+                return
+            }
+            if (!force && (current.archived.status == ArchivedLoadStatus.Loading || current.archived.status == ArchivedLoadStatus.Loaded)) return
+            update { it.copy(archived = it.archived.copy(status = ArchivedLoadStatus.Loading, error = null)) }
+            generation
+        }
+        val replyResult = try {
+            Result.success(rpc("orchestration.getArchivedShellSnapshot", archivedShellSnapshotInput(), epoch).jsonObject)
+        } catch (error: CancellationException) {
+            synchronized(lifecycleLock) { if (epoch == generation) update { it.copy(archived = it.archived.idle()) } }
+            throw error
+        } catch (error: Exception) {
+            Result.failure(error)
+        }
+        synchronized(lifecycleLock) {
+            if (epoch != generation) return
+            val fallbackArchived = rawShellThreads.filter { it.archived || it.archivedAt != null }
+            replyResult.fold(
+                onSuccess = { raw ->
+                    val (projects, threads) = decodeArchivedShellSnapshot(raw, ::project, fallbackArchivedThreads = fallbackArchived)
+                    val mergedProjects = (state.value.projects + projects).distinctBy { it.id }
+                    update {
+                        it.copy(
+                            archived = ArchivedThreadsState(
+                                status = ArchivedLoadStatus.Loaded,
+                                threads = threads,
+                                projects = mergedProjects,
+                                error = null,
+                                loadedAtMillis = System.currentTimeMillis(),
+                            ),
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    val msg = error.message.orEmpty()
+                    val looksUnsupported = msg.contains("unknown", ignoreCase = true) ||
+                        msg.contains("not found", ignoreCase = true) ||
+                        msg.contains("unsupported", ignoreCase = true) ||
+                        msg.contains("no handler", ignoreCase = true)
+                    if (looksUnsupported || fallbackArchived.isNotEmpty()) {
+                        val threads = mergeArchivedThreads(fallbackArchived)
+                        update {
+                            it.copy(
+                                archived = ArchivedThreadsState(
+                                    status = ArchivedLoadStatus.Loaded,
+                                    threads = threads,
+                                    projects = state.value.projects,
+                                    error = null,
+                                    loadedAtMillis = System.currentTimeMillis(),
+                                ),
+                            )
+                        }
+                    } else {
+                        update {
+                            it.copy(
+                                archived = it.archived.copy(
+                                    status = ArchivedLoadStatus.Error,
+                                    error = msg.ifBlank { "Failed to load archived threads." },
+                                ),
+                            )
+                        }
+                    }
+                },
+            )
+        }
+    }
+    /**
      * Re-reads the older counts (`limit: 0`) after a burst of shell changes that can move them (removals, rows that arrive),
      * as T3 `olderSettledAtom` does. Caller holds [lifecycleLock].
      */
@@ -2380,7 +2460,7 @@ class T3Client(
     }
     /** Selects [threadId] when listed; a slim shell may have left it out, so its family is read first. Caller holds [lifecycleLock]. */
     private fun settleSelection(threadId: String) = when {
-        state.value.threads.any { it.id == threadId } -> selectThreadNow(threadId)
+        state.value.threads.any { it.id == threadId } || state.value.archived.threads.any { it.id == threadId } -> selectThreadNow(threadId)
         slimShell -> readThreadFamily(threadId, select = true)
         else -> clearThreadSelection()
     }
@@ -2470,7 +2550,8 @@ class T3Client(
     private fun writable() { updateWritable(); noteThreadVisit() }
     private fun updateWritable() = update {
         val fresh = shellReady && (it.selectedThreadId == null || threadReady) && it.connection == ConnectionStatus.Connected
-        it.copy(canRead = fresh, canWrite = authorized && fresh,
+        val selectedArchived = it.findThread(it.selectedThreadId)?.let { t -> t.archived || t.archivedAt != null } == true
+        it.copy(canRead = fresh, canWrite = authorized && fresh && !selectedArchived,
             canWriteThreads = authorized && shellReady && it.connection == ConnectionStatus.Connected,
             canWriteSettings = settingsAuthorized && shellReady && it.connection == ConnectionStatus.Connected,
             shellLive = shellReady && it.connection == ConnectionStatus.Connected)
@@ -2681,7 +2762,13 @@ class T3Client(
         if (projectsChanged || threadsChanged || olderCountsStale) {
             val nextProjects = if (projectsChanged) projectMap!!.values.toList() else initialProjects
             rawShellThreads = nextThreads
-            update { it.copy(projects = nextProjects, threads = shownShellThreads(nextThreads)) }
+            val activeIds = nextThreads.mapNotNullTo(HashSet()) { if (!it.archived && it.archivedAt == null) it.id else null }
+            update { st ->
+                val prunedArchived = if (st.archived.threads.any { it.id in activeIds }) {
+                    st.archived.copy(threads = st.archived.threads.filterNot { it.id in activeIds })
+                } else st.archived
+                st.copy(projects = nextProjects, threads = shownShellThreads(nextThreads), archived = prunedArchived)
+            }
         }
         if (olderCountsStale) rereadOlderSettledCounts()
         val rows = ShellRows(state.value.projects, rawShellThreads)
@@ -4897,6 +4984,10 @@ class T3Client(
             val allowArchived = action == ThreadAction.Unarchive || action == ThreadAction.Delete
             val row = state.value.threads.firstOrNull {
                 it.id == target.threadId && it.deletedAt == null && (allowArchived || (!it.archived && it.archivedAt == null))
+            } ?: if (allowArchived) {
+                state.value.archived.threads.firstOrNull { it.id == target.threadId && it.deletedAt == null }
+            } else {
+                null
             } ?: error("Thread is unavailable")
             if (action in setOf(ThreadAction.Pin, ThreadAction.Unpin, ThreadAction.Snooze, ThreadAction.Wake)) check(state.value.threadActionsConfigured) { "Server configuration is unavailable" }
             if (action == ThreadAction.Snooze && !restoring) check(canSnoozeThread(row)) { "Respond to pending requests or wait for the turn to start before snoozing" }
@@ -4907,12 +4998,42 @@ class T3Client(
             Triple(generation, row, command)
         }
         mutation(epoch, "thread action") { rpc("orchestration.dispatchCommand", payload, epoch) }
+        var refreshArchivedAfterArchive = false
         synchronized(lifecycleLock) {
-            if (epoch == generation && action == ThreadAction.Settle) {
-                val undo = SettlementUndo(UUID.randomUUID().toString(), target)
-                undoPlan = Triple(undo, epoch, settlementUndoSteps(row))
-                update { it.copy(settlementUndo = undo) }
+            if (epoch == generation) {
+                when (action) {
+                    ThreadAction.Settle -> {
+                        val undo = SettlementUndo(UUID.randomUUID().toString(), target)
+                        undoPlan = Triple(undo, epoch, settlementUndoSteps(row))
+                        update { it.copy(settlementUndo = undo) }
+                    }
+                    ThreadAction.Unarchive, ThreadAction.Delete -> {
+                        update { st ->
+                            val nextArchived = st.archived.threads.filterNot { it.id == target.threadId }
+                            if (nextArchived.size == st.archived.threads.size) st
+                            else st.copy(archived = st.archived.copy(threads = nextArchived))
+                        }
+                    }
+                    ThreadAction.Archive -> {
+                        if (state.value.archived.status == ArchivedLoadStatus.Loaded) {
+                            val optimistic = row.copy(archived = true, archivedAt = Instant.now().toString())
+                            update { st ->
+                                st.copy(
+                                    archived = st.archived.copy(
+                                        threads = mergeArchivedThreads(listOf(optimistic), st.archived.threads),
+                                        projects = (st.projects + st.archived.projects).distinctBy { it.id },
+                                    ),
+                                )
+                            }
+                            refreshArchivedAfterArchive = true
+                        }
+                    }
+                    else -> Unit
+                }
             }
+        }
+        if (refreshArchivedAfterArchive) {
+            scope.launch { runCatching { loadArchivedThreads(force = true) } }
         }
     }
 

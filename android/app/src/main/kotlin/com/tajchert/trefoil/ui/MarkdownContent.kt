@@ -1181,6 +1181,7 @@ private class TableMeasureCache {
 private fun MdTableCell(
     raw: String,
     header: Boolean,
+    stripedRow: Boolean,
     align: MdAlign,
     lastCol: Boolean,
     lastRow: Boolean,
@@ -1189,23 +1190,29 @@ private fun MdTableCell(
     mutedTone: Boolean,
 ) {
     val c = Tf.colors
-    val borderColor = c.line
+    val rowBorderColor = c.line.copy(alpha = 0.72f)
+    val colBorderColor = c.line.copy(alpha = 0.45f)
+    val cellBg = when {
+        header -> c.s2.copy(alpha = 0.85f)
+        stripedRow -> c.s2.copy(alpha = 0.24f)
+        else -> Color.Transparent
+    }
     Box(
         Modifier
             .fillMaxSize()
-            .background(if (header) c.s2 else Color.Transparent)
+            .background(cellBg)
             .drawWithCache {
-                val t = 1.dp.toPx()
+                val t = 0.75.dp.toPx().coerceAtLeast(1f)
                 val rightOffset = Offset(size.width - t, 0f)
                 val rightSize = Size(t, size.height)
                 val bottomOffset = Offset(0f, size.height - t)
                 val bottomSize = Size(size.width, t)
                 onDrawBehind {
-                    if (!lastCol) drawRect(borderColor, rightOffset, rightSize)
-                    if (!lastRow) drawRect(borderColor, bottomOffset, bottomSize)
+                    if (!lastCol) drawRect(colBorderColor, rightOffset, rightSize)
+                    if (!lastRow) drawRect(rowBorderColor, bottomOffset, bottomSize)
                 }
             }
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp),
     ) {
         Text(
             rememberInline(raw, 12.5.sp, if (header) c.s3 else c.s2, mutedTone = mutedTone),
@@ -1248,61 +1255,69 @@ private fun MdTable(
         }
     }
 
-    Column(Modifier.clip(shape).border(1.dp, c.line, shape)) {
-        Row(
-            modifier = Modifier
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val available = constraints.maxWidth
+        val compactHeader = maxWidth < 360.dp
+        val currentDensity = LocalDensity.current
+        val codeFont = LocalCodeFontFamily.current
+        val codeFontSizeSp = LocalCodeFontSizeSp.current
+        val measureCache = remember(table, wide, available, currentDensity, codeFont, codeFontSizeSp) { TableMeasureCache() }
+
+        Column(
+            Modifier
                 .fillMaxWidth()
-                .background(c.s2.copy(alpha = 0.55f))
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                .clip(shape)
+                .background(c.s1.copy(alpha = 0.32f))
+                .border(1.dp, c.line, shape),
         ) {
             Row(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(c.s2.copy(alpha = 0.58f))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(
-                    text = tr("Table", "表格"),
-                    style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
-                    color = c.text,
-                    maxLines = 1,
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = tr("Table", "表格"),
+                        style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                        color = c.text,
+                        maxLines = 1,
+                    )
+                    Text(
+                        text = tr("${table.rows.size}×$cols", "${table.rows.size}行×${cols}列"),
+                        style = TrefoilType.mono.copy(fontSize = 11.sp),
+                        color = c.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                CodeHeaderActionButton(
+                    icon = if (copiedKind == "aligned") TfIcons.Check else Icons.Default.ContentCopy,
+                    label = if (compactHeader) tr("Text", "文本") else tr("Aligned", "对齐文本"),
+                    selected = copiedKind == "aligned",
+                    onClick = {
+                        clipboard.setText(AnnotatedString(formatMarkdownTableAsAlignedText(table)))
+                        copiedKind = "aligned"
+                    },
                 )
-                Text(
-                    text = tr("${table.rows.size}×$cols", "${table.rows.size}行×${cols}列"),
-                    style = TrefoilType.mono.copy(fontSize = 11.sp),
-                    color = c.muted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                CodeHeaderActionButton(
+                    icon = if (copiedKind == "gfm") TfIcons.Check else Icons.Default.ContentCopy,
+                    label = if (compactHeader) "MD" else "Markdown",
+                    selected = copiedKind == "gfm",
+                    onClick = {
+                        clipboard.setText(AnnotatedString(formatMarkdownTableAsGfm(table)))
+                        copiedKind = "gfm"
+                    },
                 )
             }
-            CodeHeaderActionButton(
-                icon = if (copiedKind == "aligned") TfIcons.Check else Icons.Default.ContentCopy,
-                label = tr("Aligned", "对齐文本"),
-                selected = copiedKind == "aligned",
-                onClick = {
-                    clipboard.setText(AnnotatedString(formatMarkdownTableAsAlignedText(table)))
-                    copiedKind = "aligned"
-                },
-            )
-            CodeHeaderActionButton(
-                icon = if (copiedKind == "gfm") TfIcons.Check else Icons.Default.ContentCopy,
-                label = "Markdown",
-                selected = copiedKind == "gfm",
-                onClick = {
-                    clipboard.setText(AnnotatedString(formatMarkdownTableAsGfm(table)))
-                    copiedKind = "gfm"
-                },
-            )
-        }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
-        BoxWithConstraints {
-            val available = constraints.maxWidth
-            val currentDensity = LocalDensity.current
-            val codeFont = LocalCodeFontFamily.current
-            val codeFontSizeSp = LocalCodeFontSizeSp.current
-            val measureCache = remember(table, wide, available, currentDensity, codeFont, codeFontSizeSp) { TableMeasureCache() }
-            Box(Modifier.horizontalScroll(rememberScrollState())) {
+            Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
+            Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
                 Layout(content = {
                     for (r in 0 until rowCount) for (col in 0 until cols) {
                         val header = r == 0
@@ -1311,6 +1326,7 @@ private fun MdTable(
                         MdTableCell(
                             raw = raw,
                             header = header,
+                            stripedRow = !header && r % 2 == 0,
                             align = align,
                             lastCol = col == cols - 1,
                             lastRow = r == rowCount - 1,
@@ -1326,8 +1342,8 @@ private fun MdTable(
                         val natural = IntArray(cols) { col ->
                             (0 until rowCount).maxOf { r -> measurables[r * cols + col].maxIntrinsicWidth(Int.MAX_VALUE) }.coerceIn(minW, maxW)
                         }
-                        val computed = if (available == Constraints.Infinity || natural.sum() <= available) {
-                            natural
+                        val fitted = if (available == Constraints.Infinity || natural.sum() <= available) {
+                            expandTableColumnWidthsToFill(natural, available)
                         } else {
                             // Large or streaming tables skip expensive per-cell minIntrinsicWidth scans and shrink down to minW.
                             val skipThreshold = if (streaming) TABLE_STREAMING_SKIP_MIN_INTRINSIC_CELLS else TABLE_SKIP_MIN_INTRINSIC_CELLS
@@ -1340,8 +1356,8 @@ private fun MdTable(
                             }
                             tableColumnWidths(natural, tightest, available)
                         }
-                        measureCache.widths = computed
-                        computed
+                        measureCache.widths = fitted
+                        fitted
                     }
                     val heights = measureCache.heights ?: IntArray(rowCount) { r ->
                         (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(widths[col]) }
@@ -1359,6 +1375,26 @@ private fun MdTable(
             }
         }
     }
+}
+
+/**
+ * Expands [widths] proportionally to fill [available] when a table is narrower than its card,
+ * eliminating dead right-hand void while keeping wider text columns roomy and compact columns tidy.
+ */
+internal fun expandTableColumnWidthsToFill(widths: IntArray, available: Int): IntArray {
+    if (widths.isEmpty() || available <= 0 || available == Constraints.Infinity) return widths
+    val total = widths.sum()
+    if (total <= 0 || total >= available) return widths
+    val extra = available - total
+    val expanded = IntArray(widths.size) { col ->
+        widths[col] + ((extra.toLong() * widths[col]) / total).toInt()
+    }
+    val remainder = available - expanded.sum()
+    if (remainder != 0) {
+        val widest = widths.indices.maxBy { widths[it] }
+        expanded[widest] += remainder
+    }
+    return expanded
 }
 
 /**
