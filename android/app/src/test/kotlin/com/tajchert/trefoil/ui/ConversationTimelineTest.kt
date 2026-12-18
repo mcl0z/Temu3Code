@@ -455,7 +455,7 @@ class ConversationTimelineTest {
         assertEquals(listOf("ok-sub", "fail-wrap"), ids)
     }
 
-    @Test fun failedTurnFoldsCompletedToolCallsWhileKeepingFailureAndMessagesVisible() {
+    @Test fun failedTurnKeepsNormalWorkGroupsInsteadOfRepeatedWorkedDividers() {
         val entries = conversationTimeline(
             listOf(
                 ConversationMessage("u", "user", "Fix build", runId = "r-fail", ordinal = 0),
@@ -474,50 +474,33 @@ class ConversationTimelineTest {
                 entries,
                 runs = listOf(ConversationRun("r-fail", status, startedAt = "2026-01-01T12:00:00Z", completedAt = "2026-01-01T12:00:10Z")),
             )
-            assertEquals(
-                "status=$status",
-                listOf("message:u", "run-failed-work:r-fail:activity:read1", "message:note", "activity:cmdFail", "activity:err", "message:explain"),
-                folded.map { it.key },
-            )
-            val work = folded[1] as ConversationEntry.Work
-            assertEquals("Worked for 4s", work.label)
-            assertEquals(
-                listOf("read1", "search1"),
-                work.entries.filterIsInstance<ConversationEntry.Activities>().flatMap { it.activities }.map { it.id },
-            )
+            assertEquals("status=$status", entries, folded)
+            assertTrue("status=$status should not spawn Worked rows", folded.none { it is ConversationEntry.Work })
         }
-        // Active run must never collapse even if its status is failed/interrupted.
-        val activeFolded = foldConversationTimeline(
-            entries,
-            activeRunId = "r-fail",
-            runs = listOf(ConversationRun("r-fail", "failed")),
-        )
-        assertEquals(entries, activeFolded)
     }
 
-    @Test fun failedTurnSplitsMixedActivityGroupAndPreservesActiveSubagentAndStandalone() {
-        val entries = conversationTimeline(
-            listOf(ConversationMessage("a", "assistant", "Stopped mid-way", runId = "r", ordinal = 5)),
-            listOf(
-                ToolActivity("read1", "Read A", kind = "file_read", status = "completed", runId = "r", ordinal = 0),
-                ToolActivity("read2", "Read B", kind = "file_read", status = "completed", runId = "r", ordinal = 1),
-                ToolActivity("cmdBad", "Bad cmd", kind = "command_execution", status = "completed", exitCode = 2, runId = "r", ordinal = 2),
-                ToolActivity("notice", "Warning", kind = "system_notice", status = "completed", runId = "r", ordinal = 3),
-                ToolActivity("sub", "Worker", kind = "subagent", status = "completed", runId = "r", ordinal = 4, subagentId = "s-live"),
-            ),
-        )
-        val folded = foldConversationTimeline(
-            entries,
-            runs = listOf(ConversationRun("r", "interrupted", completedAt = "2026-01-01T12:00:05Z")),
-            subagents = listOf(Subagent(id = "s-live", threadId = "t", runId = "r", status = "running", title = "Worker")),
-        )
-        assertEquals(
-            listOf("run-failed-work:r:activity:read1", "activity:cmdBad", "activity:notice", "activity:sub", "message:a"),
-            folded.map { it.key },
-        )
-        val work = folded.first() as ConversationEntry.Work
-        assertEquals(listOf("read1", "read2"), work.entries.filterIsInstance<ConversationEntry.Activities>().flatMap { it.activities }.map { it.id })
-        assertTrue(work.label.contains("2"))
+    @Test fun completedRunWorkLabelLocalizesInChineseAndEnglish() {
+        val prevLocale = java.util.Locale.getDefault()
+        try {
+            val entries = conversationTimeline(
+                listOf(
+                    ConversationMessage("u", "user", "Check", runId = "r", ordinal = 0, createdAt = "2026-01-01T12:00:00Z"),
+                    ConversationMessage("a", "assistant", "Done", runId = "r", ordinal = 2, createdAt = "2026-01-01T12:00:04Z"),
+                ),
+                listOf(
+                    ToolActivity("read1", "Read A", kind = "file_read", status = "completed", runId = "r", ordinal = 1, startedAt = "2026-01-01T12:00:01Z", completedAt = "2026-01-01T12:00:03Z"),
+                ),
+            )
+            val runs = listOf(ConversationRun("r", "completed", startedAt = "2026-01-01T12:00:00Z", completedAt = "2026-01-01T12:00:04Z"))
+
+            java.util.Locale.setDefault(java.util.Locale.US)
+            assertEquals("Worked for 4s", (foldConversationTimeline(entries, runs = runs)[1] as ConversationEntry.Work).label)
+
+            java.util.Locale.setDefault(java.util.Locale.SIMPLIFIED_CHINESE)
+            assertEquals("已处理 4s", (foldConversationTimeline(entries, runs = runs)[1] as ConversationEntry.Work).label)
+        } finally {
+            java.util.Locale.setDefault(prevLocale)
+        }
     }
 
     @Test fun providerSubagentGroupsConsecutiveNullRunWorkLikeMainConversation() {
