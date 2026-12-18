@@ -187,7 +187,7 @@ internal fun SidePanel(
     val visibleActions = remember(actions) { actions.take(SidePanelHost.MAX_ACTIONS) }
     fun labelOf(tab: SidePanelTab) = if (tab == SidePanelTab.Thread) threadLabel else tab.label
     val selectedLabel = labelOf(selected)
-    Column(modifier.fillMaxSize().background(c.bg).paneGroup(tr("$selectedLabel side panel", "${selectedLabel}侧边栏"), PaneOrder.SidePanel)) {
+    Column(modifier.fillMaxSize().background(c.screenBg).paneGroup(tr("$selectedLabel side panel", "${selectedLabel}侧边栏"), PaneOrder.SidePanel)) {
         Row(Modifier.fillMaxWidth().height(headerHeight).background(c.s1).padding(start = 8.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Row(
                 Modifier

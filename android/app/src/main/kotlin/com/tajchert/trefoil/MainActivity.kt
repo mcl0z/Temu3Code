@@ -387,6 +387,7 @@ class MainActivity : ComponentActivity() {
             com.tajchert.trefoil.ui.TrefoilTheme(
                 darkTheme = if (watchHardware) true else androidx.compose.foundation.isSystemInDarkTheme(),
                 appearance = watchAppearance,
+                allowCustomBackdrop = false,
             ) {
                 androidx.compose.material3.Surface(
                     modifier = androidx.compose.ui.Modifier.fillMaxSize(),

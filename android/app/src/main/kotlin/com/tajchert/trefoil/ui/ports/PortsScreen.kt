@@ -106,7 +106,7 @@ internal fun PortsList(
     val c = Tf.colors
     val compactHeight = LocalCompactHeight.current
     PlatformBackHandler(enabled = !hosted && takesBack, onBack = actions.onBack)
-    Column(modifier.fillMaxSize().background(c.bg)) {
+    Column(modifier.fillMaxSize().background(c.screenBg)) {
         // [embedded]: the docked side panel's tab bar already names the list and carries the forward action, so no header row.
         if (!embedded) Row(
             Modifier.fillMaxWidth().heightIn(min = if (compactHeight) 48.dp else 64.dp).padding(start = if (hosted) 12.dp else 4.dp, end = 4.dp),

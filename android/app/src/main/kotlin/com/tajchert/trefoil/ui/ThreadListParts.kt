@@ -269,7 +269,7 @@ internal fun ThreadBulkSelectionHeader(
 ) {
     val c = Tf.colors
     val minHeight = if (compactHeight) 48.dp else 64.dp
-    Column(Modifier.fillMaxWidth().background(c.bg)) {
+    Column(Modifier.fillMaxWidth().background(c.screenBg)) {
         Row(
             Modifier.fillMaxWidth().heightIn(min = minHeight).padding(start = 6.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically,

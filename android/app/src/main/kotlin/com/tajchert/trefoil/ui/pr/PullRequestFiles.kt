@@ -146,7 +146,7 @@ internal fun PullRequestFiles(
 ) {
     val c = Tf.colors
     val document = files.document
-    Column(modifier.fillMaxSize().background(c.bg)) {
+    Column(modifier.fillMaxSize().background(c.screenBg)) {
         if (document == null) when {
             !available -> Message(
                 tr("Diff unavailable", "差异不可用"),

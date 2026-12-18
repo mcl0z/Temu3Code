@@ -144,7 +144,7 @@ internal fun ChangesContent(
     val collapse = rememberDiffCollapseState(arranged ?: DiffDocument.Empty)
     val scope = rememberCoroutineScope()
     val jump: (Int) -> Unit = { fileIndex -> arranged?.let { doc -> scope.launch { listState.scrollToFile(doc, fileIndex, collapse) } } }
-    BoxWithConstraints(modifier.fillMaxSize().background(c.bg)) {
+    BoxWithConstraints(modifier.fillMaxSize().background(c.screenBg)) {
         val sideBySide = twoPane ?: (maxWidth >= TWO_PANE_MIN_WIDTH_DP.dp)
         Column(Modifier.fillMaxSize()) {
             ChangesHeader(selected, onClose, reloadEnabled = !offline && selected != null, onReload = onReload)
@@ -210,7 +210,7 @@ private fun TurnPicker(turns: List<ThreadCheckpoint>, selectedTurn: Int?, onSele
     val selectedIndex = turns.indexOfFirst { it.turnCount == selectedTurn }
     LaunchedEffect(selectedIndex) { if (selectedIndex >= 0) state.animateScrollToItem(selectedIndex) }
     LazyRow(
-        Modifier.fillMaxWidth().background(Tf.colors.bg), state = state,
+        Modifier.fillMaxWidth().background(Tf.colors.screenBg), state = state,
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         items(turns, key = { it.turnCount }) { turn -> TurnCard(turn, turn.turnCount == selectedTurn) { onSelect(turn.turnCount) } }
@@ -332,7 +332,7 @@ private fun StartPane(
     val turnsHeading = tr("Turns", "轮次")
     val filesHeading = fileCountLabelTr(arranged?.files?.size ?: 0, document?.files?.size ?: 0, hideTests)
     val hideTestsLabel = tr("Hide tests", "隐藏测试文件")
-    LazyColumn(Modifier.fillMaxSize().background(c.bg)) {
+    LazyColumn(Modifier.fillMaxSize().background(c.screenBg)) {
         item(key = "turns-heading", contentType = "heading") { SectionLabel(turnsHeading) }
         items(turns, key = { "turn-${it.turnCount}" }, contentType = { "turn" }) { turn -> TurnRow(turn, turn.turnCount == selectedTurn) { onSelectTurn(turn.turnCount) } }
         if (document != null && document.files.isNotEmpty()) {

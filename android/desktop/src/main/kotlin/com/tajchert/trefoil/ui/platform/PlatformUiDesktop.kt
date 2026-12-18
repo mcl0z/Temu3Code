@@ -23,11 +23,14 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import com.tajchert.trefoil.desktop.defaultDesktopDataDir
+import com.tajchert.trefoil.ui.CUSTOM_BG_IMAGE_MAX_BYTES
+import com.tajchert.trefoil.ui.CUSTOM_BG_IMAGE_MAX_EDGE_PX
 import com.tajchert.trefoil.ui.CUSTOM_FONT_MAX_BYTES
 import com.tajchert.trefoil.ui.ImageAnnotationStroke
 import com.tajchert.trefoil.ui.ImageAnnotationTool
 import com.tajchert.trefoil.ui.VARIABLE_FONT_WEIGHT_STOPS
 import com.tajchert.trefoil.ui.computeArrowHeadPoints
+import com.tajchert.trefoil.ui.formatImportedBackgroundDisplayName
 import com.tajchert.trefoil.ui.formatImportedFontDisplayName
 import com.tajchert.trefoil.ui.hasSfntFvarTable
 import com.tajchert.trefoil.ui.isSupportedFontMagic
@@ -806,6 +809,148 @@ internal fun rememberPlatformClearCustomFont(): () -> Unit {
             desktopCustomUiFontFamily = null
             scope.launch(Dispatchers.IO) {
                 runCatching { desktopCustomFontFile().delete() }
+            }
+        }
+    }
+}
+
+private var desktopCustomBgImage by mutableStateOf<ImageBitmap?>(null)
+@Volatile private var desktopCustomBgLoaded = false
+
+private fun desktopCustomBackgroundFile(): File =
+    File(File(defaultDesktopDataDir(), "custom_backgrounds"), "app_background.jpg")
+
+private fun loadDesktopCustomBackground(file: File): ImageBitmap? {
+    if (!file.isFile || file.length() <= 16L || file.length() > CUSTOM_BG_IMAGE_MAX_BYTES) return null
+    val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
+    return platformDecodeImageBitmap(bytes, CUSTOM_BG_IMAGE_MAX_EDGE_PX)
+}
+
+@Composable
+internal fun rememberPlatformEnsureCustomBackgroundLoaded() {
+    LaunchedEffect(Unit) {
+        if (desktopCustomBgLoaded) return@LaunchedEffect
+        desktopCustomBgLoaded = true
+        val loaded = withContext(Dispatchers.IO) { loadDesktopCustomBackground(desktopCustomBackgroundFile()) }
+        if (loaded != null && desktopCustomBgImage == null) {
+            desktopCustomBgImage = loaded
+        }
+    }
+}
+
+internal fun platformCustomBackgroundImage(): ImageBitmap? = desktopCustomBgImage
+
+internal fun platformSupportsNativeBlur(): Boolean = true
+
+@Composable
+internal fun rememberPlatformBlurredBackgroundImage(
+    base: ImageBitmap?,
+    blurDp: Float,
+    revision: Long,
+): ImageBitmap? = base
+
+@Composable
+internal fun rememberPlatformCustomBackgroundPicker(onResult: (Result<String>) -> Unit): () -> Unit {
+    val scope = rememberCoroutineScope()
+    val latestOnResult by rememberUpdatedState(onResult)
+    return remember(scope) {
+        {
+            SwingUtilities.invokeLater {
+                val dialog = FileDialog(
+                    null as Frame?,
+                    l10n("Choose Background Image", "选择背景图片"),
+                    FileDialog.LOAD,
+                ).apply {
+                    filenameFilter = FilenameFilter { _, name ->
+                        val lower = name.lowercase(Locale.ROOT)
+                        lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
+                            lower.endsWith(".webp") || lower.endsWith(".bmp") || lower.endsWith(".gif")
+                    }
+                    isVisible = true
+                }
+                val dir = dialog.directory
+                val fileName = dialog.file
+                dialog.dispose()
+                if (dir.isNullOrBlank() || fileName.isNullOrBlank()) return@invokeLater
+                val src = File(dir, fileName)
+                scope.launch {
+                    val imported = withContext(Dispatchers.IO) {
+                        runCatching {
+                            if (!src.isFile) throw IllegalArgumentException(l10n("Selected file does not exist.", "所选文件不存在。"))
+                            if (src.length() > CUSTOM_BG_IMAGE_MAX_BYTES) {
+                                throw IllegalArgumentException(l10n("Image exceeds 32 MB limit.", "图片超过 32 MB 上限。"))
+                            }
+                            val rawBytes = src.readBytes()
+                            val encodedOut: ByteArray = SkiaImage.makeFromEncoded(rawBytes).use { skia ->
+                                val srcW = skia.width
+                                val srcH = skia.height
+                                if (srcW <= 0 || srcH <= 0) {
+                                    throw IllegalArgumentException(l10n("Unable to decode selected image.", "无法解析所选图片文件。"))
+                                }
+                                val edge = maxOf(srcW, srcH)
+                                if (edge <= CUSTOM_BG_IMAGE_MAX_EDGE_PX) {
+                                    skia.encodeToData(EncodedImageFormat.JPEG, 92)?.use { it.bytes } ?: rawBytes
+                                } else {
+                                    val scale = CUSTOM_BG_IMAGE_MAX_EDGE_PX.toDouble() / edge.toDouble()
+                                    val targetW = (srcW * scale).toInt().coerceAtLeast(1)
+                                    val targetH = (srcH * scale).toInt().coerceAtLeast(1)
+                                    SkiaSurface.makeRasterN32Premul(targetW, targetH).use { surface ->
+                                        surface.canvas.drawImageRect(
+                                            image = skia,
+                                            src = SkiaRect.makeWH(srcW.toFloat(), srcH.toFloat()),
+                                            dst = SkiaRect.makeWH(targetW.toFloat(), targetH.toFloat()),
+                                            samplingMode = SamplingMode.MITCHELL,
+                                            paint = null,
+                                            strict = true,
+                                        )
+                                        surface.makeImageSnapshot().use { resized ->
+                                            resized.encodeToData(EncodedImageFormat.JPEG, 92)?.use { it.bytes }
+                                                ?: throw IllegalStateException(l10n("Failed to encode background image.", "保存背景图片失败。"))
+                                        }
+                                    }
+                                }
+                            }
+                            val bitmap = platformDecodeImageBitmap(encodedOut, CUSTOM_BG_IMAGE_MAX_EDGE_PX)
+                                ?: throw IllegalArgumentException(l10n("Unable to decode selected image.", "无法解析所选图片文件。"))
+                            val targetDir = File(defaultDesktopDataDir(), "custom_backgrounds").apply { mkdirs() }
+                            val tmp = File(targetDir, "app_background.tmp")
+                            try {
+                                tmp.writeBytes(encodedOut)
+                                val dst = desktopCustomBackgroundFile()
+                                if (dst.exists()) dst.delete()
+                                if (!tmp.renameTo(dst)) {
+                                    tmp.copyTo(dst, overwrite = true)
+                                    tmp.delete()
+                                }
+                                bitmap to formatImportedBackgroundDisplayName(src.name)
+                            } catch (err: Throwable) {
+                                tmp.delete()
+                                throw err
+                            }
+                        }
+                    }
+                    imported.onSuccess { (bitmap, name) ->
+                        desktopCustomBgLoaded = true
+                        desktopCustomBgImage = bitmap
+                        latestOnResult(Result.success(name))
+                    }.onFailure { err ->
+                        latestOnResult(Result.failure(err))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun rememberPlatformClearCustomBackground(): () -> Unit {
+    val scope = rememberCoroutineScope()
+    return remember(scope) {
+        {
+            desktopCustomBgLoaded = true
+            desktopCustomBgImage = null
+            scope.launch(Dispatchers.IO) {
+                runCatching { desktopCustomBackgroundFile().delete() }
             }
         }
     }

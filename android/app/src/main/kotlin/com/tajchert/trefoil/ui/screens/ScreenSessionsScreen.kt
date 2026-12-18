@@ -305,7 +305,7 @@ private fun ListDetailLayout(
     TfTwoPane(
         paneState, CatalogPaneWidth,
         start = {
-            Column(Modifier.fillMaxSize().background(c.bg)) {
+            Column(Modifier.fillMaxSize().background(c.screenBg)) {
                 SessionsHeader(tr("Screen sessions", "屏幕会话"), tr("Browser tabs and attached devices", "浏览器标签页与已连接设备"), onLeave?.let { BackAction(tr("Back to conversations", "返回对话列表"), it) }, Modifier.fillMaxWidth(), if (compactHeight) ViewerBarCompactHeight else 64.dp) {
                     TfIconButton(TfIcons.Refresh, tr("Refresh screen sessions", "刷新屏幕会话"), onRefresh, enabled = connectedForCatalog(state) && !state.screens.loading, iconSize = 22.dp)
                 }
@@ -348,7 +348,7 @@ private fun TabletopLayout(state: ClientState, v: ViewerContext, stage: @Composa
     val target = v.target ?: return
     val exitFullScreen = tr("Exit full screen", "退出全屏")
     val enterFullScreen = tr("Enter full screen", "进入全屏")
-    Column(Modifier.fillMaxSize().background(c.bg)) {
+    Column(Modifier.fillMaxSize().background(c.screenBg)) {
         Box(Modifier.fillMaxWidth().height(split.first.dp).background(Color.Black)) {
             stage(v)
             Surface(Modifier.align(Alignment.TopStart).padding(12.dp), shape = CircleShape, color = Color.Black.copy(alpha = .72f)) {
@@ -441,7 +441,7 @@ private fun FoldedFullscreenLayout(state: ClientState, v: ViewerContext, stage: 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         Row(Modifier.fillMaxSize().background(Color.Black)) {
             CompositionLocalProvider(LocalLayoutDirection provides direction) {
-                Column(Modifier.width(split.first.dp).fillMaxHeight().background(c.bg).verticalScroll(rememberScrollState()).padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.width(split.first.dp).fillMaxHeight().background(c.screenBg).verticalScroll(rememberScrollState()).padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(Modifier.padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Box(Modifier.size(8.dp).background(if (viewerStatusIsLive(v.connected, v.status)) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape))
                         Column(Modifier.weight(1f)) {
@@ -503,7 +503,7 @@ private fun ViewerTopBar(v: ViewerContext, height: Dp) {
 @Composable
 private fun ViewerEmptyState(hasThread: Boolean, canRefresh: Boolean, onRefresh: () -> Unit) {
     val c = Tf.colors
-    Box(Modifier.fillMaxSize().background(c.bg), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxSize().background(c.screenBg), contentAlignment = Alignment.Center) {
         Column(Modifier.widthIn(max = 400.dp).padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(Icons.Default.Devices, null, Modifier.size(40.dp), tint = MaterialTheme.colorScheme.primary)
             Text(

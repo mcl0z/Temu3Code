@@ -1125,7 +1125,7 @@ internal fun ThreadList(
     val railBeside = chrome.railPresent
     val isTabletChrome = chrome != ThreadListChrome()
     CompositionLocalProvider(LocalSharedWorkingSpinnerAngle provides sharedSpinnerAngle) {
-    Column(Modifier.fillMaxSize().background(c.bg)) {
+    Column(Modifier.fillMaxSize().background(c.screenBg)) {
         AnimatedContent(
             targetState = bulkSelection.active,
             transitionSpec = {

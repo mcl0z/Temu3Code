@@ -115,7 +115,7 @@ fun IssueDetailContent(
     val openUrl: (String) -> Unit = { url -> if (isSafeLink(url)) actions.onOpenUrl(url) }
     val uriHandler = remember(actions) { object : UriHandler { override fun openUri(uri: String) = openUrl(uri) } }
     CompositionLocalProvider(LocalUriHandler provides uriHandler) {
-        Column(modifier.fillMaxSize().background(c.bg)) {
+        Column(modifier.fillMaxSize().background(c.screenBg)) {
             Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 TfIconButton(TfIcons.Back, tr("Back", "返回"), actions.onBack, iconSize = 22.dp, tint = c.text)
                 Column(Modifier.weight(1f).padding(start = 4.dp)) {

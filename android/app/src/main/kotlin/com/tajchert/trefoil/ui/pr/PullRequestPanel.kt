@@ -237,7 +237,7 @@ internal fun PullRequestPanel(state: ClientState, ui: PullRequestUi, onClose: ((
 @Composable
 private fun EmptyPanel(modifier: Modifier) {
     val c = Tf.colors
-    Box(modifier.fillMaxSize().background(c.bg), contentAlignment = Alignment.Center) {
+    Box(modifier.fillMaxSize().background(c.screenBg), contentAlignment = Alignment.Center) {
         Text(tr("This thread has no pull request.", "当前对话没有关联的拉取请求。"), style = TrefoilType.preview, color = c.muted, modifier = Modifier.padding(24.dp), textAlign = TextAlign.Center)
     }
 }
@@ -272,7 +272,7 @@ internal fun PullRequestPanelContent(
     val overview = prOverview(link, panel)
     val url = panel.detail?.url ?: link?.url
     var wrap by rememberSaveable { mutableStateOf(false) }
-    Column(modifier.fillMaxWidth().background(c.bg)) {
+    Column(modifier.fillMaxWidth().background(c.screenBg)) {
         Header(link?.key?.number, overview, url, onClose) { url?.let(open) }
         if (others.size > 1) LinkSwitcher(others, selectedIndex, onSelectLink)
         val unavailable = panel.unavailableReason

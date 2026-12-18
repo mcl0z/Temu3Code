@@ -23,11 +23,33 @@ enum class AppColorPalette(val wire: String) {
     Rose("rose"),
     Oled("oled"),
     Nord("nord"),
-    Catppuccin("catppuccin");
+    Catppuccin("catppuccin"),
+    TokyoNight("tokyo_night"),
+    Gruvbox("gruvbox"),
+    Dracula("dracula"),
+    Matcha("matcha"),
+    Teal("teal"),
+    Sunset("sunset"),
+    Crimson("crimson"),
+    Slate("slate");
 
     companion object {
         fun fromWire(value: String?): AppColorPalette =
             entries.firstOrNull { it.wire == value } ?: Trefoil
+    }
+}
+
+enum class AppBackgroundTone(val wire: String) {
+    ThemeDefault("theme"),
+    SoftCharcoal("charcoal"),
+    Graphite("graphite"),
+    WarmStone("warm_stone"),
+    MidnightSlate("midnight_slate"),
+    CustomGray("custom_gray");
+
+    companion object {
+        fun fromWire(value: String?): AppBackgroundTone =
+            entries.firstOrNull { it.wire == value } ?: ThemeDefault
     }
 }
 
@@ -115,6 +137,19 @@ internal const val MIN_FONT_WEIGHT_OFFSET = -100
 internal const val MAX_FONT_WEIGHT_OFFSET = 200
 internal const val FONT_WEIGHT_OFFSET_STEP = 50
 
+internal const val MIN_BG_GRAY_LEVEL = 0.06f
+internal const val MAX_BG_GRAY_LEVEL = 0.34f
+internal const val DEFAULT_BG_GRAY_LEVEL = 0.14f
+internal const val MIN_BG_BLUR_DP = 0f
+internal const val MAX_BG_BLUR_DP = 32f
+internal const val DEFAULT_BG_BLUR_DP = 16f
+internal const val MIN_BG_FROST_GRAY = 0f
+internal const val MAX_BG_FROST_GRAY = 1f
+internal const val DEFAULT_BG_FROST_GRAY = 0.45f
+internal const val MIN_BG_FROST_OPACITY = 0f
+internal const val MAX_BG_FROST_OPACITY = 0.92f
+internal const val DEFAULT_BG_FROST_OPACITY = 0.62f
+
 internal fun normalizeFontWeightOffset(raw: Int): Int {
     val clamped = raw.coerceIn(MIN_FONT_WEIGHT_OFFSET, MAX_FONT_WEIGHT_OFFSET)
     val snapped = kotlin.math.round(clamped.toDouble() / FONT_WEIGHT_OFFSET_STEP).toInt() * FONT_WEIGHT_OFFSET_STEP
@@ -148,6 +183,14 @@ data class ClientAppearanceSettings(
     val todoBarTucked: Boolean = false,
     val watchUiMode: WatchUiMode = WatchUiMode.Auto,
     val customUiFontName: String = "",
+    val backgroundTone: AppBackgroundTone = AppBackgroundTone.ThemeDefault,
+    val backgroundGrayLevel: Float = DEFAULT_BG_GRAY_LEVEL,
+    val customBackgroundImageEnabled: Boolean = false,
+    val customBackgroundImageName: String = "",
+    val customBackgroundImageRevision: Long = 0L,
+    val backgroundBlurDp: Float = DEFAULT_BG_BLUR_DP,
+    val backgroundFrostGray: Float = DEFAULT_BG_FROST_GRAY,
+    val backgroundFrostOpacity: Float = DEFAULT_BG_FROST_OPACITY,
 ) {
     fun toWireMap(): Map<String, String> = mapOf(
         KEY_THEME_MODE to themeMode.wire,
@@ -164,6 +207,14 @@ data class ClientAppearanceSettings(
         KEY_TODO_BAR_TUCKED to todoBarTucked.toString(),
         KEY_WATCH_UI_MODE to watchUiMode.wire,
         KEY_CUSTOM_UI_FONT_NAME to customUiFontName,
+        KEY_BACKGROUND_TONE to backgroundTone.wire,
+        KEY_BACKGROUND_GRAY_LEVEL to String.format(Locale.ROOT, "%.3f", backgroundGrayLevel.coerceIn(MIN_BG_GRAY_LEVEL, MAX_BG_GRAY_LEVEL)),
+        KEY_CUSTOM_BG_IMAGE_ENABLED to customBackgroundImageEnabled.toString(),
+        KEY_CUSTOM_BG_IMAGE_NAME to customBackgroundImageName,
+        KEY_CUSTOM_BG_IMAGE_REVISION to customBackgroundImageRevision.coerceAtLeast(0L).toString(),
+        KEY_BACKGROUND_BLUR_DP to String.format(Locale.ROOT, "%.1f", backgroundBlurDp.coerceIn(MIN_BG_BLUR_DP, MAX_BG_BLUR_DP)),
+        KEY_BACKGROUND_FROST_GRAY to String.format(Locale.ROOT, "%.3f", backgroundFrostGray.coerceIn(MIN_BG_FROST_GRAY, MAX_BG_FROST_GRAY)),
+        KEY_BACKGROUND_FROST_OPACITY to String.format(Locale.ROOT, "%.3f", backgroundFrostOpacity.coerceIn(MIN_BG_FROST_OPACITY, MAX_BG_FROST_OPACITY)),
     )
 
     companion object {
@@ -181,6 +232,14 @@ data class ClientAppearanceSettings(
         private const val KEY_TODO_BAR_TUCKED = "todoBarTucked"
         private const val KEY_WATCH_UI_MODE = "watchUiMode"
         private const val KEY_CUSTOM_UI_FONT_NAME = "customUiFontName"
+        private const val KEY_BACKGROUND_TONE = "backgroundTone"
+        private const val KEY_BACKGROUND_GRAY_LEVEL = "backgroundGrayLevel"
+        private const val KEY_CUSTOM_BG_IMAGE_ENABLED = "customBackgroundImageEnabled"
+        private const val KEY_CUSTOM_BG_IMAGE_NAME = "customBackgroundImageName"
+        private const val KEY_CUSTOM_BG_IMAGE_REVISION = "customBackgroundImageRevision"
+        private const val KEY_BACKGROUND_BLUR_DP = "backgroundBlurDp"
+        private const val KEY_BACKGROUND_FROST_GRAY = "backgroundFrostGray"
+        private const val KEY_BACKGROUND_FROST_OPACITY = "backgroundFrostOpacity"
 
         fun fromWireMap(map: Map<String, String>): ClientAppearanceSettings {
             val defaults = ClientAppearanceSettings()
@@ -206,6 +265,29 @@ data class ClientAppearanceSettings(
                 todoBarTucked = map[KEY_TODO_BAR_TUCKED]?.toBooleanStrictOrNull() ?: defaults.todoBarTucked,
                 watchUiMode = WatchUiMode.fromWire(map[KEY_WATCH_UI_MODE]),
                 customUiFontName = map[KEY_CUSTOM_UI_FONT_NAME]?.trim().orEmpty().take(64),
+                backgroundTone = AppBackgroundTone.fromWire(map[KEY_BACKGROUND_TONE]),
+                backgroundGrayLevel = map[KEY_BACKGROUND_GRAY_LEVEL]?.toFloatOrNull()
+                    ?.takeIf { it.isFinite() }
+                    ?.coerceIn(MIN_BG_GRAY_LEVEL, MAX_BG_GRAY_LEVEL)
+                    ?: defaults.backgroundGrayLevel,
+                customBackgroundImageEnabled = map[KEY_CUSTOM_BG_IMAGE_ENABLED]?.toBooleanStrictOrNull()
+                    ?: defaults.customBackgroundImageEnabled,
+                customBackgroundImageName = map[KEY_CUSTOM_BG_IMAGE_NAME]?.trim().orEmpty().take(64),
+                customBackgroundImageRevision = map[KEY_CUSTOM_BG_IMAGE_REVISION]?.toLongOrNull()
+                    ?.coerceAtLeast(0L)
+                    ?: defaults.customBackgroundImageRevision,
+                backgroundBlurDp = map[KEY_BACKGROUND_BLUR_DP]?.toFloatOrNull()
+                    ?.takeIf { it.isFinite() }
+                    ?.coerceIn(MIN_BG_BLUR_DP, MAX_BG_BLUR_DP)
+                    ?: defaults.backgroundBlurDp,
+                backgroundFrostGray = map[KEY_BACKGROUND_FROST_GRAY]?.toFloatOrNull()
+                    ?.takeIf { it.isFinite() }
+                    ?.coerceIn(MIN_BG_FROST_GRAY, MAX_BG_FROST_GRAY)
+                    ?: defaults.backgroundFrostGray,
+                backgroundFrostOpacity = map[KEY_BACKGROUND_FROST_OPACITY]?.toFloatOrNull()
+                    ?.takeIf { it.isFinite() }
+                    ?.coerceIn(MIN_BG_FROST_OPACITY, MAX_BG_FROST_OPACITY)
+                    ?: defaults.backgroundFrostOpacity,
             )
         }
     }

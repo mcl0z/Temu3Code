@@ -170,7 +170,7 @@ fun ScreenSessionsScreen(
     }
     val compactHeight = LocalCompactHeight.current
 
-    BoxWithConstraints(modifier.fillMaxSize().background(c.bg)) {
+    BoxWithConstraints(modifier.fillMaxSize().background(c.screenBg)) {
         val wide = maxWidth.value >= ListDetailMinWidthDp && panel == null
         val readable = maxWidth.value >= AdaptiveSpec.MediumMinWidth
         if (wide && !fullscreen) {
@@ -413,7 +413,7 @@ private val ScreenTarget.subtitle: String
 private fun ViewerStage(v: ViewerContext) {
     val c = Tf.colors
     val target = v.target ?: return
-    Box(Modifier.fillMaxSize().background(c.bg)) {
+    Box(Modifier.fillMaxSize().background(c.screenBg)) {
         if (v.access != null && v.environment != null) {
             if (v.viewerContent != null) v.viewerContent.invoke(v.controller, v.onStatus)
             else StreamWebView(
@@ -557,7 +557,7 @@ private fun ListDetailLayout(
         paneState,
         CatalogPaneWidth,
         start = {
-            Column(Modifier.fillMaxSize().background(c.bg)) {
+            Column(Modifier.fillMaxSize().background(c.screenBg)) {
                 SessionsHeader(
                     tr("Screen sessions", "屏幕会话"),
                     tr("Browser tabs and attached devices", "浏览器标签页与已连接设备"),
@@ -648,7 +648,7 @@ private fun ViewerTopBar(v: ViewerContext, height: Dp) {
 @Composable
 private fun ViewerEmptyState(hasThread: Boolean, canRefresh: Boolean, onRefresh: () -> Unit) {
     val c = Tf.colors
-    Box(Modifier.fillMaxSize().background(c.bg), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxSize().background(c.screenBg), contentAlignment = Alignment.Center) {
         Column(Modifier.widthIn(max = 400.dp).padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(Icons.Default.Devices, null, Modifier.size(40.dp), tint = MaterialTheme.colorScheme.primary)
             Text(

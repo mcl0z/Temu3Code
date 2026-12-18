@@ -6,6 +6,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -67,6 +68,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -87,6 +89,7 @@ import com.tajchert.trefoil.core.model.ModelOption
 import com.tajchert.trefoil.core.model.ProviderInstance
 import com.tajchert.trefoil.core.model.RouteKind
 import com.tajchert.trefoil.core.model.RuntimeMode
+import com.tajchert.trefoil.ui.BackgroundLivePreviewCard
 import com.tajchert.trefoil.ui.ProviderMark
 import com.tajchert.trefoil.ui.PromptTemplatesSettingsContent
 import com.tajchert.trefoil.ui.RollingNumberText
@@ -99,7 +102,10 @@ import com.tajchert.trefoil.ui.TrefoilMark
 import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.WorkingSpinner
 import com.tajchert.trefoil.ui.adjustFontWeight
+import com.tajchert.trefoil.ui.appBackgroundToneLabel
 import com.tajchert.trefoil.ui.appColorPaletteLabel
+import com.tajchert.trefoil.ui.formatColorHex
+import com.tajchert.trefoil.ui.resolveBackgroundBaseColor
 import com.tajchert.trefoil.ui.resolveTrefoilColors
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.focusRing
@@ -107,8 +113,11 @@ import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.maxContentWidth
 import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import com.tajchert.trefoil.ui.platform.parsePlatformHexColor
+import com.tajchert.trefoil.ui.platform.platformCustomBackgroundImage
 import com.tajchert.trefoil.ui.platform.platformCustomUiFontFamily
+import com.tajchert.trefoil.ui.platform.rememberPlatformClearCustomBackground
 import com.tajchert.trefoil.ui.platform.rememberPlatformClearCustomFont
+import com.tajchert.trefoil.ui.platform.rememberPlatformCustomBackgroundPicker
 import com.tajchert.trefoil.ui.platform.rememberPlatformCustomFontPicker
 import com.tajchert.trefoil.ui.providerDisplayName
 import com.tajchert.trefoil.ui.resolveCodeFontFamily
@@ -165,7 +174,7 @@ private fun SettingsSection.title(): String = when (this) {
 @Composable
 private fun SettingsSection.subtitle(): String = when (this) {
     SettingsSection.General -> tr("Language, timestamps, notifications & diff defaults", "语言、时间格式、通知与变更默认项")
-    SettingsSection.Appearance -> tr("Theme, fonts, scale, reading width & side threads", "主题、字体、缩放、阅读宽度与子线程")
+    SettingsSection.Appearance -> tr("Theme, wallpaper, frosted glass, fonts & layout", "主题、壁纸背景、磨砂玻璃、字体与布局")
     SettingsSection.Templates -> tr("Composer chips, / template commands & variables", "输入框胶囊、/ 模板命令与动态变量")
     SettingsSection.Providers -> tr("Runtime status, upgrades, aliases & model visibility", "运行状态、升级、别名与模型显示")
     SettingsSection.Server -> tr("Default runtime mode, suggestions & server policies", "默认权限、提示词建议与服务端策略")
@@ -195,7 +204,9 @@ private fun SettingsSection.matches(query: String, state: ClientState): Boolean 
         )
         SettingsSection.Appearance -> listOf(
             title(), subtitle(),
-            "theme", "主题", "dark", "light", "深色", "浅色",
+            "theme", "主题", "dark", "light", "深色", "浅色", "配色", "palette",
+            "background", "背景", "wallpaper", "壁纸", "图片", "image",
+            "blur", "模糊", "frost", "磨砂", "玻璃", "glass", "gray", "灰", "纯黑", "炭黑",
             "font", "字体", "inter", "serif", "monospace", "jetbrains",
             "scale", "字号", "缩放", "chat width", "阅读宽度",
             "side thread", "子线程", "分屏",
@@ -242,7 +253,7 @@ internal fun SettingsScreen(
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var showResetDialog by remember { mutableStateOf(false) }
 
-    BoxWithConstraints(modifier.fillMaxSize().background(c.bg)) {
+    BoxWithConstraints(modifier.fillMaxSize().background(c.screenBg)) {
         val wide = maxWidth >= 720.dp
         val matchingSections = SettingsSection.entries.filter { it.matches(searchQuery, state) }
         val activeWideSection = if (selectedSection in matchingSections) {
@@ -591,7 +602,7 @@ private fun SettingsDetailPane(
 ) {
     val c = Tf.colors
     LazyColumn(
-        modifier = modifier.background(c.bg),
+        modifier = modifier.background(c.screenBg),
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp),
     ) {
         item {
@@ -886,7 +897,7 @@ private fun AppearanceSettingsSection(
     actions: SettingsActions,
 ) {
     val c = Tf.colors
-    SectionLabel(tr("Theme & fonts", "主题与字体"))
+    SectionLabel(tr("Theme & color palettes", "主题与配色"))
     SettingsCard {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(tr("Color theme", "主题模式"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
@@ -902,7 +913,21 @@ private fun AppearanceSettingsSection(
         }
         HorizontalDivider(color = c.line)
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(tr("Color palette", "配色方案"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(tr("Color palette", "配色方案"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
+                Surface(shape = RoundedCornerShape(8.dp), color = c.s2) {
+                    Text(
+                        tr("${AppColorPalette.entries.size} themes", "${AppColorPalette.entries.size} 套主题"),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                        color = c.muted,
+                    )
+                }
+            }
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 AppColorPalette.entries.chunked(2).forEach { rowPalettes ->
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -956,7 +981,431 @@ private fun AppearanceSettingsSection(
                 }
             }
         }
+    }
+
+    SectionLabel(tr("Background & frosted glass", "自定义背景与磨砂玻璃"))
+    SettingsCard {
+        BackgroundLivePreviewCard(appearance = appearance)
         HorizontalDivider(color = c.line)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                tr("Background base tone (non-pure-black)", "背景底色（支持非纯黑）"),
+                style = TrefoilType.rowTitle.copy(fontSize = 15.sp),
+                color = c.text,
+            )
+            Text(
+                tr(
+                    "Override pure black with softer charcoal or custom gray shades; also tunes the glass base under wallpapers.",
+                    "可将纯黑背景设为柔和炭灰、石墨灰或自定义灰阶，开启壁纸后也会作为磨砂玻璃的底色基调。",
+                ),
+                style = TrefoilType.meta.copy(fontSize = 12.sp),
+                color = c.muted,
+            )
+            val themeBaseBg = resolveTrefoilColors(appearance.colorPalette, c.isDark).bg
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                AppBackgroundTone.entries.chunked(2).forEach { rowTones ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        rowTones.forEach { tone ->
+                            val isSelected = appearance.backgroundTone == tone
+                            val swatch = resolveBackgroundBaseColor(
+                                tone = tone,
+                                grayLevel = appearance.backgroundGrayLevel,
+                                isDark = c.isDark,
+                                themeBg = themeBaseBg,
+                            )
+                            Surface(
+                                onClick = { actions.onUpdateAppearance(appearance.copy(backgroundTone = tone)) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isSelected) c.accentSoft else c.s2,
+                                border = BorderStroke(1.dp, if (isSelected) c.accent else c.line),
+                                modifier = Modifier.weight(1f).focusRing(RoundedCornerShape(12.dp)).handPointer(),
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Box(
+                                        Modifier.size(14.dp).clip(CircleShape)
+                                            .background(swatch)
+                                            .border(BorderStroke(1.dp, c.line), CircleShape),
+                                    )
+                                    Text(
+                                        appBackgroundToneLabel(tone),
+                                        modifier = Modifier.weight(1f),
+                                        style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold, fontSize = 13.sp),
+                                        color = c.text,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (isSelected) {
+                                        Icon(TfIcons.Check, null, Modifier.size(15.dp), tint = c.accent)
+                                    }
+                                }
+                            }
+                        }
+                        if (rowTones.size == 1) Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+            AnimatedVisibility(visible = appearance.backgroundTone == AppBackgroundTone.CustomGray) {
+                val grayLevel = appearance.backgroundGrayLevel.coerceIn(MIN_BG_GRAY_LEVEL, MAX_BG_GRAY_LEVEL)
+                val grayPct = ((grayLevel - MIN_BG_GRAY_LEVEL) / (MAX_BG_GRAY_LEVEL - MIN_BG_GRAY_LEVEL) * 100f)
+                    .roundToInt()
+                    .coerceIn(0, 100)
+                val grayColor = resolveBackgroundBaseColor(
+                    tone = AppBackgroundTone.CustomGray,
+                    grayLevel = grayLevel,
+                    isDark = c.isDark,
+                    themeBg = themeBaseBg,
+                )
+                Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            if (c.isDark) tr("Non-black gray brightness", "非纯黑灰度明度") else tr("Paper gray tint", "浅色纸灰深度"),
+                            style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold),
+                            color = c.text,
+                        )
+                        Surface(shape = RoundedCornerShape(8.dp), color = c.s2) {
+                            RollingNumericText(
+                                text = "${formatColorHex(grayColor)} · $grayPct%",
+                                style = TrefoilType.mono,
+                                color = c.accent,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                    Slider(
+                        value = grayLevel,
+                        onValueChange = { raw ->
+                            val snapped = ((raw * 100f).roundToInt() / 100f).coerceIn(MIN_BG_GRAY_LEVEL, MAX_BG_GRAY_LEVEL)
+                            actions.onUpdateAppearance(appearance.copy(backgroundGrayLevel = snapped))
+                        },
+                        valueRange = MIN_BG_GRAY_LEVEL..MAX_BG_GRAY_LEVEL,
+                        colors = SliderDefaults.colors(
+                            thumbColor = c.accent,
+                            activeTrackColor = c.accent,
+                            inactiveTrackColor = c.s3,
+                        ),
+                    )
+                }
+            }
+        }
+        HorizontalDivider(color = c.line)
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            var customBgError by remember { mutableStateOf<String?>(null) }
+            val loadedBgImage = platformCustomBackgroundImage()
+            val hasCustomBg = loadedBgImage != null
+            val imageActive = hasCustomBg && appearance.customBackgroundImageEnabled
+            val bgLabel = appearance.customBackgroundImageName.takeIf { it.isNotBlank() }
+                ?: tr("Custom wallpaper", "自定义背景图")
+            val importBgFailFallback = tr("Failed to import background image.", "导入背景图片失败。")
+            val pickCustomBg = rememberPlatformCustomBackgroundPicker { result ->
+                result.onSuccess { importedName ->
+                    customBgError = null
+                    actions.onUpdateAppearance(
+                        appearance.copy(
+                            customBackgroundImageEnabled = true,
+                            customBackgroundImageName = importedName,
+                            customBackgroundImageRevision = appearance.customBackgroundImageRevision + 1L,
+                        ),
+                    )
+                }.onFailure { err ->
+                    customBgError = err.message ?: importBgFailFallback
+                }
+            }
+            val clearCustomBg = rememberPlatformClearCustomBackground()
+
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        tr("Image wallpaper & frosted glass", "图片背景与磨砂玻璃"),
+                        style = TrefoilType.rowTitle.copy(fontSize = 15.sp),
+                        color = c.text,
+                    )
+                    Text(
+                        tr(
+                            "Layer adjustable frosted glass over any local photo or wallpaper.",
+                            "选择任意本地图片作为背景，并在上方叠加可调模糊度与灰色系数的磨砂玻璃。",
+                        ),
+                        style = TrefoilType.meta.copy(fontSize = 12.sp),
+                        color = c.muted,
+                    )
+                }
+                if (hasCustomBg) {
+                    Switch(
+                        checked = appearance.customBackgroundImageEnabled,
+                        onCheckedChange = { enabled ->
+                            actions.onUpdateAppearance(appearance.copy(customBackgroundImageEnabled = enabled))
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = c.onAccent,
+                            checkedTrackColor = c.accent,
+                            uncheckedThumbColor = c.muted,
+                            uncheckedTrackColor = c.s3,
+                        ),
+                    )
+                }
+            }
+
+            Surface(
+                onClick = pickCustomBg,
+                shape = RoundedCornerShape(12.dp),
+                color = if (imageActive) c.accentSoft else c.s2,
+                border = BorderStroke(1.dp, if (imageActive) c.accent else c.line),
+                modifier = Modifier.fillMaxWidth().focusRing(RoundedCornerShape(12.dp)).handPointer(),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (loadedBgImage != null) {
+                        Image(
+                            bitmap = loadedBgImage,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .border(BorderStroke(1.dp, c.line), RoundedCornerShape(9.dp)),
+                        )
+                    } else {
+                        Box(
+                            Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(c.s3)
+                                .border(BorderStroke(1.dp, c.line), RoundedCornerShape(9.dp)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Default.Palette, null, Modifier.size(20.dp), tint = c.muted)
+                        }
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = if (hasCustomBg) bgLabel else tr("Choose wallpaper image", "选择本地图片作为背景"),
+                            style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold, fontSize = 14.sp),
+                            color = c.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = when {
+                                imageActive -> tr("Active · adjust blur & frosted gray below", "已启用 · 可在下方实时调节模糊与磨砂灰阶")
+                                hasCustomBg -> tr("Saved · toggle switch above to enable", "已保存 · 打开上方开关即可启用")
+                                else -> tr("Supports JPG, PNG, WebP (auto-scaled locally)", "支持 JPG / PNG / WebP，自动本地优化保存")
+                            },
+                            style = TrefoilType.meta.copy(fontSize = 12.sp),
+                            color = c.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedButton(
+                            onClick = pickCustomBg,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(32.dp),
+                        ) {
+                            Text(
+                                if (hasCustomBg) tr("Replace", "更换") else tr("Choose", "选图"),
+                                style = TrefoilType.meta,
+                                color = c.text,
+                            )
+                        }
+                        if (hasCustomBg) {
+                            TextButton(
+                                onClick = {
+                                    customBgError = null
+                                    clearCustomBg()
+                                    actions.onUpdateAppearance(
+                                        appearance.copy(
+                                            customBackgroundImageEnabled = false,
+                                            customBackgroundImageName = "",
+                                            customBackgroundImageRevision = appearance.customBackgroundImageRevision + 1L,
+                                        ),
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.height(32.dp),
+                            ) {
+                                Text(tr("Remove", "移除"), style = TrefoilType.meta, color = c.red)
+                            }
+                        }
+                    }
+                }
+            }
+            customBgError?.let { err ->
+                Text(err, style = TrefoilType.meta, color = c.red, modifier = Modifier.padding(start = 4.dp))
+            }
+
+            AnimatedVisibility(visible = imageActive) {
+                val blurDp = appearance.backgroundBlurDp.coerceIn(MIN_BG_BLUR_DP, MAX_BG_BLUR_DP)
+                val frostGray = appearance.backgroundFrostGray.coerceIn(MIN_BG_FROST_GRAY, MAX_BG_FROST_GRAY)
+                val frostOpacity = appearance.backgroundFrostOpacity.coerceIn(MIN_BG_FROST_OPACITY, MAX_BG_FROST_OPACITY)
+                Column(
+                    Modifier.padding(top = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    // 1. Blur radius slider
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Text(tr("Blur strength", "磨砂模糊程度"), style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold, fontSize = 14.sp), color = c.text)
+                                Text(
+                                    tr("0 dp keeps the crisp original image; higher values diffuse softly.", "0 dp 保留原图清晰度，调高呈现柔焦毛玻璃效果。"),
+                                    style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                                    color = c.muted,
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Surface(shape = RoundedCornerShape(8.dp), color = c.s2) {
+                                RollingNumberText(
+                                    value = blurDp.roundToInt(),
+                                    suffix = " dp",
+                                    style = TrefoilType.mono,
+                                    color = c.accent,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+                        Slider(
+                            value = blurDp,
+                            onValueChange = { raw ->
+                                val stepped = (raw.roundToInt().toFloat()).coerceIn(MIN_BG_BLUR_DP, MAX_BG_BLUR_DP)
+                                actions.onUpdateAppearance(appearance.copy(backgroundBlurDp = stepped))
+                            },
+                            valueRange = MIN_BG_BLUR_DP..MAX_BG_BLUR_DP,
+                            colors = SliderDefaults.colors(
+                                thumbColor = c.accent,
+                                activeTrackColor = c.accent,
+                                inactiveTrackColor = c.s3,
+                            ),
+                        )
+                    }
+
+                    // 2. Frosted-glass gray coefficient slider
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Text(tr("Frosted gray factor", "磨砂玻璃灰色系数"), style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold, fontSize = 14.sp), color = c.text)
+                                Text(
+                                    tr("0% follows theme ground; higher shifts the glass veil toward neutral frosted gray.", "0% 贴近主题/底色基调，调高向中性高级灰磨砂玻璃偏移。"),
+                                    style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                                    color = c.muted,
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Surface(shape = RoundedCornerShape(8.dp), color = c.s2) {
+                                RollingNumberText(
+                                    value = (frostGray * 100f).roundToInt(),
+                                    suffix = "%",
+                                    style = TrefoilType.mono,
+                                    color = c.accent,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+                        Slider(
+                            value = frostGray,
+                            onValueChange = { raw ->
+                                val stepped = ((raw * 20f).roundToInt() / 20f).coerceIn(MIN_BG_FROST_GRAY, MAX_BG_FROST_GRAY)
+                                actions.onUpdateAppearance(appearance.copy(backgroundFrostGray = stepped))
+                            },
+                            valueRange = MIN_BG_FROST_GRAY..MAX_BG_FROST_GRAY,
+                            colors = SliderDefaults.colors(
+                                thumbColor = c.accent,
+                                activeTrackColor = c.accent,
+                                inactiveTrackColor = c.s3,
+                            ),
+                        )
+                    }
+
+                    // 3. Frosted-glass opacity / veil density slider
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Text(tr("Frosted veil opacity", "磨砂玻璃遮罩浓度"), style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold, fontSize = 14.sp), color = c.text)
+                                Text(
+                                    tr("Balances wallpaper visibility against text readability.", "控制磨砂遮罩的不透明度，平衡壁纸通透感与文字清晰度。"),
+                                    style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                                    color = c.muted,
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Surface(shape = RoundedCornerShape(8.dp), color = c.s2) {
+                                RollingNumberText(
+                                    value = (frostOpacity * 100f).roundToInt(),
+                                    suffix = "%",
+                                    style = TrefoilType.mono,
+                                    color = c.accent,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+                        Slider(
+                            value = frostOpacity,
+                            onValueChange = { raw ->
+                                val stepped = ((raw * 50f).roundToInt() / 50f).coerceIn(MIN_BG_FROST_OPACITY, MAX_BG_FROST_OPACITY)
+                                actions.onUpdateAppearance(appearance.copy(backgroundFrostOpacity = stepped))
+                            },
+                            valueRange = MIN_BG_FROST_OPACITY..MAX_BG_FROST_OPACITY,
+                            colors = SliderDefaults.colors(
+                                thumbColor = c.accent,
+                                activeTrackColor = c.accent,
+                                inactiveTrackColor = c.s3,
+                            ),
+                        )
+                    }
+
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        TextButton(
+                            onClick = {
+                                actions.onUpdateAppearance(
+                                    appearance.copy(
+                                        backgroundBlurDp = DEFAULT_BG_BLUR_DP,
+                                        backgroundFrostGray = DEFAULT_BG_FROST_GRAY,
+                                        backgroundFrostOpacity = DEFAULT_BG_FROST_OPACITY,
+                                    ),
+                                )
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                tr("Reset frosted glass defaults", "恢复磨砂默认参数"),
+                                style = TrefoilType.meta,
+                                color = c.muted,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    SectionLabel(tr("Fonts", "字体"))
+    SettingsCard {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(tr("UI font family", "界面字体"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
             val uiFonts = listOf(

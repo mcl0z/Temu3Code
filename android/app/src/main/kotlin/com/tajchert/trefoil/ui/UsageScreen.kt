@@ -115,7 +115,7 @@ internal fun UsageScreen(
     })
     PlatformBackHandler(enabled = onBack != null) { onBack?.invoke() }
     // Laid out from this container's width, not the window: beside the rail it is narrower than the screen.
-    BoxWithConstraints(modifier.fillMaxSize().background(c.bg)) {
+    BoxWithConstraints(modifier.fillMaxSize().background(c.screenBg)) {
         val containerWidth = maxWidth.value
         val mode = usageLayoutMode(containerWidth)
         val wide = mode == UsageLayoutMode.TwoColumn
@@ -145,7 +145,7 @@ internal fun UsageScreen(
             }
             if (!offline && (usage.limitsRefreshing || usage.refreshing)) Md3WavyLinearProgressIndicator(Modifier.fillMaxWidth(), color = Tf.colors.accent, trackColor = Tf.colors.s2, height = 4.dp)
             HorizontalDivider(color = c.line)
-            if (!wide) TabRow(selectedTabIndex = tab, containerColor = c.bg, contentColor = c.text) {
+            if (!wide) TabRow(selectedTabIndex = tab, containerColor = c.screenBg, contentColor = c.text) {
                 listOf(tr("Limits", "额度"), tr("Cost", "费用"), tr("Tokens", "Token")).forEachIndexed { index, label ->
                     Tab(selected = tab == index, onClick = { tab = index }, text = { Text(label) })
                 }

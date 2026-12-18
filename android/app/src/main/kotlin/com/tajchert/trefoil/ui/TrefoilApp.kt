@@ -757,7 +757,9 @@ fun TrefoilApp(
         val snackbarBounds = remember { derivedStateOf { snackbarHostBounds?.takeIf { snackbar.currentSnackbarData != null } } }
         CompositionLocalProvider(LocalSnackbarBounds provides snackbarBounds, LocalShortcutRegistry provides shortcutHost.registry) {
         // The snackbar host is drawn inside the window box below, last, so it can follow a hinge.
-        Scaffold(containerColor = c.bg, contentColor = c.text, contentWindowInsets = WindowInsets(0)) { padding ->
+        Box(Modifier.fillMaxSize()) {
+        AppBackgroundBackdrop(appearance = appearance, modifier = Modifier.fillMaxSize())
+        Scaffold(containerColor = c.screenBg, contentColor = c.text, contentWindowInsets = WindowInsets(0)) { padding ->
             // The window decides how many panes exist; every screen sizes itself from the container it is given.
             BoxWithConstraints(Modifier.padding(padding).fillMaxSize().onPreviewKeyEvent(shortcutHost::dispatch)
                 .onFocusChanged { rootHasFocus = it.hasFocus }.focusRequester(rootFocus).focusTarget()) {
@@ -1290,16 +1292,20 @@ fun TrefoilApp(
                                     targetState = routeKey,
                                     modifier = Modifier.fillMaxSize(),
                                     transitionSpec = {
-                                        val motion = threadTransitionMotion(
-                                            from = initialState,
-                                            to = targetState,
-                                            parentOf = { tid ->
-                                                currentThreads.firstOrNull { it.id == tid }
-                                                    ?.takeIf { it.relationshipToParent == "subagent" || it.sideChat }
-                                                    ?.parentThreadId
-                                            },
-                                            pushedChild = pushedChildPair,
-                                        )
+                                        val motion = if (c.hasBackdrop) {
+                                            TransitionMotion.Lateral
+                                        } else {
+                                            threadTransitionMotion(
+                                                from = initialState,
+                                                to = targetState,
+                                                parentOf = { tid ->
+                                                    currentThreads.firstOrNull { it.id == tid }
+                                                        ?.takeIf { it.relationshipToParent == "subagent" || it.sideChat }
+                                                        ?.parentThreadId
+                                                },
+                                                pushedChild = pushedChildPair,
+                                            )
+                                        }
                                         threadTransitionTransform(motion, animationsOff)
                                     },
                                     label = "conversationThreadTransition",
@@ -1346,7 +1352,7 @@ fun TrefoilApp(
                                         }
                                     }
                                     val slotKey = "${target.environmentId}:${target.draftKey ?: target.threadId}"
-                                    Box(Modifier.fillMaxSize().background(c.bg)) {
+                                    Box(Modifier.fillMaxSize().background(c.screenBg)) {
                                         conversationState.SaveableStateProvider(slotKey) {
                                             if (twoPane && target.draftKey == null && target.threadId == null) EmptyDetail(
                                                 needsYou = if (targetState.connection == ConnectionStatus.Connected) needsYouThreads else emptyList(),
@@ -1573,11 +1579,12 @@ fun TrefoilApp(
                             targetState = shellRoute,
                             modifier = Modifier.fillMaxSize(),
                             transitionSpec = {
-                                contentTransformFor(shellTransitionMotion(initialState, targetState, besideRail), animationsOff)
+                                val motion = if (c.hasBackdrop) TransitionMotion.Lateral else shellTransitionMotion(initialState, targetState, besideRail)
+                                contentTransformFor(motion, animationsOff)
                             },
                             label = "shellRouteTransition",
                         ) { target ->
-                            Box(Modifier.fillMaxSize().background(c.bg)) { renderRoute(target) }
+                            Box(Modifier.fillMaxSize().background(c.screenBg)) { renderRoute(target) }
                         }
                     }
                 } } }
@@ -1640,6 +1647,7 @@ fun TrefoilApp(
                     )
                 }
             }
+        }
         }
         }
         if (adding) AlertDialog(onDismissRequest = { adding = false }, title = { Text(tr("Add environment", "添加环境")) }, text = {
@@ -1760,11 +1768,12 @@ private fun TrefoilSecondaryRoute(
                 targetState = issueOpen,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 transitionSpec = {
-                    contentTransformFor(if (targetState) TransitionMotion.Push else TransitionMotion.Pop, animationsOff)
+                    val motion = if (c.hasBackdrop) TransitionMotion.Lateral else if (targetState) TransitionMotion.Push else TransitionMotion.Pop
+                    contentTransformFor(motion, animationsOff)
                 },
                 label = "issueDetailTransition",
             ) { open ->
-                Box(Modifier.fillMaxSize().background(c.bg)) {
+                Box(Modifier.fillMaxSize().background(c.screenBg)) {
                     if (open) issueDetail(Modifier.fillMaxSize()) else issueList(Modifier.fillMaxSize())
                 }
             }

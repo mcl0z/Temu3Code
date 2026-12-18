@@ -164,7 +164,7 @@ internal fun InboxScreen(
     val hasWorking = working.isNotEmpty()
     val clockNow = rememberThreadWorkClock(hasWorking)
 
-    BoxWithConstraints(modifier.fillMaxSize().background(c.bg).testTag("inbox-screen")) {
+    BoxWithConstraints(modifier.fillMaxSize().background(c.screenBg).testTag("inbox-screen")) {
         val wide = maxWidth >= 680.dp
         val horizontalPad = if (wide) 24.dp else 14.dp
 

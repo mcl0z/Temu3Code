@@ -370,7 +370,7 @@ fun DiffViewer(
 
     // Code is left-to-right whatever the UI language; this also keeps the shared offset's sign simple.
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-        BoxWithConstraints(modifier.background(c.bg)) {
+        BoxWithConstraints(modifier.background(c.screenBg)) {
             val canSideBySide = maxWidth >= DIFF_SIDE_BY_SIDE_MIN_WIDTH_DP.dp
             val effectiveMode = if (canSideBySide) preferredMode else DiffViewMode.Unified
             val currentCollapseVersion = collapseState.collapseVersion

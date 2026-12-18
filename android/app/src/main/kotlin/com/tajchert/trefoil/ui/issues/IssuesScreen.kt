@@ -113,7 +113,7 @@ fun IssuesScreen(
     state: IssueListUiState, projects: List<Project>, selected: IssueRef?, actions: IssueListActions, modifier: Modifier = Modifier,
 ) {
     val c = Tf.colors
-    Column(modifier.fillMaxSize().background(c.bg)) {
+    Column(modifier.fillMaxSize().background(c.screenBg)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             if (actions.onBack != null) TfIconButton(TfIcons.Back, tr("Back to threads", "返回对话列表"), actions.onBack, iconSize = 22.dp, tint = c.text)
             Text(tr("Issues", "议题"), Modifier.weight(1f).padding(start = if (actions.onBack != null) 4.dp else 12.dp).semantics { heading() }, style = TrefoilType.rowTitle, color = c.text, maxLines = 1)

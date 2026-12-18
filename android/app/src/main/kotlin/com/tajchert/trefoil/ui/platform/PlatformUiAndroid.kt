@@ -12,6 +12,7 @@ import android.graphics.Path as AndroidPath
 import android.graphics.Typeface
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.format.DateFormat
@@ -53,11 +54,14 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.tajchert.trefoil.R
+import com.tajchert.trefoil.ui.CUSTOM_BG_IMAGE_MAX_BYTES
+import com.tajchert.trefoil.ui.CUSTOM_BG_IMAGE_MAX_EDGE_PX
 import com.tajchert.trefoil.ui.CUSTOM_FONT_MAX_BYTES
 import com.tajchert.trefoil.ui.ImageAnnotationStroke
 import com.tajchert.trefoil.ui.ImageAnnotationTool
 import com.tajchert.trefoil.ui.VARIABLE_FONT_WEIGHT_STOPS
 import com.tajchert.trefoil.ui.computeArrowHeadPoints
+import com.tajchert.trefoil.ui.formatImportedBackgroundDisplayName
 import com.tajchert.trefoil.ui.formatImportedFontDisplayName
 import com.tajchert.trefoil.ui.hasSfntFvarTable
 import com.tajchert.trefoil.ui.isSupportedFontMagic
@@ -697,6 +701,200 @@ internal fun rememberPlatformClearCustomFont(): () -> Unit {
         androidCustomUiFontFamily = null
         scope.launch(Dispatchers.IO) {
             runCatching { androidCustomFontFile(context).delete() }
+        }
+    }
+}
+
+private var androidCustomBgImage by mutableStateOf<ImageBitmap?>(null)
+@Volatile private var androidCustomBgRawBitmap: Bitmap? = null
+@Volatile private var androidCustomBgLoaded = false
+
+private fun androidCustomBackgroundFile(context: Context): File =
+    File(File(context.applicationContext.filesDir, "custom_backgrounds"), "app_background.jpg")
+
+private fun loadAndroidCustomBackgroundBitmap(file: File): Bitmap? {
+    if (!file.isFile || file.length() <= 16L || file.length() > CUSTOM_BG_IMAGE_MAX_BYTES) return null
+    return runCatching { decodeScaledAndroidBitmap(null, file.absolutePath, CUSTOM_BG_IMAGE_MAX_EDGE_PX) }.getOrNull()
+}
+
+private fun boxBlurBitmapFast(source: Bitmap, blurDp: Float): Bitmap {
+    val maxThumbEdge = 260
+    val srcEdge = maxOf(source.width, source.height).coerceAtLeast(1)
+    val scale = (maxThumbEdge.toFloat() / srcEdge.toFloat()).coerceAtMost(1f)
+    val w = (source.width * scale).toInt().coerceAtLeast(2)
+    val h = (source.height * scale).toInt().coerceAtLeast(2)
+    val scaled = Bitmap.createScaledBitmap(source, w, h, true)
+    val argb = if (scaled.config == Bitmap.Config.ARGB_8888) scaled else {
+        scaled.copy(Bitmap.Config.ARGB_8888, true).also { scaled.recycle() }
+    }
+    val pixels = IntArray(w * h)
+    val temp = IntArray(w * h)
+    argb.getPixels(pixels, 0, w, 0, 0, w, h)
+    val radius = (blurDp * 0.45f).toInt().coerceIn(1, 14)
+    val div = radius * 2 + 1
+    repeat(3) {
+        // Horizontal pass
+        for (y in 0 until h) {
+            val row = y * w
+            var rSum = 0
+            var gSum = 0
+            var bSum = 0
+            for (dx in -radius..radius) {
+                val c = pixels[row + dx.coerceIn(0, w - 1)]
+                rSum += (c shr 16) and 0xFF
+                gSum += (c shr 8) and 0xFF
+                bSum += c and 0xFF
+            }
+            for (x in 0 until w) {
+                temp[row + x] = (0xFF shl 24) or ((rSum / div) shl 16) or ((gSum / div) shl 8) or (bSum / div)
+                val outC = pixels[row + (x - radius).coerceIn(0, w - 1)]
+                val inC = pixels[row + (x + radius + 1).coerceIn(0, w - 1)]
+                rSum += ((inC shr 16) and 0xFF) - ((outC shr 16) and 0xFF)
+                gSum += ((inC shr 8) and 0xFF) - ((outC shr 8) and 0xFF)
+                bSum += (inC and 0xFF) - (outC and 0xFF)
+            }
+        }
+        // Vertical pass
+        for (x in 0 until w) {
+            var rSum = 0
+            var gSum = 0
+            var bSum = 0
+            for (dy in -radius..radius) {
+                val c = temp[dy.coerceIn(0, h - 1) * w + x]
+                rSum += (c shr 16) and 0xFF
+                gSum += (c shr 8) and 0xFF
+                bSum += c and 0xFF
+            }
+            for (y in 0 until h) {
+                pixels[y * w + x] = (0xFF shl 24) or ((rSum / div) shl 16) or ((gSum / div) shl 8) or (bSum / div)
+                val outC = temp[(y - radius).coerceIn(0, h - 1) * w + x]
+                val inC = temp[(y + radius + 1).coerceIn(0, h - 1) * w + x]
+                rSum += ((inC shr 16) and 0xFF) - ((outC shr 16) and 0xFF)
+                gSum += ((inC shr 8) and 0xFF) - ((outC shr 8) and 0xFF)
+                bSum += (inC and 0xFF) - (outC and 0xFF)
+            }
+        }
+    }
+    val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    out.setPixels(pixels, 0, w, 0, 0, w, h)
+    if (argb !== source) argb.recycle()
+    return out
+}
+
+@Composable
+internal fun rememberPlatformEnsureCustomBackgroundLoaded() {
+    val context = LocalContext.current
+    LaunchedEffect(context) {
+        if (androidCustomBgLoaded) return@LaunchedEffect
+        androidCustomBgLoaded = true
+        val loaded = withContext(Dispatchers.IO) {
+            loadAndroidCustomBackgroundBitmap(androidCustomBackgroundFile(context))
+        }
+        if (loaded != null && androidCustomBgImage == null) {
+            androidCustomBgRawBitmap = loaded
+            androidCustomBgImage = loaded.asImageBitmap()
+        }
+    }
+}
+
+internal fun platformCustomBackgroundImage(): ImageBitmap? = androidCustomBgImage
+
+internal fun platformSupportsNativeBlur(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+
+@Composable
+internal fun rememberPlatformBlurredBackgroundImage(
+    base: ImageBitmap?,
+    blurDp: Float,
+    revision: Long,
+): ImageBitmap? {
+    if (base == null || blurDp <= 0.5f || platformSupportsNativeBlur()) return base
+    val quantizedStep = (blurDp * 2f).toInt().coerceIn(1, 64)
+    var blurred by remember(base, revision) { mutableStateOf<ImageBitmap?>(base) }
+    LaunchedEffect(base, quantizedStep, revision) {
+        val raw = androidCustomBgRawBitmap
+        if (raw == null || raw.isRecycled) {
+            blurred = base
+            return@LaunchedEffect
+        }
+        blurred = withContext(Dispatchers.IO) {
+            runCatching { boxBlurBitmapFast(raw, quantizedStep / 2f).asImageBitmap() }.getOrDefault(base)
+        }
+    }
+    return blurred ?: base
+}
+
+@Composable
+internal fun rememberPlatformCustomBackgroundPicker(onResult: (Result<String>) -> Unit): () -> Unit {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val latestOnResult by rememberUpdatedState(onResult)
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val imported = withContext(Dispatchers.IO) {
+                runCatching {
+                    val rawName = context.contentResolver.query(
+                        uri,
+                        arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                        null,
+                        null,
+                        null,
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                            if (sizeIdx >= 0 && !cursor.isNull(sizeIdx) && cursor.getLong(sizeIdx) > CUSTOM_BG_IMAGE_MAX_BYTES) {
+                                throw IllegalArgumentException(l10n("Image exceeds 32 MB limit.", "图片超过 32 MB 上限。"))
+                            }
+                            cursor.getString(0)
+                        } else null
+                    } ?: uri.lastPathSegment
+                    val decoded = decodeScaledAndroidBitmap(context, uri.toString(), CUSTOM_BG_IMAGE_MAX_EDGE_PX)
+                        ?: throw IllegalArgumentException(l10n("Unable to decode selected image.", "无法解析所选图片文件。"))
+                    val dir = File(context.applicationContext.filesDir, "custom_backgrounds").apply { mkdirs() }
+                    val tmp = File(dir, "app_background.tmp")
+                    try {
+                        FileOutputStream(tmp).use { output ->
+                            val ok = decoded.compress(Bitmap.CompressFormat.JPEG, 92, output)
+                            if (!ok) throw IllegalStateException(l10n("Failed to save background image.", "保存背景图片失败。"))
+                        }
+                        val dst = androidCustomBackgroundFile(context)
+                        if (dst.exists()) dst.delete()
+                        if (!tmp.renameTo(dst)) {
+                            tmp.copyTo(dst, overwrite = true)
+                            tmp.delete()
+                        }
+                        decoded to formatImportedBackgroundDisplayName(rawName)
+                    } catch (err: Throwable) {
+                        tmp.delete()
+                        throw err
+                    }
+                }
+            }
+            imported.onSuccess { (bitmap, name) ->
+                androidCustomBgLoaded = true
+                androidCustomBgRawBitmap = bitmap
+                androidCustomBgImage = bitmap.asImageBitmap()
+                latestOnResult(Result.success(name))
+            }.onFailure { err ->
+                latestOnResult(Result.failure(err))
+            }
+        }
+    }
+    return {
+        launcher.launch(arrayOf("image/*"))
+    }
+}
+
+@Composable
+internal fun rememberPlatformClearCustomBackground(): () -> Unit {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    return {
+        androidCustomBgLoaded = true
+        androidCustomBgRawBitmap = null
+        androidCustomBgImage = null
+        scope.launch(Dispatchers.IO) {
+            runCatching { androidCustomBackgroundFile(context).delete() }
         }
     }
 }

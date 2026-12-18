@@ -188,7 +188,7 @@ internal fun MachinesScreen(
     // The list-detail selection lives here, above the layout switch, so it survives the container crossing 840dp and back.
     // Machine ids are not secrets; a forgotten or unknown id falls back to the connected (else first) machine.
     var chosenId by rememberSaveable { mutableStateOf<String?>(null) }
-    BoxWithConstraints(modifier.background(c.bg).windowInsetsPadding(WindowInsets.safeDrawing)) {
+    BoxWithConstraints(modifier.background(c.screenBg).windowInsetsPadding(WindowInsets.safeDrawing)) {
         val containerWidth = maxWidth.value
         when (machinesLayout(containerWidth, saved.isNotEmpty())) {
             MachinesLayout.FirstRunCard -> MachinesFirstRun(containerWidth, state, onBack, onPair, onSsh)

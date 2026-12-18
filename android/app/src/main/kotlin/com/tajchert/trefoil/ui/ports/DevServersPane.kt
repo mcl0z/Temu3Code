@@ -80,7 +80,7 @@ internal fun DevServersPaneLayout(
     val content by rememberUpdatedState(browserContent)
     // One browser for both layouts: crossing 840dp moves it, so the page keeps loading state and history. Another forward is another page.
     val slot = remember { movableContentOf { s: BrowserSlot -> key(s.url) { content(s.url, s.title, s.singleToolbar) } } }
-    BoxWithConstraints(modifier.fillMaxSize().background(c.bg)) {
+    BoxWithConstraints(modifier.fillMaxSize().background(c.screenBg)) {
         val wide = maxWidth >= AdaptiveSpec.ExpandedMinWidth.dp
         if (!wide) {
             if (browser != null) slot(BrowserSlot(browser.url, browser.title, singleToolbar = false))
@@ -109,7 +109,7 @@ private val ListWidth: Dp = 360.dp
 /** The right-hand pane while no page is open: one line and the existing "forward a port" action, with its existing enabled rule. */
 @Composable
 private fun NothingOpen(state: PortsUiState, onManual: () -> Unit) {
-    Box(Modifier.fillMaxSize().background(Tf.colors.bg), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxSize().background(Tf.colors.screenBg), contentAlignment = Alignment.Center) {
         Box(Modifier.widthIn(max = 400.dp)) {
             PortsEmptyState(TfIcons.Globe, tr("Open a dev server to see it here", "打开一个开发服务以在此预览"), body = null) {
                 // An empty list already offers the action in its own pane.
