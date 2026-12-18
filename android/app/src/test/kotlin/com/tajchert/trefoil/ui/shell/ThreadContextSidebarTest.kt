@@ -1,6 +1,9 @@
 package com.tajchert.trefoil.ui.shell
 
 import com.tajchert.trefoil.core.model.ContextWindowUsage
+import com.tajchert.trefoil.ui.conversationContentWidthDp
+import com.tajchert.trefoil.ui.conversationLayoutFor
+import com.tajchert.trefoil.ui.settings.ChatWidthMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -103,5 +106,23 @@ class ThreadContextSidebarTest {
         val usedOnly = ContextWindowUsage(usedTokens = 12_400L, maxTokens = null, usedPercentage = null)
         assertEquals("12k", formatContextSidebarRatio(usedOnly).lowercase())
         assertEquals(0f, contextSidebarFraction(usedOnly), 0.0001f)
+    }
+
+    @Test
+    fun subtractingContextSidebarWidthPreservesFullReadingColumnAndAlignsPadding() {
+        val totalPaneWidth = 1120f
+        val effectiveWidth = conversationContentWidthDp(totalPaneWidth, ThreadContextSidebarWidth.value)
+        assertEquals(848f, effectiveWidth, 0.001f)
+
+        val layout = conversationLayoutFor(effectiveWidth, ChatWidthMode.Comfortable)
+        assertTrue(layout.wide)
+        assertEquals(760f, layout.columnWidth, 0.001f)
+        // Real list width (848) minus 2 * contentPadding (44) equals the full 760dp reading column (matching the composer).
+        assertEquals(44f, layout.contentPadding, 0.001f)
+        assertEquals(760f, effectiveWidth - 2f * layout.contentPadding, 0.001f)
+
+        val fullLayout = conversationLayoutFor(effectiveWidth, ChatWidthMode.Full)
+        assertEquals(24f, fullLayout.contentPadding, 0.001f)
+        assertEquals(800f, fullLayout.columnWidth, 0.001f)
     }
 }

@@ -166,6 +166,7 @@ internal class IssueAwareUriHandler(private val delegate: UriHandler, private va
 private fun ConversationViewportContainer(
     isWatchMode: Boolean,
     chatWidth: com.tajchert.trefoil.ui.settings.ChatWidthMode,
+    reservedTrailingWidth: Dp = 0.dp,
     content: @Composable (ConversationLayout) -> Unit,
 ) {
     if (isWatchMode) {
@@ -178,8 +179,9 @@ private fun ConversationViewportContainer(
         }
     } else {
         BoxWithConstraints(Modifier.fillMaxSize()) {
-            val layout = remember(maxWidth, chatWidth) {
-                conversationLayoutFor(maxWidth.value, chatWidth)
+            val effectiveWidth = conversationContentWidthDp(maxWidth.value, reservedTrailingWidth.value)
+            val layout = remember(effectiveWidth, chatWidth) {
+                conversationLayoutFor(effectiveWidth, chatWidth)
             }
             content(layout)
         }
@@ -914,8 +916,14 @@ internal fun Conversation(
     val sharedSpinnerAngle = if (isWatchMode) LocalSharedWorkingSpinnerAngle.current else rememberSharedWorkingSpinnerAngle(hasActiveSpinners)
     val sharedShimmerProgress = if (isWatchMode) LocalSharedLiveStatusShimmerProgress.current else rememberSharedLiveStatusShimmerProgress(conversationWorking || streaming)
     // The layout follows the width of the pane this conversation is given, never the window: a pane under 600dp is the phone UI.
+    // Subtract the docked trailing sidebar width so timeline padding and ReadingDock align with the real reading column.
     val chatWidth = com.tajchert.trefoil.ui.settings.LocalClientAppearance.current.chatWidth
-    ConversationViewportContainer(isWatchMode = isWatchMode, chatWidth = chatWidth) { layout ->
+    val reservedTrailingWidth = if (!isWatchMode && trailingSidebar != null) com.tajchert.trefoil.ui.shell.ThreadContextSidebarWidth else 0.dp
+    ConversationViewportContainer(
+        isWatchMode = isWatchMode,
+        chatWidth = chatWidth,
+        reservedTrailingWidth = reservedTrailingWidth,
+    ) { layout ->
         val compactHeight = LocalCompactHeight.current
         CompositionLocalProvider(
             LocalFileDownloadUi provides fileDownloadUi,

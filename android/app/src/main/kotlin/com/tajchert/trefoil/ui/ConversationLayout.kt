@@ -50,6 +50,11 @@ private const val BubbleColumnFraction = .86f
 private const val ChatWidthComfortableDp = 760f
 private const val ChatWidthWideDp = 1120f
 
+internal fun conversationContentWidthDp(
+    containerWidthDp: Float,
+    reservedTrailingWidthDp: Float = 0f,
+): Float = (containerWidthDp - reservedTrailingWidthDp.coerceAtLeast(0f)).coerceAtLeast(0f)
+
 internal fun conversationLayoutFor(
     containerWidthDp: Float,
     chatWidth: ChatWidthMode = ChatWidthMode.Comfortable,
