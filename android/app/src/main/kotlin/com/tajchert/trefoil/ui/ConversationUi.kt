@@ -2129,30 +2129,36 @@ internal fun ConversationComposer(
         val softwareKeyboard = LocalSoftwareKeyboardController.current
         val imeVisible = WindowInsets.ime.getBottom(imeDensity) > 0
         var fieldFocused by remember(envId, composerKey) { mutableStateOf(false) }
-        var containerHasFocus by remember(envId, composerKey) { mutableStateOf(false) }
-        var pointerInsideComposer by remember(envId, composerKey) { mutableStateOf(false) }
-        var collapseHold by remember(envId, composerKey) { mutableStateOf(false) }
+        var toolbarHasFocus by remember(envId, composerKey) { mutableStateOf(false) }
+        var toolbarPointerDown by remember(envId, composerKey) { mutableStateOf(false) }
+        var toolbarTapHold by remember(envId, composerKey) { mutableStateOf(false) }
         var pickerPopupOpen by remember(envId, composerKey) { mutableStateOf(false) }
         var sawImeInSession by remember(envId, composerKey) { mutableStateOf(false) }
         var prevImeVisible by remember(envId, composerKey) { mutableStateOf(imeVisible) }
         var manualExpand by remember(envId, composerKey) { mutableStateOf(false) }
-        val activeFocus = fieldFocused || containerHasFocus
-        val focusExpanded = activeFocus && !sawImeInSession
-        LaunchedEffect(focusExpanded, pointerInsideComposer) {
-            if (focusExpanded || pointerInsideComposer) {
-                collapseHold = true
-            } else if (collapseHold) {
-                // Keep stage 2 alive briefly across focus handoffs and IME dismissals triggered by
-                // tapping the model pill or toolbar buttons so Press -> Release -> onClick always lands.
-                delay(240)
-                collapseHold = false
+        val focusExpanded = (fieldFocused || toolbarHasFocus) && !sawImeInSession
+        LaunchedEffect(toolbarPointerDown, toolbarTapHold) {
+            if (!toolbarPointerDown && toolbarTapHold) {
+                // Keep stage 2 alive briefly after releasing a tap on the expanded toolbar
+                // so focus loss / IME hide cannot collapse the row before onClick lands.
+                delay(280)
+                toolbarTapHold = false
             }
         }
-        LaunchedEffect(imeVisible, focusExpanded, pointerInsideComposer, collapseHold, modelOpen, pickerPopupOpen, contextDialogOpen, fullText.isEmpty()) {
+        LaunchedEffect(
+            imeVisible,
+            focusExpanded,
+            toolbarPointerDown,
+            toolbarTapHold,
+            modelOpen,
+            pickerPopupOpen,
+            contextDialogOpen,
+            fullText.isEmpty(),
+        ) {
             if (imeVisible) sawImeInSession = true
-            val interacting = focusExpanded || pointerInsideComposer || collapseHold || modelOpen || pickerPopupOpen || contextDialogOpen
-            if ((!interacting && !imeVisible && fullText.isEmpty()) ||
-                (prevImeVisible && !imeVisible && !pointerInsideComposer && !collapseHold && !modelOpen && !pickerPopupOpen && !contextDialogOpen && fullText.isEmpty())
+            val toolbarInteracting = toolbarPointerDown || toolbarTapHold || modelOpen || pickerPopupOpen || contextDialogOpen
+            if ((!focusExpanded && !toolbarInteracting && !imeVisible && fullText.isEmpty()) ||
+                (prevImeVisible && !imeVisible && !toolbarInteracting && fullText.isEmpty())
             ) {
                 manualExpand = false
             }
@@ -2160,8 +2166,8 @@ internal fun ConversationComposer(
         }
         val composerExpanded = imeVisible ||
             focusExpanded ||
-            pointerInsideComposer ||
-            collapseHold ||
+            toolbarPointerDown ||
+            toolbarTapHold ||
             manualExpand ||
             modelOpen ||
             pickerPopupOpen ||
@@ -2171,6 +2177,20 @@ internal fun ConversationComposer(
             draft != null ||
             slashMenuVisible ||
             activeMentionTrigger != null
+        val expandedToolbarPressGuard = Modifier.pointerInput(envId, composerKey) {
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                    val anyDown = event.changes.any { it.pressed }
+                    if (anyDown) {
+                        toolbarPointerDown = true
+                        toolbarTapHold = true
+                    } else if (toolbarPointerDown) {
+                        toolbarPointerDown = false
+                    }
+                }
+            }
+        }
         val stageDurationMs = if (reducedMotion) 0 else 200
         val stageEasing = ComposerEmphasizedDecelerate
         val stageProgress by animateFloatAsState(
@@ -2192,25 +2212,7 @@ internal fun ConversationComposer(
         val rowStartPad = androidx.compose.ui.unit.lerp(8.dp, 0.dp, stageProgress)
         val rowEndPad = androidx.compose.ui.unit.lerp(4.dp, if (expandedContextUsage != null) 6.dp else 0.dp, stageProgress)
         val rowVerticalPad = androidx.compose.ui.unit.lerp(3.dp, 0.dp, stageProgress)
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .onFocusChanged { containerHasFocus = it.hasFocus }
-                .pointerInput(envId, composerKey) {
-                    awaitPointerEventScope {
-                        while (true) {
-                            val event = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
-                            val anyDown = event.changes.any { it.pressed }
-                            if (pointerInsideComposer != anyDown) {
-                                pointerInsideComposer = anyDown
-                            }
-                            if (anyDown) {
-                                collapseHold = true
-                            }
-                        }
-                    }
-                },
-        ) {
+        Box(Modifier.fillMaxWidth()) {
             Surface(
                 Modifier.fillMaxWidth().padding(top = pillTopOverhang),
                 shape = RoundedCornerShape(composerCorner),
@@ -2305,15 +2307,19 @@ internal fun ConversationComposer(
                             cursorBrush = SolidColor(c.accent),
                             onTextLayout = fieldScroll.onTextLayout,
                             modifier = pasteAttachmentKeys.then(slashKeys).then(suggestionKeys).then(enterKeys).then(suggestionSwipe)
-                                .focusRequester(focus)
-                                .onFocusChanged { fieldFocused = it.isFocused }
-                                // Keep size animation only for hint line wraps once expanded so it never fights the stage 1<->2 transition.
-                                .then(if (composerExpanded && text.isEmpty() && !reducedMotion) Modifier.animateContentSize(tween(160, easing = stageEasing)) else Modifier)
                                 .weight(1f)
-                                .then(if (composerExpanded) fieldScroll.modifier else Modifier)
-                                .padding(start = fieldStartPadding, end = fieldEndPadding, top = fieldTopPadding, bottom = fieldBottomPadding),
+                                .then(fieldScroll.modifier(enabled = composerExpanded))
+                                .focusRequester(focus)
+                                .onFocusChanged { fieldFocused = it.hasFocus },
                             decorationBox = { inner ->
-                                Box {
+                                Box(
+                                    Modifier.padding(
+                                        start = fieldStartPadding,
+                                        end = fieldEndPadding,
+                                        top = fieldTopPadding,
+                                        bottom = fieldBottomPadding,
+                                    ),
+                                ) {
                                     if (text.isEmpty()) Text(
                                         composerPlaceholder(state, draft != null, compacting = compacting),
                                         Modifier.graphicsLayer { alpha = placeholderAlphaState.value }.then(if (ghostOn) Modifier.clearAndSetSemantics {} else Modifier),
@@ -2333,7 +2339,7 @@ internal fun ConversationComposer(
                                             )
                                         }
                                     }
-                                    Box(Modifier.padding(start = fieldIndent).then(if (composerExpanded) fieldScroll.textModifier else Modifier)) { inner() }
+                                    Box(Modifier.padding(start = fieldIndent).then(fieldScroll.textModifier)) { inner() }
                                 }
                             },
                         )
@@ -2352,7 +2358,7 @@ internal fun ConversationComposer(
                                     usage = usage,
                                     buttonSize = if (layout.wide) 48.dp else 44.dp,
                                     onClick = { contextDialogOpen = true },
-                                    modifier = Modifier.padding(top = if (showAnyBorderPill && !hasTopChips) 10.dp else 6.dp),
+                                    modifier = expandedToolbarPressGuard.padding(top = if (showAnyBorderPill && !hasTopChips) 10.dp else 6.dp),
                                 )
                             }
                         }
@@ -2442,7 +2448,21 @@ internal fun ConversationComposer(
                         enter = if (reducedMotion) EnterTransition.None else expandVertically(tween(stageDurationMs, easing = stageEasing), expandFrom = Alignment.Top) + fadeIn(tween(140, delayMillis = 50, easing = stageEasing)),
                         exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(stageDurationMs, easing = stageEasing), shrinkTowards = Alignment.Top) + fadeOut(tween(80)),
                     ) {
-                        Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 6.dp, top = if (layout.wide) 2.dp else 4.dp, bottom = if (layout.wide) 4.dp else 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        DisposableEffect(Unit) {
+                            onDispose {
+                                toolbarPointerDown = false
+                                toolbarHasFocus = false
+                            }
+                        }
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { toolbarHasFocus = it.hasFocus }
+                                .then(expandedToolbarPressGuard)
+                                .padding(start = 10.dp, end = 6.dp, top = if (layout.wide) 2.dp else 4.dp, bottom = if (layout.wide) 4.dp else 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
                             ComposerAttachButton(
                                 onAddUris = onAddAttachmentUris,
                                 enabled = state.canWrite && !state.busy && !waiting,

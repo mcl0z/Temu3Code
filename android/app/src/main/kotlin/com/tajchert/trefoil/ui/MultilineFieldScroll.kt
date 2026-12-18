@@ -55,7 +55,8 @@ internal class MultilineFieldScroll(internal val scroll: ScrollState) {
     internal var text: LayoutCoordinates? = null
     internal var maxHeight: Dp = Dp.Unspecified
     val onTextLayout: (TextLayoutResult) -> Unit = { layout = it }
-    val modifier: Modifier get() = Modifier.heightIn(max = maxHeight).verticalScroll(scroll).onPlaced { content = it }
+    val modifier: Modifier get() = modifier(enabled = true)
+    fun modifier(enabled: Boolean): Modifier = Modifier.heightIn(max = maxHeight).verticalScroll(scroll, enabled = enabled).onPlaced { content = it }
     val textModifier: Modifier = Modifier.onPlaced { text = it }
 
     /** How far down the scrolled content the text starts (the padding above it). */
