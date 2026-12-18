@@ -63,6 +63,7 @@ class MultiMachineInboxController(
     private var lastLiveSyncedAtMillis: Long? = null
     private var lastLiveEnvironmentId: String? = null
     private var visible: Boolean = false
+    private var scopedMachineIds: Set<String> = emptySet()
 
     private data class LiveInboxProjection(
         val environmentId: String?,
@@ -124,6 +125,7 @@ class MultiMachineInboxController(
     fun onEnvironmentsChanged(environments: List<SavedEnvironment>) {
         val validIds = environments.mapTo(HashSet()) { it.id }
         val toCancel = mutableListOf<Job>()
+        val scopeRefreshTargets = mutableListOf<SavedEnvironment>()
         synchronized(lock) {
             savedEnvironments = environments
             cachedShells.keys.retainAll(validIds)
@@ -138,26 +140,45 @@ class MultiMachineInboxController(
                     false
                 }
             }
+            val currentId = liveState.environment?.id
+            val now = clockMillis()
+            if (visible || scopedMachineIds.any { it != currentId && it in validIds }) {
+                for (env in environments) {
+                    if (!visible && env.id !in scopedMachineIds) continue
+                    if (shouldAutoRefreshInboxMachine(
+                            isCurrent = env.id == currentId,
+                            isSsh = env.ssh != null,
+                            lastAttemptAtMillis = lastAttemptAt[env.id],
+                            nowMillis = now,
+                        )
+                    ) {
+                        scopeRefreshTargets += env
+                    }
+                }
+            }
         }
         toCancel.forEach { it.cancel() }
         recompute()
         loadCachesFromDisk(environments)
+        scopeRefreshTargets.forEach { env -> launchShortRefresh(env, manual = false) }
     }
 
     /** Called by InboxScreen's DisposableEffect; triggers throttled auto-refresh only while visible. */
     fun setVisible(isVisible: Boolean) {
         val toCancel = mutableListOf<Job>()
         val targets = mutableListOf<SavedEnvironment>()
+        val keepScopeActive: Boolean
         synchronized(lock) {
             if (visible == isVisible) return
             visible = isVisible
-            if (!isVisible) {
+            val currentId = liveState.environment?.id
+            keepScopeActive = scopedMachineIds.any { it != currentId && savedEnvironments.any { env -> env.id == it } }
+            if (!isVisible && !keepScopeActive) {
                 toCancel += activeRefreshJobs.values
                 activeRefreshJobs.clear()
                 refreshingIds.clear()
-            } else {
+            } else if (isVisible) {
                 val now = clockMillis()
-                val currentId = liveState.environment?.id
                 for (env in savedEnvironments) {
                     if (shouldAutoRefreshInboxMachine(
                             isCurrent = env.id == currentId,
@@ -180,6 +201,70 @@ class MultiMachineInboxController(
         // Re-read disk caches first (fast, 0 network) in case another session updated them.
         loadCachesFromDisk(synchronized(lock) { savedEnvironments })
         targets.forEach { env -> launchShortRefresh(env, manual = false) }
+    }
+
+    /**
+     * Configures the multi-machine scope selected in the main thread list.
+     * When non-current machines are included, loads their disk caches immediately and performs
+     * throttled background shell refreshes (skipping SSH unless triggered manually).
+     */
+    fun setScopedMachineIds(ids: Set<String>) {
+        val toCancel = mutableListOf<Job>()
+        val targets = mutableListOf<SavedEnvironment>()
+        val shouldLoadCaches: Boolean
+        synchronized(lock) {
+            if (scopedMachineIds == ids) return
+            scopedMachineIds = ids
+            val currentId = liveState.environment?.id
+            val now = clockMillis()
+            val activeIds = if (visible) savedEnvironments.mapTo(HashSet()) { it.id } else ids
+            activeRefreshJobs.entries.removeAll { (envId, job) ->
+                if (envId !in activeIds) {
+                    toCancel += job
+                    refreshingIds.remove(envId)
+                    true
+                } else {
+                    false
+                }
+            }
+            shouldLoadCaches = ids.any { it != currentId }
+            if (shouldLoadCaches) {
+                for (env in savedEnvironments) {
+                    if (env.id !in ids) continue
+                    if (shouldAutoRefreshInboxMachine(
+                            isCurrent = env.id == currentId,
+                            isSsh = env.ssh != null,
+                            lastAttemptAtMillis = lastAttemptAt[env.id],
+                            nowMillis = now,
+                        )
+                    ) {
+                        targets += env
+                    }
+                }
+            }
+        }
+        toCancel.forEach { it.cancel() }
+        recompute()
+        if (shouldLoadCaches) {
+            loadCachesFromDisk(synchronized(lock) { savedEnvironments })
+            targets.forEach { env -> launchShortRefresh(env, manual = false) }
+        }
+    }
+
+    /** Manually refreshes a specific set of scoped machines (used by pull-to-refresh in multi-machine list). */
+    fun refreshMachines(environmentIds: Set<String>, includeSsh: Boolean = false) {
+        val currentId: String?
+        val targets: List<SavedEnvironment>
+        synchronized(lock) {
+            currentId = liveState.environment?.id
+            targets = savedEnvironments.filter { env ->
+                env.id in environmentIds && env.id != currentId && (includeSsh || env.ssh == null)
+            }
+        }
+        if (currentId != null && (environmentIds.isEmpty() || currentId in environmentIds)) {
+            onRefreshCurrent()
+        }
+        targets.forEach { env -> launchShortRefresh(env, manual = true) }
     }
 
     /** Manually refreshes one specific machine (supports SSH machines as well). */
@@ -265,7 +350,7 @@ class MultiMachineInboxController(
     private fun launchShortRefresh(environment: SavedEnvironment, manual: Boolean) {
         val job = synchronized(lock) {
             if (activeRefreshJobs[environment.id]?.isActive == true) return
-            if (!manual && !visible) return
+            if (!manual && !visible && environment.id !in scopedMachineIds) return
             if (savedEnvironments.none { it.id == environment.id }) return
             val now = clockMillis()
             if (!manual && !shouldAutoRefreshInboxMachine(

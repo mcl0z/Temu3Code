@@ -104,6 +104,8 @@ internal class DesktopAppModel(
     val promptTemplateChipsVisible: StateFlow<Boolean> = _promptTemplateChipsVisible.asStateFlow()
     private val _pinnedEnvironmentIds = MutableStateFlow(loadPinnedEnvironmentIds())
     val pinnedEnvironmentIds: StateFlow<Set<String>> = _pinnedEnvironmentIds.asStateFlow()
+    private val _scopedMachineIds = MutableStateFlow(loadCsvSetPref("scoped_machines"))
+    val scopedMachineIds: StateFlow<Set<String>> = _scopedMachineIds.asStateFlow()
     private val _pinnedBrowserHeaderThreads = MutableStateFlow(loadCsvSetPref("pinned_browser_header_threads"))
     val pinnedBrowserHeaderThreads: StateFlow<Set<String>> = _pinnedBrowserHeaderThreads.asStateFlow()
     private val _hiddenBrowserHeaderThreads = MutableStateFlow(loadCsvSetPref("hidden_browser_header_threads"))
@@ -138,7 +140,11 @@ internal class DesktopAppModel(
         readHostKeys = { withContext(Dispatchers.IO) { vault.readHostKeys() } },
         openSshTunnel = ::openInboxSshEndpoint,
         onRefreshCurrent = { refresh() },
-    )
+    ).also { controller ->
+        if (_scopedMachineIds.value.isNotEmpty()) {
+            controller.setScopedMachineIds(_scopedMachineIds.value)
+        }
+    }
     val inbox = inboxController.result
     val inboxRefreshing = inboxController.isRefreshingAny
     private val threadIconsFile = File(dataDir, "thread-icons.properties")
@@ -211,6 +217,18 @@ internal class DesktopAppModel(
         val current = _pinnedEnvironmentIds.value
         val next = if (environment.id in current) current - environment.id else current + environment.id
         persistPinnedEnvironmentIds(next)
+    }
+
+    fun setScopedMachines(ids: Set<String>) {
+        val cleaned = ids.filterTo(LinkedHashSet()) { it.isNotBlank() }
+        if (_scopedMachineIds.value == cleaned) return
+        _scopedMachineIds.value = cleaned
+        prefs.setString("scoped_machines", cleaned.joinToString(","))
+        inboxController.setScopedMachineIds(cleaned)
+    }
+
+    fun refreshScopedMachines(ids: Set<String>) {
+        inboxController.refreshMachines(ids, includeSsh = false)
     }
 
     private fun loadCsvSetPref(key: String): Set<String> =
@@ -2078,6 +2096,7 @@ internal class DesktopAppModel(
         restoredThreadSnapshots.removeAll { it.first == id }
         if (prefs.lastEnvironmentId == id) prefs.lastEnvironmentId = null
         if (id in _pinnedEnvironmentIds.value) persistPinnedEnvironmentIds(_pinnedEnvironmentIds.value - id)
+        if (id in _scopedMachineIds.value) setScopedMachines(_scopedMachineIds.value - id)
         connectionMutex.withLock {
             if (selectedEnvironment?.id == id || liveEnvironment?.id == id || state.value.environment?.id == id) {
                 autoReconnectJob?.cancel()

@@ -13,8 +13,15 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusTarget
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
@@ -154,6 +161,8 @@ import com.tajchert.trefoil.ui.settings.ClientAppearanceSettings
 import com.tajchert.trefoil.ui.settings.SettingsActions
 import com.tajchert.trefoil.ui.settings.SettingsScreen
 import com.tajchert.trefoil.ui.settings.SideThreadOpenMode
+import com.tajchert.trefoil.ui.settings.UI_ZOOM_STEP
+import com.tajchert.trefoil.ui.settings.normalizeUiZoom
 import com.tajchert.trefoil.ui.inbox.InboxRouteHost
 import com.tajchert.trefoil.ui.inbox.LocalInboxUi
 
@@ -760,8 +769,40 @@ fun TrefoilApp(
         Box(Modifier.fillMaxSize()) {
         AppBackgroundBackdrop(appearance = appearance, modifier = Modifier.fillMaxSize())
         Scaffold(containerColor = c.screenBg, contentColor = c.text, contentWindowInsets = WindowInsets(0)) { padding ->
+            val latestAppearance by rememberUpdatedState(appearance)
+            val latestOnUpdateAppearance by rememberUpdatedState(effectiveSettingsActions.onUpdateAppearance)
+            val handleRootKeyEvent: (KeyEvent) -> Boolean = remember(shortcutHost) {
+                { event ->
+                    val handledZoom = if (
+                        event.type == KeyEventType.KeyDown &&
+                        (event.isCtrlPressed || event.isMetaPressed) &&
+                        !event.isAltPressed
+                    ) {
+                        val cur = latestAppearance
+                        val curZoom = normalizeUiZoom(cur.uiZoom)
+                        when (event.key) {
+                            Key.Equals, Key.Plus, Key.NumPadAdd -> {
+                                val next = normalizeUiZoom(curZoom + UI_ZOOM_STEP)
+                                if (next != curZoom) latestOnUpdateAppearance(cur.copy(uiZoom = next))
+                                true
+                            }
+                            Key.Minus, Key.NumPadSubtract -> {
+                                val next = normalizeUiZoom(curZoom - UI_ZOOM_STEP)
+                                if (next != curZoom) latestOnUpdateAppearance(cur.copy(uiZoom = next))
+                                true
+                            }
+                            Key.Zero, Key.NumPad0 -> {
+                                if (curZoom != 1.0f) latestOnUpdateAppearance(cur.copy(uiZoom = 1.0f))
+                                true
+                            }
+                            else -> false
+                        }
+                    } else false
+                    handledZoom || shortcutHost.dispatch(event)
+                }
+            }
             // The window decides how many panes exist; every screen sizes itself from the container it is given.
-            BoxWithConstraints(Modifier.padding(padding).fillMaxSize().onPreviewKeyEvent(shortcutHost::dispatch)
+            BoxWithConstraints(Modifier.padding(padding).fillMaxSize().onPreviewKeyEvent(handleRootKeyEvent)
                 .onFocusChanged { rootHasFocus = it.hasFocus }.focusRequester(rootFocus).focusTarget()) {
                 // Without a machine there is no rail, so a split window's start region begins at the window edge (the hinge itself does not move).
                 // The target is attached once this subcomposition lays out; a field, Tab or a tap that took focus first keeps it.

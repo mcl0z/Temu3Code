@@ -382,6 +382,8 @@ class TrefoilViewModel internal constructor(
     val promptTemplateChipsVisible: StateFlow<Boolean> = _promptTemplateChipsVisible.asStateFlow()
     private val _pinnedEnvironmentIds = MutableStateFlow(loadPinnedEnvironmentIds())
     val pinnedEnvironmentIds: StateFlow<Set<String>> = _pinnedEnvironmentIds.asStateFlow()
+    private val _scopedMachineIds = MutableStateFlow(loadStringSetPref(SCOPED_MACHINES_KEY))
+    val scopedMachineIds: StateFlow<Set<String>> = _scopedMachineIds.asStateFlow()
     private val _pinnedBrowserHeaderThreads = MutableStateFlow(loadStringSetPref(PINNED_BROWSER_HEADER_THREADS_KEY))
     val pinnedBrowserHeaderThreads: StateFlow<Set<String>> = _pinnedBrowserHeaderThreads.asStateFlow()
     private val _hiddenBrowserHeaderThreads = MutableStateFlow(loadStringSetPref(HIDDEN_BROWSER_HEADER_THREADS_KEY))
@@ -434,6 +436,9 @@ class TrefoilViewModel internal constructor(
 
     init {
         client.setWatchCompactMode(watchMode)
+        if (!watchMode && _scopedMachineIds.value.isNotEmpty()) {
+            inboxController.setScopedMachineIds(_scopedMachineIds.value)
+        }
         viewModelScope.launch {
             client.state
                 .distinctUntilChanged { old, new ->
@@ -534,6 +539,18 @@ class TrefoilViewModel internal constructor(
         val current = _pinnedEnvironmentIds.value
         val next = if (environment.id in current) current - environment.id else current + environment.id
         persistPinnedEnvironmentIds(next)
+    }
+
+    fun setScopedMachines(ids: Set<String>) {
+        val cleaned = ids.filterTo(LinkedHashSet()) { it.isNotBlank() }
+        if (_scopedMachineIds.value == cleaned) return
+        _scopedMachineIds.value = cleaned
+        prefs.edit().putStringSet(SCOPED_MACHINES_KEY, cleaned).apply()
+        if (!watchMode) inboxController.setScopedMachineIds(cleaned)
+    }
+
+    fun refreshScopedMachines(ids: Set<String>) {
+        if (!watchMode) inboxController.refreshMachines(ids, includeSsh = false)
     }
 
     private fun loadStringSetPref(key: String): Set<String> =
@@ -2563,6 +2580,7 @@ class TrefoilViewModel internal constructor(
         clearSignInRejected(environment.id)
         if (prefs.getString(LAST_ENVIRONMENT, null) == environment.id) prefs.edit().remove(LAST_ENVIRONMENT).apply()
         if (environment.id in _pinnedEnvironmentIds.value) persistPinnedEnvironmentIds(_pinnedEnvironmentIds.value - environment.id)
+        if (environment.id in _scopedMachineIds.value) setScopedMachines(_scopedMachineIds.value - environment.id)
         connectionMutex.withLock {
             if (selectedEnvironment?.id == environment.id || state.value.environment?.id == environment.id) {
                 autoReconnectJob?.cancel(); autoReconnectJob = null; reconnectWhenOnline = null
@@ -3015,6 +3033,7 @@ class TrefoilViewModel internal constructor(
         const val PROMPT_TEMPLATES_KEY = "prompt_templates_json"
         const val PROMPT_TEMPLATE_CHIPS_VISIBLE_KEY = "prompt_template_chips_visible"
         const val PINNED_ENVIRONMENTS_KEY = "pinned_environments"
+        const val SCOPED_MACHINES_KEY = "scoped_machines"
         const val PINNED_BROWSER_HEADER_THREADS_KEY = "pinned_browser_header_threads"
         const val HIDDEN_BROWSER_HEADER_THREADS_KEY = "hidden_browser_header_threads"
         const val THREAD_READ_WATERMARKS_KEY = "thread_read_watermarks"

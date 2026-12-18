@@ -92,6 +92,7 @@ import com.tajchert.trefoil.ui.adaptive.TfTooltip
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.ThreadListChrome
 import com.tajchert.trefoil.ui.adaptive.focusRing
+import com.tajchert.trefoil.ui.inbox.LocalInboxUi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlin.coroutines.coroutineContext
@@ -145,35 +146,102 @@ internal fun ThreadListHeader(
     slice: ThreadListStateSlice, shell: ShellActions?, onSearch: () -> Unit,
     chrome: ThreadListChrome = ThreadListChrome(), compactHeight: Boolean = false,
     onStartSelection: (() -> Unit)? = null,
+    scopePickerExpanded: Boolean = false,
+    onScopePickerExpandedChange: ((Boolean) -> Unit)? = null,
 ) {
     val c = Tf.colors
+    val inboxUi = LocalInboxUi.current
+    val effectiveScopeIds = remember(inboxUi.savedEnvironments, slice.environment?.id, inboxUi.scopedMachineIds) {
+        resolveEffectiveScopedMachineIds(inboxUi.savedEnvironments, slice.environment?.id, inboxUi.scopedMachineIds)
+    }
+    val multiScopeAvailable = inboxUi.savedEnvironments.size > 1
+    val multiScopeActive = isMultiMachineScopeActive(effectiveScopeIds, slice.environment?.id)
+    var localScopeOpen by remember { mutableStateOf(false) }
+    val pickerOpen = if (onScopePickerExpandedChange != null) scopePickerExpanded else localScopeOpen
+    val setPickerOpen: (Boolean) -> Unit = { open ->
+        if (onScopePickerExpandedChange != null) onScopePickerExpandedChange(open) else localScopeOpen = open
+    }
+    val onMachinePillClick: () -> Unit = {
+        if (multiScopeAvailable) setPickerOpen(true) else shell?.onMachines?.invoke()
+    }
     var ringPickerOpen by remember { mutableStateOf(false) }
     val onLimitOrderChange = shell?.onLimitOrderChange
     val canConfigureRings = remember(onLimitOrderChange, slice.providers) {
         onLimitOrderChange != null && slice.providers.any { it.enabled && it.usageLimits?.windows?.any { w -> w.usedPercent.isFinite() } == true }
     }
     BoxWithConstraints {
-        val minHeight = if (compactHeight) 48.dp else 64.dp
+        val minHeight = if (compactHeight) 46.dp else 54.dp
         val listWidth = maxWidth
         val selectLabel = tr("Select threads", "批量选择")
         when {
-            chrome.railPresent -> Row(Modifier.fillMaxWidth().heightIn(min = minHeight).padding(start = 12.dp, end = 6.dp),
+            chrome.railPresent -> Row(Modifier.fillMaxWidth().heightIn(min = minHeight).padding(start = 10.dp, end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(slice.environment?.name ?: tr("Threads", "对话"), Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.headlineSmall,
-                    color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                TfIconButton(TfIcons.Search, tr("Search", "搜索"), onSearch, iconSize = 22.dp, tint = c.text, tooltip = tooltipWithShortcut(tr("Search threads", "搜索对话"), ShortcutId.SearchThreads))
-                if (onStartSelection != null) TfIconButton(TfIcons.Checklist, selectLabel, onStartSelection, iconSize = 20.dp, tint = c.text, tooltip = selectLabel)
+                Box(Modifier.weight(1f)) {
+                    if (multiScopeAvailable) {
+                        val scopeTitle = formatMachineScopePillTitle(
+                            effectiveScopeIds = effectiveScopeIds,
+                            savedEnvironments = inboxUi.savedEnvironments,
+                            currentEnvironment = slice.environment,
+                            compact = listWidth < 300.dp,
+                        )
+                        MachinePill(
+                            slice = slice,
+                            onClick = onMachinePillClick,
+                            showRoute = false,
+                            compact = true,
+                            labelOverride = scopeTitle,
+                            multiActive = multiScopeActive,
+                            multiRefreshing = multiScopeActive && inboxUi.isRefreshing,
+                        )
+                        MachineScopePickerMenu(
+                            expanded = pickerOpen,
+                            onDismiss = { setPickerOpen(false) },
+                            currentEnvironment = slice.environment,
+                            inboxUi = inboxUi,
+                            effectiveScopeIds = effectiveScopeIds,
+                            onManageMachines = { shell?.onMachines?.invoke() },
+                        )
+                    } else {
+                        Text(slice.environment?.name ?: tr("Threads", "对话"), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge,
+                            color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                TfIconButton(TfIcons.Search, tr("Search", "搜索"), onSearch, iconSize = 20.dp, tint = c.text, tooltip = tooltipWithShortcut(tr("Search threads", "搜索对话"), ShortcutId.SearchThreads))
+                if (onStartSelection != null) TfIconButton(TfIcons.Checklist, selectLabel, onStartSelection, iconSize = 19.dp, tint = c.text, tooltip = selectLabel)
                 chrome.onCollapse?.let { collapse ->
                     val hideLabel = tr("Hide thread list", "隐藏对话列表")
-                    TfIconButton(TfIcons.PanelLeft, hideLabel, collapse, iconSize = 22.dp, tint = c.text, tooltip = tooltipWithShortcut(hideLabel, ShortcutId.ToggleThreadList))
+                    TfIconButton(TfIcons.PanelLeft, hideLabel, collapse, iconSize = 20.dp, tint = c.text, tooltip = tooltipWithShortcut(hideLabel, ShortcutId.ToggleThreadList))
                 }
             }
             chrome != ThreadListChrome() -> {
                 val navigation = chrome.onOpenNavigation
-                Row(Modifier.fillMaxWidth().heightIn(min = minHeight).padding(start = if (navigation != null) 4.dp else 14.dp, end = 6.dp),
+                Row(Modifier.fillMaxWidth().heightIn(min = minHeight).padding(start = if (navigation != null) 4.dp else 12.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    if (navigation != null) TfIconButton(TfIcons.Menu, tr("Open navigation", "打开导航"), navigation, iconSize = 22.dp, tint = c.text, tooltip = tr("Navigation menu", "导航菜单"))
-                    Box(Modifier.weight(1f)) { MachinePill(slice, onClick = { shell?.onMachines?.invoke() }, showRoute = listWidth >= RouteIconMinWidth) }
+                    if (navigation != null) TfIconButton(TfIcons.Menu, tr("Open navigation", "打开导航"), navigation, iconSize = 21.dp, tint = c.text, tooltip = tr("Navigation menu", "导航菜单"))
+                    Box(Modifier.weight(1f)) {
+                        val scopeTitle = if (multiScopeActive) {
+                            formatMachineScopePillTitle(effectiveScopeIds, inboxUi.savedEnvironments, slice.environment, compact = listWidth < 320.dp)
+                        } else null
+                        MachinePill(
+                            slice = slice,
+                            onClick = onMachinePillClick,
+                            showRoute = !multiScopeActive && listWidth >= RouteIconMinWidth,
+                            compact = true,
+                            labelOverride = scopeTitle,
+                            multiActive = multiScopeActive,
+                            multiRefreshing = multiScopeActive && inboxUi.isRefreshing,
+                        )
+                        if (multiScopeAvailable) {
+                            MachineScopePickerMenu(
+                                expanded = pickerOpen,
+                                onDismiss = { setPickerOpen(false) },
+                                currentEnvironment = slice.environment,
+                                inboxUi = inboxUi,
+                                effectiveScopeIds = effectiveScopeIds,
+                                onManageMachines = { shell?.onMachines?.invoke() },
+                            )
+                        }
+                    }
                     shell?.onUsage?.let { openUsage ->
                         val arcs = rememberLimitArcs(slice.providers, shell.limitOrder)
                         val tooltip = rememberLimitArcsTooltip(arcs)
@@ -185,30 +253,46 @@ internal fun ThreadListHeader(
                             )
                         }
                     }
-                    TfIconButton(TfIcons.Search, tr("Search", "搜索"), onSearch, iconSize = 22.dp, tint = c.text, tooltip = tooltipWithShortcut(tr("Search threads", "搜索对话"), ShortcutId.SearchThreads))
-                    if (onStartSelection != null) TfIconButton(TfIcons.Checklist, selectLabel, onStartSelection, iconSize = 20.dp, tint = c.text, tooltip = selectLabel)
+                    TfIconButton(TfIcons.Search, tr("Search", "搜索"), onSearch, iconSize = 20.dp, tint = c.text, tooltip = tooltipWithShortcut(tr("Search threads", "搜索对话"), ShortcutId.SearchThreads))
+                    if (onStartSelection != null) TfIconButton(TfIcons.Checklist, selectLabel, onStartSelection, iconSize = 19.dp, tint = c.text, tooltip = selectLabel)
                     val collapse = chrome.onCollapse
                     if (collapse != null && listWidth >= CollapseMinWidth) {
                         val hideLabel = tr("Hide thread list", "隐藏对话列表")
-                        TfIconButton(TfIcons.PanelLeft, hideLabel, collapse, iconSize = 22.dp, tint = c.text, tooltip = tooltipWithShortcut(hideLabel, ShortcutId.ToggleThreadList))
+                        TfIconButton(TfIcons.PanelLeft, hideLabel, collapse, iconSize = 20.dp, tint = c.text, tooltip = tooltipWithShortcut(hideLabel, ShortcutId.ToggleThreadList))
                     } else if (navigation == null && shell != null) ShellMenuButton(slice.busy, shell, c.text)
                 }
             }
             else -> {
                 val compactBar = listWidth < 430.dp
-                val iconButtonSize = if (compactBar) 40.dp else 44.dp
+                val iconButtonSize = if (compactBar) 38.dp else 42.dp
                 Row(
                     Modifier.fillMaxWidth().height(minHeight).padding(start = if (compactBar) 12.dp else 14.dp, end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(if (compactBar) 0.dp else 2.dp),
                 ) {
                     Box(Modifier.weight(1f)) {
+                        val scopeTitle = if (multiScopeActive) {
+                            formatMachineScopePillTitle(effectiveScopeIds, inboxUi.savedEnvironments, slice.environment, compact = compactBar)
+                        } else null
                         MachinePill(
-                            slice,
-                            onClick = { shell?.onMachines?.invoke() },
-                            showRoute = listWidth >= RouteIconMinWidth && !compactBar,
-                            compact = compactBar,
+                            slice = slice,
+                            onClick = onMachinePillClick,
+                            showRoute = !multiScopeActive && listWidth >= RouteIconMinWidth && !compactBar,
+                            compact = true,
+                            labelOverride = scopeTitle,
+                            multiActive = multiScopeActive,
+                            multiRefreshing = multiScopeActive && inboxUi.isRefreshing,
                         )
+                        if (multiScopeAvailable) {
+                            MachineScopePickerMenu(
+                                expanded = pickerOpen,
+                                onDismiss = { setPickerOpen(false) },
+                                currentEnvironment = slice.environment,
+                                inboxUi = inboxUi,
+                                effectiveScopeIds = effectiveScopeIds,
+                                onManageMachines = { shell?.onMachines?.invoke() },
+                            )
+                        }
                     }
                     shell?.onInbox?.let { openInbox -> InboxHeaderButton(shell.inboxNeedsYou, openInbox, size = if (compactBar) 38.dp else 44.dp) }
                     shell?.onUsage?.let { openUsage ->
@@ -494,7 +578,15 @@ internal fun MachinePill(state: ClientState, onClick: () -> Unit, showRoute: Boo
 }
 
 @Composable
-internal fun MachinePill(slice: ThreadListStateSlice, onClick: () -> Unit, showRoute: Boolean = true, compact: Boolean = false) {
+internal fun MachinePill(
+    slice: ThreadListStateSlice,
+    onClick: () -> Unit,
+    showRoute: Boolean = true,
+    compact: Boolean = false,
+    labelOverride: String? = null,
+    multiActive: Boolean = false,
+    multiRefreshing: Boolean = false,
+) {
     MachinePillContent(
         environment = slice.environment,
         busy = slice.busy,
@@ -503,6 +595,9 @@ internal fun MachinePill(slice: ThreadListStateSlice, onClick: () -> Unit, showR
         onClick = onClick,
         showRoute = showRoute,
         compact = compact,
+        labelOverride = labelOverride,
+        multiActive = multiActive,
+        multiRefreshing = multiRefreshing,
     )
 }
 
@@ -515,31 +610,52 @@ private fun MachinePillContent(
     onClick: () -> Unit,
     showRoute: Boolean,
     compact: Boolean,
+    labelOverride: String? = null,
+    multiActive: Boolean = false,
+    multiRefreshing: Boolean = false,
 ) {
     val c = Tf.colors
     val status = machineStatus(environment, busy, connection)
     val route = activeRoute?.takeIf { connection == ConnectionStatus.Connected }
-    val switchLabel = tr("Switch machine", "切换设备")
+    val switchLabel = if (multiActive) tr("Select machines", "选择聚合设备") else tr("Switch machine", "切换设备")
+    val displayTitle = labelOverride ?: environment?.name ?: tr("Machines", "设备")
     val pillState = listOfNotNull(
-        environment?.name ?: tr("No machine", "无设备"),
+        displayTitle,
         status.label,
         route?.renderViaText?.invoke(),
     ).joinToString(tr(", ", "，"))
-    Surface(onClick = onClick, shape = RoundedCornerShape(20.dp), color = c.s2, contentColor = c.text,
-        modifier = Modifier.focusRing(RoundedCornerShape(20.dp)).handPointer().semantics {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(18.dp),
+        color = if (multiActive) c.accentSoft else c.s2,
+        contentColor = c.text,
+        border = if (multiActive) BorderStroke(1.dp, c.accent.copy(alpha = 0.45f)) else null,
+        modifier = Modifier.focusRing(RoundedCornerShape(18.dp)).handPointer().testTag("machine-scope-pill").semantics {
             contentDescription = switchLabel
             stateDescription = pillState
-        }) {
+        },
+    ) {
         Row(
-            Modifier.height(if (compact) 36.dp else 40.dp).padding(start = if (compact) 10.dp else 14.dp, end = if (compact) 8.dp else 12.dp),
+            Modifier.height(if (compact) 34.dp else 38.dp).padding(start = if (compact) 10.dp else 12.dp, end = if (compact) 8.dp else 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            StatusDot(status.color(c))
-            Text(environment?.name ?: tr("Machines", "设备"), Modifier.weight(1f, fill = false), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = if (compact) 14.sp else 15.sp,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (multiRefreshing) {
+                Md3MorphingLoadingIndicator(size = 13.dp, color = c.accent)
+            } else {
+                StatusDot(if (multiActive) c.accent else status.color(c))
+            }
+            Text(
+                displayTitle,
+                Modifier.weight(1f, fill = false),
+                fontFamily = TrefoilType.uiFontFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = if (compact) 13.5.sp else 14.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             if (route != null && showRoute) route.renderIcon(c.muted)
-            Icon(TfIcons.ChevronDown, null, Modifier.size(16.dp))
+            Icon(TfIcons.ChevronDown, null, Modifier.size(15.dp))
         }
     }
 }
@@ -568,32 +684,62 @@ internal fun ThreadSearchField(query: String, onQuery: (String) -> Unit, close: 
 /* ---------- Chips ---------- */
 
 @Composable
-internal fun ThreadFilterChips(filter: ThreadFilter, counts: Map<ThreadFilter, Int>, projects: List<Project>, project: Project?, onFilter: (ThreadFilter) -> Unit, onProject: (String?) -> Unit,
-                               /** Shell chrome only. Fades the strip where it scrolls, spaces chips 6dp, tightens the chips (10dp inner padding) and the start inset (12dp) so a 336-340dp list peeks the Project chip, and centres them in the 48dp strip. */
-                               tabletChrome: Boolean = false) {
+internal fun ThreadFilterChips(
+    filter: ThreadFilter,
+    counts: Map<ThreadFilter, Int>,
+    projects: List<Project>,
+    project: Project?,
+    onFilter: (ThreadFilter) -> Unit,
+    onProject: (String?) -> Unit,
+    /** Shell chrome only. Fades the strip where it scrolls, spaces chips 6dp, tightens the chips (10dp inner padding) and the start inset (12dp) so a 336-340dp list peeks the Project chip, and centres them in the 48dp strip. */
+    tabletChrome: Boolean = false,
+    scopedProjects: List<ScopedProjectChoice>? = null,
+    selectedScopedProjectKey: String? = null,
+    onScopedProject: ((String?) -> Unit)? = null,
+) {
     val c = Tf.colors
     var projectsOpen by remember { mutableStateOf(false) }
     val scroll = rememberScrollState()
     val pillState = rememberSlidingPillIndicatorState<ThreadFilter>()
-    // The 48dp strip is unchanged (4 + 36 + 8): centring the chips lets their 48dp touch area fit inside it without adding header height.
     Row(Modifier.fillMaxWidth()
-        .then(if (tabletChrome) Modifier.scrollEdgeFades(scroll, c.bg, ChipFadeWidth) else Modifier)
+        .then(if (tabletChrome && !c.hasBackdrop) Modifier.scrollEdgeFades(scroll, c.bg, ChipFadeWidth) else Modifier)
         .horizontalScroll(scroll)
-        .padding(start = if (tabletChrome) 8.dp else 16.dp, end = if (tabletChrome) 8.dp else 16.dp, top = if (tabletChrome) 6.dp else 4.dp, bottom = if (tabletChrome) 6.dp else 8.dp)
+        .padding(start = if (tabletChrome) 8.dp else 12.dp, end = if (tabletChrome) 8.dp else 12.dp, top = 2.dp, bottom = 6.dp)
         .slidingPillIndicator(pillState, filter, c.text),
-        horizontalArrangement = Arrangement.spacedBy(if (tabletChrome) 5.dp else 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        TfChip(tr("All", "全部"), { onFilter(ThreadFilter.All) }, Modifier.slidingPillItem(pillState, ThreadFilter.All), selected = filter == ThreadFilter.All, count = counts[ThreadFilter.All], dense = tabletChrome, drawSelectedContainer = false)
+        horizontalArrangement = Arrangement.spacedBy(if (tabletChrome) 5.dp else 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        TfChip(tr("All", "全部"), { onFilter(ThreadFilter.All) }, Modifier.slidingPillItem(pillState, ThreadFilter.All), selected = filter == ThreadFilter.All, count = counts[ThreadFilter.All], dense = true, drawSelectedContainer = false)
         TfChip(tr("Needs you", "需要处理"), { onFilter(if (filter == ThreadFilter.NeedsYou) ThreadFilter.All else ThreadFilter.NeedsYou) }, Modifier.slidingPillItem(pillState, ThreadFilter.NeedsYou), selected = filter == ThreadFilter.NeedsYou,
-            count = counts[ThreadFilter.NeedsYou], leading = { StatusDot(c.amber) }, dense = tabletChrome, drawSelectedContainer = false)
+            count = counts[ThreadFilter.NeedsYou], leading = { StatusDot(c.amber) }, dense = true, drawSelectedContainer = false)
         TfChip(tr("Working", "处理中"), { onFilter(if (filter == ThreadFilter.Working) ThreadFilter.All else ThreadFilter.Working) }, Modifier.slidingPillItem(pillState, ThreadFilter.Working), selected = filter == ThreadFilter.Working,
-            count = counts[ThreadFilter.Working], leading = { StatusDot(c.blue) }, dense = tabletChrome, drawSelectedContainer = false)
-        if (projects.isNotEmpty()) Box {
+            count = counts[ThreadFilter.Working], leading = { StatusDot(c.blue) }, dense = true, drawSelectedContainer = false)
+        if (scopedProjects != null && onScopedProject != null) {
+            if (scopedProjects.isNotEmpty()) Box {
+                val activeScoped = scopedProjects.firstOrNull { it.key == selectedScopedProjectKey }
+                TfChip(
+                    activeScoped?.displayLabel ?: tr("Project", "项目"),
+                    { projectsOpen = true },
+                    selected = activeScoped != null,
+                    trailing = { Icon(TfIcons.ChevronDown, null, Modifier.size(14.dp)) },
+                    dense = true,
+                )
+                DropdownMenu(projectsOpen, { projectsOpen = false }) {
+                    DropdownMenuItem(text = { Text(tr("All projects", "全部项目")) }, onClick = { onScopedProject(null); projectsOpen = false })
+                    scopedProjects.forEach { item ->
+                        DropdownMenuItem(
+                            text = { Text(item.displayLabel) },
+                            leadingIcon = { ProjectTile(item.project.title, size = 22.dp, key = item.project.id) },
+                            onClick = { onScopedProject(item.key); projectsOpen = false },
+                        )
+                    }
+                }
+            }
+        } else if (projects.isNotEmpty()) Box {
             TfChip(project?.title ?: tr("Project", "项目"), { projectsOpen = true }, selected = project != null,
-                trailing = { Icon(TfIcons.ChevronDown, null, Modifier.size(14.dp)) }, dense = tabletChrome)
+                trailing = { Icon(TfIcons.ChevronDown, null, Modifier.size(14.dp)) }, dense = true)
             DropdownMenu(projectsOpen, { projectsOpen = false }) {
                 DropdownMenuItem(text = { Text(tr("All projects", "全部项目")) }, onClick = { onProject(null); projectsOpen = false })
                 projects.forEach { item ->
-                    DropdownMenuItem(text = { Text(item.title) }, leadingIcon = { ProjectTile(item.title, size = 24.dp, key = item.id) },
+                    DropdownMenuItem(text = { Text(item.title) }, leadingIcon = { ProjectTile(item.title, size = 22.dp, key = item.id) },
                         onClick = { onProject(item.id); projectsOpen = false })
                 }
             }
@@ -635,7 +781,7 @@ internal fun ShelfLabel(
     val shelfDescription = tr("$title shelf", "${displayTitle}分组")
     val expandedState = if (open) tr("Expanded", "已展开") else tr("Collapsed", "已折叠")
     Row(modifier.fillMaxWidth().focusRing().handPointer(enabled).clickable(enabled = enabled, onClick = toggle).semantics { contentDescription = shelfDescription; stateDescription = expandedState; heading() }
-        .padding(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 3.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             Modifier.weight(1f),
             verticalAlignment = Alignment.CenterVertically,
@@ -678,7 +824,7 @@ internal fun FoldedShelfRow(
         label = "fold",
     )
     Row(modifier.fillMaxWidth().focusRing().handPointer(enabled).clickable(enabled = enabled, onClick = toggle).semantics { contentDescription = shelfDescription; stateDescription = expandedState }
-        .padding(horizontal = 12.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        .padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Icon(TfIcons.Settled, null, Modifier.size(18.dp), tint = c.muted)
         Text(displayTitle, fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = c.muted)
         RollingNumberText(
@@ -915,6 +1061,10 @@ internal fun ThreadRow(
     onMarkRead: ((ThreadSummary) -> Unit)? = null,
     canEditGroup: Boolean = false,
     onEditGroup: ((ThreadGroupRow) -> Unit)? = null,
+    machineBadgeName: String? = null,
+    machineBadgeIsSsh: Boolean = false,
+    machineSwitching: Boolean = false,
+    actionsMenuEnabled: Boolean = true,
     modifier: Modifier = Modifier,
     onSelect: (ThreadSummary) -> Unit,
 ) {
@@ -940,7 +1090,7 @@ internal fun ThreadRow(
     var menu by remember { mutableStateOf(false) }
     var menuMounted by rememberSaveable(env.environmentId, thread.id) { mutableStateOf(false) }
     var menuOffset by remember { mutableStateOf(RowMenuOffset) }
-    val hasMenu = env.environmentId != null && !selectionMode
+    val hasMenu = actionsMenuEnabled && env.environmentId != null && !selectionMode
     val hover = remember { MutableInteractionSource() }
     val hovered by hover.collectIsHoveredAsState()
     val density = LocalDensity.current
@@ -1103,8 +1253,10 @@ internal fun ThreadRow(
                 animationSpec = tween(120),
                 label = "threadRowBg",
             )
-            val rowGap = if (tabletChrome) 10.dp else 14.dp
-            // Selected and hovered rows are a 12dp container inset 8dp from the list edges (28dp when grouped under a connector line).
+            val rowGap = if (tabletChrome) 9.dp else 10.dp
+            val rowVerticalPad = if (compact) 6.dp else 8.dp
+            val tileSize = if (compact) 28.dp else 32.dp
+            // Compact T3-style 2-line thread row: crisp title + status/time on line 1, unified meta + machine/project/provider on line 2.
             Box(Modifier.fillMaxWidth()
                 .semantics {
                     this.selected = if (selectionMode) checked else selected
@@ -1126,7 +1278,7 @@ internal fun ThreadRow(
                         .fillMaxWidth()
                         .padding(start = (startInset - tintOuterPad).coerceAtLeast(0.dp), end = (edgeInset - tintOuterPad).coerceAtLeast(0.dp))
                         .drawWithCache {
-                            val cornerRadius = CornerRadius(12.dp.toPx())
+                            val cornerRadius = CornerRadius(10.dp.toPx())
                             onDrawBehind {
                                 val bg = rowBgState?.value ?: targetRowBg
                                 if (bg.alpha > 0f) {
@@ -1134,8 +1286,8 @@ internal fun ThreadRow(
                                 }
                             }
                         }
-                        .padding(horizontal = if (tabletChrome) 8.dp else 12.dp, vertical = if (compact) 8.dp else if (tabletChrome) 10.dp else 12.dp),
-                    verticalAlignment = Alignment.Top,
+                        .padding(horizontal = if (tabletChrome) 8.dp else 10.dp, vertical = rowVerticalPad),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     AnimatedVisibility(
                         visible = selectionMode,
@@ -1153,84 +1305,144 @@ internal fun ThreadRow(
                         BulkSelectionCheckCircle(
                             checked = checked,
                             enabled = selectable,
-                            modifier = Modifier.padding(top = if (compact) 5.dp else 9.dp, end = rowGap),
+                            modifier = Modifier.padding(end = rowGap),
                         )
                     }
                     ThreadAvatarTile(
                         environmentId = env.environmentId,
                         threadId = thread.id,
                         fallbackTitle = project?.title ?: "?",
-                        size = if (compact) 32.dp else 40.dp,
+                        size = tileSize,
                         key = project?.id ?: thread.projectId,
                         capFontScale = tabletChrome,
                     )
                     Spacer(Modifier.width(rowGap))
-                    Column(Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
                                 title,
                                 Modifier.weight(1f),
-                                style = if (unread) TrefoilType.rowTitle.copy(fontWeight = FontWeight.SemiBold) else TrefoilType.rowTitle,
+                                style = TrefoilType.rowTitle.copy(
+                                    fontSize = 14.5.sp,
+                                    lineHeight = 19.sp,
+                                    fontWeight = if (unread || selected) FontWeight.SemiBold else FontWeight.Medium,
+                                ),
                                 color = c.text,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             RowSnoozeBadge(thread.snoozedUntil, minuteClock)
                             pressureNote?.let { HostPressureRowIcon(it) }
-                            RowTime(
-                                indicator = indicator,
-                                mark = mark,
-                                statusAnchorMillis = statusAnchorMillis,
-                                rowTimeAnchorMillis = rowTimeAnchorMillis,
-                                minuteClock = minuteClock,
-                                unread = unread,
-                                hideDoneDot = inRecentShelf && !unread,
-                            )
+                            if (machineSwitching) {
+                                Md3MorphingLoadingIndicator(size = 14.dp, color = c.accent)
+                            } else {
+                                RowTime(
+                                    indicator = indicator,
+                                    mark = mark,
+                                    statusAnchorMillis = statusAnchorMillis,
+                                    rowTimeAnchorMillis = rowTimeAnchorMillis,
+                                    minuteClock = minuteClock,
+                                    unread = unread,
+                                    hideDoneDot = inRecentShelf && !unread,
+                                )
+                            }
                         }
                         val preview = remember(thread.latestMessage) {
                             thread.latestMessage.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
                         }
                         val needs = indicator.kind in NeedsYouIndicatorKinds
-                        // An unsent reply replaces the latest message unless the thread is open (its composer shows the text).
                         val draftLine = remember(replyDraft, selected) { replyDraft?.takeIf { !selected }?.let(::draftFirstLine) }
-                        when {
-                            draftLine != null && needs -> Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(indicator.label, style = TrefoilType.preview, color = c.amber, maxLines = 1, softWrap = false)
-                                Text(" · ", style = TrefoilType.preview, color = c.muted, maxLines = 1)
-                                DraftPreview(draftLine, Modifier.weight(1f, fill = false))
-                            }
-                            draftLine != null -> DraftPreview(draftLine)
-                            // The agent's status is unknown while the environment is not live: say so, keep the preview beside it.
-                            indicator.kind in ThreadConnectionKinds -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Icon(TfIcons.WifiOff, null, Modifier.size(14.dp), tint = c.muted)
-                                Text(indicator.label, style = TrefoilType.preview, color = c.muted, maxLines = 1, softWrap = false)
-                                if (preview != null) Text("· $preview", Modifier.weight(1f, fill = false), style = TrefoilType.preview, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                            // A waiting thread always names what it wants; the label keeps its width and the preview gives way.
-                            needs -> Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(indicator.label, style = TrefoilType.preview, color = c.amber, maxLines = 1, softWrap = false)
-                                if (preview != null) Text(" · $preview", Modifier.weight(1f, fill = false), style = TrefoilType.preview, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                            preview != null -> Text(preview, style = TrefoilType.preview, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            indicator.kind == "error" -> Text(indicator.label, style = TrefoilType.preview, color = c.red, maxLines = 1)
-                        }
-                        // Project name keeps its full width; only the branch gives way. The agent mark sits in a fixed slot at the row's bottom-right.
-                        // Compact height drops this meta row: two lines per thread.
-                        if (!compact) {
-                            val providerStack = remember(
-                                thread.providerInstanceId,
-                                thread.modelInstanceId,
-                                thread.providerInstanceHistory,
-                                env.providers,
-                            ) { threadProviders(thread, env.providers) }
-                            Row(Modifier.padding(top = 6.dp).heightIn(min = 24.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(project?.title ?: tr("Project", "项目"), style = TrefoilType.meta, color = c.muted, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-                                    thread.branch?.takeIf { it.isNotBlank() }?.let { branch ->
-                                        Icon(TfIcons.Branch, null, Modifier.size(14.dp), tint = c.muted)
-                                        Text(branch, Modifier.weight(1f, fill = false), style = TrefoilType.mono, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val providerStack = remember(
+                            thread.providerInstanceId,
+                            thread.modelInstanceId,
+                            thread.providerInstanceHistory,
+                            env.providers,
+                        ) { threadProviders(thread, env.providers) }
+                        val metaStyle = TrefoilType.meta.copy(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Normal)
+                        val projectLabel = project?.title?.takeIf { it.isNotBlank() }
+                        val branchLabel = thread.branch?.takeIf { it.isNotBlank() }
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 18.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                if (machineBadgeName != null) {
+                                    ThreadRowMachineBadge(
+                                        environmentName = machineBadgeName,
+                                        isSsh = machineBadgeIsSsh,
+                                    )
+                                }
+                                when {
+                                    draftLine != null && needs -> {
+                                        Text(indicator.label, style = metaStyle.copy(fontWeight = FontWeight.Medium), color = c.amber, maxLines = 1, softWrap = false)
+                                        Text("·", style = metaStyle, color = c.muted, maxLines = 1)
+                                        DraftPreview(draftLine, Modifier.weight(1f, fill = false))
+                                    }
+                                    draftLine != null -> {
+                                        DraftPreview(draftLine, Modifier.weight(1f, fill = false))
+                                    }
+                                    indicator.kind in ThreadConnectionKinds -> {
+                                        Icon(TfIcons.WifiOff, null, Modifier.size(12.dp), tint = c.muted)
+                                        Text(indicator.label, style = metaStyle, color = c.muted, maxLines = 1, softWrap = false)
+                                        if (projectLabel != null) {
+                                            Text("· $projectLabel", Modifier.weight(1f, fill = false), style = metaStyle, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                    needs -> {
+                                        Text(indicator.label, style = metaStyle.copy(fontWeight = FontWeight.Medium), color = c.amber, maxLines = 1, softWrap = false)
+                                        val secondary = preview ?: projectLabel
+                                        if (secondary != null) {
+                                            Text("· $secondary", Modifier.weight(1f, fill = false), style = metaStyle, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                    indicator.kind == "error" -> {
+                                        Text(indicator.label, style = metaStyle.copy(fontWeight = FontWeight.Medium), color = c.red, maxLines = 1, softWrap = false)
+                                        val secondary = projectLabel ?: preview
+                                        if (secondary != null) {
+                                            Text("· $secondary", Modifier.weight(1f, fill = false), style = metaStyle, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                    else -> {
+                                        if (projectLabel != null) {
+                                            Text(
+                                                projectLabel,
+                                                style = metaStyle.copy(fontWeight = FontWeight.Medium),
+                                                color = c.muted,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        if (branchLabel != null) {
+                                            Icon(TfIcons.Branch, null, Modifier.size(12.dp), tint = c.muted.copy(alpha = 0.8f))
+                                            Text(
+                                                branchLabel,
+                                                Modifier.weight(1f, fill = false),
+                                                style = TrefoilType.mono.copy(fontSize = 11.5.sp),
+                                                color = c.muted.copy(alpha = 0.85f),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        } else if (preview != null) {
+                                            val prefix = if (projectLabel != null) "· " else ""
+                                            Text(
+                                                "$prefix$preview",
+                                                Modifier.weight(1f, fill = false),
+                                                style = metaStyle,
+                                                color = c.muted.copy(alpha = 0.82f),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
                                     }
                                 }
+                            }
+                            if (providerStack.isNotEmpty()) {
                                 ThreadProviderStack(providerStack, env.providers)
                             }
                         }
@@ -1333,7 +1545,7 @@ private fun RowSnoozeBadge(snoozedUntil: String?, minuteClock: State<Long>) {
 internal data class SelectedBar(val top: Dp, val height: Dp)
 
 /** Selected-row accent bar: anchored to the project tile (tile top 12dp, or 8dp compact, plus centring on the tile). */
-internal fun tileBarTop(compact: Boolean) = if (compact) SelectedBar(14.dp, 20.dp) else SelectedBar(20.dp, 24.dp)
+internal fun tileBarTop(compact: Boolean) = if (compact) SelectedBar(12.dp, 16.dp) else SelectedBar(15.dp, 18.dp)
 
 /** Where the actions menu opens for a long-press or an accessibility action: below the row, near its text. */
 private val RowMenuOffset = DpOffset(74.dp, 0.dp)
@@ -1409,21 +1621,21 @@ internal fun DraftRowWithClock(
     val title = remember(draft.text) { draftFirstLine(draft) } ?: tr("Untitled draft", "未命名草稿")
     val rowDescription = tr("Draft in ${project.title}: $title", "${project.title} 中的草稿：$title")
     Row(modifier.fillMaxWidth().focusRing().handPointer().clickable(onClickLabel = tr("Open draft", "打开草稿"), onClick = onOpen).semantics(mergeDescendants = true) { contentDescription = rowDescription }
-        .padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
-        horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.Top) {
-        ProjectTile(project.title, size = 40.dp, key = project.id, capFontScale = tabletChrome)
-        Column(Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(TfIcons.Edit, null, Modifier.size(15.dp), tint = c.accent)
-                Text(title, Modifier.weight(1f), style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        .padding(start = if (tabletChrome) 12.dp else 18.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+        ProjectTile(project.title, size = 32.dp, key = project.id, capFontScale = tabletChrome)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(TfIcons.Edit, null, Modifier.size(14.dp), tint = c.accent)
+                Text(title, Modifier.weight(1f), style = TrefoilType.rowTitle.copy(fontSize = 14.5.sp, lineHeight = 19.sp, fontWeight = FontWeight.Medium), color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 DraftRowTime(draft.updatedAtMillis, minuteClock)
             }
-            Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(tr("Draft", "草稿"), style = TrefoilType.preview, color = c.accent, maxLines = 1, softWrap = false)
-                Text("· ${project.title}", Modifier.weight(1f, fill = false), style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text(tr("Draft", "草稿"), style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.accent, maxLines = 1, softWrap = false)
+                Text("· ${project.title}", Modifier.weight(1f, fill = false), style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
-        TfIconButton(TfIcons.Close, tr("Discard draft", "丢弃草稿"), onDiscard, Modifier.size(40.dp), iconSize = 18.dp, tint = c.muted)
+        TfIconButton(TfIcons.Close, tr("Discard draft", "丢弃草稿"), onDiscard, Modifier.size(36.dp), iconSize = 17.dp, tint = c.muted)
     }
 }
 
@@ -1541,15 +1753,15 @@ internal fun ThreadListLoading(rows: Int = 6) {
             .semantics(mergeDescendants = true) { contentDescription = loadingDesc },
     ) {
         repeat(rows) { index ->
-            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                Box(Modifier.size(40.dp).background(c.s2, SkeletonTileShape))
-                Column(Modifier.weight(1f).padding(top = 3.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(32.dp).background(c.s2, SkeletonTileShape))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.fillMaxWidth(if (index % 2 == 0) .62f else .48f).height(12.dp).background(c.s2, SkeletonBarShape))
+                        Box(Modifier.fillMaxWidth(if (index % 2 == 0) .58f else .44f).height(11.dp).background(c.s2, SkeletonBarShape))
                         Spacer(Modifier.weight(1f))
-                        Box(Modifier.width(28.dp).height(10.dp).background(c.s2, SkeletonBarShape))
+                        Box(Modifier.width(26.dp).height(9.dp).background(c.s2, SkeletonBarShape))
                     }
-                    Box(Modifier.fillMaxWidth(if (index % 3 == 1) .7f else .9f).height(10.dp).background(c.s2.copy(alpha = .6f), SkeletonBarShape))
+                    Box(Modifier.fillMaxWidth(if (index % 3 == 1) .62f else .78f).height(9.dp).background(c.s2.copy(alpha = .58f), SkeletonBarShape))
                 }
             }
         }

@@ -56,6 +56,7 @@ import com.tajchert.trefoil.ui.settings.MIN_CODE_FONT_SIZE_SP
 import com.tajchert.trefoil.ui.settings.MIN_UI_FONT_SCALE
 import com.tajchert.trefoil.ui.settings.TimestampFormatMode
 import com.tajchert.trefoil.ui.settings.normalizeFontWeightOffset
+import com.tajchert.trefoil.ui.settings.normalizeUiZoom
 import java.io.File
 import java.io.RandomAccessFile
 
@@ -801,9 +802,10 @@ fun TrefoilTheme(
         textLocaleList = textLocaleList,
     )
     val uiScale = appearance.fontScale.coerceIn(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
+    val uiZoom = normalizeUiZoom(appearance.uiZoom)
     val baseDensity = LocalDensity.current
-    val scaledDensity = remember(baseDensity.density, baseDensity.fontScale, uiScale) {
-        Density(density = baseDensity.density, fontScale = baseDensity.fontScale * uiScale)
+    val scaledDensity = remember(baseDensity.density, baseDensity.fontScale, uiScale, uiZoom) {
+        Density(density = baseDensity.density * uiZoom, fontScale = baseDensity.fontScale * uiScale)
     }
     val colorScheme = remember(tokens) { tokens.toMaterial() }
     val typography = remember(uiFontFamily, textLocaleList, fontWeightOffset) { trefoilTypography(uiFontFamily, textLocaleList, fontWeightOffset) }

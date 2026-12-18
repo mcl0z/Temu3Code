@@ -31,12 +31,16 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.FormatSize
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -152,19 +156,34 @@ data class SettingsActions(
     val appVersionLabel: String = "v0.28.0-custom.18",
 )
 
-private enum class SettingsSection {
-    General,
-    Appearance,
-    Templates,
-    Providers,
-    Server,
-    About,
+private enum class SettingsGroup {
+    Preferences,
+    Workspace,
+    System,
+}
+
+@Composable
+private fun SettingsGroup.title(): String = when (this) {
+    SettingsGroup.Preferences -> tr("Preferences", "偏好设置")
+    SettingsGroup.Workspace -> tr("Workspace & agents", "工作区与代理")
+    SettingsGroup.System -> tr("System", "系统")
+}
+
+private enum class SettingsSection(val group: SettingsGroup) {
+    General(SettingsGroup.Preferences),
+    Appearance(SettingsGroup.Preferences),
+    Display(SettingsGroup.Preferences),
+    Templates(SettingsGroup.Workspace),
+    Providers(SettingsGroup.Workspace),
+    Server(SettingsGroup.Workspace),
+    About(SettingsGroup.System),
 }
 
 @Composable
 private fun SettingsSection.title(): String = when (this) {
     SettingsSection.General -> tr("General", "通用")
-    SettingsSection.Appearance -> tr("Appearance", "外观与排版")
+    SettingsSection.Appearance -> tr("Theme & backdrop", "主题与背景")
+    SettingsSection.Display -> tr("Zoom & typography", "缩放与排版")
     SettingsSection.Templates -> tr("Quick templates", "快捷模板")
     SettingsSection.Providers -> tr("Providers & models", "供应商与模型")
     SettingsSection.Server -> tr("Threads & server", "对话与服务端")
@@ -173,21 +192,40 @@ private fun SettingsSection.title(): String = when (this) {
 
 @Composable
 private fun SettingsSection.subtitle(): String = when (this) {
-    SettingsSection.General -> tr("Language, timestamps, notifications & diff defaults", "语言、时间格式、通知与变更默认项")
-    SettingsSection.Appearance -> tr("Theme, wallpaper, frosted glass, fonts & layout", "主题、壁纸背景、磨砂玻璃、字体与布局")
-    SettingsSection.Templates -> tr("Composer chips, / template commands & variables", "输入框胶囊、/ 模板命令与动态变量")
-    SettingsSection.Providers -> tr("Runtime status, upgrades, aliases & model visibility", "运行状态、升级、别名与模型显示")
+    SettingsSection.General -> tr("Language, timestamps, notifications & defaults", "语言、时间格式、通知与默认项")
+    SettingsSection.Appearance -> tr("16 color palettes, non-black ground & frosted wallpaper", "16 套主题、非纯黑底色与磨砂玻璃壁纸")
+    SettingsSection.Display -> tr("Page zoom (Ctrl +/-), fonts, weight & reading width", "网页级页面缩放、字体粗细与阅读宽度")
+    SettingsSection.Templates -> tr("Composer chips, / commands & variables", "输入框胶囊、/ 模板命令与动态变量")
+    SettingsSection.Providers -> tr("Runtime status, upgrades, aliases & visibility", "运行状态、升级、别名与模型管理")
     SettingsSection.Server -> tr("Default runtime mode, suggestions & server policies", "默认权限、提示词建议与服务端策略")
-    SettingsSection.About -> tr("Storage cleanup, connection diagnostics & version", "存储清理、连接诊断与版本信息")
+    SettingsSection.About -> tr("Storage cleanup, diagnostics & version", "存储清理、连接诊断与版本信息")
 }
 
 private fun SettingsSection.icon(): ImageVector = when (this) {
     SettingsSection.General -> Icons.Default.Tune
     SettingsSection.Appearance -> Icons.Default.Palette
+    SettingsSection.Display -> Icons.Default.FormatSize
     SettingsSection.Templates -> TfIcons.Bolt
     SettingsSection.Providers -> TfIcons.Sparkle
     SettingsSection.Server -> TfIcons.Server
     SettingsSection.About -> Icons.Default.Info
+}
+
+@Composable
+private fun SettingsSection.badgeSummary(
+    appearance: ClientAppearanceSettings,
+    state: ClientState,
+): String? = when (this) {
+    SettingsSection.General -> when (appearance.language) {
+        AppLanguageMode.System -> tr("System", "跟随系统")
+        AppLanguageMode.Chinese -> "中文"
+        AppLanguageMode.English -> "EN"
+    }
+    SettingsSection.Appearance -> appColorPaletteLabel(appearance.colorPalette).substringBefore("（").substringBefore(" (")
+    SettingsSection.Display -> "${(normalizeUiZoom(appearance.uiZoom) * 100f).roundToInt()}%"
+    SettingsSection.Providers -> state.models.size.takeIf { it > 0 }?.let { tr("$it models", "$it 模型") }
+    SettingsSection.About -> null
+    else -> null
 }
 
 @Composable
@@ -207,9 +245,12 @@ private fun SettingsSection.matches(query: String, state: ClientState): Boolean 
             "theme", "主题", "dark", "light", "深色", "浅色", "配色", "palette",
             "background", "背景", "wallpaper", "壁纸", "图片", "image",
             "blur", "模糊", "frost", "磨砂", "玻璃", "glass", "gray", "灰", "纯黑", "炭黑",
-            "font", "字体", "inter", "serif", "monospace", "jetbrains",
-            "scale", "字号", "缩放", "chat width", "阅读宽度",
-            "side thread", "子线程", "分屏",
+        )
+        SettingsSection.Display -> listOf(
+            title(), subtitle(),
+            "zoom", "缩放", "页面缩放", "放大", "缩小", "ctrl", "scale", "字号",
+            "font", "字体", "粗细", "weight", "inter", "serif", "monospace", "jetbrains",
+            "chat width", "阅读宽度", "side thread", "子线程", "分屏",
         )
         SettingsSection.Templates -> listOf(
             title(), subtitle(),
@@ -275,11 +316,13 @@ internal fun SettingsScreen(
                 SettingsSidebar(
                     sections = matchingSections,
                     selected = activeWideSection,
+                    appearance = appearance,
+                    state = state,
                     searchQuery = searchQuery,
                     onSearchChange = { searchQuery = it },
                     onSelect = { selectedSection = it },
                     onBack = if (showBack) onBack else null,
-                    modifier = Modifier.width(220.dp).fillMaxHeight(),
+                    modifier = Modifier.width(236.dp).fillMaxHeight(),
                 )
                 Box(Modifier.width(1.dp).fillMaxHeight().background(c.line))
                 SettingsDetailPane(
@@ -301,6 +344,8 @@ internal fun SettingsScreen(
                 if (opened == null) {
                     SettingsMobileMenu(
                         sections = matchingSections,
+                        appearance = appearance,
+                        actions = actions,
                         searchQuery = searchQuery,
                         onSearchChange = { searchQuery = it },
                         onOpenSection = { mobileOpenSection = it },
@@ -372,16 +417,16 @@ private fun SettingsTopBar(
 ) {
     val c = Tf.colors
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = if (onBack != null) 4.dp else 16.dp, vertical = 6.dp),
+        Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = if (onBack != null) 4.dp else 16.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (onBack != null) {
-            TfIconButton(TfIcons.Back, tr("Back", "返回"), onBack, iconSize = 22.dp, tint = c.text)
+            TfIconButton(TfIcons.Back, tr("Back", "返回"), onBack, iconSize = 21.dp, tint = c.text)
         }
         Column(Modifier.weight(1f).padding(start = if (onBack != null) 4.dp else 0.dp)) {
-            Text(title, Modifier.semantics { heading() }, style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(title, Modifier.semantics { heading() }, style = TrefoilType.rowTitle.copy(fontSize = 15.5.sp), color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (!subtitle.isNullOrBlank()) {
-                Text(subtitle, style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(subtitle, style = TrefoilType.meta.copy(fontSize = 11.5.sp), color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -391,6 +436,8 @@ private fun SettingsTopBar(
 private fun SettingsSidebar(
     sections: List<SettingsSection>,
     selected: SettingsSection,
+    appearance: ClientAppearanceSettings,
+    state: ClientState,
     searchQuery: String,
     onSearchChange: (String) -> Unit,
     onSelect: (SettingsSection) -> Unit,
@@ -398,24 +445,30 @@ private fun SettingsSidebar(
     modifier: Modifier = Modifier,
 ) {
     val c = Tf.colors
-    Column(modifier.background(c.rail).padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    val grouped = remember(sections) {
+        SettingsGroup.entries.mapNotNull { g ->
+            val items = sections.filter { it.group == g }
+            if (items.isEmpty()) null else g to items
+        }
+    }
+    Column(modifier.background(c.rail).padding(horizontal = 12.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (onBack != null) {
-                TfIconButton(TfIcons.Back, tr("Back", "返回"), onBack, Modifier.size(36.dp), iconSize = 20.dp, tint = c.text)
+                TfIconButton(TfIcons.Back, tr("Back", "返回"), onBack, Modifier.size(34.dp), iconSize = 19.dp, tint = c.text)
             }
             Text(
                 tr("Settings", "设置"),
                 Modifier.semantics { heading() },
-                style = MaterialTheme.typography.titleMedium,
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                 color = c.text,
             )
         }
         SettingsSearchField(searchQuery, onSearchChange)
-        if (sections.isEmpty()) {
+        if (grouped.isEmpty()) {
             Text(
                 tr("No matching sections", "无匹配设置项"),
                 style = TrefoilType.meta,
@@ -423,38 +476,71 @@ private fun SettingsSidebar(
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp),
             )
         } else {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                sections.forEach { section ->
-                    val isSelected = section == selected
-                    Surface(
-                        onClick = { onSelect(section) },
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (isSelected) c.s2 else Color.Transparent,
-                        contentColor = if (isSelected) c.text else c.muted,
-                        modifier = Modifier.fillMaxWidth().focusRing(RoundedCornerShape(10.dp)).handPointer()
-                            .semantics { this.selected = isSelected; role = Role.Tab },
-                    ) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Icon(
-                                section.icon(),
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                                tint = if (isSelected) c.accent else c.muted,
-                            )
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(top = 2.dp, bottom = 12.dp),
+            ) {
+                grouped.forEach { (group, items) ->
+                    item(key = "group:${group.name}") {
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(
-                                section.title(),
-                                style = TrefoilType.meta.copy(
-                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                    fontSize = 13.5.sp,
-                                ),
-                                color = if (isSelected) c.text else c.muted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                group.title().uppercase(Locale.ROOT),
+                                style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                                color = c.muted.copy(alpha = 0.78f),
+                                modifier = Modifier.padding(start = 10.dp, bottom = 3.dp),
                             )
+                            items.forEach { section ->
+                                val isSelected = section == selected
+                                val badge = section.badgeSummary(appearance, state)
+                                Surface(
+                                    onClick = { onSelect(section) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (isSelected) c.accentSoft else Color.Transparent,
+                                    contentColor = if (isSelected) c.text else c.muted,
+                                    modifier = Modifier.fillMaxWidth().focusRing(RoundedCornerShape(10.dp)).handPointer()
+                                        .semantics { this.selected = isSelected; role = Role.Tab },
+                                ) {
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                                    ) {
+                                        Box(
+                                            Modifier
+                                                .width(3.dp)
+                                                .height(16.dp)
+                                                .clip(RoundedCornerShape(2.dp))
+                                                .background(if (isSelected) c.accent else Color.Transparent),
+                                        )
+                                        Icon(
+                                            section.icon(),
+                                            contentDescription = null,
+                                            modifier = Modifier.size(17.dp),
+                                            tint = if (isSelected) c.accent else c.muted,
+                                        )
+                                        Text(
+                                            section.title(),
+                                            style = TrefoilType.meta.copy(
+                                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                                fontSize = 13.5.sp,
+                                            ),
+                                            color = if (isSelected) c.text else c.muted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        if (badge != null) {
+                                            Text(
+                                                badge,
+                                                style = TrefoilType.meta.copy(fontSize = 11.sp),
+                                                color = if (isSelected) c.accent else c.muted.copy(alpha = 0.78f),
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -466,6 +552,8 @@ private fun SettingsSidebar(
 @Composable
 private fun SettingsMobileMenu(
     sections: List<SettingsSection>,
+    appearance: ClientAppearanceSettings,
+    actions: SettingsActions,
     searchQuery: String,
     onSearchChange: (String) -> Unit,
     onOpenSection: (SettingsSection) -> Unit,
@@ -474,6 +562,13 @@ private fun SettingsMobileMenu(
     state: ClientState,
 ) {
     val c = Tf.colors
+    val grouped = remember(sections) {
+        SettingsGroup.entries.mapNotNull { g ->
+            val items = sections.filter { it.group == g }
+            if (items.isEmpty()) null else g to items
+        }
+    }
+    val zoomPct = (normalizeUiZoom(appearance.uiZoom) * 100f).roundToInt()
     Column(Modifier.fillMaxSize()) {
         SettingsTopBar(
             title = tr("Settings", "设置"),
@@ -483,8 +578,8 @@ private fun SettingsMobileMenu(
         HorizontalDivider(color = c.line)
         LazyColumn(
             Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             if (!settingsNotice.isNullOrBlank()) {
                 item { SettingsNoticeBanner(settingsNotice) }
@@ -492,7 +587,49 @@ private fun SettingsMobileMenu(
             item {
                 SettingsSearchField(searchQuery, onSearchChange)
             }
-            if (sections.isEmpty()) {
+            if (searchQuery.isBlank()) {
+                item(key = "overview-card") {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = c.s1,
+                        border = BorderStroke(1.dp, c.line),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                Modifier.size(38.dp).clip(RoundedCornerShape(11.dp)).background(c.accentSoft),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                TrefoilMark(Modifier.size(22.dp), color = c.accent)
+                            }
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        state.environment?.name ?: tr("Temu3Code", "Temu3Code"),
+                                        style = TrefoilType.rowTitle.copy(fontSize = 14.5.sp),
+                                        color = c.text,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    StatusDot(if (state.connection == ConnectionStatus.Connected) c.green else c.muted, size = 7.dp)
+                                }
+                                Text(
+                                    "${appColorPaletteLabel(appearance.colorPalette).substringBefore("（").substringBefore(" (")} · ${tr("Zoom", "缩放")} $zoomPct% · ${actions.appVersionLabel}",
+                                    style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                                    color = c.muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (grouped.isEmpty()) {
                 item {
                     SettingsCard {
                         Text(
@@ -503,31 +640,75 @@ private fun SettingsMobileMenu(
                     }
                 }
             } else {
-                sections.forEach { section ->
-                    item(key = section.name) {
-                        Surface(
-                            onClick = { onOpenSection(section) },
-                            shape = RoundedCornerShape(14.dp),
-                            color = c.s1,
-                            border = BorderStroke(1.dp, c.line),
-                            modifier = Modifier.fillMaxWidth().focusRing(RoundedCornerShape(14.dp)).handPointer(),
-                        ) {
-                            Row(
-                                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                grouped.forEach { (group, items) ->
+                    item(key = "mobile-group:${group.name}") {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                group.title(),
+                                style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                                color = c.muted,
+                                modifier = Modifier.padding(start = 6.dp),
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = c.s1,
+                                border = BorderStroke(1.dp, c.line),
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Box(
-                                    Modifier.size(36.dp).background(c.s2, RoundedCornerShape(10.dp)),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(section.icon(), null, Modifier.size(18.dp), tint = c.accent)
+                                Column(Modifier.fillMaxWidth()) {
+                                    items.forEachIndexed { idx, section ->
+                                        val badge = section.badgeSummary(appearance, state)
+                                        Row(
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .handPointer()
+                                                .clickable { onOpenSection(section) }
+                                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        ) {
+                                            Box(
+                                                Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(c.s2),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(section.icon(), null, Modifier.size(18.dp), tint = c.accent)
+                                            }
+                                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                                Text(
+                                                    section.title(),
+                                                    style = TrefoilType.rowTitle.copy(fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold),
+                                                    color = c.text,
+                                                )
+                                                Text(
+                                                    section.subtitle(),
+                                                    style = TrefoilType.meta.copy(fontSize = 12.sp),
+                                                    color = c.muted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            if (badge != null) {
+                                                Surface(shape = RoundedCornerShape(8.dp), color = c.s2) {
+                                                    Text(
+                                                        badge,
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                                        style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                                                        color = c.muted,
+                                                        maxLines = 1,
+                                                    )
+                                                }
+                                            }
+                                            Icon(TfIcons.ChevronRight, null, Modifier.size(17.dp), tint = c.muted.copy(alpha = 0.75f))
+                                        }
+                                        if (idx < items.lastIndex) {
+                                            HorizontalDivider(
+                                                color = c.line.copy(alpha = 0.7f),
+                                                thickness = 0.75.dp,
+                                                modifier = Modifier.padding(start = 60.dp),
+                                            )
+                                        }
+                                    }
                                 }
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(section.title(), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
-                                    Text(section.subtitle(), style = TrefoilType.meta, color = c.muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                }
-                                Icon(TfIcons.ChevronRight, null, Modifier.size(18.dp), tint = c.muted)
                             }
                         }
                     }
@@ -611,23 +792,36 @@ private fun SettingsDetailPane(
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 if (showHeader) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            section.title(),
-                            Modifier.semantics { heading() },
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = c.text,
-                        )
-                        Text(section.subtitle(), style = TrefoilType.preview, color = c.muted)
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            Modifier.size(38.dp).clip(RoundedCornerShape(11.dp)).background(c.accentSoft),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(section.icon(), null, Modifier.size(20.dp), tint = c.accent)
+                        }
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                section.title(),
+                                Modifier.semantics { heading() },
+                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = c.text,
+                            )
+                            Text(section.subtitle(), style = TrefoilType.meta, color = c.muted)
+                        }
                     }
-                    HorizontalDivider(color = c.line)
+                    HorizontalDivider(color = c.line.copy(alpha = 0.75f))
                 }
                 if (!actions.settingsNotice.isNullOrBlank()) {
                     SettingsNoticeBanner(actions.settingsNotice)
                 }
                 when (section) {
                     SettingsSection.General -> GeneralSettingsSection(appearance, actions, onRequestReset)
-                    SettingsSection.Appearance -> AppearanceSettingsSection(appearance, actions)
+                    SettingsSection.Appearance -> ThemeBackdropSettingsSection(appearance, actions)
+                    SettingsSection.Display -> DisplayTypographySettingsSection(appearance, actions)
                     SettingsSection.Templates -> PromptTemplatesSettingsContent()
                     SettingsSection.Providers -> ProvidersSettingsSection(state, actions, searchQuery)
                     SettingsSection.Server -> ServerSettingsSection(state, actions)
@@ -666,14 +860,14 @@ private fun SettingsCard(
 ) {
     val c = Tf.colors
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         color = c.s1,
         border = BorderStroke(1.dp, c.line),
         modifier = modifier.fillMaxWidth(),
     ) {
         Column(
-            Modifier.fillMaxWidth().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
             content = content,
         )
     }
@@ -892,7 +1086,7 @@ private fun GeneralSettingsSection(
 }
 
 @Composable
-private fun AppearanceSettingsSection(
+private fun ThemeBackdropSettingsSection(
     appearance: ClientAppearanceSettings,
     actions: SettingsActions,
 ) {
@@ -1401,6 +1595,162 @@ private fun AppearanceSettingsSection(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DisplayTypographySettingsSection(
+    appearance: ClientAppearanceSettings,
+    actions: SettingsActions,
+) {
+    val c = Tf.colors
+    val currentZoom = normalizeUiZoom(appearance.uiZoom)
+    val zoomPercent = (currentZoom * 100f).roundToInt()
+    val zoomPresets = listOf(0.80f, 0.90f, 1.00f, 1.10f, 1.25f)
+
+    SectionLabel(tr("Page zoom", "页面缩放（类似网页 Ctrl+ / -）"))
+    SettingsCard {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    Modifier.weight(1f).padding(end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        Modifier.size(32.dp).clip(RoundedCornerShape(9.dp)).background(c.accentSoft),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Default.ZoomIn, null, Modifier.size(18.dp), tint = c.accent)
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(tr("Page zoom", "全局页面缩放"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
+                        Text(
+                            if (actions.isDesktop) {
+                                tr("Scales UI, icons & spacing proportionally. Shortcuts: Ctrl/Cmd + / - / 0.", "等比缩放文字、图标、按钮与间距；支持 Ctrl/Cmd + / - / 0 快捷键。")
+                            } else {
+                                tr("Scales the entire interface proportionally (text, icons, buttons & spacing).", "像浏览器缩放一样等比缩放整个页面（文字、图标、按钮与间距）。")
+                            },
+                            style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                            color = c.muted,
+                        )
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Surface(shape = RoundedCornerShape(8.dp), color = c.accentSoft) {
+                        RollingNumberText(
+                            value = zoomPercent,
+                            suffix = "%",
+                            style = TrefoilType.mono.copy(fontWeight = FontWeight.SemiBold),
+                            color = c.accent,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        )
+                    }
+                    if (zoomPercent != 100) {
+                        TextButton(
+                            onClick = { actions.onUpdateAppearance(appearance.copy(uiZoom = 1.0f)) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.height(30.dp),
+                        ) {
+                            Text(tr("Reset", "重置"), style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.muted)
+                        }
+                    }
+                }
+            }
+
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Surface(
+                    onClick = {
+                        val next = normalizeUiZoom(currentZoom - UI_ZOOM_STEP)
+                        actions.onUpdateAppearance(appearance.copy(uiZoom = next))
+                    },
+                    enabled = currentZoom > MIN_UI_ZOOM + 0.001f,
+                    shape = RoundedCornerShape(10.dp),
+                    color = c.s2,
+                    border = BorderStroke(1.dp, c.line),
+                    modifier = Modifier.size(34.dp).handPointer(currentZoom > MIN_UI_ZOOM + 0.001f),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Default.Remove,
+                            tr("Zoom out", "缩小页面"),
+                            Modifier.size(16.dp),
+                            tint = if (currentZoom > MIN_UI_ZOOM + 0.001f) c.text else c.muted.copy(alpha = 0.4f),
+                        )
+                    }
+                }
+                Row(
+                    Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    zoomPresets.forEach { preset ->
+                        val presetPct = (preset * 100f).roundToInt()
+                        val selected = kotlin.math.abs(currentZoom - preset) < 0.005f
+                        Surface(
+                            onClick = { actions.onUpdateAppearance(appearance.copy(uiZoom = preset)) },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) c.accentSoft else c.s2,
+                            border = BorderStroke(1.dp, if (selected) c.accent else c.line),
+                            modifier = Modifier.weight(1f).height(34.dp).focusRing(RoundedCornerShape(10.dp)).handPointer(),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    "$presetPct%",
+                                    style = TrefoilType.mono.copy(
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    ),
+                                    color = if (selected) c.accent else c.text,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+                Surface(
+                    onClick = {
+                        val next = normalizeUiZoom(currentZoom + UI_ZOOM_STEP)
+                        actions.onUpdateAppearance(appearance.copy(uiZoom = next))
+                    },
+                    enabled = currentZoom < MAX_UI_ZOOM - 0.001f,
+                    shape = RoundedCornerShape(10.dp),
+                    color = c.s2,
+                    border = BorderStroke(1.dp, c.line),
+                    modifier = Modifier.size(34.dp).handPointer(currentZoom < MAX_UI_ZOOM - 0.001f),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Default.Add,
+                            tr("Zoom in", "放大页面"),
+                            Modifier.size(16.dp),
+                            tint = if (currentZoom < MAX_UI_ZOOM - 0.001f) c.text else c.muted.copy(alpha = 0.4f),
+                        )
+                    }
+                }
+            }
+
+            Slider(
+                value = currentZoom,
+                onValueChange = { raw ->
+                    actions.onUpdateAppearance(appearance.copy(uiZoom = normalizeUiZoom(raw)))
+                },
+                valueRange = MIN_UI_ZOOM..MAX_UI_ZOOM,
+                steps = ((MAX_UI_ZOOM - MIN_UI_ZOOM) / UI_ZOOM_STEP).roundToInt() - 1,
+                colors = SliderDefaults.colors(
+                    thumbColor = c.accent,
+                    activeTrackColor = c.accent,
+                    inactiveTrackColor = c.s3,
+                ),
+            )
         }
     }
 

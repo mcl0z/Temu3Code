@@ -86,6 +86,7 @@ data class InboxAggregationResult(
     val entries: List<InboxEntry> = emptyList(),
     val machines: List<InboxMachineStatus> = emptyList(),
     val counts: Map<InboxFilter, Int> = emptyMap(),
+    val snapshots: List<InboxMachineSnapshot> = emptyList(),
 ) {
     val totalNeedsYou: Int get() = counts[InboxFilter.NeedsYou] ?: 0
     val totalWorking: Int get() = counts[InboxFilter.Working] ?: 0

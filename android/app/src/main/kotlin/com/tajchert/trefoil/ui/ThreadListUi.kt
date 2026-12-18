@@ -48,6 +48,7 @@ import com.tajchert.trefoil.ui.shell.RegisterShortcut
 import com.tajchert.trefoil.ui.shell.ShortcutId
 import com.tajchert.trefoil.ui.adaptive.LocalCompactHeight
 import com.tajchert.trefoil.ui.adaptive.ThreadListChrome
+import com.tajchert.trefoil.ui.inbox.LocalInboxUi
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.core.session.ComposerDraft
 import com.tajchert.trefoil.core.session.ComposerDraftKey
@@ -862,6 +863,13 @@ internal fun ThreadList(
     onLoadOlder: (String?) -> Unit = {},
 ) {
     val envId = slice.environment?.id
+    val inboxUi = LocalInboxUi.current
+    val effectiveScopeIds = remember(inboxUi.savedEnvironments, envId, inboxUi.scopedMachineIds) {
+        resolveEffectiveScopedMachineIds(inboxUi.savedEnvironments, envId, inboxUi.scopedMachineIds)
+    }
+    val multiMachineMode = isMultiMachineScopeActive(effectiveScopeIds, envId)
+    var scopePickerOpen by remember { mutableStateOf(false) }
+    var scopedProjectKey by rememberSaveable { mutableStateOf<String?>(null) }
     var query by rememberSaveable(envId) { mutableStateOf("") }
     var searching by rememberSaveable(envId) { mutableStateOf(false) }
     // Ctrl+K / Ctrl+F: the Search button's state change, then the query field takes focus (an open field is just focused, not closed).
@@ -958,6 +966,37 @@ internal fun ThreadList(
     val counts = remember(shelves, olderUnloaded, trimmedQuery) {
         threadFilterCounts(shelves).let { if (olderUnloaded > 0 && trimmedQuery.isEmpty()) it + (ThreadFilter.All to it.getValue(ThreadFilter.All) + olderUnloaded) else it }
     }
+    val multiModel = remember(
+        multiMachineMode,
+        slice,
+        effectiveScopeIds,
+        inboxUi.savedEnvironments,
+        inboxUi.aggregation,
+        scopedProjectKey,
+        trimmedQuery,
+        filter,
+        fixedClock,
+        snoozeTick,
+    ) {
+        if (!multiMachineMode) null
+        else mergeMultiMachineThreads(
+            currentSlice = slice,
+            effectiveScopeIds = effectiveScopeIds,
+            savedEnvironments = inboxUi.savedEnvironments,
+            aggregation = inboxUi.aggregation,
+            selectedProjectKey = scopedProjectKey,
+            query = trimmedQuery,
+            filter = filter,
+            nowMillis = fixedClock ?: System.currentTimeMillis(),
+        )
+    }
+    LaunchedEffect(multiModel?.projects, scopedProjectKey) {
+        val list = multiModel?.projects ?: return@LaunchedEffect
+        if (scopedProjectKey != null && list.none { it.key == scopedProjectKey }) {
+            scopedProjectKey = null
+        }
+    }
+    val displayCounts = multiModel?.counts ?: counts
     val forceExpanded = trimmedQuery.isNotEmpty() || filter != ThreadFilter.All
     val visibleThreads = remember(sections, expanded, forceExpanded) {
         var singleOpen: List<ThreadSummary>? = null
@@ -984,8 +1023,11 @@ internal fun ThreadList(
             }
         }
     }
-    val selectableIdSet = remember(visibleThreads) { collectBulkSelectableThreadIdSet(visibleThreads) }
-    val canBulkSelect = slice.connection == ConnectionStatus.Connected &&
+    val selectableIdSet = remember(visibleThreads, multiMachineMode) {
+        if (multiMachineMode) emptySet() else collectBulkSelectableThreadIdSet(visibleThreads)
+    }
+    val canBulkSelect = !multiMachineMode &&
+        slice.connection == ConnectionStatus.Connected &&
         slice.canWriteThreads &&
         slice.environment != null &&
         selectableIdSet.isNotEmpty()
@@ -1029,12 +1071,39 @@ internal fun ThreadList(
             }
         }
     }
+    val multiSectionOutlines = remember(multiModel?.sections) {
+        val secs = multiModel?.sections ?: return@remember emptyMap<String, java.util.IdentityHashMap<ScopedThreadEntry, ThreadGroupRow>>()
+        buildMap(secs.size) {
+            for (sec in secs) {
+                if (sec.entries.isNotEmpty()) {
+                    put(sec.title, scopedThreadGroupRows(sec.entries))
+                }
+            }
+        }
+    }
+    val multiRecentUnreadKeys = remember(multiModel?.sections, readUi.readWatermarks, fixedClock) {
+        val recent = multiModel?.sections?.firstOrNull { it.title == "Recent" } ?: return@remember emptySet<String>()
+        val now = fixedClock ?: System.currentTimeMillis()
+        recent.entries
+            .filter { isThreadUnreadInRecent(it.environmentId, it.thread, readUi.readWatermarks, now) }
+            .mapTo(HashSet()) { it.stableKey }
+    }
     var editingGroup by remember(envId) { mutableStateOf<ThreadGroupRow?>(null) }
     val onUpdateGroup = shell?.onUpdateThreadGroup
-    val hasActiveSpinner = remember(visibleThreads, slice.connection) {
-        visibleThreads.any { thread ->
-            val mark = threadRowMark(thread, slice.connection)
-            mark == RowMark.Working || mark == RowMark.Waiting
+    val hasActiveSpinner = remember(visibleThreads, slice.connection, multiModel) {
+        if (multiModel != null) {
+            multiModel.sections.any { sec ->
+                sec.entries.any { entry ->
+                    val conn = if (entry.isCurrentMachine) slice.connection else ConnectionStatus.Connected
+                    val mark = threadRowMark(entry.thread, conn)
+                    mark == RowMark.Working || mark == RowMark.Waiting
+                }
+            }
+        } else {
+            visibleThreads.any { thread ->
+                val mark = threadRowMark(thread, slice.connection)
+                mark == RowMark.Working || mark == RowMark.Waiting
+            }
         }
     }
     val sharedSpinnerAngle = rememberSharedWorkingSpinnerAngle(hasActiveSpinner)
@@ -1154,6 +1223,8 @@ internal fun ThreadList(
                     chrome = chrome,
                     compactHeight = compactHeight,
                     onStartSelection = if (canBulkSelect) ({ bulkSelection = bulkSelection.enter() }) else null,
+                    scopePickerExpanded = scopePickerOpen,
+                    onScopePickerExpandedChange = { scopePickerOpen = it },
                 )
             }
         }
@@ -1175,21 +1246,75 @@ internal fun ThreadList(
                 ThreadSearchField(query, { query = it }) { query = ""; searching = false }
             }
         }
-        ThreadFilterChips(filter, counts, slice.projects, projects[projectId], { filter = it }, { projectId = it },
-            tabletChrome = isTabletChrome)
-        val loading = threadListLoading(slice)
-        val syncing = threadListSyncing(slice, isRefreshing)
-        val syncLabel = threadListSyncLabel(slice, isRefreshing)
+        ThreadFilterChips(
+            filter = filter,
+            counts = displayCounts,
+            projects = slice.projects,
+            project = projects[projectId],
+            onFilter = { filter = it },
+            onProject = { projectId = it },
+            tabletChrome = isTabletChrome,
+            scopedProjects = multiModel?.projects,
+            selectedScopedProjectKey = scopedProjectKey,
+            onScopedProject = if (multiModel != null) ({ scopedProjectKey = it }) else null,
+        )
+        if (multiModel != null) {
+            MultiMachineScopeStrip(
+                machines = multiModel.scopedMachines,
+                onRefreshMachine = inboxUi.onRefreshMachine,
+                onOpenPicker = { scopePickerOpen = true },
+                onResetToCurrent = {
+                    val onlyCurrent = envId?.let(::setOf).orEmpty()
+                    inboxUi.onSetScopedMachines(onlyCurrent)
+                    scopedProjectKey = null
+                },
+                tabletChrome = isTabletChrome,
+            )
+            inboxUi.openError?.let { err ->
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = c.red.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, c.red.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = if (isTabletChrome) 8.dp else 12.dp, vertical = 4.dp),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(err, style = TrefoilType.meta, color = c.red, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        IconButton(onClick = inboxUi.onDismissOpenError, modifier = Modifier.size(28.dp)) {
+                            Icon(TfIcons.Close, tr("Dismiss", "关闭"), Modifier.size(15.dp), tint = c.red)
+                        }
+                    }
+                }
+            }
+        }
+        val loading = if (multiModel != null) false else threadListLoading(slice)
+        val effectiveRefreshing = isRefreshing || (multiModel?.anyRefreshing == true)
+        val syncing = if (multiModel != null) multiModel.anyRefreshing else threadListSyncing(slice, isRefreshing)
+        val syncLabel = if (multiModel != null) {
+            tr("Syncing selected machines…", "正在同步已选设备会话…")
+        } else {
+            threadListSyncLabel(slice, isRefreshing)
+        }
         ThreadListSyncBanner(visible = syncing, label = syncLabel)
         val pullState = rememberPullToRefreshState()
         PullToRefreshBox(
-            isRefreshing = isRefreshing,
-            onRefresh = onRefresh,
+            isRefreshing = effectiveRefreshing,
+            onRefresh = {
+                if (multiModel != null) {
+                    onRefresh()
+                    inboxUi.onRefreshScoped(effectiveScopeIds)
+                } else {
+                    onRefresh()
+                }
+            },
             modifier = Modifier.weight(1f).fillMaxWidth(),
             state = pullState,
             indicator = {
                 Md3PullToRefreshIndicator(
-                    isRefreshing = isRefreshing,
+                    isRefreshing = effectiveRefreshing,
                     state = pullState,
                     modifier = Modifier.align(Alignment.TopCenter),
                 )
@@ -1213,6 +1338,117 @@ internal fun ThreadList(
             }
             val canEditGroups = onUpdateGroup != null
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = listBottomPadding)) {
+                if (multiModel != null) {
+                    if (multiModel.sections.isEmpty()) {
+                        if (multiModel.anyRefreshing && multiModel.totalListedCount == 0) {
+                            item(key = "multi-loading", contentType = "loading") { ThreadListLoading() }
+                        } else {
+                            item(key = "multi-empty", contentType = "empty") {
+                                ThreadListEmpty(searching = trimmedQuery.isNotEmpty() || filter != ThreadFilter.All || scopedProjectKey != null)
+                            }
+                        }
+                    }
+                    multiModel.sections.forEach { section ->
+                        val open = forceExpanded || section.title in expanded
+                        val toggle = { onToggleSection(section.title) }
+                        val isRecentSection = section.title == "Recent"
+                        val sectionUnreadCount = if (isRecentSection) multiRecentUnreadKeys.size else 0
+                        item(key = "multi-shelf:${section.title}", contentType = "shelf") {
+                            val shelfModifier = Modifier.animateItem(
+                                fadeInSpec = itemFadeInSpec,
+                                placementSpec = itemPlacementSpec,
+                                fadeOutSpec = itemFadeOutSpec,
+                            )
+                            if (section.folded) {
+                                FoldedShelfRow(
+                                    title = section.title,
+                                    count = section.entries.size,
+                                    open = open,
+                                    toggle = toggle,
+                                    enabled = !forceExpanded,
+                                    modifier = shelfModifier,
+                                )
+                            } else {
+                                ShelfLabel(
+                                    title = section.title,
+                                    count = section.entries.size,
+                                    open = open,
+                                    dot = if (section.title == "Needs you") c.amber else null,
+                                    unreadCount = sectionUnreadCount,
+                                    enabled = !forceExpanded,
+                                    modifier = shelfModifier,
+                                    toggle = toggle,
+                                )
+                            }
+                        }
+                        if (open) {
+                            val outlines = multiSectionOutlines[section.title]
+                            items(section.entries, key = { "scoped:${it.stableKey}" }, contentType = { "thread" }) { entry ->
+                                val isCurrent = entry.isCurrentMachine
+                                val entryEnv = if (isCurrent) {
+                                    rowEnv
+                                } else {
+                                    remember(entry.environmentId, slice.sidebarThreadGroupTint) {
+                                        ThreadRowEnv(
+                                            environmentId = entry.environmentId,
+                                            connection = ConnectionStatus.Connected,
+                                            canWriteThreads = false,
+                                            busy = false,
+                                            threadActionsConfigured = false,
+                                            providers = emptyList(),
+                                            sidebarThreadGroupTint = slice.sidebarThreadGroupTint,
+                                            hostPressure = null,
+                                        )
+                                    }
+                                }
+                                val rowUnread = isRecentSection && entry.stableKey in multiRecentUnreadKeys
+                                val isSwitching = !isCurrent &&
+                                    inboxUi.openingEnvironmentId == entry.environmentId &&
+                                    inboxUi.openingThreadId == entry.thread.id
+                                ThreadRowItem(
+                                    env = entryEnv,
+                                    thread = entry.thread,
+                                    project = entry.project,
+                                    minuteClock = sharedMinuteClock,
+                                    selected = isCurrent && entry.thread.id == selectedId,
+                                    onAction = onRowAction,
+                                    readMenuState = readMenuState,
+                                    replyDraft = if (isCurrent) replyDraftsByThreadId[entry.thread.id] else null,
+                                    tabletChrome = isTabletChrome,
+                                    outline = outlines?.get(entry),
+                                    selectionMode = false,
+                                    checked = false,
+                                    selectable = false,
+                                    unread = rowUnread,
+                                    inRecentShelf = isRecentSection,
+                                    canMarkRead = rowUnread,
+                                    onMarkRead = { thread ->
+                                        readUi.onMarkRead(entry.environmentId, thread.id, threadReadMarkTimestamp(thread))
+                                    },
+                                    canEditGroup = isCurrent && canEditGroups,
+                                    onEditGroup = if (isCurrent) onRowEditGroup else null,
+                                    machineBadgeName = entry.environmentName,
+                                    machineBadgeIsSsh = entry.isSsh,
+                                    machineSwitching = isSwitching,
+                                    actionsMenuEnabled = isCurrent,
+                                    modifier = Modifier.animateItem(
+                                        fadeInSpec = itemFadeInSpec,
+                                        placementSpec = itemPlacementSpec,
+                                        fadeOutSpec = itemFadeOutSpec,
+                                    ),
+                                    onSelect = { thread ->
+                                        readUi.onMarkRead(entry.environmentId, thread.id, threadReadMarkTimestamp(thread))
+                                        if (isCurrent) {
+                                            select(thread.id)
+                                        } else {
+                                            inboxUi.onOpenEntry(entry.environmentId, thread.id)
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                } else {
                 if (sections.isEmpty() && draftRows.isEmpty()) {
                     if (loading || (syncing && slice.threads.isEmpty())) {
                         item(key = "loading", contentType = "loading") { ThreadListLoading() }
@@ -1349,6 +1585,7 @@ internal fun ThreadList(
                         }
                     }
                 }
+                }
             }
             // The FAB sits at the end; the pill leaves room for it and for the system bars.
             androidx.compose.animation.AnimatedVisibility(
@@ -1438,6 +1675,10 @@ private fun ThreadRowItem(
     onMarkRead: ((ThreadSummary) -> Unit)? = null,
     canEditGroup: Boolean = false,
     onEditGroup: ((ThreadGroupRow) -> Unit)? = null,
+    machineBadgeName: String? = null,
+    machineBadgeIsSsh: Boolean = false,
+    machineSwitching: Boolean = false,
+    actionsMenuEnabled: Boolean = true,
     modifier: Modifier = Modifier,
     onSelect: (ThreadSummary) -> Unit,
 ) {
@@ -1461,6 +1702,10 @@ private fun ThreadRowItem(
         onMarkRead = onMarkRead,
         canEditGroup = canEditGroup,
         onEditGroup = onEditGroup,
+        machineBadgeName = machineBadgeName,
+        machineBadgeIsSsh = machineBadgeIsSsh,
+        machineSwitching = machineSwitching,
+        actionsMenuEnabled = actionsMenuEnabled,
         modifier = modifier,
         onSelect = onSelect,
     )

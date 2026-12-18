@@ -141,6 +141,7 @@ fun aggregateInbox(
             InboxFilter.Working to workingCount,
             InboxFilter.RecentlyCompleted to recentCount,
         ),
+        snapshots = orderedSnapshots,
     )
 }
 

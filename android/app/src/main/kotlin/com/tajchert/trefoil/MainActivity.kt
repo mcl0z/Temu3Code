@@ -906,7 +906,17 @@ private fun ProvideStandardLocals(
     val inboxRefreshing by model.inboxRefreshing.collectAsStateWithLifecycle()
     val inboxOpening by model.inboxOpening.collectAsStateWithLifecycle()
     val inboxOpenError by model.inboxOpenError.collectAsStateWithLifecycle()
-    val inboxUi = remember(inboxAggregation, inboxRefreshing, inboxOpening, inboxOpenError, model) {
+    val savedEnvironments by model.environments.collectAsStateWithLifecycle()
+    val scopedMachineIds by model.scopedMachineIds.collectAsStateWithLifecycle()
+    val inboxUi = remember(
+        inboxAggregation,
+        inboxRefreshing,
+        inboxOpening,
+        inboxOpenError,
+        savedEnvironments,
+        scopedMachineIds,
+        model,
+    ) {
         InboxUi(
             aggregation = inboxAggregation,
             isRefreshing = inboxRefreshing,
@@ -918,6 +928,11 @@ private fun ProvideStandardLocals(
             openingThreadId = inboxOpening?.threadId,
             openError = inboxOpenError,
             onDismissOpenError = model::dismissInboxOpenError,
+            savedEnvironments = savedEnvironments,
+            scopedMachineIds = scopedMachineIds,
+            onSetScopedMachines = model::setScopedMachines,
+            onRefreshScoped = model::refreshScopedMachines,
+            onConnectMachine = model::selectMachine,
         )
     }
     val hostResources by model.hostResources.collectAsStateWithLifecycle()

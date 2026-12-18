@@ -334,7 +334,17 @@ private fun ProvideDynamicDesktopLocals(
     val inboxRefreshing by model.inboxRefreshing.collectAsState()
     val inboxOpening by model.inboxOpening.collectAsState()
     val inboxOpenError by model.inboxOpenError.collectAsState()
-    val inboxUi = remember(inboxAggregation, inboxRefreshing, inboxOpening, inboxOpenError, model) {
+    val savedEnvironments by model.environments.collectAsState()
+    val scopedMachineIds by model.scopedMachineIds.collectAsState()
+    val inboxUi = remember(
+        inboxAggregation,
+        inboxRefreshing,
+        inboxOpening,
+        inboxOpenError,
+        savedEnvironments,
+        scopedMachineIds,
+        model,
+    ) {
         com.tajchert.trefoil.ui.inbox.InboxUi(
             aggregation = inboxAggregation,
             isRefreshing = inboxRefreshing,
@@ -346,6 +356,11 @@ private fun ProvideDynamicDesktopLocals(
             openingThreadId = inboxOpening?.threadId,
             openError = inboxOpenError,
             onDismissOpenError = model::dismissInboxOpenError,
+            savedEnvironments = savedEnvironments,
+            scopedMachineIds = scopedMachineIds,
+            onSetScopedMachines = model::setScopedMachines,
+            onRefreshScoped = model::refreshScopedMachines,
+            onConnectMachine = model::selectMachine,
         )
     }
     val hostResources by model.hostResources.collectAsState()

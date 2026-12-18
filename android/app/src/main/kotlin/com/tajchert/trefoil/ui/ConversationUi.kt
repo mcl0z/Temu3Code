@@ -2129,22 +2129,43 @@ internal fun ConversationComposer(
         val softwareKeyboard = LocalSoftwareKeyboardController.current
         val imeVisible = WindowInsets.ime.getBottom(imeDensity) > 0
         var fieldFocused by remember(envId, composerKey) { mutableStateOf(false) }
+        var containerHasFocus by remember(envId, composerKey) { mutableStateOf(false) }
+        var pointerInsideComposer by remember(envId, composerKey) { mutableStateOf(false) }
+        var collapseHold by remember(envId, composerKey) { mutableStateOf(false) }
+        var pickerPopupOpen by remember(envId, composerKey) { mutableStateOf(false) }
         var sawImeInSession by remember(envId, composerKey) { mutableStateOf(false) }
         var prevImeVisible by remember(envId, composerKey) { mutableStateOf(imeVisible) }
         var manualExpand by remember(envId, composerKey) { mutableStateOf(false) }
-        LaunchedEffect(imeVisible, fieldFocused, fullText.isEmpty()) {
+        val activeFocus = fieldFocused || containerHasFocus
+        val focusExpanded = activeFocus && !sawImeInSession
+        LaunchedEffect(focusExpanded, pointerInsideComposer) {
+            if (focusExpanded || pointerInsideComposer) {
+                collapseHold = true
+            } else if (collapseHold) {
+                // Keep stage 2 alive briefly across focus handoffs and IME dismissals triggered by
+                // tapping the model pill or toolbar buttons so Press -> Release -> onClick always lands.
+                delay(240)
+                collapseHold = false
+            }
+        }
+        LaunchedEffect(imeVisible, focusExpanded, pointerInsideComposer, collapseHold, modelOpen, pickerPopupOpen, contextDialogOpen, fullText.isEmpty()) {
             if (imeVisible) sawImeInSession = true
-            if ((!fieldFocused && !imeVisible && fullText.isEmpty()) ||
-                (prevImeVisible && !imeVisible && fullText.isEmpty())
+            val interacting = focusExpanded || pointerInsideComposer || collapseHold || modelOpen || pickerPopupOpen || contextDialogOpen
+            if ((!interacting && !imeVisible && fullText.isEmpty()) ||
+                (prevImeVisible && !imeVisible && !pointerInsideComposer && !collapseHold && !modelOpen && !pickerPopupOpen && !contextDialogOpen && fullText.isEmpty())
             ) {
                 manualExpand = false
             }
             prevImeVisible = imeVisible
         }
         val composerExpanded = imeVisible ||
-            (fieldFocused && !sawImeInSession) ||
+            focusExpanded ||
+            pointerInsideComposer ||
+            collapseHold ||
             manualExpand ||
             modelOpen ||
+            pickerPopupOpen ||
+            contextDialogOpen ||
             fullText.isNotEmpty() ||
             hasAttachments ||
             draft != null ||
@@ -2171,7 +2192,25 @@ internal fun ConversationComposer(
         val rowStartPad = androidx.compose.ui.unit.lerp(8.dp, 0.dp, stageProgress)
         val rowEndPad = androidx.compose.ui.unit.lerp(4.dp, if (expandedContextUsage != null) 6.dp else 0.dp, stageProgress)
         val rowVerticalPad = androidx.compose.ui.unit.lerp(3.dp, 0.dp, stageProgress)
-        Box(Modifier.fillMaxWidth()) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .onFocusChanged { containerHasFocus = it.hasFocus }
+                .pointerInput(envId, composerKey) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                            val anyDown = event.changes.any { it.pressed }
+                            if (pointerInsideComposer != anyDown) {
+                                pointerInsideComposer = anyDown
+                            }
+                            if (anyDown) {
+                                collapseHold = true
+                            }
+                        }
+                    }
+                },
+        ) {
             Surface(
                 Modifier.fillMaxWidth().padding(top = pillTopOverhang),
                 shape = RoundedCornerShape(composerCorner),
@@ -2410,7 +2449,19 @@ internal fun ConversationComposer(
                                 modifier = Modifier.size(if (layout.wide) 40.dp else 36.dp),
                                 onPickFiles = pickAttachments,
                             )
-                            ComposerPickers(state, draft, onSetRuntimeMode, onSetModel, onSetModelOption, onSetModelFavorite, modelOpen = modelOpen, onModelOpenChange = { modelOpen = it }, modifier = Modifier.weight(1f), registerModelPickerShortcut = false)
+                            ComposerPickers(
+                                state,
+                                draft,
+                                onSetRuntimeMode,
+                                onSetModel,
+                                onSetModelOption,
+                                onSetModelFavorite,
+                                modelOpen = modelOpen,
+                                onModelOpenChange = { modelOpen = it },
+                                modifier = Modifier.weight(1f),
+                                registerModelPickerShortcut = false,
+                                onPopupOpenChange = { pickerPopupOpen = it },
+                            )
                             // Wide: the two follow-up deliveries are visible next to the button instead of behind its long press.
                             androidx.compose.animation.AnimatedVisibility(
                                 visible = layout.wide && button.offersAlternate && (fullText.isNotBlank() || hasAttachments),
@@ -2872,12 +2923,17 @@ private fun ComposerPickers(
     onModelOpenChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     registerModelPickerShortcut: Boolean = true,
+    onPopupOpenChange: (Boolean) -> Unit = {},
 ) {
     val c = Tf.colors
     val mode = if (draft != null) draft.runtimeMode else state.selectedRuntimeMode
     val model = if (draft != null) draft.model else state.selectedModel
     val enabled = state.canWrite && !state.busy
     var modeOpen by remember { mutableStateOf(false) }
+    var envOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(modeOpen, envOpen) {
+        onPopupOpenChange(modeOpen || envOpen)
+    }
     // Ctrl+Shift+L opens the picker of the conversation on screen, under the model pill's own enabled rule (and not again while it is open).
     if (registerModelPickerShortcut) {
         RegisterShortcut(ShortcutId.ModelPicker, enabled = !modelOpen && (modelPickerLoading(state.models, state.connection) || (enabled && state.models.isNotEmpty()))) { onModelOpenChange(true) }
@@ -2934,7 +2990,6 @@ private fun ComposerPickers(
         }
         if (draft != null) {
             val onSetEnvMode = LocalThreadEnvModeUi.current.onSetEnvMode
-            var envOpen by remember { mutableStateOf(false) }
             Box {
                 TfIconPill(mode?.icon ?: TfIcons.Shield, { modeOpen = true }, enabled = enabled, contentDescription = tr("Runtime mode: ${mode?.label ?: "not set"}", "运行模式：${mode?.label ?: "未设置"}"))
                 DropdownMenu(modeOpen, { modeOpen = false }) {

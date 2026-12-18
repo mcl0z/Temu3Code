@@ -130,6 +130,9 @@ enum class SideThreadOpenMode(val wire: String) {
 
 internal const val MIN_UI_FONT_SCALE = 0.85f
 internal const val MAX_UI_FONT_SCALE = 1.30f
+internal const val MIN_UI_ZOOM = 0.75f
+internal const val MAX_UI_ZOOM = 1.40f
+internal const val UI_ZOOM_STEP = 0.05f
 internal const val MIN_CODE_FONT_SIZE_SP = 10
 internal const val MAX_CODE_FONT_SIZE_SP = 18
 internal const val BASE_BODY_FONT_WEIGHT = 400
@@ -149,6 +152,13 @@ internal const val DEFAULT_BG_FROST_GRAY = 0.45f
 internal const val MIN_BG_FROST_OPACITY = 0f
 internal const val MAX_BG_FROST_OPACITY = 0.92f
 internal const val DEFAULT_BG_FROST_OPACITY = 0.62f
+
+internal fun normalizeUiZoom(raw: Float): Float {
+    val safe = if (raw.isFinite()) raw else 1.0f
+    val clamped = safe.coerceIn(MIN_UI_ZOOM, MAX_UI_ZOOM)
+    val snapped = kotlin.math.round(clamped / UI_ZOOM_STEP) * UI_ZOOM_STEP
+    return snapped.coerceIn(MIN_UI_ZOOM, MAX_UI_ZOOM)
+}
 
 internal fun normalizeFontWeightOffset(raw: Int): Int {
     val clamped = raw.coerceIn(MIN_FONT_WEIGHT_OFFSET, MAX_FONT_WEIGHT_OFFSET)
@@ -175,6 +185,7 @@ data class ClientAppearanceSettings(
     val uiFont: AppUiFont = AppUiFont.Inter,
     val codeFont: AppCodeFont = AppCodeFont.JetBrainsMono,
     val fontScale: Float = 1.0f,
+    val uiZoom: Float = 1.0f,
     val fontWeightOffset: Int = 0,
     val codeFontSizeSp: Int = 13,
     val chatWidth: ChatWidthMode = ChatWidthMode.Comfortable,
@@ -199,6 +210,7 @@ data class ClientAppearanceSettings(
         KEY_UI_FONT to uiFont.wire,
         KEY_CODE_FONT to codeFont.wire,
         KEY_FONT_SCALE to String.format(Locale.ROOT, "%.2f", fontScale.coerceIn(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)),
+        KEY_UI_ZOOM to String.format(Locale.ROOT, "%.2f", normalizeUiZoom(uiZoom)),
         KEY_FONT_WEIGHT_OFFSET to normalizeFontWeightOffset(fontWeightOffset).toString(),
         KEY_CODE_FONT_SIZE_SP to codeFontSizeSp.coerceIn(MIN_CODE_FONT_SIZE_SP, MAX_CODE_FONT_SIZE_SP).toString(),
         KEY_CHAT_WIDTH to chatWidth.wire,
@@ -224,6 +236,7 @@ data class ClientAppearanceSettings(
         private const val KEY_UI_FONT = "uiFont"
         private const val KEY_CODE_FONT = "codeFont"
         private const val KEY_FONT_SCALE = "fontScale"
+        private const val KEY_UI_ZOOM = "uiZoom"
         private const val KEY_FONT_WEIGHT_OFFSET = "fontWeightOffset"
         private const val KEY_CODE_FONT_SIZE_SP = "codeFontSizeSp"
         private const val KEY_CHAT_WIDTH = "chatWidth"
@@ -253,6 +266,10 @@ data class ClientAppearanceSettings(
                     ?.takeIf { it.isFinite() }
                     ?.coerceIn(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
                     ?: defaults.fontScale,
+                uiZoom = map[KEY_UI_ZOOM]?.toFloatOrNull()
+                    ?.takeIf { it.isFinite() }
+                    ?.let(::normalizeUiZoom)
+                    ?: defaults.uiZoom,
                 fontWeightOffset = map[KEY_FONT_WEIGHT_OFFSET]?.toIntOrNull()
                     ?.let(::normalizeFontWeightOffset)
                     ?: defaults.fontWeightOffset,
