@@ -1497,6 +1497,45 @@ fun TrefoilApp(
                                                     }
                                                 },
                                                 seedPrompt = seedPrompt.takeIf { targetDraft != null }, onSeedConsumed = consumeSeedPrompt,
+                                                trailingSidebar = if (isCurrent && showContextSidebar) ({
+                                                    val sidebarProject = remember(state.projects, selectedThread?.projectId) {
+                                                        selectedThread?.projectId?.let { pid -> state.projects.firstOrNull { it.id == pid } }
+                                                    }
+                                                    val sidebarActions = remember(
+                                                        hasCheckpoints,
+                                                        hasPullRequests,
+                                                        portsAvailable,
+                                                        roster,
+                                                        workspace.canMove,
+                                                        state.threadHandoffSupported,
+                                                        state.canWriteThreads,
+                                                        state.connection,
+                                                        selectedThread?.handoff,
+                                                    ) {
+                                                        ThreadContextSidebarActions(
+                                                            onOpenChanges = if (hasCheckpoints) ({ openChanges(null) }) else null,
+                                                            onOpenPullRequest = if (hasPullRequests) openPullRequest else null,
+                                                            onOpenServers = if (portsAvailable) openServers else null,
+                                                            onOpenAgents = if (roster != null) openAgents else null,
+                                                            onOpenThread = openSideThread,
+                                                            onOpenHandoffThere = handoff.onOpenThere,
+                                                            onContinueElsewhere = if (canStartThreadHandoff(state)) handoff.onContinueElsewhere else null,
+                                                            onManagePeerLinks = openPeerLinksSettings,
+                                                            onChangeProject = if (workspace.canMove) ({ workspace.onOpenSheet(WorkspaceMoveMode.Project) }) else null,
+                                                            onCompactContext = { onSend("/compact") },
+                                                            onClose = { contextSidebarOpen = false },
+                                                        )
+                                                    }
+                                                    ThreadContextSidebar(
+                                                        state = state,
+                                                        thread = selectedThread,
+                                                        project = sidebarProject,
+                                                        backParent = backParent,
+                                                        threadServers = threadServers,
+                                                        actions = sidebarActions,
+                                                        modifier = Modifier.windowInsetsPadding(BottomBarsAndIme),
+                                                    )
+                                                }) else null,
                                                 // A collapsed list: "Show thread list" first, then the parent arrow of a subagent child.
                                                 navigationIcon = if (listHidden) ({ Row(verticalAlignment = Alignment.CenterVertically) {
                                                     ShowThreadListButton(otherNeedsYou, showList, showListFocus)
@@ -1653,45 +1692,6 @@ fun TrefoilApp(
                                         SidePanelTab.Issue -> IssueDetailContent(issues.detail, issueDetailActions(closePanelToToggle), Modifier.fillMaxSize(), issueLinkExtras)
                                     }
                                 }
-                            }) else null,
-                            contextSidebar = if (showContextSidebar) ({
-                                val sidebarProject = remember(state.projects, selectedThread?.projectId) {
-                                    selectedThread?.projectId?.let { pid -> state.projects.firstOrNull { it.id == pid } }
-                                }
-                                val sidebarActions = remember(
-                                    hasCheckpoints,
-                                    hasPullRequests,
-                                    portsAvailable,
-                                    roster,
-                                    workspace.canMove,
-                                    state.threadHandoffSupported,
-                                    state.canWriteThreads,
-                                    state.connection,
-                                    selectedThread?.handoff,
-                                ) {
-                                    ThreadContextSidebarActions(
-                                        onOpenChanges = if (hasCheckpoints) ({ openChanges(null) }) else null,
-                                        onOpenPullRequest = if (hasPullRequests) openPullRequest else null,
-                                        onOpenServers = if (portsAvailable) openServers else null,
-                                        onOpenAgents = if (roster != null) openAgents else null,
-                                        onOpenThread = openSideThread,
-                                        onOpenHandoffThere = handoff.onOpenThere,
-                                        onContinueElsewhere = if (canStartThreadHandoff(state)) handoff.onContinueElsewhere else null,
-                                        onManagePeerLinks = openPeerLinksSettings,
-                                        onChangeProject = if (workspace.canMove) ({ workspace.onOpenSheet(WorkspaceMoveMode.Project) }) else null,
-                                        onCompactContext = { onSend("/compact") },
-                                        onClose = { contextSidebarOpen = false },
-                                    )
-                                }
-                                ThreadContextSidebar(
-                                    state = state,
-                                    thread = selectedThread,
-                                    project = sidebarProject,
-                                    backParent = backParent,
-                                    threadServers = threadServers,
-                                    actions = sidebarActions,
-                                    modifier = Modifier.statusBarsPadding().windowInsetsPadding(BottomBarsAndIme),
-                                )
                             }) else null)
                         ShellRoute.Conversation -> detail(Modifier.fillMaxSize())
                         ShellRoute.ThreadList -> list(Modifier.fillMaxSize())

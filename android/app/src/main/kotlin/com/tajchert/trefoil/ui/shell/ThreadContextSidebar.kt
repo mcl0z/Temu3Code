@@ -322,9 +322,9 @@ internal fun ThreadContextSidebar(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(c.screenBg)
+            .background(Color.Transparent)
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 12.dp, vertical = 12.dp)
+            .padding(start = 4.dp, end = 14.dp, top = 12.dp, bottom = 12.dp)
             .testTag("thread-context-sidebar"),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {

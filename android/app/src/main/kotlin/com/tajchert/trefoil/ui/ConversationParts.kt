@@ -865,13 +865,13 @@ private fun WorkRow(
 ) {
     val c = Tf.colors
     val stateDesc = if (expanded == true) tr("Expanded", "已展开") else tr("Collapsed", "已折叠")
-    Row(Modifier.fillMaxWidth().heightIn(min = 26.dp)
+    Row(Modifier.fillMaxWidth().heightIn(min = 30.dp)
         .then(if (onClick != null) Modifier.focusRing().handPointer().clickable(role = Role.Button, onClickLabel = onClickLabel, onClick = onClick) else Modifier)
         .then(if (description != null || (expanded != null && onClick != null)) Modifier.semantics(mergeDescendants = true) {
             description?.let { contentDescription = it }
             if (expanded != null && onClick != null) stateDescription = stateDesc
         } else Modifier)
-        .padding(vertical = 2.dp), verticalAlignment = if (wrapLabel) Alignment.Top else Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        .padding(vertical = 4.dp), verticalAlignment = if (wrapLabel) Alignment.Top else Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         val style = if (labelWeight != null) WorkRowText.copy(fontWeight = labelWeight) else WorkRowText
         if (spinner && !wrapLabel) {
             val animationsOff = rememberAnimationsOff()
@@ -924,14 +924,14 @@ internal fun CompletedWork(
             NestedTreeBranch(
                 modifier = Modifier.testTag("completed-work-branch"),
                 railX = 6.dp,
-                topPadding = 8.dp,
-                bottomPadding = 4.dp,
+                topPadding = 10.dp,
+                bottomPadding = 6.dp,
                 endOffsetFromBottom = 14.dp,
-                verticalSpacing = 4.dp,
+                verticalSpacing = 6.dp,
             ) {
                 work.entries.forEachIndexed { index, entry ->
                     val prev = work.entries.getOrNull(index - 1)
-                    val extraTop = if (prev != null && (prev is ConversationEntry.Message || entry is ConversationEntry.Message)) 4.dp else 0.dp
+                    val extraTop = if (prev != null && (prev is ConversationEntry.Message || entry is ConversationEntry.Message)) 10.dp else 0.dp
                     key(entry.key) {
                         Box(if (extraTop > 0.dp) Modifier.padding(top = extraTop) else Modifier) {
                             when (entry) {

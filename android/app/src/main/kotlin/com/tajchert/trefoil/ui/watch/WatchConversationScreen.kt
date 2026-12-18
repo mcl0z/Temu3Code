@@ -193,6 +193,10 @@ internal class WatchChromeScrollConnection(
  *   phone timeline, top curved-style status + clock pill, minimal bottom status-only pill (no bulky
  *   bottom composer), and swipe-down quick header with Back / Reply / Details.
  */
+private class TrailingSidebarHolder(
+    var content: (@Composable () -> Unit)? = null,
+)
+
 @Composable
 internal fun ConversationChromeScaffold(
     watchChrome: WatchConversationChrome?,
@@ -203,14 +207,45 @@ internal fun ConversationChromeScaffold(
     phoneHeader: @Composable () -> Unit,
     timeline: @Composable (Modifier) -> Unit,
     bottomDock: @Composable (dockVisible: Boolean, onDoneAction: () -> Unit) -> Unit,
+    trailingSidebar: (@Composable () -> Unit)? = null,
 ) {
     if (watchChrome == null) {
+        val animationsOff = rememberAnimationsOff()
+        val lastSidebar = remember { TrailingSidebarHolder() }
+        if (trailingSidebar != null) {
+            lastSidebar.content = trailingSidebar
+        }
         Column(Modifier.fillMaxSize()) {
             phoneHeader()
-            Box(Modifier.weight(1f)) {
-                timeline(Modifier.fillMaxSize())
+            Row(Modifier.weight(1f).fillMaxWidth()) {
+                Column(Modifier.weight(1f).fillMaxHeight()) {
+                    Box(Modifier.weight(1f)) {
+                        timeline(Modifier.fillMaxSize())
+                    }
+                    bottomDock(true) {}
+                }
+                if (animationsOff) {
+                    if (trailingSidebar != null) {
+                        Box(Modifier.width(com.tajchert.trefoil.ui.shell.ThreadContextSidebarWidth).fillMaxHeight()) {
+                            trailingSidebar()
+                        }
+                    }
+                } else {
+                    AnimatedVisibility(
+                        visible = trailingSidebar != null,
+                        enter = sidePanelExpandEnter(animationsOff),
+                        exit = sidePanelShrinkExit(animationsOff),
+                        label = "conversationTrailingSidebar",
+                    ) {
+                        val content = trailingSidebar ?: lastSidebar.content
+                        if (content != null) {
+                            Box(Modifier.width(com.tajchert.trefoil.ui.shell.ThreadContextSidebarWidth).fillMaxHeight()) {
+                                content()
+                            }
+                        }
+                    }
+                }
             }
-            bottomDock(true) {}
         }
         return
     }

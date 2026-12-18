@@ -251,6 +251,8 @@ internal fun Conversation(
     composerAttachments: ComposerAttachmentUi = ComposerAttachmentUi(),
     /** Sends a new-thread first message along with any pending attachments. */
     sendWithAttachments: (String, List<PendingComposerAttachment>, String?) -> Unit = { value, _, _ -> send(value) },
+    /** Optional desktop/wide-screen floating right-hand thread overview card rendered below the header with no divider line. */
+    trailingSidebar: (@Composable () -> Unit)? = null,
 ) {
     val c = Tf.colors
     val currentEnvId = rawState.environment?.id
@@ -971,6 +973,7 @@ internal fun Conversation(
                 working = conversationWorking,
                 startingLabel = conversationStartingLabel,
                 forceShowBottomDock = entries.isEmpty() && !conversationSyncingNow,
+                trailingSidebar = if (isWatchMode) null else trailingSidebar,
                 phoneHeader = if (isWatchMode) emptyPhoneHeader else ({
                     ConversationHeader(
                         title = conversationTitle,
@@ -999,7 +1002,9 @@ internal fun Conversation(
                         environmentId = state.environment?.id,
                         threadId = activeThreadId,
                         onClickIcon = if (activeThreadId != null && !readOnly) ({ headerIconEditorOpen = true }) else null)
-                    HorizontalDivider(color = c.line)
+                    if (trailingSidebar == null) {
+                        HorizontalDivider(color = c.line)
+                    }
                     AnimatedVisibility(
                         visible = conversationSyncingNow && entries.isNotEmpty(),
                         enter = if (reducedMotion) EnterTransition.None else expandVertically(spring(dampingRatio = 0.82f, stiffness = 420f)) + fadeIn(tween(150)),
@@ -1249,8 +1254,8 @@ internal fun Conversation(
                         }
                         if (headerAt != null) {
                             val headerKey = state.activeRunId?.let(::workingHeaderKey)?.takeIf { key -> entries.none { it.key == key } } ?: "working-header"
-                            val headerTop = if (hasVisibleBefore) 14.dp else 0.dp
-                            val headerBottom = if (hasVisibleAfter || liveTurn.orphanSubagents.isNotEmpty() || liveTurn.thinkingLabel != null || backgroundWork != null || state.requests.isNotEmpty()) 10.dp else 0.dp
+                            val headerTop = if (hasVisibleBefore) 18.dp else 0.dp
+                            val headerBottom = if (hasVisibleAfter || liveTurn.orphanSubagents.isNotEmpty() || liveTurn.thinkingLabel != null || backgroundWork != null || state.requests.isNotEmpty()) 14.dp else 0.dp
                             item(key = headerKey, contentType = "working-header") { Box(Modifier.padding(top = headerTop, bottom = headerBottom)) { ProseBlock { WorkingTurnHeader(turnStartedAt, startingLabel = conversationStartingLabel) } } }
                             itemsIndexed(shownAfter, key = { _, it -> it.key }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
                                 if (entry is ConversationEntry.Message) {
@@ -1309,7 +1314,7 @@ internal fun Conversation(
                         }
                         optimisticMessage?.let { pendingMsg ->
                             item(key = pendingMsg.id, contentType = "optimistic-user") {
-                                val topPad = if (hasVisibleEntries || headerAt != null) 14.dp else 0.dp
+                                val topPad = if (hasVisibleEntries || headerAt != null) 18.dp else 0.dp
                                 Box(Modifier.padding(top = topPad).testTag("optimistic-user-message")) {
                                     SentMessageReveal(MessageEntranceStyle.UserSend, reducedMotion) {
                                         MessageRow(
@@ -1327,9 +1332,9 @@ internal fun Conversation(
                         }
                         if (liveTurn.orphanSubagents.isNotEmpty()) {
                             val orphanTop = when {
-                                hasVisibleAfter -> 10.dp
-                                headerAt != null -> 0.dp // WorkingTurnHeader bottom already provides 10.dp
-                                hasVisibleEntries -> 10.dp
+                                hasVisibleAfter -> 16.dp
+                                headerAt != null -> 0.dp // WorkingTurnHeader bottom already provides 14.dp
+                                hasVisibleEntries -> 16.dp
                                 else -> 0.dp
                             }
                             item(key = "orphan-subagents", contentType = "orphan-subagents") {
@@ -1349,10 +1354,10 @@ internal fun Conversation(
                         }
                         unifiedLiveStatus?.let { status ->
                             val thinkingTop = when {
-                                liveTurn.orphanSubagents.isNotEmpty() -> 8.dp
-                                hasVisibleAfter -> 10.dp
-                                headerAt != null -> 0.dp // WorkingTurnHeader bottom already provides 10.dp
-                                hasVisibleEntries -> 10.dp
+                                liveTurn.orphanSubagents.isNotEmpty() -> 12.dp
+                                hasVisibleAfter -> 16.dp
+                                headerAt != null -> 0.dp // WorkingTurnHeader bottom already provides 14.dp
+                                hasVisibleEntries -> 16.dp
                                 else -> 0.dp
                             }
                             item(key = "thinking", contentType = "thinking") {
@@ -1363,9 +1368,9 @@ internal fun Conversation(
                         }
                         backgroundWork?.let { work ->
                             val bgTop = when {
-                                liveTurn.thinkingLabel != null || liveTurn.orphanSubagents.isNotEmpty() || hasVisibleAfter -> 12.dp
-                                headerAt != null -> 2.dp // WorkingTurnHeader bottom (10.dp) + 2.dp = 12.dp
-                                hasVisibleEntries -> 14.dp
+                                liveTurn.thinkingLabel != null || liveTurn.orphanSubagents.isNotEmpty() || hasVisibleAfter -> 16.dp
+                                headerAt != null -> 2.dp // WorkingTurnHeader bottom (14.dp) + 2.dp = 16.dp
+                                hasVisibleEntries -> 18.dp
                                 else -> 0.dp
                             }
                             item(key = "background-work", contentType = "background-work") {
@@ -1376,9 +1381,9 @@ internal fun Conversation(
                         }
                         itemsIndexed(state.requests, key = { _, it -> "request:${it.id}" }, contentType = { _, _ -> "request" }) { index, request ->
                             val reqTop = when {
-                                index > 0 || backgroundWork != null || liveTurn.thinkingLabel != null || liveTurn.orphanSubagents.isNotEmpty() || hasVisibleAfter -> 14.dp
-                                headerAt != null -> 4.dp // WorkingTurnHeader bottom (10.dp) + 4.dp = 14.dp
-                                hasVisibleEntries -> 14.dp
+                                index > 0 || backgroundWork != null || liveTurn.thinkingLabel != null || liveTurn.orphanSubagents.isNotEmpty() || hasVisibleAfter -> 18.dp
+                                headerAt != null -> 4.dp // WorkingTurnHeader bottom (14.dp) + 4.dp = 18.dp
+                                hasVisibleEntries -> 18.dp
                                 else -> 0.dp
                             }
                             Box(if (reqTop > 0.dp) Modifier.padding(top = reqTop) else Modifier) {
@@ -3222,11 +3227,11 @@ private fun ConversationEntry.isInvisibleEmptyWorkGroup(): Boolean =
  */
 internal fun timelineItemTopSpacingDp(previous: ConversationEntry?, current: ConversationEntry): Dp {
     if (previous == null) return 0.dp
-    if (previous.isCompactToolActivities() && current.isCompactToolActivities()) return 2.dp
+    if (previous.isCompactToolActivities() && current.isCompactToolActivities()) return 6.dp
     if ((previous is ConversationEntry.Activities && current is ConversationEntry.Message) ||
         (previous is ConversationEntry.Message && current is ConversationEntry.Activities)
-    ) return 10.dp
-    return 14.dp
+    ) return 16.dp
+    return 18.dp
 }
 
 @Stable

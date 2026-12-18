@@ -62,23 +62,23 @@ class LiveStatusShimmerTest {
         assertEquals(0.dp, timelineItemTopSpacingDp(null, msgA))
         assertEquals(0.dp, timelineItemTopSpacingDp(null, toolA))
 
-        // 相邻非 subagent 工具调用组保持 2dp 紧凑间距
-        assertEquals(2.dp, timelineItemTopSpacingDp(toolA, toolB))
+        // 相邻非 subagent 工具调用组保持 6dp 舒适间距
+        assertEquals(6.dp, timelineItemTopSpacingDp(toolA, toolB))
 
-        // 工具调用组与消息之间保持 10dp
-        assertEquals(10.dp, timelineItemTopSpacingDp(toolA, msgB))
-        assertEquals(10.dp, timelineItemTopSpacingDp(msgA, toolA))
-        assertEquals(10.dp, timelineItemTopSpacingDp(msgA, subA))
-        assertEquals(10.dp, timelineItemTopSpacingDp(subA, msgB))
+        // 工具调用组与消息之间保持 16dp（配合活动行上下内边距呈现原版呼吸感留白）
+        assertEquals(16.dp, timelineItemTopSpacingDp(toolA, msgB))
+        assertEquals(16.dp, timelineItemTopSpacingDp(msgA, toolA))
+        assertEquals(16.dp, timelineItemTopSpacingDp(msgA, subA))
+        assertEquals(16.dp, timelineItemTopSpacingDp(subA, msgB))
 
-        // 其余组合（消息与消息、subagent 组、折叠工作区、HTML 渲染卡片）保持 14dp
-        assertEquals(14.dp, timelineItemTopSpacingDp(msgA, msgB))
-        assertEquals(14.dp, timelineItemTopSpacingDp(subA, subB))
-        assertEquals(14.dp, timelineItemTopSpacingDp(subA, toolA))
-        assertEquals(14.dp, timelineItemTopSpacingDp(toolA, subA))
-        assertEquals(14.dp, timelineItemTopSpacingDp(fold, msgB))
-        assertEquals(14.dp, timelineItemTopSpacingDp(fold, toolA))
-        assertEquals(14.dp, timelineItemTopSpacingDp(msgA, html))
+        // 其余组合（消息与消息、subagent 组、折叠工作区、HTML 渲染卡片）保持 18dp
+        assertEquals(18.dp, timelineItemTopSpacingDp(msgA, msgB))
+        assertEquals(18.dp, timelineItemTopSpacingDp(subA, subB))
+        assertEquals(18.dp, timelineItemTopSpacingDp(subA, toolA))
+        assertEquals(18.dp, timelineItemTopSpacingDp(toolA, subA))
+        assertEquals(18.dp, timelineItemTopSpacingDp(fold, msgB))
+        assertEquals(18.dp, timelineItemTopSpacingDp(fold, toolA))
+        assertEquals(18.dp, timelineItemTopSpacingDp(msgA, html))
     }
 
     @Test fun statusTransitionTriggersWipeOnLabelOrIconChangeAndClearsOnCompletion() {
