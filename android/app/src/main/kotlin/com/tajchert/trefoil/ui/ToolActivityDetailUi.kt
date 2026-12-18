@@ -703,9 +703,13 @@ private fun CompactCopyButton(
         label = "tool-copy-tint",
     )
     TfTooltip(label) {
-        IconButton(
-            onClick = onCopy,
-            modifier = Modifier.size(28.dp).handPointer(),
+        Box(
+            modifier = Modifier
+                .size(26.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .handPointer()
+                .clickable(role = Role.Button, onClick = onCopy),
+            contentAlignment = Alignment.Center,
         ) {
             AnimatedContent(
                 targetState = copied,
@@ -1112,19 +1116,25 @@ private fun BrowserOrDeviceDetailSection(
                 CompactCopyButton(copyText.isNotBlank(), copied, onCopy)
             }
         }
-    } else if (copyText.isNotBlank()) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            CompactCopyButton(true, copied, onCopy)
-        }
     }
 
     val noHeaderAndNoFields = url == null && pageTitle == null && inputFields.isEmpty() && outputFields.isEmpty()
+    val hasHeader = !url.isNullOrBlank() || !pageTitle.isNullOrBlank()
+    val needsInlineCopy = !hasHeader && copyText.isNotBlank()
+    val inlineCopyButton: (@Composable () -> Unit)? = if (needsInlineCopy) {
+        { CompactCopyButton(true, copied, onCopy) }
+    } else null
+    val hasInputBlock = inputFields.isNotEmpty() || ((inputObj == null || noHeaderAndNoFields) && !activity.input.isNullOrBlank())
+    val hasOutputBlock = outputFields.isNotEmpty() || ((outputObj == null || noHeaderAndNoFields) && !activity.output.isNullOrBlank())
+    val hasFallbackBlock = !hasOutputBlock && noHeaderAndNoFields && activity.input.isNullOrBlank() && activity.output.isNullOrBlank() && !fallback.isNullOrBlank()
+
     if (inputFields.isNotEmpty()) {
         KvFieldList(
             title = if (outputFields.isNotEmpty()) tr("Parameters", "参数") else null,
             fields = inputFields,
             onOpenUrl = onOpenUrl,
             ultraNarrow = ultraNarrow,
+            trailingAction = inlineCopyButton,
         )
     } else if ((inputObj == null || noHeaderAndNoFields) && !activity.input.isNullOrBlank()) {
         CollapsibleMonoBox(
@@ -1132,6 +1142,7 @@ private fun BrowserOrDeviceDetailSection(
             stateKey = "${activity.id}:browser-in",
             maxCollapsedLines = if (watchMode) 6 else 10,
             ultraNarrow = ultraNarrow,
+            trailingAction = inlineCopyButton,
         )
     }
 
@@ -1141,6 +1152,7 @@ private fun BrowserOrDeviceDetailSection(
             fields = outputFields,
             onOpenUrl = onOpenUrl,
             ultraNarrow = ultraNarrow,
+            trailingAction = if (!hasInputBlock) inlineCopyButton else null,
         )
     } else if ((outputObj == null || noHeaderAndNoFields) && !activity.output.isNullOrBlank()) {
         CollapsibleMonoBox(
@@ -1148,14 +1160,20 @@ private fun BrowserOrDeviceDetailSection(
             stateKey = "${activity.id}:browser-out",
             maxCollapsedLines = if (watchMode) 6 else 12,
             ultraNarrow = ultraNarrow,
+            trailingAction = if (!hasInputBlock) inlineCopyButton else null,
         )
-    } else if (noHeaderAndNoFields && activity.input.isNullOrBlank() && activity.output.isNullOrBlank() && !fallback.isNullOrBlank()) {
+    } else if (hasFallbackBlock) {
         CollapsibleMonoBox(
-            text = fallback,
+            text = fallback.orEmpty(),
             stateKey = "${activity.id}:browser-fallback",
             maxCollapsedLines = if (watchMode) 6 else 10,
             ultraNarrow = ultraNarrow,
+            trailingAction = if (!hasInputBlock) inlineCopyButton else null,
         )
+    } else if (needsInlineCopy && !hasInputBlock && !hasOutputBlock) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            CompactCopyButton(true, copied, onCopy)
+        }
     }
 }
 
@@ -1333,13 +1351,14 @@ private fun GenericToolDetailSection(
     val c = Tf.colors
     val inputFields = remember(inputObj) { inputObj?.let { jsonObjectToKvFields(it) }.orEmpty() }
     val outputFields = remember(outputObj) { outputObj?.let { jsonObjectToKvFields(it) }.orEmpty() }
+    val hasFileHeader = !activity.fileName.isNullOrBlank()
 
-    Row(
-        Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        if (!activity.fileName.isNullOrBlank()) {
+    if (hasFileHeader) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
             Row(
                 Modifier.weight(1f, fill = false).padding(vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1354,11 +1373,17 @@ private fun GenericToolDetailSection(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-        } else {
-            Spacer(Modifier.weight(1f))
+            CompactCopyButton(copyText.isNotBlank(), copied, onCopy)
         }
-        CompactCopyButton(copyText.isNotBlank(), copied, onCopy)
     }
+
+    val needsInlineCopy = !hasFileHeader && copyText.isNotBlank()
+    val inlineCopyButton: (@Composable () -> Unit)? = if (needsInlineCopy) {
+        { CompactCopyButton(true, copied, onCopy) }
+    } else null
+    val hasInputBlock = inputFields.isNotEmpty() || !activity.input.isNullOrBlank()
+    val hasOutputBlock = outputFields.isNotEmpty() || !activity.output.isNullOrBlank()
+    val hasFallbackBlock = !hasInputBlock && !hasOutputBlock && !fallback.isNullOrBlank()
 
     if (inputFields.isNotEmpty()) {
         KvFieldList(
@@ -1366,6 +1391,7 @@ private fun GenericToolDetailSection(
             fields = inputFields,
             onOpenUrl = onOpenUrl,
             ultraNarrow = ultraNarrow,
+            trailingAction = inlineCopyButton,
         )
     } else if (!activity.input.isNullOrBlank()) {
         CollapsibleMonoBox(
@@ -1373,6 +1399,7 @@ private fun GenericToolDetailSection(
             stateKey = "${activity.id}:generic-in",
             maxCollapsedLines = if (watchMode) 6 else 10,
             ultraNarrow = ultraNarrow,
+            trailingAction = inlineCopyButton,
         )
     }
 
@@ -1382,6 +1409,7 @@ private fun GenericToolDetailSection(
             fields = outputFields,
             onOpenUrl = onOpenUrl,
             ultraNarrow = ultraNarrow,
+            trailingAction = if (!hasInputBlock) inlineCopyButton else null,
         )
     } else if (!activity.output.isNullOrBlank()) {
         CollapsibleMonoBox(
@@ -1389,14 +1417,25 @@ private fun GenericToolDetailSection(
             stateKey = "${activity.id}:generic-out",
             maxCollapsedLines = if (watchMode) 8 else 14,
             ultraNarrow = ultraNarrow,
+            trailingAction = if (!hasInputBlock) inlineCopyButton else null,
         )
-    } else if (inputFields.isEmpty() && outputFields.isEmpty() && activity.input.isNullOrBlank() && !fallback.isNullOrBlank()) {
+    } else if (hasFallbackBlock) {
+        val displayFallback = if (activity.kind == "run_interrupt_request" || activity.kind == "run_interrupt_result") {
+            localizedInterruptReason(fallback.orEmpty())
+        } else {
+            fallback.orEmpty()
+        }
         CollapsibleMonoBox(
-            text = fallback,
+            text = displayFallback,
             stateKey = "${activity.id}:generic-fallback",
             maxCollapsedLines = if (watchMode) 8 else 14,
             ultraNarrow = ultraNarrow,
+            trailingAction = if (!hasInputBlock) inlineCopyButton else null,
         )
+    } else if (needsInlineCopy && !hasInputBlock && !hasOutputBlock) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            CompactCopyButton(true, copied, onCopy)
+        }
     }
 }
 
@@ -1406,23 +1445,41 @@ private fun KvFieldList(
     fields: List<ToolKvField>,
     onOpenUrl: (String) -> Unit,
     ultraNarrow: Boolean = false,
+    trailingAction: (@Composable () -> Unit)? = null,
 ) {
     if (fields.isEmpty()) return
     val c = Tf.colors
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (!title.isNullOrBlank()) {
-            Text(
-                text = title,
-                style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
-                color = c.muted,
-            )
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                    color = c.muted,
+                    modifier = Modifier.weight(1f),
+                )
+                trailingAction?.invoke()
+            }
         }
-        Column(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(c.s2).padding(horizontal = 10.dp, vertical = 7.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
+        val showOverlayAction = title.isNullOrBlank() && trailingAction != null
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(c.s2)
+                .padding(horizontal = 10.dp, vertical = 7.dp),
         ) {
             SelectionContainer {
-                Column(verticalArrangement = Arrangement.spacedBy(if (ultraNarrow) 7.dp else 5.dp)) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .then(if (showOverlayAction) Modifier.padding(end = 28.dp) else Modifier),
+                    verticalArrangement = Arrangement.spacedBy(if (ultraNarrow) 7.dp else 5.dp),
+                ) {
                     fields.forEach { field ->
                         val valueStyle = if (field.isCode || field.isUrl) {
                             TrefoilType.mono.copy(
@@ -1483,6 +1540,11 @@ private fun KvFieldList(
                     }
                 }
             }
+            if (showOverlayAction) {
+                Box(Modifier.align(Alignment.TopEnd)) {
+                    trailingAction()
+                }
+            }
         }
     }
 }
@@ -1495,6 +1557,7 @@ private fun CollapsibleMonoBox(
     containerColor: Color = Tf.colors.s2,
     padding: androidx.compose.ui.unit.Dp = 8.dp,
     ultraNarrow: Boolean = false,
+    trailingAction: (@Composable () -> Unit)? = null,
 ) {
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
@@ -1517,13 +1580,26 @@ private fun CollapsibleMonoBox(
             .padding(padding),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        SelectionContainer {
-            Box(scrollBoxModifier) {
-                Text(
-                    text = shownText,
-                    style = TrefoilType.code.copy(fontSize = 11.5.sp, lineHeight = 16.5.sp),
-                    color = c.muted,
-                )
+        Box(Modifier.fillMaxWidth()) {
+            SelectionContainer {
+                Box(
+                    scrollBoxModifier.then(
+                        if (trailingAction != null) Modifier.padding(end = 30.dp) else Modifier,
+                    ),
+                ) {
+                    Text(
+                        text = shownText,
+                        style = TrefoilType.code.copy(fontSize = 11.5.sp, lineHeight = 16.5.sp),
+                        color = c.muted,
+                    )
+                }
+            }
+            if (trailingAction != null) {
+                Box(
+                    Modifier.align(if (lines.size <= 1) Alignment.CenterEnd else Alignment.TopEnd),
+                ) {
+                    trailingAction()
+                }
             }
         }
         if (lines.size > maxCollapsedLines) {

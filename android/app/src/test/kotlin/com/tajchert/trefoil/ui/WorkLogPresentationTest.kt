@@ -342,4 +342,29 @@ class WorkLogPresentationTest {
             java.util.Locale.setDefault(prevLocale)
         }
     }
+
+    @Test fun interruptEntriesUseStopIconLocalizeAndInlineShortReason() {
+        val prevLocale = java.util.Locale.getDefault()
+        try {
+            val req = ToolActivity("ir1", "Interrupt requested", detail = "Interrupt requested", kind = "run_interrupt_request", status = "completed")
+            val res = ToolActivity("ir2", "Interrupted", detail = "Stopped by user", kind = "run_interrupt_result", status = "completed")
+            val resLong = ToolActivity("ir3", "Interrupted", detail = "Line 1\nLine 2", kind = "run_interrupt_result", status = "completed")
+
+            assertEquals(WorkIcon.Stop, workEntryIcon(req))
+            assertEquals(WorkIcon.Stop, workEntryIcon(res))
+            assertFalse(req.hasExpandableDetail())
+            assertFalse(res.hasExpandableDetail())
+            assertTrue(resLong.hasExpandableDetail())
+
+            java.util.Locale.setDefault(java.util.Locale.US)
+            assertEquals("Interrupt requested", workEntryLabel(req))
+            assertEquals("Interrupted · Stopped by user", workEntryLabel(res))
+
+            java.util.Locale.setDefault(java.util.Locale.SIMPLIFIED_CHINESE)
+            assertEquals("已请求中断", workEntryLabel(req))
+            assertEquals("已中断 · 用户已停止", workEntryLabel(res))
+        } finally {
+            java.util.Locale.setDefault(prevLocale)
+        }
+    }
 }

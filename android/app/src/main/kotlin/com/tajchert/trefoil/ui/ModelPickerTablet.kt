@@ -10,6 +10,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -27,45 +28,77 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.ModelOption
 import com.tajchert.trefoil.core.model.ModelOptionValues
+import com.tajchert.trefoil.core.model.ProviderInstance
+import com.tajchert.trefoil.core.model.RuntimeMode
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.focusRing
 
-// Two-pane picker for windows >= 600 dp: provider rail | search + list | options. It reuses the phone's rows, trays, stars and search through [PickerUi].
+// Desktop / wide popover picker: compact provider rail | search + model list | options.
+// Reuses the shared rows, trays, stars and search through [PickerUi].
 
-/** Fixed (not content-sized) so switching rail items never resizes the sheet; the list scrolls inside it. */
-private val TABLET_SHEET_HEIGHT = 560.dp
-private val OPTIONS_PANE_WIDTH = 224.dp
-private val OPTIONS_PANE_WIDTH_NARROW = 200.dp
-private val NARROW_DIALOG_WIDTH = 640.dp
+private val POPOVER_HEIGHT = 460.dp
+private val TABLET_SHEET_HEIGHT = 520.dp
+private val OPTIONS_PANE_WIDTH = 200.dp
+private val OPTIONS_PANE_WIDTH_NARROW = 184.dp
+private val NARROW_POPOVER_WIDTH = 530.dp
 
 @Composable
-internal fun TabletPickerBody(ui: PickerUi, closeSheet: () -> Unit, loading: Boolean, modifier: Modifier, onRail: (String) -> Unit) {
+internal fun TabletPickerBody(
+    ui: PickerUi,
+    closeSheet: () -> Unit,
+    loading: Boolean,
+    modifier: Modifier,
+    popoverMode: Boolean = false,
+    onRail: (String) -> Unit,
+) {
     val c = Tf.colors
-    val height = minOf((platformScreenHeightDp() * 0.88f).dp, TABLET_SHEET_HEIGHT)
-    Column(modifier.fillMaxWidth().height(height)) {
-        PickerTitleRow(closeSheet)
-        HorizontalDivider(color = c.line)
+    val targetHeight = if (popoverMode) {
+        minOf((platformScreenHeightDp() * 0.72f).dp, POPOVER_HEIGHT)
+    } else {
+        minOf((platformScreenHeightDp() * 0.86f).dp, TABLET_SHEET_HEIGHT)
+    }
+    Column(modifier.fillMaxWidth().height(targetHeight)) {
+        if (!popoverMode) {
+            PickerTitleRow(closeSheet)
+            HorizontalDivider(color = c.line)
+        }
         Crossfade(loading && ui.models.isEmpty(), Modifier.weight(1f).fillMaxWidth(), label = "modelPickerBody") { skeleton ->
             when {
-                skeleton -> TabletSkeleton()
+                skeleton -> TabletSkeleton(popoverMode)
                 ui.models.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     EmptyState(TfIcons.Sparkle, tr("No models available", "暂无可用模型"), tr("Reconnect to refresh configuration.", "请重连以刷新配置。"))
                 }
-                // The options pane is 200dp in a dialog narrower than 640dp (a 673dp window leaves 625dp after the 24dp margins), else 224dp.
                 else -> BoxWithConstraints(Modifier.fillMaxSize()) {
-                    val optionsWidth = if (maxWidth < NARROW_DIALOG_WIDTH) OPTIONS_PANE_WIDTH_NARROW else OPTIONS_PANE_WIDTH
+                    val optionsWidth = if (maxWidth < NARROW_POPOVER_WIDTH) OPTIONS_PANE_WIDTH_NARROW else OPTIONS_PANE_WIDTH
+                    val showRightPane = ui.hasOptions || ui.hasRuntimeOption
                     Row(Modifier.fillMaxSize()) {
-                        if (ui.multiProvider) ProviderRail(ui, onRail)
-                        Column(Modifier.weight(1f).fillMaxHeight().navigationBarsPadding()) {
-                            Spacer(Modifier.height(8.dp))
-                            PickerSearchField(ui)
+                        if (ui.multiProvider) ProviderRail(ui, popoverMode, onRail)
+                        Column(Modifier.weight(1f).fillMaxHeight()) {
+                            Spacer(Modifier.height(if (popoverMode) 6.dp else 8.dp))
+                            PickerSearchField(ui, alwaysShow = popoverMode, compact = popoverMode)
                             ui.singleSection?.takeIf { !ui.multiProvider && !ui.searching }?.let { SingleProviderBanner(it, ui.threadSelection) }
-                            Box(Modifier.weight(1f).fillMaxWidth()) { PickerLazyList(ui) }
+                            Box(Modifier.weight(1f).fillMaxWidth()) {
+                                PickerLazyList(ui, cardSurfaceBg = c.sheet, compact = popoverMode)
+                            }
                         }
-                        val highlighted = ui.highlighted
-                        if (highlighted != null && ui.hasOptions) {
+                        if (showRightPane) {
                             VerticalDivider(color = c.line)
-                            OptionsPane(highlighted, providerDriver(highlighted.instanceId, ui.providers), ui.values, ui.applied, ui.optionsEnabled, ui.threadSelection, ui.showFast, ui.onSetModelOption, optionsWidth)
+                            OptionsPane(
+                                model = ui.highlighted,
+                                provider = ui.highlighted?.let { ui.providerFor(it.instanceId) },
+                                providers = ui.providers,
+                                values = ui.values,
+                                applied = ui.applied,
+                                optionsEnabled = ui.optionsEnabled,
+                                threadSelection = ui.threadSelection,
+                                showFast = ui.showFast,
+                                onSetModelOption = ui.onSetModelOption,
+                                runtimeMode = ui.runtimeMode,
+                                onSetRuntimeMode = ui.onSetRuntimeMode,
+                                enabled = ui.enabled,
+                                compact = popoverMode,
+                                width = optionsWidth,
+                            )
                         }
                     }
                 }
@@ -74,20 +107,45 @@ internal fun TabletPickerBody(ui: PickerUi, closeSheet: () -> Unit, loading: Boo
     }
 }
 
-/** Favourites plus one button per provider; the indicator bar sits on the rail's start edge. While searching nothing is selected and a tap leaves the search. */
+/** Favourites plus one button per provider with multi-account marks; while searching nothing is selected and a tap leaves search. */
 @Composable
-private fun ProviderRail(ui: PickerUi, onRail: (String) -> Unit) {
+private fun ProviderRail(ui: PickerUi, compact: Boolean, onRail: (String) -> Unit) {
     val c = Tf.colors
     val favourites = ui.catalog.favorites
+    val railWidth = if (compact) 52.dp else 56.dp
     Row(Modifier.fillMaxHeight()) {
-        Column(Modifier.width(56.dp).fillMaxHeight().background(c.rail).navigationBarsPadding().verticalScroll(rememberScrollState()).padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(
+            Modifier
+                .width(railWidth)
+                .fillMaxHeight()
+                .background(c.rail)
+                .verticalScroll(rememberScrollState())
+                .padding(vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
             val onFavourites = !ui.searching && ui.activeTab == FAVOURITES_TAB
             val favouritesDesc = if (favourites.isEmpty()) tr("Favourites", "收藏") else tr("Favourites, ${favourites.size} models", "收藏，${favourites.size} 个模型")
-            RailButton(onFavourites, favouritesDesc, { onRail(FAVOURITES_TAB) }) {
-                Icon(if (onFavourites) TfIcons.StarFilled else TfIcons.Star, null, Modifier.size(20.dp), tint = if (onFavourites) c.amber else c.muted)
+            RailButton(onFavourites, favouritesDesc, compact, { onRail(FAVOURITES_TAB) }) {
+                Icon(
+                    if (onFavourites) TfIcons.StarFilled else TfIcons.Star,
+                    null,
+                    Modifier.size(if (compact) 18.dp else 20.dp),
+                    tint = if (onFavourites) (if (c.isDark) c.text else c.amber) else c.muted,
+                )
             }
             ui.catalog.sections.forEach { section ->
-                RailButton(!ui.searching && ui.activeTab == section.instanceId, section.title, { onRail(section.instanceId) }) { ProviderMark(section.driver, null, Modifier.size(22.dp)) }
+                val selected = !ui.searching && ui.activeTab == section.instanceId
+                val provider = ui.providerFor(section.instanceId)
+                val badgeBorder = if (selected) (if (c.isDark) c.s2 else c.accentSoft) else c.rail
+                RailButton(selected, section.title, compact, { onRail(section.instanceId) }) {
+                    ProviderAccountMark(
+                        driver = section.driver,
+                        provider = provider,
+                        catalog = ui.providers,
+                        iconSize = if (compact) 20.dp else 22.dp,
+                        badgeBorderColor = badgeBorder,
+                    )
+                }
             }
         }
         VerticalDivider(color = c.line)
@@ -95,68 +153,148 @@ private fun ProviderRail(ui: PickerUi, onRail: (String) -> Unit) {
 }
 
 @Composable
-private fun RailButton(selected: Boolean, description: String, onClick: () -> Unit, icon: @Composable () -> Unit) {
+private fun RailButton(selected: Boolean, description: String, compact: Boolean, onClick: () -> Unit, icon: @Composable () -> Unit) {
     val c = Tf.colors
-    Box(Modifier.fillMaxWidth().height(48.dp)) {
-        if (selected) Box(Modifier.align(Alignment.CenterStart).size(3.dp, 24.dp).background(c.accent, RoundedCornerShape(topEnd = 2.dp, bottomEnd = 2.dp)))
+    val rowH = if (compact) 42.dp else 48.dp
+    val boxSize = if (compact) 36.dp else 40.dp
+    Box(Modifier.fillMaxWidth().height(rowH)) {
+        if (selected) Box(Modifier.align(Alignment.CenterStart).size(3.dp, if (compact) 20.dp else 24.dp).background(c.accent, RoundedCornerShape(topEnd = 2.dp, bottomEnd = 2.dp)))
         Box(
-            Modifier.align(Alignment.Center).size(48.dp).focusRing().handPointer().selectable(selected, role = Role.Tab, onClick = onClick).semantics { contentDescription = description },
+            Modifier.align(Alignment.Center).size(rowH).focusRing().handPointer().selectable(selected, role = Role.Tab, onClick = onClick).semantics { contentDescription = description },
             contentAlignment = Alignment.Center,
         ) {
-            Box(Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)).background(if (selected) c.accentSoft else Color.Transparent), contentAlignment = Alignment.Center) { icon() }
+            Box(
+                Modifier.size(boxSize).clip(RoundedCornerShape(10.dp)).background(if (selected) (if (c.isDark) c.s2 else c.accentSoft) else Color.Transparent),
+                contentAlignment = Alignment.Center,
+            ) { icon() }
         }
     }
 }
 
-/** Reasoning as vertical radio rows with the Standard | Fast control pinned below; options are disabled until the pick has been applied. */
+/** Reasoning, Fast switch, and optional RuntimeMode selector in the right pane of the wide/popover picker. */
 @Composable
 private fun OptionsPane(
-    model: ModelOption, driver: String, values: ModelOptionValues, applied: Boolean, optionsEnabled: Boolean, threadSelection: Boolean, showFast: Boolean,
-    onSetModelOption: (String, Any) -> Unit, width: Dp,
+    model: ModelOption?,
+    provider: ProviderInstance?,
+    providers: List<ProviderInstance>,
+    values: ModelOptionValues,
+    applied: Boolean,
+    optionsEnabled: Boolean,
+    threadSelection: Boolean,
+    showFast: Boolean,
+    onSetModelOption: (String, Any) -> Unit,
+    runtimeMode: RuntimeMode?,
+    onSetRuntimeMode: ((RuntimeMode) -> Unit)?,
+    enabled: Boolean,
+    compact: Boolean,
+    width: Dp,
 ) {
     val c = Tf.colors
-    val reasoning = model.reasoning
-    val fast = model.fastMode?.takeIf { showFast }
-    Column(Modifier.width(width).fillMaxHeight().background(if (c.isDark) c.s1 else c.bg)) {
-        Row(Modifier.padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            ProviderMark(driver, null, Modifier.size(14.dp))
-            Text(model.shortName ?: model.label, Modifier.padding(start = 6.dp).weight(1f), style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold), color = if (optionsEnabled) c.text else c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (!applied) WorkingSpinner(Modifier.padding(start = 8.dp), size = 12.dp)
+    val paneBg = if (c.isDark) c.s1 else c.bg
+    val reasoning = model?.reasoning
+    val fast = model?.fastMode?.takeIf { showFast }
+    val driver = model?.let { providerDriver(it.instanceId, providers) }
+    Column(Modifier.width(width).fillMaxHeight().background(paneBg)) {
+        if (model != null && driver != null) {
+            Row(Modifier.padding(start = 12.dp, end = 10.dp, top = 10.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                ProviderAccountMark(driver, provider, providers, iconSize = 14.dp, badgeBorderColor = paneBg)
+                Text(
+                    model.shortName ?: model.label,
+                    Modifier.padding(start = 6.dp).weight(1f),
+                    style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold),
+                    color = if (optionsEnabled) c.text else c.muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!applied) WorkingSpinner(Modifier.padding(start = 6.dp), size = 12.dp)
+            }
         }
-        if (reasoning != null) {
-            val choices = reasoning.selectableChoices
-            val choice = reasoningChoice(model, values, threadSelection)
-            val reasoningLabel = if (reasoning.label.isBlank() || reasoning.label == "Reasoning") tr("Reasoning", "推理深度") else reasoning.label
-            SectionLabel(reasoningLabel, Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 4.dp))
-            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(
+            Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            if (reasoning != null) {
+                val choices = reasoning.selectableChoices
+                val choice = reasoningChoice(model, values, threadSelection)
+                val reasoningLabel = if (reasoning.label.isBlank() || reasoning.label == "Reasoning") tr("Reasoning", "推理深度") else reasoning.label
+                SectionLabel(reasoningLabel, Modifier.padding(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 4.dp))
                 choices.forEachIndexed { index, option ->
                     val selected = option.id == choice?.id
-                    val shape = RoundedCornerShape(12.dp)
+                    val shape = RoundedCornerShape(10.dp)
                     Row(
-                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(shape).background(if (selected) (if (optionsEnabled) c.accentSoft else c.s2) else Color.Transparent)
-                            .focusRing().handPointer().selectable(selected, optionsEnabled, Role.RadioButton) { onSetModelOption(reasoning.id, option.id) }
-                            .padding(horizontal = 12.dp, vertical = 6.dp).semantics { contentDescription = "$reasoningLabel ${option.label}" },
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = if (compact) 38.dp else 44.dp)
+                            .clip(shape)
+                            .background(if (selected) (if (optionsEnabled) c.accentSoft else c.s2) else Color.Transparent)
+                            .focusRing(shape)
+                            .handPointer()
+                            .selectable(selected, optionsEnabled, Role.RadioButton) { onSetModelOption(reasoning.id, option.id) }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                            .semantics { contentDescription = "$reasoningLabel ${option.label}" },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(TfIcons.effort(effortBarCount(index, choices.size)), null, Modifier.size(16.dp), tint = if (selected && optionsEnabled) c.accent else c.muted)
-                        Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                        Icon(TfIcons.effort(effortBarCount(index, choices.size)), null, Modifier.size(15.dp), tint = if (selected && optionsEnabled) c.accent else c.muted)
+                        Column(Modifier.weight(1f).padding(start = 8.dp)) {
                             Text(
-                                option.label, style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium),
-                                color = if (!optionsEnabled) c.muted else if (selected) c.accent else c.text, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                option.label,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = if (compact) 13.sp else 14.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium),
+                                color = if (!optionsEnabled) c.muted else if (selected) c.accent else c.text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
-                            option.description?.takeIf { it.isNotBlank() }?.let { Text(it, style = TrefoilType.meta, color = c.muted, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                            if (!compact) {
+                                option.description?.takeIf { it.isNotBlank() }?.let {
+                                    Text(it, style = TrefoilType.meta, color = c.muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
                         }
-                        if (selected) Icon(TfIcons.Check, null, Modifier.padding(start = 6.dp).size(16.dp), tint = if (optionsEnabled) c.accent else c.muted)
+                        if (selected) Icon(TfIcons.Check, null, Modifier.padding(start = 4.dp).size(15.dp), tint = if (optionsEnabled) c.accent else c.muted)
                     }
                 }
             }
-        } else Spacer(Modifier.weight(1f))
+            if (runtimeMode != null && onSetRuntimeMode != null) {
+                if (reasoning != null) HorizontalDivider(Modifier.padding(vertical = 6.dp), color = c.line)
+                val allowedModes = remember(model) { allowedRuntimeModes(model) }
+                SectionLabel(tr("Runtime", "运行环境"), Modifier.padding(start = 6.dp, end = 6.dp, top = 2.dp, bottom = 4.dp))
+                allowedModes.forEach { option ->
+                    val selected = option == runtimeMode
+                    val shape = RoundedCornerShape(10.dp)
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = if (compact) 36.dp else 40.dp)
+                            .clip(shape)
+                            .background(if (selected) (if (enabled) c.accentSoft else c.s2) else Color.Transparent)
+                            .focusRing(shape)
+                            .handPointer()
+                            .selectable(selected, enabled, Role.RadioButton) { onSetRuntimeMode(option) }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(option.icon, null, Modifier.size(14.dp), tint = if (selected && enabled) c.accent else c.muted)
+                        Text(
+                            pickerRuntimeModeLabel(option),
+                            Modifier.weight(1f).padding(start = 8.dp),
+                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = if (compact) 12.5.sp else 13.5.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium),
+                            color = if (!enabled) c.muted else if (selected) c.accent else c.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (selected) Icon(TfIcons.Check, null, Modifier.padding(start = 4.dp).size(14.dp), tint = if (enabled) c.accent else c.muted)
+                    }
+                }
+            }
+        }
         if (fast != null) {
             val on = fastModeOn(model, values)
             val label = if (fast.label.isBlank() || fast.label == "Fast mode") tr("Fast mode", "快速模式") else fast.label
-            if (reasoning != null) HorizontalDivider(color = c.line)
-            Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp)) {
-                SectionLabel(label, Modifier.padding(start = 4.dp, bottom = 6.dp))
+            HorizontalDivider(color = c.line)
+            Column(Modifier.padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 10.dp)) {
+                SectionLabel(label, Modifier.padding(start = 2.dp, bottom = 6.dp))
                 SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().semantics { contentDescription = label }) {
                     val colors = SegmentedButtonDefaults.colors(
                         activeContainerColor = c.accentSoft, activeContentColor = c.accent, activeBorderColor = c.accent,
@@ -165,19 +303,17 @@ private fun OptionsPane(
                         disabledInactiveContainerColor = Color.Transparent, disabledInactiveContentColor = c.muted, disabledInactiveBorderColor = c.line.copy(alpha = .5f),
                     )
                     SegmentedButton(
-                        !on, { if (on) onSetModelOption(fast.id, false) }, SegmentedButtonDefaults.itemShape(0, 2), Modifier.heightIn(min = 48.dp), optionsEnabled, colors,
-                        border = SegmentedButtonDefaults.borderStroke(segmentBorder(!on, optionsEnabled)), icon = {}, label = { Text(tr("Standard", "标准"), style = MaterialTheme.typography.labelMedium.copy(fontSize = 13.sp), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        !on, { if (on) onSetModelOption(fast.id, false) }, SegmentedButtonDefaults.itemShape(0, 2), Modifier.heightIn(min = 40.dp), optionsEnabled, colors,
+                        border = SegmentedButtonDefaults.borderStroke(segmentBorder(!on, optionsEnabled)), icon = {}, label = { Text(tr("Standard", "标准"), style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.5.sp), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     )
                     SegmentedButton(
-                        on, { if (!on) onSetModelOption(fast.id, true) }, SegmentedButtonDefaults.itemShape(1, 2), Modifier.heightIn(min = 48.dp), optionsEnabled, colors,
+                        on, { if (!on) onSetModelOption(fast.id, true) }, SegmentedButtonDefaults.itemShape(1, 2), Modifier.heightIn(min = 40.dp), optionsEnabled, colors,
                         border = SegmentedButtonDefaults.borderStroke(segmentBorder(on, optionsEnabled)),
-                        icon = { Icon(TfIcons.Bolt, null, Modifier.size(SegmentedButtonDefaults.IconSize)) }, label = { Text(tr("Fast", "快速"), style = MaterialTheme.typography.labelMedium.copy(fontSize = 13.sp), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        icon = { Icon(TfIcons.Bolt, null, Modifier.size(SegmentedButtonDefaults.IconSize)) }, label = { Text(tr("Fast", "快速"), style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.5.sp), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     )
                 }
             }
         }
-        Spacer(Modifier.height(12.dp))
-        Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
     }
 }
 
@@ -192,28 +328,21 @@ private fun segmentBorder(active: Boolean, enabled: Boolean): Color {
     }
 }
 
-/** Loading state for the two-pane layout: placeholder rail, disabled search and four pulsing rows. */
+/** Loading state for the wide/popover layout: placeholder rail, disabled search and four pulsing rows. */
 @Composable
-private fun TabletSkeleton() {
+private fun TabletSkeleton(compact: Boolean = false) {
     val c = Tf.colors
     val alpha = rememberSkeletonAlpha()
     val loadingDesc = tr("Loading models", "正在加载模型")
     Row(Modifier.fillMaxSize().testTag("model-picker-loading").semantics(mergeDescendants = true) { contentDescription = loadingDesc }) {
-        Column(Modifier.width(56.dp).fillMaxHeight().background(c.rail).navigationBarsPadding().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(Modifier.width(if (compact) 52.dp else 56.dp).fillMaxHeight().background(c.rail).padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             val dot = if (c.isDark) c.s3 else c.muted.copy(alpha = .22f)
-            repeat(3) { Box(Modifier.fillMaxWidth().height(48.dp), contentAlignment = Alignment.Center) { Box(Modifier.size(22.dp).graphicsLayer { this.alpha = alpha() }.background(dot, CircleShape)) } }
+            repeat(3) { Box(Modifier.fillMaxWidth().height(42.dp), contentAlignment = Alignment.Center) { Box(Modifier.size(20.dp).graphicsLayer { this.alpha = alpha() }.background(dot, CircleShape)) } }
         }
         VerticalDivider(color = c.line)
-        Column(Modifier.weight(1f).fillMaxHeight().navigationBarsPadding()) {
-            Spacer(Modifier.height(8.dp))
-            OutlinedTextField(
-                "", {}, enabled = false, singleLine = true, placeholder = { Text(tr("Search models…", "搜索模型…")) }, shape = TfFieldShape, colors = tfFieldColors(),
-                leadingIcon = { Icon(TfIcons.Search, null, Modifier.size(18.dp), tint = c.muted.copy(alpha = .5f)) },
-                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
-            )
-            Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                repeat(4) { Box(Modifier.fillMaxWidth().height(52.dp).graphicsLayer { this.alpha = alpha() }.background(c.s3, RoundedCornerShape(12.dp))) }
-            }
+        Column(Modifier.weight(1f).fillMaxHeight().padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(Modifier.fillMaxWidth().height(36.dp).graphicsLayer { this.alpha = alpha() }.background(c.s2, RoundedCornerShape(10.dp)))
+            repeat(4) { Box(Modifier.fillMaxWidth().height(44.dp).graphicsLayer { this.alpha = alpha() }.background(c.s3, RoundedCornerShape(10.dp))) }
         }
     }
 }

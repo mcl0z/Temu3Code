@@ -17,6 +17,7 @@ import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -27,6 +28,7 @@ import com.tajchert.trefoil.core.model.ModelOptionChoice
 import com.tajchert.trefoil.core.model.ModelOptionDescriptor
 import com.tajchert.trefoil.core.model.ModelPreferences
 import com.tajchert.trefoil.core.model.ProviderInstance
+import com.tajchert.trefoil.core.model.RuntimeMode
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -236,5 +238,65 @@ class ModelPickerTabletTest {
     @Test fun loadingShowsTabletSkeleton() {
         compose.setContent { TrefoilTheme { ModelPickerContent(emptyList(), providers, null, emptyMap(), true, {}, {}, { _, _ -> }, loading = true) } }
         compose.onNodeWithTag("model-picker-loading").assertIsDisplayed()
+    }
+
+    @Test fun popoverModeOmitsTitleRowAndAllowsRuntimeModeSwitch() {
+        var pickedMode: RuntimeMode? = null
+        compose.setContent {
+            TrefoilTheme {
+                ModelPickerContent(
+                    listOf(opus, gpt), providers, opus, emptyMap(), true, {}, {}, { _, _ -> },
+                    runtimeMode = RuntimeMode.ApprovalRequired,
+                    onSetRuntimeMode = { pickedMode = it },
+                    popoverMode = true,
+                )
+            }
+        }
+        compose.onNodeWithText("Model").assertDoesNotExist()
+        compose.onNodeWithText("Runtime", ignoreCase = true).assertIsDisplayed()
+        compose.onNodeWithText("Full access").performScrollTo().performClick()
+        assertEquals(RuntimeMode.FullAccess, pickedMode)
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], qualifiers = "w400dp-h840dp")
+class ModelPickerPhoneRedesignTest {
+    @get:Rule val compose = createComposeRule()
+    private val effort = ModelOptionDescriptor.Select(
+        "effort", "Reasoning", choices = listOf(ModelOptionChoice("low", "Low"), ModelOptionChoice("high", "High", isDefault = true)), isReasoning = true,
+    )
+    private val neon = ModelOption("antigravity_1", "gemini-4-neon", "Gemini 4 Neon", descriptors = listOf(effort), isDefault = true)
+    private val deepseek = ModelOption("pi_ds", "deepseek-v4.1-flash", "DeepSeek V4.1 Flash", descriptors = listOf(effort))
+    private val providers = listOf(
+        ProviderInstance("antigravity_1", "antigravity", displayName = "lowh"),
+        ProviderInstance("pi_ds", "pi", displayName = "deepseek"),
+    )
+    private val isTab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
+
+    @Test fun phoneShowsRailDefaultBadgeAndExpandableOptions() {
+        val optionCalls = mutableListOf<Pair<String, Any>>()
+        var chosenMode: RuntimeMode? = null
+        compose.setContent {
+            TrefoilTheme {
+                ModelPickerContent(
+                    listOf(neon, deepseek), providers, neon, emptyMap(), true, {}, {}, { id, v -> optionCalls += id to v },
+                    runtimeMode = RuntimeMode.FullAccess,
+                    onSetRuntimeMode = { chosenMode = it },
+                )
+            }
+        }
+        compose.onNode(hasContentDescription("Favourites") and isTab).assertIsDisplayed()
+        compose.onNode(hasContentDescription("lowh") and isTab).assertIsSelected()
+        compose.onNodeWithText("Default").assertIsDisplayed()
+        compose.onNodeWithText("Options").assertIsDisplayed()
+
+        compose.onNodeWithText("Thinking").performClick()
+        compose.onNodeWithContentDescription("Thinking Low").performClick()
+        assertEquals(listOf<Pair<String, Any>>("effort" to "low"), optionCalls)
+
+        compose.onNodeWithText("Runtime").performClick()
+        compose.onNodeWithText("Supervised").performClick()
+        assertEquals(RuntimeMode.ApprovalRequired, chosenMode)
     }
 }

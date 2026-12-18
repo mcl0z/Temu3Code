@@ -2917,7 +2917,7 @@ private fun ComposerPickers(
                 current = shown, explicit = explicit, enabled = enabled, dismiss = { onModelOpenChange(false) },
                 onSetModel = onSetModel, onSetModelOption = onSetModelOption, threadSelection = draft == null,
                 preferences = state.modelPreferences, canWriteSettings = state.canWriteSettings, onToggleFavorite = onSetModelFavorite,
-                loading = loading,
+                loading = loading, runtimeMode = mode, onSetRuntimeMode = onSetRuntimeMode,
             )
         }
         val effort = remember(shown, explicit, draft == null) {

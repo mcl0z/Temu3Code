@@ -557,14 +557,51 @@ internal fun NewThreadSheetContent(
             var modeMenu by remember { mutableStateOf(false) }
             Box {
                 val modelsLoading = modelPickerLoading(state.models, state.connection)
-                val driver = modelDriver(model, state.providers)
+                val activeProvider = remember(model?.instanceId, state.providers) {
+                    model?.instanceId?.let { id -> state.providers.firstOrNull { it.instanceId == id } }
+                }
+                val driver = activeProvider?.driver ?: modelDriver(model, state.providers)
                 SheetPill(
                     label = modelPillLabel(model, explicitOptions, modelsLoading, empty = tr("No models", "暂无模型")),
                     icon = TfIcons.Sparkle,
                     description = modelPillDescription(model, explicitOptions, modelsLoading),
                     enabled = state.models.isNotEmpty() || modelsLoading,
-                    leading = { ModelPillIcon(driver, 16.dp) },
+                    leading = {
+                        if (driver != null) {
+                            ProviderAccountMark(driver, activeProvider, state.providers, iconSize = 16.dp, badgeBorderColor = c.s2)
+                        } else {
+                            ModelPillIcon(null, 16.dp)
+                        }
+                    },
                 ) { modelMenu = true }
+                if (modelMenu) ModelPickerSheet(
+                    models = state.models, providers = state.providers, current = model, explicit = explicitOptions, enabled = loaded, dismiss = { modelMenu = false },
+                    onSetModel = { option ->
+                        val matched = state.models.firstOrNull { it.sameModelAs(option) }
+                        if (matched != null && loaded) {
+                            chosenModelInstanceId = matched.instanceId
+                            chosenModelId = matched.model
+                            touched = true
+                            persist(modelInstanceId = matched.instanceId, modelId = matched.model)
+                        }
+                    },
+                    // An effort pick takes the chosenEffort path, the Fast switch the chosenFast one; both persist with the draft.
+                    onSetModelOption = { id, value ->
+                        val effortId = model?.reasoning?.id
+                        if (loaded && id == effortId && value is String) { chosenEffort = value; touched = true; persist(effort = value) }
+                        else if (loaded && id == FAST_MODE_OPTION_ID && value is Boolean && model?.fastMode != null) { chosenFast = value; touched = true; persist(fast = value) }
+                    },
+                    preferences = state.modelPreferences, canWriteSettings = state.canWriteSettings, onToggleFavorite = onSetModelFavorite, showFast = true,
+                    loading = modelsLoading,
+                    runtimeMode = mode,
+                    onSetRuntimeMode = { option ->
+                        if (loaded) {
+                            chosenMode = option.wire
+                            touched = true
+                            persist(modeWire = option.wire)
+                        }
+                    },
+                )
             }
             if (model != null && reasoning != null) {
                 val choices = reasoning.selectableChoices
@@ -649,27 +686,6 @@ internal fun NewThreadSheetContent(
             directoryPicker()
             editor(16.dp, true)
         }
-        // Outside the layout branches so the picker keeps its place when the dialog crosses 840dp; it is a window of its own.
-        if (modelMenu) ModelPickerSheet(
-            models = state.models, providers = state.providers, current = model, explicit = explicitOptions, enabled = loaded, dismiss = { modelMenu = false },
-            onSetModel = { option ->
-                val matched = state.models.firstOrNull { it.sameModelAs(option) }
-                if (matched != null && loaded) {
-                    chosenModelInstanceId = matched.instanceId
-                    chosenModelId = matched.model
-                    touched = true
-                    persist(modelInstanceId = matched.instanceId, modelId = matched.model)
-                }
-            },
-            // An effort pick takes the chosenEffort path, the Fast switch the chosenFast one; both persist with the draft.
-            onSetModelOption = { id, value ->
-                val effortId = model?.reasoning?.id
-                if (loaded && id == effortId && value is String) { chosenEffort = value; touched = true; persist(effort = value) }
-                else if (loaded && id == FAST_MODE_OPTION_ID && value is Boolean && model?.fastMode != null) { chosenFast = value; touched = true; persist(fast = value) }
-            },
-            preferences = state.modelPreferences, canWriteSettings = state.canWriteSettings, onToggleFavorite = onSetModelFavorite, showFast = true,
-            loading = modelPickerLoading(state.models, state.connection),
-        )
     }
 }
 

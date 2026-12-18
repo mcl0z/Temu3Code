@@ -26,7 +26,7 @@ import kotlinx.serialization.json.contentOrNull
  */
 
 /** Glyph for a work row; mapped to an icon by the UI. Mirrors T3 `toolGroupSummaryIconName`/`workEntryIconName`. */
-internal enum class WorkIcon { Read, Edit, Command, CodeSearch, WebSearch, Browser, Device, Agent, Html, PullRequest, Todo, Notice, Other, Mixed, Reasoning, Error }
+internal enum class WorkIcon { Read, Edit, Command, CodeSearch, WebSearch, Browser, Device, Agent, Html, PullRequest, Todo, Notice, Stop, Other, Mixed, Reasoning, Error }
 
 /** Header for a multi-entry tool group ("Ran 1 command and read 2 files"). [hasFailure] is for accessibility only. */
 internal data class WorkGroupSummary(val label: String, val icon: WorkIcon, val hasFailure: Boolean)
@@ -497,8 +497,64 @@ internal fun singleWorkLabel(activity: ToolActivity): String {
 }
 
 /** Label for one row inside an expanded group (T3 `workEntryDisplayLabel`): command text, "Read <path>", file path, search, thought preview, tool title. */
+internal fun localizedInterruptReason(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    return when (trimmed.lowercase()) {
+        "stopped by user" -> l10n("Stopped by user", "用户已停止")
+        "force stopped by user", "force-stopped by user" -> l10n("Force stopped by user", "用户已强制停止")
+        "cancelled by user", "canceled by user" -> l10n("Cancelled by user", "用户已取消")
+        "interrupted by user" -> l10n("Interrupted by user", "用户已中断")
+        "interrupt requested" -> l10n("Interrupt requested", "已请求中断")
+        "timed out", "timeout" -> l10n("Timed out", "请求超时")
+        else -> trimmed
+    }
+}
+
+private const val MAX_INLINE_INTERRUPT_REASON_CHARS = 48
+
+internal fun ToolActivity.isRedundantOrInlineInterruptDetail(): Boolean {
+    if (kind != "run_interrupt_request" && kind != "run_interrupt_result") return false
+    if (!input.isNullOrBlank() || !output.isNullOrBlank() || !diffStr.isNullOrBlank() ||
+        !oldStr.isNullOrBlank() || !newStr.isNullOrBlank() || !searchResults.isNullOrBlank() ||
+        !failure.isNullOrBlank() || images.isNotEmpty() || outputOmitted || detailsOmitted ||
+        detailTruncated || (exitCode != null && exitCode != 0)
+    ) return false
+    val raw = detail.trim()
+    if (raw.isEmpty()) return true
+    if ('\n' in raw || raw.length > MAX_INLINE_INTERRUPT_REASON_CHARS) return false
+    return true
+}
+
+internal fun ToolActivity.inlineInterruptReason(): String? {
+    if (!isRedundantOrInlineInterruptDetail()) return null
+    val raw = detail.trim()
+    if (raw.isEmpty()) return null
+    val redundant = (kind == "run_interrupt_request" && raw.equals("interrupt requested", ignoreCase = true)) ||
+        (kind == "run_interrupt_result" && raw.equals("interrupted", ignoreCase = true))
+    if (redundant) return null
+    return localizedInterruptReason(raw).takeIf { it.isNotEmpty() }
+}
+
 internal fun workEntryLabel(activity: ToolActivity): String {
     if (activity.kind == "system_notice") return activity.noticeMessage
+    if (activity.kind == "run_interrupt_request") {
+        if (activity.isRunning) return l10n("Stopping…", "正在请求中断…")
+        val reason = activity.inlineInterruptReason()
+        return if (reason != null) {
+            l10n("Interrupt requested · $reason", "已请求中断 · $reason")
+        } else {
+            l10n("Interrupt requested", "已请求中断")
+        }
+    }
+    if (activity.kind == "run_interrupt_result") {
+        val reason = activity.inlineInterruptReason()
+        return if (reason != null) {
+            l10n("Interrupted · $reason", "已中断 · $reason")
+        } else {
+            l10n("Interrupted", "已中断")
+        }
+    }
     if (activity.kind == "reasoning") return thoughtPreview(activity.reasoningText).ifBlank { l10n("Thought", "已思考") }
     t3ToolDisplayName(activity, activity.lifecycle)?.let { return it }
     val command = activity.input?.takeIf { activity.kind == "command_execution" && it.isNotBlank() }
@@ -542,6 +598,7 @@ internal fun workEntryIcon(activity: ToolActivity): WorkIcon {
         "subagent" -> return WorkIcon.Agent
         "todo_list" -> return WorkIcon.Todo
         "system_notice" -> return if (activity.isWarningNotice) WorkIcon.Error else WorkIcon.Notice
+        "run_interrupt_request", "run_interrupt_result" -> return WorkIcon.Stop
     }
     val toolName = activity.t3ToolName
     if (toolName != null) {
@@ -620,6 +677,7 @@ internal fun conciseLiveToolStatusLabel(activity: ToolActivity): String {
         WorkIcon.PullRequest -> l10n("Updating pull request…", "处理 PR 中…")
         WorkIcon.Todo -> l10n("Updating tasks…", "更新任务中…")
         WorkIcon.Notice -> l10n("Working…", "处理中…")
+        WorkIcon.Stop -> l10n("Stopping…", "正在停止…")
         WorkIcon.Reasoning -> l10n("Thinking", "思考中")
         WorkIcon.Other, WorkIcon.Mixed, WorkIcon.Error -> l10n("Running tool…", "运行工具中…")
     }

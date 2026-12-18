@@ -683,6 +683,7 @@ internal fun WorkIcon.toImageVector(): ImageVector = when (this) {
     WorkIcon.PullRequest -> TfIcons.PullRequest
     WorkIcon.Todo -> TfIcons.Checklist
     WorkIcon.Notice -> TfIcons.Bolt
+    WorkIcon.Stop -> TfIcons.Stop
     WorkIcon.Other -> TfIcons.Wrench
     WorkIcon.Mixed -> TfIcons.Hammer
     WorkIcon.Reasoning -> TfIcons.Reasoning
@@ -1676,8 +1677,9 @@ internal fun entryDescription(label: String, failed: Boolean, stale: Boolean, st
 }
 
 /** Detail worth expanding an entry for. Images are not part of it: they render once under the group. */
-internal fun ToolActivity.hasExpandableDetail(): Boolean =
-    !input.isNullOrBlank() ||
+internal fun ToolActivity.hasExpandableDetail(): Boolean {
+    if (isRedundantOrInlineInterruptDetail()) return false
+    return !input.isNullOrBlank() ||
         !output.isNullOrBlank() ||
         !diffStr.isNullOrBlank() ||
         !oldStr.isNullOrBlank() ||
@@ -1687,6 +1689,7 @@ internal fun ToolActivity.hasExpandableDetail(): Boolean =
         images.isNotEmpty() ||
         (detail.isNotBlank() && !((kind == "checkpoint" || title.equals("checkpoint", true)) && detail.trim().equals("completed", true))) ||
         outputOmitted || detailsOmitted || detailTruncated || (exitCode != null && exitCode != 0)
+}
 
 @Composable
 private fun WorkEntryDetail(activity: ToolActivity, live: Boolean = false, canLoadActivity: Boolean, onLoadActivity: (String) -> Unit) {
