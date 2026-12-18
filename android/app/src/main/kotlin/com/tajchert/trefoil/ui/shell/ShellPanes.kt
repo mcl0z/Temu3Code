@@ -71,6 +71,8 @@ internal fun ShellPanes(
     list: @Composable () -> Unit, detail: @Composable () -> Unit, modifier: Modifier = Modifier, transient: TransientList = TransientList.None,
     /** The docked side panel, drawn after the conversation at `panes.sidePanel`; null when no panel is docked. */
     sidePanel: (@Composable () -> Unit)? = null,
+    /** Official T3-style compact right-hand thread context sidebar shown on desktop / wide screens when no heavy [sidePanel] is docked. */
+    contextSidebar: (@Composable () -> Unit)? = null,
 ) {
     // The conversation keeps one composition whether it sits beside the list or beside the panel (a hinge moves it between slots).
     val detailContent = rememberMovable(detail)
@@ -111,6 +113,11 @@ internal fun ShellPanes(
         if (panes.sidePanel > 0f) panelSnapshot.width = panes.sidePanel
         panelSnapshot.content = sidePanel
     }
+    val contextSidebarSnapshot = remember { SidePanelSnapshotHolder(ThreadContextSidebarWidth.value, contextSidebar) }
+    if (contextSidebar != null) {
+        contextSidebarSnapshot.content = contextSidebar
+    }
+    val showContextSidebar = sidePanel == null && contextSidebar != null
     Column(modifier.fillMaxSize().statusBarsPadding()) {
         banner()
         Row(Modifier.weight(1f)) {
@@ -121,12 +128,15 @@ internal fun ShellPanes(
                 collapseBelow = if (policy.listCollapsible && transient == TransientList.None) AdaptiveSpec.ListCollapseBelow.dp else null,
                 locked = policy.dividerLocked || transient != TransientList.None, showDivider = !listOnly, dividerLabel = "Resize thread list",
                 // A third pane keeps the conversation readable: the list gives way (and finally hides) before the conversation drops below 360dp.
-                minEndWidth = when { listOnly -> 0.dp; sidePanel != null -> AdaptiveSpec.ConversationMinWidth.dp; else -> AdaptiveSpec.TwoPaneEndMinWidth.dp },
+                minEndWidth = when { listOnly -> 0.dp; sidePanel != null || showContextSidebar -> AdaptiveSpec.ConversationMinWidth.dp; else -> AdaptiveSpec.TwoPaneEndMinWidth.dp },
                 dividerTraversalIndex = (PaneOrder.List + PaneOrder.Detail) / 2)
             if (animationsOff) {
                 if (sidePanel != null) {
                     VerticalDivider(color = Tf.colors.line)
                     Box(Modifier.width(panes.sidePanel.dp).fillMaxHeight()) { sidePanel() }
+                } else if (showContextSidebar && contextSidebar != null) {
+                    VerticalDivider(color = Tf.colors.line.copy(alpha = 0.65f))
+                    Box(Modifier.width(ThreadContextSidebarWidth).fillMaxHeight()) { contextSidebar() }
                 }
             } else {
                 AnimatedVisibility(
@@ -141,6 +151,20 @@ internal fun ShellPanes(
                         Row(Modifier.fillMaxHeight()) {
                             VerticalDivider(color = Tf.colors.line)
                             Box(Modifier.width(panelWidth.dp).fillMaxHeight()) { activePanel() }
+                        }
+                    }
+                }
+                AnimatedVisibility(
+                    visible = showContextSidebar,
+                    enter = sidePanelExpandEnter(animationsOff),
+                    exit = sidePanelShrinkExit(animationsOff),
+                    label = "contextSidebarVisibility",
+                ) {
+                    val activeContextSidebar = contextSidebar ?: contextSidebarSnapshot.content
+                    if (activeContextSidebar != null) {
+                        Row(Modifier.fillMaxHeight()) {
+                            VerticalDivider(color = Tf.colors.line.copy(alpha = 0.65f))
+                            Box(Modifier.width(ThreadContextSidebarWidth).fillMaxHeight()) { activeContextSidebar() }
                         }
                     }
                 }

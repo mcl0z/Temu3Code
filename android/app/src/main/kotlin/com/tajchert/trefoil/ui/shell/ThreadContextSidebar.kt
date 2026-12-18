@@ -1,0 +1,959 @@
+package com.tajchert.trefoil.ui.shell
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.material3.LocalContentColor
+import com.tajchert.trefoil.ui.EmphasizedDecelerate
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.tajchert.trefoil.core.model.ClientState
+import com.tajchert.trefoil.core.model.ConnectionStatus
+import com.tajchert.trefoil.core.model.ContextWindowUsage
+import com.tajchert.trefoil.core.model.DiscoveredLocalServer
+import com.tajchert.trefoil.core.model.HandoffState
+import com.tajchert.trefoil.core.model.PrState
+import com.tajchert.trefoil.core.model.Project
+import com.tajchert.trefoil.core.model.Subagent
+import com.tajchert.trefoil.core.model.ThreadHandoff
+import com.tajchert.trefoil.core.model.ThreadPullRequest
+import com.tajchert.trefoil.core.model.ThreadSummary
+import com.tajchert.trefoil.core.model.selectedHandoff
+import com.tajchert.trefoil.core.session.formatContextWindowTokens
+import com.tajchert.trefoil.ui.ContextWindowDetailDialog
+import com.tajchert.trefoil.ui.ContextWindowTone
+import com.tajchert.trefoil.ui.Md3MorphingLoadingIndicator
+import com.tajchert.trefoil.ui.ProjectTile
+import com.tajchert.trefoil.ui.Tf
+import com.tajchert.trefoil.ui.TfIcons
+import com.tajchert.trefoil.ui.TrefoilType
+import com.tajchert.trefoil.ui.adaptive.TfIconButton
+import com.tajchert.trefoil.ui.adaptive.TfTooltip
+import com.tajchert.trefoil.ui.adaptive.handPointer
+import com.tajchert.trefoil.ui.contextWindowCompactAvailable
+import com.tajchert.trefoil.ui.contextWindowTone
+import com.tajchert.trefoil.ui.rememberAnimationsOff
+import com.tajchert.trefoil.ui.threadIndicator
+import com.tajchert.trefoil.ui.tr
+import kotlinx.coroutines.delay
+
+/** Width of the desktop/wide-screen right-hand thread context sidebar, matching official T3 Code desktop proportions. */
+internal val ThreadContextSidebarWidth = 284.dp
+
+/** Minimum window width (dp) at which the right-hand thread context sidebar sits beside the list and conversation as a third pane. */
+internal const val ThreadContextSidebarMinWindowWidth = 1060f
+
+/** Pure visibility predicate for the persistent right-hand context sidebar (also covered by unit tests). */
+internal fun shouldShowThreadContextSidebar(
+    windowWidthDp: Float,
+    twoPane: Boolean,
+    compactHeight: Boolean,
+    splitFold: Boolean,
+    connected: Boolean,
+    hasConversation: Boolean,
+    heavySidePanelDocked: Boolean,
+    userEnabled: Boolean,
+): Boolean =
+    userEnabled &&
+        twoPane &&
+        !compactHeight &&
+        !splitFold &&
+        connected &&
+        hasConversation &&
+        !heavySidePanelDocked &&
+        windowWidthDp >= ThreadContextSidebarMinWindowWidth
+
+/** Pure label formatter for the compact context-window usage readout (`313k / 1m`). */
+internal fun formatContextSidebarRatio(usage: ContextWindowUsage?): String {
+    if (usage == null) return "—"
+    val used = formatContextWindowTokens(usage.usedTokens)
+    val max = usage.maxTokens?.takeIf { it > 0L }?.let(::formatContextWindowTokens)
+    return if (max != null) "$used / $max" else used
+}
+
+/** Pure fraction (0f..1f) for the compact context progress bar. */
+internal fun contextSidebarFraction(usage: ContextWindowUsage?): Float {
+    if (usage == null) return 0f
+    usage.usedPercentage?.let { return (it / 100f).coerceIn(0f, 1f) }
+    val max = usage.maxTokens?.takeIf { it > 0L } ?: return 0f
+    return (usage.usedTokens.toFloat() / max.toFloat()).coerceIn(0f, 1f)
+}
+
+private val ContextSidebarCardIcon: ImageVector by lazy {
+    ImageVector.Builder("contextSidebarCard", 24.dp, 24.dp, 24f, 24f).apply {
+        val nodes = PathParser().parsePathString(
+            "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM8 9h8M8 12.5h8M8 16h5",
+        ).toNodes()
+        addPath(
+            pathData = nodes,
+            fill = null,
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.75f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+        )
+    }.build()
+}
+
+/**
+ * Header toggle matching official T3 Code desktop's top-right overview card toggle button.
+ * Sits beside [SidePanelToggle] without stealing its semantics or focus target.
+ */
+@Composable
+internal fun ThreadContextSidebarToggle(
+    open: Boolean,
+    onClick: () -> Unit,
+) {
+    val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
+    val targetTile = if (open) c.accentSoft else Color.Transparent
+    val tileColor = if (animationsOff) {
+        targetTile
+    } else {
+        animateColorAsState(
+            targetValue = targetTile,
+            animationSpec = tween(160, easing = EmphasizedDecelerate),
+            label = "contextSidebarToggleTile",
+        ).value
+    }
+    val defaultTint = LocalContentColor.current
+    val targetTint = if (open) c.accent else defaultTint
+    val iconTint = if (animationsOff) {
+        if (open) c.accent else Color.Unspecified
+    } else {
+        animateColorAsState(
+            targetValue = targetTint,
+            animationSpec = tween(160, easing = EmphasizedDecelerate),
+            label = "contextSidebarToggleTint",
+        ).value
+    }
+    val active = if (tileColor.alpha > 0.005f) Modifier.drawBehind {
+        val side = 36.dp.toPx()
+        drawRoundRect(
+            tileColor,
+            Offset((size.width - side) / 2f, (size.height - side) / 2f),
+            Size(side, side),
+            CornerRadius(10.dp.toPx()),
+        )
+    } else Modifier
+    val label = if (open) {
+        tr("Hide thread overview", "隐藏对话信息侧栏")
+    } else {
+        tr("Show thread overview", "显示对话信息侧栏")
+    }
+    TfIconButton(
+        icon = ContextSidebarCardIcon,
+        label = label,
+        onClick = onClick,
+        modifier = active.testTag("thread-context-sidebar-toggle"),
+        iconSize = 19.dp,
+        tint = iconTint,
+        tooltip = label,
+    )
+}
+
+@Immutable
+internal data class ThreadContextSidebarActions(
+    val onOpenChanges: (() -> Unit)? = null,
+    val onOpenPullRequest: (() -> Unit)? = null,
+    val onOpenServers: (() -> Unit)? = null,
+    val onOpenAgents: (() -> Unit)? = null,
+    val onOpenThread: (String) -> Unit = {},
+    val onOpenHandoffThere: ((environmentId: String, threadId: String) -> Unit)? = null,
+    val onContinueElsewhere: (() -> Unit)? = null,
+    val onManagePeerLinks: (() -> Unit)? = null,
+    val onChangeProject: (() -> Unit)? = null,
+    val onCompactContext: (() -> Unit)? = null,
+    val onClose: () -> Unit = {},
+)
+
+/**
+ * Official T3 Code desktop-inspired right-hand thread overview rail for desktop & wide/long screens:
+ * 1. Environment & workspace path + quick actions / live dev servers
+ * 2. Linked PRs + Git branch & checkpoints (Diff shortcut)
+ * 3. Thread relationships (parent, current, subagents, side chats, handoff)
+ * 4. Compact context-window progress bar (`313k / 1m`), clickable for full details & compaction.
+ */
+@Composable
+internal fun ThreadContextSidebar(
+    state: ClientState,
+    thread: ThreadSummary?,
+    project: Project?,
+    backParent: ThreadSummary?,
+    threadServers: List<DiscoveredLocalServer>,
+    actions: ThreadContextSidebarActions,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    val clipboard = LocalClipboardManager.current
+    var copiedPath by remember(thread?.id, project?.path) { mutableStateOf(false) }
+    var showAllPrs by remember(thread?.id) { mutableStateOf(false) }
+    var showAllRelations by remember(thread?.id) { mutableStateOf(false) }
+    var showRelationsMenu by remember { mutableStateOf(false) }
+    var showContextDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copiedPath) {
+        if (copiedPath) {
+            delay(1600)
+            copiedPath = false
+        }
+    }
+
+    val workspacePath = remember(thread?.worktreePath, project?.path) {
+        thread?.worktreePath?.takeIf { it.isNotBlank() }
+            ?: project?.path?.takeIf { it.isNotBlank() }
+    }
+    val childThreads = remember(state.threads, thread?.id) {
+        val currentId = thread?.id ?: return@remember emptyList<ThreadSummary>()
+        state.threads.filter {
+            it.deletedAt == null &&
+                it.parentThreadId == currentId &&
+                (it.sideChat || it.relationshipToParent == "subagent")
+        }
+    }
+    val subagents = remember(state.subagents, thread?.id) {
+        val currentId = thread?.id ?: return@remember emptyList<Subagent>()
+        state.subagents.filter { it.threadId == currentId || it.threadId.isBlank() }
+    }
+    val defaultSubagentTitle = tr("Subagent", "子代理")
+    val defaultSideChatTitle = tr("Side chat", "旁支对话")
+    val relationRows = remember(subagents, childThreads, defaultSubagentTitle, defaultSideChatTitle) {
+        buildList {
+            val coveredChildIds = HashSet<String>()
+            for (agent in subagents) {
+                agent.childThreadId?.let { coveredChildIds += it }
+                val label = agent.title?.takeIf { it.isNotBlank() }
+                    ?: agent.remoteChild?.title?.takeIf { it.isNotBlank() }
+                    ?: agent.prompt.lineSequence().firstOrNull()?.trim()?.take(48)?.takeIf { it.isNotBlank() }
+                    ?: agent.driver.ifBlank { defaultSubagentTitle }
+                add(
+                    SidebarRelationEntry(
+                        key = "sub:${agent.id}",
+                        title = label,
+                        status = when {
+                            agent.hasPendingRequest -> SidebarRelationStatus.NeedsYou
+                            agent.isActive -> SidebarRelationStatus.Working
+                            agent.status.equals("failed", ignoreCase = true) -> SidebarRelationStatus.Error
+                            else -> SidebarRelationStatus.Done
+                        },
+                        isSideChat = false,
+                        threadId = agent.childThreadId,
+                        remoteMachine = agent.remoteChild?.label,
+                    ),
+                )
+            }
+            for (child in childThreads) {
+                if (child.id in coveredChildIds) continue
+                val ind = threadIndicator(child, ConnectionStatus.Connected)
+                add(
+                    SidebarRelationEntry(
+                        key = "child:${child.id}",
+                        title = child.title.ifBlank { defaultSideChatTitle },
+                        status = when (ind.kind) {
+                            "working" -> SidebarRelationStatus.Working
+                            "error" -> SidebarRelationStatus.Error
+                            "waiting" -> SidebarRelationStatus.NeedsYou
+                            else -> SidebarRelationStatus.Done
+                        },
+                        isSideChat = child.sideChat,
+                        threadId = child.id,
+                        remoteMachine = null,
+                    ),
+                )
+            }
+        }
+    }
+    val handoff: ThreadHandoff? = state.selectedHandoff
+    val env = state.environment
+    val cardBg = if (c.hasBackdrop) c.s1.copy(alpha = 0.84f) else c.s1
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(c.screenBg)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 12.dp)
+            .testTag("thread-context-sidebar"),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = cardBg,
+            border = BorderStroke(1.dp, c.line.copy(alpha = 0.78f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.fillMaxWidth()) {
+                // Section 1: Environment & Workspace
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            if (env?.ssh != null) TfIcons.Terminal else TfIcons.Desktop,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                            tint = c.muted,
+                        )
+                        Text(
+                            env?.name ?: tr("Machine", "设备"),
+                            style = TrefoilType.rowTitle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Medium),
+                            color = c.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (workspacePath != null) {
+                            TfTooltip(if (copiedPath) tr("Copied path", "已复制路径") else tr("Copy workspace path", "复制工作区路径")) {
+                                TfIconButton(
+                                    icon = if (copiedPath) TfIcons.Check else TfIcons.Folder,
+                                    label = tr("Copy workspace path", "复制工作区路径"),
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString(workspacePath))
+                                        copiedPath = true
+                                    },
+                                    modifier = Modifier.size(28.dp),
+                                    iconSize = 15.dp,
+                                    tint = if (copiedPath) c.green else c.muted,
+                                )
+                            }
+                        }
+                    }
+
+                    if (project != null || workspacePath != null) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .then(
+                                    if (workspacePath != null) {
+                                        Modifier
+                                            .handPointer()
+                                            .clickable(role = Role.Button) {
+                                                clipboard.setText(AnnotatedString(workspacePath))
+                                                copiedPath = true
+                                            }
+                                    } else Modifier,
+                                )
+                                .padding(vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (project != null) {
+                                ProjectTile(project.title, size = 18.dp, key = project.id, capFontScale = true)
+                            }
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Text(
+                                    project?.title ?: tr("Workspace", "工作区"),
+                                    style = TrefoilType.meta.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+                                    color = c.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (workspacePath != null) {
+                                    Text(
+                                        if (copiedPath) tr("Path copied", "路径已复制") else workspacePath,
+                                        style = TrefoilType.mono.copy(fontSize = 11.sp),
+                                        color = if (copiedPath) c.green else c.muted.copy(alpha = 0.82f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (actions.onChangeProject != null) {
+                        SidebarQuietActionRow(
+                            icon = TfIcons.Plus,
+                            label = tr("Change project or workspace", "切换项目 / 工作区"),
+                            onClick = actions.onChangeProject,
+                        )
+                    }
+
+                    if (threadServers.isNotEmpty() && actions.onOpenServers != null) {
+                        val portSummary = if (threadServers.size == 1) {
+                            ":${threadServers.first().port}"
+                        } else {
+                            tr("${threadServers.size} dev servers", "${threadServers.size} 个本地服务")
+                        }
+                        SidebarQuietActionRow(
+                            icon = TfIcons.Globe,
+                            label = portSummary,
+                            trailingDot = c.green,
+                            onClick = actions.onOpenServers,
+                        )
+                    }
+                }
+
+                SidebarSectionDivider()
+
+                // Section 2: Pull requests, Git branch & checkpoints
+                val prs = state.threadPullRequests
+                val branch = thread?.branch?.takeIf { it.isNotBlank() }
+                val checkpointCount = state.checkpoints.size
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    if (prs.isNotEmpty()) {
+                        val visiblePrs = if (showAllPrs) prs else prs.take(1)
+                        visiblePrs.forEach { pr ->
+                            SidebarPullRequestRow(
+                                pr = pr,
+                                onClick = actions.onOpenPullRequest,
+                            )
+                        }
+                        if (prs.size > 1) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .handPointer()
+                                    .clickable(role = Role.Button) { showAllPrs = !showAllPrs }
+                                    .padding(vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    if (showAllPrs) TfIcons.ChevronUp else TfIcons.ChevronDown,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(13.dp),
+                                    tint = c.muted,
+                                )
+                                Text(
+                                    if (showAllPrs) {
+                                        tr("Show fewer", "收起")
+                                    } else {
+                                        tr("Show ${prs.size - 1} more", "再显示 ${prs.size - 1} 个")
+                                    },
+                                    style = TrefoilType.meta.copy(fontSize = 12.sp),
+                                    color = c.muted,
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .then(
+                                if (checkpointCount > 0 && actions.onOpenChanges != null) {
+                                    Modifier.handPointer().clickable(role = Role.Button, onClick = actions.onOpenChanges)
+                                } else Modifier,
+                            )
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(TfIcons.Branch, null, Modifier.size(14.dp), tint = c.muted)
+                        Text(
+                            branch ?: tr("No Git branch detected", "未检测到 Git 分支"),
+                            style = if (branch != null) {
+                                TrefoilType.mono.copy(fontSize = 12.sp)
+                            } else {
+                                TrefoilType.meta.copy(fontSize = 12.sp)
+                            },
+                            color = if (branch != null) c.text else c.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    if (checkpointCount > 0 && actions.onOpenChanges != null) {
+                        SidebarQuietActionRow(
+                            icon = TfIcons.Changes,
+                            label = tr("View changes ($checkpointCount)", "查看变更 ($checkpointCount)"),
+                            accentTint = true,
+                            onClick = actions.onOpenChanges,
+                        )
+                    }
+                }
+
+                SidebarSectionDivider()
+
+                // Section 3: Thread relationships (parent, current, subagents, side chats, handoff)
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            tr("Thread relationships", "会话关系"),
+                            style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                            color = c.muted,
+                        )
+                        Box {
+                            TfIconButton(
+                                icon = TfIcons.More,
+                                label = tr("More thread actions", "更多会话操作"),
+                                onClick = { showRelationsMenu = true },
+                                modifier = Modifier.size(24.dp),
+                                iconSize = 15.dp,
+                                tint = c.muted,
+                            )
+                            DropdownMenu(
+                                expanded = showRelationsMenu,
+                                onDismissRequest = { showRelationsMenu = false },
+                            ) {
+                                if (actions.onContinueElsewhere != null) {
+                                    DropdownMenuItem(
+                                        text = { Text(tr("Continue on another machine…", "在其他设备上继续…")) },
+                                        leadingIcon = { Icon(TfIcons.Server, null, Modifier.size(18.dp)) },
+                                        onClick = {
+                                            showRelationsMenu = false
+                                            actions.onContinueElsewhere.invoke()
+                                        },
+                                    )
+                                }
+                                if (actions.onManagePeerLinks != null) {
+                                    DropdownMenuItem(
+                                        text = { Text(tr("Linked machines settings", "管理设备互联")) },
+                                        leadingIcon = { Icon(TfIcons.Link, null, Modifier.size(18.dp)) },
+                                        onClick = {
+                                            showRelationsMenu = false
+                                            actions.onManagePeerLinks.invoke()
+                                        },
+                                    )
+                                }
+                                if (actions.onOpenAgents != null) {
+                                    DropdownMenuItem(
+                                        text = { Text(tr("Open agents roster", "打开代理列表")) },
+                                        leadingIcon = { Icon(TfIcons.Agents, null, Modifier.size(18.dp)) },
+                                        onClick = {
+                                            showRelationsMenu = false
+                                            actions.onOpenAgents.invoke()
+                                        },
+                                    )
+                                }
+                                if (thread != null) {
+                                    DropdownMenuItem(
+                                        text = { Text(tr("Copy thread ID", "复制对话 ID")) },
+                                        leadingIcon = { Icon(TfIcons.File, null, Modifier.size(18.dp)) },
+                                        onClick = {
+                                            showRelationsMenu = false
+                                            clipboard.setText(AnnotatedString(thread.id))
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (backParent != null) {
+                        SidebarRelationRow(
+                            icon = TfIcons.FolderUp,
+                            title = backParent.title.ifBlank { tr("Parent thread", "父对话") },
+                            status = SidebarRelationStatus.None,
+                            statusLabel = tr("Parent", "父对话"),
+                            highlight = false,
+                            onClick = { actions.onOpenThread(backParent.id) },
+                        )
+                    }
+
+                    if (thread != null) {
+                        val currentIndicator = remember(thread, state.connection) {
+                            threadIndicator(thread, state.connection)
+                        }
+                        val currentStatus = when (currentIndicator.kind) {
+                            "working" -> SidebarRelationStatus.Working
+                            "error" -> SidebarRelationStatus.Error
+                            "waiting" -> SidebarRelationStatus.NeedsYou
+                            else -> SidebarRelationStatus.Done
+                        }
+                        val currentStatusText = when (currentStatus) {
+                            SidebarRelationStatus.Working -> tr("Working", "进行中")
+                            SidebarRelationStatus.NeedsYou -> tr("Needs you", "待处理")
+                            SidebarRelationStatus.Error -> tr("Error", "异常")
+                            SidebarRelationStatus.Done -> tr("Done", "完成")
+                            SidebarRelationStatus.None -> ""
+                        }
+                        SidebarRelationRow(
+                            icon = TfIcons.Steer,
+                            title = thread.title.ifBlank { tr("Current thread", "当前对话") },
+                            status = currentStatus,
+                            statusLabel = currentStatusText,
+                            highlight = true,
+                            onClick = null,
+                        )
+                    }
+
+                    val visibleRelations = if (showAllRelations) relationRows else relationRows.take(4)
+                    visibleRelations.forEach { rel ->
+                        val relStatusLabel = when {
+                            rel.remoteMachine != null -> rel.remoteMachine
+                            rel.status == SidebarRelationStatus.Working -> tr("Working", "进行中")
+                            rel.status == SidebarRelationStatus.NeedsYou -> tr("Needs you", "待处理")
+                            rel.status == SidebarRelationStatus.Error -> tr("Failed", "失败")
+                            else -> tr("Done", "完成")
+                        }
+                        SidebarRelationRow(
+                            icon = if (rel.isSideChat) TfIcons.Fork else TfIcons.Agents,
+                            title = rel.title,
+                            status = rel.status,
+                            statusLabel = relStatusLabel,
+                            highlight = false,
+                            indented = true,
+                            onClick = rel.threadId?.let { targetId -> { actions.onOpenThread(targetId) } },
+                        )
+                    }
+
+                    if (relationRows.size > 4) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(6.dp))
+                                .handPointer()
+                                .clickable(role = Role.Button) { showAllRelations = !showAllRelations }
+                                .padding(start = 16.dp, top = 2.dp, bottom = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(
+                                if (showAllRelations) TfIcons.ChevronUp else TfIcons.ChevronDown,
+                                null,
+                                Modifier.size(13.dp),
+                                tint = c.muted,
+                            )
+                            Text(
+                                if (showAllRelations) {
+                                    tr("Collapse", "收起")
+                                } else {
+                                    tr("Show ${relationRows.size - 4} more", "再显示 ${relationRows.size - 4} 个")
+                                },
+                                style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                                color = c.muted,
+                            )
+                        }
+                    }
+
+                    if (handoff != null) {
+                        val handoffText = when (handoff.state) {
+                            HandoffState.Pending -> tr("Moving to ${handoff.label}…", "即将迁往 ${handoff.label}")
+                            HandoffState.Departing -> tr("Moving to ${handoff.label}…", "正在迁往 ${handoff.label}…")
+                            HandoffState.Departed -> tr("Moved to ${handoff.label}", "已迁至 ${handoff.label}")
+                            HandoffState.Failed -> tr("Move to ${handoff.label} failed", "迁往 ${handoff.label} 失败")
+                        }
+                        val openTarget = handoff.threadId?.takeIf { handoff.state == HandoffState.Departed }
+                        SidebarQuietActionRow(
+                            icon = TfIcons.Link,
+                            label = handoffText,
+                            accentTint = handoff.state == HandoffState.Departed,
+                            onClick = if (openTarget != null && actions.onOpenHandoffThere != null) {
+                                { actions.onOpenHandoffThere.invoke(handoff.environmentId, openTarget) }
+                            } else null,
+                        )
+                    }
+                }
+
+                SidebarSectionDivider()
+
+                // Section 4: Context window meter (`上下文 ━━━━━━ 313k / 1m`)
+                val usage = state.contextWindow
+                val ratioText = remember(usage) { formatContextSidebarRatio(usage) }
+                val targetFraction = remember(usage) { contextSidebarFraction(usage) }
+                val animationsOff = rememberAnimationsOff()
+                val fraction = if (animationsOff) {
+                    targetFraction
+                } else {
+                    animateFloatAsState(
+                        targetValue = targetFraction,
+                        animationSpec = tween(260),
+                        label = "contextSidebarBar",
+                    ).value
+                }
+                val tone = contextWindowTone(usage?.usedPercentage)
+                val barColor = when (tone) {
+                    ContextWindowTone.Normal -> if (c.isDark) c.text.copy(alpha = 0.72f) else c.accent
+                    ContextWindowTone.Warning -> c.amber
+                    ContextWindowTone.Critical -> c.red
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp))
+                        .then(
+                            if (usage != null) {
+                                Modifier.handPointer().clickable(role = Role.Button) { showContextDialog = true }
+                            } else Modifier,
+                        )
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                        .testTag("thread-context-sidebar-meter"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        tr("Context", "上下文"),
+                        style = TrefoilType.meta.copy(fontSize = 12.sp),
+                        color = c.muted,
+                    )
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(c.line.copy(alpha = 0.75f)),
+                    ) {
+                        if (fraction > 0f) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth(fraction.coerceIn(0.03f, 1f))
+                                    .fillMaxHeight()
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(barColor),
+                            )
+                        }
+                    }
+                    Text(
+                        ratioText,
+                        style = TrefoilType.mono.copy(fontSize = 11.5.sp),
+                        color = if (usage != null) c.text.copy(alpha = 0.86f) else c.muted,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+
+    val dialogUsage = state.contextWindow
+    if (showContextDialog && dialogUsage != null) {
+        val canCompact = actions.onCompactContext != null && contextWindowCompactAvailable(
+            state = state,
+            draft = null,
+            waiting = false,
+            compacting = false,
+        )
+        ContextWindowDetailDialog(
+            usage = dialogUsage,
+            canCompact = canCompact,
+            compacting = false,
+            onCompact = {
+                showContextDialog = false
+                actions.onCompactContext?.invoke()
+            },
+            onDismiss = { showContextDialog = false },
+        )
+    }
+}
+
+private enum class SidebarRelationStatus { None, Working, NeedsYou, Done, Error }
+
+private data class SidebarRelationEntry(
+    val key: String,
+    val title: String,
+    val status: SidebarRelationStatus,
+    val isSideChat: Boolean,
+    val threadId: String?,
+    val remoteMachine: String?,
+)
+
+@Composable
+private fun SidebarSectionDivider() {
+    HorizontalDivider(
+        thickness = 0.75.dp,
+        color = Tf.colors.line.copy(alpha = 0.65f),
+    )
+}
+
+@Composable
+private fun SidebarQuietActionRow(
+    icon: ImageVector,
+    label: String,
+    trailingDot: Color? = null,
+    accentTint: Boolean = false,
+    onClick: (() -> Unit)?,
+) {
+    val c = Tf.colors
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .then(
+                if (onClick != null) {
+                    Modifier.handPointer().clickable(role = Role.Button, onClick = onClick)
+                } else Modifier,
+            )
+            .padding(vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(icon, null, Modifier.size(14.dp), tint = if (accentTint) c.accent else c.muted)
+        Text(
+            label,
+            style = TrefoilType.meta.copy(fontSize = 12.5.sp, fontWeight = if (accentTint) FontWeight.Medium else FontWeight.Normal),
+            color = if (accentTint) c.accent else c.text.copy(alpha = 0.88f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (trailingDot != null) {
+            Box(Modifier.size(6.dp).clip(CircleShape).background(trailingDot))
+        }
+    }
+}
+
+@Composable
+private fun SidebarPullRequestRow(
+    pr: ThreadPullRequest,
+    onClick: (() -> Unit)?,
+) {
+    val c = Tf.colors
+    val dotColor = when (pr.snapshot?.state) {
+        PrState.Open -> c.green
+        PrState.Merged -> c.accent
+        PrState.Closed -> c.red
+        null -> c.muted
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .then(
+                if (onClick != null) {
+                    Modifier.handPointer().clickable(role = Role.Button, onClick = onClick)
+                } else Modifier,
+            )
+            .padding(vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(TfIcons.Branch, null, Modifier.size(14.dp), tint = dotColor)
+        Text(
+            "#${pr.key.number}",
+            style = TrefoilType.mono.copy(fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
+            color = c.text,
+            maxLines = 1,
+        )
+        pr.snapshot?.title?.takeIf { it.isNotBlank() }?.let { title ->
+            Text(
+                title,
+                style = TrefoilType.meta.copy(fontSize = 12.sp),
+                color = c.muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SidebarRelationRow(
+    icon: ImageVector,
+    title: String,
+    status: SidebarRelationStatus,
+    statusLabel: String,
+    highlight: Boolean,
+    indented: Boolean = false,
+    onClick: (() -> Unit)?,
+) {
+    val c = Tf.colors
+    val statusColor = when (status) {
+        SidebarRelationStatus.Working -> c.blue
+        SidebarRelationStatus.NeedsYou -> c.amber
+        SidebarRelationStatus.Error -> c.red
+        SidebarRelationStatus.Done -> c.muted
+        SidebarRelationStatus.None -> c.muted
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .then(
+                if (onClick != null) {
+                    Modifier.handPointer().clickable(role = Role.Button, onClick = onClick)
+                } else Modifier,
+            )
+            .padding(start = if (indented) 14.dp else 0.dp, top = 3.dp, bottom = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Icon(icon, null, Modifier.size(13.dp), tint = if (highlight) c.text else c.muted)
+        Text(
+            title,
+            style = TrefoilType.meta.copy(
+                fontSize = 12.5.sp,
+                fontWeight = if (highlight) FontWeight.Medium else FontWeight.Normal,
+            ),
+            color = if (highlight) c.text else c.text.copy(alpha = 0.85f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (status == SidebarRelationStatus.Working) {
+            Md3MorphingLoadingIndicator(size = 12.dp, color = c.blue)
+        } else if (status == SidebarRelationStatus.NeedsYou || status == SidebarRelationStatus.Error) {
+            Box(Modifier.size(6.dp).clip(CircleShape).background(statusColor))
+        }
+        if (statusLabel.isNotBlank()) {
+            Text(
+                statusLabel,
+                style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                color = statusColor,
+                maxLines = 1,
+            )
+        }
+    }
+}

@@ -929,8 +929,9 @@ internal fun ThreadList(
     var searching by rememberSaveable(envId) { mutableStateOf(false) }
     // Ctrl+K / Ctrl+F: the Search button's state change, then the query field takes focus (an open field is just focused, not closed).
     val searchFocus = remember { FocusRequester() }
+    val isDesktopOrWideChrome = chrome != ThreadListChrome()
     RegisterShortcut(ShortcutId.SearchThreads) {
-        if (searching || query.isNotEmpty()) runCatching { searchFocus.requestFocus() } else searching = true
+        if (searching || query.isNotEmpty() || isDesktopOrWideChrome) runCatching { searchFocus.requestFocus() } else searching = true
     }
     var projectId by rememberSaveable(envId) { mutableStateOf<String?>(null) }
     var filter by rememberSaveable(envId) { mutableStateOf(ThreadFilter.All) }
@@ -1413,6 +1414,33 @@ internal fun ThreadList(
                     onToggleSelectAll = { bulkSelection = bulkSelection.toggleSelectAll(selectableIdSet) },
                     compactHeight = compactHeight,
                 )
+            } else if (isTabletChrome) {
+                DesktopThreadListChrome(
+                    slice = slice,
+                    shell = shell,
+                    chrome = chrome,
+                    compactHeight = compactHeight,
+                    query = query,
+                    onQuery = { query = it },
+                    searchFocus = searchFocus,
+                    filter = filter,
+                    counts = displayCounts,
+                    projects = slice.projects,
+                    project = projects[projectId],
+                    onFilter = { filter = it },
+                    onProject = { projectId = it },
+                    scopedProjects = multiModel?.projects,
+                    selectedScopedProjectKey = scopedProjectKey,
+                    onScopedProject = if (multiModel != null) ({ scopedProjectKey = it }) else null,
+                    scopePickerExpanded = scopePickerOpen,
+                    onScopePickerExpandedChange = { scopePickerOpen = it },
+                    onStartSelection = if (canBulkSelect) ({ bulkSelection = bulkSelection.enter() }) else null,
+                    onResetToSingleMachine = if (multiModel != null) ({
+                        val onlyCurrent = envId?.let(::setOf).orEmpty()
+                        inboxUi.onSetScopedMachines(onlyCurrent)
+                        scopedProjectKey = null
+                    }) else null,
+                )
             } else {
                 ThreadListHeader(
                     slice,
@@ -1427,47 +1455,51 @@ internal fun ThreadList(
             }
         }
         banner()
-        AnimatedVisibility(
-            visible = searching || query.isNotEmpty(),
-            enter = if (animationsOff) EnterTransition.None
-            else expandVertically(
-                animationSpec = TfMotion.SpatialIntSizeSpring,
-                expandFrom = Alignment.Top,
-            ) + fadeIn(tween(160)),
-            exit = if (animationsOff) ExitTransition.None
-            else shrinkVertically(
-                animationSpec = tween(160, easing = FastOutSlowInEasing),
-                shrinkTowards = Alignment.Top,
-            ) + fadeOut(tween(120)),
-        ) {
-            Box(Modifier.focusRequester(searchFocus).focusGroup()) {
-                ThreadSearchField(query, { query = it }) { query = ""; searching = false }
+        if (!isTabletChrome) {
+            AnimatedVisibility(
+                visible = searching || query.isNotEmpty(),
+                enter = if (animationsOff) EnterTransition.None
+                else expandVertically(
+                    animationSpec = TfMotion.SpatialIntSizeSpring,
+                    expandFrom = Alignment.Top,
+                ) + fadeIn(tween(160)),
+                exit = if (animationsOff) ExitTransition.None
+                else shrinkVertically(
+                    animationSpec = tween(160, easing = FastOutSlowInEasing),
+                    shrinkTowards = Alignment.Top,
+                ) + fadeOut(tween(120)),
+            ) {
+                Box(Modifier.focusRequester(searchFocus).focusGroup()) {
+                    ThreadSearchField(query, { query = it }) { query = ""; searching = false }
+                }
             }
-        }
-        ThreadFilterChips(
-            filter = filter,
-            counts = displayCounts,
-            projects = slice.projects,
-            project = projects[projectId],
-            onFilter = { filter = it },
-            onProject = { projectId = it },
-            tabletChrome = isTabletChrome,
-            scopedProjects = multiModel?.projects,
-            selectedScopedProjectKey = scopedProjectKey,
-            onScopedProject = if (multiModel != null) ({ scopedProjectKey = it }) else null,
-        )
-        if (multiModel != null) {
-            MultiMachineScopeStrip(
-                machines = multiModel.scopedMachines,
-                onRefreshMachine = inboxUi.onRefreshMachine,
-                onOpenPicker = { scopePickerOpen = true },
-                onResetToCurrent = {
-                    val onlyCurrent = envId?.let(::setOf).orEmpty()
-                    inboxUi.onSetScopedMachines(onlyCurrent)
-                    scopedProjectKey = null
-                },
-                tabletChrome = isTabletChrome,
+            ThreadFilterChips(
+                filter = filter,
+                counts = displayCounts,
+                projects = slice.projects,
+                project = projects[projectId],
+                onFilter = { filter = it },
+                onProject = { projectId = it },
+                tabletChrome = false,
+                scopedProjects = multiModel?.projects,
+                selectedScopedProjectKey = scopedProjectKey,
+                onScopedProject = if (multiModel != null) ({ scopedProjectKey = it }) else null,
             )
+        }
+        if (multiModel != null) {
+            if (!isTabletChrome) {
+                MultiMachineScopeStrip(
+                    machines = multiModel.scopedMachines,
+                    onRefreshMachine = inboxUi.onRefreshMachine,
+                    onOpenPicker = { scopePickerOpen = true },
+                    onResetToCurrent = {
+                        val onlyCurrent = envId?.let(::setOf).orEmpty()
+                        inboxUi.onSetScopedMachines(onlyCurrent)
+                        scopedProjectKey = null
+                    },
+                    tabletChrome = false,
+                )
+            }
             inboxUi.openError?.let { err ->
                 Surface(
                     shape = RoundedCornerShape(10.dp),

@@ -193,7 +193,11 @@ internal fun ProviderAccountMark(
 }
 
 @Composable
-internal fun ThreadProviderStack(stack: List<ProviderInstance>, catalog: List<ProviderInstance>) {
+internal fun ThreadProviderStack(
+    stack: List<ProviderInstance>,
+    catalog: List<ProviderInstance>,
+    compactSingle: Boolean = false,
+) {
     if (stack.isEmpty()) return
     val current = stack.last()
     val displayName = remember(current) { providerDisplayName(current) }
@@ -204,6 +208,27 @@ internal fun ThreadProviderStack(stack: List<ProviderInstance>, catalog: List<Pr
     val showBadge = accent != null || hasMultipleDriverInstances
     val badgeInitials = remember(displayName, showBadge) {
         if (showBadge) providerInitials(displayName) else ""
+    }
+    if (compactSingle) {
+        Box(
+            Modifier
+                .size(20.dp)
+                .semantics { contentDescription = "Agent: $displayName" },
+        ) {
+            ProviderMark(current.driver, null, Modifier.size(16.dp).alpha(.88f).align(Alignment.Center))
+            if (showBadge) {
+                val background = accent ?: MaterialTheme.colorScheme.surfaceContainerHigh
+                val foreground = remember(background) { if (background.luminance() > .179f) Color.Black else Color.White }
+                Text(
+                    badgeInitials,
+                    Modifier.align(Alignment.BottomEnd).background(background, CircleShape).padding(horizontal = 2.dp),
+                    fontSize = 6.5.sp,
+                    lineHeight = 8.sp,
+                    color = foreground,
+                )
+            }
+        }
+        return
     }
     Row(Modifier.semantics { contentDescription = "Agent: $displayName" }, verticalAlignment = Alignment.CenterVertically) {
         stack.dropLast(1).forEach { provider -> ProviderMark(provider.driver, null, Modifier.size(14.dp).alpha(.3f)) }

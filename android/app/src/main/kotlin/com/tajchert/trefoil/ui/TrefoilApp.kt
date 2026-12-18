@@ -73,6 +73,11 @@ import com.tajchert.trefoil.ui.shell.PanelAction
 import com.tajchert.trefoil.ui.shell.PanelActionsEffect
 import com.tajchert.trefoil.ui.shell.SidePanelAgents
 import com.tajchert.trefoil.ui.shell.threadTabLabel
+import com.tajchert.trefoil.ui.shell.ThreadContextSidebar
+import com.tajchert.trefoil.ui.shell.ThreadContextSidebarActions
+import com.tajchert.trefoil.ui.shell.ThreadContextSidebarMinWindowWidth
+import com.tajchert.trefoil.ui.shell.ThreadContextSidebarToggle
+import com.tajchert.trefoil.ui.shell.shouldShowThreadContextSidebar
 import com.tajchert.trefoil.ui.shell.SidePanelTab
 import com.tajchert.trefoil.ui.shell.SidePanelHost
 import com.tajchert.trefoil.ui.shell.SidePanelToggle
@@ -587,6 +592,7 @@ fun TrefoilApp(
         val hasUpdateThreadGroup = onUpdateThreadGroup != null
         val inboxNeedsYou = inboxUi.aggregation.totalNeedsYou
         val isDesktop = settingsActions.isDesktop
+        var contextSidebarOpen by rememberSaveable { mutableStateOf(true) }
         var settingsSectionRequest by remember { mutableStateOf<Pair<Int, SettingsSection>?>(null) }
         val openPeerLinksSettings: () -> Unit = remember(handoff) {
             {
@@ -1026,6 +1032,23 @@ fun TrefoilApp(
                     ChangesScreen(state, changes, changesTurn, { changesTurn = it }, onClose, modifier)
                 }
                 val toggleOpen: () -> Unit = { if (docked) closePanelToToggle() else sidePanelOpenTarget(SidePanelTab.entries.firstOrNull { it.name == lastPanelTabName }, panelTabs, panelDisabled)?.let(openPanelTab) }
+                val canShowContextSidebar = twoPane &&
+                    !policy.compactHeight &&
+                    policy.splitFold == null &&
+                    connected &&
+                    hasConversation &&
+                    draft == null &&
+                    windowWidthDp >= ThreadContextSidebarMinWindowWidth
+                val showContextSidebar = shouldShowThreadContextSidebar(
+                    windowWidthDp = windowWidthDp,
+                    twoPane = twoPane,
+                    compactHeight = policy.compactHeight,
+                    splitFold = policy.splitFold != null,
+                    connected = connected,
+                    hasConversation = hasConversation && draft == null,
+                    heavySidePanelDocked = docked,
+                    userEnabled = contextSidebarOpen,
+                )
                 val trackFocus: (PaneFocus) -> Modifier = { pane ->
                     Modifier.onFocusChanged { if (it.hasFocus) paneFocus = pane else if (paneFocus == pane) paneFocus = PaneFocus.None }
                 }
@@ -1441,6 +1464,12 @@ fun TrefoilApp(
                                                         if (prChipInHeader) PullRequestChip(state.threadPullRequests, live, pullRequests, openPullRequest)
                                                         if (budget.issuesChip) ThreadIssueChip(issueLinks, onClick = { showIssueLinks = true })
                                                         if (budget.fullScreen) FullScreenButton(goFullScreen)
+                                                        if (canShowContextSidebar && !docked) {
+                                                            ThreadContextSidebarToggle(
+                                                                open = contextSidebarOpen,
+                                                                onClick = { contextSidebarOpen = !contextSidebarOpen },
+                                                            )
+                                                        }
                                                         if (budget.toggle) SidePanelToggle(docked, toggleOpen, toggleFocus)
                                                         // Chips that do not fit lead the thread menu and do exactly what the chip would do.
                                                         val prInMenu = hasPullRequests && !prChipInHeader
@@ -1624,6 +1653,45 @@ fun TrefoilApp(
                                         SidePanelTab.Issue -> IssueDetailContent(issues.detail, issueDetailActions(closePanelToToggle), Modifier.fillMaxSize(), issueLinkExtras)
                                     }
                                 }
+                            }) else null,
+                            contextSidebar = if (showContextSidebar) ({
+                                val sidebarProject = remember(state.projects, selectedThread?.projectId) {
+                                    selectedThread?.projectId?.let { pid -> state.projects.firstOrNull { it.id == pid } }
+                                }
+                                val sidebarActions = remember(
+                                    hasCheckpoints,
+                                    hasPullRequests,
+                                    portsAvailable,
+                                    roster,
+                                    workspace.canMove,
+                                    state.threadHandoffSupported,
+                                    state.canWriteThreads,
+                                    state.connection,
+                                    selectedThread?.handoff,
+                                ) {
+                                    ThreadContextSidebarActions(
+                                        onOpenChanges = if (hasCheckpoints) ({ openChanges(null) }) else null,
+                                        onOpenPullRequest = if (hasPullRequests) openPullRequest else null,
+                                        onOpenServers = if (portsAvailable) openServers else null,
+                                        onOpenAgents = if (roster != null) openAgents else null,
+                                        onOpenThread = openSideThread,
+                                        onOpenHandoffThere = handoff.onOpenThere,
+                                        onContinueElsewhere = if (canStartThreadHandoff(state)) handoff.onContinueElsewhere else null,
+                                        onManagePeerLinks = openPeerLinksSettings,
+                                        onChangeProject = if (workspace.canMove) ({ workspace.onOpenSheet(WorkspaceMoveMode.Project) }) else null,
+                                        onCompactContext = { onSend("/compact") },
+                                        onClose = { contextSidebarOpen = false },
+                                    )
+                                }
+                                ThreadContextSidebar(
+                                    state = state,
+                                    thread = selectedThread,
+                                    project = sidebarProject,
+                                    backParent = backParent,
+                                    threadServers = threadServers,
+                                    actions = sidebarActions,
+                                    modifier = Modifier.statusBarsPadding().windowInsetsPadding(BottomBarsAndIme),
+                                )
                             }) else null)
                         ShellRoute.Conversation -> detail(Modifier.fillMaxSize())
                         ShellRoute.ThreadList -> list(Modifier.fillMaxSize())

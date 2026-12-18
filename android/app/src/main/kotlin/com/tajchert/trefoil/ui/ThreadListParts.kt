@@ -681,6 +681,353 @@ internal fun ThreadSearchField(query: String, onQuery: (String) -> Unit, close: 
     }
 }
 
+/**
+ * Clean T3-desktop-inspired sidebar top chrome for desktop / wide screens (`tabletChrome == true`):
+ * Row 1: quiet machine-scope selector (no heavy green pill border) + minimal collapse/bulk actions.
+ * Row 2: inline search field + compact filter dropdown (replacing stacked pill bars & multi-machine strip).
+ * Optional Row 3 (only while a non-default filter or project is active): tiny active-filter summary with Clear.
+ */
+@Composable
+internal fun DesktopThreadListChrome(
+    slice: ThreadListStateSlice,
+    shell: ShellActions?,
+    chrome: ThreadListChrome,
+    compactHeight: Boolean,
+    query: String,
+    onQuery: (String) -> Unit,
+    searchFocus: FocusRequester,
+    filter: ThreadFilter,
+    counts: Map<ThreadFilter, Int>,
+    projects: List<Project>,
+    project: Project?,
+    onFilter: (ThreadFilter) -> Unit,
+    onProject: (String?) -> Unit,
+    scopedProjects: List<ScopedProjectChoice>?,
+    selectedScopedProjectKey: String?,
+    onScopedProject: ((String?) -> Unit)?,
+    scopePickerExpanded: Boolean,
+    onScopePickerExpandedChange: (Boolean) -> Unit,
+    onStartSelection: (() -> Unit)?,
+    onResetToSingleMachine: (() -> Unit)?,
+) {
+    val c = Tf.colors
+    val inboxUi = LocalInboxUi.current
+    val effectiveScopeIds = remember(inboxUi.savedEnvironments, slice.environment?.id, inboxUi.scopedMachineIds) {
+        resolveEffectiveScopedMachineIds(inboxUi.savedEnvironments, slice.environment?.id, inboxUi.scopedMachineIds)
+    }
+    val multiScopeAvailable = inboxUi.savedEnvironments.size > 1
+    val multiScopeActive = isMultiMachineScopeActive(effectiveScopeIds, slice.environment?.id)
+    val status = machineStatus(slice.environment, slice.busy, slice.connection)
+    val displayTitle = if (multiScopeActive) {
+        formatMachineScopePillTitle(
+            effectiveScopeIds = effectiveScopeIds,
+            savedEnvironments = inboxUi.savedEnvironments,
+            currentEnvironment = slice.environment,
+            compact = true,
+        )
+    } else {
+        slice.environment?.name ?: tr("Threads", "对话")
+    }
+    val onMachineClick: () -> Unit = {
+        if (multiScopeAvailable) onScopePickerExpandedChange(true) else shell?.onMachines?.invoke()
+    }
+
+    var filterMenuOpen by remember { mutableStateOf(false) }
+    val activeScopedProject = remember(scopedProjects, selectedScopedProjectKey) {
+        scopedProjects?.firstOrNull { it.key == selectedScopedProjectKey }
+    }
+    val activeProjectLabel = activeScopedProject?.displayLabel ?: project?.title
+    val hasActiveFilter = filter != ThreadFilter.All || activeProjectLabel != null
+    val needsYouCount = counts[ThreadFilter.NeedsYou] ?: 0
+    val workingCount = counts[ThreadFilter.Working] ?: 0
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(
+                start = 10.dp,
+                end = 8.dp,
+                top = if (compactHeight) 4.dp else 6.dp,
+                bottom = 6.dp,
+            )
+            .testTag("desktop-thread-list-chrome"),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        // Row 1: Quiet machine scope switcher + minimal right controls
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = if (compactHeight) 34.dp else 38.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            if (!chrome.railPresent && chrome.onOpenNavigation != null) {
+                TfIconButton(
+                    TfIcons.Menu,
+                    tr("Open navigation", "打开导航"),
+                    chrome.onOpenNavigation,
+                    Modifier.size(32.dp),
+                    iconSize = 19.dp,
+                    tint = c.muted,
+                )
+            }
+            Box(Modifier.weight(1f)) {
+                val scopeHover = remember { MutableInteractionSource() }
+                val isScopeHovered by scopeHover.collectIsHoveredAsState()
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (isScopeHovered || scopePickerExpanded) c.s2 else Color.Transparent)
+                        .hoverable(scopeHover)
+                        .focusRing(RoundedCornerShape(8.dp))
+                        .handPointer()
+                        .clickable(role = Role.Button, onClick = onMachineClick)
+                        .padding(horizontal = 6.dp, vertical = 5.dp)
+                        .testTag("machine-scope-pill"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (multiScopeActive && inboxUi.isRefreshing) {
+                        Md3MorphingLoadingIndicator(size = 11.dp, color = c.accent)
+                    } else {
+                        StatusDot(if (multiScopeActive) c.accent else status.color(c), size = 7.dp)
+                    }
+                    Text(
+                        displayTitle,
+                        Modifier.weight(1f, fill = false),
+                        style = TrefoilType.rowTitle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                        color = c.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Icon(TfIcons.ChevronDown, null, Modifier.size(14.dp), tint = c.muted)
+                }
+                if (multiScopeAvailable) {
+                    MachineScopePickerMenu(
+                        expanded = scopePickerExpanded,
+                        onDismiss = { onScopePickerExpandedChange(false) },
+                        currentEnvironment = slice.environment,
+                        inboxUi = inboxUi,
+                        effectiveScopeIds = effectiveScopeIds,
+                        onManageMachines = { shell?.onMachines?.invoke() },
+                    )
+                }
+            }
+            if (onStartSelection != null) {
+                val selectLabel = tr("Select threads", "批量选择")
+                TfIconButton(
+                    TfIcons.Checklist,
+                    selectLabel,
+                    onStartSelection,
+                    Modifier.size(32.dp),
+                    iconSize = 17.dp,
+                    tint = c.muted,
+                    tooltip = selectLabel,
+                )
+            }
+            chrome.onCollapse?.let { collapse ->
+                val hideLabel = tr("Hide thread list", "隐藏对话列表")
+                TfIconButton(
+                    TfIcons.PanelLeft,
+                    hideLabel,
+                    collapse,
+                    Modifier.size(32.dp),
+                    iconSize = 18.dp,
+                    tint = c.muted,
+                    tooltip = tooltipWithShortcut(hideLabel, ShortcutId.ToggleThreadList),
+                )
+            }
+        }
+
+        // Row 2: Official T3-style inline quiet search + single compact filter trigger
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                Modifier
+                    .weight(1f)
+                    .height(32.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(c.s2.copy(alpha = if (c.hasBackdrop) 0.58f else 0.72f))
+                    .padding(start = 9.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                Icon(TfIcons.Search, null, Modifier.size(14.dp), tint = c.muted.copy(alpha = 0.85f))
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    BasicTextField(
+                        value = query,
+                        onValueChange = onQuery,
+                        modifier = Modifier.fillMaxWidth().focusRequester(searchFocus),
+                        singleLine = true,
+                        textStyle = TrefoilType.meta.copy(color = c.text, fontSize = 13.sp),
+                        cursorBrush = SolidColor(c.accent),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        decorationBox = { inner ->
+                            if (query.isEmpty()) {
+                                Text(
+                                    tr("Search", "搜索"),
+                                    style = TrefoilType.meta.copy(fontSize = 13.sp),
+                                    color = c.muted.copy(alpha = 0.78f),
+                                )
+                            }
+                            inner()
+                        },
+                    )
+                }
+                if (query.isNotEmpty()) {
+                    TfIconButton(
+                        TfIcons.Close,
+                        tr("Clear search", "清除搜索"),
+                        { onQuery("") },
+                        Modifier.size(24.dp),
+                        iconSize = 14.dp,
+                        tint = c.muted,
+                    )
+                }
+            }
+
+            Box {
+                val filterLabel = tr("Filter threads", "筛选对话")
+                TfTooltip(filterLabel) {
+                    Box(
+                        Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (hasActiveFilter) c.accentSoft else Color.Transparent)
+                            .focusRing(RoundedCornerShape(8.dp))
+                            .handPointer()
+                            .clickable(role = Role.Button, onClickLabel = filterLabel) { filterMenuOpen = true },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            TfIcons.Settings,
+                            contentDescription = filterLabel,
+                            modifier = Modifier.size(16.dp),
+                            tint = if (hasActiveFilter) c.accent else c.muted,
+                        )
+                        if (!hasActiveFilter && (needsYouCount > 0 || workingCount > 0)) {
+                            Box(
+                                Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 5.dp, end = 5.dp)
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(if (needsYouCount > 0) c.amber else c.blue),
+                            )
+                        }
+                    }
+                }
+                DropdownMenu(
+                    expanded = filterMenuOpen,
+                    onDismissRequest = { filterMenuOpen = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text(tr("All (${counts[ThreadFilter.All] ?: 0})", "全部 (${counts[ThreadFilter.All] ?: 0})")) },
+                        trailingIcon = if (filter == ThreadFilter.All) ({ Icon(TfIcons.Check, null, Modifier.size(16.dp), tint = c.accent) }) else null,
+                        onClick = { onFilter(ThreadFilter.All); filterMenuOpen = false },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(tr("Needs you ($needsYouCount)", "需要处理 ($needsYouCount)")) },
+                        leadingIcon = { StatusDot(c.amber, size = 7.dp) },
+                        trailingIcon = if (filter == ThreadFilter.NeedsYou) ({ Icon(TfIcons.Check, null, Modifier.size(16.dp), tint = c.accent) }) else null,
+                        onClick = {
+                            onFilter(if (filter == ThreadFilter.NeedsYou) ThreadFilter.All else ThreadFilter.NeedsYou)
+                            filterMenuOpen = false
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(tr("Working ($workingCount)", "处理中 ($workingCount)")) },
+                        leadingIcon = { StatusDot(c.blue, size = 7.dp) },
+                        trailingIcon = if (filter == ThreadFilter.Working) ({ Icon(TfIcons.Check, null, Modifier.size(16.dp), tint = c.accent) }) else null,
+                        onClick = {
+                            onFilter(if (filter == ThreadFilter.Working) ThreadFilter.All else ThreadFilter.Working)
+                            filterMenuOpen = false
+                        },
+                    )
+                    if (scopedProjects != null && onScopedProject != null && scopedProjects.isNotEmpty()) {
+                        HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                        DropdownMenuItem(
+                            text = { Text(tr("All projects", "全部项目")) },
+                            trailingIcon = if (selectedScopedProjectKey == null) ({ Icon(TfIcons.Check, null, Modifier.size(16.dp), tint = c.accent) }) else null,
+                            onClick = { onScopedProject(null); filterMenuOpen = false },
+                        )
+                        scopedProjects.forEach { item ->
+                            DropdownMenuItem(
+                                text = { Text(item.displayLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                leadingIcon = { ProjectTile(item.project.title, size = 18.dp, key = item.project.id, capFontScale = true) },
+                                trailingIcon = if (selectedScopedProjectKey == item.key) ({ Icon(TfIcons.Check, null, Modifier.size(16.dp), tint = c.accent) }) else null,
+                                onClick = { onScopedProject(item.key); filterMenuOpen = false },
+                            )
+                        }
+                    } else if (projects.isNotEmpty()) {
+                        HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                        DropdownMenuItem(
+                            text = { Text(tr("All projects", "全部项目")) },
+                            trailingIcon = if (project == null) ({ Icon(TfIcons.Check, null, Modifier.size(16.dp), tint = c.accent) }) else null,
+                            onClick = { onProject(null); filterMenuOpen = false },
+                        )
+                        projects.forEach { item ->
+                            DropdownMenuItem(
+                                text = { Text(item.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                leadingIcon = { ProjectTile(item.title, size = 18.dp, key = item.id, capFontScale = true) },
+                                trailingIcon = if (project?.id == item.id) ({ Icon(TfIcons.Check, null, Modifier.size(16.dp), tint = c.accent) }) else null,
+                                onClick = { onProject(item.id); filterMenuOpen = false },
+                            )
+                        }
+                    }
+                    if (multiScopeActive && onResetToSingleMachine != null) {
+                        HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                        DropdownMenuItem(
+                            text = { Text(tr("Current machine only", "仅显示当前设备"), color = c.muted) },
+                            leadingIcon = { Icon(TfIcons.Close, null, Modifier.size(16.dp), tint = c.muted) },
+                            onClick = { onResetToSingleMachine(); filterMenuOpen = false },
+                        )
+                    }
+                }
+            }
+        }
+
+        // Optional lightweight active-filter summary strip (hidden by default when showing all)
+        if (hasActiveFilter) {
+            val parts = buildList {
+                if (filter == ThreadFilter.NeedsYou) add(tr("Needs you", "需要处理"))
+                if (filter == ThreadFilter.Working) add(tr("Working", "处理中"))
+                activeProjectLabel?.let { add(it) }
+            }
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    parts.joinToString(" · "),
+                    style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                    color = c.accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    tr("Reset", "清除"),
+                    style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                    color = c.muted,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .handPointer()
+                        .clickable(role = Role.Button) {
+                            onFilter(ThreadFilter.All)
+                            if (onScopedProject != null) onScopedProject(null) else onProject(null)
+                        }
+                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                )
+            }
+        }
+    }
+}
+
 /* ---------- Chips ---------- */
 
 @Composable
@@ -1330,10 +1677,25 @@ internal fun ThreadRow(
                 animationSpec = tween(120),
                 label = "threadRowBg",
             )
-            val rowGap = if (tabletChrome) 9.dp else 10.dp
-            val rowVerticalPad = if (compact) 6.dp else 8.dp
+            val rowGap = if (tabletChrome) 8.dp else 10.dp
+            val rowVerticalPad = if (tabletChrome) (if (compact) 6.dp else 8.dp) else (if (compact) 6.dp else 8.dp)
             val tileSize = if (compact) 28.dp else 32.dp
-            // Compact T3-style 2-line thread row: crisp title + status/time on line 1, unified meta + machine/project/provider on line 2.
+            val preview = remember(thread.latestMessage) {
+                thread.latestMessage.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
+            }
+            val needs = indicator.kind in NeedsYouIndicatorKinds
+            val draftLine = remember(replyDraft, selected) { replyDraft?.takeIf { !selected }?.let(::draftFirstLine) }
+            val providerStack = remember(
+                thread.providerInstanceId,
+                thread.modelInstanceId,
+                thread.providerInstanceHistory,
+                env.providers,
+            ) { threadProviders(thread, env.providers) }
+            val metaStyle = TrefoilType.meta.copy(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Normal)
+            val projectLabel = project?.title?.takeIf { it.isNotBlank() }
+            val branchLabel = thread.branch?.takeIf { it.isNotBlank() }
+            val selectedBorderColor = if (tabletChrome && !selectionMode && selected) c.line.copy(alpha = 0.85f) else Color.Transparent
+
             Box(Modifier.fillMaxWidth()
                 .semantics {
                     this.selected = if (selectionMode) checked else selected
@@ -1356,14 +1718,22 @@ internal fun ThreadRow(
                         .padding(start = (startInset - tintOuterPad).coerceAtLeast(0.dp), end = (edgeInset - tintOuterPad).coerceAtLeast(0.dp))
                         .drawWithCache {
                             val cornerRadius = CornerRadius(10.dp.toPx())
+                            val strokePx = 1.dp.toPx()
                             onDrawBehind {
                                 val bg = rowBgState?.value ?: targetRowBg
                                 if (bg.alpha > 0f) {
                                     drawRoundRect(color = bg, cornerRadius = cornerRadius)
                                 }
+                                if (selectedBorderColor.alpha > 0f) {
+                                    drawRoundRect(
+                                        color = selectedBorderColor,
+                                        cornerRadius = cornerRadius,
+                                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = strokePx),
+                                    )
+                                }
                             }
                         }
-                        .padding(horizontal = if (tabletChrome) 8.dp else 10.dp, vertical = rowVerticalPad),
+                        .padding(horizontal = if (tabletChrome) 10.dp else 10.dp, vertical = rowVerticalPad),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     AnimatedVisibility(
@@ -1385,148 +1755,302 @@ internal fun ThreadRow(
                             modifier = Modifier.padding(end = rowGap),
                         )
                     }
-                    ThreadAvatarTile(
-                        environmentId = env.environmentId,
-                        threadId = thread.id,
-                        fallbackTitle = project?.title ?: "?",
-                        size = tileSize,
-                        key = project?.id ?: thread.projectId,
-                        capFontScale = tabletChrome,
-                    )
-                    Spacer(Modifier.width(rowGap))
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (tabletChrome) {
+                        // Official T3 desktop-inspired airy layout:
+                        // Line 1: mini 16dp project badge + project name (+ pin) on left, crisp status/time on right.
+                        // Line 2: full-width unobstructed conversation title.
+                        // Line 3: quiet borderless machine/branch/status meta on left, single clean provider icon on right.
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    ThreadAvatarTile(
+                                        environmentId = env.environmentId,
+                                        threadId = thread.id,
+                                        fallbackTitle = project?.title ?: "?",
+                                        size = 16.dp,
+                                        key = project?.id ?: thread.projectId,
+                                        capFontScale = true,
+                                    )
+                                    if (projectLabel != null) {
+                                        Text(
+                                            projectLabel,
+                                            Modifier.weight(1f, fill = false),
+                                            style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                                            color = c.muted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                RowSnoozeBadge(thread.snoozedUntil, minuteClock)
+                                pressureNote?.let { HostPressureRowIcon(it) }
+                                if (machineSwitching) {
+                                    Md3MorphingLoadingIndicator(size = 12.dp, color = c.accent)
+                                } else {
+                                    RowTime(
+                                        indicator = indicator,
+                                        mark = mark,
+                                        statusAnchorMillis = statusAnchorMillis,
+                                        rowTimeAnchorMillis = rowTimeAnchorMillis,
+                                        minuteClock = minuteClock,
+                                        unread = unread,
+                                        hideDoneDot = inRecentShelf && !unread,
+                                    )
+                                }
+                            }
                             Text(
                                 title,
-                                Modifier.weight(1f),
+                                Modifier.fillMaxWidth(),
                                 style = TrefoilType.rowTitle.copy(
-                                    fontSize = 14.5.sp,
-                                    lineHeight = 19.sp,
+                                    fontSize = 13.5.sp,
+                                    lineHeight = 18.sp,
                                     fontWeight = if (unread || selected) FontWeight.SemiBold else FontWeight.Medium,
                                 ),
                                 color = c.text,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            RowSnoozeBadge(thread.snoozedUntil, minuteClock)
-                            pressureNote?.let { HostPressureRowIcon(it) }
-                            if (machineSwitching) {
-                                Md3MorphingLoadingIndicator(size = 14.dp, color = c.accent)
-                            } else {
-                                RowTime(
-                                    indicator = indicator,
-                                    mark = mark,
-                                    statusAnchorMillis = statusAnchorMillis,
-                                    rowTimeAnchorMillis = rowTimeAnchorMillis,
-                                    minuteClock = minuteClock,
-                                    unread = unread,
-                                    hideDoneDot = inRecentShelf && !unread,
-                                )
+                            val showBottomRow = machineBadgeName != null ||
+                                branchLabel != null ||
+                                draftLine != null ||
+                                needs ||
+                                indicator.kind == "error" ||
+                                indicator.kind in ThreadConnectionKinds ||
+                                providerStack.isNotEmpty()
+                            if (showBottomRow) {
+                                val desktopMetaStyle = TrefoilType.meta.copy(fontSize = 11.5.sp, lineHeight = 15.sp)
+                                Row(
+                                    Modifier.fillMaxWidth().heightIn(min = 18.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Row(
+                                        Modifier.weight(1f),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        when {
+                                            draftLine != null && needs -> {
+                                                Text(indicator.label, style = desktopMetaStyle.copy(fontWeight = FontWeight.Medium), color = c.amber, maxLines = 1, softWrap = false)
+                                                Text("·", style = desktopMetaStyle, color = c.muted)
+                                                DraftPreview(draftLine, Modifier.weight(1f, fill = false))
+                                            }
+                                            draftLine != null -> {
+                                                DraftPreview(draftLine, Modifier.weight(1f, fill = false))
+                                            }
+                                            indicator.kind in ThreadConnectionKinds -> {
+                                                Icon(TfIcons.WifiOff, null, Modifier.size(11.dp), tint = c.muted)
+                                                Text(indicator.label, style = desktopMetaStyle, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                            needs -> {
+                                                Text(indicator.label, style = desktopMetaStyle.copy(fontWeight = FontWeight.Medium), color = c.amber, maxLines = 1, softWrap = false)
+                                                val secondary = machineBadgeName ?: preview
+                                                if (secondary != null) {
+                                                    Text("· $secondary", Modifier.weight(1f, fill = false), style = desktopMetaStyle, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
+                                            }
+                                            indicator.kind == "error" -> {
+                                                Text(indicator.label, style = desktopMetaStyle.copy(fontWeight = FontWeight.Medium), color = c.red, maxLines = 1, softWrap = false)
+                                                val secondary = machineBadgeName ?: preview
+                                                if (secondary != null) {
+                                                    Text("· $secondary", Modifier.weight(1f, fill = false), style = desktopMetaStyle, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
+                                            }
+                                            machineBadgeName != null -> {
+                                                Icon(
+                                                    if (machineBadgeIsSsh) TfIcons.Terminal else TfIcons.Desktop,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(12.dp),
+                                                    tint = c.muted.copy(alpha = 0.8f),
+                                                )
+                                                Text(
+                                                    machineBadgeName,
+                                                    Modifier.weight(1f, fill = false),
+                                                    style = desktopMetaStyle,
+                                                    color = c.muted.copy(alpha = 0.85f),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                if (branchLabel != null) {
+                                                    Icon(TfIcons.Branch, null, Modifier.size(11.dp), tint = c.muted.copy(alpha = 0.7f))
+                                                    Text(
+                                                        branchLabel,
+                                                        Modifier.weight(1f, fill = false),
+                                                        style = TrefoilType.mono.copy(fontSize = 11.sp),
+                                                        color = c.muted.copy(alpha = 0.78f),
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                            }
+                                            branchLabel != null -> {
+                                                Icon(TfIcons.Branch, null, Modifier.size(11.dp), tint = c.muted.copy(alpha = 0.75f))
+                                                Text(
+                                                    branchLabel,
+                                                    Modifier.weight(1f, fill = false),
+                                                    style = TrefoilType.mono.copy(fontSize = 11.sp),
+                                                    color = c.muted.copy(alpha = 0.82f),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            preview != null -> {
+                                                Text(
+                                                    preview,
+                                                    Modifier.weight(1f, fill = false),
+                                                    style = desktopMetaStyle,
+                                                    color = c.muted.copy(alpha = 0.72f),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (providerStack.isNotEmpty()) {
+                                        ThreadProviderStack(providerStack, env.providers, compactSingle = true)
+                                    }
+                                }
                             }
                         }
-                        val preview = remember(thread.latestMessage) {
-                            thread.latestMessage.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
-                        }
-                        val needs = indicator.kind in NeedsYouIndicatorKinds
-                        val draftLine = remember(replyDraft, selected) { replyDraft?.takeIf { !selected }?.let(::draftFirstLine) }
-                        val providerStack = remember(
-                            thread.providerInstanceId,
-                            thread.modelInstanceId,
-                            thread.providerInstanceHistory,
-                            env.providers,
-                        ) { threadProviders(thread, env.providers) }
-                        val metaStyle = TrefoilType.meta.copy(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Normal)
-                        val projectLabel = project?.title?.takeIf { it.isNotBlank() }
-                        val branchLabel = thread.branch?.takeIf { it.isNotBlank() }
-                        Row(
-                            Modifier.fillMaxWidth().heightIn(min = 18.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Row(
-                                Modifier.weight(1f),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                if (machineBadgeName != null) {
-                                    ThreadRowMachineBadge(
-                                        environmentName = machineBadgeName,
-                                        isSsh = machineBadgeIsSsh,
+                    } else {
+                        // Phone compact 2-line layout preserved untouched.
+                        ThreadAvatarTile(
+                            environmentId = env.environmentId,
+                            threadId = thread.id,
+                            fallbackTitle = project?.title ?: "?",
+                            size = tileSize,
+                            key = project?.id ?: thread.projectId,
+                            capFontScale = false,
+                        )
+                        Spacer(Modifier.width(rowGap))
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    title,
+                                    Modifier.weight(1f),
+                                    style = TrefoilType.rowTitle.copy(
+                                        fontSize = 14.5.sp,
+                                        lineHeight = 19.sp,
+                                        fontWeight = if (unread || selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    ),
+                                    color = c.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                RowSnoozeBadge(thread.snoozedUntil, minuteClock)
+                                pressureNote?.let { HostPressureRowIcon(it) }
+                                if (machineSwitching) {
+                                    Md3MorphingLoadingIndicator(size = 14.dp, color = c.accent)
+                                } else {
+                                    RowTime(
+                                        indicator = indicator,
+                                        mark = mark,
+                                        statusAnchorMillis = statusAnchorMillis,
+                                        rowTimeAnchorMillis = rowTimeAnchorMillis,
+                                        minuteClock = minuteClock,
+                                        unread = unread,
+                                        hideDoneDot = inRecentShelf && !unread,
                                     )
                                 }
-                                when {
-                                    draftLine != null && needs -> {
-                                        Text(indicator.label, style = metaStyle.copy(fontWeight = FontWeight.Medium), color = c.amber, maxLines = 1, softWrap = false)
-                                        Text("·", style = metaStyle, color = c.muted, maxLines = 1)
-                                        DraftPreview(draftLine, Modifier.weight(1f, fill = false))
+                            }
+                            Row(
+                                Modifier.fillMaxWidth().heightIn(min = 18.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    if (machineBadgeName != null) {
+                                        ThreadRowMachineBadge(
+                                            environmentName = machineBadgeName,
+                                            isSsh = machineBadgeIsSsh,
+                                        )
                                     }
-                                    draftLine != null -> {
-                                        DraftPreview(draftLine, Modifier.weight(1f, fill = false))
-                                    }
-                                    indicator.kind in ThreadConnectionKinds -> {
-                                        Icon(TfIcons.WifiOff, null, Modifier.size(12.dp), tint = c.muted)
-                                        Text(indicator.label, style = metaStyle, color = c.muted, maxLines = 1, softWrap = false)
-                                        if (projectLabel != null) {
-                                            Text("· $projectLabel", Modifier.weight(1f, fill = false), style = metaStyle, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    when {
+                                        draftLine != null && needs -> {
+                                            Text(indicator.label, style = metaStyle.copy(fontWeight = FontWeight.Medium), color = c.amber, maxLines = 1, softWrap = false)
+                                            Text("·", style = metaStyle, color = c.muted, maxLines = 1)
+                                            DraftPreview(draftLine, Modifier.weight(1f, fill = false))
                                         }
-                                    }
-                                    needs -> {
-                                        Text(indicator.label, style = metaStyle.copy(fontWeight = FontWeight.Medium), color = c.amber, maxLines = 1, softWrap = false)
-                                        val secondary = preview ?: projectLabel
-                                        if (secondary != null) {
-                                            Text("· $secondary", Modifier.weight(1f, fill = false), style = metaStyle, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        draftLine != null -> {
+                                            DraftPreview(draftLine, Modifier.weight(1f, fill = false))
                                         }
-                                    }
-                                    indicator.kind == "error" -> {
-                                        Text(indicator.label, style = metaStyle.copy(fontWeight = FontWeight.Medium), color = c.red, maxLines = 1, softWrap = false)
-                                        val secondary = projectLabel ?: preview
-                                        if (secondary != null) {
-                                            Text("· $secondary", Modifier.weight(1f, fill = false), style = metaStyle, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        indicator.kind in ThreadConnectionKinds -> {
+                                            Icon(TfIcons.WifiOff, null, Modifier.size(12.dp), tint = c.muted)
+                                            Text(indicator.label, style = metaStyle, color = c.muted, maxLines = 1, softWrap = false)
+                                            if (projectLabel != null) {
+                                                Text("· $projectLabel", Modifier.weight(1f, fill = false), style = metaStyle, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
                                         }
-                                    }
-                                    else -> {
-                                        if (projectLabel != null) {
-                                            Text(
-                                                projectLabel,
-                                                style = metaStyle.copy(fontWeight = FontWeight.Medium),
-                                                color = c.muted,
-                                                maxLines = 1,
-                                                softWrap = false,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
+                                        needs -> {
+                                            Text(indicator.label, style = metaStyle.copy(fontWeight = FontWeight.Medium), color = c.amber, maxLines = 1, softWrap = false)
+                                            val secondary = preview ?: projectLabel
+                                            if (secondary != null) {
+                                                Text("· $secondary", Modifier.weight(1f, fill = false), style = metaStyle, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
                                         }
-                                        if (branchLabel != null) {
-                                            Icon(TfIcons.Branch, null, Modifier.size(12.dp), tint = c.muted.copy(alpha = 0.8f))
-                                            Text(
-                                                branchLabel,
-                                                Modifier.weight(1f, fill = false),
-                                                style = TrefoilType.mono.copy(fontSize = 11.5.sp),
-                                                color = c.muted.copy(alpha = 0.85f),
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        } else if (preview != null) {
-                                            val prefix = if (projectLabel != null) "· " else ""
-                                            Text(
-                                                "$prefix$preview",
-                                                Modifier.weight(1f, fill = false),
-                                                style = metaStyle,
-                                                color = c.muted.copy(alpha = 0.82f),
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
+                                        indicator.kind == "error" -> {
+                                            Text(indicator.label, style = metaStyle.copy(fontWeight = FontWeight.Medium), color = c.red, maxLines = 1, softWrap = false)
+                                            val secondary = projectLabel ?: preview
+                                            if (secondary != null) {
+                                                Text("· $secondary", Modifier.weight(1f, fill = false), style = metaStyle, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                        }
+                                        else -> {
+                                            if (projectLabel != null) {
+                                                Text(
+                                                    projectLabel,
+                                                    style = metaStyle.copy(fontWeight = FontWeight.Medium),
+                                                    color = c.muted,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            if (branchLabel != null) {
+                                                Icon(TfIcons.Branch, null, Modifier.size(12.dp), tint = c.muted.copy(alpha = 0.8f))
+                                                Text(
+                                                    branchLabel,
+                                                    Modifier.weight(1f, fill = false),
+                                                    style = TrefoilType.mono.copy(fontSize = 11.5.sp),
+                                                    color = c.muted.copy(alpha = 0.85f),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            } else if (preview != null) {
+                                                val prefix = if (projectLabel != null) "· " else ""
+                                                Text(
+                                                    "$prefix$preview",
+                                                    Modifier.weight(1f, fill = false),
+                                                    style = metaStyle,
+                                                    color = c.muted.copy(alpha = 0.82f),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            if (providerStack.isNotEmpty()) {
-                                ThreadProviderStack(providerStack, env.providers)
+                                if (providerStack.isNotEmpty()) {
+                                    ThreadProviderStack(providerStack, env.providers)
+                                }
                             }
                         }
                     }
                 }
-                // Round-3a item 15: the bar sits beside the project tile (row padding 12dp + tile 40dp or 32dp), not at the row's vertical centre.
-                val showSelectedBar = selected && !selectionMode
+                // Round-3a item 15: the bar sits beside the project tile on phone rows; desktop rows use a crisp rounded outline instead.
+                val showSelectedBar = !tabletChrome && selected && !selectionMode
                 val bar = tileBarTop(compact)
                 if (animationsOff) {
                     if (showSelectedBar) {
