@@ -19,7 +19,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
@@ -62,6 +61,7 @@ import com.tajchert.trefoil.core.model.PrMergeability
 import com.tajchert.trefoil.core.model.PrPanelState
 import com.tajchert.trefoil.core.model.PullRequestKey
 import com.tajchert.trefoil.core.model.ThreadPullRequest
+import com.tajchert.trefoil.ui.Md3ContainedLoadingIndicator
 import com.tajchert.trefoil.ui.RollingNumberText
 import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.StatusDot
@@ -428,7 +428,7 @@ private fun LoadingOrError(panel: PrPanelState, env: PrPanelEnv, modifier: Modif
             }
             !env.live && !panel.answered -> Text(tr("Offline. Reconnect to load this pull request.", "当前离线，重新连接后可加载此拉取请求。"), style = TrefoilType.preview, color = c.muted, textAlign = TextAlign.Center)
             else -> {
-                CircularProgressIndicator(Modifier.size(24.dp), color = c.accent, strokeWidth = 2.dp)
+                Md3ContainedLoadingIndicator()
                 Spacer(Modifier.size(10.dp))
                 Text(tr("Loading pull request…", "正在加载拉取请求…"), style = TrefoilType.meta, color = c.muted)
             }

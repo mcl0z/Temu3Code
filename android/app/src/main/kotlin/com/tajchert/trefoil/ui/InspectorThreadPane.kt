@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -122,7 +121,7 @@ internal fun InspectorThreadPane(
         }
         InspectorPaneMode.Loading -> InspectorStatus("inspector-loading", modifier) {
             val loadingDesc = tr("Loading $subject", "正在加载$subject")
-            CircularProgressIndicator(Modifier.size(28.dp).semantics { contentDescription = loadingDesc }, strokeWidth = 3.dp)
+            Md3ContainedLoadingIndicator(Modifier.semantics { contentDescription = loadingDesc })
             Text(tr("Loading $subject…", "正在加载$subject…"), style = TrefoilType.preview, color = Tf.colors.muted)
         }
         InspectorPaneMode.TooLarge -> InspectorStatus("inspector-too-large", modifier) {

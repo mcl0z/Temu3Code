@@ -23,9 +23,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Folder
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -185,8 +183,7 @@ fun buildMentionItems(
         }
         .distinctBy { it.id }
 
-    fun toThreadItem(thread: ThreadSummary): MentionMenuItem.ThreadItem {
-        val needs = threadNeedsYou(thread)
+    fun toThreadItem(thread: ThreadSummary, needs: Boolean = threadNeedsYou(thread)): MentionMenuItem.ThreadItem {
         val working = !needs && threadIsWorking(thread)
         val status = when {
             needs -> MentionThreadStatus.NeedsYou
@@ -218,15 +215,20 @@ fun buildMentionItems(
         )
     }
 
-    val threadRankComparator = compareByDescending<ThreadSummary> { currentProjectId != null && it.projectId == currentProjectId }
-        .thenByDescending { threadNeedsYou(it) }
-        .thenByDescending { it.updatedAt ?: it.latestRunCompletedAt ?: it.latestUserMessageAt ?: it.createdAt.orEmpty() }
+    fun rankThread(thread: ThreadSummary, score: Int): RankedMentionThread = RankedMentionThread(
+        thread = thread,
+        score = score,
+        inCurrentProject = currentProjectId != null && thread.projectId == currentProjectId,
+        needsYou = threadNeedsYou(thread),
+        sortTime = thread.updatedAt ?: thread.latestRunCompletedAt ?: thread.latestUserMessageAt ?: thread.createdAt.orEmpty(),
+    )
 
     val matchedThreads = if (normalizedQuery.isEmpty()) {
         eligibleThreads
-            .sortedWith(threadRankComparator)
+            .map { rankThread(it, score = 0) }
+            .sortedWith(RANKED_MENTION_THREAD_COMPARATOR)
             .take(MAX_THREAD_MENTION_ITEMS)
-            .map(::toThreadItem)
+            .map { toThreadItem(it.thread, it.needsYou) }
             .toList()
     } else {
         eligibleThreads
@@ -236,14 +238,11 @@ fun buildMentionItems(
                 val branchScore = thread.branch?.lowercase()?.let { mentionScore(it, normalizedQuery, base = 12) }
                 val messageScore = mentionScore(thread.latestMessage.lowercase(), normalizedQuery, base = 20)
                 val best = listOfNotNull(titleScore, projectScore, branchScore, messageScore).minOrNull()
-                best?.let { thread to it }
+                best?.let { rankThread(thread, score = it) }
             }
-            .sortedWith(
-                compareBy<Pair<ThreadSummary, Int>> { it.second }
-                    .thenComparator { a, b -> threadRankComparator.compare(a.first, b.first) },
-            )
+            .sortedWith(RANKED_MENTION_THREAD_COMPARATOR)
             .take(MAX_THREAD_MENTION_ITEMS)
-            .map { toThreadItem(it.first) }
+            .map { toThreadItem(it.thread, it.needsYou) }
             .toList()
     }
 
@@ -269,6 +268,22 @@ fun buildMentionItems(
     return matchedThreads + matchedFiles
 }
 
+private class RankedMentionThread(
+    val thread: ThreadSummary,
+    val score: Int,
+    val inCurrentProject: Boolean,
+    val needsYou: Boolean,
+    val sortTime: String,
+)
+
+private val RANKED_MENTION_THREAD_COMPARATOR: Comparator<RankedMentionThread> = compareBy<RankedMentionThread> { it.score }
+    .thenByDescending { it.inCurrentProject }
+    .thenByDescending { it.needsYou }
+    .thenByDescending { it.sortTime }
+
+private fun isMentionDelimiter(ch: Char): Boolean =
+    ch == '-' || ch == '_' || ch == '/' || ch == '\\' || ch == '.' || ch == ' '
+
 private fun parseMentionInstant(value: String?): Long? =
     value?.takeIf { it.isNotBlank() }?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
 
@@ -277,7 +292,7 @@ private fun mentionScore(value: String, query: String, base: Int): Int? {
     if (value.startsWith(query)) return base + 1
     val idx = value.indexOf(query)
     if (idx < 0) return null
-    val atBoundary = idx > 0 && value[idx - 1] in setOf('-', '_', '/', '\\', '.', ' ')
+    val atBoundary = idx > 0 && isMentionDelimiter(value[idx - 1])
     return base + if (atBoundary) 2 else 4
 }
 
@@ -365,9 +380,8 @@ internal fun MentionCompletionMenu(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(14.dp),
-                        strokeWidth = 1.8.dp,
+                    Md3MorphingLoadingIndicator(
+                        size = 14.dp,
                         color = c.accent,
                     )
                     Text(
@@ -390,12 +404,13 @@ internal fun MentionCompletionMenu(
             else -> {
                 Column(Modifier.fillMaxWidth()) {
                     if (loading) {
-                        LinearProgressIndicator(
+                        Md3WavyLinearProgressIndicator(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 12.dp, vertical = 2.dp),
                             color = c.accent,
                             trackColor = c.s2,
+                            height = 4.dp,
                         )
                     }
                     LazyColumn(

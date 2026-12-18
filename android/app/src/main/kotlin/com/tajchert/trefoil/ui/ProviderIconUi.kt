@@ -58,6 +58,25 @@ private val KNOWN_PROVIDER_MARK_DRIVERS = setOf(
 /** Drivers that have a dedicated provider mark icon across Android and Desktop. */
 internal fun hasKnownProviderMark(driver: String): Boolean = driver in KNOWN_PROVIDER_MARK_DRIVERS
 
+/**
+ * Strips volatile probe, status, update, and usage-limit fields from [providers], keeping only
+ * identity and visual chrome fields so list rows, composer pills, and model catalogs ignore
+ * periodic background `checkedAt`/`usageLimits` churn.
+ */
+internal fun stableProvidersForChrome(providers: List<ProviderInstance>): List<ProviderInstance> {
+    if (providers.isEmpty()) return emptyList()
+    return providers.map { p ->
+        ProviderInstance(
+            instanceId = p.instanceId,
+            driver = p.driver,
+            displayName = p.displayName,
+            accentColor = p.accentColor,
+            enabled = p.enabled,
+            authLabel = p.authLabel,
+        )
+    }
+}
+
 @Composable
 internal fun ProviderMark(driver: String, description: String?, modifier: Modifier = Modifier) {
     val color = platformProviderColorPainter(driver)

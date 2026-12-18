@@ -26,7 +26,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -56,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.core.model.PortForward
 import com.tajchert.trefoil.core.model.PortForwardError
 import com.tajchert.trefoil.core.model.PortForwardStatus
+import com.tajchert.trefoil.ui.Md3MorphingLoadingIndicator
 import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.SectionLabel
 import com.tajchert.trefoil.ui.Tf
@@ -228,7 +228,7 @@ internal fun PortsEmptyState(
     val c = Tf.colors
     Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 40.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
         Box(Modifier.size(56.dp).background(c.s2, CircleShape), contentAlignment = Alignment.Center) {
-            if (loading) CircularProgressIndicator(Modifier.size(24.dp), color = c.muted, strokeWidth = 2.dp)
+            if (loading) Md3MorphingLoadingIndicator(size = 24.dp, color = c.accent)
             else Icon(icon, null, Modifier.size(26.dp), tint = c.muted)
         }
         Text(title, Modifier.padding(top = 16.dp), style = TrefoilType.rowTitle, color = c.text, textAlign = TextAlign.Center)

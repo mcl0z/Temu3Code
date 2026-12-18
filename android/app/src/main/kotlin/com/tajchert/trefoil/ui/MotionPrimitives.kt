@@ -89,6 +89,18 @@ internal object TfMotion {
         dampingRatio = Spring.DampingRatioNoBouncy,
         stiffness = 420f,
     )
+
+    /** Official Material 3 Expressive Fast Spatial spring (`damping = 0.6`, `stiffness = 800`). */
+    fun <T> md3eFastSpatial(): SpringSpec<T> = spring(dampingRatio = 0.6f, stiffness = 800f)
+
+    /** Official Material 3 Expressive Default Spatial spring (`damping = 0.8`, `stiffness = 380`). */
+    fun <T> md3eDefaultSpatial(): SpringSpec<T> = spring(dampingRatio = 0.8f, stiffness = 380f)
+
+    /** Official Material 3 Expressive Fast Effects spring (`damping = 1.0`, `stiffness = 3800`, no overshoot). */
+    fun <T> md3eFastEffects(): SpringSpec<T> = spring(dampingRatio = 1.0f, stiffness = 3800f)
+
+    /** Official Material 3 Expressive Default Effects spring (`damping = 1.0`, `stiffness = 1600`, no overshoot). */
+    fun <T> md3eDefaultEffects(): SpringSpec<T> = spring(dampingRatio = 1.0f, stiffness = 1600f)
 }
 
 /**

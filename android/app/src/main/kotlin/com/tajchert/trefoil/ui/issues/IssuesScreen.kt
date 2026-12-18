@@ -15,6 +15,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -38,6 +39,9 @@ import com.tajchert.trefoil.IssuesController
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.core.session.IssueLinkNotice
 import com.tajchert.trefoil.core.session.IssueLinkTarget
+import com.tajchert.trefoil.ui.Md3ContainedLoadingIndicator
+import com.tajchert.trefoil.ui.Md3MorphingLoadingIndicator
+import com.tajchert.trefoil.ui.Md3PullToRefreshIndicator
 import com.tajchert.trefoil.ui.RollingNumberText
 import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.Tf
@@ -119,9 +123,22 @@ fun IssuesScreen(
         FilterBar(state, projects, actions.onQueryChange)
         HorizontalDivider(color = c.line)
         Banners(state, actions)
-        PullToRefreshBox(state.refreshing, { if (state.live) actions.onRefresh() }, Modifier.weight(1f).fillMaxWidth()) {
+        val pullState = rememberPullToRefreshState()
+        PullToRefreshBox(
+            isRefreshing = state.refreshing,
+            onRefresh = { if (state.live) actions.onRefresh() },
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            state = pullState,
+            indicator = {
+                Md3PullToRefreshIndicator(
+                    isRefreshing = state.refreshing,
+                    state = pullState,
+                    modifier = Modifier.align(Alignment.TopCenter),
+                )
+            },
+        ) {
             when {
-                state.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                state.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Md3ContainedLoadingIndicator() }
                 state.entries.isEmpty() -> EmptyState(state, actions)
                 else -> Rows(state, selected, actions)
             }
@@ -320,7 +337,7 @@ private fun Rows(state: IssueListUiState, selected: IssueRef?, actions: IssueLis
         item("footer") {
             Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 when {
-                    state.loadingMore -> CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                    state.loadingMore -> Md3MorphingLoadingIndicator(size = 22.dp)
                     state.moreFailures.isNotEmpty() -> state.failedHosts.forEach { host ->
                         val reason = state.moreFailures.entries.first { IssuesController.cursorHost(it.key) == host }.value
                         val retryHostDesc = tr("Retry loading more issues from $host", "重试从 $host 加载更多议题")

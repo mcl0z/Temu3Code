@@ -17,7 +17,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
@@ -186,11 +185,7 @@ internal fun CheckpointRollbackDialog(
                 modifier = Modifier.testTag("confirm-rollback-button"),
             ) {
                 if (busy) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
-                    )
+                    Md3MorphingLoadingIndicator(size = 16.dp)
                     Spacer(Modifier.width(8.dp))
                     Text(tr("Rewinding…", "正在回滚…"))
                 } else {

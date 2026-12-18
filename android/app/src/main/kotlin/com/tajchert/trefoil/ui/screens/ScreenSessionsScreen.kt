@@ -40,6 +40,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.ui.Md3ContainedLoadingIndicator
+import com.tajchert.trefoil.ui.Md3WavyLinearProgressIndicator
 import com.tajchert.trefoil.ui.SectionLabel
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfIcons
@@ -209,7 +211,7 @@ private fun ViewerStage(v: ViewerContext) {
             Button(onClick = v.reconnect, enabled = v.canReconnect) { Text(tr("Reconnect stream", "重新连接串流")) }
         } else if (v.loading || v.access == null || v.status.phase == StreamPhase.Connecting) {
             Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
-                CircularProgressIndicator(Modifier.size(28.dp))
+                Md3ContainedLoadingIndicator()
                 Text(tr("Connecting screen…", "正在连接屏幕…"), Modifier.padding(top = 12.dp), color = Color.White)
             }
         }
@@ -579,7 +581,7 @@ private fun ScreenCatalogColumn(
         modifier, contentPadding = if (grid) PaddingValues(horizontal = 20.dp, vertical = 16.dp) else PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(if (grid) 12.dp else 10.dp),
     ) {
-        if (catalog.loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        if (catalog.loading) item { Md3WavyLinearProgressIndicator(Modifier.fillMaxWidth(), color = Tf.colors.accent, trackColor = Tf.colors.s2, height = 4.dp) }
         (catalog.error ?: error)?.let { message -> item { Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) } }
         if (currentThreadId != null && allCount > 0) {
             item(key = "catalog-filter") {

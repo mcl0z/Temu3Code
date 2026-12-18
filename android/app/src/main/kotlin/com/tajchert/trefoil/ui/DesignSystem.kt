@@ -352,9 +352,9 @@ internal fun rememberSharedWorkingSpinnerAngle(active: Boolean): State<Float>? =
         null
     }
 
-/** App-wide working/loading indicator powered by the Material 3 Expressive morphing indicator. */
+/** App-wide working/loading indicator powered by the Material 3 Expressive morphing indicator, tinted by active theme accent by default. */
 @Composable
-fun WorkingSpinner(modifier: Modifier = Modifier, size: Dp = 16.dp, color: Color = Tf.colors.blue, animated: Boolean = true) {
+fun WorkingSpinner(modifier: Modifier = Modifier, size: Dp = 16.dp, color: Color = Tf.colors.accent, animated: Boolean = true) {
     val sharedPhase = if (animated) LocalSharedWorkingSpinnerAngle.current else null
     Md3MorphingLoadingIndicator(
         modifier = modifier,

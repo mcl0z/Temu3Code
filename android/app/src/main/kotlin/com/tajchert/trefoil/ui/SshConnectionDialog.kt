@@ -146,7 +146,7 @@ internal fun SshConnectionDialog(busy: Boolean, initial: SshConnectionInput?, di
                 OutlinedTextField(home, { home = it; error = null }, label = { Text(tr("T3 data directory", "T3 数据目录")) }, textStyle = mono14(), singleLine = true, enabled = enabled, shape = TfFieldShape, colors = tfFieldColors(), modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(executable, { executable = it; error = null }, label = { Text(tr("T3 executable (optional)", "T3 可执行文件路径（可选）")) }, textStyle = mono14(), singleLine = true, enabled = enabled, shape = TfFieldShape, colors = tfFieldColors(), modifier = Modifier.fillMaxWidth())
             }
-            if (busy) Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(20.dp), color = Tf.colors.accent, strokeWidth = 2.dp); Spacer(Modifier.width(8.dp)); Text(attempt.message.ifBlank { tr("Testing connection…", "正在测试连接…") }) }
+            if (busy) Row(verticalAlignment = Alignment.CenterVertically) { Md3MorphingLoadingIndicator(size = 20.dp); Spacer(Modifier.width(8.dp)); Text(attempt.message.ifBlank { tr("Testing connection…", "正在测试连接…") }) }
             shownError?.let { Text(it, color = Tf.colors.red, modifier = Modifier.bringIntoViewRequester(errorReveal)) }
         }
     }
@@ -162,7 +162,7 @@ internal fun SshConnectionDialog(busy: Boolean, initial: SshConnectionInput?, di
                 t3Home = home.trim(), executable = executable.trim(), savedEnvironmentId = initial?.savedEnvironmentId,
             ))
         }) {
-            if (busy) { CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Tf.colors.onAccent); Spacer(Modifier.width(8.dp)) }
+            if (busy) { Md3MorphingLoadingIndicator(size = 16.dp, color = Tf.colors.onAccent); Spacer(Modifier.width(8.dp)) }
             Text(if (busy) tr("Testing connection…", "正在测试连接…") else tr("Connect", "连接"))
         }
     }

@@ -1,11 +1,13 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -13,8 +15,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Surface
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -26,6 +33,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlin.math.PI
@@ -112,6 +121,11 @@ internal fun Md3MorphingLoadingIndicator(
     sharedPhase: State<Float>? = null,
 ) {
     val animationsOff = !animated || rememberAnimationsOff()
+    val resolvedColor by animateColorAsState(
+        targetValue = color,
+        animationSpec = tween(durationMillis = if (animationsOff) 0 else 220),
+        label = "md3-morph-color",
+    )
     val shapeCount = Md3MorphShapeCount
     val cycleState = if (animationsOff) {
         null
@@ -185,7 +199,58 @@ internal fun Md3MorphingLoadingIndicator(
         // Signature MD3 Expressive motion: stepped +90 deg quarter-turn per morph plus gentle continuous drift.
         val rotationDeg = if (animationsOff) 0f else (idx + morphProgress) * 90f + phase * (360f / shapeCount) * 0.4f
         rotate(degrees = rotationDeg, pivot = Offset(cx, cy)) {
-            drawPath(path = path, color = color)
+            drawPath(path = path, color = resolvedColor)
+        }
+    }
+}
+
+/**
+ * Material 3 Expressive pull-to-refresh indicator driven by native Material 3 [PullToRefreshState]:
+ * springs into view in a circular container as the user pulls, then morphs in the active theme accent color.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun Md3PullToRefreshIndicator(
+    isRefreshing: Boolean,
+    state: PullToRefreshState,
+    modifier: Modifier = Modifier,
+    threshold: Dp = PullToRefreshDefaults.PositionalThreshold,
+) {
+    val c = Tf.colors
+    val density = LocalDensity.current
+    val thresholdPx = with(density) { threshold.toPx() }
+    val restingOffsetPx = with(density) { (-44).dp.toPx() }
+    val show = isRefreshing || state.distanceFraction > 0.01f
+    if (!show) return
+    val progress = if (isRefreshing) 1f else state.distanceFraction.coerceIn(0f, 1.35f)
+    val scale = if (isRefreshing) 1f else (progress.coerceIn(0f, 1f) * 0.65f + 0.35f)
+    val translationY = if (isRefreshing) {
+        with(density) { 12.dp.toPx() }
+    } else {
+        restingOffsetPx + (progress.coerceAtMost(1.25f) * thresholdPx)
+    }
+    Surface(
+        modifier = modifier
+            .size(42.dp)
+            .graphicsLayer {
+                this.translationY = translationY
+                this.scaleX = scale
+                this.scaleY = scale
+                this.alpha = if (isRefreshing) 1f else (progress * 1.4f).coerceIn(0f, 1f)
+            },
+        shape = CircleShape,
+        color = if (c.isDark) c.s2 else c.sheet,
+        contentColor = c.accent,
+        border = BorderStroke(1.dp, c.line.copy(alpha = 0.7f)),
+        shadowElevation = 4.dp,
+        tonalElevation = 0.dp,
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Md3MorphingLoadingIndicator(
+                size = 24.dp,
+                color = c.accent,
+                animated = isRefreshing,
+            )
         }
     }
 }

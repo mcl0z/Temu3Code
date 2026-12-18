@@ -31,6 +31,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshots.Snapshot
@@ -614,6 +615,7 @@ internal data class ThreadListStateSlice(
     val threadActionsConfigured: Boolean,
     val sidebarThreadGroupTint: Boolean,
     val hostPressure: HostPressure?,
+    val rowProviders: List<ProviderInstance> = stableProvidersForChrome(providers),
 ) {
     fun hasShellRows(): Boolean = shellLoaded || threads.isNotEmpty()
 
@@ -623,7 +625,7 @@ internal data class ThreadListStateSlice(
         canWriteThreads = canWriteThreads,
         busy = busy,
         threadActionsConfigured = threadActionsConfigured,
-        providers = providers,
+        providers = rowProviders,
         sidebarThreadGroupTint = sidebarThreadGroupTint,
         hostPressure = hostPressure,
     )
@@ -646,6 +648,7 @@ internal data class ThreadListStateSlice(
             threadActionsConfigured = state.threadActionsConfigured,
             sidebarThreadGroupTint = state.serverSettings.sidebarThreadGroupTint,
             hostPressure = state.hostPressure,
+            rowProviders = stableProvidersForChrome(state.providers),
         )
     }
 }
@@ -1041,7 +1044,7 @@ internal fun ThreadList(
         slice.canWriteThreads,
         slice.busy,
         slice.threadActionsConfigured,
-        slice.providers,
+        slice.rowProviders,
         slice.sidebarThreadGroupTint,
         slice.hostPressure,
     ) {
@@ -1178,7 +1181,20 @@ internal fun ThreadList(
         val syncing = threadListSyncing(slice, isRefreshing)
         val syncLabel = threadListSyncLabel(slice, isRefreshing)
         ThreadListSyncBanner(visible = syncing, label = syncLabel)
-        PullToRefreshBox(isRefreshing, onRefresh, Modifier.weight(1f).fillMaxWidth()) {
+        val pullState = rememberPullToRefreshState()
+        PullToRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = onRefresh,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            state = pullState,
+            indicator = {
+                Md3PullToRefreshIndicator(
+                    isRefreshing = isRefreshing,
+                    state = pullState,
+                    modifier = Modifier.align(Alignment.TopCenter),
+                )
+            },
+        ) {
             val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
             val showBulkBar = bulkSelection.active && selectedThreads.isNotEmpty()
             val targetListBottomPadding = when {

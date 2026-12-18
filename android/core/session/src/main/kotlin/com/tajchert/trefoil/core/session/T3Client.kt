@@ -1059,10 +1059,23 @@ class T3Client(
     /** Publishes the catalog and provider instances of the config stream's [providers]. Caller holds [lifecycleLock]. */
     private fun applyConfigProviders(providers: List<JsonObject>) {
         if (providers == configProviders) return
+        val previous = configProviders
         configProviders = providers
-        val models = catalogModels(providers)
+        val currentState = state.value
+        val catalogUnchanged = previous.isNotEmpty() &&
+            providerCatalogUnchanged(previous, providers) &&
+            currentState.providers.size == providers.size &&
+            currentState.providers.indices.all { currentState.providers[it].instanceId == providers[it].string("instanceId") } &&
+            (currentState.models.isNotEmpty() || providers.none { (it["enabled"] as? JsonPrimitive)?.booleanOrNull != false && it.objects("models").isNotEmpty() })
         val instances = providerInstances(providers)
-        val commands = catalogProviderCommands(providers, existing = state.value.providerCommands)
+        if (catalogUnchanged) {
+            if (instances != currentState.providers) {
+                update { it.copy(providers = instances) }
+            }
+            return
+        }
+        val models = catalogModels(providers)
+        val commands = catalogProviderCommands(providers, existing = currentState.providerCommands)
         update { it.copy(models = models, providers = instances, providerCommands = commands,
             selectedModel = it.selectedModel?.let { selected -> models.firstOrNull { m -> m.instanceId == selected.instanceId && m.model == selected.model } ?: selected }) }
     }
@@ -1585,7 +1598,7 @@ class T3Client(
                         val instances = providerInstances(reply)
                         synchronized(lifecycleLock) {
                             check(epoch == generation && environment.id == state.value.environment?.id)
-                            if (instances.isNotEmpty()) update { it.copy(providers = instances) }
+                            if (instances.isNotEmpty() && instances != state.value.providers) update { it.copy(providers = instances) }
                             limitsFinished[environment.id] = usageClockMillis()
                             if (limitsInFlight?.second === result) limitsInFlight = null
                         }
@@ -5614,6 +5627,52 @@ private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> = try {
 }
 
 private val PROVIDER_PRESERVED_LISTS = listOf("models", "slashCommands", "skills")
+/**
+ * Volatile probe, status, update, and usage-limit fields on a server provider payload that do not
+ * affect the model catalog (`catalogModels`) or slash/skill command catalog (`catalogProviderCommands`).
+ */
+private val PROVIDER_VOLATILE_PROBE_KEYS = setOf(
+    "checkedAt",
+    "usageLimits",
+    "status",
+    "message",
+    "authStatus",
+    "installed",
+    "version",
+    "updateAvailable",
+    "canUpdate",
+    "recommendedInstallVersion",
+    "manualUpdateRequired",
+    "latestVersion",
+    "updateActionLabel",
+    "updateCommand",
+    "availability",
+    "versionAdvisory",
+    "compatibilityAdvisory",
+    "updateState",
+    "auth",
+)
+
+private fun providerCatalogEntryEqual(a: JsonObject, b: JsonObject): Boolean {
+    if (a === b) return true
+    for ((key, value) in a) {
+        if (key in PROVIDER_VOLATILE_PROBE_KEYS) continue
+        if (b[key] != value) return false
+    }
+    for (key in b.keys) {
+        if (key in PROVIDER_VOLATILE_PROBE_KEYS) continue
+        if (key !in a) return false
+    }
+    return true
+}
+
+private fun providerCatalogUnchanged(previous: List<JsonObject>, next: List<JsonObject>): Boolean {
+    if (previous.size != next.size) return false
+    for (i in previous.indices) {
+        if (!providerCatalogEntryEqual(previous[i], next[i])) return false
+    }
+    return true
+}
 private val APPROVAL_DECISIONS = setOf("accept", "acceptForSession", "acceptAlways", "decline", "cancel")
 
 private const val CREATION_SOURCE = "mobile"

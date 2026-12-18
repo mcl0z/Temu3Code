@@ -1,6 +1,9 @@
 package com.tajchert.trefoil.ui
 
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -10,6 +13,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,7 +82,7 @@ internal fun TabletPickerBody(
                             PickerSearchField(ui, alwaysShow = popoverMode, compact = popoverMode)
                             ui.singleSection?.takeIf { !ui.multiProvider && !ui.searching }?.let { SingleProviderBanner(it, ui.threadSelection) }
                             Box(Modifier.weight(1f).fillMaxWidth()) {
-                                PickerLazyList(ui, cardSurfaceBg = c.sheet, compact = popoverMode)
+                                AnimatedPickerLazyList(ui, cardSurfaceBg = c.sheet, compact = popoverMode)
                             }
                         }
                         if (showRightPane) {
@@ -155,16 +159,42 @@ private fun ProviderRail(ui: PickerUi, compact: Boolean, onRail: (String) -> Uni
 @Composable
 private fun RailButton(selected: Boolean, description: String, compact: Boolean, onClick: () -> Unit, icon: @Composable () -> Unit) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val rowH = if (compact) 42.dp else 48.dp
     val boxSize = if (compact) 36.dp else 40.dp
+    val bg by animateColorAsState(
+        targetValue = if (selected) (if (c.isDark) c.s2 else c.accentSoft) else Color.Transparent,
+        animationSpec = if (animationsOff) tween(0) else TfMotion.md3eFastEffects(),
+        label = "tabletRailBg",
+    )
+    val indicatorScale by animateFloatAsState(
+        targetValue = if (selected) 1f else 0f,
+        animationSpec = if (animationsOff) tween(0) else TfMotion.md3eFastSpatial(),
+        label = "tabletRailIndicator",
+    )
     Box(Modifier.fillMaxWidth().height(rowH)) {
-        if (selected) Box(Modifier.align(Alignment.CenterStart).size(3.dp, if (compact) 20.dp else 24.dp).background(c.accent, RoundedCornerShape(topEnd = 2.dp, bottomEnd = 2.dp)))
+        if (indicatorScale > 0.02f) {
+            Box(
+                Modifier
+                    .align(Alignment.CenterStart)
+                    .size(3.dp, if (compact) 20.dp else 24.dp)
+                    .graphicsLayer { scaleY = indicatorScale; alpha = indicatorScale }
+                    .background(c.accent, RoundedCornerShape(topEnd = 2.dp, bottomEnd = 2.dp)),
+            )
+        }
         Box(
-            Modifier.align(Alignment.Center).size(rowH).focusRing().handPointer().selectable(selected, role = Role.Tab, onClick = onClick).semantics { contentDescription = description },
+            Modifier
+                .align(Alignment.Center)
+                .size(rowH)
+                .tactileSpringPress(pressedScale = 0.90f)
+                .focusRing()
+                .handPointer()
+                .selectable(selected, role = Role.Tab, onClick = onClick)
+                .semantics { contentDescription = description },
             contentAlignment = Alignment.Center,
         ) {
             Box(
-                Modifier.size(boxSize).clip(RoundedCornerShape(10.dp)).background(if (selected) (if (c.isDark) c.s2 else c.accentSoft) else Color.Transparent),
+                Modifier.size(boxSize).clip(RoundedCornerShape(10.dp)).background(bg),
                 contentAlignment = Alignment.Center,
             ) { icon() }
         }

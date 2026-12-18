@@ -23,7 +23,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -365,10 +364,11 @@ internal fun WorkingDirectoryPicker(
             }
 
             if (browseLoading) {
-                LinearProgressIndicator(
-                    Modifier.fillMaxWidth().padding(top = 6.dp).height(2.dp),
+                Md3WavyLinearProgressIndicator(
+                    Modifier.fillMaxWidth().padding(top = 6.dp),
                     color = c.accent,
                     trackColor = c.s2,
+                    height = 4.dp,
                 )
             }
 

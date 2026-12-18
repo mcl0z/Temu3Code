@@ -24,7 +24,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
+import com.tajchert.trefoil.ui.Md3ContainedLoadingIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
@@ -412,7 +412,7 @@ private fun DiffArea(
         diff == null -> MessageState(tr("Not connected", "未连接"), tr("Reconnect to load this turn's diff. Diffs you already opened stay available.", "重新连接后可加载此轮次的变更；之前已打开的变更仍可离线查看。"))
         diff is TurnDiffState.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                CircularProgressIndicator(Modifier.size(28.dp), color = c.accent, strokeWidth = 3.dp)
+                Md3ContainedLoadingIndicator()
                 Text(tr("Loading diff…", "正在加载变更…"), style = TrefoilType.meta, color = c.muted)
             }
         }

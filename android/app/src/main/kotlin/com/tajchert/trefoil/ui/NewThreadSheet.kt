@@ -544,7 +544,7 @@ internal fun NewThreadSheetContent(
                     colors = IconButtonDefaults.filledIconButtonColors(containerColor = c.accent, contentColor = c.onAccent, disabledContainerColor = c.accent.copy(alpha = .35f), disabledContentColor = c.onAccent.copy(alpha = .7f)),
                 ) {
                     if (launchingProject) {
-                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = c.onAccent)
+                        Md3MorphingLoadingIndicator(size = 20.dp, color = c.onAccent)
                     } else {
                         Icon(TfIcons.Send, startLabel)
                     }

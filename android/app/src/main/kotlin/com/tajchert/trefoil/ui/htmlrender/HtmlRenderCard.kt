@@ -27,6 +27,7 @@ import com.tajchert.trefoil.core.model.HTML_RENDER_MAX_HEIGHT
 import com.tajchert.trefoil.core.model.HtmlRenderReference
 import com.tajchert.trefoil.downloads.HtmlRenderFetch
 import com.tajchert.trefoil.ui.LocalFileDownloadUi
+import com.tajchert.trefoil.ui.Md3MorphingLoadingIndicator
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
@@ -206,7 +207,7 @@ internal fun HtmlRenderCardContent(
                         }
                     }
                     HtmlRenderState.Loading -> Box(Modifier.fillMaxWidth().height(fallback.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(Modifier.size(20.dp), color = c.muted, strokeWidth = 2.dp)
+                        Md3MorphingLoadingIndicator(size = 20.dp)
                     }
                     HtmlRenderState.Offline -> StateMessage("Reconnect to load “${reference.title}”") {
                         if (canRetry) TextButton(onClick = onRetry) { Text("Retry", style = TrefoilType.meta) }

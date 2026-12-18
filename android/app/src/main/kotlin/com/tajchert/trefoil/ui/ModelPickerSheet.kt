@@ -1,7 +1,11 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.infiniteRepeatable
@@ -13,7 +17,12 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -46,6 +55,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
@@ -181,6 +191,7 @@ internal const val FAVOURITES_TAB = "★favourites"
 private class AnchoredPopoverPositionProvider(
     private val gapPx: Int,
     private val marginPx: Int,
+    private val onDirectionChanged: (opensAbove: Boolean) -> Unit = {},
 ) : PopupPositionProvider {
     override fun calculatePosition(
         anchorBounds: IntRect,
@@ -198,7 +209,9 @@ private class AnchoredPopoverPositionProvider(
 
         val spaceAbove = anchorBounds.top - gapPx - marginPx
         val spaceBelow = windowSize.height - anchorBounds.bottom - gapPx - marginPx
-        val preferredY = if (spaceAbove >= popupContentSize.height || spaceAbove >= spaceBelow) {
+        val opensAbove = spaceAbove >= popupContentSize.height || spaceAbove >= spaceBelow
+        onDirectionChanged(opensAbove)
+        val preferredY = if (opensAbove) {
             anchorBounds.top - gapPx - popupContentSize.height
         } else {
             anchorBounds.bottom + gapPx
@@ -210,8 +223,8 @@ private class AnchoredPopoverPositionProvider(
 }
 
 /**
- * Phone (< 600dp): full-screen T3-style model picker overlay (search bar, left provider rail, rounded model card & options).
- * Desktop / wide (>= 600dp): anchored compact popover emerging from the model trigger button (no full-screen scrim).
+ * Phone (< 600dp): full-screen T3-style model picker overlay with MD3E spring entrance/exit.
+ * Desktop / wide (>= 600dp): anchored compact popover emerging from the model trigger button with spring pop animation.
  */
 @Composable
 internal fun ModelPickerSheet(
@@ -224,12 +237,35 @@ internal fun ModelPickerSheet(
     val c = Tf.colors
     val window = windowSizeDp()
     val usePopover = usesDialog(window.width.value)
+    val animationsOff = rememberAnimationsOff()
+    val scope = rememberCoroutineScope()
+    var visible by remember { mutableStateOf(animationsOff) }
+    var closing by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { visible = true }
+
+    fun dismissAnimated() {
+        if (closing) return
+        if (animationsOff) {
+            closing = true
+            dismiss()
+            return
+        }
+        closing = true
+        visible = false
+        scope.launch {
+            delay(135L)
+            dismiss()
+        }
+    }
+
     if (usePopover) {
         val density = LocalDensity.current
+        var opensAbove by remember { mutableStateOf(true) }
         val positionProvider = remember(density) {
             AnchoredPopoverPositionProvider(
                 gapPx = with(density) { 8.dp.roundToPx() },
                 marginPx = with(density) { 12.dp.roundToPx() },
+                onDirectionChanged = { opensAbove = it },
             )
         }
         val currentResolved = remember(current, models) { catalogModel(current, models) }
@@ -244,18 +280,43 @@ internal fun ModelPickerSheet(
         val maxW = minOf(desiredWidth, (window.width - 24.dp).coerceAtLeast(300.dp))
         val maxH = minOf(472.dp, (window.height * 0.74f).coerceAtLeast(300.dp))
         val shape = RoundedCornerShape(16.dp)
+        val spatialSpec = remember { TfMotion.md3eFastSpatial<Float>() }
+        val effectsSpec = remember { TfMotion.md3eFastEffects<Float>() }
+        val scale by animateFloatAsState(
+            targetValue = if (visible) 1f else 0.92f,
+            animationSpec = if (animationsOff) tween(0) else spatialSpec,
+            label = "popoverScale",
+        )
+        val alpha by animateFloatAsState(
+            targetValue = if (visible) 1f else 0f,
+            animationSpec = if (animationsOff) tween(0) else effectsSpec,
+            label = "popoverAlpha",
+        )
+        val shiftPx = with(density) { 10.dp.toPx() }
+        val offsetY by animateFloatAsState(
+            targetValue = if (visible) 0f else if (opensAbove) shiftPx else -shiftPx,
+            animationSpec = if (animationsOff) tween(0) else spatialSpec,
+            label = "popoverOffsetY",
+        )
         Popup(
             popupPositionProvider = positionProvider,
-            onDismissRequest = dismiss,
+            onDismissRequest = ::dismissAnimated,
             properties = PopupProperties(focusable = true),
         ) {
             Surface(
                 modifier = Modifier
                     .width(maxW)
                     .heightIn(max = maxH)
+                    .graphicsLayer {
+                        this.alpha = alpha
+                        this.scaleX = scale
+                        this.scaleY = scale
+                        this.translationY = offsetY
+                        this.transformOrigin = TransformOrigin(0.18f, if (opensAbove) 1f else 0f)
+                    }
                     .onPreviewKeyEvent {
                         if (it.key == Key.Escape && it.type == KeyEventType.KeyUp) {
-                            dismiss()
+                            dismissAnimated()
                             true
                         } else {
                             false
@@ -269,7 +330,7 @@ internal fun ModelPickerSheet(
                 tonalElevation = 0.dp,
             ) {
                 ModelPickerContent(
-                    models, providers, current, explicit, enabled, { dismiss() }, onSetModel, onSetModelOption,
+                    models, providers, current, explicit, enabled, ::dismissAnimated, onSetModel, onSetModelOption,
                     Modifier.fillMaxWidth(), threadSelection, preferences, canWriteSettings, onToggleFavorite, showFast,
                     loading = loading, runtimeMode = runtimeMode, onSetRuntimeMode = onSetRuntimeMode, popoverMode = true,
                 )
@@ -278,16 +339,42 @@ internal fun ModelPickerSheet(
         return
     }
 
+    val density = LocalDensity.current
+    val spatialSpec = remember { TfMotion.md3eDefaultSpatial<Float>() }
+    val effectsSpec = remember { TfMotion.md3eFastEffects<Float>() }
+    val enterShiftPx = with(density) { 28.dp.toPx() }
+    val sheetAlpha by animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = if (animationsOff) tween(0) else effectsSpec,
+        label = "phonePickerAlpha",
+    )
+    val sheetScale by animateFloatAsState(
+        targetValue = if (visible) 1f else 0.965f,
+        animationSpec = if (animationsOff) tween(0) else spatialSpec,
+        label = "phonePickerScale",
+    )
+    val sheetOffsetY by animateFloatAsState(
+        targetValue = if (visible) 0f else enterShiftPx,
+        animationSpec = if (animationsOff) tween(0) else spatialSpec,
+        label = "phonePickerOffsetY",
+    )
+
     Dialog(
-        onDismissRequest = dismiss,
+        onDismissRequest = ::dismissAnimated,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Surface(
             modifier = Modifier
                 .fillMaxSize()
+                .graphicsLayer {
+                    this.alpha = sheetAlpha
+                    this.scaleX = sheetScale
+                    this.scaleY = sheetScale
+                    this.translationY = sheetOffsetY
+                }
                 .onPreviewKeyEvent {
                     if (it.key == Key.Escape && it.type == KeyEventType.KeyUp) {
-                        dismiss()
+                        dismissAnimated()
                         true
                     } else {
                         false
@@ -298,7 +385,7 @@ internal fun ModelPickerSheet(
             tonalElevation = 0.dp,
         ) {
             ModelPickerContent(
-                models, providers, current, explicit, enabled, { dismiss() }, onSetModel, onSetModelOption,
+                models, providers, current, explicit, enabled, ::dismissAnimated, onSetModel, onSetModelOption,
                 Modifier.fillMaxSize(), threadSelection, preferences, canWriteSettings, onToggleFavorite, showFast,
                 loading = loading, runtimeMode = runtimeMode, onSetRuntimeMode = onSetRuntimeMode, popoverMode = false,
             )
@@ -336,9 +423,12 @@ internal fun ModelPickerContent(
     val canStar = canWriteSettings
     val starsEnabled = enabled && canStar
 
-    val catalog = remember(models, providers, preferences, current) { buildModelCatalog(models, providers, preferences, current) }
+    val chromeProviders = remember(providers) { stableProvidersForChrome(providers) }
+    val catalog = remember(models, chromeProviders, preferences, current) { buildModelCatalog(models, chromeProviders, preferences, current) }
     var query by rememberSaveable { mutableStateOf(initialQuery) }
-    val results = remember(models, providers, preferences, query) { searchModels(models, providers, preferences, query) }
+    val results = remember(models, chromeProviders, preferences, query, catalog) {
+        searchModels(models, chromeProviders, preferences, query, precomputedCatalog = catalog)
+    }
 
     // Opens on favourites when they hold the current model (or nothing is current), else on the current model's provider.
     val initialTab = remember(catalog.sections.isEmpty(), catalog.sections.size, current?.instanceId, current?.model, startOnFavourites) {
@@ -361,7 +451,7 @@ internal fun ModelPickerContent(
     }
 
     val ui = PickerUi(
-        models, providers, preferences, catalog, results, query, { query = it }, activeTab, highlighted, applied, values, enabled, optionsEnabled, canStar, starsEnabled,
+        models, chromeProviders, preferences, catalog, results, query, { query = it }, activeTab, highlighted, applied, values, enabled, optionsEnabled, canStar, starsEnabled,
         showFast, threadSelection, expandedFamilies, ::pick, onToggleFavorite, onSetModelOption, listState, runtimeMode, onSetRuntimeMode,
     )
     if (popoverMode || platformScreenWidthDp() >= TABLET_MIN_WIDTH.value) {
@@ -438,7 +528,7 @@ private fun PhonePickerBody(ui: PickerUi, closeSheet: () -> Unit, loading: Boole
                         Column(Modifier.fillMaxSize().navigationBarsPadding()) {
                             PhoneSectionHeader(ui)
                             Box(Modifier.weight(1f).fillMaxWidth()) {
-                                PickerLazyList(ui, cardSurfaceBg = panelBg)
+                                AnimatedPickerLazyList(ui, cardSurfaceBg = panelBg, compact = false)
                             }
                             if (ui.hasAnyOptions) {
                                 PhoneOptionsCard(ui)
@@ -562,19 +652,33 @@ private fun PhoneProviderRail(ui: PickerUi, onRail: (String) -> Unit, railBg: Co
 @Composable
 private fun PhoneRailItem(selected: Boolean, description: String, onClick: () -> Unit, icon: @Composable () -> Unit) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val shape = RoundedCornerShape(14.dp)
+    val bg by animateColorAsState(
+        targetValue = if (selected) (if (c.isDark) c.s2 else c.accentSoft) else Color.Transparent,
+        animationSpec = if (animationsOff) tween(0) else TfMotion.md3eFastEffects(),
+        label = "phoneRailBg",
+    )
+    val iconScale by animateFloatAsState(
+        targetValue = if (selected) 1.06f else 1f,
+        animationSpec = if (animationsOff) tween(0) else TfMotion.md3eFastSpatial(),
+        label = "phoneRailScale",
+    )
     Box(
         Modifier
             .size(46.dp)
+            .tactileSpringPress(pressedScale = 0.90f)
             .clip(shape)
-            .background(if (selected) (if (c.isDark) c.s2 else c.accentSoft) else Color.Transparent)
+            .background(bg)
             .focusRing(shape)
             .handPointer()
             .selectable(selected, role = Role.Tab, onClick = onClick)
             .semantics { contentDescription = description },
         contentAlignment = Alignment.Center,
     ) {
-        icon()
+        Box(Modifier.graphicsLayer { scaleX = iconScale; scaleY = iconScale }) {
+            icon()
+        }
     }
 }
 
@@ -582,54 +686,73 @@ private fun PhoneRailItem(selected: Boolean, description: String, onClick: () ->
 private fun PhoneSectionHeader(ui: PickerUi) {
     val c = Tf.colors
     val panelBg = if (c.isDark) c.s1 else c.sheet
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        when {
-            ui.searching -> {
-                Icon(TfIcons.Search, null, Modifier.size(14.dp), tint = c.muted)
-                Text(
-                    tr("Results (${ui.results.size})", "搜索结果（${ui.results.size}）"),
-                    style = TrefoilType.meta.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
-                    color = c.muted,
-                )
+    val animationsOff = rememberAnimationsOff()
+    val headerKey = PickerPaneKey(ui.searching, if (ui.multiProvider) ui.activeTab else (ui.singleSection?.instanceId ?: ui.activeTab))
+    val spatialSpec = remember { TfMotion.md3eFastSpatial<IntOffset>() }
+    val effectsSpec = remember { TfMotion.md3eFastEffects<Float>() }
+    AnimatedContent(
+        targetState = headerKey,
+        transitionSpec = {
+            if (animationsOff) {
+                EnterTransition.None togetherWith ExitTransition.None using null
+            } else {
+                val forward = pickerTabOrder(targetState.tab, ui.catalog) >= pickerTabOrder(initialState.tab, ui.catalog)
+                val enter = slideInVertically(spatialSpec) { if (forward) (it / 2).coerceAtLeast(8) else -(it / 2).coerceAtLeast(8) } + fadeIn(effectsSpec)
+                val exit = slideOutVertically(tween(110)) { if (forward) -(it / 3).coerceAtLeast(6) else (it / 3).coerceAtLeast(6) } + fadeOut(tween(100))
+                enter togetherWith exit using null
             }
-            ui.multiProvider && ui.activeTab == FAVOURITES_TAB -> {
-                Icon(TfIcons.StarFilled, null, Modifier.size(14.dp), tint = c.muted)
-                Text(
-                    tr("Favourites", "收藏"),
-                    style = TrefoilType.meta.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
-                    color = c.muted,
-                )
-            }
-            else -> {
-                val section = if (ui.multiProvider) {
-                    ui.catalog.sections.firstOrNull { it.instanceId == ui.activeTab }
-                } else {
-                    ui.singleSection
-                }
-                if (section != null) {
-                    val provider = ui.providerFor(section.instanceId)
-                    ProviderAccountMark(
-                        driver = section.driver,
-                        provider = provider,
-                        catalog = ui.providers,
-                        iconSize = 16.dp,
-                        badgeBorderColor = panelBg,
-                    )
+        },
+        label = "phoneSectionHeader",
+    ) { state ->
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            when {
+                state.searching -> {
+                    Icon(TfIcons.Search, null, Modifier.size(14.dp), tint = c.muted)
                     Text(
-                        section.title,
-                        style = TrefoilType.meta.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+                        tr("Results (${ui.results.size})", "搜索结果（${ui.results.size}）"),
+                        style = TrefoilType.meta.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
                         color = c.muted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
-                    if (!ui.multiProvider && ui.threadSelection) {
-                        Text(tr("· Locked to this thread", "· 已锁定为当前对话"), style = TrefoilType.meta, color = c.muted)
+                }
+                ui.multiProvider && state.tab == FAVOURITES_TAB -> {
+                    Icon(TfIcons.StarFilled, null, Modifier.size(14.dp), tint = c.muted)
+                    Text(
+                        tr("Favourites", "收藏"),
+                        style = TrefoilType.meta.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                        color = c.muted,
+                    )
+                }
+                else -> {
+                    val section = if (ui.multiProvider) {
+                        ui.catalog.sections.firstOrNull { it.instanceId == state.tab }
+                    } else {
+                        ui.singleSection
+                    }
+                    if (section != null) {
+                        val provider = ui.providerFor(section.instanceId)
+                        ProviderAccountMark(
+                            driver = section.driver,
+                            provider = provider,
+                            catalog = ui.providers,
+                            iconSize = 16.dp,
+                            badgeBorderColor = panelBg,
+                        )
+                        Text(
+                            section.title,
+                            style = TrefoilType.meta.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+                            color = c.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (!ui.multiProvider && ui.threadSelection) {
+                            Text(tr("· Locked to this thread", "· 已锁定为当前对话"), style = TrefoilType.meta, color = c.muted)
+                        }
                     }
                 }
             }
@@ -973,20 +1096,83 @@ internal fun SingleProviderBanner(section: ProviderSection, threadSelection: Boo
     HorizontalDivider(color = c.line)
 }
 
+private data class PickerPaneKey(val searching: Boolean, val tab: String)
+
+private fun pickerTabOrder(tab: String, catalog: ModelCatalog): Int {
+    if (tab == FAVOURITES_TAB) return 0
+    val idx = catalog.sections.indexOfFirst { it.instanceId == tab }
+    return if (idx >= 0) idx + 1 else Int.MAX_VALUE
+}
+
+/**
+ * Wraps [PickerLazyList] in a direction-aware MD3E [AnimatedContent] transition when switching between
+ * favourites/providers or toggling search, while preserving [PickerUi.listState] for the active pane.
+ */
+@Composable
+internal fun AnimatedPickerLazyList(ui: PickerUi, cardSurfaceBg: Color = Tf.colors.sheet, compact: Boolean = false) {
+    val animationsOff = rememberAnimationsOff()
+    val currentKey = PickerPaneKey(ui.searching, ui.activeTab)
+    val spatialSpec = remember { TfMotion.md3eFastSpatial<IntOffset>() }
+    val effectsSpec = remember { TfMotion.md3eFastEffects<Float>() }
+    AnimatedContent(
+        targetState = currentKey,
+        transitionSpec = {
+            if (animationsOff) {
+                EnterTransition.None togetherWith ExitTransition.None using null
+            } else if (targetState.searching != initialState.searching) {
+                val enter = fadeIn(effectsSpec) + scaleIn(tween(170), initialScale = 0.985f)
+                val exit = fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.985f)
+                enter togetherWith exit using null
+            } else {
+                val forward = pickerTabOrder(targetState.tab, ui.catalog) >= pickerTabOrder(initialState.tab, ui.catalog)
+                val enter = slideInVertically(spatialSpec) { h ->
+                    val shift = (h * 0.08f).toInt().coerceIn(14, 34)
+                    if (forward) shift else -shift
+                } + fadeIn(effectsSpec)
+                val exit = slideOutVertically(tween(130)) { h ->
+                    val shift = (h * 0.05f).toInt().coerceIn(10, 24)
+                    if (forward) -shift else shift
+                } + fadeOut(tween(110))
+                enter togetherWith exit using null
+            }
+        },
+        label = "modelPickerProviderList",
+    ) { paneKey ->
+        // Keep ui.listState bound to the active pane so width transitions preserve scroll position;
+        // exiting snapshots use their own lightweight state to avoid sharing one LazyListState across two lists.
+        val paneListState = if (paneKey == currentKey) ui.listState else rememberLazyListState()
+        PickerLazyList(
+            ui = ui,
+            cardSurfaceBg = cardSurfaceBg,
+            compact = compact,
+            overrideSearching = paneKey.searching,
+            overrideTab = paneKey.tab,
+            overrideListState = paneListState,
+        )
+    }
+}
+
 /** The scrolling list: search results, the favourites tab, or one provider's families, per [PickerUi.activeTab]. */
 @Composable
-internal fun PickerLazyList(ui: PickerUi, cardSurfaceBg: Color = Tf.colors.sheet, compact: Boolean = false) {
+internal fun PickerLazyList(
+    ui: PickerUi,
+    cardSurfaceBg: Color = Tf.colors.sheet,
+    compact: Boolean = false,
+    overrideSearching: Boolean = ui.searching,
+    overrideTab: String = ui.activeTab,
+    overrideListState: LazyListState = ui.listState,
+) {
     val pick = ui.pick
     val highlighted = ui.highlighted
     val enabled = ui.enabled
     LazyColumn(
-        state = ui.listState,
+        state = overrideListState,
         contentPadding = PaddingValues(start = if (compact) 8.dp else 10.dp, end = if (compact) 8.dp else 10.dp, bottom = 8.dp),
         verticalArrangement = Arrangement.spacedBy(if (compact) 2.dp else 4.dp),
     ) {
         item(key = "top-gap") { Spacer(Modifier.height(2.dp)) }
         when {
-            ui.searching -> {
+            overrideSearching -> {
                 if (ui.results.isEmpty()) item {
                     Column(Modifier.fillMaxWidth().padding(vertical = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(tr("No models match \"${ui.query.trim()}\"", "没有匹配“${ui.query.trim()}”的模型"), style = MaterialTheme.typography.bodyMedium, color = Tf.colors.muted, textAlign = TextAlign.Center)
@@ -1042,7 +1228,7 @@ internal fun PickerLazyList(ui: PickerUi, cardSurfaceBg: Color = Tf.colors.sheet
                 }
                 if (section != null) familyItems(section, highlighted, enabled, ui.expandedFamilies, pick, ui::favouriteRow, ui.providers, cardSurfaceBg, compact)
             }
-            ui.activeTab == FAVOURITES_TAB -> {
+            overrideTab == FAVOURITES_TAB -> {
                 if (ui.catalog.favorites.isEmpty()) item {
                     EmptyState(TfIcons.Star, tr("No favourites yet", "暂无收藏模型"),
                         if (ui.canStar) tr("Star models in any provider tab to pin them here and sync with desktop.", "在任意服务商标签页中收藏模型即可置顶显示，并与桌面端同步。") else tr("Connect with settings write access to edit favourites.", "需要具备设置写入权限的连接才能编辑收藏。"),
@@ -1068,7 +1254,7 @@ internal fun PickerLazyList(ui: PickerUi, cardSurfaceBg: Color = Tf.colors.sheet
                     )
                 }
             }
-            else -> ui.catalog.sections.firstOrNull { it.instanceId == ui.activeTab }?.let {
+            else -> ui.catalog.sections.firstOrNull { it.instanceId == overrideTab }?.let {
                 familyItems(it, highlighted, enabled, ui.expandedFamilies, pick, ui::favouriteRow, ui.providers, cardSurfaceBg, compact)
             }
         }
@@ -1210,23 +1396,39 @@ private fun DefaultBadge(enabled: Boolean, modifier: Modifier = Modifier) {
     )
 }
 
-/** Crisp radio indicator: hollow ring when unselected, accented double-ring dot when selected. */
+/** Crisp radio indicator with MD3E spring inner-dot pop when selected. */
 @Composable
 private fun ModelRadioDot(selected: Boolean, enabled: Boolean, modifier: Modifier = Modifier) {
     val c = Tf.colors
-    val ringColor = when {
+    val animationsOff = rememberAnimationsOff()
+    val targetRing = when {
         selected && enabled -> c.accent
         selected -> c.muted
         else -> c.muted.copy(alpha = if (enabled) 0.72f else 0.4f)
     }
+    val ringColor by animateColorAsState(
+        targetValue = targetRing,
+        animationSpec = if (animationsOff) tween(0) else TfMotion.md3eFastEffects(),
+        label = "radioRingColor",
+    )
+    val dotScale by animateFloatAsState(
+        targetValue = if (selected) 1f else 0f,
+        animationSpec = if (animationsOff) tween(0) else TfMotion.md3eFastSpatial(),
+        label = "radioDotScale",
+    )
     Box(
         modifier
             .size(18.dp)
             .border(1.75.dp, ringColor, CircleShape),
         contentAlignment = Alignment.Center,
     ) {
-        if (selected) {
-            Box(Modifier.size(9.dp).background(ringColor, CircleShape))
+        if (dotScale > 0.02f) {
+            Box(
+                Modifier
+                    .size(9.dp)
+                    .graphicsLayer { scaleX = dotScale; scaleY = dotScale }
+                    .background(ringColor, CircleShape),
+            )
         }
     }
 }

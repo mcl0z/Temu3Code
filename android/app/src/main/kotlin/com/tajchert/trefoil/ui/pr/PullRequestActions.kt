@@ -15,7 +15,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -39,6 +38,7 @@ import com.tajchert.trefoil.core.model.PrActionKind
 import com.tajchert.trefoil.core.model.PrActionOutcome
 import com.tajchert.trefoil.core.model.PrMergeMethod
 import com.tajchert.trefoil.core.model.PullRequestKey
+import com.tajchert.trefoil.ui.Md3MorphingLoadingIndicator
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.adaptive.focusRing
@@ -98,7 +98,7 @@ private fun PendingBanner(text: PrPendingText) {
         Modifier.fillMaxWidth().border(BorderStroke(1.dp, tone.copy(alpha = .5f)), RoundedCornerShape(12.dp)).padding(12.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        if (text.progress) CircularProgressIndicator(Modifier.size(18.dp), color = tone, strokeWidth = 2.dp)
+        if (text.progress) Md3MorphingLoadingIndicator(size = 18.dp, color = tone)
         Text(text.text, style = TrefoilType.meta, color = c.text)
     }
 }

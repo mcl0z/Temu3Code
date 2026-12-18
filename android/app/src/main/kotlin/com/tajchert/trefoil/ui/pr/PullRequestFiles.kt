@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -27,6 +26,7 @@ import com.tajchert.trefoil.core.model.DiffDocument
 import com.tajchert.trefoil.core.model.DIFF_MAX_ROWS
 import com.tajchert.trefoil.core.model.PrDiffPage
 import com.tajchert.trefoil.core.model.PullRequestKey
+import com.tajchert.trefoil.ui.Md3MorphingLoadingIndicator
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.diff.DiffViewer
@@ -167,7 +167,7 @@ internal fun PullRequestFiles(
             )
             else -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(Modifier.padding(2.dp), color = c.accent, strokeWidth = 2.dp)
+                    Md3MorphingLoadingIndicator(Modifier.padding(2.dp), size = 20.dp, color = c.accent)
                     Text(tr("Loading files…", "正在加载文件…"), style = TrefoilType.meta, color = c.muted)
                 }
             }
@@ -262,7 +262,7 @@ private fun Footer(files: PrFilesState, live: Boolean, onLoadMore: () -> Unit, o
         }
         when {
             files.loading -> Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 48.dp)) {
-                CircularProgressIndicator(Modifier.padding(2.dp), color = c.accent, strokeWidth = 2.dp)
+                Md3MorphingLoadingIndicator(Modifier.padding(2.dp), size = 20.dp, color = c.accent)
                 Text(tr("Loading more files…", "正在加载更多文件…"), style = TrefoilType.meta, color = c.muted)
             }
             files.rowCapHit -> Text(

@@ -13,7 +13,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -127,7 +126,7 @@ internal fun InlineImageLoading(canDownload: Boolean, modifier: Modifier = Modif
     Box(
         modifier.fillMaxWidth().heightIn(max = 200.dp).aspectRatio(1.6f).clip(RoundedCornerShape(14.dp)).background(Tf.colors.s1).border(1.dp, Tf.colors.line, RoundedCornerShape(14.dp)),
         contentAlignment = Alignment.Center,
-    ) { if (canDownload) CircularProgressIndicator(Modifier.size(22.dp), color = Tf.colors.muted, strokeWidth = 2.dp) }
+    ) { if (canDownload) Md3MorphingLoadingIndicator(size = 22.dp) }
 }
 
 /** Stateless loaded image with its download overlay; takes a decoded bitmap so it can be previewed. */
@@ -156,7 +155,7 @@ internal fun LoadedImageContent(reference: RemoteFileReference, image: ImageBitm
         Image(image, reference.fileName, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
         Box(Modifier.align(Alignment.BottomEnd).padding(8.dp).size(36.dp).clip(CircleShape).background(Color.Black.copy(alpha = .55f)), contentAlignment = Alignment.Center) {
             when {
-                saving -> CircularProgressIndicator(Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
+                saving -> Md3MorphingLoadingIndicator(size = 18.dp, color = Color.White)
                 saved -> Icon(Icons.Default.Check, tr("Saved ${reference.fileName} to Downloads", "已将 ${reference.fileName} 保存到下载文件夹"), Modifier.size(18.dp), tint = Color.White)
                 else -> TfIconButton(
                     Icons.Default.Download, tr("Download ${reference.fileName}", "下载 ${reference.fileName}"),

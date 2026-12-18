@@ -143,7 +143,7 @@ internal fun UsageScreen(
                 }
                 if (!offline) TfIconButton(TfIcons.Refresh, tr("Refresh usage", "刷新用量"), onRefresh, iconSize = 22.dp, tint = c.text)
             }
-            if (!offline && (usage.limitsRefreshing || usage.refreshing)) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
+            if (!offline && (usage.limitsRefreshing || usage.refreshing)) Md3WavyLinearProgressIndicator(Modifier.fillMaxWidth(), color = Tf.colors.accent, trackColor = Tf.colors.s2, height = 4.dp)
             HorizontalDivider(color = c.line)
             if (!wide) TabRow(selectedTabIndex = tab, containerColor = c.bg, contentColor = c.text) {
                 listOf(tr("Limits", "额度"), tr("Cost", "费用"), tr("Tokens", "Token")).forEachIndexed { index, label ->
@@ -691,7 +691,7 @@ private fun LazyListScope.historyItems(usage: UsageUiState, range: UsageRange, o
             offline -> item { UsageNote(tr("Not available offline", "离线时不可用")) }
             usage.loading -> item {
                 val loadingDesc = tr("Loading usage", "正在加载用量")
-                CircularProgressIndicator(Modifier.size(28.dp).semantics { contentDescription = loadingDesc })
+                Md3ContainedLoadingIndicator(Modifier.semantics { contentDescription = loadingDesc })
             }
             usage.failure != null -> item { UsageFailureNote(usage, onRetry) }
             else -> item { UsageNote(tr("No usage reported yet.", "暂无用量数据。")) }

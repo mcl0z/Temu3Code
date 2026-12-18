@@ -12,7 +12,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -424,10 +423,11 @@ internal fun SlashCommandMenu(
     ) {
         Column(Modifier.fillMaxWidth()) {
             if (loading) {
-                LinearProgressIndicator(
-                    Modifier.fillMaxWidth().height(2.dp),
+                Md3WavyLinearProgressIndicator(
+                    Modifier.fillMaxWidth(),
                     color = c.accent,
                     trackColor = c.s2,
+                    height = 4.dp,
                 )
             }
             if (items.isEmpty()) {

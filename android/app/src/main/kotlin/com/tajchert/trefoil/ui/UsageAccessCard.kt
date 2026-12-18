@@ -51,7 +51,7 @@ internal fun UsageAccessCard(
                 Button({ onAnswer(answers(true)) }, Modifier.testTag("usage-access-allow"), enabled = !saving && prompts.any { it.request.instanceId !in declined },
                     colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)) { Text(tr("Allow", "允许")) }
                 OutlinedButton({ onAnswer(answers(false)) }, Modifier.testTag("usage-access-deny"), enabled = !saving) { Text(tr("Don't allow", "不允许")) }
-                if (saving) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                if (saving) Md3MorphingLoadingIndicator(size = 20.dp)
             }
         }
     }

@@ -241,10 +241,9 @@ private fun IssueSummary.rowIdentity(): String = "${ref.projectId}\u0000${hostNa
 
 private fun sortInstant(value: String): Instant? = runCatching { Instant.parse(value) }.getOrNull()
 
-/** Newest first by the requested date; unparsable dates sort last, ties keep their order. */
-private fun issueOrder(sort: IssueSort): Comparator<IssueSummary> = compareByDescending<IssueSummary, Instant?>(nullsFirst()) {
-    sortInstant(if (sort == IssueSort.Created) it.createdAt else it.updatedAt)
-}
+/** Newest first by pre-parsed sort instant; unparsable dates sort last, ties keep their order. */
+private val PRECOMPUTED_ISSUE_ORDER: Comparator<Pair<IssueSummary, Instant?>> =
+    compareByDescending(nullsFirst()) { it.second }
 
 /**
  * Continues [held] with [page] (T3 `mergeIssueListPage` / `continueIssuePage`): a repeated row replaces the held one,
@@ -256,8 +255,13 @@ internal fun mergeIssuePage(held: IssueListPage, page: IssueListPage, sort: Issu
     val rows = LinkedHashMap<String, IssueSummary>()
     held.entries.forEach { rows[it.rowIdentity()] = it }
     page.entries.forEach { rows[it.rowIdentity()] = it }
+    val sortedEntries = rows.values
+        .map { it to sortInstant(if (sort == IssueSort.Created) it.createdAt else it.updatedAt) }
+        .sortedWith(PRECOMPUTED_ISSUE_ORDER)
+        .take(maxRows)
+        .map { it.first }
     return IssueListPage(
-        entries = rows.values.sortedWith(issueOrder(sort)).take(maxRows),
+        entries = sortedEntries,
         trackers = (held.trackers + page.trackers).associateBy { "${it.tracker}\u0000${it.host.lowercase()}" }.values.toList(),
         errors = (held.errors + page.errors).associateBy { it.projectId }.values.toList(),
         nextCursors = held.nextCursors.filterKeys { it !in requested } + page.nextCursors,

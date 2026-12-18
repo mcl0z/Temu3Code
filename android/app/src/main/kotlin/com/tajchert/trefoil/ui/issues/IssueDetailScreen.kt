@@ -28,6 +28,9 @@ import com.tajchert.trefoil.IssueDetailUiState
 import com.tajchert.trefoil.IssueLinkAction
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.MarkdownContent
+import com.tajchert.trefoil.ui.Md3ContainedLoadingIndicator
+import com.tajchert.trefoil.ui.Md3MorphingLoadingIndicator
+import com.tajchert.trefoil.ui.Md3WavyLinearProgressIndicator
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.TrefoilType
@@ -123,7 +126,7 @@ fun IssueDetailContent(
                 TfIconButton(TfIcons.Link, tr("Open in browser", "在浏览器中打开"), { detail?.summary?.url?.let(openUrl) }, enabled = detail != null && isSafeLink(detail.summary.url), iconSize = 22.dp, tint = c.text)
                 TfIconButton(TfIcons.Refresh, tr("Refresh", "刷新"), actions.onRefresh, enabled = state.live && detail != null && !state.refreshing, iconSize = 22.dp, tint = c.text)
             }
-            if (state.refreshing || state.loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
+            if (state.refreshing || state.loading) Md3WavyLinearProgressIndicator(Modifier.fillMaxWidth(), color = Tf.colors.accent, trackColor = Tf.colors.s2, height = 4.dp)
             HorizontalDivider(color = c.line)
             if (detail == null) DetailPlaceholder(state, actions)
             else DetailBody(state, detail, actions, openUrl)
@@ -146,7 +149,7 @@ fun RowScope.IssueLinkToolbarButton(action: IssueLinkAction, pending: Boolean, o
         modifier = Modifier.handPointer(!pending).testTag(if (linking) "issue-link" else "issue-unlink").semantics { contentDescription = description },
         contentPadding = PaddingValues(horizontal = 10.dp),
     ) {
-        if (pending) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = c.muted)
+        if (pending) Md3MorphingLoadingIndicator(size = 16.dp)
         else Text(if (linking) tr("Link", "关联") else tr("Unlink", "取消关联"), style = TrefoilType.meta, color = if (linking) c.text else c.red)
     }
 }
@@ -170,7 +173,7 @@ private fun DetailPlaceholder(state: IssueDetailUiState, actions: IssueDetailAct
     val c = Tf.colors
     Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
         when {
-            state.loading -> CircularProgressIndicator()
+            state.loading -> Md3ContainedLoadingIndicator()
             state.failure != null -> Column(Modifier.maxContentWidth(ContentMaxWidth), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
                     if (state.failure == IssueFailure.NotConnected) tr("Connect to view this issue", "连接设备后即可查看此议题") else tr("Issue unavailable", "议题暂不可用"),
@@ -298,7 +301,7 @@ private fun OlderComments(state: IssueDetailUiState, detail: IssueDetail, action
             }
         } else {
             OutlinedButton(actions.onLoadOlder, enabled = state.live && !state.loadingOlder) {
-                if (state.loadingOlder) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                if (state.loadingOlder) Md3MorphingLoadingIndicator(size = 16.dp)
                 else Text(tr("Load older comments", "加载更早的评论"))
             }
             if (!state.live) Text(tr("Not live. Connect to load older comments.", "当前未实时连接，连接后可加载更早的评论。"), style = TrefoilType.meta, color = c.muted)

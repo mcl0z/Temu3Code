@@ -1345,14 +1345,14 @@ internal fun PairDialog(busy: Boolean, dismiss: () -> Unit, attempt: ConnectionA
                 Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(insecure, { insecure = it; error = null }, enabled = !busy); Text(tr("Allow unencrypted HTTP on this private network", "允许在此私有网络中使用未加密的 HTTP"), Modifier.weight(1f)) }
                 Text(tr("HTTP exposes pairing credentials and conversations to others on the network. Use only a network you trust.", "HTTP 会将配对凭据和对话内容暴露给同一网络中的其他人。请仅在受信任的网络中使用。"), style = MaterialTheme.typography.bodySmall, color = c.amber)
             }
-            if (busy) Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(20.dp), color = c.accent, strokeWidth = 2.dp); Spacer(Modifier.width(8.dp)); Text(attempt.message.ifBlank { tr("Testing connection…", "正在测试连接…") }) }
+            if (busy) Row(verticalAlignment = Alignment.CenterVertically) { Md3MorphingLoadingIndicator(size = 20.dp, color = c.accent); Spacer(Modifier.width(8.dp)); Text(attempt.message.ifBlank { tr("Testing connection…", "正在测试连接…") }) }
             shownError?.let { Text(it, color = c.red, modifier = Modifier.bringIntoViewRequester(reveal)) }
         }
     }, confirmButton = { Button(onClick = {
         error = when { name.isBlank() -> nameError; target == null -> linkError; privateHttp && !insecure -> httpError; else -> null }
         if (error == null) pair(url.trim(), name.trim(), privateHttp && insecure)
     }, enabled = !busy) {
-        if (busy) { CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = c.onAccent); Spacer(Modifier.width(8.dp)) }
+        if (busy) { Md3MorphingLoadingIndicator(size = 16.dp, color = c.onAccent); Spacer(Modifier.width(8.dp)) }
         Text(if (busy) tr("Testing connection…", "正在测试连接…") else tr("Pair", "配对"))
     } },
         dismissButton = { TextButton(onClick = dismiss) { Text(tr("Cancel", "取消"), color = c.muted) } })

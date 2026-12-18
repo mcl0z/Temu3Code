@@ -16,6 +16,7 @@ internal data class ModelCatalog(val favorites: List<ModelOption>, val sections:
 
 private val separators = Regex("[\\s\\-_()]+")
 private val numeric = Regex("^\\d+(\\.\\d+)*$")
+private val whitespaceSplit = Regex("\\s+")
 private val driverRank = mapOf("claudeAgent" to 0, "codex" to 1, "antigravity" to 2, "cursor" to 3)
 /** The retired Grok ACP driver (T3 replaced it with `cursor`, now "Grok Build"): listed after every other agent. */
 private const val LEGACY_GROK_DRIVER = "grok"
@@ -71,34 +72,53 @@ private fun compareVersions(a: List<Long>, b: List<Long>): Int {
     return 0
 }
 
-private val newestFirst = compareBy<ModelOption> { it.isLegacy }.then { a, b ->
-    val va = parseName(a).version
-    val vb = parseName(b).version
+private class ParsedModel(val option: ModelOption, val parsed: ParsedName)
+
+private val newestFirst = compareBy<ParsedModel> { it.option.isLegacy }.then { a, b ->
+    val va = a.parsed.version
+    val vb = b.parsed.version
     if (va != null && vb != null) compareVersions(vb, va) else 0
 }
 
 private fun sectionFamilies(driver: String, instanceId: String, models: List<ModelOption>, prefs: ModelPreferences): List<ModelFamily> {
     // LinkedHashMap keeps first appearance; only versioned models share a family, unversioned ones stand alone by slug.
-    val groups = LinkedHashMap<String, MutableList<ModelOption>>()
+    val groups = LinkedHashMap<String, MutableList<ParsedModel>>()
     models.forEach { m ->
         val parsed = parseName(m)
-        groups.getOrPut(if (parsed.version != null) "v:${parsed.key}" else "u:${m.model}") { mutableListOf() }.add(m)
-    }
-    val families = groups.values.map { members ->
-        val versions = members.sortedWith(newestFirst)
-        val parsed = parseName(versions.first())
-        ModelFamily(if (parsed.version != null) parsed.key else versions.first().model, parsed.name, versions.first(), versions)
+        val groupKey = if (parsed.version != null) "v:${parsed.key}" else "u:${m.model}"
+        groups.getOrPut(groupKey) { mutableListOf() }.add(ParsedModel(m, parsed))
     }
     val order = prefs.modelOrder[instanceId].orEmpty()
+    val orderIndex = if (order.isNotEmpty()) {
+        buildMap(order.size) {
+            order.forEachIndexed { index, slug -> if (slug !in this) put(slug, index) }
+        }
+    } else {
+        emptyMap()
+    }
     val tiers = tierWords[driver]
     val unranked = Int.MAX_VALUE
-    val rank: (ModelFamily) -> Int = when {
-        order.isNotEmpty() -> { f -> f.versions.minOfOrNull { v -> order.indexOf(v.model).takeIf { it >= 0 } ?: unranked } ?: unranked }
-        tiers != null -> { f -> parseName(f.latest).key.split(' ').mapNotNull { t -> tiers.indexOf(t).takeIf { it >= 0 } }.minOrNull() ?: unranked }
-        else -> { _ -> 0 }
+    val rankedFamilies = groups.values.map { members ->
+        val sorted = members.sortedWith(newestFirst)
+        val latest = sorted.first()
+        val versions = sorted.map { it.option }
+        val family = ModelFamily(
+            if (latest.parsed.version != null) latest.parsed.key else latest.option.model,
+            latest.parsed.name,
+            latest.option,
+            versions,
+        )
+        val rank = when {
+            orderIndex.isNotEmpty() -> versions.minOfOrNull { v -> orderIndex[v.model] ?: unranked } ?: unranked
+            tiers != null -> latest.parsed.key.split(' ').mapNotNull { t -> tiers.indexOf(t).takeIf { it >= 0 } }.minOrNull() ?: unranked
+            else -> 0
+        }
+        Triple(family, rank, versions.all { it.isLegacy })
     }
     // sortedWith is stable, so equal ranks keep first appearance in the catalog.
-    return families.sortedWith(compareBy<ModelFamily>(rank).thenBy { f -> f.versions.all { it.isLegacy } })
+    return rankedFamilies
+        .sortedWith(compareBy<Triple<ModelFamily, Int, Boolean>>({ it.second }, { it.third }))
+        .map { it.first }
 }
 
 internal fun buildModelCatalog(models: List<ModelOption>, providers: List<ProviderInstance>, prefs: ModelPreferences, current: ModelOption?): ModelCatalog {
@@ -115,13 +135,27 @@ internal fun buildModelCatalog(models: List<ModelOption>, providers: List<Provid
  * Models matching every whitespace token of [query] (case-insensitive substring of label, slug, short name, family name or
  * provider name): favourites first, then catalog order (sections, families, newest version first). Empty query gives none.
  */
-internal fun searchModels(models: List<ModelOption>, providers: List<ProviderInstance>, prefs: ModelPreferences, query: String): List<ModelOption> {
-    val tokens = query.lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+@JvmOverloads
+internal fun searchModels(
+    models: List<ModelOption>,
+    providers: List<ProviderInstance>,
+    prefs: ModelPreferences,
+    query: String,
+    precomputedCatalog: ModelCatalog? = null,
+): List<ModelOption> {
+    val tokens = query.lowercase().split(whitespaceSplit).filter { it.isNotEmpty() }
     if (tokens.isEmpty()) return emptyList()
-    val catalog = buildModelCatalog(models, providers, prefs, null)
+    val catalog = precomputedCatalog ?: buildModelCatalog(models, providers, prefs, null)
+    val headerById = HashMap<String, String>(providers.size.coerceAtLeast(4) * 2)
+    for (p in providers) {
+        if (p.instanceId !in headerById) {
+            headerById[p.instanceId] = instanceHeader(p.instanceId, providers)
+        }
+    }
     val ordered = catalog.favorites + catalog.sections.flatMap { s -> s.families.flatMap { it.versions } }
     return ordered.distinctBy { ModelKey.of(it) }.filter { m ->
-        val fields = listOfNotNull(m.label, m.model, m.shortName, parseName(m).name, instanceHeader(m.instanceId, providers)).map { it.lowercase() }
+        val header = headerById.getOrPut(m.instanceId) { instanceHeader(m.instanceId, providers) }
+        val fields = listOfNotNull(m.label, m.model, m.shortName, parseName(m).name, header).map { it.lowercase() }
         tokens.all { t -> fields.any { t in it } }
     }
 }

@@ -2890,8 +2890,9 @@ private fun ComposerPickers(
             val loading = modelPickerLoading(state.models, state.connection)
             val pillLabel = remember(shown, explicit, loading) { modelPillLabel(shown, explicit, loading) }
             val activeInstanceId = shown?.instanceId ?: model?.instanceId
-            val activeProvider = remember(activeInstanceId, state.providers) {
-                activeInstanceId?.let { id -> state.providers.firstOrNull { it.instanceId == id } }
+            val chromeProviders = remember(state.providers) { stableProvidersForChrome(state.providers) }
+            val activeProvider = remember(activeInstanceId, chromeProviders) {
+                activeInstanceId?.let { id -> chromeProviders.firstOrNull { it.instanceId == id } }
             }
             val activeDriver = activeProvider?.driver ?: activeInstanceId
             TfPill(
@@ -2905,7 +2906,7 @@ private fun ComposerPickers(
                         ProviderAccountMark(
                             driver = activeDriver,
                             provider = activeProvider,
-                            catalog = state.providers,
+                            catalog = chromeProviders,
                             iconSize = 16.dp,
                             badgeBorderColor = c.s2,
                         )
@@ -2913,7 +2914,7 @@ private fun ComposerPickers(
                 } else null,
             )
             if (modelOpen) ModelPickerSheet(
-                models = pickerModels(state.models, model, state.selectedProviderLocked, draft != null), providers = state.providers,
+                models = pickerModels(state.models, model, state.selectedProviderLocked, draft != null), providers = chromeProviders,
                 current = shown, explicit = explicit, enabled = enabled, dismiss = { onModelOpenChange(false) },
                 onSetModel = onSetModel, onSetModelOption = onSetModelOption, threadSelection = draft == null,
                 preferences = state.modelPreferences, canWriteSettings = state.canWriteSettings, onToggleFavorite = onSetModelFavorite,

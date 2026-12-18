@@ -723,7 +723,7 @@ internal fun LoadOlderThreadsRow(
     Row(modifier.fillMaxWidth().focusRing().handPointer(enabled && !loading).clickable(enabled = enabled && !loading, role = Role.Button, onClick = load)
         .semantics { contentDescription = rowDescription }
         .padding(horizontal = 12.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (loading) CircularProgressIndicator(Modifier.size(16.dp), color = c.muted, strokeWidth = 2.dp)
+        if (loading) Md3MorphingLoadingIndicator(size = 16.dp)
         else Icon(TfIcons.ChevronRight, null, Modifier.size(16.dp).rotate(90f), tint = if (enabled) c.accent else c.muted)
         Text(label, fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.Medium, fontSize = 14.sp,
             color = if (status == OlderSettledStatus.Failed) c.red else if (enabled && !loading) c.accent else c.muted, modifier = Modifier.weight(1f))
