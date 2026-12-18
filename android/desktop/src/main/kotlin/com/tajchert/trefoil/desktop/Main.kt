@@ -70,7 +70,6 @@ import kotlinx.coroutines.launch
 
 private val NoOpBooleanCallback: (Boolean) -> Unit = {}
 private val DropOverlayCardShape = RoundedCornerShape(18.dp)
-private val DropOverlayDashEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f)
 
 fun main() {
     System.setProperty("awt.useSystemAAFontSettings", "on")
@@ -734,6 +733,7 @@ private fun DesktopAppContent(
 private fun DesktopDropFilesOverlay() {
     val c = Tf.colors
     val dashColor = remember(c.accent) { c.accent.copy(alpha = 0.72f) }
+    val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f) }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -757,7 +757,7 @@ private fun DesktopDropFilesOverlay() {
                         cornerRadius = CornerRadius(radiusPx, radiusPx),
                         style = Stroke(
                             width = strokePx,
-                            pathEffect = DropOverlayDashEffect,
+                            pathEffect = dashEffect,
                         ),
                     )
                 },
