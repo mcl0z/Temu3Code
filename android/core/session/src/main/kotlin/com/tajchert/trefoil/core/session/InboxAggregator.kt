@@ -100,7 +100,7 @@ fun aggregateInbox(
 
         val syncedAt = snap.syncedAtMillis
         val syncState = when {
-            snap.isCurrent && snap.isLive -> InboxMachineSyncState.Live
+            snap.isLive -> InboxMachineSyncState.Live
             snap.isRefreshing -> InboxMachineSyncState.Refreshing
             snap.errorMessage != null -> InboxMachineSyncState.Error
             syncedAt != null && !snap.isSsh && (nowMillis - syncedAt) < INBOX_AUTO_REFRESH_INTERVAL_MILLIS * 2 ->

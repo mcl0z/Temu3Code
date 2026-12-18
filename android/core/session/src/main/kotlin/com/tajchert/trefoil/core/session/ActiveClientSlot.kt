@@ -1,0 +1,249 @@
+package com.tajchert.trefoil.core.session
+
+import com.tajchert.trefoil.core.model.*
+import java.io.InputStream
+import java.io.OutputStream
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+/**
+ * Foreground active [T3Client] slot implementing [TrefoilClient] as a transparent proxy.
+ *
+ * Allows 0ms hot-swapping [LiveClientHandle] instances with [MultiMachineInboxController] while
+ * every coordinator (`FileDownloadCoordinator`, `PortForwardCoordinator`, `ScreenSessionCoordinator`,
+ * `HandoffController`, `McpSignInController`, `WorkspaceRecoveryController`, `WorkspaceMoveController`,
+ * `MutationTrackingClient`, `UsageWidgetSync`, etc.) automatically follows the swapped active client
+ * and observes one continuous [state] flow.
+ */
+class ActiveClientSlot(
+    private val parentScope: CoroutineScope,
+    private val createClient: (CoroutineScope) -> T3Client,
+) : TrefoilClient {
+    private val lock = Any()
+    private var currentHandle: LiveClientHandle = newFreshHandle()
+    private var stateForwardJob: Job? = null
+    private var snapshotForwardJob: Job? = null
+    private var shellForwardJob: Job? = null
+    private var routeForwardJob: Job? = null
+
+    private val _state = MutableStateFlow(currentHandle.client.state.value)
+    override val state: StateFlow<ClientState> = _state.asStateFlow()
+
+    private val _threadSnapshotUpdated = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 32)
+    val threadSnapshotUpdated: SharedFlow<Pair<String, String>> = _threadSnapshotUpdated.asSharedFlow()
+
+    private val _shellCheckpointed = MutableSharedFlow<String>(extraBufferCapacity = 32)
+    val shellCheckpointed: SharedFlow<String> = _shellCheckpointed.asSharedFlow()
+
+    private val _routeHints = MutableSharedFlow<RouteHints>(extraBufferCapacity = 32)
+    override val routeHints: SharedFlow<RouteHints> = _routeHints.asSharedFlow()
+
+    val client: T3Client get() = synchronized(lock) { currentHandle.client }
+    val handle: LiveClientHandle get() = synchronized(lock) { currentHandle }
+
+    init {
+        attachForwarders(currentHandle)
+    }
+
+    fun newFreshHandle(): LiveClientHandle {
+        val childScope = CoroutineScope(parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext[Job]))
+        return LiveClientHandle(client = createClient(childScope), scope = childScope)
+    }
+
+    /**
+     * Atomically replaces the active foreground handle with [next], synchronously publishes its
+     * current [ClientState], rewires all event forwarders, and returns the previous handle so the
+     * caller can park it into [MultiMachineInboxController] or close it.
+     */
+    fun swap(next: LiveClientHandle): LiveClientHandle {
+        val previous = synchronized(lock) {
+            val prev = currentHandle
+            currentHandle = next
+            _state.value = next.client.state.value
+            prev
+        }
+        attachForwarders(next)
+        return previous
+    }
+
+    private fun attachForwarders(target: LiveClientHandle) {
+        stateForwardJob?.cancel()
+        snapshotForwardJob?.cancel()
+        shellForwardJob?.cancel()
+        routeForwardJob?.cancel()
+        stateForwardJob = parentScope.launch(Dispatchers.Unconfined) {
+            target.client.state.collect { st ->
+                if (synchronized(lock) { currentHandle === target }) {
+                    _state.value = st
+                }
+            }
+        }
+        snapshotForwardJob = parentScope.launch(Dispatchers.Unconfined) {
+            target.client.threadSnapshotUpdated.collect { event ->
+                if (synchronized(lock) { currentHandle === target }) {
+                    _threadSnapshotUpdated.tryEmit(event)
+                }
+            }
+        }
+        shellForwardJob = parentScope.launch(Dispatchers.Unconfined) {
+            target.client.shellCheckpointed.collect { envId ->
+                if (synchronized(lock) { currentHandle === target }) {
+                    _shellCheckpointed.tryEmit(envId)
+                }
+            }
+        }
+        routeForwardJob = parentScope.launch(Dispatchers.Unconfined) {
+            target.client.routeHints.collect { hints ->
+                if (synchronized(lock) { currentHandle === target }) {
+                    _routeHints.tryEmit(hints)
+                }
+            }
+        }
+    }
+
+    // ---- TrefoilClient transparent delegation ----
+
+    override suspend fun pair(pairingUrl: String, name: String, allowInsecureHttp: Boolean) =
+        client.pair(pairingUrl, name, allowInsecureHttp)
+    override suspend fun connect(environment: SavedEnvironment) = client.connect(environment)
+    override suspend fun connect(environment: SavedEnvironment, routes: List<EnvironmentRoute>) = client.connect(environment, routes)
+    override suspend fun preflight(environmentId: String, route: EnvironmentRoute, allowInsecureHttp: Boolean, timeoutMillis: Long) =
+        client.preflight(environmentId, route, allowInsecureHttp, timeoutMillis)
+    override fun isIdleForRouteSwitch() = client.isIdleForRouteSwitch()
+    override suspend fun verifyLink(timeoutMillis: Long) = client.verifyLink(timeoutMillis)
+    override suspend fun disconnect() = client.disconnect()
+    override suspend fun selectThread(threadId: String) = client.selectThread(threadId)
+    override suspend fun selectThreadIn(environmentId: String, threadId: String) = client.selectThreadIn(environmentId, threadId)
+    override fun setThreadViewing(viewing: Boolean) = client.setThreadViewing(viewing)
+    override fun setAppForeground(foreground: Boolean) = client.setAppForeground(foreground)
+    override fun setHtmlPreviewTheme(theme: HtmlPreviewTheme?) = client.setHtmlPreviewTheme(theme)
+    override suspend fun refreshThreads() = client.refreshThreads()
+    override suspend fun resyncThreads() = client.resyncThreads()
+    override suspend fun loadOlderSettledThreads(projectId: String?) = client.loadOlderSettledThreads(projectId)
+    override suspend fun refreshScreens() = client.refreshScreens()
+    override suspend fun screenAccess(target: ScreenTarget) = client.screenAccess(target)
+    override fun isScreenAccessCurrent(access: ScreenAccess) = client.isScreenAccessCurrent(access)
+    override suspend fun startPortForward(remotePort: Int) = client.startPortForward(remotePort)
+    override suspend fun stopPortForward(remotePort: Int) = client.stopPortForward(remotePort)
+    override suspend fun loadActivity(itemId: String) = client.loadActivity(itemId)
+    override suspend fun loadEarlierHistory() = client.loadEarlierHistory()
+    override suspend fun downloadFile(reference: RemoteFileReference, output: OutputStream, environmentId: String, threadId: String, onProgress: (FileDownloadProgress) -> Unit) =
+        client.downloadFile(reference, output, environmentId, threadId, onProgress)
+    override suspend fun uploadAttachment(spec: AttachmentUploadSpec, openInput: () -> InputStream, environmentId: String, threadId: String?, onProgress: (AttachmentUploadProgress) -> Unit) =
+        client.uploadAttachment(spec, openInput, environmentId, threadId, onProgress)
+    override suspend fun discardAttachment(attachmentId: String, environmentId: String) = client.discardAttachment(attachmentId, environmentId)
+    override suspend fun sendMessage(text: String) = client.sendMessage(text)
+    override suspend fun sendMessage(text: String, attachments: List<UploadedAttachment>, freshContext: Boolean) =
+        client.sendMessage(text, attachments, freshContext)
+    override suspend fun sendMessage(text: String, mode: FollowUpMode) = client.sendMessage(text, mode)
+    override suspend fun sendMessage(text: String, mode: FollowUpMode, attachments: List<UploadedAttachment>, freshContext: Boolean) =
+        client.sendMessage(text, mode, attachments, freshContext)
+    override suspend fun stopThread() = client.stopThread()
+    override fun observeCommandOutput(threadId: String, itemId: String): Flow<LiveCommandOutput> = client.observeCommandOutput(threadId, itemId)
+    override suspend fun forceStopThread(threadId: String, runId: String?) = client.forceStopThread(threadId, runId)
+    override suspend fun cancelQueuedMessage(runId: String) = client.cancelQueuedMessage(runId)
+    override suspend fun editQueuedMessage(runId: String, newText: String) = client.editQueuedMessage(runId, newText)
+    override suspend fun steerQueuedMessage(runId: String) = client.steerQueuedMessage(runId)
+    override suspend fun reorderQueuedMessage(runId: String, beforeRunId: String?) = client.reorderQueuedMessage(runId, beforeRunId)
+    override suspend fun resumeQueue() = client.resumeQueue()
+    override suspend fun stopSubagent(subagentId: String) = client.stopSubagent(subagentId)
+    override suspend fun respond(requestId: String, decision: String, answers: Map<String, List<String>>) = client.respond(requestId, decision, answers)
+    override suspend fun respond(requestId: String, decision: String, answers: Map<String, List<String>>, feedback: String?) =
+        client.respond(requestId, decision, answers, feedback)
+    override suspend fun answer(requestId: String, answers: Map<String, List<String>>, customAnswers: Map<String, String>) =
+        client.answer(requestId, answers, customAnswers)
+    override suspend fun dismissUserInput(requestId: String) = client.dismissUserInput(requestId)
+    override suspend fun respondChildApproval(childThreadId: String, requestId: String, decision: String, feedback: String?) =
+        client.respondChildApproval(childThreadId, requestId, decision, feedback)
+    override suspend fun launchThread(draft: ThreadDraft, firstMessage: String) = client.launchThread(draft, firstMessage)
+    override suspend fun launchThread(draft: ThreadDraft, firstMessage: String, attachments: List<UploadedAttachment>) =
+        client.launchThread(draft, firstMessage, attachments)
+    override suspend fun setRuntimeMode(mode: RuntimeMode) = client.setRuntimeMode(mode)
+    override suspend fun setInteractionMode(mode: String) = client.setInteractionMode(mode)
+    override suspend fun approveProposedPlan(planId: String?, planMarkdown: String) = client.approveProposedPlan(planId, planMarkdown)
+    override suspend fun answerSecretRequest(threadId: String, turnItemId: String, answer: SecretRequestAnswer) =
+        client.answerSecretRequest(threadId, turnItemId, answer)
+    override suspend fun answerLinkRequest(threadId: String, turnItemId: String, answer: LinkRequestAnswer) =
+        client.answerLinkRequest(threadId, turnItemId, answer)
+    override suspend fun answerFeedbackRequest(threadId: String, turnItemId: String, send: Boolean, includeConversation: Boolean) =
+        client.answerFeedbackRequest(threadId, turnItemId, send, includeConversation)
+    override suspend fun setModel(model: ModelOption) = client.setModel(model)
+    override suspend fun setModelOption(id: String, value: Any) = client.setModelOption(id, value)
+    override suspend fun setModelFavorite(key: ModelKey, favorite: Boolean) = client.setModelFavorite(key, favorite)
+    override suspend fun refreshProviders(refreshModels: Boolean, reloadSecrets: Boolean, instanceId: String?) =
+        client.refreshProviders(refreshModels, reloadSecrets, instanceId)
+    override suspend fun updateProvider(driver: String, instanceId: String?, targetVersion: String?) =
+        client.updateProvider(driver, instanceId, targetVersion)
+    override suspend fun checkServerUpdate(spec: String) = client.checkServerUpdate(spec)
+    override suspend fun updateServer(targetVersion: String, targetDatabaseMigration: Int?) =
+        client.updateServer(targetVersion, targetDatabaseMigration)
+    override suspend fun updateServerSettings(patch: Map<String, Any?>) = client.updateServerSettings(patch)
+    override suspend fun updateThreadGroup(groupId: String, name: String, icon: ThreadGroupIcon?) =
+        client.updateThreadGroup(groupId, name, icon)
+    override suspend fun updateProviderInstance(instanceId: String, displayName: String?, accentColor: String?, enabled: Boolean?) =
+        client.updateProviderInstance(instanceId, displayName, accentColor, enabled)
+    override suspend fun setModelHidden(key: ModelKey, hidden: Boolean) = client.setModelHidden(key, hidden)
+    override suspend fun runStorageCleanup() = client.runStorageCleanup()
+    override suspend fun usageReport(range: UsageRange, timeZone: String, awaitRefresh: Boolean) =
+        client.usageReport(range, timeZone, awaitRefresh)
+    override suspend fun refreshUsageLimits(automatic: Boolean) = client.refreshUsageLimits(automatic)
+    override suspend fun answerUsageAccess(answers: List<UsageAccessAnswer>) = client.answerUsageAccess(answers)
+    override suspend fun openInspector(threadId: String) = client.openInspector(threadId)
+    override fun closeInspector() = client.closeInspector()
+    override suspend fun startSideChat(question: String) = client.startSideChat(question)
+    override suspend fun forkThread(runId: String?) = client.forkThread(runId)
+    override suspend fun handoffOptions(threadId: String) = client.handoffOptions(threadId)
+    override suspend fun startHandoff(threadId: String, environmentId: String, projectId: String?, turnItemId: String?) =
+        client.startHandoff(threadId, environmentId, projectId, turnItemId)
+    override suspend fun cancelHandoff(threadId: String, turnItemId: String?, handoffId: String?) =
+        client.cancelHandoff(threadId, turnItemId, handoffId)
+    override suspend fun adoptHandoff(environmentId: String, threadId: String) = client.adoptHandoff(environmentId, threadId)
+    override suspend fun moveThreadWorkspace(environmentId: String, threadId: String, target: ThreadWorkspaceTarget) =
+        client.moveThreadWorkspace(environmentId, threadId, target)
+    override suspend fun checkWorkspacePath(environmentId: String, path: String) = client.checkWorkspacePath(environmentId, path)
+    override suspend fun startMcpSignIn(environmentId: String, target: McpSignInTarget) = client.startMcpSignIn(environmentId, target)
+    override suspend fun completeMcpSignIn(environmentId: String, target: McpSignInTarget, callbackUrl: String) =
+        client.completeMcpSignIn(environmentId, target, callbackUrl)
+    override suspend fun loadTurnDiff(turnCount: Int) = client.loadTurnDiff(turnCount)
+    override fun prPanel(key: PullRequestKey) = client.prPanel(key)
+    override suspend fun refreshPullRequest(key: PullRequestKey) = client.refreshPullRequest(key)
+    override suspend fun loadPullRequestDiff(key: PullRequestKey, cursor: String?) = client.loadPullRequestDiff(key, cursor)
+    override suspend fun pullRequestFilesViewed(key: PullRequestKey) = client.pullRequestFilesViewed(key)
+    override suspend fun setPullRequestFileViewed(key: PullRequestKey, path: String, viewed: Boolean) =
+        client.setPullRequestFileViewed(key, path, viewed)
+    override suspend fun runPullRequestAction(key: PullRequestKey, action: PrAction, mergeMethod: PrMergeMethod?) =
+        client.runPullRequestAction(key, action, mergeMethod)
+    override suspend fun commentOnPullRequest(key: PullRequestKey, body: String) = client.commentOnPullRequest(key, body)
+    override suspend fun issuesList(query: IssueQuery, cursors: Map<String, String>?, limit: Int, refresh: Boolean) =
+        client.issuesList(query, cursors, limit, refresh)
+    override suspend fun issueDetail(ref: IssueRef) = client.issueDetail(ref)
+    override suspend fun issueDetailRefreshed(ref: IssueRef) = client.issueDetailRefreshed(ref)
+    override suspend fun issueComments(ref: IssueRef, cursor: String) = client.issueComments(ref, cursor)
+    override suspend fun issueLinkedThreads(key: IssueKey) = client.issueLinkedThreads(key)
+    override suspend fun linkIssue(target: ThreadTarget, link: ThreadIssueLink) = client.linkIssue(target, link)
+    override suspend fun unlinkIssue(target: ThreadTarget, key: IssueKey) = client.unlinkIssue(target, key)
+    override suspend fun reconnect() = client.reconnect()
+
+    override fun close() {
+        stateForwardJob?.cancel()
+        snapshotForwardJob?.cancel()
+        shellForwardJob?.cancel()
+        routeForwardJob?.cancel()
+        stateForwardJob = null
+        snapshotForwardJob = null
+        shellForwardJob = null
+        routeForwardJob = null
+        val h = synchronized(lock) { currentHandle }
+        h.close()
+    }
+}

@@ -13,6 +13,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -34,10 +35,12 @@ import com.tajchert.trefoil.ui.shell.isStartThreadChord
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
@@ -180,19 +183,68 @@ internal fun shortProjectPath(path: String): String = path.trimEnd('/', '\\').sp
 /** Projects listed before "Show all"; search always lists every match. */
 internal const val RECENT_PROJECT_LIMIT = 5
 
+/** Orders saved machines for the new-thread target selector: current first, then scoped machines, then the rest. */
+internal fun orderedNewThreadMachines(
+    savedEnvironments: List<SavedEnvironment>,
+    currentEnvironment: SavedEnvironment?,
+    scopedMachineIds: Set<String> = emptySet(),
+): List<SavedEnvironment> {
+    val seen = LinkedHashSet<String>()
+    val result = mutableListOf<SavedEnvironment>()
+    fun addUnique(env: SavedEnvironment) {
+        if (seen.add(env.id)) result.add(env)
+    }
+    if (currentEnvironment != null) {
+        addUnique(savedEnvironments.firstOrNull { it.id == currentEnvironment.id } ?: currentEnvironment)
+    }
+    if (scopedMachineIds.isNotEmpty()) {
+        for (env in savedEnvironments) {
+            if (env.id in scopedMachineIds) addUnique(env)
+        }
+    }
+    for (env in savedEnvironments) {
+        addUnique(env)
+    }
+    return result
+}
+
 /**
- * New thread: pick project, model and mode, optionally type the first prompt.
+ * New thread: pick target machine (when multiple saved), project, model and mode, optionally type the first prompt.
  * [start] receives the draft and the prompt (blank when none); the shell starts the draft and
  * hands the prompt to the conversation, which sends it through its normal composer path.
  */
 @Composable
-internal fun NewThreadSheet(state: ClientState, dismiss: () -> Unit, start: (ThreadDraft, String) -> Unit, composerDrafts: ComposerDraftUi = ComposerDraftUi(), openProjectId: String? = null, onSetModelFavorite: (ModelKey, Boolean) -> Unit = { _, _ -> }) {
+internal fun NewThreadSheet(
+    state: ClientState,
+    dismiss: () -> Unit,
+    start: (ThreadDraft, String) -> Unit,
+    composerDrafts: ComposerDraftUi = ComposerDraftUi(),
+    openProjectId: String? = null,
+    onSetModelFavorite: (ModelKey, Boolean) -> Unit = { _, _ -> },
+    savedEnvironments: List<SavedEnvironment> = emptyList(),
+    scopedMachineIds: Set<String> = emptySet(),
+    machineStatuses: List<InboxMachineStatus> = emptyList(),
+    onSwitchMachine: ((SavedEnvironment) -> Unit)? = null,
+) {
     // Today's bottom sheet below 600dp; a centred dialog above: 520dp in one column up to 839dp, 720x520dp in two panes from 840dp.
     val twoPane = windowSizeDp().width >= AdaptiveSpec.ExpandedMinWidth.dp
     TfAdaptiveSheet(
         onDismiss = dismiss, dialogMaxWidth = if (twoPane) NEW_THREAD_TWO_PANE_WIDTH else NEW_THREAD_MEDIUM_DIALOG_WIDTH,
         dialogMaxHeight = if (twoPane) NEW_THREAD_TWO_PANE_HEIGHT else Dp.Unspecified,
-    ) { NewThreadSheetContent(state, dismiss, start, composerDrafts = composerDrafts, openProjectId = openProjectId, onSetModelFavorite = onSetModelFavorite) }
+    ) {
+        NewThreadSheetContent(
+            state = state,
+            dismiss = dismiss,
+            start = start,
+            composerDrafts = composerDrafts,
+            openProjectId = openProjectId,
+            onSetModelFavorite = onSetModelFavorite,
+            savedEnvironments = savedEnvironments,
+            scopedMachineIds = scopedMachineIds,
+            machineStatuses = machineStatuses,
+            onSwitchMachine = onSwitchMachine,
+        )
+    }
 }
 
 /** Dialog width from 600dp to 839dp windows (one column). From 840dp it is [NEW_THREAD_TWO_PANE_WIDTH] in two panes. */
@@ -207,11 +259,46 @@ private val NEW_THREAD_DIRECTORY_COLUMN_WIDTH = 296.dp
 internal fun NewThreadSheetContent(
     state: ClientState, dismiss: () -> Unit, start: (ThreadDraft, String) -> Unit, modifier: Modifier = Modifier, initiallyCollapsed: Boolean? = null,
     composerDrafts: ComposerDraftUi = ComposerDraftUi(), openProjectId: String? = null, onSetModelFavorite: (ModelKey, Boolean) -> Unit = { _, _ -> },
+    savedEnvironments: List<SavedEnvironment> = emptyList(),
+    scopedMachineIds: Set<String> = emptySet(),
+    machineStatuses: List<InboxMachineStatus> = emptyList(),
+    onSwitchMachine: ((SavedEnvironment) -> Unit)? = null,
 ) {
     val c = Tf.colors
     val extras = LocalConversationExtras.current
     val scope = rememberCoroutineScope()
     val environmentId = state.environment?.id
+    val machineChoices = remember(savedEnvironments, state.environment, scopedMachineIds) {
+        orderedNewThreadMachines(savedEnvironments, state.environment, scopedMachineIds)
+    }
+    val showMachineSelector = machineChoices.size > 1 && onSwitchMachine != null
+    val effectiveScopeIds = remember(savedEnvironments, environmentId, scopedMachineIds) {
+        resolveEffectiveScopedMachineIds(savedEnvironments, environmentId, scopedMachineIds)
+    }
+    val multiScopeActive = isMultiMachineScopeActive(effectiveScopeIds, environmentId)
+    var pendingMachineId by rememberSaveable { mutableStateOf<String?>(null) }
+    var lastObservedEnvironmentId by rememberSaveable { mutableStateOf(environmentId) }
+    val pendingMachine = remember(pendingMachineId, machineChoices) {
+        pendingMachineId?.let { id -> machineChoices.firstOrNull { it.id == id } }
+    }
+    val isSwitchingMachine = pendingMachineId != null && (
+        environmentId != pendingMachineId ||
+            state.connection != ConnectionStatus.Connected ||
+            state.busy
+        )
+    val switchFailed = pendingMachineId != null &&
+        !state.busy &&
+        state.connection == ConnectionStatus.Disconnected &&
+        (environmentId == pendingMachineId || state.error != null)
+    LaunchedEffect(pendingMachineId, environmentId, state.connection, state.busy) {
+        if (pendingMachineId != null &&
+            environmentId == pendingMachineId &&
+            state.connection == ConnectionStatus.Connected &&
+            !state.busy
+        ) {
+            pendingMachineId = null
+        }
+    }
     // Default to no project selected unless explicitly opened for a specific project (e.g. a draft row or an issue).
     val initialProject = remember(openProjectId) { openProjectId?.let { id -> state.projects.firstOrNull { it.id == id } } }
     var projectId by rememberSaveable { mutableStateOf(initialProject?.id.orEmpty()) }
@@ -248,6 +335,41 @@ internal fun NewThreadSheetContent(
     var chosenEnv by rememberSaveable { mutableStateOf<String?>(null) }
     var envMenu by rememberSaveable { mutableStateOf(false) }
     var modelMenu by rememberSaveable { mutableStateOf(false) }
+    fun resetPerMachineSelection() {
+        projectId = ""
+        selectedDirectory = ""
+        createIfMissing = false
+        launchError = null
+        pickerCollapsed = false
+        chosenModelInstanceId = null
+        chosenModelId = null
+        chosenMode = null
+        chosenEffort = null
+        chosenFast = null
+        chosenEnv = null
+        modelMenu = false
+        envMenu = false
+        createdHere = emptyList()
+    }
+    LaunchedEffect(environmentId) {
+        val prev = lastObservedEnvironmentId
+        if (environmentId != null && prev != null && environmentId != prev) {
+            resetPerMachineSelection()
+        }
+        if (environmentId != null) {
+            lastObservedEnvironmentId = environmentId
+        }
+    }
+    fun selectTargetMachine(target: SavedEnvironment) {
+        val switchFn = onSwitchMachine ?: return
+        if (target.id == environmentId && state.connection == ConnectionStatus.Connected && !state.busy) {
+            pendingMachineId = null
+            return
+        }
+        pendingMachineId = target.id
+        resetPerMachineSelection()
+        switchFn(target)
+    }
     val defaults = state.newThreadSettings(effectiveProjectId.ifEmpty { null })
     fun resolveChosenModel(
         instanceId: String? = chosenModelInstanceId,
@@ -364,7 +486,7 @@ internal fun NewThreadSheetContent(
             projectId = matchedId
         }
     }
-    val canStart = state.canLaunchThreads && !state.busy && !launchingProject && hasDirectory && model != null
+    val canStart = state.canLaunchThreads && !state.busy && !launchingProject && !isSwitchingMachine && hasDirectory && model != null
     // Ctrl/Meta+Enter starts the thread exactly as the Start button does, under the same rule, once: a held key or a second press does nothing.
     var startedByKey by remember { mutableStateOf(false) }
     // The field edits a TextFieldValue that follows the prompt (as the message box does), so the key handler can see an IME composition.
@@ -417,49 +539,134 @@ internal fun NewThreadSheetContent(
             TfIconButton(TfIcons.Close, tr("Close", "关闭"), dismiss, Modifier.size(48.dp), tint = c.text)
         }
     }
-    val directoryPicker: @Composable () -> Unit = {
-        Row(Modifier.fillMaxWidth().padding(start = 4.dp).heightIn(min = 32.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(tr("WORKING DIRECTORY", "工作目录"), style = TrefoilType.section, color = c.muted, modifier = Modifier.weight(1f))
+    val machineSelector: @Composable (Boolean) -> Unit = { inLeftColumn ->
+        if (showMachineSelector) {
+            NewThreadMachineSelector(
+                machines = machineChoices,
+                activeMachineId = pendingMachineId ?: environmentId,
+                connectedMachineId = environmentId.takeIf { state.connection == ConnectionStatus.Connected },
+                switchingMachineId = pendingMachineId.takeIf { isSwitchingMachine && !switchFailed },
+                multiScopeActive = multiScopeActive,
+                machineStatuses = machineStatuses,
+                compactColumn = inLeftColumn,
+                onSelectMachine = ::selectTargetMachine,
+                modifier = if (inLeftColumn) {
+                    Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 10.dp)
+                } else {
+                    Modifier.fillMaxWidth().padding(bottom = 12.dp)
+                },
+            )
+            if (inLeftColumn) {
+                HorizontalDivider(color = c.line, modifier = Modifier.padding(horizontal = 16.dp))
+            }
         }
-        AnimatedContent(
-            selectedDirectory.takeIf { collapsed }, label = "directoryPicker",
-            transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(100)) using SizeTransform(clip = false) },
-        ) { target ->
-            if (target != null) {
-                SelectedDirectoryPill(target, matchedProject) { pickerCollapsed = false }
+    }
+    val switchingDirectoryPlaceholder: @Composable (Modifier) -> Unit = { boxModifier ->
+        Column(
+            modifier = boxModifier.padding(horizontal = 12.dp, vertical = 20.dp).testTag("new-thread-machine-switching"),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (switchFailed) {
+                Icon(TfIcons.WifiOff, null, Modifier.size(26.dp), tint = c.red)
+                Text(
+                    tr(
+                        "Could not connect to ${pendingMachine?.name ?: "target machine"}",
+                        "无法连接到 ${pendingMachine?.name ?: "目标设备"}",
+                    ),
+                    style = TrefoilType.meta.copy(fontWeight = FontWeight.Medium, fontSize = 13.sp),
+                    color = c.text,
+                )
+                state.error?.takeIf { it.isNotBlank() }?.let { err ->
+                    Text(err, style = TrefoilType.meta, color = c.muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                pendingMachine?.let { retryTarget ->
+                    TextButton(onClick = { selectTargetMachine(retryTarget) }) {
+                        Text(tr("Retry connection", "重试连接"), color = c.accent)
+                    }
+                }
             } else {
-                WorkingDirectoryPicker(
-                    projects = state.projects,
-                    activity = activity,
-                    now = now,
-                    selectedDirectory = selectedDirectory,
-                    createIfMissing = createIfMissing,
-                    onCreateIfMissingChange = { createIfMissing = it },
-                    onSelectDirectory = { path, id -> pickDirectory(path, id); collapsePicker() },
-                    onBrowseFilesystem = extras.onBrowseFilesystem,
-                    compactColumn = false,
-                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                Md3ContainedLoadingIndicator()
+                Text(
+                    tr(
+                        "Connecting to ${pendingMachine?.name ?: "machine"}…",
+                        "正在连接到 ${pendingMachine?.name ?: "目标设备"}…",
+                    ),
+                    style = TrefoilType.meta.copy(fontWeight = FontWeight.Medium, fontSize = 13.sp),
+                    color = c.text,
+                )
+                Text(
+                    tr("Loading directories and models", "正在拉取该设备的目录与可用模型"),
+                    style = TrefoilType.meta,
+                    color = c.muted,
                 )
             }
         }
     }
+    val directoryPicker: @Composable () -> Unit = {
+        machineSelector(false)
+        Row(Modifier.fillMaxWidth().padding(start = 4.dp).heightIn(min = 32.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(tr("WORKING DIRECTORY", "工作目录"), style = TrefoilType.section, color = c.muted, modifier = Modifier.weight(1f))
+        }
+        if (isSwitchingMachine) {
+            switchingDirectoryPlaceholder(Modifier.fillMaxWidth())
+        } else {
+            AnimatedContent(
+                selectedDirectory.takeIf { collapsed }, label = "directoryPicker",
+                transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(100)) using SizeTransform(clip = false) },
+            ) { target ->
+                if (target != null) {
+                    SelectedDirectoryPill(target, matchedProject) { pickerCollapsed = false }
+                } else {
+                    key(environmentId) {
+                        WorkingDirectoryPicker(
+                            projects = state.projects,
+                            activity = activity,
+                            now = now,
+                            selectedDirectory = selectedDirectory,
+                            createIfMissing = createIfMissing,
+                            onCreateIfMissingChange = { createIfMissing = it },
+                            onSelectDirectory = { path, id -> pickDirectory(path, id); collapsePicker() },
+                            onBrowseFilesystem = extras.onBrowseFilesystem,
+                            compactColumn = false,
+                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
 
-    // Two panes keep the working-directory browser open on the left while composing on the right.
+    // Two panes keep the target machine + working-directory browser open on the left while composing on the right.
     val directoryColumn: @Composable () -> Unit = {
         Column(Modifier.width(NEW_THREAD_DIRECTORY_COLUMN_WIDTH).fillMaxHeight().background(c.rail)) {
-            Text(tr("WORKING DIRECTORY", "工作目录"), style = TrefoilType.section, color = c.muted, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 18.dp, bottom = 8.dp))
-            WorkingDirectoryPicker(
-                projects = state.projects,
-                activity = activity,
-                now = now,
-                selectedDirectory = selectedDirectory,
-                createIfMissing = createIfMissing,
-                onCreateIfMissingChange = { createIfMissing = it },
-                onSelectDirectory = { path, id -> pickDirectory(path, id) },
-                onBrowseFilesystem = extras.onBrowseFilesystem,
-                compactColumn = true,
-                modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp).padding(bottom = 10.dp),
+            machineSelector(true)
+            Text(
+                tr("WORKING DIRECTORY", "工作目录"),
+                style = TrefoilType.section,
+                color = c.muted,
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = if (showMachineSelector) 12.dp else 18.dp, bottom = 8.dp),
             )
+            if (isSwitchingMachine) {
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    switchingDirectoryPlaceholder(Modifier.fillMaxWidth())
+                }
+            } else {
+                key(environmentId) {
+                    WorkingDirectoryPicker(
+                        projects = state.projects,
+                        activity = activity,
+                        now = now,
+                        selectedDirectory = selectedDirectory,
+                        createIfMissing = createIfMissing,
+                        onCreateIfMissingChange = { createIfMissing = it },
+                        onSelectDirectory = { path, id -> pickDirectory(path, id) },
+                        onBrowseFilesystem = extras.onBrowseFilesystem,
+                        compactColumn = true,
+                        modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp).padding(bottom = 10.dp),
+                    )
+                }
+            }
         }
     }
 
@@ -653,6 +860,10 @@ internal fun NewThreadSheetContent(
         }
         if (state.models.isEmpty() && !modelPickerLoading(state.models, state.connection)) Text(tr("No models reported by this environment. Reconnect to refresh configuration.", "当前环境未报告任何模型，请重连以刷新配置。"), style = TrefoilType.meta, color = c.muted, modifier = Modifier.padding(start = 4.dp, top = 10.dp))
         val directoryStatus = when {
+            isSwitchingMachine -> tr(
+                "Switching to ${pendingMachine?.name ?: "target machine"}…",
+                "正在切换至目标设备：${pendingMachine?.name ?: "目标设备"}…",
+            )
             !hasDirectory -> tr("Choose a working directory first — it becomes the project for this thread.", "请先选择一个工作目录，该目录将自动作为本次对话的项目。")
             matchedProject != null -> tr("Project: ${matchedProject.title} (${shortProjectPath(matchedProject.path).ifEmpty { matchedProject.path }})", "将使用已有项目：${matchedProject.title}（${shortProjectPath(matchedProject.path).ifEmpty { matchedProject.path }}）")
             else -> tr("Starting will add \"${workspaceDirectoryTitle(selectedDirectory)}\" as a project.", "点击开始后将自动把“${workspaceDirectoryTitle(selectedDirectory)}”设为项目。")
@@ -685,6 +896,215 @@ internal fun NewThreadSheetContent(
             titleRow()
             directoryPicker()
             editor(16.dp, true)
+        }
+    }
+}
+
+/** Target machine selector shown in NewThreadSheet whenever 2+ environments are saved. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NewThreadMachineSelector(
+    machines: List<SavedEnvironment>,
+    activeMachineId: String?,
+    connectedMachineId: String?,
+    switchingMachineId: String?,
+    multiScopeActive: Boolean,
+    machineStatuses: List<InboxMachineStatus>,
+    compactColumn: Boolean,
+    onSelectMachine: (SavedEnvironment) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    val statusById = remember(machineStatuses) { machineStatuses.associateBy { it.environmentId } }
+    val activeMachine = machines.firstOrNull { it.id == activeMachineId } ?: machines.first()
+    var dropdownOpen by remember { mutableStateOf(false) }
+
+    Column(modifier = modifier.testTag("new-thread-machine-selector"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = if (compactColumn) 0.dp else 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                tr("TARGET MACHINE", "目标设备"),
+                style = TrefoilType.section,
+                color = c.muted,
+                modifier = Modifier.weight(1f),
+            )
+            if (multiScopeActive) {
+                Text(
+                    tr("Multi-machine", "多设备聚合"),
+                    style = TrefoilType.meta.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
+                    color = c.accent,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(c.accentSoft)
+                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                )
+            }
+        }
+
+        if (machines.size <= 3) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                machines.forEach { env ->
+                    val selected = env.id == activeMachine.id
+                    val switching = env.id == switchingMachineId
+                    val isConnected = env.id == connectedMachineId
+                    val status = statusById[env.id]
+                    val dotColor = when {
+                        isConnected -> c.green
+                        status?.syncState == InboxMachineSyncState.Synced || status?.syncState == InboxMachineSyncState.Live -> c.green
+                        status?.syncState == InboxMachineSyncState.Error -> c.red
+                        else -> c.muted
+                    }
+                    val shape = RoundedCornerShape(12.dp)
+                    val desc = tr("Target machine: ${env.name}", "目标设备：${env.name}")
+                    Row(
+                        modifier = Modifier
+                            .heightIn(min = 34.dp)
+                            .clip(shape)
+                            .background(if (selected) c.accentSoft else c.s2)
+                            .border(1.dp, if (selected) c.accent else c.line, shape)
+                            .testTag("new-thread-machine-chip-${env.id}")
+                            .focusRing(shape)
+                            .handPointer()
+                            .clickable(role = Role.RadioButton) { onSelectMachine(env) }
+                            .semantics(mergeDescendants = true) {
+                                this.selected = selected
+                                this.contentDescription = desc
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (switching) {
+                            Md3MorphingLoadingIndicator(size = 12.dp, color = c.accent)
+                        } else {
+                            Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+                        }
+                        Text(
+                            env.name,
+                            style = TrefoilType.meta.copy(
+                                fontSize = 12.5.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            ),
+                            color = if (selected) c.accent else c.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = if (compactColumn) 180.dp else 220.dp),
+                        )
+                        if (env.ssh != null) {
+                            Text(
+                                "SSH",
+                                style = TrefoilType.meta.copy(fontSize = 9.5.sp, fontWeight = FontWeight.Medium),
+                                color = if (selected) c.accent else c.muted,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(if (selected) c.accent.copy(alpha = 0.14f) else c.s1)
+                                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                            )
+                        }
+                        if (selected && !switching) {
+                            Icon(TfIcons.Check, null, Modifier.size(14.dp), tint = c.accent)
+                        }
+                    }
+                }
+            }
+        } else {
+            val switching = activeMachine.id == switchingMachineId
+            val isConnected = activeMachine.id == connectedMachineId
+            val status = statusById[activeMachine.id]
+            val dotColor = when {
+                isConnected -> c.green
+                status?.syncState == InboxMachineSyncState.Synced || status?.syncState == InboxMachineSyncState.Live -> c.green
+                status?.syncState == InboxMachineSyncState.Error -> c.red
+                else -> c.muted
+            }
+            val shape = RoundedCornerShape(12.dp)
+            Box(Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 38.dp)
+                        .clip(shape)
+                        .background(c.s2)
+                        .border(1.dp, c.line, shape)
+                        .testTag("new-thread-machine-dropdown")
+                        .focusRing(shape)
+                        .handPointer()
+                        .clickable(role = Role.Button) { dropdownOpen = true }
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (switching) {
+                        Md3MorphingLoadingIndicator(size = 13.dp, color = c.accent)
+                    } else {
+                        Box(Modifier.size(8.dp).clip(CircleShape).background(dotColor))
+                    }
+                    Text(
+                        activeMachine.name,
+                        style = TrefoilType.meta.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+                        color = c.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (activeMachine.ssh != null) {
+                        Text(
+                            "SSH",
+                            style = TrefoilType.meta.copy(fontSize = 10.sp),
+                            color = c.muted,
+                            modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(c.s1).padding(horizontal = 5.dp, vertical = 1.dp),
+                        )
+                    }
+                    Icon(TfIcons.ChevronDown, null, Modifier.size(15.dp), tint = c.muted)
+                }
+                DropdownMenu(
+                    expanded = dropdownOpen,
+                    onDismissRequest = { dropdownOpen = false },
+                    containerColor = c.sheet,
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    machines.forEach { env ->
+                        val selected = env.id == activeMachine.id
+                        val envConnected = env.id == connectedMachineId
+                        val envStatus = statusById[env.id]
+                        val envDot = when {
+                            envConnected -> c.green
+                            envStatus?.syncState == InboxMachineSyncState.Synced || envStatus?.syncState == InboxMachineSyncState.Live -> c.green
+                            envStatus?.syncState == InboxMachineSyncState.Error -> c.red
+                            else -> c.muted
+                        }
+                        DropdownMenuItem(
+                            modifier = Modifier.testTag("new-thread-machine-item-${env.id}"),
+                            text = {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        env.name,
+                                        style = TrefoilType.meta.copy(fontSize = 13.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal),
+                                        color = if (selected) c.accent else c.text,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (env.ssh != null) {
+                                        Text("SSH", style = TrefoilType.meta.copy(fontSize = 10.sp), color = c.muted)
+                                    }
+                                }
+                            },
+                            leadingIcon = { Box(Modifier.size(8.dp).clip(CircleShape).background(envDot)) },
+                            trailingIcon = { if (selected) Icon(TfIcons.Check, null, Modifier.size(16.dp), tint = c.accent) },
+                            onClick = {
+                                dropdownOpen = false
+                                onSelectMachine(env)
+                            },
+                        )
+                    }
+                }
+            }
         }
     }
 }

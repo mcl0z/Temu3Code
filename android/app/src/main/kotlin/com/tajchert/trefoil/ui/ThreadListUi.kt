@@ -556,7 +556,56 @@ internal fun threadFilterCounts(shelves: List<ThreadShelf>): Map<ThreadFilter, I
     )
 }
 
-private val defaultExpanded = listOf("Drafts", "Needs you", "Pinned", "Working", "Recent")
+private val defaultExpanded = listOf("Drafts", "Needs you", "Pinned", "Working", "Unread", "Recent")
+
+/**
+ * Splits unread completed threads out of the "Recent" shelf into a dedicated "Unread" section
+ * placed directly between "Working" and "Recent". Preserves all other sections and omits empty shelves.
+ */
+internal fun splitUnreadFromRecentSections(
+    sections: List<ThreadSection>,
+    unreadIds: Set<String>,
+): List<ThreadSection> {
+    if (unreadIds.isEmpty()) return sections
+    val out = ArrayList<ThreadSection>(sections.size + 1)
+    for (section in sections) {
+        if (section.title != "Recent" || section.folded) {
+            out.add(section)
+            continue
+        }
+        val unread = ArrayList<ThreadSummary>()
+        val read = ArrayList<ThreadSummary>()
+        for (thread in section.threads) {
+            if (thread.id in unreadIds) unread.add(thread) else read.add(thread)
+        }
+        if (unread.isNotEmpty()) out.add(ThreadSection("Unread", normalizeThreadSectionGroups(unread)))
+        if (read.isNotEmpty()) out.add(section.copy(threads = normalizeThreadSectionGroups(read)))
+    }
+    return out
+}
+
+/** Multi-machine equivalent of [splitUnreadFromRecentSections], matching entries by [ScopedThreadEntry.stableKey]. */
+internal fun splitUnreadFromScopedSections(
+    sections: List<ScopedThreadSection>,
+    unreadKeys: Set<String>,
+): List<ScopedThreadSection> {
+    if (unreadKeys.isEmpty()) return sections
+    val out = ArrayList<ScopedThreadSection>(sections.size + 1)
+    for (section in sections) {
+        if (section.title != "Recent" || section.folded) {
+            out.add(section)
+            continue
+        }
+        val unread = ArrayList<ScopedThreadEntry>()
+        val read = ArrayList<ScopedThreadEntry>()
+        for (entry in section.entries) {
+            if (entry.stableKey in unreadKeys) unread.add(entry) else read.add(entry)
+        }
+        if (unread.isNotEmpty()) out.add(ScopedThreadSection("Unread", unread))
+        if (read.isNotEmpty()) out.add(section.copy(entries = read))
+    }
+    return out
+}
 
 /**
  * Unsent new-thread prompts to list for [environmentId], newest first: only drafts with text whose project is in [projects]
@@ -996,14 +1045,27 @@ internal fun ThreadList(
             scopedProjectKey = null
         }
     }
+    val readUi = LocalThreadReadUi.current
+    val recentSection = remember(sections) { sections.firstOrNull { it.title == "Recent" } }
+    val recentUnreadIds = remember(recentSection, envId, readUi.readWatermarks, fixedClock) {
+        val now = fixedClock ?: System.currentTimeMillis()
+        recentSection?.threads
+            ?.filter { isThreadUnreadInRecent(envId, it, readUi.readWatermarks, now) }
+            ?.mapTo(HashSet()) { it.id }
+            ?: emptySet()
+    }
+    val recentUnreadCount = recentUnreadIds.size
+    val displaySections = remember(sections, recentUnreadIds) {
+        splitUnreadFromRecentSections(sections, recentUnreadIds)
+    }
     val displayCounts = multiModel?.counts ?: counts
     val forceExpanded = trimmedQuery.isNotEmpty() || filter != ThreadFilter.All
-    val visibleThreads = remember(sections, expanded, forceExpanded) {
+    val visibleThreads = remember(displaySections, expanded, forceExpanded) {
         var singleOpen: List<ThreadSummary>? = null
         var totalSize = 0
         var openSections = 0
-        for (i in sections.indices) {
-            val section = sections[i]
+        for (i in displaySections.indices) {
+            val section = displaySections[i]
             if ((forceExpanded || section.title in expanded) && section.threads.isNotEmpty()) {
                 openSections++
                 singleOpen = section.threads
@@ -1014,8 +1076,8 @@ internal fun ThreadList(
             0 -> emptyList()
             1 -> singleOpen!!
             else -> ArrayList<ThreadSummary>(totalSize).also { out ->
-                for (i in sections.indices) {
-                    val section = sections[i]
+                for (i in displaySections.indices) {
+                    val section = displaySections[i]
                     if ((forceExpanded || section.title in expanded) && section.threads.isNotEmpty()) {
                         out.addAll(section.threads)
                     }
@@ -1052,31 +1114,11 @@ internal fun ThreadList(
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     val compactHeight = LocalCompactHeight.current
-    val readUi = LocalThreadReadUi.current
-    val recentSection = remember(sections) { sections.firstOrNull { it.title == "Recent" } }
-    val recentUnreadIds = remember(recentSection, envId, readUi.readWatermarks, fixedClock) {
-        val now = fixedClock ?: System.currentTimeMillis()
-        recentSection?.threads
-            ?.filter { isThreadUnreadInRecent(envId, it, readUi.readWatermarks, now) }
-            ?.mapTo(HashSet()) { it.id }
-            ?: emptySet()
-    }
-    val recentUnreadCount = recentUnreadIds.size
-    val sectionOutlines = remember(sections) {
-        buildMap(sections.size) {
-            for (section in sections) {
+    val sectionOutlines = remember(displaySections) {
+        buildMap(displaySections.size) {
+            for (section in displaySections) {
                 if (section.threads.isNotEmpty()) {
                     put(section.title, threadGroupRows(section.threads))
-                }
-            }
-        }
-    }
-    val multiSectionOutlines = remember(multiModel?.sections) {
-        val secs = multiModel?.sections ?: return@remember emptyMap<String, java.util.IdentityHashMap<ScopedThreadEntry, ThreadGroupRow>>()
-        buildMap(secs.size) {
-            for (sec in secs) {
-                if (sec.entries.isNotEmpty()) {
-                    put(sec.title, scopedThreadGroupRows(sec.entries))
                 }
             }
         }
@@ -1087,6 +1129,19 @@ internal fun ThreadList(
         recent.entries
             .filter { isThreadUnreadInRecent(it.environmentId, it.thread, readUi.readWatermarks, now) }
             .mapTo(HashSet()) { it.stableKey }
+    }
+    val multiDisplaySections = remember(multiModel?.sections, multiRecentUnreadKeys) {
+        val secs = multiModel?.sections ?: return@remember emptyList<ScopedThreadSection>()
+        splitUnreadFromScopedSections(secs, multiRecentUnreadKeys)
+    }
+    val multiSectionOutlines = remember(multiDisplaySections) {
+        buildMap(multiDisplaySections.size) {
+            for (sec in multiDisplaySections) {
+                if (sec.entries.isNotEmpty()) {
+                    put(sec.title, scopedThreadGroupRows(sec.entries))
+                }
+            }
+        }
     }
     var editingGroup by remember(envId) { mutableStateOf<ThreadGroupRow?>(null) }
     val onUpdateGroup = shell?.onUpdateThreadGroup
@@ -1348,11 +1403,12 @@ internal fun ThreadList(
                             }
                         }
                     }
-                    multiModel.sections.forEach { section ->
+                    multiDisplaySections.forEach { section ->
                         val open = forceExpanded || section.title in expanded
                         val toggle = { onToggleSection(section.title) }
+                        val isUnreadSection = section.title == "Unread"
                         val isRecentSection = section.title == "Recent"
-                        val sectionUnreadCount = if (isRecentSection) multiRecentUnreadKeys.size else 0
+                        val sectionUnreadCount = if (isUnreadSection) section.entries.size else 0
                         item(key = "multi-shelf:${section.title}", contentType = "shelf") {
                             val shelfModifier = Modifier.animateItem(
                                 fadeInSpec = itemFadeInSpec,
@@ -1373,7 +1429,11 @@ internal fun ThreadList(
                                     title = section.title,
                                     count = section.entries.size,
                                     open = open,
-                                    dot = if (section.title == "Needs you") c.amber else null,
+                                    dot = when (section.title) {
+                                        "Needs you" -> c.amber
+                                        "Unread" -> c.accent
+                                        else -> null
+                                    },
                                     unreadCount = sectionUnreadCount,
                                     enabled = !forceExpanded,
                                     modifier = shelfModifier,
@@ -1388,20 +1448,25 @@ internal fun ThreadList(
                                 val entryEnv = if (isCurrent) {
                                     rowEnv
                                 } else {
-                                    remember(entry.environmentId, slice.sidebarThreadGroupTint) {
+                                    val entryConnection = when (entry.syncState) {
+                                        InboxMachineSyncState.Live, InboxMachineSyncState.Synced -> ConnectionStatus.Connected
+                                        InboxMachineSyncState.Refreshing -> ConnectionStatus.Connecting
+                                        InboxMachineSyncState.Cached, InboxMachineSyncState.Error -> ConnectionStatus.Disconnected
+                                    }
+                                    remember(entry.environmentId, entryConnection, entry.providers, slice.sidebarThreadGroupTint) {
                                         ThreadRowEnv(
                                             environmentId = entry.environmentId,
-                                            connection = ConnectionStatus.Connected,
+                                            connection = entryConnection,
                                             canWriteThreads = false,
                                             busy = false,
                                             threadActionsConfigured = false,
-                                            providers = emptyList(),
+                                            providers = entry.providers,
                                             sidebarThreadGroupTint = slice.sidebarThreadGroupTint,
                                             hostPressure = null,
                                         )
                                     }
                                 }
-                                val rowUnread = isRecentSection && entry.stableKey in multiRecentUnreadKeys
+                                val rowUnread = isUnreadSection || (isRecentSection && entry.stableKey in multiRecentUnreadKeys)
                                 val isSwitching = !isCurrent &&
                                     inboxUi.openingEnvironmentId == entry.environmentId &&
                                     inboxUi.openingThreadId == entry.thread.id
@@ -1420,7 +1485,7 @@ internal fun ThreadList(
                                     checked = false,
                                     selectable = false,
                                     unread = rowUnread,
-                                    inRecentShelf = isRecentSection,
+                                    inRecentShelf = isRecentSection || isUnreadSection,
                                     canMarkRead = rowUnread,
                                     onMarkRead = { thread ->
                                         readUi.onMarkRead(entry.environmentId, thread.id, threadReadMarkTimestamp(thread))
@@ -1503,11 +1568,12 @@ internal fun ThreadList(
                         ) { onDiscardDraft(draft) }
                     }
                 }
-                sections.forEach { section ->
+                displaySections.forEach { section ->
                     val open = forceExpanded || section.title in expanded
                     val toggle = { onToggleSection(section.title) }
+                    val isUnreadSection = section.title == "Unread"
                     val isRecentSection = section.title == "Recent"
-                    val sectionUnreadCount = if (isRecentSection) recentUnreadCount else 0
+                    val sectionUnreadCount = if (isUnreadSection) recentUnreadCount else 0
                     item(key = "shelf:${section.title}", contentType = "shelf") {
                         val shelfModifier = Modifier.animateItem(
                             fadeInSpec = itemFadeInSpec,
@@ -1528,7 +1594,11 @@ internal fun ThreadList(
                                 title = section.title,
                                 count = section.threads.size,
                                 open = open,
-                                dot = if (section.title == "Needs you") c.amber else null,
+                                dot = when (section.title) {
+                                    "Needs you" -> c.amber
+                                    "Unread" -> c.accent
+                                    else -> null
+                                },
                                 unreadCount = sectionUnreadCount,
                                 enabled = !forceExpanded,
                                 modifier = shelfModifier,
@@ -1540,7 +1610,7 @@ internal fun ThreadList(
                         val outlines = sectionOutlines[section.title].orEmpty()
                         items(section.threads, key = { "thread:${it.id}" }, contentType = { "thread" }) { thread ->
                             val rowSelectable = thread.id in selectableIdSet
-                            val rowUnread = isRecentSection && thread.id in recentUnreadIds
+                            val rowUnread = isUnreadSection || (isRecentSection && thread.id in recentUnreadIds)
                             ThreadRowItem(
                                 env = rowEnv,
                                 thread = thread,
@@ -1556,7 +1626,7 @@ internal fun ThreadList(
                                 checked = thread.id in bulkSelection.selectedIds,
                                 selectable = rowSelectable,
                                 unread = rowUnread,
-                                inRecentShelf = isRecentSection,
+                                inRecentShelf = isRecentSection || isUnreadSection,
                                 canMarkRead = rowUnread && envId != null,
                                 onMarkRead = onRowMarkRead,
                                 canEditGroup = canEditGroups,

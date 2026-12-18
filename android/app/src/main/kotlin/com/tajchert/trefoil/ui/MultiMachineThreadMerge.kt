@@ -7,6 +7,7 @@ import com.tajchert.trefoil.core.model.InboxMachineSnapshot
 import com.tajchert.trefoil.core.model.InboxMachineStatus
 import com.tajchert.trefoil.core.model.InboxMachineSyncState
 import com.tajchert.trefoil.core.model.Project
+import com.tajchert.trefoil.core.model.ProviderInstance
 import com.tajchert.trefoil.core.model.SavedEnvironment
 import com.tajchert.trefoil.core.model.ThreadGroup
 import com.tajchert.trefoil.core.model.ThreadGroupRow
@@ -108,6 +109,7 @@ internal data class ScopedThreadEntry(
     val syncState: InboxMachineSyncState,
     val thread: ThreadSummary,
     val project: Project?,
+    val providers: List<ProviderInstance> = emptyList(),
 ) {
     val stableKey: String get() = "$environmentId:${thread.id}"
     val scopedProjectKey: String get() = scopedKey(environmentId, thread.projectId)
@@ -212,6 +214,11 @@ internal fun mergeMultiMachineThreads(
             rawProjects += Triple(envId, envName, project)
         }
 
+        val machineProviders = if (isCurrent) {
+            currentSlice.rowProviders
+        } else {
+            stableProvidersForChrome(snap?.providers.orEmpty())
+        }
         // Run top-level normalization strictly within each machine so subagent/side-chat parent links never cross machines.
         val normalized = threadListRows(machineThreads, envId)
         for (thread in normalized) {
@@ -223,6 +230,7 @@ internal fun mergeMultiMachineThreads(
                 syncState = syncState,
                 thread = thread,
                 project = projectsById[thread.projectId],
+                providers = machineProviders,
             )
         }
 

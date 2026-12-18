@@ -757,6 +757,7 @@ private fun shelfDisplayTitle(title: String): String = when (title) {
     "Needs you" -> tr("Needs you", "需要处理")
     "Pinned" -> tr("Pinned", "已置顶")
     "Working" -> tr("Working", "处理中")
+    "Unread" -> tr("Unread", "未读")
     "Recent" -> tr("Recent", "最近")
     "Snoozed" -> tr("Snoozed", "已延后")
     "Settled" -> tr("Settled", "已结束")

@@ -1724,12 +1724,29 @@ fun TrefoilApp(
         LaunchedEffect(linkNotice) {
             if (linkNotice != null) showIssueLinkNotice(snackbar, linkNotice, issues.onRetryIssueLink, issues.onDismissIssueLinkNotice)
         }
-        if (creating) NewThreadSheet(state, { creating = false; issues.onCancelStart() }, { newDraft, prompt ->
-            seedPrompt = prompt.trim().takeIf { it.isNotEmpty() }
-            onStartDraft(newDraft); creating = false; showThread = true
-            // Started from an issue: leave the Issues destination for the new conversation.
-            if (issueStart != null) navigate(ShellDestination.Threads)
-        }, composerDrafts, creatingProject, onSetModelFavorite)
+        if (creating) NewThreadSheet(
+            state = state,
+            dismiss = { creating = false; issues.onCancelStart() },
+            start = { newDraft, prompt ->
+                seedPrompt = prompt.trim().takeIf { it.isNotEmpty() }
+                onStartDraft(newDraft); creating = false; showThread = true
+                // Started from an issue: leave the Issues destination for the new conversation.
+                if (issueStart != null) navigate(ShellDestination.Threads)
+            },
+            composerDrafts = composerDrafts,
+            openProjectId = creatingProject,
+            onSetModelFavorite = onSetModelFavorite,
+            savedEnvironments = savedEnvironments,
+            scopedMachineIds = inboxUi.scopedMachineIds,
+            machineStatuses = inboxUi.aggregation.machines,
+            onSwitchMachine = { target ->
+                creatingProject = null
+                if (inboxUi.scopedMachineIds.isNotEmpty() && target.id !in inboxUi.scopedMachineIds) {
+                    inboxUi.onSetScopedMachines(inboxUi.scopedMachineIds + target.id)
+                }
+                onConnect(target)
+            },
+        )
     }
 }
 

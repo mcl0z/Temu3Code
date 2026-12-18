@@ -29,9 +29,11 @@ import com.tajchert.trefoil.ui.encodeLimitOrder
 import com.tajchert.trefoil.ui.pr.PullRequestSender
 import com.tajchert.trefoil.ui.queueSignature
 import com.tajchert.trefoil.ui.stopKey
+import com.tajchert.trefoil.core.session.ActiveClientSlot
 import com.tajchert.trefoil.core.session.EnvironmentProbe
 import com.tajchert.trefoil.core.session.EnvironmentTokenRenewer
 import com.tajchert.trefoil.core.session.InboxSshEndpoint
+import com.tajchert.trefoil.core.session.LiveClientHandle
 import com.tajchert.trefoil.core.session.MultiMachineInboxController
 import com.tajchert.trefoil.core.session.T3Client
 import com.tajchert.trefoil.core.session.CachedShell
@@ -112,16 +114,19 @@ class TrefoilViewModel internal constructor(
     constructor(application: Application) : this(application, EnvironmentVault(application))
     /** One renewer for the client and the probe, so DPoP renewals of a machine are serialized and land in the vault. */
     private val tokens = EnvironmentTokenRenewer(DeviceDpopKey::loadOrCreate, http = http, storeRenewed = { renewed, replaces -> saveRenewedToken(renewed, replaces) })
-    private val client = T3Client(viewModelScope, tokens = tokens, http = http, clientActivityId = clientActivityId(application))
+    private val clientSlot = ActiveClientSlot(viewModelScope) { childScope ->
+        T3Client(childScope, tokens = tokens, http = http, clientActivityId = clientActivityId(application))
+    }
+    @Volatile private var client: T3Client = clientSlot.client
     /** Shell re-reads (pull-to-refresh, resume catch-up) go through this; replaced only by tests. */
-    internal var shellReads: TrefoilClient = client
+    internal var shellReads: TrefoilClient = clientSlot
     val usageController = UsageController(viewModelScope, { client }, onReport = {
         try { widgetSync.report(it) } catch (e: CancellationException) { throw e } catch (_: Exception) { /* Widget storage must not fail app reads. */ }
     })
     val usage = usageController.state
     init {
         viewModelScope.launch {
-            client.state.map { it.environment?.id }.distinctUntilChanged().collect { usageController.reset() }
+            clientSlot.state.map { it.environment?.id }.distinctUntilChanged().collect { usageController.reset() }
         }
     }
     /** Issue list and detail (memory only). Both reset with the environment; `syncLive` follows the connection and the capabilities. */
@@ -145,10 +150,10 @@ class TrefoilViewModel internal constructor(
     fun unlinkIssue(key: IssueKey) = issueLinkController.unlink(key)
     init {
         viewModelScope.launch {
-            client.state.map { it.environment?.id }.distinctUntilChanged().collect { issuesController.reset(); issueDetailController.reset(); issueStartController.cancel() }
+            clientSlot.state.map { it.environment?.id }.distinctUntilChanged().collect { issuesController.reset(); issueDetailController.reset(); issueStartController.cancel() }
         }
         viewModelScope.launch {
-            client.state.map { Triple(it.connection, it.issuesSupported, it.issueLinkedThreadsSupported) }.distinctUntilChanged().collect { (connection, issues, _) ->
+            clientSlot.state.map { Triple(it.connection, it.issuesSupported, it.issueLinkedThreadsSupported) }.distinctUntilChanged().collect { (connection, issues, _) ->
                 // The same machine coming back without issue support: nothing held for it may be shown or reused.
                 if (connection == ConnectionStatus.Connected && !issues) { issuesController.reset(); issueDetailController.reset() }
                 issuesController.syncLive(); issueDetailController.syncLive()
@@ -161,11 +166,11 @@ class TrefoilViewModel internal constructor(
         clearDraft()
         return try { client.selectThreadIn(environmentId, threadId) } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
     }
-    val screenSessions = com.tajchert.trefoil.ui.screens.ScreenSessionCoordinator(viewModelScope, client)
+    val screenSessions = com.tajchert.trefoil.ui.screens.ScreenSessionCoordinator(viewModelScope, clientSlot)
     private val watchHardwareDevice = com.tajchert.trefoil.watch.isWatchHardware(application)
     val fileDownloads = com.tajchert.trefoil.downloads.FileDownloadCoordinator(
         viewModelScope,
-        client,
+        clientSlot,
         com.tajchert.trefoil.downloads.MediaStoreDownloadStore(application),
         imageMaxEdgePx = if (watchHardwareDevice) 640 else com.tajchert.trefoil.downloads.InlineImageLoader.MAX_EDGE_PX,
         imageCacheBytes = if (watchHardwareDevice) 8 * 1024 * 1024 else 32 * 1024 * 1024,
@@ -173,16 +178,16 @@ class TrefoilViewModel internal constructor(
     private val connector = SshTunnelConnector()
     private val vaultMutex = Mutex()
     private val connectionMutex = Mutex()
-    val state = client.state
+    val state = clientSlot.state
     private val _environments = MutableStateFlow<List<SavedEnvironment>>(emptyList())
     val environments = _environments.asStateFlow()
-    private val widgetSync = com.tajchert.trefoil.widget.UsageWidgetSync(application, viewModelScope, client, environments)
+    private val widgetSync = com.tajchert.trefoil.widget.UsageWidgetSync(application, viewModelScope, clientSlot, environments)
     private val _notice = MutableStateFlow<String?>(null)
     val notice = _notice.asStateFlow()
     /** Dev-server forwards and the in-app tunnel browser; failures surface as [notice] like other actions. */
     /** Elapsed real time including deep sleep, for the cap on forwards held for an external browser; replaced in tests. */
     internal var forwardClock: () -> Long = android.os.SystemClock::elapsedRealtime
-    val portForwards = com.tajchert.trefoil.ui.ports.PortForwardCoordinator(viewModelScope, client,
+    val portForwards = com.tajchert.trefoil.ui.ports.PortForwardCoordinator(viewModelScope, clientSlot,
         onExternalForwardsChanged = { checkKeepAlive() }, clock = { forwardClock() }) { _notice.value = it }
     /**
      * The device has no app that could open a forwarded dev server. Nothing new is held; a hold from an earlier open of
@@ -236,7 +241,7 @@ class TrefoilViewModel internal constructor(
         }
         .distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
     /** The client every composer send goes through: it counts the mutation and clears the accepted reply's draft. */
-    private val composerClient = ComposerDraftSettlingClient(MutationTrackingClient(client, mutationsInFlight), composerDraftStore)
+    private val composerClient = ComposerDraftSettlingClient(MutationTrackingClient(clientSlot, mutationsInFlight), composerDraftStore)
     private val drafts = ThreadDraftController(viewModelScope, composerClient) { _notice.value = it }
     private val _sendOutcomes = MutableStateFlow<Map<String, SendOutcome>>(emptyMap())
     /**
@@ -275,7 +280,7 @@ class TrefoilViewModel internal constructor(
     init {
         // Stop is done holding once the selected thread has nothing left to stop.
         viewModelScope.launch {
-            client.state
+            state
                 .map { Triple(stopKey(it.environment?.id, it.selectedThreadId), it.canStop, it.queueSignature()) }
                 .distinctUntilChanged()
                 .collect { (key, canStop, signature) ->
@@ -295,7 +300,7 @@ class TrefoilViewModel internal constructor(
                     if (keys.isEmpty()) {
                         emptyFlow()
                     } else {
-                        client.state
+                        state
                             .distinctUntilChanged { old, new ->
                                 old.environment?.id == new.environment?.id &&
                                     old.connection == new.connection &&
@@ -392,7 +397,7 @@ class TrefoilViewModel internal constructor(
     val threadReadWatermarks: StateFlow<Map<String, Long>> = _threadReadWatermarks.asStateFlow()
     private val answerSubmissions = AnswerSubmissions().also { guard ->
         viewModelScope.launch {
-            client.state
+            state
                 .distinctUntilChanged { old, new ->
                     old.selectedThreadId == new.selectedThreadId && old.requests === new.requests
                 }
@@ -403,10 +408,12 @@ class TrefoilViewModel internal constructor(
     val inboxController = MultiMachineInboxController(
         scope = viewModelScope,
         shellCache = shellCache,
-        createShortClient = { scope -> T3Client(scope, tokens = tokens, http = http) },
+        createShortClient = { scope -> T3Client(scope, tokens = tokens, http = http, clientActivityId = clientActivityId(application)) },
         readHostKeys = { withContext(Dispatchers.IO) { vault.readHostKeys() } },
         openSshTunnel = ::openInboxSshEndpoint,
+        canAutoConnectSsh = ::canAutoConnectSshMachine,
         onRefreshCurrent = { refresh() },
+        onRouteHints = { hints -> viewModelScope.launch { learnRoutes(hints) } },
         resolveRoutes = { usableRoutes(it.candidateRoutes(), cellularOnly) },
     )
     val inbox = inboxController.result
@@ -440,7 +447,7 @@ class TrefoilViewModel internal constructor(
             inboxController.setScopedMachineIds(_scopedMachineIds.value)
         }
         viewModelScope.launch {
-            client.state
+            state
                 .distinctUntilChanged { old, new ->
                     old.environment?.id == new.environment?.id &&
                         old.environment?.name == new.environment?.name &&
@@ -462,7 +469,7 @@ class TrefoilViewModel internal constructor(
             }
         }
         viewModelScope.launch {
-            client.state
+            state
                 .map { it.environment?.id to it.connection }
                 .distinctUntilChanged()
                 .collect { (envId, conn) ->
@@ -550,7 +557,10 @@ class TrefoilViewModel internal constructor(
     }
 
     fun refreshScopedMachines(ids: Set<String>) {
-        if (!watchMode) inboxController.refreshMachines(ids, includeSsh = false)
+        if (!watchMode) {
+            inboxController.wakeLiveSessions()
+            inboxController.refreshMachines(ids, includeSsh = false)
+        }
     }
 
     private fun loadStringSetPref(key: String): Set<String> =
@@ -681,6 +691,17 @@ class TrefoilViewModel internal constructor(
                 _hostResources.value = snap
             }
         }
+    }
+
+    private fun canAutoConnectSshMachine(env: SavedEnvironment, keys: List<SshHostKey>): Boolean {
+        val profile = env.ssh ?: return false
+        val trusted = keys.any {
+            it.host.equals(profile.host, ignoreCase = true) && it.port == profile.port && it.fingerprint.isNotBlank()
+        } || !profile.fingerprint.isNullOrBlank()
+        if (!trusted) return false
+        val input = env.sshInput()
+        if (sshInputValidationError(input) != null) return false
+        return input.hasSavedLogin()
     }
 
     private suspend fun openInboxSshEndpoint(env: SavedEnvironment, keys: List<SshHostKey>): InboxSshEndpoint {
@@ -1069,7 +1090,7 @@ class TrefoilViewModel internal constructor(
         }
     }
     /** Posts those notifications; takes the foreground and shown-thread facts from the lifecycle hooks below. */
-    private val agentAlerts = AgentAlertDriver(viewModelScope, client.state, AgentAlertNotifier(application), _agentNotifications, _agentNotificationsOnlyWhenNeeded)
+    private val agentAlerts = AgentAlertDriver(viewModelScope, state, AgentAlertNotifier(application), _agentNotifications, _agentNotificationsOnlyWhenNeeded)
     /** The notification tap still waiting for its machine and thread; lives here so cold start and rotation keep it. */
     private var pendingOpen: OpenThreadRequest? = null
     private var pendingOpenJob: Job? = null
@@ -1268,7 +1289,7 @@ class TrefoilViewModel internal constructor(
             }
         }
         viewModelScope.launch {
-            client.threadSnapshotUpdated.collect { target ->
+            clientSlot.threadSnapshotUpdated.collect { target ->
                 val (environmentId, threadId) = target
                 if (_environments.value.none { it.id == environmentId }) return@collect
                 if (lastObservedSnapshotTarget != target) {
@@ -1283,24 +1304,24 @@ class TrefoilViewModel internal constructor(
         }
         // Only synchronized shell state is cached: a checkpoint schedules a write, and a dropped connection writes the
         // last checkpoint at once (rows a catch-up applied before its marker never reach the disk).
-        viewModelScope.launch { client.shellCheckpointed.collect(shellCacheWriter::changed) }
+        viewModelScope.launch { clientSlot.shellCheckpointed.collect(shellCacheWriter::changed) }
         viewModelScope.launch {
-            client.state.map { it.environment?.id to it.connection }.distinctUntilChanged().collect { (id, connection) ->
+            state.map { it.environment?.id to it.connection }.distinctUntilChanged().collect { (id, connection) ->
                 if (id != null && (connection == ConnectionStatus.Disconnected || connection == ConnectionStatus.Error)) shellCacheWriter.flush(id)
             }
         }
-        viewModelScope.launch { client.routeHints.collect { hints -> learnRoutes(hints) } }
+        viewModelScope.launch { clientSlot.routeHints.collect { hints -> learnRoutes(hints) } }
         viewModelScope.launch {
-            combine(client.state.map { Triple(it.connection, it.environment?.id, it.activeRoute) }.distinctUntilChanged(), _environments) { _, _ -> }
+            combine(state.map { Triple(it.connection, it.environment?.id, it.activeRoute) }.distinctUntilChanged(), _environments) { _, _ -> }
                 .collect { refreshRouteMonitor() }
         }
         viewModelScope.launch {
-            client.state.map { it.connection to it.environment?.id }.distinctUntilChanged().collect { (connection, id) ->
+            state.map { it.connection to it.environment?.id }.distinctUntilChanged().collect { (connection, id) ->
                 if (connection == ConnectionStatus.Error || connection == ConnectionStatus.Disconnected) connectionDropped(id)
             }
         }
         viewModelScope.launch {
-            combine(client.state.map { it.connection to it.environment?.name }.distinctUntilChanged(), _keepConnected, _working) { _, _, _ -> }
+            combine(state.map { it.connection to it.environment?.name }.distinctUntilChanged(), _keepConnected, _working) { _, _, _ -> }
                 .collect { postKeepAliveCheck() }
         }
         viewModelScope.launch { ConnectionKeepAlive.disconnectRequests.collect { disconnect() } }
@@ -1517,7 +1538,91 @@ class TrefoilViewModel internal constructor(
         tunnelMonitor?.cancel(); tunnelMonitor = null
         client.disconnect()
         val closing = tunnel; tunnel = null
-        withContext(NonCancellable + Dispatchers.IO) { closing?.close() }
+        val handle = clientSlot.handle
+        withContext(NonCancellable + Dispatchers.IO) {
+            handle.closeSshOnly()
+            closing?.close()
+        }
+    }
+
+    /**
+     * Parks the current foreground [LiveClientHandle] back into [inboxController]'s persistent pool
+     * when switching to another scoped machine so its WebSocket & SSH tunnel stay continuously live.
+     */
+    private suspend fun parkOrDisconnectCurrent(nextEnvironmentId: String? = null) {
+        val currentEnv = state.value.environment
+        val currentLive = state.value.connection == ConnectionStatus.Connected
+        val canPark = !watchMode &&
+            currentEnv != null &&
+            currentEnv.id != nextEnvironmentId &&
+            currentEnv.id in _scopedMachineIds.value &&
+            currentLive
+        if (!canPark) {
+            disconnectCurrent()
+            return
+        }
+        liveEnvironment = null
+        tunnelMonitor?.cancel(); tunnelMonitor = null
+        val detachedTunnel = tunnel
+        tunnel = null
+        val oldHandle = clientSlot.handle
+        if (detachedTunnel != null && oldHandle.sshEndpoint == null) {
+            oldHandle.sshEndpoint = InboxSshEndpoint(detachedTunnel.baseUrl) { runCatching { detachedTunnel.close() } }
+        }
+        val fresh = clientSlot.newFreshHandle()
+        fresh.client.setWatchCompactMode(watchMode)
+        fresh.client.setAppForeground(foreground)
+        val previous = clientSlot.swap(fresh)
+        client = fresh.client
+        inboxController.onClientState(state.value)
+        inboxController.parkLiveSession(currentEnv, previous)
+    }
+
+    /**
+     * Zero-handshake hot swap to an already-connected (or connecting) pooled [LiveClientHandle].
+     * Returns true when promoted from the pool (keeping the previous scoped machine live in pool).
+     */
+    private fun tryHotSwapToPooled(environment: SavedEnvironment): Boolean {
+        if (watchMode) return false
+        val pooled = inboxController.checkoutLiveSession(environment.id) ?: return false
+        val pooledState = pooled.client.state.value
+        val usable = pooledState.connection == ConnectionStatus.Connected ||
+            pooledState.connection == ConnectionStatus.Connecting ||
+            pooledState.connection == ConnectionStatus.Reconnecting
+        if (!usable) {
+            viewModelScope.launch(Dispatchers.IO) { runCatching { pooled.close() } }
+            return false
+        }
+        if (draft.value != null && environment.id != drafts.environmentId) clearDraft()
+        val currentEnv = state.value.environment
+        val currentLive = state.value.connection == ConnectionStatus.Connected
+        val shouldParkCurrent = currentEnv != null &&
+            currentEnv.id != environment.id &&
+            currentEnv.id in _scopedMachineIds.value &&
+            currentLive
+        autoReconnectJob?.cancel(); autoReconnectJob = null
+        leaveMachine(environment.id)
+        tunnelMonitor?.cancel(); tunnelMonitor = null
+        val detachedTunnel = tunnel
+        tunnel = null
+        val oldHandle = clientSlot.handle
+        if (detachedTunnel != null && oldHandle.sshEndpoint == null) {
+            oldHandle.sshEndpoint = InboxSshEndpoint(detachedTunnel.baseUrl) { runCatching { detachedTunnel.close() } }
+        }
+        pooled.client.setWatchCompactMode(watchMode)
+        pooled.client.setAppForeground(foreground)
+        val previous = clientSlot.swap(pooled)
+        client = pooled.client
+        val latestEnv = _environments.value.firstOrNull { it.id == environment.id } ?: environment
+        selectedEnvironment = latestEnv.forStorage()
+        liveEnvironment = if (state.value.connection == ConnectionStatus.Connected) selectedEnvironment else null
+        inboxController.onClientState(state.value)
+        if (shouldParkCurrent) {
+            inboxController.parkLiveSession(currentEnv, previous)
+        } else {
+            viewModelScope.launch(Dispatchers.IO) { runCatching { previous.close() } }
+        }
+        return true
     }
 
     fun pair(url: String, name: String, allowInsecureHttp: Boolean) { connectionAction("Pairing failed. Check the link, server address and certificate, then try again.", ConnectionKind.Pairing) {
@@ -1556,6 +1661,7 @@ class TrefoilViewModel internal constructor(
         // login and reports a failure like any connect.
         if (quietAttemptEpoch == connectionEpoch && _working.value && attemptEnvironmentId == environment.id) { quietAttemptEpoch = null; return }
         if (reusableSession(environment.id)) return
+        if (tryHotSwapToPooled(environment)) return
         connect(environment)
     }
 
@@ -1615,7 +1721,7 @@ class TrefoilViewModel internal constructor(
         interactive: Boolean = true,
         quiet: (() -> Boolean)? = null,
     ) {
-        disconnectCurrent()
+        parkOrDisconnectCurrent(requested.id)
         // A request made before its machine was forgotten never connects it (nor pairs it anew).
         val environment = _environments.value.firstOrNull { it.id == requested.id } ?: throw MachineRemovedException()
         selectedEnvironment = environment.forStorage()
@@ -1712,11 +1818,13 @@ class TrefoilViewModel internal constructor(
             if (_environments.value.none { it.id == configured.id }) throw MachineRemovedException()
             selectedEnvironment = _environments.value.firstOrNull { it.id == configured.id } ?: configured.forStorage()
             tunnel = opened; adopted = true
+            clientSlot.handle.sshEndpoint = InboxSshEndpoint(opened.baseUrl) { runCatching { opened.close() } }
             tunnelMonitor = viewModelScope.launch {
                 opened.active.filter { !it }.first()
                 connectionMutex.withLock {
                     if (tunnel === opened) {
                         client.disconnect(); tunnel = null
+                        clientSlot.handle.closeSshOnly()
                         withContext(NonCancellable + Dispatchers.IO) { opened.close() }
                         showConnectionFailure("SSH tunnel closed. Reconnect to refresh; pending command outcomes may be uncertain.")
                     }
@@ -2030,18 +2138,18 @@ class TrefoilViewModel internal constructor(
         }
     }
     /** Thread moves to linked machines (`threadHandoff.*`); each start or answer is a counted mutation, sent once. */
-    val handoff = HandoffController(viewModelScope, client, track = { block -> mutationsInFlight.tracked { block() } }, notify = { _notice.value = it })
+    val handoff = HandoffController(viewModelScope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } }, notify = { _notice.value = it })
     /** "Open on <machine>": a moved thread's continuation, opened like a notification tap (saved machines only). */
     fun openHandoffThread(environmentId: String, threadId: String) = openThreadFromNotification(OpenThreadRequest(environmentId, threadId))
     private val _sideChat = MutableStateFlow(SideChatState())
     /** `/side`: whether a side chat is being started (one at a time) and how the last start came out, until its composer consumes it. */
     internal val sideChat: StateFlow<SideChatState> = _sideChat.asStateFlow()
     /** The selected thread's missing workspace folder (`state`) and its "Check again" read (`checkAgain`); never a mutation. */
-    val workspaceRecovery = WorkspaceRecoveryController(viewModelScope, client)
+    val workspaceRecovery = WorkspaceRecoveryController(viewModelScope, clientSlot)
     /** "Change project" (`threads.moveWorkspace`, project and scratch targets); each move is a counted mutation, sent once. */
-    val workspaceMoves = WorkspaceMoveController(viewModelScope, client, track = { block -> mutationsInFlight.tracked { block() } }, notify = { _notice.value = it })
+    val workspaceMoves = WorkspaceMoveController(viewModelScope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } }, notify = { _notice.value = it })
     /** Agent MCP server sign-in (`provider.mcpSignIn.*`) from `system_notice` rows; each step is a counted mutation, sent once. */
-    val mcpSignIn = McpSignInController(viewModelScope, client, track = { block -> mutationsInFlight.tracked { block() } })
+    val mcpSignIn = McpSignInController(viewModelScope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } })
     internal fun consumeSideChatResult() = _sideChat.update { it.copy(result = null) }
     /**
      * Starts a side chat of the selected thread with [question] and reports the outcome in [sideChat]. Never replayed: a second call while one
@@ -2393,7 +2501,7 @@ class TrefoilViewModel internal constructor(
             var seen = state.value.environment?.id
             var sawWorking = !needsSwitch
             var finished = false
-            combine(client.state, _working, _connectionAttempt, _sshLogin, _sshHostKey) { st, busy, attempt, login, hostKey ->
+            combine(state, _working, _connectionAttempt, _sshLogin, _sshHostKey) { st, busy, attempt, login, hostKey ->
                 InboxSwitchSnapshot(
                     envId = st.environment?.id,
                     connection = st.connection,
@@ -2648,7 +2756,11 @@ class TrefoilViewModel internal constructor(
             delay(BACKGROUND_CONNECTION_GRACE_MS)
             connectionMutex.withLock {
                 // A resume, explicit disconnect or newer connection attempt supersedes this timeout.
-                if (!foreground && epoch == connectionEpoch) { portForwards.graceDisconnecting(); disconnectCurrent() }
+                if (!foreground && epoch == connectionEpoch) {
+                    portForwards.graceDisconnecting()
+                    if (!watchMode) inboxController.setForegroundActive(false)
+                    disconnectCurrent()
+                }
             }
         }
     }
@@ -2703,6 +2815,7 @@ class TrefoilViewModel internal constructor(
         backgroundDisconnectJob?.cancel(); backgroundDisconnectJob = null
         postKeepAliveCheck()
         screenSessions.resume()
+        if (!watchMode) inboxController.setForegroundActive(true)
         refreshRouteMonitor()
         // A held notification tap names the machine to bring back instead of the one used before the background.
         val openTarget = pendingOpen?.let { open -> _environments.value.firstOrNull { it.id == open.environmentId } }
@@ -2921,6 +3034,7 @@ class TrefoilViewModel internal constructor(
         if (defaultNetwork != handle) cellularOnly = null
         networkKnown = true; defaultNetwork = handle; networkAvailable = true
         if (!(foreground || keepAlive)) return
+        if (!watchMode) inboxController.wakeLiveSessions()
         reconnectWhenOnline?.let { scheduleAutoReconnect(it, immediate = true); return }
         if (changed && state.value.connection == ConnectionStatus.Connected) {
             verifyLink()
@@ -3023,7 +3137,7 @@ class TrefoilViewModel internal constructor(
         if (closing != null) Thread({ closing.close() }, "trefoil-ssh-cleanup").apply { isDaemon = true; start() }
         // Taken now, written on the cache's own scope; nothing is captured after it.
         shellCacheWriter.close(state.value.environment?.id)
-        client.close()
+        clientSlot.close()
     }
 
     private companion object {

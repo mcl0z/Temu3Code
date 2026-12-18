@@ -145,12 +145,13 @@ internal fun MachineScopePickerMenu(
             val statusText = when {
                 isCurrent && syncState == InboxMachineSyncState.Live -> tr("Current · Live", "当前 · 实时")
                 isCurrent -> tr("Current", "当前主设备")
-                syncState == InboxMachineSyncState.Refreshing -> tr("Syncing…", "同步中…")
+                syncState == InboxMachineSyncState.Live -> tr("Connected · Live", "已连接 · 实时")
+                syncState == InboxMachineSyncState.Refreshing -> tr("Connecting…", "连接中…")
                 syncState == InboxMachineSyncState.Synced -> tr("Synced", "已同步")
                 syncState == InboxMachineSyncState.Error -> status.errorMessage?.take(28) ?: tr("Offline", "离线")
                 env.ssh != null -> tr("SSH · tap refresh", "SSH · 点击右侧刷新")
                 status?.lastSyncedAtMillis != null -> tr("Cached", "本地缓存")
-                else -> tr("Not synced yet", "待同步")
+                else -> tr("Not synced yet", "待连接")
             }
 
             Row(

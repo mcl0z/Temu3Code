@@ -1,15 +1,19 @@
 package com.tajchert.trefoil.core.session
 
 import com.tajchert.trefoil.core.model.ClientState
+import com.tajchert.trefoil.core.model.ConnectFailure
 import com.tajchert.trefoil.core.model.ConnectionStatus
 import com.tajchert.trefoil.core.model.EnvironmentRoute
 import com.tajchert.trefoil.core.model.InboxAggregationResult
 import com.tajchert.trefoil.core.model.InboxMachineSnapshot
+import com.tajchert.trefoil.core.model.PairingException
+import com.tajchert.trefoil.core.model.RouteHints
 import com.tajchert.trefoil.core.model.RouteKind
 import com.tajchert.trefoil.core.model.SavedEnvironment
 import com.tajchert.trefoil.core.model.SshHostKey
 import com.tajchert.trefoil.core.model.candidateRoutes
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -17,32 +21,64 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
-/** Opened short-lived SSH tunnel endpoint for manual inbox refresh. */
+/** Opened SSH tunnel endpoint whose lifetime can travel with a [LiveClientHandle]. */
 data class InboxSshEndpoint(
     val baseUrl: String,
     val close: () -> Unit,
 )
 
 /**
- * Pure JVM cross-machine Inbox coordinator shared by Android (`TrefoilViewModel`) and Desktop (`DesktopAppModel`).
+ * Owns one persistent [T3Client] together with its dedicated child [CoroutineScope] and optional
+ * SSH tunnel so a live connection can hot-swap seamlessly between the active foreground slot and
+ * the background multi-machine connection pool without dropping its WebSocket or SSH tunnel.
+ */
+class LiveClientHandle(
+    val client: T3Client,
+    val scope: CoroutineScope,
+    @Volatile var sshEndpoint: InboxSshEndpoint? = null,
+) {
+    fun closeSshOnly() {
+        val tunnel = sshEndpoint
+        sshEndpoint = null
+        runCatching { tunnel?.close() }
+    }
+
+    fun close() {
+        val tunnel = sshEndpoint
+        sshEndpoint = null
+        runCatching { client.close() }
+        runCatching { tunnel?.close() }
+        scope.cancel()
+    }
+}
+
+/**
+ * Pure JVM multi-environment connection pool & Inbox coordinator shared by Android
+ * (`TrefoilViewModel`) and Desktop (`DesktopAppModel`), modeled after T3 Code's
+ * `EnvironmentRegistry` + `EnvironmentShells`.
  *
- * Performance guarantees:
- * 1. First render reads only local [ShellCacheStore] + live [ClientState] (0 network).
- * 2. Automatic refreshes run ONLY while the Inbox screen is visible (`setVisible(true)`),
- *    throttled to >= 60s per machine, concurrency <= 2, and strictly skip SSH machines.
- * 3. Each refresh opens a short-lived [T3Client], fetches one shell snapshot, persists it back
- *    to [ShellCacheStore], and immediately disconnects/closes.
- * 4. SSH machines refresh only on explicit user click (`refreshMachine(envId)`).
+ * Behavior:
+ * 1. First render reads local [ShellCacheStore] + live [ClientState] immediately (0 network).
+ * 2. Every non-current machine checked into [scopedMachineIds] maintains its own persistent live
+ *    [T3Client] WebSocket session (up to [maxLivePooledMachines]), streaming real-time project &
+ *    thread updates straight into the unified thread list with exponential backoff reconnect.
+ * 3. Live sessions can move between the foreground active slot and this pool via
+ *    [checkoutLiveSession] and [parkLiveSession] with zero reconnect / zero WebSocket drop.
+ * 4. Non-scoped machines visible only on the standalone Inbox screen still use throttled short
+ *    refreshes to save battery and bandwidth.
  */
 class MultiMachineInboxController(
     private val scope: CoroutineScope,
@@ -50,9 +86,12 @@ class MultiMachineInboxController(
     private val createShortClient: (CoroutineScope) -> T3Client,
     private val readHostKeys: suspend () -> List<SshHostKey> = { emptyList() },
     private val openSshTunnel: (suspend (SavedEnvironment, List<SshHostKey>) -> InboxSshEndpoint)? = null,
+    private val canAutoConnectSsh: (SavedEnvironment, List<SshHostKey>) -> Boolean = { _, _ -> false },
     private val onRefreshCurrent: () -> Unit = {},
+    private val onRouteHints: (RouteHints) -> Unit = {},
     private val clockMillis: () -> Long = System::currentTimeMillis,
     private val resolveRoutes: (SavedEnvironment) -> List<EnvironmentRoute> = { it.candidateRoutes() },
+    private val maxLivePooledMachines: Int = MAX_LIVE_POOLED_MACHINES,
 ) {
     private val lock = Any()
     private val refreshSemaphore = Semaphore(INBOX_MAX_CONCURRENT_REFRESHES)
@@ -63,6 +102,7 @@ class MultiMachineInboxController(
     private var lastLiveSyncedAtMillis: Long? = null
     private var lastLiveEnvironmentId: String? = null
     private var visible: Boolean = false
+    private var foregroundActive: Boolean = true
     private var scopedMachineIds: Set<String> = emptySet()
 
     private data class LiveInboxProjection(
@@ -75,6 +115,7 @@ class MultiMachineInboxController(
         val error: String?,
         val projects: List<com.tajchert.trefoil.core.model.Project>,
         val threads: List<com.tajchert.trefoil.core.model.ThreadSummary>,
+        val providerVisualKeys: List<String>,
     )
 
     private fun ClientState.toInboxProjection(): LiveInboxProjection = LiveInboxProjection(
@@ -87,13 +128,53 @@ class MultiMachineInboxController(
         error = error,
         projects = projects,
         threads = threads,
+        providerVisualKeys = providers.map { "${it.instanceId}|${it.driver}|${it.displayName}|${it.accentColor}|${it.enabled}" },
     )
+
+    private class PooledLiveSession(
+        val environmentId: String,
+        @Volatile var environment: SavedEnvironment,
+        val handle: LiveClientHandle,
+        var collectorJob: Job? = null,
+        var routeHintsJob: Job? = null,
+        var supervisorJob: Job? = null,
+        @Volatile var wakeSignal: CompletableDeferred<Unit> = CompletableDeferred(),
+        @Volatile var lastProjection: LiveInboxProjection? = null,
+        @Volatile var lastLiveSyncedAtMillis: Long? = null,
+        @Volatile var lastCachePersistedAtMillis: Long = 0L,
+        @Volatile var connectingNow: Boolean = false,
+    ) {
+        fun signalWake() {
+            wakeSignal.complete(Unit)
+        }
+
+        fun resetWake(): CompletableDeferred<Unit> {
+            val next = CompletableDeferred<Unit>()
+            wakeSignal = next
+            return next
+        }
+
+        fun detachJobsOnly() {
+            collectorJob?.cancel()
+            routeHintsJob?.cancel()
+            supervisorJob?.cancel()
+            collectorJob = null
+            routeHintsJob = null
+            supervisorJob = null
+        }
+
+        fun closeAll() {
+            detachJobsOnly()
+            handle.close()
+        }
+    }
 
     private val cachedShells = mutableMapOf<String, CachedShell>()
     private val lastAttemptAt = mutableMapOf<String, Long>()
     private val refreshingIds = mutableSetOf<String>()
     private val machineErrors = mutableMapOf<String, String>()
     private val activeRefreshJobs = mutableMapOf<String, Job>()
+    private val liveSessions = LinkedHashMap<String, PooledLiveSession>()
     private var cacheLoadJob: Job? = null
     private var snapshotSeq = 0L
     private var publishedSeq = 0L
@@ -104,33 +185,43 @@ class MultiMachineInboxController(
     private val _isRefreshingAny = MutableStateFlow(false)
     val isRefreshingAny: StateFlow<Boolean> = _isRefreshingAny.asStateFlow()
 
-    /** Feeds the latest live [ClientState] into the inbox (current machine stays real-time). */
+    /** Feeds the latest foreground active [ClientState] into the controller (real-time). */
     fun onClientState(state: ClientState) {
         val nextProjection = state.toInboxProjection()
-        val changed = synchronized(lock) {
+        val changed: Boolean
+        val envIdChanged: Boolean
+        synchronized(lock) {
+            val prevEnvId = liveState.environment?.id
             liveState = state
-            if (lastLiveProjection == nextProjection) {
+            envIdChanged = prevEnvId != state.environment?.id
+            changed = if (lastLiveProjection == nextProjection) {
                 false
             } else {
                 lastLiveProjection = nextProjection
                 true
             }
         }
+        if (envIdChanged) {
+            reconcileLivePool()
+        }
         if (changed) {
             recompute()
         }
     }
 
-    /** Feeds the saved machines list and warms their local [ShellCacheStore] entries with 0 network. */
+    /** Feeds the saved machines list, warms local caches (0 network), and reconciles live sessions. */
     fun onEnvironmentsChanged(environments: List<SavedEnvironment>) {
         val validIds = environments.mapTo(HashSet()) { it.id }
         val toCancel = mutableListOf<Job>()
-        val scopeRefreshTargets = mutableListOf<SavedEnvironment>()
+        val inboxShortTargets = mutableListOf<SavedEnvironment>()
         synchronized(lock) {
             savedEnvironments = environments
             cachedShells.keys.retainAll(validIds)
             lastAttemptAt.keys.retainAll(validIds)
             machineErrors.keys.retainAll(validIds)
+            for (env in environments) {
+                liveSessions[env.id]?.environment = env
+            }
             activeRefreshJobs.entries.removeAll { (id, job) ->
                 if (id !in validIds) {
                     toCancel += job
@@ -142,9 +233,9 @@ class MultiMachineInboxController(
             }
             val currentId = liveState.environment?.id
             val now = clockMillis()
-            if (visible || scopedMachineIds.any { it != currentId && it in validIds }) {
+            if (visible) {
                 for (env in environments) {
-                    if (!visible && env.id !in scopedMachineIds) continue
+                    if (env.id in scopedMachineIds) continue
                     if (shouldAutoRefreshInboxMachine(
                             isCurrent = env.id == currentId,
                             isSsh = env.ssh != null,
@@ -152,34 +243,40 @@ class MultiMachineInboxController(
                             nowMillis = now,
                         )
                     ) {
-                        scopeRefreshTargets += env
+                        inboxShortTargets += env
                     }
                 }
             }
         }
         toCancel.forEach { it.cancel() }
+        reconcileLivePool()
         recompute()
         loadCachesFromDisk(environments)
-        scopeRefreshTargets.forEach { env -> launchShortRefresh(env, manual = false) }
+        inboxShortTargets.forEach { env -> launchShortRefresh(env, manual = false) }
     }
 
-    /** Called by InboxScreen's DisposableEffect; triggers throttled auto-refresh only while visible. */
+    /** Called by InboxScreen's DisposableEffect; triggers throttled short refreshes for non-pooled machines. */
     fun setVisible(isVisible: Boolean) {
         val toCancel = mutableListOf<Job>()
         val targets = mutableListOf<SavedEnvironment>()
-        val keepScopeActive: Boolean
         synchronized(lock) {
             if (visible == isVisible) return
             visible = isVisible
             val currentId = liveState.environment?.id
-            keepScopeActive = scopedMachineIds.any { it != currentId && savedEnvironments.any { env -> env.id == it } }
-            if (!isVisible && !keepScopeActive) {
-                toCancel += activeRefreshJobs.values
-                activeRefreshJobs.clear()
-                refreshingIds.clear()
-            } else if (isVisible) {
+            if (!isVisible) {
+                activeRefreshJobs.entries.removeAll { (envId, job) ->
+                    if (envId !in scopedMachineIds) {
+                        toCancel += job
+                        refreshingIds.remove(envId)
+                        true
+                    } else {
+                        false
+                    }
+                }
+            } else {
                 val now = clockMillis()
                 for (env in savedEnvironments) {
+                    if (env.id in liveSessions) continue
                     if (shouldAutoRefreshInboxMachine(
                             isCurrent = env.id == currentId,
                             isSsh = env.ssh != null,
@@ -198,25 +295,23 @@ class MultiMachineInboxController(
             return
         }
         recompute(refreshLiveTimestamp = true)
-        // Re-read disk caches first (fast, 0 network) in case another session updated them.
         loadCachesFromDisk(synchronized(lock) { savedEnvironments })
         targets.forEach { env -> launchShortRefresh(env, manual = false) }
     }
 
     /**
      * Configures the multi-machine scope selected in the main thread list.
-     * When non-current machines are included, loads their disk caches immediately and performs
-     * throttled background shell refreshes (skipping SSH unless triggered manually).
+     * Immediately establishes persistent live WebSocket sessions for every scoped non-current
+     * machine (mirroring T3 Code's multi-environment sidebar) and tears down sessions removed from
+     * the scope.
      */
     fun setScopedMachineIds(ids: Set<String>) {
         val toCancel = mutableListOf<Job>()
-        val targets = mutableListOf<SavedEnvironment>()
         val shouldLoadCaches: Boolean
         synchronized(lock) {
             if (scopedMachineIds == ids) return
             scopedMachineIds = ids
             val currentId = liveState.environment?.id
-            val now = clockMillis()
             val activeIds = if (visible) savedEnvironments.mapTo(HashSet()) { it.id } else ids
             activeRefreshJobs.entries.removeAll { (envId, job) ->
                 if (envId !in activeIds) {
@@ -228,55 +323,148 @@ class MultiMachineInboxController(
                 }
             }
             shouldLoadCaches = ids.any { it != currentId }
-            if (shouldLoadCaches) {
-                for (env in savedEnvironments) {
-                    if (env.id !in ids) continue
-                    if (shouldAutoRefreshInboxMachine(
-                            isCurrent = env.id == currentId,
-                            isSsh = env.ssh != null,
-                            lastAttemptAtMillis = lastAttemptAt[env.id],
-                            nowMillis = now,
-                        )
-                    ) {
-                        targets += env
-                    }
-                }
-            }
         }
         toCancel.forEach { it.cancel() }
+        reconcileLivePool()
         recompute()
         if (shouldLoadCaches) {
             loadCachesFromDisk(synchronized(lock) { savedEnvironments })
-            targets.forEach { env -> launchShortRefresh(env, manual = false) }
         }
     }
 
-    /** Manually refreshes a specific set of scoped machines (used by pull-to-refresh in multi-machine list). */
+    /**
+     * Atomically checks out a pooled persistent [LiveClientHandle] for [environmentId] so the
+     * foreground view model can promote it to the active slot with 0ms handshake and 0 disconnect.
+     * Returns null if [environmentId] is not currently pooled.
+     */
+    fun checkoutLiveSession(environmentId: String): LiveClientHandle? {
+        val removed = synchronized(lock) {
+            liveSessions.remove(environmentId)
+        } ?: return null
+        removed.detachJobsOnly()
+        return removed.handle
+    }
+
+    /**
+     * Parks the previously-active [handle] back into the persistent pool when switching to another
+     * machine so its WebSocket & SSH tunnel stay continuously connected and keep pushing real-time
+     * list updates. If [environment] is no longer scoped/saved, closes [handle] cleanly.
+     */
+    fun parkLiveSession(environment: SavedEnvironment, handle: LiveClientHandle) {
+        val shouldPool: Boolean
+        val displaced: PooledLiveSession?
+        val created: PooledLiveSession?
+        synchronized(lock) {
+            val envStillSaved = savedEnvironments.any { it.id == environment.id }
+            val envIsScoped = environment.id in scopedMachineIds
+            val withinCapacity = environment.id in liveSessions || liveSessions.size < maxLivePooledMachines
+            shouldPool = envStillSaved && envIsScoped && withinCapacity
+            if (shouldPool) {
+                displaced = liveSessions.remove(environment.id)
+                val now = clockMillis()
+                val st = handle.client.state.value
+                val session = PooledLiveSession(
+                    environmentId = environment.id,
+                    environment = environment,
+                    handle = handle,
+                    lastProjection = st.toInboxProjection(),
+                    lastLiveSyncedAtMillis = if (st.connection == ConnectionStatus.Connected) now else null,
+                )
+                liveSessions[environment.id] = session
+                machineErrors.remove(environment.id)
+                created = session
+            } else {
+                displaced = null
+                created = null
+            }
+        }
+        if (displaced != null) {
+            closeSessionAsync(displaced)
+        }
+        if (created != null) {
+            attachPooledSessionJobs(created, connectImmediately = false)
+            recompute()
+        } else {
+            scope.launch(Dispatchers.IO) { runCatching { handle.close() } }
+        }
+    }
+
+    /** Returns the latest live [ClientState] snapshot of a pooled machine if currently connected. */
+    fun pooledClientState(environmentId: String): ClientState? =
+        synchronized(lock) { liveSessions[environmentId]?.handle?.client?.state?.value }
+
+    /** Pauses background live pooled sessions when the app goes idle in background, and resumes on foreground. */
+    fun setForegroundActive(active: Boolean) {
+        val changed = synchronized(lock) {
+            if (foregroundActive == active) false else {
+                foregroundActive = active
+                true
+            }
+        }
+        if (!changed) return
+        reconcileLivePool()
+        if (active) {
+            wakeLiveSessions()
+        }
+        recompute()
+    }
+
+    /** Wakes all pooled live sessions on foreground resume or network recovery. */
+    fun wakeLiveSessions() {
+        val sessions = synchronized(lock) { liveSessions.values.toList() }
+        for (session in sessions) {
+            val st = session.handle.client.state.value
+            if (st.connection == ConnectionStatus.Connected) {
+                scope.launch(Dispatchers.IO) {
+                    runCatching { session.handle.client.refreshThreads() }
+                }
+            } else {
+                synchronized(lock) { machineErrors.remove(session.environmentId) }
+                session.signalWake()
+            }
+        }
+    }
+
+    /** Manually refreshes a specific set of scoped machines (pull-to-refresh in multi-machine list). */
     fun refreshMachines(environmentIds: Set<String>, includeSsh: Boolean = false) {
         val currentId: String?
-        val targets: List<SavedEnvironment>
+        val pooledTargets = mutableListOf<PooledLiveSession>()
+        val shortTargets = mutableListOf<SavedEnvironment>()
         synchronized(lock) {
             currentId = liveState.environment?.id
-            targets = savedEnvironments.filter { env ->
-                env.id in environmentIds && env.id != currentId && (includeSsh || env.ssh == null)
+            for (env in savedEnvironments) {
+                if (env.id !in environmentIds || env.id == currentId) continue
+                val pooled = liveSessions[env.id]
+                if (pooled != null) {
+                    pooledTargets += pooled
+                } else if (includeSsh || env.ssh == null) {
+                    shortTargets += env
+                }
             }
         }
         if (currentId != null && (environmentIds.isEmpty() || currentId in environmentIds)) {
             onRefreshCurrent()
         }
-        targets.forEach { env -> launchShortRefresh(env, manual = true) }
+        pooledTargets.forEach { refreshPooledSession(it) }
+        shortTargets.forEach { env -> launchShortRefresh(env, manual = true) }
     }
 
-    /** Manually refreshes one specific machine (supports SSH machines as well). */
+    /** Manually refreshes one specific machine (supports both pooled live sessions and SSH machines). */
     fun refreshMachine(environmentId: String) {
         val currentId: String?
         val env: SavedEnvironment?
+        val pooled: PooledLiveSession?
         synchronized(lock) {
             currentId = liveState.environment?.id
             env = savedEnvironments.firstOrNull { it.id == environmentId }
+            pooled = liveSessions[environmentId]
         }
         if (environmentId == currentId) {
             onRefreshCurrent()
+            return
+        }
+        if (pooled != null) {
+            refreshPooledSession(pooled)
             return
         }
         if (env != null) {
@@ -285,32 +473,361 @@ class MultiMachineInboxController(
     }
 
     /**
-     * Manual "Refresh all" action: refreshes the current machine and all non-SSH saved machines
-     * (respecting concurrency <= 2). SSH machines remain manual per-card to avoid unwanted tunnel churn.
+     * Manual "Refresh all" action: refreshes current machine, all pooled live sessions, and all
+     * non-SSH non-pooled saved machines.
      */
     fun refreshAll() {
         val currentId: String?
+        val pooledTargets: List<PooledLiveSession>
         val nonSshOthers: List<SavedEnvironment>
         synchronized(lock) {
             currentId = liveState.environment?.id
-            nonSshOthers = savedEnvironments.filter { it.id != currentId && it.ssh == null }
+            pooledTargets = liveSessions.values.toList()
+            nonSshOthers = savedEnvironments.filter { it.id != currentId && it.id !in liveSessions && it.ssh == null }
         }
         if (currentId != null) {
             onRefreshCurrent()
         }
+        pooledTargets.forEach { refreshPooledSession(it) }
         nonSshOthers.forEach { env -> launchShortRefresh(env, manual = true) }
     }
 
     fun close() {
-        val jobs = synchronized(lock) {
+        val jobs: List<Job>
+        val sessions: List<PooledLiveSession>
+        synchronized(lock) {
             visible = false
-            val all = activeRefreshJobs.values.toList() + listOfNotNull(cacheLoadJob)
+            jobs = activeRefreshJobs.values.toList() + listOfNotNull(cacheLoadJob)
+            sessions = liveSessions.values.toList()
             activeRefreshJobs.clear()
             refreshingIds.clear()
+            liveSessions.clear()
             cacheLoadJob = null
-            all
         }
         jobs.forEach { it.cancel() }
+        sessions.forEach { closeSessionAsync(it) }
+    }
+
+    private fun refreshPooledSession(session: PooledLiveSession) {
+        synchronized(lock) { machineErrors.remove(session.environmentId) }
+        val st = session.handle.client.state.value
+        if (st.connection == ConnectionStatus.Connected) {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    withTimeout(REFRESH_TIMEOUT_MS) {
+                        session.handle.client.refreshThreads()
+                    }
+                    persistPooledShell(session, force = true)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    session.signalWake()
+                }
+            }
+        } else {
+            session.signalWake()
+        }
+        recompute()
+    }
+
+    private fun reconcileLivePool() {
+        val toClose = mutableListOf<PooledLiveSession>()
+        val toStart = mutableListOf<PooledLiveSession>()
+        synchronized(lock) {
+            val currentId = liveState.environment?.id
+            val envById = savedEnvironments.associateBy { it.id }
+            val desiredIds = LinkedHashSet<String>()
+            if (foregroundActive) {
+                for (id in scopedMachineIds) {
+                    if (id == currentId) continue
+                    if (id !in envById) continue
+                    if (desiredIds.size >= maxLivePooledMachines) break
+                    desiredIds.add(id)
+                }
+            }
+            val iterator = liveSessions.entries.iterator()
+            while (iterator.hasNext()) {
+                val (id, session) = iterator.next()
+                if (id !in desiredIds) {
+                    iterator.remove()
+                    toClose += session
+                } else {
+                    envById[id]?.let { session.environment = it }
+                }
+            }
+            for (id in desiredIds) {
+                if (id in liveSessions) continue
+                val env = envById[id] ?: continue
+                // Cancel any redundant short refresh when promoting this machine to a persistent session.
+                activeRefreshJobs.remove(id)?.cancel()
+                refreshingIds.remove(id)
+                val childScope = CoroutineScope(SupervisorJob(scope.coroutineContext[Job]) + Dispatchers.IO)
+                val client = createShortClient(childScope)
+                cachedShells[id]?.let { client.restoreShell(it) }
+                val handle = LiveClientHandle(client = client, scope = childScope)
+                val session = PooledLiveSession(
+                    environmentId = id,
+                    environment = env,
+                    handle = handle,
+                    connectingNow = true,
+                )
+                liveSessions[id] = session
+                machineErrors.remove(id)
+                toStart += session
+            }
+        }
+        toClose.forEach { closeSessionAsync(it) }
+        toStart.forEach { attachPooledSessionJobs(it, connectImmediately = true) }
+    }
+
+    private fun attachPooledSessionJobs(session: PooledLiveSession, connectImmediately: Boolean) {
+        session.collectorJob?.cancel()
+        session.routeHintsJob?.cancel()
+        session.supervisorJob?.cancel()
+
+        session.collectorJob = scope.launch(Dispatchers.IO) {
+            session.handle.client.state.collect { st ->
+                val nextProj = st.toInboxProjection()
+                val shouldRecompute = synchronized(lock) {
+                    if (liveSessions[session.environmentId] !== session) return@collect
+                    if (session.lastProjection == nextProj) {
+                        false
+                    } else {
+                        session.lastProjection = nextProj
+                        if (st.connection == ConnectionStatus.Connected && (st.shellLive || st.shellLoaded)) {
+                            session.lastLiveSyncedAtMillis = clockMillis()
+                            machineErrors.remove(session.environmentId)
+                        }
+                        true
+                    }
+                }
+                if (shouldRecompute) {
+                    recompute()
+                    if (st.connection == ConnectionStatus.Connected && (st.shellLive || st.shellLoaded)) {
+                        persistPooledShell(session, force = false)
+                    }
+                }
+            }
+        }
+
+        session.routeHintsJob = scope.launch(Dispatchers.IO) {
+            session.handle.client.routeHints.collect { hints ->
+                if (synchronized(lock) { liveSessions[session.environmentId] === session }) {
+                    onRouteHints(hints)
+                }
+            }
+        }
+
+        session.supervisorJob = scope.launch(Dispatchers.IO) {
+            var attempt = 0
+            var needConnect = connectImmediately ||
+                session.handle.client.state.value.connection != ConnectionStatus.Connected
+
+            while (isActive) {
+                if (synchronized(lock) { liveSessions[session.environmentId] !== session }) break
+
+                if (needConnect) {
+                    session.connectingNow = true
+                    recompute()
+                    val outcome = runCatching { connectPooledSessionOnce(session) }
+                    session.connectingNow = false
+                    if (outcome.isFailure) {
+                        val err = outcome.exceptionOrNull()
+                        if (err is CancellationException) throw err
+                        val authRejected = err is PairingException && err.failure == ConnectFailure.AuthRejected
+                        val sshNeedsLogin = err is SshLoginRequiredException
+                        val msg = err?.message?.take(120) ?: "Could not connect"
+                        synchronized(lock) {
+                            if (liveSessions[session.environmentId] === session) {
+                                machineErrors[session.environmentId] = msg
+                            }
+                        }
+                        recompute()
+                        if (authRejected || sshNeedsLogin) {
+                            // Do not tight-loop on auth rejection or missing SSH password; wait for explicit wake/refresh.
+                            val wake = session.resetWake()
+                            wake.await()
+                            attempt = 0
+                            continue
+                        }
+                        val delayMs = liveReconnectDelayMillis(attempt)
+                        attempt++
+                        val wake = session.resetWake()
+                        select<Unit> {
+                            wake.onAwait { attempt = 0 }
+                            launch { delay(delayMs) }.onJoin { }
+                        }
+                        continue
+                    }
+                    attempt = 0
+                    synchronized(lock) {
+                        if (liveSessions[session.environmentId] === session) {
+                            machineErrors.remove(session.environmentId)
+                            session.lastLiveSyncedAtMillis = clockMillis()
+                        }
+                    }
+                    recompute()
+                    persistPooledShell(session, force = true)
+                }
+
+                // Already connected: stay quietly subscribed until socket drops or an explicit wake asks to reconnect.
+                val wake = session.resetWake()
+                val dropJob = launch {
+                    session.handle.client.state.first {
+                        it.connection == ConnectionStatus.Disconnected || it.connection == ConnectionStatus.Error
+                    }
+                }
+                val wokeExplicitly = select<Boolean> {
+                    dropJob.onJoin { false }
+                    wake.onAwait {
+                        dropJob.cancel()
+                        true
+                    }
+                }
+                if (wokeExplicitly && session.handle.client.state.value.connection == ConnectionStatus.Connected) {
+                    needConnect = false
+                    continue
+                }
+                // Socket dropped: tear down stale SSH tunnel (if any) and retry with backoff.
+                val authRejected = session.handle.client.state.value.error?.contains("expired", ignoreCase = true) == true &&
+                    session.handle.client.state.value.error?.contains("pair again", ignoreCase = true) == true
+                session.handle.closeSshOnly()
+                recompute()
+                if (authRejected) {
+                    val retryWake = session.resetWake()
+                    retryWake.await()
+                    attempt = 0
+                    needConnect = true
+                } else {
+                    val delayMs = liveReconnectDelayMillis(attempt)
+                    attempt++
+                    val retryWake = session.resetWake()
+                    select<Unit> {
+                        retryWake.onAwait { attempt = 0 }
+                        launch { delay(delayMs) }.onJoin { }
+                    }
+                    needConnect = true
+                }
+            }
+        }
+    }
+
+    private class SshLoginRequiredException(message: String) : IllegalStateException(message)
+
+    private suspend fun connectPooledSessionOnce(session: PooledLiveSession) {
+        val env = session.environment
+        val client = session.handle.client
+        val plan = resolveRoutes(env)
+
+        if (env.ssh == null) {
+            val directRoutes = plan.filter { it.kind != RouteKind.Ssh }
+            connectClientWithTimeout(client) {
+                if (directRoutes.isNotEmpty()) client.connect(env, directRoutes) else client.connect(env)
+            }
+            return
+        }
+
+        val sshIndex = plan.indexOfFirst { it.kind == RouteKind.Ssh }
+        val beforeSsh = if (sshIndex >= 0) plan.subList(0, sshIndex).filter { it.kind != RouteKind.Ssh } else plan.filter { it.kind != RouteKind.Ssh }
+        val afterSsh = if (sshIndex >= 0 && sshIndex + 1 < plan.size) plan.subList(sshIndex + 1, plan.size).filter { it.kind != RouteKind.Ssh } else emptyList()
+
+        var lastError: Exception? = null
+        if (beforeSsh.isNotEmpty()) {
+            try {
+                connectClientWithTimeout(client) { client.connect(env, beforeSsh) }
+                return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+
+        val opener = openSshTunnel
+        val keys = readHostKeys()
+        if (opener != null && canAutoConnectSsh(env, keys)) {
+            try {
+                session.handle.closeSshOnly()
+                val opened = withTimeout(SSH_CONNECT_TIMEOUT_MS) { opener(env, keys) }
+                session.handle.sshEndpoint = opened
+                try {
+                    connectClientWithTimeout(client) { client.connect(env.copy(baseUrl = opened.baseUrl)) }
+                    return
+                } catch (e: Exception) {
+                    session.handle.closeSshOnly()
+                    throw e
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+            }
+        } else if (afterSsh.isEmpty()) {
+            throw SshLoginRequiredException("SSH · Open this machine once to sign in")
+        }
+
+        if (afterSsh.isNotEmpty()) {
+            try {
+                connectClientWithTimeout(client) { client.connect(env, afterSsh) }
+                return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+
+        throw (lastError ?: IllegalStateException("Could not connect"))
+    }
+
+    private suspend fun connectClientWithTimeout(client: T3Client, connectAction: suspend () -> Unit) {
+        withTimeout(CONNECT_TIMEOUT_MS) {
+            connectAction()
+            val finalState = client.state.first {
+                it.connection == ConnectionStatus.Connected ||
+                    it.connection == ConnectionStatus.Disconnected ||
+                    it.connection == ConnectionStatus.Error
+            }
+            if (finalState.connection != ConnectionStatus.Connected) {
+                throw IllegalStateException(finalState.error ?: "Could not connect")
+            }
+        }
+    }
+
+    private suspend fun persistPooledShell(session: PooledLiveSession, force: Boolean) {
+        val now = clockMillis()
+        if (!force && (now - session.lastCachePersistedAtMillis) < POOLED_CACHE_PERSIST_INTERVAL_MS) return
+        val envId = session.environmentId
+        val snapshotState = session.handle.client.state.value
+        val cached = session.handle.client.shellCacheEntry(envId, now) ?: CachedShell(
+            environmentId = envId,
+            projects = snapshotState.projects,
+            threads = snapshotState.threads,
+            cursor = null,
+            savedAtMillis = now,
+        )
+        val stillSaved = synchronized(lock) { savedEnvironments.any { it.id == envId } }
+        if (!stillSaved) return
+        val ticket = shellCache.ticket(envId)
+        try {
+            shellCache.write(cached, ticket)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+        }
+        session.lastCachePersistedAtMillis = now
+        synchronized(lock) {
+            if (savedEnvironments.any { it.id == envId }) {
+                cachedShells[envId] = cached
+            }
+        }
+    }
+
+    private fun closeSessionAsync(session: PooledLiveSession) {
+        session.detachJobsOnly()
+        scope.launch(Dispatchers.IO) {
+            runCatching { session.handle.close() }
+        }
     }
 
     private fun loadCachesFromDisk(environments: List<SavedEnvironment>) {
@@ -335,6 +852,7 @@ class MultiMachineInboxController(
                     if (existing == null || shell.savedAtMillis >= existing.savedAtMillis) {
                         cachedShells[id] = shell
                     }
+                    liveSessions[id]?.handle?.client?.restoreShell(shell)
                 }
             }
             recompute()
@@ -349,6 +867,7 @@ class MultiMachineInboxController(
 
     private fun launchShortRefresh(environment: SavedEnvironment, manual: Boolean) {
         val job = synchronized(lock) {
+            if (environment.id in liveSessions) return
             if (activeRefreshJobs[environment.id]?.isActive == true) return
             if (!manual && !visible && environment.id !in scopedMachineIds) return
             if (savedEnvironments.none { it.id == environment.id }) return
@@ -437,11 +956,9 @@ class MultiMachineInboxController(
             result ?: throw (lastError ?: IllegalStateException("Could not connect"))
         }
 
-        // Verify the environment is still saved before persisting to disk or memory.
         val stillSavedBeforeWrite = synchronized(lock) { savedEnvironments.any { it.id == environment.id } }
         if (!stillSavedBeforeWrite) return
 
-        // Persist updated shell snapshot back to local encrypted cache.
         val ticket = shellCache.ticket(environment.id)
         try {
             shellCache.write(cached, ticket)
@@ -494,18 +1011,7 @@ class MultiMachineInboxController(
         val connectionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val client = createShortClient(connectionScope)
         try {
-            withTimeout(CONNECT_TIMEOUT_MS) {
-                connectAction(client)
-                val finalState = client.state.first {
-                    it.connection == ConnectionStatus.Connected ||
-                        it.connection == ConnectionStatus.Disconnected ||
-                        it.connection == ConnectionStatus.Error
-                }
-                if (finalState.connection != ConnectionStatus.Connected) {
-                    throw IllegalStateException(finalState.error ?: "Could not connect")
-                }
-            }
-
+            connectClientWithTimeout(client) { connectAction(client) }
             withTimeout(REFRESH_TIMEOUT_MS) {
                 client.refreshThreads()
             }
@@ -551,50 +1057,80 @@ class MultiMachineInboxController(
                 lastLiveEnvironmentId = currentEnv?.id
                 lastLiveSyncedAtMillis = null
             }
+            var pooledConnecting = false
             snapshots = machines.map { env ->
                 val isCurrent = env.id == currentEnv?.id
                 val cached = cachedShells[env.id]
-                if (isCurrent) {
-                    val live = state.connection == ConnectionStatus.Connected && (state.shellLive || state.shellLoaded)
-                    val projects = if (state.projects.isNotEmpty() || state.shellLoaded) state.projects else cached?.projects.orEmpty()
-                    val threads = if (state.threads.isNotEmpty() || state.shellLoaded) state.threads else cached?.threads.orEmpty()
-                    val syncedAt = if (live) {
-                        if (visible || refreshLiveTimestamp || lastLiveSyncedAtMillis == null) {
-                            lastLiveSyncedAtMillis = now
+                val pooled = if (!isCurrent) liveSessions[env.id] else null
+                when {
+                    isCurrent -> {
+                        val live = state.connection == ConnectionStatus.Connected && (state.shellLive || state.shellLoaded)
+                        val projects = if (state.projects.isNotEmpty() || state.shellLoaded) state.projects else cached?.projects.orEmpty()
+                        val threads = if (state.threads.isNotEmpty() || state.shellLoaded) state.threads else cached?.threads.orEmpty()
+                        val syncedAt = if (live) {
+                            if (visible || refreshLiveTimestamp || lastLiveSyncedAtMillis == null) {
+                                lastLiveSyncedAtMillis = now
+                            }
+                            lastLiveSyncedAtMillis
+                        } else {
+                            lastLiveSyncedAtMillis = null
+                            cached?.savedAtMillis
                         }
-                        lastLiveSyncedAtMillis
-                    } else {
-                        lastLiveSyncedAtMillis = null
-                        cached?.savedAtMillis
+                        InboxMachineSnapshot(
+                            environmentId = env.id,
+                            environmentName = env.name,
+                            isCurrent = true,
+                            isSsh = env.ssh != null,
+                            projects = projects,
+                            threads = threads,
+                            syncedAtMillis = syncedAt,
+                            isLive = live,
+                            isRefreshing = state.busy || state.connection == ConnectionStatus.Connecting || state.connection == ConnectionStatus.Reconnecting,
+                            errorMessage = state.error,
+                            providers = state.providers,
+                        )
                     }
-                    InboxMachineSnapshot(
-                        environmentId = env.id,
-                        environmentName = env.name,
-                        isCurrent = true,
-                        isSsh = env.ssh != null,
-                        projects = projects,
-                        threads = threads,
-                        syncedAtMillis = syncedAt,
-                        isLive = live,
-                        isRefreshing = state.busy || state.connection == ConnectionStatus.Connecting || state.connection == ConnectionStatus.Reconnecting,
-                        errorMessage = state.error,
-                    )
-                } else {
-                    InboxMachineSnapshot(
-                        environmentId = env.id,
-                        environmentName = env.name,
-                        isCurrent = false,
-                        isSsh = env.ssh != null,
-                        projects = cached?.projects.orEmpty(),
-                        threads = cached?.threads.orEmpty(),
-                        syncedAtMillis = cached?.savedAtMillis,
-                        isLive = false,
-                        isRefreshing = env.id in refreshingIds,
-                        errorMessage = machineErrors[env.id],
-                    )
+                    pooled != null -> {
+                        val st = pooled.handle.client.state.value
+                        val live = st.connection == ConnectionStatus.Connected && (st.shellLive || st.shellLoaded)
+                        val connecting = pooled.connectingNow ||
+                            st.connection == ConnectionStatus.Connecting ||
+                            st.connection == ConnectionStatus.Reconnecting
+                        if (connecting) pooledConnecting = true
+                        val projects = if (st.projects.isNotEmpty() || st.shellLoaded) st.projects else cached?.projects.orEmpty()
+                        val threads = if (st.threads.isNotEmpty() || st.shellLoaded) st.threads else cached?.threads.orEmpty()
+                        val syncedAt = if (live) pooled.lastLiveSyncedAtMillis ?: now else cached?.savedAtMillis
+                        InboxMachineSnapshot(
+                            environmentId = env.id,
+                            environmentName = env.name,
+                            isCurrent = false,
+                            isSsh = env.ssh != null,
+                            projects = projects,
+                            threads = threads,
+                            syncedAtMillis = syncedAt,
+                            isLive = live,
+                            isRefreshing = connecting,
+                            errorMessage = if (live) null else (machineErrors[env.id] ?: st.error),
+                            providers = st.providers,
+                        )
+                    }
+                    else -> {
+                        InboxMachineSnapshot(
+                            environmentId = env.id,
+                            environmentName = env.name,
+                            isCurrent = false,
+                            isSsh = env.ssh != null,
+                            projects = cached?.projects.orEmpty(),
+                            threads = cached?.threads.orEmpty(),
+                            syncedAtMillis = cached?.savedAtMillis,
+                            isLive = false,
+                            isRefreshing = env.id in refreshingIds,
+                            errorMessage = machineErrors[env.id],
+                        )
+                    }
                 }
             }
-            anyRefreshing = refreshingIds.isNotEmpty()
+            anyRefreshing = refreshingIds.isNotEmpty() || pooledConnecting
         }
         val aggregated = aggregateInbox(snapshots, nowMillis = now)
         synchronized(lock) {
@@ -607,8 +1143,15 @@ class MultiMachineInboxController(
     }
 
     companion object {
+        const val MAX_LIVE_POOLED_MACHINES = 6
         private const val SSH_CONNECT_TIMEOUT_MS = 20_000L
         private const val CONNECT_TIMEOUT_MS = 18_000L
         private const val REFRESH_TIMEOUT_MS = 12_000L
+        private const val POOLED_CACHE_PERSIST_INTERVAL_MS = 15_000L
+
+        internal fun liveReconnectDelayMillis(failureCount: Int): Long {
+            val step = failureCount.coerceIn(0, 4)
+            return minOf(30_000L, 2_000L shl step)
+        }
     }
 }

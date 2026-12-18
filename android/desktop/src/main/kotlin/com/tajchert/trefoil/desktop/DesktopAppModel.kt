@@ -66,8 +66,13 @@ internal class DesktopAppModel(
         http = http,
         storeRenewed = { renewed, replaces -> saveRenewedToken(renewed, replaces) },
     )
-    private val client = T3Client(scope, tokens = tokens, http = http, clientActivityId = prefs.clientActivityId)
-    val state: StateFlow<ClientState> = client.state
+    private val clientSlot = ActiveClientSlot(scope) { childScope ->
+        T3Client(childScope, tokens = tokens, http = http, clientActivityId = prefs.clientActivityId).apply {
+            setAppForeground(true)
+        }
+    }
+    private val client: T3Client get() = clientSlot.client
+    val state: StateFlow<ClientState> = clientSlot.state
 
     private val vaultMutex = Mutex()
     private val connectionMutex = Mutex()
@@ -114,7 +119,7 @@ internal class DesktopAppModel(
     val threadReadWatermarks: StateFlow<Map<String, Long>> = _threadReadWatermarks.asStateFlow()
     private val answerSubmissions = AnswerSubmissions().also { guard ->
         scope.launch {
-            client.state
+            state
                 .distinctUntilChanged { old, new ->
                     old.selectedThreadId == new.selectedThreadId && old.requests === new.requests
                 }
@@ -136,10 +141,16 @@ internal class DesktopAppModel(
     val inboxController = MultiMachineInboxController(
         scope = scope,
         shellCache = shellCache,
-        createShortClient = { s -> T3Client(s, tokens = tokens, http = http) },
+        createShortClient = { s ->
+            T3Client(s, tokens = tokens, http = http, clientActivityId = prefs.clientActivityId).apply {
+                setAppForeground(true)
+            }
+        },
         readHostKeys = { withContext(Dispatchers.IO) { vault.readHostKeys() } },
         openSshTunnel = ::openInboxSshEndpoint,
+        canAutoConnectSsh = ::canAutoConnectSshMachine,
         onRefreshCurrent = { refresh() },
+        onRouteHints = { hints -> scope.launch { learnRoutes(hints) } },
     ).also { controller ->
         if (_scopedMachineIds.value.isNotEmpty()) {
             controller.setScopedMachineIds(_scopedMachineIds.value)
@@ -228,6 +239,7 @@ internal class DesktopAppModel(
     }
 
     fun refreshScopedMachines(ids: Set<String>) {
+        inboxController.wakeLiveSessions()
         inboxController.refreshMachines(ids, includeSsh = false)
     }
 
@@ -306,6 +318,20 @@ internal class DesktopAppModel(
         }
     }
 
+    private fun canAutoConnectSshMachine(env: SavedEnvironment, keys: List<SshHostKey>): Boolean {
+        val profile = env.ssh ?: return false
+        val trusted = keys.any {
+            it.host.equals(profile.host, ignoreCase = true) && it.port == profile.port && it.fingerprint.isNotBlank()
+        } || !profile.fingerprint.isNullOrBlank()
+        if (!trusted) return false
+        val input = env.sshInput()
+        if (sshInputValidationError(input) != null) return false
+        return when (input.authMethod) {
+            SshAuthMethod.Password -> input.password.isNotEmpty()
+            SshAuthMethod.PrivateKey -> input.privateKey.isNotEmpty()
+        }
+    }
+
     private suspend fun openInboxSshEndpoint(env: SavedEnvironment, keys: List<SshHostKey>): InboxSshEndpoint {
         val profile = env.ssh ?: error("Not an SSH environment")
         val pinned = keys.firstOrNull { it.host.equals(profile.host, true) && it.port == profile.port }?.fingerprint?.takeIf { it.isNotBlank() }
@@ -359,7 +385,7 @@ internal class DesktopAppModel(
             }
             var seen = state.value.environment?.id
             var sawWorking = !needsSwitch
-            combine(client.state, _working, _connectionAttempt, _sshLogin, _sshHostKey) { st, busy, attempt, login, hostKey ->
+            combine(state, _working, _connectionAttempt, _sshLogin, _sshHostKey) { st, busy, attempt, login, hostKey ->
                 DesktopInboxSwitchSnapshot(
                     envId = st.environment?.id,
                     connection = st.connection,
@@ -865,18 +891,18 @@ internal class DesktopAppModel(
     private val issueStartController = IssueStartController(scope, { client.state.value },
         { key -> composerDraftStore.get(key)?.text }, { key, text -> composerDraftStore.updateText(key, text) }, { composerDraftStore.awaitLoaded() })
     val issueStart = issueStartController.request
-    val screenSessions = ScreenSessionCoordinator(scope, client)
-    val fileDownloads = FileDownloadCoordinator(scope, client, downloadStore)
-    val portForwards = PortForwardCoordinator(scope, client, clock = ::platformElapsedRealtime) { _notice.value = it }
-    val handoff = HandoffController(scope, client, track = { block -> mutationsInFlight.tracked { block() } }, notify = { _notice.value = it })
-    val workspaceRecovery = WorkspaceRecoveryController(scope, client)
-    val workspaceMoves = WorkspaceMoveController(scope, client, track = { block -> mutationsInFlight.tracked { block() } }, notify = { _notice.value = it })
-    val mcpSignIn = McpSignInController(scope, client, track = { block -> mutationsInFlight.tracked { block() } })
+    val screenSessions = ScreenSessionCoordinator(scope, clientSlot)
+    val fileDownloads = FileDownloadCoordinator(scope, clientSlot, downloadStore)
+    val portForwards = PortForwardCoordinator(scope, clientSlot, clock = ::platformElapsedRealtime) { _notice.value = it }
+    val handoff = HandoffController(scope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } }, notify = { _notice.value = it })
+    val workspaceRecovery = WorkspaceRecoveryController(scope, clientSlot)
+    val workspaceMoves = WorkspaceMoveController(scope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } }, notify = { _notice.value = it })
+    val mcpSignIn = McpSignInController(scope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } })
 
     private val pendingDraftAttachmentKeys = ConcurrentHashMap<String, String>()
     @Volatile private var draftLaunchInFlight = false
     private val composerClient = DesktopComposerDraftSettlingClient(
-        inner = DesktopMutationTrackingClient(client, mutationsInFlight),
+        inner = DesktopMutationTrackingClient(clientSlot, mutationsInFlight),
         store = composerDraftStore,
         onLaunchActiveChanged = { draftLaunchInFlight = it },
         onLaunchAttachmentsSucceeded = { uploaded ->
@@ -970,10 +996,9 @@ internal class DesktopAppModel(
     }
 
     init {
-        client.setAppForeground(true)
         scope.launch { drafts.sendFailed.collect { _sendFailed.tryEmit(Unit) } }
         scope.launch {
-            client.state
+            state
                 .distinctUntilChanged { old, new ->
                     old.environment?.id == new.environment?.id &&
                         old.connection == new.connection &&
@@ -990,7 +1015,7 @@ internal class DesktopAppModel(
                 }
         }
         scope.launch {
-            client.state
+            state
                 .distinctUntilChanged { old, new ->
                     old.environment?.id == new.environment?.id &&
                         old.environment?.name == new.environment?.name &&
@@ -1006,7 +1031,7 @@ internal class DesktopAppModel(
         }
         scope.launch { _environments.collect(inboxController::onEnvironmentsChanged) }
         scope.launch {
-            client.state
+            state
                 .map { it.environment?.id to it.connection }
                 .distinctUntilChanged()
                 .collect { (envId, conn) ->
@@ -1023,7 +1048,7 @@ internal class DesktopAppModel(
             prefs.getLastThreadId(envId)?.let { tid -> restoreThreadSnapshotInBackground(envId, tid) }
         }
         scope.launch {
-            client.state.map { it.environment?.id }.distinctUntilChanged().collect {
+            state.map { it.environment?.id }.distinctUntilChanged().collect {
                 _settingsNotice.value = null
                 usageController.reset()
                 issuesController.reset()
@@ -1032,13 +1057,13 @@ internal class DesktopAppModel(
             }
         }
         scope.launch {
-            client.state.map { Triple(it.connection, it.issuesSupported, it.issueLinkedThreadsSupported) }.distinctUntilChanged().collect { (connection, issuesOn, _) ->
+            state.map { Triple(it.connection, it.issuesSupported, it.issueLinkedThreadsSupported) }.distinctUntilChanged().collect { (connection, issuesOn, _) ->
                 if (connection == ConnectionStatus.Connected && !issuesOn) { issuesController.reset(); issueDetailController.reset() }
                 issuesController.syncLive(); issueDetailController.syncLive()
             }
         }
         scope.launch {
-            client.state
+            state
                 .map { Triple(stopKey(it.environment?.id, it.selectedThreadId), it.canStop, it.queueSignature()) }
                 .distinctUntilChanged()
                 .collect { (key, canStop, signature) ->
@@ -1046,9 +1071,9 @@ internal class DesktopAppModel(
                     queueGuard.onState(key) { signature }
                 }
         }
-        scope.launch { client.shellCheckpointed.collect(shellCacheWriter::changed) }
+        scope.launch { clientSlot.shellCheckpointed.collect(shellCacheWriter::changed) }
         scope.launch {
-            client.threadSnapshotUpdated.collect { (envId, threadId) ->
+            clientSlot.threadSnapshotUpdated.collect { (envId, threadId) ->
                 if (_environments.value.none { it.id == envId }) return@collect
                 if (prefs.getLastThreadId(envId) != threadId) {
                     prefs.setLastThreadId(envId, threadId)
@@ -1061,7 +1086,7 @@ internal class DesktopAppModel(
                 }
             }
         }
-        scope.launch { client.routeHints.collect { learnRoutes(it) } }
+        scope.launch { clientSlot.routeHints.collect { learnRoutes(it) } }
         scope.launch {
             mcpSignIn.pageOpens.collect { page ->
                 val url = mcpSignIn.pageToOpen(page) ?: return@collect
@@ -1078,7 +1103,7 @@ internal class DesktopAppModel(
             }
         }
         scope.launch {
-            client.state.map { it.connection to it.environment?.id }.distinctUntilChanged().collect { (connection, id) ->
+            state.map { it.connection to it.environment?.id }.distinctUntilChanged().collect { (connection, id) ->
                 if (id != null && (connection == ConnectionStatus.Disconnected || connection == ConnectionStatus.Error)) {
                     shellCacheWriter.flush(id)
                     connectionDropped(id)
@@ -1276,14 +1301,90 @@ internal class DesktopAppModel(
         liveEnvironment = null
         tunnelMonitor?.cancel(); tunnelMonitor = null
         client.disconnect()
-        tunnel?.let { active -> tunnel = null; withContext(NonCancellable + Dispatchers.IO) { active.close() } }
+        val closing = tunnel; tunnel = null
+        val handle = clientSlot.handle
+        withContext(NonCancellable + Dispatchers.IO) {
+            handle.closeSshOnly()
+            closing?.close()
+        }
+    }
+
+    /**
+     * Parks the current foreground [LiveClientHandle] back into [inboxController]'s persistent pool
+     * when switching to another scoped machine so its WebSocket & SSH tunnel stay live.
+     */
+    private suspend fun parkOrDisconnectCurrent(nextEnvironmentId: String? = null) {
+        val currentEnv = state.value.environment
+        val currentLive = state.value.connection == ConnectionStatus.Connected
+        val canPark = currentEnv != null &&
+            currentEnv.id != nextEnvironmentId &&
+            currentEnv.id in _scopedMachineIds.value &&
+            currentLive
+        if (!canPark) {
+            disconnectCurrent()
+            return
+        }
+        liveEnvironment = null
+        tunnelMonitor?.cancel(); tunnelMonitor = null
+        val detachedTunnel = tunnel
+        tunnel = null
+        val oldHandle = clientSlot.handle
+        if (detachedTunnel != null && oldHandle.sshEndpoint == null) {
+            oldHandle.sshEndpoint = InboxSshEndpoint(detachedTunnel.baseUrl) { runCatching { detachedTunnel.close() } }
+        }
+        val fresh = clientSlot.newFreshHandle()
+        val previous = clientSlot.swap(fresh)
+        inboxController.onClientState(state.value)
+        inboxController.parkLiveSession(currentEnv!!, previous)
+    }
+
+    /**
+     * Zero-handshake hot swap to an already-connected (or connecting) pooled [LiveClientHandle].
+     * Returns true when promoted from the pool (keeping the previous scoped machine live in pool).
+     */
+    private fun tryHotSwapToPooled(environment: SavedEnvironment): Boolean {
+        val pooled = inboxController.checkoutLiveSession(environment.id) ?: return false
+        val pooledState = pooled.client.state.value
+        val usable = pooledState.connection == ConnectionStatus.Connected ||
+            pooledState.connection == ConnectionStatus.Connecting ||
+            pooledState.connection == ConnectionStatus.Reconnecting
+        if (!usable) {
+            scope.launch(Dispatchers.IO) { runCatching { pooled.close() } }
+            return false
+        }
+        val currentEnv = state.value.environment
+        val currentLive = state.value.connection == ConnectionStatus.Connected
+        val shouldParkCurrent = currentEnv != null &&
+            currentEnv.id != environment.id &&
+            currentEnv.id in _scopedMachineIds.value &&
+            currentLive
+        autoReconnectJob?.cancel(); autoReconnectJob = null
+        portForwards.releaseAll()
+        tunnelMonitor?.cancel(); tunnelMonitor = null
+        val detachedTunnel = tunnel
+        tunnel = null
+        val oldHandle = clientSlot.handle
+        if (detachedTunnel != null && oldHandle.sshEndpoint == null) {
+            oldHandle.sshEndpoint = InboxSshEndpoint(detachedTunnel.baseUrl) { runCatching { detachedTunnel.close() } }
+        }
+        val previous = clientSlot.swap(pooled)
+        val latestEnv = _environments.value.firstOrNull { it.id == environment.id } ?: environment
+        selectedEnvironment = latestEnv.forStorage()
+        liveEnvironment = if (state.value.connection == ConnectionStatus.Connected) selectedEnvironment else null
+        inboxController.onClientState(state.value)
+        if (shouldParkCurrent) {
+            inboxController.parkLiveSession(currentEnv!!, previous)
+        } else {
+            scope.launch(Dispatchers.IO) { runCatching { previous.close() } }
+        }
+        return true
     }
 
     private class DesktopSshLoginRequired(val input: SshConnectionInput) : Exception()
 
     private suspend fun connectThroughPlan(requested: SavedEnvironment, interactive: Boolean = true) {
         portForwards.releaseAll()
-        disconnectCurrent()
+        parkOrDisconnectCurrent(requested.id)
         val environment = _environments.value.firstOrNull { it.id == requested.id } ?: throw DesktopMachineRemovedException()
         restoreShellCacheInBackground(environment.id)
         prefs.getLastThreadId(environment.id)?.let { restoreThreadSnapshotInBackground(environment.id, it) }
@@ -1367,11 +1468,13 @@ internal class DesktopAppModel(
             if (_environments.value.none { it.id == configured.id }) throw DesktopMachineRemovedException()
             selectedEnvironment = _environments.value.firstOrNull { it.id == configured.id } ?: configured.forStorage()
             tunnel = opened; adopted = true
+            clientSlot.handle.sshEndpoint = InboxSshEndpoint(opened.baseUrl) { runCatching { opened.close() } }
             tunnelMonitor = scope.launch {
                 opened.active.filter { !it }.first()
                 connectionMutex.withLock {
                     if (tunnel === opened) {
                         client.disconnect(); tunnel = null
+                        clientSlot.handle.closeSshOnly()
                         withContext(NonCancellable + Dispatchers.IO) { opened.close() }
                         _notice.value = l10n("SSH tunnel closed.", "SSH 隧道已断开。")
                     }
@@ -1450,10 +1553,13 @@ internal class DesktopAppModel(
 
     fun selectMachine(environment: SavedEnvironment) {
         if (pendingOpen?.environmentId != environment.id) dropPendingOpen()
+        if (state.value.environment?.id == environment.id && state.value.connection == ConnectionStatus.Connected) return
+        if (tryHotSwapToPooled(environment)) return
         connectMachineInternal(environment)
     }
 
     private fun connectMachineInternal(environment: SavedEnvironment) {
+        if (tryHotSwapToPooled(environment)) return
         connectionAction(l10n("Could not connect to ${environment.name}.", "无法连接到 ${environment.name}。")) {
             val latest = _environments.value.firstOrNull { it.id == environment.id } ?: environment
             connectThroughPlan(latest, interactive = true)
@@ -2136,7 +2242,7 @@ internal class DesktopAppModel(
         val closing = tunnel; tunnel = null
         if (closing != null) runCatching { closing.close() }
         shellCacheWriter.close(state.value.environment?.id)
-        client.close()
+        clientSlot.close()
         scope.cancel()
     }
 

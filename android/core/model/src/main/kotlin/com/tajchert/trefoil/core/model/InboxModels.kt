@@ -79,6 +79,7 @@ data class InboxMachineSnapshot(
     val isLive: Boolean,
     val isRefreshing: Boolean = false,
     val errorMessage: String? = null,
+    val providers: List<ProviderInstance> = emptyList(),
 )
 
 /** Aggregated cross-machine inbox state produced purely from machine shell snapshots. */
