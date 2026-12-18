@@ -404,7 +404,7 @@ class T3Client(
             retainedRawThreads.remove(id)
             retainedRawThreads[id] = rawShellThreads
             environmentStates.remove(id)
-            environmentStates[id] = current.copy(canWrite = false, canWriteThreads = false, canWriteSettings = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = null, screens = ScreenCatalog(), localServers = LocalServerCatalog(), portForwards = emptyList(), promptSuggestion = null, inspector = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, hostPressure = null, canManageProviders = false, usageAccessAnswers = null, serverSettings = ServerSettingsState(), threads = visibleShellThreads(rawShellThreads, false), olderSettled = current.olderSettled?.idle(), archived = current.archived.idle(), threadGroupsSupported = false, threadGroupsEnabled = false)
+            environmentStates[id] = current.copy(canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = null, screens = ScreenCatalog(), localServers = LocalServerCatalog(), portForwards = emptyList(), promptSuggestion = null, inspector = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), hostPressure = null, canManageProviders = false, usageAccessAnswers = null, serverSettings = ServerSettingsState(), threads = visibleShellThreads(rawShellThreads, false), olderSettled = current.olderSettled?.idle(), archived = current.archived.idle(), threadGroupsSupported = false, threadGroupsEnabled = false)
             evictRetained()
         }
     }
@@ -768,7 +768,7 @@ class T3Client(
             projection = JsonObject(emptyMap())
             // The inspector's stream ended with the old connection; a reconnect to the same environment keeps its stale rows.
             val staleInspector = state.value.inspector?.takeIf { state.value.environment?.id == environment.id }?.copy(ready = false)
-            update { retained.copy(inspector = staleInspector, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, hostPressure = null, canManageProviders = false, usageAccessAnswers = null, environment = environment, connection = ConnectionStatus.Connecting, canWrite = false, canWriteThreads = false, canWriteSettings = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = null, settlementUndo = null, threadActionsConfigured = false, activeRoute = null,
+            update { retained.copy(inspector = staleInspector, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), hostPressure = null, canManageProviders = false, usageAccessAnswers = null, environment = environment, connection = ConnectionStatus.Connecting, canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = null, settlementUndo = null, threadActionsConfigured = false, activeRoute = null,
                 localServers = LocalServerCatalog(), previewTunnelSetting = null, previewTunnelDisabled = false, portForwards = emptyList(), promptSuggestion = null, threads = shownShellThreads(rawShellThreads, false), olderSettled = retained.olderSettled?.let { if (shellExtras.isEmpty) it.copy(pages = emptyMap()) else it.idle() }, archived = if (retained.environment?.id == environment.id) retained.archived.idle() else ArchivedThreadsState(), threadGroupsSupported = false, threadGroupsEnabled = false) }
         }
         // Set once the session check succeeded: any later failure is [ConnectFailure.AfterSession].
@@ -786,6 +786,7 @@ class T3Client(
                 (session["scopes"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty())
             val mayWriteSourceControl = permissions?.any { (it as? JsonPrimitive)?.contentOrNull == "source-control:write" } == true
             val mayWriteAccess = permissions?.any { (it as? JsonPrimitive)?.contentOrNull == "access:write" } == true
+            val mayReadAccess = mayWriteAccess || permissions?.any { (it as? JsonPrimitive)?.contentOrNull == "access:read" } == true
             val ticket = if (environment.id in legacyTicketEnvironments) {
                 ticketRequest("/api/auth/websocket-ticket")
             } else {
@@ -893,6 +894,8 @@ class T3Client(
             val pullRequestChecksCapable = (config.obj("environment").obj("capabilities")["pullRequestChecks"] as? JsonPrimitive)?.booleanOrNull == true
             val issues = (config.obj("environment").obj("capabilities")["issues"] as? JsonPrimitive)?.booleanOrNull == true
             val handoffSupported = threadHandoffSupported(config)
+            val peerLinksCapable = peerLinksSupported(config)
+            val peerLinkPairingCodesCapable = peerLinkPairingCodesSupported(config)
             val workspaceMoves = threadWorkspaceMovesSupported(config)
             val envJson = config.obj("environment")
             val envCaps = envJson.obj("capabilities")
@@ -931,7 +934,7 @@ class T3Client(
                 update { it.copy(canManageProviders = mayManageProviders, usageAccessAnswers = settingsProviderInstances?.let(::usageAccessAnswers)) }
                 // An early shell synchronized before its origin was known has a checkpoint without its cursor.
                 if (shellSynced) checkpointShell(marker = false)
-                update { it.copy(connection = ConnectionStatus.Connected, threadActionsConfigured = true, activeRoute = route, canReadUsage = mayReadUsage, models = models, providers = providers, providerCommands = commands, defaultRuntimeMode = defaultMode, defaultThreadEnvMode = defaultEnvMode, defaultModelSelection = defaultModel, projectDefaults = projectDefaults, modelPreferences = preferences, serverSettings = parsedServerSettings, serverVersion = serverVer, serverDatabaseMigration = serverDbMigration, npmReleaseLookupSupported = npmReleaseLookup, serverSelfUpdateCapability = serverSelfUpdateCap, threadStopSupported = threadStop, sideChatsSupported = sideChats, threadWorkspaceMovesSupported = workspaceMoves, issuesSupported = issues, issueLinkedThreadsSupported = issueLinkedThreads, pullRequestsSupported = pullRequestsCapable, pullRequestChecksSupported = pullRequestChecksCapable, threadHandoffSupported = handoffSupported, canWriteSourceControl = mayWriteSourceControl, canWriteAccess = mayWriteAccess, previewTunnelSetting = tunnel.capability, previewTunnelDisabled = tunnel.disabled,
+                update { it.copy(connection = ConnectionStatus.Connected, threadActionsConfigured = true, activeRoute = route, canReadUsage = mayReadUsage, models = models, providers = providers, providerCommands = commands, defaultRuntimeMode = defaultMode, defaultThreadEnvMode = defaultEnvMode, defaultModelSelection = defaultModel, projectDefaults = projectDefaults, modelPreferences = preferences, serverSettings = parsedServerSettings, serverVersion = serverVer, serverDatabaseMigration = serverDbMigration, npmReleaseLookupSupported = npmReleaseLookup, serverSelfUpdateCapability = serverSelfUpdateCap, threadStopSupported = threadStop, sideChatsSupported = sideChats, threadWorkspaceMovesSupported = workspaceMoves, issuesSupported = issues, issueLinkedThreadsSupported = issueLinkedThreads, pullRequestsSupported = pullRequestsCapable, pullRequestChecksSupported = pullRequestChecksCapable, threadHandoffSupported = handoffSupported, peerLinksSupported = peerLinksCapable, peerLinkPairingCodesSupported = peerLinkPairingCodesCapable, directEndpointUrls = endpoints.orEmpty().map { e -> e.httpBaseUrl }, canWriteSourceControl = mayWriteSourceControl, canReadAccess = mayReadAccess, canWriteAccess = mayWriteAccess, previewTunnelSetting = tunnel.capability, previewTunnelDisabled = tunnel.disabled,
                     threadGroupsSupported = threadGroupsSupported, threadGroupsEnabled = groupsEnabled, threads = shownShellThreads(rawShellThreads, groupsEnabled),
                     selectedModel = it.selectedModel?.let { selected -> models.firstOrNull { m -> m.instanceId == selected.instanceId && m.model == selected.model } ?: selected }) }
                 // Route hints (a second config snapshot and the link-state read) would compete with the snapshot on a slow
@@ -1053,6 +1056,7 @@ class T3Client(
         // A later snapshot carries T3's fully resolved list (it sends one only when that list differs).
         if (endpoints == directEndpoints) return
         directEndpoints = endpoints; endpointsProvisional = false
+        update { it.copy(directEndpointUrls = endpoints.map { e -> e.httpBaseUrl }) }
         if (initialHintSent) hints.tryEmit(RouteHints(environmentId, endpoints, TunnelHint.Unknown))
     }
 
@@ -1503,7 +1507,7 @@ class T3Client(
         undoPlan = null; pendingModelSelections = null; serverPreferences = ModelPreferences(); pendingFavorites.clear(); pendingHiddenModels.clear()
         olderCountJob?.cancel(); olderCountJob = null
         threadGroupsEnabled = false
-        update { it.copy(connection =ConnectionStatus.Error, canWrite = false, canWriteThreads = false, canWriteSettings = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = message, threadActionsConfigured = false, settlementUndo = null, activeRoute = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, hostPressure = null, issuesSupported = false, issueLinkedThreadsSupported = false, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false, threads = shownShellThreads(rawShellThreads, false), olderSettled = it.olderSettled?.idle(), archived = it.archived.idle()) }
+        update { it.copy(connection =ConnectionStatus.Error, canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = message, threadActionsConfigured = false, settlementUndo = null, activeRoute = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), hostPressure = null, issuesSupported = false, issueLinkedThreadsSupported = false, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false, threads = shownShellThreads(rawShellThreads, false), olderSettled = it.olderSettled?.idle(), archived = it.archived.idle()) }
         pending.values.forEach { it.completeExceptionally(IllegalStateException(message)) }; pending.clear()
         streams.clear(); endCommandOutputStreams(); heartbeat?.cancel(); stopReplyWatch(); socket?.cancel(); socket = null
         pullRequestSessionLost()
@@ -1537,7 +1541,7 @@ class T3Client(
         undoPlan = null; pendingModelSelections = null; serverPreferences = ModelPreferences(); pendingFavorites.clear(); pendingHiddenModels.clear()
         olderCountJob?.cancel(); olderCountJob = null
         threadGroupsEnabled = false
-        update { it.copy(connection =ConnectionStatus.Disconnected, canWrite = false, canWriteThreads = false, canWriteSettings = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = reason ?: it.error, threadActionsConfigured = false, settlementUndo = null, activeRoute = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, hostPressure = null, issuesSupported = false, issueLinkedThreadsSupported = false, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false, threads = shownShellThreads(rawShellThreads, false), olderSettled = it.olderSettled?.idle(), archived = it.archived.idle()) }
+        update { it.copy(connection =ConnectionStatus.Disconnected, canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = reason ?: it.error, threadActionsConfigured = false, settlementUndo = null, activeRoute = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), hostPressure = null, issuesSupported = false, issueLinkedThreadsSupported = false, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false, threads = shownShellThreads(rawShellThreads, false), olderSettled = it.olderSettled?.idle(), archived = it.archived.idle()) }
     }
 
     private fun usageEnvironment(): SavedEnvironment {
@@ -3888,6 +3892,147 @@ class T3Client(
             throw LinkRequestRefused("Could not answer the link request. Try again.")
         }
     }
+    /** Lists linked environments configured on this host (`peerLinks.list`); requires `access:read`. */
+    override suspend fun listPeerLinks(): List<PeerLinkSummary> {
+        val epoch = synchronized(lifecycleLock) {
+            val current = state.value
+            if (socket == null || current.connection != ConnectionStatus.Connected) {
+                throw PeerLinkRefused("Connect to this machine first.")
+            }
+            if (!current.peerLinksSupported) {
+                throw PeerLinkRefused("This server does not support linked environments.", reason = "disabled")
+            }
+            if (!current.canReadAccess) {
+                throw PeerLinkRefused("This session cannot read linked environments.")
+            }
+            generation
+        }
+        val reply = try {
+            rpc("peerLinks.list", buildJsonObject {}, epoch, timeoutMillis = 20_000L)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: ServerRejected) {
+            throw peerLinkRefusal(error.error, "Could not load linked environments.")
+        } catch (_: RequestTimedOut) {
+            throw PeerLinkRefused("Loading linked environments timed out. Try again.")
+        } catch (_: Exception) {
+            throw PeerLinkRefused("Could not load linked environments.")
+        }
+        check(epoch == generation) { "Connection changed; try again." }
+        return parsePeerLinkList(reply)
+    }
+    /** Links this host to another environment (`peerLinks.link`); pairing codes are never logged or surfaced. */
+    override suspend fun createPeerLink(request: PeerLinkCreateRequest): PeerLinkSummary {
+        if (request.url.isBlank()) throw PeerLinkRefused("Enter the other machine's address first.")
+        if (request.pairingCode.isBlank()) throw PeerLinkRefused("Enter a pairing code first.")
+        val epoch = synchronized(lifecycleLock) {
+            val current = state.value
+            if (socket == null || current.connection != ConnectionStatus.Connected) {
+                throw PeerLinkRefused("Reconnect to link another machine.")
+            }
+            if (!current.peerLinksSupported) {
+                throw PeerLinkRefused("This server does not support linked environments.", reason = "disabled")
+            }
+            if (!current.canWriteAccess) {
+                throw PeerLinkRefused("This session cannot manage linked environments (missing access:write).")
+            }
+            generation
+        }
+        val payload = peerLinkCreatePayload(request)
+        val reply = try {
+            rpc("peerLinks.link", payload, epoch, timeoutMillis = 25_000L)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: ServerRejected) {
+            throw peerLinkRefusal(error.error, "Could not link the environment.")
+        } catch (_: RequestTimedOut) {
+            throw PeerLinkRefused("Linking timed out while reaching the other machine.")
+        } catch (_: Exception) {
+            throw PeerLinkRefused("Could not link the environment.")
+        }
+        check(epoch == generation) { "Connection changed; try again." }
+        return parsePeerLinkSummary(reply, defaultStatus = PeerLinkStatus.Reachable)
+            ?: throw PeerLinkRefused("Linked environment reply was incomplete.")
+    }
+    /** Removes a link to [environmentId] (`peerLinks.unlink`). */
+    override suspend fun removePeerLink(environmentId: String): PeerLinkRemoveResult {
+        val targetId = environmentId.trim()
+        if (targetId.isEmpty()) throw PeerLinkRefused("Missing linked machine id.")
+        val epoch = synchronized(lifecycleLock) {
+            val current = state.value
+            if (socket == null || current.connection != ConnectionStatus.Connected) {
+                throw PeerLinkRefused("Reconnect to unlink this machine.")
+            }
+            if (!current.canWriteAccess) {
+                throw PeerLinkRefused("This session cannot manage linked environments (missing access:write).")
+            }
+            generation
+        }
+        val reply = try {
+            rpc("peerLinks.unlink", peerLinkRemovePayload(targetId), epoch, timeoutMillis = requestTimeoutMillis)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: ServerRejected) {
+            throw peerLinkRefusal(error.error, "Could not unlink the environment.")
+        } catch (_: RequestTimedOut) {
+            throw PeerLinkRefused("Unlinking timed out. Try again.")
+        } catch (_: Exception) {
+            throw PeerLinkRefused("Could not unlink the environment.")
+        }
+        check(epoch == generation) { "Connection changed; try again." }
+        return parsePeerLinkRemoveResult(reply)
+    }
+    /**
+     * Mints a one-use `peer-link` pairing code on this connected host (`POST /api/auth/pairing-token`).
+     * Never logs or surfaces the minted credential in errors.
+     */
+    override suspend fun mintPeerPairingCode(access: PeerLinkAccess): String {
+        val (environment, base) = synchronized(lifecycleLock) {
+            val current = state.value
+            if (socket == null || current.connection != ConnectionStatus.Connected) {
+                throw PeerPairingCodeUnavailable("The environment is not connected.")
+            }
+            if (!current.peerLinkPairingCodesSupported) {
+                throw PeerPairingCodeUnavailable("This server does not support automatic peer-link pairing codes.")
+            }
+            if (!current.canWriteAccess) {
+                throw PeerPairingCodeUnavailable(
+                    "Your session on this machine cannot create pairing codes.",
+                    notAllowed = true,
+                )
+            }
+            val env = current.environment ?: throw PeerPairingCodeUnavailable("The environment is not connected.")
+            val active = activeBase ?: throw PeerPairingCodeUnavailable("No active route is available.")
+            env to active
+        }
+        val endpoint = base.resolve("/api/auth/pairing-token")
+            ?: throw PeerPairingCodeUnavailable("Could not resolve pairing endpoint.")
+        val reply = try {
+            authorizedFetch(
+                environment = environment,
+                method = "POST",
+                url = endpoint,
+                timeoutMillis = 8_000L,
+                body = peerPairingCredentialPayload(access),
+            )
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: HttpFailure) {
+            val forbidden = error.status == 401 || error.status == 403
+            throw PeerPairingCodeUnavailable(
+                message = if (forbidden) {
+                    "Your session there cannot create pairing codes. Paste a code from there instead."
+                } else {
+                    "Could not get a pairing code from there. Paste a code from there instead."
+                },
+                notAllowed = forbidden,
+            )
+        } catch (_: Exception) {
+            throw PeerPairingCodeUnavailable("Could not get a pairing code from there. Paste a code from there instead.")
+        }
+        return parsePeerPairingCodeResult(reply, expectedAccess = access)
+            ?: throw PeerPairingCodeUnavailable("The environment did not issue a valid peer-link code.")
+    }
     /** Answers a pending `feedback_request` card (`agentFeedback.answerRequest`). */
     override suspend fun answerFeedbackRequest(threadId: String, turnItemId: String, send: Boolean, includeConversation: Boolean): Unit = mutating {
         val epoch = synchronized(lifecycleLock) {
@@ -5439,7 +5584,7 @@ class T3Client(
         retainedRawThreads[id] = shell.threads
         if (shown) { rawShellThreads = shell.threads; threadGroupsEnabled = false }
         val restored = base.copy(projects = shell.projects, threads = visibleShellThreads(shell.threads, groupsEnabled = false), shellLoaded = true, shellLive = false,
-            canWrite = false, canWriteThreads = false, canWriteSettings = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, canRead = false, canReadUsage = false, busy = false, promptSuggestion = null, hostPressure = null, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false)
+            canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, pullRequestsSupported = false, pullRequestChecksSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), canRead = false, canReadUsage = false, busy = false, promptSuggestion = null, hostPressure = null, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false)
         if (shown) mutable.value = restored
         environmentStates.remove(id)
         environmentStates[id] = restored

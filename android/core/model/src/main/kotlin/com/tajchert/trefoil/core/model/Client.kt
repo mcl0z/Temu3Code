@@ -534,8 +534,16 @@ data class ClientState(
     val threadGroupsSupported: Boolean = false,
     /** Server `settings.threadGroupsEnabled` (JSON `true` only); off until config loads and on disconnect. */
     val threadGroupsEnabled: Boolean = false,
+    /** Session grants `access:read` scope (or `access:write`), allowing `peerLinks.list`. */
+    val canReadAccess: Boolean = false,
     /** Session grants `access:write` scope. */
     val canWriteAccess: Boolean = false,
+    /** Server supports `capabilities.peerLinks` and linked environments are not disabled by settings/policy. */
+    val peerLinksSupported: Boolean = false,
+    /** Server supports `capabilities.peerLinkPairingCodes` (automatic one-time pairing codes for linking). */
+    val peerLinkPairingCodesSupported: Boolean = false,
+    /** Server-reported HTTP base URLs (`config.directEndpoints`), useful when linking another machine back here. */
+    val directEndpointUrls: List<String> = emptyList(),
     /** Live server settings mirrored from config snapshot and `settingsUpdated`. */
     val serverSettings: ServerSettingsState = ServerSettingsState(),
     /** Connected T3 Code server version reported in `config.environment.serverVersion`. */
@@ -803,6 +811,14 @@ interface TrefoilClient {
     suspend fun answerSecretRequest(threadId: String, turnItemId: String, answer: SecretRequestAnswer) { error("Secret requests are unavailable") }
     /** Answers a pending `link_request` card (`peerLinks.answerRequest`); pairing codes are never logged. */
     suspend fun answerLinkRequest(threadId: String, turnItemId: String, answer: LinkRequestAnswer) { error("Link requests are unavailable") }
+    /** Lists linked environments configured on this host (`peerLinks.list`); requires `access:read`. */
+    suspend fun listPeerLinks(): List<PeerLinkSummary> { throw PeerLinkRefused("Linked environments are unavailable") }
+    /** Links this host to another environment (`peerLinks.link`); requires `access:write`. Pairing codes are never logged. */
+    suspend fun createPeerLink(request: PeerLinkCreateRequest): PeerLinkSummary { throw PeerLinkRefused("Linked environments are unavailable") }
+    /** Removes a link to [environmentId] (`peerLinks.unlink`); requires `access:write`. */
+    suspend fun removePeerLink(environmentId: String): PeerLinkRemoveResult { throw PeerLinkRefused("Linked environments are unavailable") }
+    /** Mints a one-use `peer-link` pairing code on this host (`POST /api/auth/pairing-token`); requires `access:write` and `peerLinkPairingCodes`. */
+    suspend fun mintPeerPairingCode(access: PeerLinkAccess): String { throw PeerPairingCodeUnavailable("Automatic pairing codes are unavailable") }
     /** Answers a pending `feedback_request` card (`agentFeedback.answerRequest`). */
     suspend fun answerFeedbackRequest(threadId: String, turnItemId: String, send: Boolean, includeConversation: Boolean = false) { error("Feedback requests are unavailable") }
     /** Dispatches `thread.model-selection.set` for the selected thread. */

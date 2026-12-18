@@ -2139,6 +2139,14 @@ class TrefoilViewModel internal constructor(
     }
     /** Thread moves to linked machines (`threadHandoff.*`); each start or answer is a counted mutation, sent once. */
     val handoff = HandoffController(viewModelScope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } }, notify = { _notice.value = it })
+    /** Linked environments (`peerLinks.*`) management & one-tap bidirectional pairing across saved machines. */
+    val peerLinks = PeerLinksController(
+        scope = viewModelScope,
+        client = clientSlot,
+        withTargetClient = { target, block -> inboxController.withConnectedClient(target, block) },
+        directEndpointUrlsOf = inboxController::directEndpointUrls,
+        onLinksChanged = handoff::invalidateOptions,
+    )
     /** "Open on <machine>": a moved thread's continuation, opened like a notification tap (saved machines only). */
     fun openHandoffThread(environmentId: String, threadId: String) = openThreadFromNotification(OpenThreadRequest(environmentId, threadId))
     private val _sideChat = MutableStateFlow(SideChatState())

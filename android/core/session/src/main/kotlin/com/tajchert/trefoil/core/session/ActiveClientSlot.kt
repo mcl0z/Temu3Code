@@ -176,6 +176,10 @@ class ActiveClientSlot(
         client.answerSecretRequest(threadId, turnItemId, answer)
     override suspend fun answerLinkRequest(threadId: String, turnItemId: String, answer: LinkRequestAnswer) =
         client.answerLinkRequest(threadId, turnItemId, answer)
+    override suspend fun listPeerLinks() = client.listPeerLinks()
+    override suspend fun createPeerLink(request: PeerLinkCreateRequest) = client.createPeerLink(request)
+    override suspend fun removePeerLink(environmentId: String) = client.removePeerLink(environmentId)
+    override suspend fun mintPeerPairingCode(access: PeerLinkAccess) = client.mintPeerPairingCode(access)
     override suspend fun answerFeedbackRequest(threadId: String, turnItemId: String, send: Boolean, includeConversation: Boolean) =
         client.answerFeedbackRequest(threadId, turnItemId, send, includeConversation)
     override suspend fun setModel(model: ModelOption) = client.setModel(model)

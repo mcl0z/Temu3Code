@@ -160,6 +160,7 @@ import com.tajchert.trefoil.ui.platform.rememberPlatformBackAction
 import com.tajchert.trefoil.ui.settings.ClientAppearanceSettings
 import com.tajchert.trefoil.ui.settings.SettingsActions
 import com.tajchert.trefoil.ui.settings.SettingsScreen
+import com.tajchert.trefoil.ui.settings.SettingsSection
 import com.tajchert.trefoil.ui.settings.SideThreadOpenMode
 import com.tajchert.trefoil.ui.settings.UI_ZOOM_STEP
 import com.tajchert.trefoil.ui.settings.normalizeUiZoom
@@ -586,9 +587,18 @@ fun TrefoilApp(
         val hasUpdateThreadGroup = onUpdateThreadGroup != null
         val inboxNeedsYou = inboxUi.aggregation.totalNeedsYou
         val isDesktop = settingsActions.isDesktop
-        val effectiveSettingsActions = remember(settingsActions, agentNotificationsOnlyWhenNeeded) {
-            if (settingsActions.onAgentNotificationsOnlyWhenNeededChange != null) settingsActions
-            else settingsActions.copy(
+        var settingsSectionRequest by remember { mutableStateOf<Pair<Int, SettingsSection>?>(null) }
+        val openPeerLinksSettings: () -> Unit = remember(handoff) {
+            {
+                handoff.onCloseSheet()
+                settingsSectionRequest = ((settingsSectionRequest?.first ?: 0) + 1) to SettingsSection.PeerLinks
+                latestNavigate(ShellDestination.Settings)
+            }
+        }
+        val effectiveSettingsActions = remember(settingsActions, agentNotificationsOnlyWhenNeeded, savedEnvironments) {
+            val withEnvs = if (settingsActions.savedEnvironments.isNotEmpty()) settingsActions else settingsActions.copy(savedEnvironments = savedEnvironments)
+            if (withEnvs.onAgentNotificationsOnlyWhenNeededChange != null) withEnvs
+            else withEnvs.copy(
                 agentNotificationsOnlyWhenNeeded = agentNotificationsOnlyWhenNeeded,
                 onAgentNotificationsOnlyWhenNeededChange = { latestOnAgentNotificationsOnlyWhenNeededChange(it) },
             )
@@ -1364,7 +1374,12 @@ fun TrefoilApp(
                                         else targetThread.parentThreadId?.let { id -> targetState.threads.firstOrNull { it.id == id } }
                                     }
                                     val targetBackParent = targetParent?.takeIf { targetState.connection == ConnectionStatus.Connected }
-                                    val conversationHandoff = rememberConversationHandoffUi(handoff, targetState, target.threadId)
+                                    val conversationHandoff = rememberConversationHandoffUi(
+                                        handoff = handoff,
+                                        state = targetState,
+                                        threadId = target.threadId,
+                                        onManagePeerLinks = openPeerLinksSettings,
+                                    )
                                     val onConversationBack: (() -> Unit)? = remember(targetBackParent?.id, twoPane) {
                                         when {
                                             targetBackParent != null -> {
@@ -1527,6 +1542,7 @@ fun TrefoilApp(
                         screenFullscreen = screenFullscreen,
                         appearance = appearance,
                         settingsActions = effectiveSettingsActions,
+                        settingsSectionRequest = settingsSectionRequest,
                         limitOrder = limitOrder,
                         onLimitOrderChange = onLimitOrderChange,
                         navigate = navigate,
@@ -1771,6 +1787,7 @@ private fun TrefoilSecondaryRoute(
     screenFullscreen: Boolean,
     appearance: ClientAppearanceSettings,
     settingsActions: SettingsActions,
+    settingsSectionRequest: Pair<Int, SettingsSection>?,
     limitOrder: List<String>,
     onLimitOrderChange: ((List<String>) -> Unit)?,
     navigate: (ShellDestination) -> Unit,
@@ -1860,6 +1877,7 @@ private fun TrefoilSecondaryRoute(
             },
             onBack = { navigate(if (connected) ShellDestination.Threads else ShellDestination.Machines) },
             showBack = !besideRail,
+            openSectionRequest = settingsSectionRequest,
             modifier = modifier.windowInsetsPadding(WindowInsets.systemBars),
         )
     }
@@ -1921,8 +1939,10 @@ private fun rememberConversationHandoffUi(
     handoff: HandoffUi,
     state: ClientState,
     threadId: String?,
+    onManagePeerLinks: (() -> Unit)? = null,
 ): HandoffUi {
     val latestHandoff by rememberUpdatedState(handoff)
+    val latestOnManagePeerLinks by rememberUpdatedState(onManagePeerLinks)
     val sheetOpenForThread = threadId != null && handoff.sheetThreadId == threadId
     val hasHandoffRequest = remember(state.activities) { state.activities.any { it.handoffRequest != null } }
     val selectedHandoff = state.selectedHandoff
@@ -1994,6 +2014,7 @@ private fun rememberConversationHandoffUi(
             canAdopt = canAdopt,
             adoptBlockedReason = adoptBlockedReason,
             onAdopt = { envId, tid -> latestHandoff.onAdopt(envId, tid) },
+            onManagePeerLinks = if (onManagePeerLinks != null) ({ latestOnManagePeerLinks?.invoke() }) else null,
         )
     }
 }

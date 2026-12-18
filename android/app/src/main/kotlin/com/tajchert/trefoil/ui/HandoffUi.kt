@@ -89,6 +89,8 @@ class HandoffUi(
     val canAdopt: Boolean = false,
     val adoptBlockedReason: String? = null,
     val onAdopt: (environmentId: String, threadId: String) -> Unit = { _, _ -> },
+    /** Navigates directly to Settings → Linked machines (`PeerLinks`) so the user can link devices inside Temu3Code. */
+    val onManagePeerLinks: (() -> Unit)? = null,
 )
 
 /**
@@ -239,7 +241,14 @@ private fun PendingHandoffRequest(request: HandoffRequest, ui: HandoffUi) {
                 listOfNotNull(suggested, ui.blockedReason).joinToString(" ").takeIf { it.isNotEmpty() }?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = c.muted) }
                 return@Column
             }
-            HandoffTargetPicker(load, target?.environmentId, enabled = !busy, onPick = { picked = it; pickedProject = null }, onRetry = { ui.onLoadOptions(request.threadId) })
+            HandoffTargetPicker(
+                load = load,
+                selected = target?.environmentId,
+                enabled = !busy,
+                onPick = { picked = it; pickedProject = null },
+                onRetry = { ui.onLoadOptions(request.threadId) },
+                onManagePeerLinks = ui.onManagePeerLinks,
+            )
             if (target != null && target.projectSelectionRequired && request.projectId?.takeIf { target.environmentId == request.environmentId } == null)
                 HandoffProjectPicker(target.projectChoices, pickedProject, enabled = !busy) { pickedProject = it }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -253,7 +262,14 @@ private fun PendingHandoffRequest(request: HandoffRequest, ui: HandoffUi) {
 
 /** "Machine": the linked machines from `threadHandoff.options`; one that cannot take the thread shows why and is disabled. */
 @Composable
-internal fun HandoffTargetPicker(load: HandoffOptionsLoad?, selected: String?, enabled: Boolean, onPick: (String) -> Unit, onRetry: () -> Unit = {}) {
+internal fun HandoffTargetPicker(
+    load: HandoffOptionsLoad?,
+    selected: String?,
+    enabled: Boolean,
+    onPick: (String) -> Unit,
+    onRetry: () -> Unit = {},
+    onManagePeerLinks: (() -> Unit)? = null,
+) {
     val c = Tf.colors
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(tr("Machine", "设备"), style = TrefoilType.meta, color = c.muted)
@@ -265,9 +281,26 @@ internal fun HandoffTargetPicker(load: HandoffOptionsLoad?, selected: String?, e
                 Text(load.message, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = c.red)
                 HandoffButton(tr("Try again", "重试"), onRetry, enabled = enabled, primary = false)
             }
-            is HandoffOptionsLoad.Loaded -> if (load.options.isEmpty())
-                Text(tr("This machine has no linked machines. Link one in Settings on desktop or web.", "此设备暂无已关联设备。请在桌面端或网页端的设置中进行关联。"), style = MaterialTheme.typography.bodySmall, color = c.muted)
-            else load.options.forEach { option ->
+            is HandoffOptionsLoad.Loaded -> if (load.options.isEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        tr(
+                            "This machine has no linked machines yet. Link two saved machines directly in Settings → Linked machines.",
+                            "当前设备还没有已互联的设备。可以直接前往「设置 → 设备互联」一键双向打通。",
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.muted,
+                    )
+                    if (onManagePeerLinks != null) {
+                        HandoffButton(
+                            label = tr("Open Linked machines", "前往设备互联"),
+                            onClick = onManagePeerLinks,
+                            enabled = enabled,
+                            primary = true,
+                        )
+                    }
+                }
+            } else load.options.forEach { option ->
                 HandoffChoiceRow(option.label, option.reason, option.environmentId == selected,
                     enabled = enabled && option.movable, tag = "handoff-target:${option.environmentId}") { onPick(option.environmentId) }
             }
@@ -348,7 +381,14 @@ internal fun ContinueElsewhereContent(threadId: String, ui: HandoffUi) {
         Text(tr("Continue on another machine", "在其他设备上继续"), style = MaterialTheme.typography.titleMedium)
         Text(tr("The thread moves with its conversation and its code, uncommitted changes included. This copy becomes read-only.", "此对话将连同聊天记录与代码（含未提交的更改）一起迁移。当前副本将变为只读。"),
             style = MaterialTheme.typography.bodySmall, color = c.muted)
-        HandoffTargetPicker(load, target?.environmentId, enabled = !busy, onPick = { picked = it; pickedProject = null }, onRetry = { ui.onLoadOptions(threadId) })
+        HandoffTargetPicker(
+            load = load,
+            selected = target?.environmentId,
+            enabled = !busy,
+            onPick = { picked = it; pickedProject = null },
+            onRetry = { ui.onLoadOptions(threadId) },
+            onManagePeerLinks = ui.onManagePeerLinks,
+        )
         if (target != null && target.projectSelectionRequired) HandoffProjectPicker(target.projectChoices, pickedProject, enabled = !busy) { pickedProject = it }
         ui.sheetError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = c.red) }
         Row(Modifier.padding(bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -496,8 +496,9 @@ private fun DesktopAppContent(
     }
     val providerActionBusy by model.providerActionBusy.collectAsState()
     val settingsNotice by model.settingsNotice.collectAsState()
+    val peerLinksState by model.peerLinks.state.collectAsState()
     val openedThread by model.openedThread.collectAsState()
-    val settingsActions = remember(hideTestFiles, providerActionBusy, settingsNotice, model) {
+    val settingsActions = remember(hideTestFiles, providerActionBusy, settingsNotice, peerLinksState, environments, model) {
         SettingsActions(
             onUpdateAppearance = model::updateAppearance,
             onResetAppearance = model::resetAppearance,
@@ -520,9 +521,16 @@ private fun DesktopAppContent(
             onLoadArchivedThreads = model::loadArchivedThreads,
             onUnarchiveThread = { target -> model.threadAction(target, com.tajchert.trefoil.core.model.ThreadAction.Unarchive, null) },
             onDeleteArchivedThread = { target -> model.threadAction(target, com.tajchert.trefoil.core.model.ThreadAction.Delete, null) },
+            peerLinksState = peerLinksState,
+            savedEnvironments = environments,
+            onRefreshPeerLinks = model.peerLinks::refresh,
+            onLinkSavedMachine = model.peerLinks::linkSavedMachine,
+            onLinkManualPeer = model.peerLinks::linkManual,
+            onUnlinkPeer = model.peerLinks::unlink,
+            onClearPeerLinksBanner = model.peerLinks::clearBanner,
             providerActionBusy = providerActionBusy,
             settingsNotice = settingsNotice,
-            appVersionLabel = "v0.37.33",
+            appVersionLabel = "v0.37.34",
         )
     }
 

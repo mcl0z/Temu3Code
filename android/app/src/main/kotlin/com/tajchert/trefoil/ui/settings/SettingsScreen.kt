@@ -59,6 +59,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -86,14 +87,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.tajchert.trefoil.PeerLinksUiState
 import com.tajchert.trefoil.core.model.ArchivedLoadStatus
 import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.ConnectionStatus
 import com.tajchert.trefoil.core.model.ModelKey
 import com.tajchert.trefoil.core.model.ModelOption
+import com.tajchert.trefoil.core.model.PeerLinkAccess
 import com.tajchert.trefoil.core.model.ProviderInstance
 import com.tajchert.trefoil.core.model.RouteKind
 import com.tajchert.trefoil.core.model.RuntimeMode
+import com.tajchert.trefoil.core.model.SavedEnvironment
 import com.tajchert.trefoil.core.model.ThreadTarget
 import com.tajchert.trefoil.ui.BackgroundLivePreviewCard
 import com.tajchert.trefoil.ui.ProviderMark
@@ -157,12 +161,26 @@ data class SettingsActions(
     val onOpenArchivedThread: (environmentId: String, threadId: String) -> Unit = { _, _ -> },
     val onUnarchiveThread: (ThreadTarget) -> Unit = {},
     val onDeleteArchivedThread: (ThreadTarget) -> Unit = {},
+    val peerLinksState: PeerLinksUiState = PeerLinksUiState(),
+    val savedEnvironments: List<SavedEnvironment> = emptyList(),
+    val onRefreshPeerLinks: (force: Boolean) -> Unit = {},
+    val onLinkSavedMachine: (target: SavedEnvironment, access: PeerLinkAccess, bidirectional: Boolean) -> Unit = { _, _, _ -> },
+    val onLinkManualPeer: (
+        rawUrls: String,
+        pairingCode: String,
+        access: PeerLinkAccess,
+        expectedEnvironmentId: String?,
+        expectedLabel: String?,
+        onSuccess: () -> Unit,
+    ) -> Unit = { _, _, _, _, _, _ -> },
+    val onUnlinkPeer: (environmentId: String, label: String) -> Unit = { _, _ -> },
+    val onClearPeerLinksBanner: () -> Unit = {},
     val providerActionBusy: Set<String> = emptySet(),
     val settingsNotice: String? = null,
     val appVersionLabel: String = "v0.28.0-custom.18",
 )
 
-private enum class SettingsGroup {
+internal enum class SettingsGroup {
     Preferences,
     Workspace,
     System,
@@ -175,12 +193,13 @@ private fun SettingsGroup.title(): String = when (this) {
     SettingsGroup.System -> tr("System", "系统")
 }
 
-private enum class SettingsSection(val group: SettingsGroup) {
+internal enum class SettingsSection(val group: SettingsGroup) {
     General(SettingsGroup.Preferences),
     Appearance(SettingsGroup.Preferences),
     Display(SettingsGroup.Preferences),
     Templates(SettingsGroup.Workspace),
     Providers(SettingsGroup.Workspace),
+    PeerLinks(SettingsGroup.Workspace),
     Server(SettingsGroup.Workspace),
     Archived(SettingsGroup.Workspace),
     About(SettingsGroup.System),
@@ -193,6 +212,7 @@ private fun SettingsSection.title(): String = when (this) {
     SettingsSection.Display -> tr("Zoom & typography", "缩放与排版")
     SettingsSection.Templates -> tr("Quick templates", "快捷模板")
     SettingsSection.Providers -> tr("Providers & models", "供应商与模型")
+    SettingsSection.PeerLinks -> tr("Linked machines", "设备互联")
     SettingsSection.Server -> tr("Threads & server", "对话与服务端")
     SettingsSection.Archived -> tr("Archived threads", "已归档对话")
     SettingsSection.About -> tr("Maintenance & about", "维护与关于")
@@ -205,6 +225,7 @@ private fun SettingsSection.subtitle(): String = when (this) {
     SettingsSection.Display -> tr("Page zoom (Ctrl +/-), fonts, weight & reading width", "网页级页面缩放、字体粗细与阅读宽度")
     SettingsSection.Templates -> tr("Composer chips, / commands & variables", "输入框胶囊、/ 模板命令与动态变量")
     SettingsSection.Providers -> tr("Runtime status, upgrades, aliases & visibility", "运行状态、升级、别名与模型管理")
+    SettingsSection.PeerLinks -> tr("Bidirectional linking for thread handoff across machines", "一键双向互联设备，用于跨电脑迁移对话与续跑模型")
     SettingsSection.Server -> tr("Default runtime mode, suggestions & server policies", "默认权限、提示词建议与服务端策略")
     SettingsSection.Archived -> tr("Browse, restore or delete archived conversations", "查看、恢复或永久删除已归档的对话")
     SettingsSection.About -> tr("Storage cleanup, diagnostics & version", "存储清理、连接诊断与版本信息")
@@ -216,6 +237,7 @@ private fun SettingsSection.icon(): ImageVector = when (this) {
     SettingsSection.Display -> Icons.Default.FormatSize
     SettingsSection.Templates -> TfIcons.Bolt
     SettingsSection.Providers -> TfIcons.Sparkle
+    SettingsSection.PeerLinks -> TfIcons.Link
     SettingsSection.Server -> TfIcons.Server
     SettingsSection.Archived -> TfIcons.Archive
     SettingsSection.About -> Icons.Default.Info
@@ -225,6 +247,7 @@ private fun SettingsSection.icon(): ImageVector = when (this) {
 private fun SettingsSection.badgeSummary(
     appearance: ClientAppearanceSettings,
     state: ClientState,
+    actions: SettingsActions,
 ): String? = when (this) {
     SettingsSection.General -> when (appearance.language) {
         AppLanguageMode.System -> tr("System", "跟随系统")
@@ -234,6 +257,7 @@ private fun SettingsSection.badgeSummary(
     SettingsSection.Appearance -> appColorPaletteLabel(appearance.colorPalette).substringBefore("（").substringBefore(" (")
     SettingsSection.Display -> "${(normalizeUiZoom(appearance.uiZoom) * 100f).roundToInt()}%"
     SettingsSection.Providers -> state.models.size.takeIf { it > 0 }?.let { tr("$it models", "$it 模型") }
+    SettingsSection.PeerLinks -> actions.peerLinksState.takeIf { it.loaded && it.links.isNotEmpty() }?.let { "${it.links.size}" }
     SettingsSection.Archived -> if (state.archived.status == ArchivedLoadStatus.Loaded && state.archived.threads.isNotEmpty()) "${state.archived.threads.size}" else null
     SettingsSection.About -> null
     else -> null
@@ -274,6 +298,11 @@ private fun SettingsSection.matches(query: String, state: ClientState): Boolean 
             "favorite", "收藏", "hide", "隐藏", "accent", "强调色",
         ) + state.providers.flatMap { listOfNotNull(it.driver, it.instanceId, it.displayName, providerDisplayName(it)) } +
             state.models.flatMap { listOf(it.label, it.model) }
+        SettingsSection.PeerLinks -> listOf(
+            title(), subtitle(),
+            "peer", "link", "linked", "handoff", "move", "transfer", "pair", "bidirectional",
+            "设备互联", "互联", "关联", "迁移", "跨机", "双向", "配对码",
+        )
         SettingsSection.Server -> listOf(
             title(), subtitle(),
             "runtime", "权限", "supervised", "auto", "full access",
@@ -302,6 +331,7 @@ internal fun SettingsScreen(
     actions: SettingsActions,
     onBack: () -> Unit,
     showBack: Boolean = true,
+    openSectionRequest: Pair<Int, SettingsSection>? = null,
     modifier: Modifier = Modifier,
 ) {
     val c = Tf.colors
@@ -309,6 +339,13 @@ internal fun SettingsScreen(
     var mobileOpenSection by rememberSaveable { mutableStateOf<SettingsSection?>(null) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var showResetDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(openSectionRequest?.first) {
+        val target = openSectionRequest?.second ?: return@LaunchedEffect
+        searchQuery = ""
+        selectedSection = target
+        mobileOpenSection = target
+    }
 
     BoxWithConstraints(modifier.fillMaxSize().background(c.screenBg)) {
         val wide = maxWidth >= 720.dp
@@ -334,6 +371,7 @@ internal fun SettingsScreen(
                     selected = activeWideSection,
                     appearance = appearance,
                     state = state,
+                    actions = actions,
                     searchQuery = searchQuery,
                     onSearchChange = { searchQuery = it },
                     onSelect = { selectedSection = it },
@@ -454,6 +492,7 @@ private fun SettingsSidebar(
     selected: SettingsSection,
     appearance: ClientAppearanceSettings,
     state: ClientState,
+    actions: SettingsActions,
     searchQuery: String,
     onSearchChange: (String) -> Unit,
     onSelect: (SettingsSection) -> Unit,
@@ -508,7 +547,7 @@ private fun SettingsSidebar(
                             )
                             items.forEach { section ->
                                 val isSelected = section == selected
-                                val badge = section.badgeSummary(appearance, state)
+                                val badge = section.badgeSummary(appearance, state, actions)
                                 Surface(
                                     onClick = { onSelect(section) },
                                     shape = RoundedCornerShape(10.dp),
@@ -673,7 +712,7 @@ private fun SettingsMobileMenu(
                             ) {
                                 Column(Modifier.fillMaxWidth()) {
                                     items.forEachIndexed { idx, section ->
-                                        val badge = section.badgeSummary(appearance, state)
+                                        val badge = section.badgeSummary(appearance, state, actions)
                                         Row(
                                             Modifier
                                                 .fillMaxWidth()
@@ -840,6 +879,7 @@ private fun SettingsDetailPane(
                     SettingsSection.Display -> DisplayTypographySettingsSection(appearance, actions)
                     SettingsSection.Templates -> PromptTemplatesSettingsContent()
                     SettingsSection.Providers -> ProvidersSettingsSection(state, actions, searchQuery)
+                    SettingsSection.PeerLinks -> PeerLinksSettingsSection(state, actions)
                     SettingsSection.Server -> ServerSettingsSection(state, actions)
                     SettingsSection.Archived -> ArchivedThreadsSettingsSection(state, actions)
                     SettingsSection.About -> AboutSettingsSection(state, actions)

@@ -895,6 +895,13 @@ internal class DesktopAppModel(
     val fileDownloads = FileDownloadCoordinator(scope, clientSlot, downloadStore)
     val portForwards = PortForwardCoordinator(scope, clientSlot, clock = ::platformElapsedRealtime) { _notice.value = it }
     val handoff = HandoffController(scope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } }, notify = { _notice.value = it })
+    val peerLinks = PeerLinksController(
+        scope = scope,
+        client = clientSlot,
+        withTargetClient = { target, block -> inboxController.withConnectedClient(target, block) },
+        directEndpointUrlsOf = inboxController::directEndpointUrls,
+        onLinksChanged = handoff::invalidateOptions,
+    )
     val workspaceRecovery = WorkspaceRecoveryController(scope, clientSlot)
     val workspaceMoves = WorkspaceMoveController(scope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } }, notify = { _notice.value = it })
     val mcpSignIn = McpSignInController(scope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } })

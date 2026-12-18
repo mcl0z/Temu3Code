@@ -289,6 +289,15 @@ class HandoffController(
 
     fun closeSheet() = _state.update { it.copy(sheet = null) }
 
+    /** Clears cached `threadHandoff.options` after peer links change so the next move sees updated machines. */
+    fun invalidateOptions() {
+        val sheetThread = _state.value.sheet?.threadId
+        _state.update { it.copy(options = emptyMap()) }
+        if (sheetThread != null) {
+            loadOptions(sheetThread, force = true)
+        }
+    }
+
     /**
      * A start without [turnItemId] is the sheet's own: only it closes the sheet or shows its failure there. The move is followed to
      * where it lands ([HandoffControllerState.moves]) from before it is sent, so an uncertain reply still follows a move that departs;

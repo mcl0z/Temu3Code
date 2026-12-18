@@ -14,6 +14,7 @@ import com.tajchert.trefoil.core.model.SavedEnvironment
 import com.tajchert.trefoil.core.model.SshHostKey
 import com.tajchert.trefoil.core.model.ThreadAction
 import com.tajchert.trefoil.core.model.ThreadTarget
+import com.tajchert.trefoil.core.model.TrefoilClient
 import com.tajchert.trefoil.core.model.candidateRoutes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -1171,6 +1172,46 @@ class MultiMachineInboxController(
                 publishedSeq = seq
                 _isRefreshingAny.value = anyRefreshing
                 _result.value = aggregated
+            }
+        }
+    }
+
+    /** Returns server-reported `directEndpointUrls` for [environmentId] when its pooled session is connected. */
+    fun directEndpointUrls(environmentId: String): List<String> = synchronized(lock) {
+        val st = liveSessions[environmentId]?.handle?.client?.state?.value ?: return@synchronized emptyList()
+        if (st.connection == ConnectionStatus.Connected) st.directEndpointUrls else emptyList()
+    }
+
+    /**
+     * Runs [block] against a live [TrefoilClient] connected to [environment].
+     * Reuses an already-connected pooled session when available; otherwise establishes a short-lived
+     * connection (including automatic SSH tunnel when configured) and tears it down cleanly on exit.
+     */
+    suspend fun <T> withConnectedClient(
+        environment: SavedEnvironment,
+        block: suspend (TrefoilClient) -> T,
+    ): T {
+        val existing = synchronized(lock) {
+            val pooled = liveSessions[environment.id]?.handle?.client
+            if (pooled?.state?.value?.connection == ConnectionStatus.Connected) pooled else null
+        }
+        if (existing != null) {
+            return block(existing)
+        }
+        val childScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val client = createShortClient(childScope)
+        val handle = LiveClientHandle(client = client, scope = childScope)
+        val tempSession = PooledLiveSession(
+            environmentId = environment.id,
+            environment = environment,
+            handle = handle,
+        )
+        return try {
+            connectPooledSessionOnce(tempSession)
+            block(client)
+        } finally {
+            withContext(NonCancellable) {
+                handle.close()
             }
         }
     }

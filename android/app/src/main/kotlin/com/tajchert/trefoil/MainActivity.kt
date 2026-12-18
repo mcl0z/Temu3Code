@@ -600,7 +600,8 @@ class MainActivity : ComponentActivity() {
         )
         val providerActionBusy by model.providerActionBusy.collectAsStateWithLifecycle()
         val settingsNotice by model.settingsNotice.collectAsStateWithLifecycle()
-        val settingsActions = remember(keepConnected, agentNotifications, hideTestFiles, providerActionBusy, settingsNotice) {
+        val peerLinksState by model.peerLinks.state.collectAsStateWithLifecycle()
+        val settingsActions = remember(keepConnected, agentNotifications, hideTestFiles, providerActionBusy, settingsNotice, peerLinksState, environments) {
             SettingsActions(
                 onUpdateAppearance = model::updateAppearance,
                 onResetAppearance = model::resetAppearance,
@@ -623,9 +624,16 @@ class MainActivity : ComponentActivity() {
                 onLoadArchivedThreads = model::loadArchivedThreads,
                 onUnarchiveThread = { target -> model.threadAction(target, com.tajchert.trefoil.core.model.ThreadAction.Unarchive, null) },
                 onDeleteArchivedThread = { target -> model.threadAction(target, com.tajchert.trefoil.core.model.ThreadAction.Delete, null) },
+                peerLinksState = peerLinksState,
+                savedEnvironments = environments,
+                onRefreshPeerLinks = model.peerLinks::refresh,
+                onLinkSavedMachine = model.peerLinks::linkSavedMachine,
+                onLinkManualPeer = model.peerLinks::linkManual,
+                onUnlinkPeer = model.peerLinks::unlink,
+                onClearPeerLinksBanner = model.peerLinks::clearBanner,
                 providerActionBusy = providerActionBusy,
                 settingsNotice = settingsNotice,
-                appVersionLabel = "v0.37.33",
+                appVersionLabel = "v0.37.34",
             )
         }
         val canDownload = state.connection == com.tajchert.trefoil.core.model.ConnectionStatus.Connected && (state.canRead || state.canWrite)
