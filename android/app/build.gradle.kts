@@ -19,7 +19,7 @@ val hasReleaseSigning = listOf(releaseStoreFile, releaseStorePassword, releaseKe
 android {
     namespace = "com.tajchert.trefoil"
     compileSdk = 37
-    defaultConfig { applicationId = "com.mcl0z.temu3code"; minSdk = 29; targetSdk = 37; versionCode = 132; versionName = "0.37.39"; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
+    defaultConfig { applicationId = "com.mcl0z.temu3code"; minSdk = 29; targetSdk = 37; versionCode = 133; versionName = "0.37.40"; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
     buildFeatures { compose = true }
     testOptions {
         unitTests.isIncludeAndroidResources = true

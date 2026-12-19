@@ -1257,8 +1257,17 @@ fun TrefoilApp(
                     ThreadListStateSlice.from(state)
                 }
                 val readThreadListMenuState: () -> ClientState = remember { { latestState } }
+                val inboxUi = com.tajchert.trefoil.ui.inbox.LocalInboxUi.current
+                val bannerMachineBadge = if (inboxUi.savedEnvironments.size > 1) state.environment?.name else null
                 val listBanner: @Composable () -> Unit = if (twoPane) EmptyListBanner else ({
-                    ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
+                    ConnectionBanner(
+                        state = state,
+                        reconnect = onReconnect,
+                        signInRejection = signInRejection,
+                        pairAgain = pairAgain,
+                        suppressConnecting = true,
+                        machineBadge = bannerMachineBadge,
+                    )
                 })
                 val listSelectedId = if (twoPane && draft == null) state.selectedThreadId else null
                 val list: @Composable (Modifier) -> Unit = { modifier ->
@@ -1652,7 +1661,20 @@ fun TrefoilApp(
                             ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
                             changesSurface(Modifier.weight(1f), closePanel)
                         }
-                        ShellRoute.TwoPane -> ShellPanes(policy, panesState.value, listState, banner = { ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain) },
+                        ShellRoute.TwoPane -> ShellPanes(
+                            policy,
+                            panesState.value,
+                            listState,
+                            banner = {
+                                ConnectionBanner(
+                                    state = state,
+                                    reconnect = onReconnect,
+                                    signInRejection = signInRejection,
+                                    pairAgain = pairAgain,
+                                    suppressConnecting = !listHidden,
+                                    machineBadge = bannerMachineBadge,
+                                )
+                            },
                             list = { list(Modifier.fillMaxSize()) }, detail = { detail(Modifier.fillMaxSize()) }, transient = transient,
                             sidePanel = if (docked && panelTab != null) ({
                                 SidePanel(panelTabs, panelTab, panelDisabled, openPanelTab, closePanelToToggle, panelTabsFocus,

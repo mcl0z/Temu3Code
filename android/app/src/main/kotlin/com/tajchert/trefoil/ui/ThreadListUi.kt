@@ -1567,6 +1567,7 @@ internal fun ThreadList(
             )
         }
         if (multiModel != null) {
+            val currentMachineShortLabel = threadListSyncShortLabel(slice)
             if (!isTabletChrome) {
                 MultiMachineScopeStrip(
                     machines = multiModel.scopedMachines,
@@ -1578,12 +1579,14 @@ internal fun ThreadList(
                         scopedProjectKey = null
                     },
                     tabletChrome = false,
+                    currentSyncShortLabel = currentMachineShortLabel,
                 )
             } else {
                 DesktopSyncingMachinesStrip(
                     machines = multiModel.scopedMachines,
                     onRefreshMachine = inboxUi.onRefreshMachine,
                     onOpenPicker = { scopePickerOpen = true },
+                    currentSyncShortLabel = currentMachineShortLabel,
                 )
             }
             inboxUi.openError?.let { err ->

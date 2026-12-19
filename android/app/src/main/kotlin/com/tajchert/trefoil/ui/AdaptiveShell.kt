@@ -1,6 +1,8 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -9,8 +11,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -24,6 +28,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
+import com.tajchert.trefoil.ui.adaptive.focusRing
+import com.tajchert.trefoil.ui.adaptive.handPointer
 import kotlinx.coroutines.delay
 
 /** App-level destinations reachable from the list header / rail settings menu. Null hides an entry. */
@@ -224,15 +230,23 @@ internal fun ConnectionBanner(
     modifier: Modifier = Modifier,
     signInRejection: String? = null,
     pairAgain: (() -> Unit)? = null,
+    /**
+     * Suppresses the banner for pure in-progress Connecting/Reconnecting states when the hosting chrome
+     * (e.g. ThreadList's single-machine or multi-machine capsules) already shows an inline connecting animation.
+     */
+    suppressConnecting: Boolean = false,
+    /** Optional machine name badge shown when multiple machines are saved so offline/error notices stay unambiguous. */
+    machineBadge: String? = null,
 ) {
     val rejected = signInRejection != null && pairAgain != null && state.environment != null && state.connection != ConnectionStatus.Connected
     if (rejected && (state.error == null || state.error == signInRejection)) {
-        SignInRejectedBanner(signInRejection, state.busy, pairAgain, modifier)
+        SignInRejectedBanner(signInRejection, state.busy, pairAgain, modifier, machineBadge = machineBadge)
         return
     }
     val failed = state.error != null
     val connected = state.connection == ConnectionStatus.Connected
     val connecting = state.connection == ConnectionStatus.Connecting || state.connection == ConnectionStatus.Reconnecting
+    if (suppressConnecting && !failed && !rejected && connecting) return
     var delayed by remember(state.environment?.id, connecting) { mutableStateOf(false) }
     LaunchedEffect(state.environment?.id, connecting) {
         if (connecting) { delay(1_500); delayed = true }
@@ -249,52 +263,166 @@ internal fun ConnectionBanner(
     if (connected && dismissedNotice) return
     if (!failed && (connected || state.environment == null || (connecting && !delayed))) return
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val tone = if (failed && !connected) c.red else c.amber
-    val background = if (failed && !connected) c.red.copy(alpha = if (c.isDark) .16f else .10f).compositeOver(c.bg) else c.amberSoft
+    val shape = RoundedCornerShape(12.dp)
+    val baseBg = tone.copy(alpha = if (c.isDark) 0.11f else 0.08f).compositeOver(c.s1)
+    val sweep = rememberSyncPillSweepState(active = connecting && !failed, animationsOff = animationsOff)
     val message = state.error ?: when {
         state.connection == ConnectionStatus.Reconnecting -> tr("Reconnecting…", "正在重连…")
         state.connection == ConnectionStatus.Connecting -> tr("Connecting…", "正在连接…")
         else -> tr("Offline. Drafts stay here.", "当前离线，草稿已保留在本地。")
     }
-    Row(modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).background(background, RoundedCornerShape(12.dp))
-        .heightIn(min = 48.dp).padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (connecting) WorkingSpinner(size = 16.dp, color = tone) else StatusDot(tone)
-        Text(message, Modifier.weight(1f).padding(vertical = 8.dp), style = TrefoilType.meta, color = c.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    val showReconnectAction = !connected && state.environment != null && (!connecting || failed)
+    Row(
+        modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 3.dp)
+            .clip(shape)
+            .background(baseBg, shape)
+            .then(
+                if (sweep != null) {
+                    Modifier.drawSyncPillSweep(sweep = sweep, accent = tone, cornerRadius = 12.dp)
+                } else {
+                    Modifier.border(1.dp, tone.copy(alpha = 0.34f), shape)
+                },
+            )
+            .heightIn(min = 38.dp)
+            .padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp)
+            .testTag("connection-banner"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (connecting) {
+            Md3MorphingLoadingIndicator(size = 15.dp, color = tone)
+        } else {
+            StatusDot(tone, size = 7.dp)
+        }
+        if (!machineBadge.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = tone.copy(alpha = if (c.isDark) 0.18f else 0.14f),
+            ) {
+                Text(
+                    machineBadge,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.5.dp),
+                    style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                    color = tone,
+                    maxLines = 1,
+                )
+            }
+        }
+        Text(
+            message,
+            Modifier.weight(1f),
+            style = TrefoilType.meta.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+            color = c.text,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
         if (connected && failed) {
-            TextButton(
+            BannerActionPill(
+                label = tr("Dismiss", "知道了"),
+                tone = tone,
+                enabled = true,
                 onClick = { dismissedNotice = true },
-                colors = ButtonDefaults.textButtonColors(contentColor = tone),
-                contentPadding = PaddingValues(horizontal = 12.dp),
-            ) { Text(tr("Dismiss", "知道了"), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 14.sp) }
-        } else if (state.environment != null) {
-            TextButton(onClick = reconnect, enabled = !connecting && !state.busy, colors = ButtonDefaults.textButtonColors(contentColor = tone),
-                contentPadding = PaddingValues(horizontal = 12.dp)) { Text(tr("Reconnect", "重新连接"), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 14.sp) }
+            )
+        } else if (showReconnectAction) {
+            BannerActionPill(
+                label = tr("Reconnect", "重新连接"),
+                tone = tone,
+                enabled = !connecting && !state.busy,
+                onClick = reconnect,
+            )
         }
         if (rejected) PairAgainButton(state.busy, pairAgain)
     }
 }
 
 @Composable
-private fun PairAgainButton(busy: Boolean, pairAgain: () -> Unit) =
-    TextButton(
-        onClick = pairAgain,
-        enabled = !busy,
-        colors = ButtonDefaults.textButtonColors(contentColor = Tf.colors.red),
-        contentPadding = PaddingValues(horizontal = 12.dp),
-    ) { Text(tr("Pair again", "重新配对"), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 14.sp) }
+private fun BannerActionPill(
+    label: String,
+    tone: Color,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(999.dp)
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = shape,
+        color = tone.copy(alpha = if (enabled) 0.16f else 0.08f),
+        contentColor = if (enabled) tone else tone.copy(alpha = 0.45f),
+        border = BorderStroke(1.dp, tone.copy(alpha = if (enabled) 0.36f else 0.16f)),
+        modifier = Modifier.focusRing(shape).handPointer(enabled),
+    ) {
+        Text(
+            label,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            fontFamily = TrefoilType.uiFontFamily,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 12.sp,
+            maxLines = 1,
+        )
+    }
+}
 
 @Composable
-private fun SignInRejectedBanner(reason: String, busy: Boolean, pairAgain: () -> Unit, modifier: Modifier = Modifier) {
+private fun PairAgainButton(busy: Boolean, pairAgain: () -> Unit) =
+    BannerActionPill(
+        label = tr("Pair again", "重新配对"),
+        tone = Tf.colors.red,
+        enabled = !busy,
+        onClick = pairAgain,
+    )
+
+@Composable
+private fun SignInRejectedBanner(
+    reason: String,
+    busy: Boolean,
+    pairAgain: () -> Unit,
+    modifier: Modifier = Modifier,
+    machineBadge: String? = null,
+) {
     val c = Tf.colors
-    val background = c.red.copy(alpha = if (c.isDark) .16f else .10f).compositeOver(c.bg)
+    val shape = RoundedCornerShape(12.dp)
+    val background = c.red.copy(alpha = if (c.isDark) 0.13f else 0.08f).compositeOver(c.s1)
     Row(
-        modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).background(background, RoundedCornerShape(12.dp))
-            .heightIn(min = 48.dp).padding(start = 12.dp, end = 4.dp),
+        modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 3.dp)
+            .clip(shape)
+            .background(background, shape)
+            .border(1.dp, c.red.copy(alpha = 0.36f), shape)
+            .heightIn(min = 38.dp)
+            .padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp)
+            .testTag("connection-banner"),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        StatusDot(c.red)
-        Text(reason, Modifier.weight(1f).padding(vertical = 8.dp), style = TrefoilType.meta, color = c.text)
+        StatusDot(c.red, size = 7.dp)
+        if (!machineBadge.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = c.red.copy(alpha = if (c.isDark) 0.18f else 0.14f),
+            ) {
+                Text(
+                    machineBadge,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.5.dp),
+                    style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                    color = c.red,
+                    maxLines = 1,
+                )
+            }
+        }
+        Text(
+            reason,
+            Modifier.weight(1f),
+            style = TrefoilType.meta.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+            color = c.text,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
         PairAgainButton(busy, pairAgain)
     }
 }

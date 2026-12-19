@@ -165,4 +165,21 @@ class ConnectionNavigationTest {
         compose.setContent { TrefoilTheme { ConnectionBanner(fixture.copy(connection = ConnectionStatus.Connecting, error = "Failed"), {}) } }
         compose.onNodeWithText("Failed").assertExists()
     }
+
+    @Test fun suppressConnectingHidesConnectingBannerWhileStillShowingErrors() {
+        compose.mainClock.autoAdvance = false
+        val state = mutableStateOf(fixture.copy(connection = ConnectionStatus.Connecting))
+        compose.setContent {
+            TrefoilTheme {
+                ConnectionBanner(state.value, {}, suppressConnecting = true, machineBadge = "local")
+            }
+        }
+        compose.mainClock.advanceTimeBy(2_500)
+        compose.onNodeWithText("Connecting…").assertDoesNotExist()
+        compose.runOnIdle { state.value = fixture.copy(connection = ConnectionStatus.Error, error = "Host unreachable") }
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("local").assertExists()
+        compose.onNodeWithText("Host unreachable").assertExists()
+        compose.onNodeWithText("Reconnect").assertExists()
+    }
 }

@@ -408,6 +408,7 @@ internal fun MultiMachineScopeStrip(
     onOpenPicker: () -> Unit,
     onResetToCurrent: () -> Unit,
     tabletChrome: Boolean = false,
+    currentSyncShortLabel: String? = null,
 ) {
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
@@ -428,6 +429,11 @@ internal fun MultiMachineScopeStrip(
         machines.forEach { machine ->
             val dotColor = machineSyncDotColor(machine.syncState, machine.isCurrent, c)
             val refreshing = machine.syncState == InboxMachineSyncState.Refreshing
+            val machineSyncLabel = if (machine.isCurrent && !currentSyncShortLabel.isNullOrBlank()) {
+                currentSyncShortLabel
+            } else {
+                tr("Syncing", "同步中")
+            }
             val sweep = rememberSyncPillSweepState(active = refreshing, animationsOff = animationsOff)
             val syncStateDesc = when (machine.syncState) {
                 InboxMachineSyncState.Refreshing -> tr("Syncing", "正在同步")
@@ -510,7 +516,7 @@ internal fun MultiMachineScopeStrip(
                         label = "machine-chip-sync-label-${machine.environmentId}",
                     ) {
                         Text(
-                            tr("Syncing", "同步中"),
+                            machineSyncLabel,
                             style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
                             color = c.accent,
                             maxLines = 1,
@@ -559,6 +565,7 @@ internal fun DesktopSyncingMachinesStrip(
     machines: List<InboxMachineStatus>,
     onRefreshMachine: (String) -> Unit,
     onOpenPicker: () -> Unit,
+    currentSyncShortLabel: String? = null,
 ) {
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
@@ -620,7 +627,7 @@ internal fun DesktopSyncingMachinesStrip(
                             maxLines = 1,
                         )
                         Text(
-                            tr("Syncing", "同步中"),
+                            if (machine.isCurrent && !currentSyncShortLabel.isNullOrBlank()) currentSyncShortLabel else tr("Syncing", "同步中"),
                             style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
                             color = c.accent,
                             maxLines = 1,
