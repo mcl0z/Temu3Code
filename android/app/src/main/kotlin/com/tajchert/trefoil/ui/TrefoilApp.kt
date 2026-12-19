@@ -363,10 +363,25 @@ fun TrefoilApp(
         var referenceInsert by remember { mutableStateOf<ThreadReferenceInsert?>(null) }
         var inspectorParent by rememberSaveable { mutableStateOf(start.inspectorThreadId?.let { state.selectedThreadId }) }
         val dropInspector: () -> Unit = { inspectorThreadId = null; inspectorFrom = null; if (sidePanelTabName == SidePanelTab.Thread.name) sidePanelTabName = null }
-        if (environmentId != null && panelEnvironment != environmentId) { panelEnvironment = environmentId; sidePanelTabName = null; dropInspector() }
-        // The target belongs to the thread that was selected when it was set (and never to a draft): another selection or a draft ends it.
-        if (inspectorThreadId != null && (draft != null || (state.selectedThreadId != null && state.selectedThreadId != inspectorParent))) dropInspector()
-        val savedPanelTab = SidePanelTab.entries.firstOrNull { it.name == sidePanelTabName }
+        val panelEnvironmentMismatch = environmentId != null && panelEnvironment != environmentId
+        val inspectorThreadMismatch = inspectorThreadId != null && (draft != null || (state.selectedThreadId != null && state.selectedThreadId != inspectorParent))
+        val activeInspectorThreadId = if (panelEnvironmentMismatch || inspectorThreadMismatch) null else inspectorThreadId
+        val effectiveSidePanelTabName = when {
+            panelEnvironmentMismatch -> null
+            inspectorThreadMismatch && sidePanelTabName == SidePanelTab.Thread.name -> null
+            else -> sidePanelTabName
+        }
+        LaunchedEffect(panelEnvironmentMismatch, environmentId) {
+            if (panelEnvironmentMismatch) {
+                panelEnvironment = environmentId
+                sidePanelTabName = null
+                dropInspector()
+            }
+        }
+        LaunchedEffect(inspectorThreadMismatch) {
+            if (inspectorThreadMismatch) dropInspector()
+        }
+        val savedPanelTab = SidePanelTab.entries.firstOrNull { it.name == effectiveSidePanelTabName }
         // Closing the panel ends what only the panel showed, whichever tab is in front: a page in Preview, a viewer in Screens and the
         // inspected thread. Nothing live (a tunnel page, a screen stream) stays open behind a closed panel; switching tabs keeps all of it.
         // An issue opened from a thread chip is held for the panel's Issue tab until the panel closes.
@@ -790,6 +805,7 @@ fun TrefoilApp(
             val handleRootKeyEvent: (KeyEvent) -> Boolean = remember(shortcutHost) {
                 { event ->
                     val handledZoom = if (
+                        !shortcutHost.modalOpen() &&
                         event.type == KeyEventType.KeyDown &&
                         (event.isCtrlPressed || event.isMetaPressed) &&
                         !event.isAltPressed
@@ -837,7 +853,7 @@ fun TrefoilApp(
                 val hasCheckpointsNow = state.checkpoints.isNotEmpty()
                 val hasPullRequestsNow = state.threadPullRequests.isNotEmpty()
                 val hasRoster = roster != null
-                val hasInspectorThread = inspectorThreadId != null
+                val hasInspectorThread = activeInspectorThreadId != null
                 val hasIssuePanel = panelIssueOpen && issuesAvailable && issues.detail.ref != null
                 val panelTabs = remember(portsAvailable, entries.screens, hasRoster, hasCheckpointsNow, hasPullRequestsNow, hasInspectorThread, hasIssuePanel) {
                     sidePanelTabs(portsAvailable, entries.screens, hasRoster, changes = hasCheckpointsNow, pullRequest = hasPullRequestsNow, thread = hasInspectorThread,
@@ -884,12 +900,12 @@ fun TrefoilApp(
                 val openPanelTab: (SidePanelTab) -> Unit = { openPanel(it); focusRequest = panelTabsFocus }
                 // The inspector: the Thread tab of a docked panel, with its side thread streamed only while that tab is in front and the shell is
                 // fresh. Folding to a window without a docked panel closes the stream but keeps the target, so docking again reopens it.
-                val inspectorKind = inspectorThreadId?.let { id -> state.threads.firstOrNull { it.id == id }?.sideThreadKind() ?: state.inspector?.takeIf { it.threadId == id }?.kind } ?: SideThreadKind.Subagent
-                val inspectorShown = docked && panelTab == SidePanelTab.Thread && inspectorThreadId != null
+                val inspectorKind = activeInspectorThreadId?.let { id -> state.threads.firstOrNull { it.id == id }?.sideThreadKind() ?: state.inspector?.takeIf { it.threadId == id }?.kind } ?: SideThreadKind.Subagent
+                val inspectorShown = docked && panelTab == SidePanelTab.Thread && activeInspectorThreadId != null
                 // A stale shell only pauses the stream (the session keeps the last rows, marked not ready); hiding the tab closes it.
                 val inspectorFresh = shellFresh(state)
-                LaunchedEffect(inspectorShown, inspectorThreadId, inspectorFresh) {
-                    val id = inspectorThreadId
+                LaunchedEffect(inspectorShown, activeInspectorThreadId, inspectorFresh) {
+                    val id = activeInspectorThreadId
                     if (!inspectorShown || id == null) onCloseInspector() else if (inspectorFresh) onOpenInspector(id)
                 }
                 // Leaves the inspector for the tab it was opened from (when that tab still exists) or closes the panel.
@@ -1334,13 +1350,14 @@ fun TrefoilApp(
                                 threadId = if (draft == null) detailState.selectedThreadId else null,
                                 draftKey = draft?.let(::draftComposerKey),
                             )
-                            val latestSnapshot = remember { arrayOf<Pair<ConversationRouteKey, ClientState>?>(null) }
-                            var exitSnapshot by remember { mutableStateOf<Pair<ConversationRouteKey, ClientState>?>(null) }
-                            val previous = latestSnapshot[0]
-                            if (previous != null && previous.first != routeKey) {
-                                exitSnapshot = previous
+                            val snapshotCache = remember { LinkedHashMap<ConversationRouteKey, ClientState>(4) }
+                            SideEffect {
+                                snapshotCache[routeKey] = detailState
+                                if (snapshotCache.size > 3) {
+                                    val oldest = snapshotCache.keys.firstOrNull { it != routeKey }
+                                    if (oldest != null) snapshotCache.remove(oldest)
+                                }
                             }
-                            latestSnapshot[0] = routeKey to detailState
                             val latestSelect by rememberUpdatedState(select)
                             val latestCancelDraft by rememberUpdatedState(cancelDraft)
                             val latestOpenAgents by rememberUpdatedState(openAgents)
@@ -1398,7 +1415,7 @@ fun TrefoilApp(
                                     label = "conversationThreadTransition",
                                 ) { target ->
                                     val isCurrent = target == routeKey
-                                    val targetState = if (isCurrent) detailState else exitSnapshot?.takeIf { it.first == target }?.second ?: detailState
+                                    val targetState = if (isCurrent) detailState else snapshotCache[target] ?: detailState
                                     val targetDraft = if (isCurrent) draft else null
                                     val targetThread = remember(targetState.threads, target.threadId) {
                                         target.threadId?.let { tid -> targetState.threads.firstOrNull { it.id == tid } }
@@ -1696,7 +1713,7 @@ fun TrefoilApp(
                                         // Opening a child keeps the roster beside it; the tab follows the new thread's roster.
                                         SidePanelTab.Agents -> roster?.let { SidePanelAgents(it, state.providers, state.models, steadyWrite, openSideThread, onStopSubagent, Modifier.fillMaxSize(), threads = state.threads, threadId = state.selectedThreadId, childApprovals = state.childApprovals) }
                                         // The read-only inspector of a subagent or side chat; its header actions are offered to the tab bar while it shows.
-                                        SidePanelTab.Thread -> inspectorThreadId?.let { id ->
+                                        SidePanelTab.Thread -> activeInspectorThreadId?.let { id ->
                                             val addToChat = addToChatReference(state, id)
                                             PanelActionsEffect(panelHost, panelTab == SidePanelTab.Thread, listOfNotNull(PanelAction(InspectorIcons.Maximize, tr("Maximize thread", "最大化对话"), true) { maximizeInspector(id) },
                                                 addToChat?.let { insert -> PanelAction(TfIcons.Link, tr("Add to chat", "添加到对话"), true) { referenceInsert = insert } }))
@@ -1744,7 +1761,8 @@ fun TrefoilApp(
                             },
                             label = "shellRouteTransition",
                         ) { target ->
-                            Box(Modifier.fillMaxSize().background(c.screenBg)) { renderRoute(target) }
+                            val bgMod = if (target == ShellRoute.Conversation) Modifier else Modifier.background(c.screenBg)
+                            Box(Modifier.fillMaxSize().then(bgMod)) { renderRoute(target) }
                         }
                     }
                 } } }

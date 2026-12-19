@@ -62,6 +62,7 @@ import javax.imageio.ImageIO
 import javax.swing.SwingUtilities
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -189,27 +190,34 @@ private fun sanitizeMarkdownFileName(suggestedTitle: String?): String {
     return if (cleaned.endsWith(".md", ignoreCase = true)) cleaned else "$cleaned.md"
 }
 
+private val desktopSaveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
 @Composable
 internal fun rememberPlatformSaveMarkdown(): ((text: String, suggestedTitle: String?) -> Boolean)? = remember {
     { text, suggestedTitle ->
-        if (text.isBlank()) false else runCatching {
+        if (text.isBlank()) {
+            false
+        } else {
             val defaultName = sanitizeMarkdownFileName(suggestedTitle)
-            val dialog = FileDialog(null as Frame?, l10n("Save Markdown", "保存 Markdown"), FileDialog.SAVE).apply {
-                file = defaultName
-                isVisible = true
+            SwingUtilities.invokeLater {
+                val owner = Frame.getFrames().firstOrNull { it.isActive } ?: Frame.getFrames().firstOrNull()
+                val dialog = FileDialog(owner, l10n("Save Markdown", "保存 Markdown"), FileDialog.SAVE).apply {
+                    file = defaultName
+                    isVisible = true
+                }
+                val dir = dialog.directory
+                val chosen = dialog.file
+                dialog.dispose()
+                if (!dir.isNullOrBlank() && !chosen.isNullOrBlank()) {
+                    val finalName = if (chosen.endsWith(".md", ignoreCase = true)) chosen else "$chosen.md"
+                    val outFile = File(dir, finalName)
+                    desktopSaveScope.launch {
+                        runCatching { outFile.writeText(text, Charsets.UTF_8) }
+                    }
+                }
             }
-            val dir = dialog.directory
-            val chosen = dialog.file
-            dialog.dispose()
-            if (dir.isNullOrBlank() || chosen.isNullOrBlank()) {
-                false
-            } else {
-                val finalName = if (chosen.endsWith(".md", ignoreCase = true)) chosen else "$chosen.md"
-                val outFile = File(dir, finalName)
-                outFile.writeText(text, Charsets.UTF_8)
-                true
-            }
-        }.getOrDefault(false)
+            true
+        }
     }
 }
 

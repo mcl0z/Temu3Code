@@ -231,7 +231,7 @@ class DesktopEnvironmentVault(
     private fun writeEncrypted(destination: File, plaintext: String, aad: ByteArray) {
         val sealed = secretBox.seal(plaintext.encodeToByteArray(), aad)
         atomicWriteBytes(destination, sealed, ownerOnly = true)
-        val committed = runCatching { destination.readBytes().contentEquals(sealed) }.getOrDefault(false)
+        val committed = destination.exists() && destination.length() == sealed.size.toLong()
         if (!committed) throw IOException("Desktop vault write was not committed")
     }
 
@@ -295,7 +295,7 @@ class DesktopShellCacheStore(
             val sealed = secretBox.seal(encoded, aad(id))
             val target = file(id)
             atomicWriteBytes(target, sealed, ownerOnly = true)
-            val committed = runCatching { target.readBytes().contentEquals(sealed) }.getOrDefault(false)
+            val committed = target.exists() && target.length() == sealed.size.toLong()
             if (!committed) return@synchronized false
             sequencer.committed(id, ticket)
             true
@@ -734,5 +734,15 @@ class DesktopPrefs(
     }
 }
 
-private fun sha256Hex(value: String): String =
-    MessageDigest.getInstance("SHA-256").digest(value.encodeToByteArray()).joinToString("") { "%02x".format(it) }
+private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
+private fun sha256Hex(value: String): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(value.encodeToByteArray())
+    val chars = CharArray(digest.size * 2)
+    for (i in digest.indices) {
+        val v = digest[i].toInt() and 0xFF
+        chars[i * 2] = HEX_CHARS[v ushr 4]
+        chars[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+    }
+    return String(chars)
+}

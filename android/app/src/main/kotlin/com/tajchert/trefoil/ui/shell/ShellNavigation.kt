@@ -543,7 +543,7 @@ private fun DrawerCount(count: Int, color: Color) {
 internal fun ParentBackButton(otherNeedsYou: Int, onClick: () -> Unit) {
     val c = Tf.colors
     TfTooltip(backDescription(otherNeedsYou)) {
-        IconButton(onClick = onClick, modifier = Modifier.size(44.dp).tactileSpringPress(pressedScale = 0.93f)) {
+        IconButton(onClick = onClick, modifier = Modifier.size(44.dp).tactileSpringPress(pressedScale = 0.93f).focusRing().handPointer()) {
             BadgedBox(badge = {
                 if (otherNeedsYou > 0) Badge(Modifier.clearAndSetSemantics {}, containerColor = c.amber, contentColor = c.onAccent) { RollingNumericText(if (otherNeedsYou > 9) "9+" else otherNeedsYou.toString()) }
             }) { Icon(TfIcons.Back, backDescription(otherNeedsYou), Modifier.size(22.dp)) }
@@ -557,7 +557,7 @@ internal fun ShowThreadListButton(needsYou: Int, onClick: () -> Unit, focus: Foc
     val c = Tf.colors
     val label = if (needsYou > 0) tr("Show thread list, $needsYou need you", "显示对话列表，$needsYou 个需要处理") else tr("Show thread list", "显示对话列表")
     TfTooltip(tooltipWithShortcut(tr("Show thread list", "显示对话列表"), ShortcutId.ToggleThreadList)) {
-        IconButton(onClick = onClick, modifier = Modifier.size(48.dp).tactileSpringPress(pressedScale = 0.93f).then(if (focus != null) Modifier.focusRequester(focus) else Modifier)) {
+        IconButton(onClick = onClick, modifier = Modifier.size(48.dp).tactileSpringPress(pressedScale = 0.93f).focusRing().handPointer().then(if (focus != null) Modifier.focusRequester(focus) else Modifier)) {
             BadgedBox(badge = {
                 if (needsYou > 0) Badge(Modifier.clearAndSetSemantics {}, containerColor = c.amber, contentColor = c.onAccent) { BadgeText(if (needsYou > 9) "9+" else needsYou.toString()) }
             }) { Icon(TfIcons.PanelLeft, label, Modifier.size(22.dp)) }

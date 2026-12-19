@@ -7,14 +7,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -254,8 +255,8 @@ internal fun ViewedFilesBar(
 ) {
     val c = Tf.colors
     var listOpen by rememberSaveable { mutableStateOf(initialListOpen) }
-    val paths = document.files.map { it.path }
-    val count = paths.count { viewed.isViewed(it) }
+    val paths = remember(document) { document.files.map { it.path } }
+    val count = remember(paths, viewed) { paths.count { viewed.isViewed(it) } }
     val viewedSuffix = if (viewed.truncated) "+" else ""
     val totalSuffix = if (moreFiles) "+" else ""
     val countText = tr(
@@ -287,8 +288,8 @@ internal fun ViewedFilesBar(
         if (viewed.error != null) {
             Text(viewedErrorText(viewed.error), style = TrefoilType.meta, color = c.red, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
         }
-        if (listOpen) Column(Modifier.fillMaxWidth().heightIn(max = 240.dp).verticalScroll(rememberScrollState())) {
-            for (path in paths) {
+        if (listOpen) LazyColumn(Modifier.fillMaxWidth().heightIn(max = 260.dp)) {
+            items(paths, key = { it }) { path ->
                 val checked = viewed.isViewed(path)
                 val changed = viewed.isDismissed(path)
                 val stateDesc = when {

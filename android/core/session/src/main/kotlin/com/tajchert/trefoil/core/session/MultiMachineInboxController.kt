@@ -26,6 +26,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,6 +39,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import java.util.concurrent.Executors
 
 /** Opened SSH tunnel endpoint whose lifetime can travel with a [LiveClientHandle]. */
 data class InboxSshEndpoint(
@@ -161,6 +163,9 @@ class MultiMachineInboxController(
         @Volatile var lastProviderVisualKeys: List<String> = emptyList(),
         @Volatile var lastLiveSyncedAtMillis: Long? = null,
         @Volatile var lastCachePersistedAtMillis: Long = 0L,
+        @Volatile var lastPersistedProjects: List<com.tajchert.trefoil.core.model.Project>? = null,
+        @Volatile var lastPersistedThreads: List<com.tajchert.trefoil.core.model.ThreadSummary>? = null,
+        @Volatile var lastPersistedCursor: CachedShellCursor? = null,
         @Volatile var connectingNow: Boolean = false,
     ) {
         fun signalWake() {
@@ -195,6 +200,9 @@ class MultiMachineInboxController(
     private val activeRefreshJobs = mutableMapOf<String, Job>()
     private val liveSessions = LinkedHashMap<String, PooledLiveSession>()
     private var cacheLoadJob: Job? = null
+    private var recomputeThrottleJob: Job? = null
+    private val throttledRecomputeChannel = Channel<Unit>(Channel.CONFLATED)
+    private var lastRecomputeAtMillis: Long = 0L
     private var snapshotSeq = 0L
     private var publishedSeq = 0L
 
@@ -214,6 +222,7 @@ class MultiMachineInboxController(
         }
         val nextProjection = state.toInboxProjection(cachedRef, cachedKeys)
         val changed: Boolean
+        val streamDeltaOnly: Boolean
         val envIdChanged: Boolean
         synchronized(lock) {
             if (state.providers !== lastLiveProvidersRef) {
@@ -221,20 +230,23 @@ class MultiMachineInboxController(
                 lastLiveProviderVisualKeys = nextProjection.providerVisualKeys
             }
             val prevEnvId = liveState.environment?.id
+            val prevProjection = lastLiveProjection
             liveState = state
             envIdChanged = prevEnvId != state.environment?.id
-            changed = if (lastLiveProjection == nextProjection) {
-                false
+            if (prevProjection == nextProjection) {
+                changed = false
+                streamDeltaOnly = false
             } else {
                 lastLiveProjection = nextProjection
-                true
+                changed = true
+                streamDeltaOnly = isStreamingDeltaOnly(prevProjection, nextProjection)
             }
         }
         if (envIdChanged) {
             reconcileLivePool()
         }
         if (changed) {
-            recompute()
+            recomputeOrThrottle(streamDeltaOnly && !envIdChanged)
         }
     }
 
@@ -371,6 +383,7 @@ class MultiMachineInboxController(
             liveSessions.remove(environmentId)
         } ?: return null
         removed.detachJobsOnly()
+        removed.handle.client.enableThreadPrefetch = true
         return removed.handle
     }
 
@@ -390,6 +403,7 @@ class MultiMachineInboxController(
             shouldPool = envStillSaved && envIsScoped && withinCapacity
             if (shouldPool) {
                 displaced = liveSessions.remove(environment.id)
+                handle.client.enableThreadPrefetch = false
                 val now = clockMillis()
                 val st = handle.client.state.value
                 val initialProjection = st.toInboxProjection(null, emptyList())
@@ -417,7 +431,7 @@ class MultiMachineInboxController(
             attachPooledSessionJobs(created, connectImmediately = false)
             recompute()
         } else {
-            scope.launch(Dispatchers.IO) { runCatching { handle.close() } }
+            closeHandleAsync(handle)
         }
     }
 
@@ -560,15 +574,16 @@ class MultiMachineInboxController(
         val sessions: List<PooledLiveSession>
         synchronized(lock) {
             visible = false
-            jobs = activeRefreshJobs.values.toList() + listOfNotNull(cacheLoadJob)
+            jobs = activeRefreshJobs.values.toList() + listOfNotNull(cacheLoadJob, recomputeThrottleJob)
             sessions = liveSessions.values.toList()
             activeRefreshJobs.clear()
             refreshingIds.clear()
             liveSessions.clear()
             cacheLoadJob = null
+            recomputeThrottleJob = null
         }
         jobs.forEach { it.cancel() }
-        sessions.forEach { closeSessionAsync(it) }
+        sessions.forEach { closeSessionAsync(it, forceDetached = true) }
     }
 
     private fun refreshPooledSession(session: PooledLiveSession) {
@@ -659,7 +674,7 @@ class MultiMachineInboxController(
                 activeRefreshJobs.remove(id)?.cancel()
                 refreshingIds.remove(id)
                 val childScope = CoroutineScope(SupervisorJob(scope.coroutineContext[Job]) + Dispatchers.IO)
-                val client = createShortClient(childScope)
+                val client = createShortClient(childScope).apply { enableThreadPrefetch = false }
                 cachedShells[id]?.let { client.restoreShell(it) }
                 val handle = LiveClientHandle(client = client, scope = childScope)
                 val session = PooledLiveSession(
@@ -685,16 +700,19 @@ class MultiMachineInboxController(
         session.collectorJob = scope.launch(Dispatchers.IO) {
             session.handle.client.state.collect { st ->
                 val nextProj = st.toInboxProjection(session.lastProvidersRef, session.lastProviderVisualKeys)
+                var streamDeltaOnly = false
                 val shouldRecompute = synchronized(lock) {
                     if (liveSessions[session.environmentId] !== session) return@collect
                     if (st.providers !== session.lastProvidersRef) {
                         session.lastProvidersRef = st.providers
                         session.lastProviderVisualKeys = nextProj.providerVisualKeys
                     }
-                    if (session.lastProjection == nextProj) {
+                    val prevProj = session.lastProjection
+                    if (prevProj == nextProj) {
                         false
                     } else {
                         session.lastProjection = nextProj
+                        streamDeltaOnly = isStreamingDeltaOnly(prevProj, nextProj)
                         val isLive = st.connection == ConnectionStatus.Connected && (st.shellLive || st.shellLoaded)
                         if (isLive) {
                             val prevSyncedAt = session.lastLiveSyncedAtMillis
@@ -710,7 +728,7 @@ class MultiMachineInboxController(
                     }
                 }
                 if (shouldRecompute) {
-                    recompute()
+                    recomputeOrThrottle(streamDeltaOnly)
                     if (st.connection == ConnectionStatus.Connected && (st.shellLive || st.shellLoaded)) {
                         persistPooledShell(session, force = false)
                     }
@@ -761,9 +779,14 @@ class MultiMachineInboxController(
                         val delayMs = liveReconnectDelayMillis(attempt)
                         attempt++
                         val wake = session.resetWake()
-                        select<Unit> {
-                            wake.onAwait { attempt = 0 }
-                            launch { delay(delayMs) }.onJoin { }
+                        val timer = launch { delay(delayMs) }
+                        try {
+                            select<Unit> {
+                                wake.onAwait { attempt = 0 }
+                                timer.onJoin { }
+                            }
+                        } finally {
+                            timer.cancel()
                         }
                         continue
                     }
@@ -810,9 +833,14 @@ class MultiMachineInboxController(
                     val delayMs = liveReconnectDelayMillis(attempt)
                     attempt++
                     val retryWake = session.resetWake()
-                    select<Unit> {
-                        retryWake.onAwait { attempt = 0 }
-                        launch { delay(delayMs) }.onJoin { }
+                    val timer = launch { delay(delayMs) }
+                    try {
+                        select<Unit> {
+                            retryWake.onAwait { attempt = 0 }
+                            timer.onJoin { }
+                        }
+                    } finally {
+                        timer.cancel()
                     }
                     needConnect = true
                 }
@@ -914,16 +942,30 @@ class MultiMachineInboxController(
             cursor = null,
             savedAtMillis = now,
         )
+        if (!force &&
+            (cached.projects === session.lastPersistedProjects || cached.projects == session.lastPersistedProjects) &&
+            (cached.threads === session.lastPersistedThreads || cached.threads == session.lastPersistedThreads) &&
+            cached.cursor == session.lastPersistedCursor
+        ) {
+            session.lastCachePersistedAtMillis = now
+            return
+        }
         val stillSaved = synchronized(lock) { savedEnvironments.any { it.id == envId } }
         if (!stillSaved) return
         val ticket = shellCache.ticket(envId)
-        try {
+        val wrote = try {
             shellCache.write(cached, ticket)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
+            false
         }
         session.lastCachePersistedAtMillis = now
+        if (wrote) {
+            session.lastPersistedProjects = cached.projects
+            session.lastPersistedThreads = cached.threads
+            session.lastPersistedCursor = cached.cursor
+        }
         synchronized(lock) {
             if (savedEnvironments.any { it.id == envId }) {
                 cachedShells[envId] = cached
@@ -931,11 +973,22 @@ class MultiMachineInboxController(
         }
     }
 
-    private fun closeSessionAsync(session: PooledLiveSession) {
-        session.detachJobsOnly()
-        scope.launch(Dispatchers.IO) {
-            runCatching { session.handle.close() }
+    private fun closeHandleAsync(handle: LiveClientHandle, forceDetached: Boolean = false) {
+        if (!forceDetached && scope.isActive) {
+            scope.launch(Dispatchers.IO) {
+                runCatching { handle.close() }
+            }
+        } else {
+            handle.scope.cancel()
+            cleanupExecutor.execute {
+                runCatching { handle.close() }
+            }
         }
+    }
+
+    private fun closeSessionAsync(session: PooledLiveSession, forceDetached: Boolean = false) {
+        session.detachJobsOnly()
+        closeHandleAsync(session.handle, forceDetached = forceDetached)
     }
 
     private fun loadCachesFromDisk(environments: List<SavedEnvironment>) {
@@ -943,7 +996,10 @@ class MultiMachineInboxController(
             val currentId = liveState.environment?.id
             val currentLive = liveState.connection == ConnectionStatus.Connected &&
                 (liveState.shellLive || liveState.shellLoaded)
+            val loadAll = visible
+            val scoped = scopedMachineIds
             environments.filter { env ->
+                if (!loadAll && env.id !in scoped) return@filter false
                 if (env.id in cachedShells) return@filter false
                 if (env.id == currentId && currentLive) return@filter false
                 val pooledState = liveSessions[env.id]?.handle?.client?.state?.value
@@ -1170,12 +1226,54 @@ class MultiMachineInboxController(
         }
     }
 
+    private fun isStreamingDeltaOnly(prev: LiveInboxProjection?, next: LiveInboxProjection): Boolean {
+        if (prev == null) return false
+        return prev.environmentId == next.environmentId &&
+            prev.environmentName == next.environmentName &&
+            prev.connection == next.connection &&
+            prev.shellLive == next.shellLive &&
+            prev.shellLoaded == next.shellLoaded &&
+            prev.busy == next.busy &&
+            prev.error == next.error &&
+            prev.projects == next.projects &&
+            prev.providerVisualKeys == next.providerVisualKeys &&
+            prev.archived == next.archived &&
+            prev.threads.size == next.threads.size
+    }
+
+    private fun recomputeOrThrottle(streamDeltaOnly: Boolean) {
+        val shouldThrottle = streamDeltaOnly && synchronized(lock) {
+            val elapsed = clockMillis() - lastRecomputeAtMillis
+            lastRecomputeAtMillis > 0L && elapsed in 0L until STREAM_RECOMPUTE_THROTTLE_MS
+        }
+        if (!shouldThrottle) {
+            recompute()
+            return
+        }
+        throttledRecomputeChannel.trySend(Unit)
+        synchronized(lock) {
+            if (recomputeThrottleJob?.isActive == true || !scope.isActive) return
+            recomputeThrottleJob = scope.launch(Dispatchers.Default) {
+                for (ignored in throttledRecomputeChannel) {
+                    val remaining = synchronized(lock) {
+                        val elapsed = clockMillis() - lastRecomputeAtMillis
+                        if (elapsed < 0L) 0L else (STREAM_RECOMPUTE_THROTTLE_MS - elapsed).coerceAtLeast(0L)
+                    }
+                    if (remaining > 0L) delay(remaining)
+                    throttledRecomputeChannel.tryReceive()
+                    recompute()
+                }
+            }
+        }
+    }
+
     private fun recompute(refreshLiveTimestamp: Boolean = false) {
         val seq: Long
         val snapshots: List<InboxMachineSnapshot>
         val anyRefreshing: Boolean
         val now = clockMillis()
         synchronized(lock) {
+            lastRecomputeAtMillis = now
             seq = ++snapshotSeq
             val state = liveState
             val currentEnv = state.environment
@@ -1348,7 +1446,14 @@ class MultiMachineInboxController(
         private const val REFRESH_TIMEOUT_MS = 12_000L
         private const val MANUAL_REFRESH_MIN_VISUAL_MS = 320L
         private const val POOLED_CACHE_PERSIST_INTERVAL_MS = 15_000L
+        private const val STREAM_RECOMPUTE_THROTTLE_MS = 180L
         private const val LIVE_TIMESTAMP_GRANULARITY_MS = 60_000L
+
+        private val cleanupExecutor by lazy {
+            Executors.newSingleThreadExecutor { task ->
+                Thread(task, "trefoil-pool-cleanup").apply { isDaemon = true }
+            }
+        }
 
         internal fun liveReconnectDelayMillis(failureCount: Int): Long {
             val step = failureCount.coerceIn(0, 4)

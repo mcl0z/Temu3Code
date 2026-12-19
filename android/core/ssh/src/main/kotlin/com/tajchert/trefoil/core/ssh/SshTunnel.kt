@@ -154,14 +154,26 @@ class SshTunnel internal constructor(private val client: SSHClient, val hostKey:
     private var pairingAttempted = false
 
     private companion object {
-        /** Dedicated daemon pool for outer async SSH commands, separated from stream drainers to avoid nested starvation. */
-        val commandPool: ExecutorService = Executors.newCachedThreadPool { task ->
-            Thread(task, "trefoil-ssh-cmd").apply { isDaemon = true }
-        }
-        /** Elastic daemon pool for draining SSH exec stdout/stderr without starving nested command tasks. */
-        val outputPool: ExecutorService = Executors.newCachedThreadPool { task ->
-            Thread(task, "trefoil-ssh-output").apply { isDaemon = true }
-        }
+        /** Bounded daemon pool for outer async SSH commands, separated from stream drainers to avoid nested starvation. */
+        val commandPool: ExecutorService = ThreadPoolExecutor(
+            0,
+            16,
+            60L,
+            TimeUnit.SECONDS,
+            SynchronousQueue(),
+            ThreadFactory { task -> Thread(task, "trefoil-ssh-cmd").apply { isDaemon = true } },
+            ThreadPoolExecutor.CallerRunsPolicy(),
+        )
+        /** Bounded daemon pool for draining SSH exec stdout/stderr without starving nested command tasks. */
+        val outputPool: ExecutorService = ThreadPoolExecutor(
+            0,
+            16,
+            60L,
+            TimeUnit.SECONDS,
+            SynchronousQueue(),
+            ThreadFactory { task -> Thread(task, "trefoil-ssh-output").apply { isDaemon = true } },
+            ThreadPoolExecutor.CallerRunsPolicy(),
+        )
     }
 
     /** Reads the runtime file and checks its pid is alive in one exec; a missing or unverifiable verdict gets a separate `kill -0`. */
@@ -241,7 +253,7 @@ class SshTunnel internal constructor(private val client: SSHClient, val hostKey:
             check(!closed.get()) { "SSH tunnel closed during discovery" }
             mutableActive.value = true
         }
-        scope.launch { while (isActive) { delay(500); if (!client.isConnected) { close(); break } } }
+        scope.launch { while (isActive) { delay(2_000L); if (!client.isConnected) { close(); break } } }
     }
     private fun validateDescriptor() {
         val connection = URI(baseUrl + ".well-known/t3/environment").toURL().openConnection() as HttpURLConnection

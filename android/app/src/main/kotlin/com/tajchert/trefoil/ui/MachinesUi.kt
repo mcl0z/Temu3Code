@@ -435,7 +435,7 @@ private fun MachinesFirstRun(containerWidth: Float, state: ClientState, onBack: 
                 AddTile(tr("Pair with link", "通过链接配对"), tr("Pair with link", "通过链接配对"), TfIcons.Link, primary = true, enabled = !state.busy, onClick = onPair,
                     modifier = Modifier.weight(1f).fillMaxHeight(), helper = tr("Paste a pairing link", "粘贴配对链接"), minHeight = 112.dp)
                 AddTile(tr("Connect over SSH", "通过 SSH 连接"), tr("Connect over SSH", "通过 SSH 连接"), TfIcons.Terminal, primary = false, enabled = !state.busy, onClick = onSsh,
-                    modifier = Modifier.weight(1f).fillMaxHeight(), helper = tr("Use an SSH login", "使用 SSH 登录"), minHeight = 112.dp, fill = c.bg)
+                    modifier = Modifier.weight(1f).fillMaxHeight(), helper = tr("Use an SSH login", "使用 SSH 登录"), minHeight = 112.dp, fill = c.s2)
             }
             Text(tr("Temu3Code verifies a machine before it connects and never installs anything on it.", "Temu3Code 会在连接前验证设备，且绝不会在设备上安装任何程序。"), style = TrefoilType.meta, color = c.muted, modifier = Modifier.padding(top = 20.dp))
         }
@@ -595,7 +595,7 @@ private fun MachineInspector(
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                MachineAvatar(environment, status, size = 56.dp, cutoutColor = c.bg)
+                MachineAvatar(environment, status, size = 56.dp, cutoutColor = if (c.hasBackdrop) c.s1 else c.bg)
                 Column(Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(environment.name, Modifier.weight(1f, fill = false).semantics { heading() }, style = MaterialTheme.typography.headlineSmall, color = c.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -934,6 +934,14 @@ private fun MachineProvidersSection(
                         provider.status.equals("unauthenticated", ignoreCase = true) -> tr("Sign in required", "需要登录")
                         provider.status.equals("error", ignoreCase = true) -> tr("Error", "异常")
                         provider.status.equals("warning", ignoreCase = true) || provider.status.equals("degraded", ignoreCase = true) -> tr("Warning", "警告")
+                        provider.status.equals("starting", ignoreCase = true) || provider.status.equals("initializing", ignoreCase = true) -> tr("Starting", "启动中")
+                        provider.status.equals("connecting", ignoreCase = true) -> tr("Connecting", "连接中")
+                        provider.status.equals("offline", ignoreCase = true) || provider.status.equals("disconnected", ignoreCase = true) -> tr("Offline", "离线")
+                        provider.status.equals("unavailable", ignoreCase = true) -> tr("Unavailable", "不可用")
+                        provider.status.equals("idle", ignoreCase = true) -> tr("Idle", "空闲")
+                        provider.status.equals("pending", ignoreCase = true) -> tr("Pending", "等待中")
+                        provider.status.equals("expired", ignoreCase = true) -> tr("Expired", "已过期")
+                        provider.status.equals("ok", ignoreCase = true) || provider.status.equals("active", ignoreCase = true) || provider.status.equals("connected", ignoreCase = true) -> tr("Ready", "就绪")
                         else -> provider.status?.takeIf { it.isNotBlank() }
                     }
                     Row(
@@ -955,7 +963,7 @@ private fun MachineProvidersSection(
                             val detailLine = buildList {
                                 if (versionPart != null) add(versionPart)
                                 if (latestPart != null) add(tr("Latest $latestPart", "最新 $latestPart"))
-                                else if (versionPart == null && statusPart != null) add(statusPart)
+                                else if (versionPart == null && statusPart != null && !updating) add(statusPart)
                             }.joinToString(" · ")
                             if (detailLine.isNotEmpty()) {
                                 Text(
@@ -1004,7 +1012,7 @@ private fun MachineProvidersSection(
                                 border = BorderStroke(1.dp, c.accent.copy(alpha = 0.55f)),
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = c.accent),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                modifier = Modifier.height(30.dp),
+                                modifier = Modifier.heightIn(min = 36.dp),
                             ) {
                                 Text(
                                     text = if (provider.recommendedInstallVersion != null) tr("Install", "安装") else tr("Update", "更新"),
@@ -1041,7 +1049,7 @@ private fun SummaryTile(label: String, value: String, valueColor: Color, modifie
             )
             if (onClick != null) Icon(TfIcons.ChevronRight, null, Modifier.size(16.dp), tint = c.muted)
         }
-        Text(label, style = TrefoilType.meta, color = c.muted, maxLines = 1)
+        Text(label, style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

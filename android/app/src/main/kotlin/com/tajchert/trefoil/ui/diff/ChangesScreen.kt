@@ -45,6 +45,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -140,7 +141,7 @@ internal fun ChangesContent(
     val selected = turns.firstOrNull { it.turnCount == selectedTurn }
     val document = (diff as? TurnDiffState.Loaded)?.document
     val arranged = remember(document, hideTests) { document?.arrangedForReview(hideTests) }
-    val listState = remember(arranged) { LazyListState() }
+    val listState = remember(document) { LazyListState() }
     val collapse = rememberDiffCollapseState(arranged ?: DiffDocument.Empty)
     val scope = rememberCoroutineScope()
     val jump: (Int) -> Unit = { fileIndex -> arranged?.let { doc -> scope.launch { listState.scrollToFile(doc, fileIndex, collapse) } } }
@@ -242,7 +243,7 @@ private fun TurnRow(turn: ThreadCheckpoint, selected: Boolean, onClick: () -> Un
     val c = Tf.colors
     val turnDesc = turnDescriptionTr(turn)
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp).background(if (selected) c.accentSoft else c.bg)
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).background(if (selected) c.accentSoft else Color.Transparent)
             .focusRing(RoundedCornerShape(0.dp)).handPointer().selectable(selected, role = Role.Tab, onClick = onClick)
             .semantics { contentDescription = turnDesc }
             .padding(horizontal = 12.dp, vertical = 6.dp),

@@ -360,7 +360,7 @@ internal object ThreadEventApply {
     }
 
     private fun reasoningPreviewMatches(preview: String, text: String): Boolean {
-        fun collapse(value: String) = value.replace(Regex("(?U)\\s+"), " ").trim()
+        fun collapse(value: String) = value.replace(WHITESPACE_COLLAPSE_REGEX, " ").trim()
         return collapse(text).startsWith(collapse(preview.removeSuffix("…")))
     }
 
@@ -385,6 +385,8 @@ internal object ThreadEventApply {
     private fun JsonObject.position(): Int? = (this["position"] as? JsonPrimitive)?.intOrNull
     private fun JsonObject.nullableString(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
 }
+
+private val WHITESPACE_COLLAPSE_REGEX = Regex("(?U)\\s+")
 
 internal fun JsonObject.longField(key: String): Long? = (get(key) as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
 

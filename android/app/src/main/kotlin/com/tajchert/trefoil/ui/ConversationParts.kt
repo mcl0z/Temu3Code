@@ -34,8 +34,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -1045,7 +1045,7 @@ internal fun WorkGroup(
                 else -> running ?: heldRunning
             }
             // A running entry outside the live run has an unknown outcome; the header must say so even while the group is collapsed.
-            val stale = visible.any { !live && it.isRunning }
+            val stale = remember(visible, live) { !live && visible.any { it.isRunning } }
             val base = effectiveRunning?.let(::liveWorkLabel) ?: summary.label
             val unknownOutcome = tr("outcome unknown", "结果未知")
             val label = if (stale) "$base · $unknownOutcome" else base
@@ -1087,8 +1087,14 @@ internal fun WorkGroup(
                 }
             }
         }
-        if (images.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 24.dp, top = 4.dp, bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            images.forEach { reference -> key(reference.identity) { Box(Modifier.width(160.dp)) { InlineOrCard(reference) } } }
+        if (images.isNotEmpty()) LazyRow(
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(start = 24.dp, top = 4.dp, bottom = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items(items = images, key = { it.identity }, contentType = { "work-group-image" }) { reference ->
+                Box(Modifier.width(160.dp)) { InlineOrCard(reference) }
+            }
         }
     }
 }

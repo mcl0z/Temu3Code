@@ -289,12 +289,15 @@ internal fun localizedSubagentPillLabel(label: String): String {
 
 private val SUBAGENT_PREFIX = Regex("^Subagent:\\s*", RegexOption.IGNORE_CASE)
 private val ROOT_PATH = Regex("^/root/(?:[^/]+/)*([^/]+)/?$")
+private val SUBAGENT_WORD_SEP = Regex("[_\\s]+")
+private val SUBAGENT_WORD_START = Regex("(^|\\s)\\S")
+private val CHILD_TASK_ENDED_PREFIX = Regex("^Child task ended with status\\b", RegexOption.IGNORE_CASE)
 
 internal fun formatSubagentDisplayTitle(title: String): String {
     val display = title.replace(SUBAGENT_PREFIX, "")
     val name = ROOT_PATH.find(display)?.groupValues?.get(1) ?: return display
-    val words = name.replace(Regex("[_\\s]+"), " ").trim()
-        .replace(Regex("(^|\\s)\\S")) { it.value.uppercase() }
+    val words = name.replace(SUBAGENT_WORD_SEP, " ").trim()
+        .replace(SUBAGENT_WORD_START) { it.value.uppercase() }
     return words.ifEmpty { display }
 }
 
@@ -370,7 +373,7 @@ private fun subagentDetailPreview(subagent: Subagent): String? {
 /** `subagentDetailPreview` then `subagentCardDetail`; null when nothing to show. */
 internal fun subagentDetail(subagent: Subagent): String? {
     val detail = subagentDetailPreview(subagent)
-    if (detail.isNullOrEmpty() || Regex("^Child task ended with status\\b", RegexOption.IGNORE_CASE).containsMatchIn(detail)) return null
+    if (detail.isNullOrEmpty() || CHILD_TASK_ENDED_PREFIX.containsMatchIn(detail)) return null
     return detail.replace(MD_LINK, "\$1").replace("`", "").replace(LIST_BULLET, "").replace(WHITESPACE, " ").trim().ifEmpty { null }
 }
 

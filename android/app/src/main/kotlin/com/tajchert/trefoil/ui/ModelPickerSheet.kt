@@ -384,7 +384,7 @@ internal fun ModelPickerSheet(
                         false
                     }
                 },
-            color = c.bg,
+            color = if (c.hasBackdrop) c.sheet else c.bg,
             contentColor = c.text,
             tonalElevation = 0.dp,
         ) {
@@ -501,8 +501,8 @@ internal class PickerUi(
 @Composable
 private fun PhonePickerBody(ui: PickerUi, closeSheet: () -> Unit, loading: Boolean, modifier: Modifier, onRail: (String) -> Unit) {
     val c = Tf.colors
-    val panelBg = if (c.isDark) c.s1 else c.sheet
-    val railBg = c.bg
+    val panelBg = if (c.hasBackdrop) c.sheet else if (c.isDark) c.s1 else c.sheet
+    val railBg = if (c.hasBackdrop) c.sheet else c.bg
     Column(
         modifier
             .fillMaxSize()

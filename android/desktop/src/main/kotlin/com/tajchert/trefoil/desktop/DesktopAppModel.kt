@@ -35,6 +35,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import javax.imageio.ImageIO
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -1012,7 +1013,7 @@ internal class DesktopAppModel(
     private var connectionJob: Job? = null
     private var probeJob: Job? = null
     private var autoReconnectJob: Job? = null
-    private var threadSnapshotSaveJob: Job? = null
+    private val threadSnapshotSaveChannel = Channel<Pair<String, String>>(Channel.CONFLATED)
     private var selectedEnvironment: SavedEnvironment? = null
     private var liveEnvironment: SavedEnvironment? = null
     private var connectionEpoch = 0L
@@ -1120,18 +1121,32 @@ internal class DesktopAppModel(
                 }
         }
         scope.launch { clientSlot.shellCheckpointed.collect(shellCacheWriter::changed) }
+        scope.launch(Dispatchers.Default) {
+            for (first in threadSnapshotSaveChannel) {
+                var latest = first
+                while (true) {
+                    delay(1_500L)
+                    val newer = threadSnapshotSaveChannel.tryReceive().getOrNull()
+                    if (newer != null) {
+                        latest = newer
+                        continue
+                    }
+                    break
+                }
+                val (envId, threadId) = latest
+                if (_environments.value.none { it.id == envId }) continue
+                val bytes = client.exportThreadSnapshot(envId, threadId) ?: continue
+                if (_environments.value.none { it.id == envId }) continue
+                threadSnapshotStore.writeAsync(envId, threadId, bytes)
+            }
+        }
         scope.launch {
             clientSlot.threadSnapshotUpdated.collect { (envId, threadId) ->
                 if (_environments.value.none { it.id == envId }) return@collect
                 if (prefs.getLastThreadId(envId) != threadId) {
                     prefs.setLastThreadId(envId, threadId)
                 }
-                threadSnapshotSaveJob?.cancel()
-                threadSnapshotSaveJob = scope.launch(Dispatchers.Default) {
-                    delay(1_500L)
-                    val bytes = client.exportThreadSnapshot(envId, threadId) ?: return@launch
-                    threadSnapshotStore.writeAsync(envId, threadId, bytes)
-                }
+                threadSnapshotSaveChannel.trySend(envId to threadId)
             }
         }
         scope.launch { clientSlot.routeHints.collect { learnRoutes(it) } }

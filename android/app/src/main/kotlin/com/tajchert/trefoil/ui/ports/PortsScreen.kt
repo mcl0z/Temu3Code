@@ -327,11 +327,14 @@ internal fun PortForwardError.messageText(): String = when (this) {
 
 @Composable
 internal fun ForwardPortDialog(onDismiss: () -> Unit, onConfirm: (Int) -> Unit) {
+    val c = Tf.colors
     var text by rememberSaveable { mutableStateOf("") }
     val port = parsePortInput(text)
     val invalid = text.isNotBlank() && port == null
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = c.sheet,
+        shape = RoundedCornerShape(28.dp),
         title = { Text(tr("Forward a port", "转发端口")) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {

@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -124,7 +126,7 @@ internal enum class PrSection {
 
 /** Everything the stateless panel needs besides the link and the panel state. */
 @Immutable
-internal class PrPanelEnv(
+internal data class PrPanelEnv(
     val live: Boolean,
     val nowMillis: Long,
     val actions: PrActionsModel,
@@ -268,7 +270,9 @@ internal fun PullRequestPanelContent(
 ) {
     val c = Tf.colors
     val uriHandler = LocalUriHandler.current
-    val open: (String) -> Unit = { url -> if (isOpenableUrl(url)) { runCatching { uriHandler.openUri(url) }; onOpenUrl(url) } }
+    val open: (String) -> Unit = remember(uriHandler, onOpenUrl) {
+        { url -> if (isOpenableUrl(url)) { runCatching { uriHandler.openUri(url) }; onOpenUrl(url) } }
+    }
     val overview = prOverview(link, panel)
     val url = panel.detail?.url ?: link?.url
     var wrap by rememberSaveable { mutableStateOf(false) }
@@ -294,6 +298,7 @@ internal fun PullRequestPanelContent(
                         viewed = env.viewed, hideViewed = env.hideViewed, canMarkViewed = env.canMarkViewed, onHideViewedChange = onHideViewedChange, onToggleViewed = onToggleViewed,
                         initialViewedListOpen = env.viewedListOpen,
                         prKey = link?.key, headSha = panel.detail?.headSha,
+                        showOfflineBanner = lastUpdatedLabel(panel, env.live, env.nowMillis) == null,
                     )
                     PrSection.Actions -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                         PullRequestActionsSection(env.actions, panel.pendingAction, env.localError, env.busy, handlers, prKey = link?.key)
@@ -487,7 +492,7 @@ private fun Fact(label: String, onClick: (() -> Unit)? = null, content: @Composa
             .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        Text(label.uppercase(), Modifier.width(88.dp).padding(top = 3.dp), style = TrefoilType.section, color = c.muted, maxLines = 1)
+        Text(label.uppercase(), Modifier.width(88.dp).padding(top = 3.dp), style = TrefoilType.section, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Box(Modifier.weight(1f)) { content() }
     }
 }
@@ -509,24 +514,30 @@ private fun ChecksSection(panel: PrPanelState, env: PrPanelEnv, open: (String) -
     val all = panel.visibleChecks
     val ordered = remember(all) { orderChecks(all) }
     val hasPlaceholder = all.any { it.placeholder }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        val summary = checksSummary(all)
+    val summary = checksSummary(all)
+    LazyColumn(Modifier.fillMaxSize()) {
         when {
-            ordered.isEmpty() -> Text(
-                when {
-                    hasPlaceholder -> tr("The code host could not list the checks of this pull request.", "代码托管平台未能列出此拉取请求的检查项。")
-                    !env.checksSupported && panel.checks == null -> tr("This server does not report checks.", "此服务器未上报检查项。")
-                    else -> tr("No checks reported.", "暂无检查项。")
-                },
-                style = TrefoilType.preview, color = c.muted, modifier = Modifier.padding(16.dp),
-            )
+            ordered.isEmpty() -> item(key = "checks-empty") {
+                Text(
+                    when {
+                        hasPlaceholder -> tr("The code host could not list the checks of this pull request.", "代码托管平台未能列出此拉取请求的检查项。")
+                        !env.checksSupported && panel.checks == null -> tr("This server does not report checks.", "此服务器未上报检查项。")
+                        else -> tr("No checks reported.", "暂无检查项。")
+                    },
+                    style = TrefoilType.preview, color = c.muted, modifier = Modifier.padding(16.dp),
+                )
+            }
             else -> {
-                if (summary != null) RollingNumericText(summary, modifier = Modifier.padding(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 4.dp), style = TrefoilType.meta, color = c.muted)
-                ordered.forEachIndexed { i, check ->
+                if (summary != null) item(key = "checks-summary") {
+                    RollingNumericText(summary, modifier = Modifier.padding(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 4.dp), style = TrefoilType.meta, color = c.muted)
+                }
+                itemsIndexed(ordered, key = { i, check -> "${check.name}:${check.url.orEmpty()}:$i" }) { i, check ->
                     CheckRow(check, open)
                     if (i != ordered.lastIndex) HorizontalDivider(color = c.line, modifier = Modifier.padding(start = 48.dp))
                 }
-                if (hasPlaceholder) Text(tr("Some checks could not be listed by the code host.", "代码托管平台未能列出部分检查项。"), style = TrefoilType.meta, color = c.muted, modifier = Modifier.padding(16.dp))
+                if (hasPlaceholder) item(key = "checks-placeholder") {
+                    Text(tr("Some checks could not be listed by the code host.", "代码托管平台未能列出部分检查项。"), style = TrefoilType.meta, color = c.muted, modifier = Modifier.padding(16.dp))
+                }
             }
         }
     }

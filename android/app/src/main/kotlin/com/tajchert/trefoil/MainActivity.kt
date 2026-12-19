@@ -199,6 +199,12 @@ class MainActivity : ComponentActivity() {
         if (!model.keepAliveActive.value) unregisterNetworkCallback()
         super.onStop()
     }
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            com.tajchert.trefoil.ui.platform.clearPlatformImageCaches()
+        }
+    }
     override fun onDestroy() {
         // Accepted edge case: a destroyed activity (keep-alive still running) drops network changes until the next onStart.
         unregisterNetworkCallback()
@@ -633,7 +639,7 @@ class MainActivity : ComponentActivity() {
                 onClearPeerLinksBanner = model.peerLinks::clearBanner,
                 providerActionBusy = providerActionBusy,
                 settingsNotice = settingsNotice,
-                appVersionLabel = "v0.37.41",
+                appVersionLabel = "v0.37.42",
             )
         }
         val canDownload = state.connection == com.tajchert.trefoil.core.model.ConnectionStatus.Connected && (state.canRead || state.canWrite)

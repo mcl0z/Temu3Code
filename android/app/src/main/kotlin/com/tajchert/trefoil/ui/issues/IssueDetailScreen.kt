@@ -105,6 +105,7 @@ private fun formatTime(value: String?, zone: ZoneId): String =
  * linked pull requests and linked threads. Tracker links open only through [IssueDetailActions.onOpenUrl], and only http(s).
  * [toolbarExtras] sits in the toolbar before Refresh and Open in browser.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun IssueDetailContent(
     state: IssueDetailUiState, actions: IssueDetailActions, modifier: Modifier = Modifier,
@@ -115,21 +116,33 @@ fun IssueDetailContent(
     val openUrl: (String) -> Unit = { url -> if (isSafeLink(url)) actions.onOpenUrl(url) }
     val uriHandler = remember(actions) { object : UriHandler { override fun openUri(uri: String) = openUrl(uri) } }
     CompositionLocalProvider(LocalUriHandler provides uriHandler) {
-        Column(modifier.fillMaxSize().background(c.screenBg)) {
-            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                TfIconButton(TfIcons.Back, tr("Back", "返回"), actions.onBack, iconSize = 22.dp, tint = c.text)
-                Column(Modifier.weight(1f).padding(start = 4.dp)) {
-                    Text(detail?.summary?.displayKey ?: tr("Issue", "议题"), Modifier.semantics { heading() }, style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    detail?.summary?.projectTitle?.takeIf { it.isNotBlank() }?.let { Text(it, style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+        BoxWithConstraints(modifier.fillMaxSize().background(c.screenBg)) {
+            val compactToolbar = maxWidth < 600.dp
+            Column(Modifier.fillMaxSize()) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TfIconButton(TfIcons.Back, tr("Back", "返回"), actions.onBack, iconSize = 22.dp, tint = c.text)
+                    Column(Modifier.weight(1f).padding(start = 4.dp)) {
+                        Text(detail?.summary?.displayKey ?: tr("Issue", "议题"), Modifier.semantics { heading() }, style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        detail?.summary?.projectTitle?.takeIf { it.isNotBlank() }?.let { Text(it, style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    }
+                    if (!compactToolbar) toolbarExtras()
+                    TfIconButton(TfIcons.Link, tr("Open in browser", "在浏览器中打开"), { detail?.summary?.url?.let(openUrl) }, enabled = detail != null && isSafeLink(detail.summary.url), iconSize = 22.dp, tint = c.text)
+                    TfIconButton(TfIcons.Refresh, tr("Refresh", "刷新"), actions.onRefresh, enabled = state.live && detail != null && !state.refreshing, iconSize = 22.dp, tint = c.text)
                 }
-                toolbarExtras()
-                TfIconButton(TfIcons.Link, tr("Open in browser", "在浏览器中打开"), { detail?.summary?.url?.let(openUrl) }, enabled = detail != null && isSafeLink(detail.summary.url), iconSize = 22.dp, tint = c.text)
-                TfIconButton(TfIcons.Refresh, tr("Refresh", "刷新"), actions.onRefresh, enabled = state.live && detail != null && !state.refreshing, iconSize = 22.dp, tint = c.text)
+                if (compactToolbar) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        toolbarExtras()
+                    }
+                }
+                if (state.refreshing || state.loading) Md3WavyLinearProgressIndicator(Modifier.fillMaxWidth(), color = Tf.colors.accent, trackColor = Tf.colors.s2, height = 4.dp)
+                HorizontalDivider(color = c.line)
+                if (detail == null) DetailPlaceholder(state, actions)
+                else DetailBody(state, detail, actions, openUrl)
             }
-            if (state.refreshing || state.loading) Md3WavyLinearProgressIndicator(Modifier.fillMaxWidth(), color = Tf.colors.accent, trackColor = Tf.colors.s2, height = 4.dp)
-            HorizontalDivider(color = c.line)
-            if (detail == null) DetailPlaceholder(state, actions)
-            else DetailBody(state, detail, actions, openUrl)
         }
     }
 }

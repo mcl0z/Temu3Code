@@ -1135,7 +1135,7 @@ private fun SheetPill(label: String?, icon: ImageVector, description: String, en
     val c = Tf.colors
     val shape = RoundedCornerShape(18.dp)
     Row(
-        Modifier.height(36.dp).clip(shape).background(c.s2, shape).focusRing().handPointer(enabled).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+        Modifier.heightIn(min = 36.dp).clip(shape).background(c.s2, shape).focusRing().handPointer(enabled).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics(mergeDescendants = true) { contentDescription = description }.padding(horizontal = if (label == null) 10.dp else 12.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (label == null) 4.dp else 6.dp),
     ) {

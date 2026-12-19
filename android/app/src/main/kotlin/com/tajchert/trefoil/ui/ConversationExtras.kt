@@ -29,8 +29,10 @@ import com.tajchert.trefoil.core.session.RollbackTarget
 import com.tajchert.trefoil.core.session.ThreadSearchHit
 import com.tajchert.trefoil.core.session.buildRestoredDraftText
 import com.tajchert.trefoil.core.session.searchLocalMessages
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Extra conversation-scoped actions wired via CompositionLocal so new features plug in
@@ -113,9 +115,9 @@ internal fun ConversationFindBarHost(
         delay(180)
         val remote = extras.onSearchThreadMessages
         val found = if (threadId != null && remote != null) {
-            runCatching { remote(threadId, query) }.getOrElse { searchLocalMessages(messages, query) }
+            runCatching { remote(threadId, query) }.getOrElse { withContext(Dispatchers.Default) { searchLocalMessages(messages, query) } }
         } else {
-            searchLocalMessages(messages, query)
+            withContext(Dispatchers.Default) { searchLocalMessages(messages, query) }
         }
         hits = found
         index = if (found.isEmpty()) 0 else index.coerceIn(0, found.lastIndex)

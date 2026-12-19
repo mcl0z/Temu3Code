@@ -35,6 +35,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.paneTitle
@@ -44,6 +45,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.tajchert.trefoil.ui.LocalUnscaledDensity
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.platform.platformFullScreenDialogProperties
@@ -76,7 +78,13 @@ internal fun TfModalSideSheet(onDismiss: () -> Unit, title: String, modifier: Mo
     val c = Tf.colors
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val window = windowSizeDp()
-    val width = sideSheetWidth(window.width.value, LocalFold.current, rtl).dp
+    val currentDensity = LocalDensity.current
+    val unscaledDensity = LocalUnscaledDensity.current ?: currentDensity
+    val zoomScale = if (currentDensity.density > 0f) unscaledDensity.density / currentDensity.density else 1f
+    val scaledFold = LocalFold.current?.let { fold ->
+        if (zoomScale == 1f) fold else fold.copy(start = fold.start * zoomScale, end = fold.end * zoomScale)
+    }
+    val width = sideSheetWidth(window.width.value * zoomScale, scaledFold, rtl).dp
     val animate = !rememberAnimationsOff()
     val visible = remember { MutableTransitionState(!animate).apply { targetState = true } }
     val focus = remember { FocusRequester() }

@@ -85,9 +85,11 @@ internal class ThreadArtifactIndex {
         val midSettled = if (prefixAllSettled && settledCount > 2) messages[settledCount / 2] else null
 
         val seen = HashSet<String>()
+        val liveIds = HashSet<String>(messages.size)
         val groups = ArrayList<ThreadArtifactGroup>()
         for (message in messages.asReversed()) {
             if (message.role != "assistant" || message.streaming) continue
+            liveIds += message.id
             val cached = cache[message.id]
             val files = if (cached != null &&
                 (cached.messageRef === message || (cached.text == message.text && cached.attachments == message.attachments))
@@ -105,6 +107,9 @@ internal class ThreadArtifactIndex {
             }
             val fresh = files.filter { seen.add(it.identity) }
             if (fresh.isNotEmpty()) groups += ThreadArtifactGroup(message.id, message.createdAt, fresh)
+        }
+        if (cache.size > liveIds.size) {
+            cache.keys.retainAll(liveIds)
         }
 
         val resolvedGroups: List<ThreadArtifactGroup> = when {
@@ -140,8 +145,10 @@ internal class ThreadArtifactIndex {
     }
 }
 
+private val DIGITS_REGEX = Regex("\\d+")
+
 /** A build's name with its version numbers blanked, so `app-1.2-release.apk` and `app-1.3-release.apk` compare equal. */
-internal fun versionlessName(fileName: String): String = fileName.lowercase().replace(Regex("\\d+"), "#")
+internal fun versionlessName(fileName: String): String = fileName.lowercase().replace(DIGITS_REGEX, "#")
 
 /** Packages and archives that a newer turn produced again under the same versionless name. */
 internal fun supersededArtifacts(groupsNewestFirst: List<ThreadArtifactGroup>): Set<String> {
@@ -242,7 +249,9 @@ internal fun ThreadArtifactsSheet(groups: List<ThreadArtifactGroup>, onDismiss: 
     val visible = remember(groups, filter) {
         groups.map { it.copy(files = it.files.filter(filter::accepts)) }.filter { it.files.isNotEmpty() }
     }
-    val unsaved = ui.unsavedFiles(allFiles.filterNot { it.identity in superseded })
+    val unsaved = remember(allFiles, superseded, ui.downloads) {
+        ui.unsavedFiles(allFiles.filterNot { it.identity in superseded })
+    }
 
     TfAdaptiveSheet(onDismiss = onDismiss, dialogMaxWidth = ArtifactSheetDialogWidth) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 16.dp).testTag("thread-artifacts-sheet")) {
@@ -287,7 +296,7 @@ internal fun ThreadArtifactsSheet(groups: List<ThreadArtifactGroup>, onDismiss: 
             }
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 560.dp)) {
                 visible.forEachIndexed { index, group ->
-                    item(key = "header:${group.messageId}") {
+                    item(key = "header:${group.messageId}", contentType = "artifact-header") {
                         val time = artifactTimeLabel(group.createdAt)
                         Row(Modifier.fillMaxWidth().padding(start = 2.dp, end = 2.dp, top = 14.dp, bottom = 7.dp)) {
                             Text(
@@ -299,7 +308,7 @@ internal fun ThreadArtifactsSheet(groups: List<ThreadArtifactGroup>, onDismiss: 
                             if (time != null) Text(time, style = TrefoilType.meta.copy(fontSize = 11.5.sp), color = c.muted)
                         }
                     }
-                    item(key = "files:${group.messageId}") {
+                    item(key = "files:${group.messageId}", contentType = "artifact-group") {
                         Surface(
                             Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(14.dp),

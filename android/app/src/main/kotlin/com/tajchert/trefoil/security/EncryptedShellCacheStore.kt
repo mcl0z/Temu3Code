@@ -71,8 +71,18 @@ class EncryptedShellCacheStore internal constructor(
             shared ?: EncryptedShellCacheStore({ File(app.noBackupFilesDir, "shell-cache.v1") }, ShellCacheCipher(KEY)).also { shared = it }
         }
 
-        internal fun fileName(environmentId: String): String =
-            MessageDigest.getInstance("SHA-256").digest(environmentId.encodeToByteArray()).joinToString("") { "%02x".format(it) } + ".bin"
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
+        internal fun fileName(environmentId: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(environmentId.encodeToByteArray())
+            val chars = CharArray(digest.size * 2)
+            for (i in digest.indices) {
+                val v = digest[i].toInt() and 0xFF
+                chars[i * 2] = HEX_CHARS[v ushr 4]
+                chars[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+            }
+            return String(chars) + ".bin"
+        }
 
         private fun aad(environmentId: String) = "trefoil.shell-cache.v1:$environmentId".encodeToByteArray()
     }
@@ -128,7 +138,7 @@ class EncryptedShellCacheStore internal constructor(
             try { stream.write(sealed); file.finishWrite(stream) } catch (e: Exception) { file.failWrite(stream); throw e }
             // finishWrite logs and returns when its rename fails, leaving the old file: neither the revision nor the caller
             // may take the rows as stored then, so a later flush of the same checkpoint retries (as EnvironmentVault does).
-            val committed = try { file.baseFile.readBytes().contentEquals(sealed) } catch (_: Exception) { false }
+            val committed = file.baseFile.exists() && file.baseFile.length() == sealed.size.toLong()
             if (!committed) return@synchronized false
             sequencer.committed(id, ticket)
             true

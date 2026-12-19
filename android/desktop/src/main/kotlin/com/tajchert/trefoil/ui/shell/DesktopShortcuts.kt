@@ -105,8 +105,10 @@ internal data class Chord(
     fun matches(event: KeyEvent): Boolean {
         if (event.key != key || event.isShiftPressed != shift || event.isAltPressed != alt) return false
         return if (primary && isMacOs) {
-            // Accept both Cmd (native macOS) and Ctrl (muscle-memory fallback), without both held simultaneously.
-            event.isMetaPressed xor event.isCtrlPressed
+            // On macOS, match Cmd only so Ctrl+N/F/K remain free for native text editing.
+            event.isMetaPressed && !event.isCtrlPressed
+        } else if (primary) {
+            event.isCtrlPressed && !event.isMetaPressed
         } else {
             event.isCtrlPressed == ctrl && event.isMetaPressed == meta
         }
@@ -201,7 +203,7 @@ private val EntriesByGroup: Map<ShortcutGroup, List<ShortcutEntry>> = ShortcutTa
  */
 private class DesktopShortcutRepeatGuard(
     private val clockMs: () -> Long = ::platformElapsedRealtime,
-    private val holdWindowMs: Long = 650L,
+    private val repeatWindowMs: Long = 180L,
 ) {
     private val heldKeys = HashMap<Key, Long>()
 
@@ -209,10 +211,14 @@ private class DesktopShortcutRepeatGuard(
         heldKeys.remove(key)
     }
 
+    fun clear() {
+        heldKeys.clear()
+    }
+
     fun isRepeat(key: Key): Boolean {
         val now = clockMs()
         val last = heldKeys[key]
-        if (last != null && (now - last) in 0L until holdWindowMs) {
+        if (last != null && (now - last) in 0L until repeatWindowMs) {
             heldKeys[key] = now
             return true
         }
@@ -222,6 +228,10 @@ private class DesktopShortcutRepeatGuard(
 }
 
 private val globalShortcutRepeatGuard = DesktopShortcutRepeatGuard()
+
+internal fun clearDesktopShortcutRepeatGuard() {
+    globalShortcutRepeatGuard.clear()
+}
 
 internal fun shortcutHint(id: ShortcutId): String? = ChordsById[id]?.firstOrNull()?.label
 
@@ -249,7 +259,11 @@ internal fun dispatchShortcut(
     val entry = shortcutFor(event) ?: return false
     if (modalOpen && entry.id != ShortcutId.ShowShortcuts && entry.id != ShortcutId.Dismiss) return false
     val action = bindings[entry.id] ?: registered(entry.id) ?: return false
-    if (globalShortcutRepeatGuard.isRepeat(event.key)) return true
+    val allowRapidRepeat = entry.id == ShortcutId.NextThread ||
+        entry.id == ShortcutId.PreviousThread ||
+        entry.id == ShortcutId.RecentThreadNext ||
+        entry.id == ShortcutId.RecentThreadPrevious
+    if (!allowRapidRepeat && globalShortcutRepeatGuard.isRepeat(event.key)) return true
     return action()
 }
 

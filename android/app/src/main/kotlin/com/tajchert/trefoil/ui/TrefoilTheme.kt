@@ -549,18 +549,22 @@ internal fun isSupportedFontMagic(header: ByteArray): Boolean {
     return tag == "OTTO" || tag == "true" || tag == "typ1" || tag == "ttcf"
 }
 
+private val FONT_EXTENSION_REGEX = Regex("(?i)\\.(ttf|otf|ttc)$")
+private val BG_IMAGE_EXTENSION_REGEX = Regex("(?i)\\.(jpg|jpeg|png|webp|bmp|gif|heic|heif)$")
+
 internal fun formatImportedFontDisplayName(rawFileName: String?): String {
     val base = rawFileName?.substringAfterLast('/')?.substringAfterLast('\\')?.trim().orEmpty()
-    val stripped = base.replace(Regex("(?i)\\.(ttf|otf|ttc)$"), "").trim()
+    val stripped = base.replace(FONT_EXTENSION_REGEX, "").trim()
     return stripped.ifBlank { l10n("Custom font", "自定义字体") }.take(40)
 }
 
 internal fun formatImportedBackgroundDisplayName(rawFileName: String?): String {
     val base = rawFileName?.substringAfterLast('/')?.substringAfterLast('\\')?.trim().orEmpty()
-    val stripped = base.replace(Regex("(?i)\\.(jpg|jpeg|png|webp|bmp|gif|heic|heif)$"), "").trim()
+    val stripped = base.replace(BG_IMAGE_EXTENSION_REGEX, "").trim()
     return stripped.ifBlank { l10n("Custom wallpaper", "自定义背景图") }.take(40)
 }
 
+internal val LocalUnscaledDensity = staticCompositionLocalOf<Density?> { null }
 val LocalCodeFontFamily = staticCompositionLocalOf { MonoFamily }
 val LocalCodeFontSizeSp = staticCompositionLocalOf { 13 }
 val LocalFontWeightOffset = staticCompositionLocalOf { 0 }
@@ -803,7 +807,7 @@ fun TrefoilTheme(
     )
     val uiScale = appearance.fontScale.coerceIn(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
     val uiZoom = normalizeUiZoom(appearance.uiZoom)
-    val baseDensity = LocalDensity.current
+    val baseDensity = LocalUnscaledDensity.current ?: LocalDensity.current
     val scaledDensity = remember(baseDensity.density, baseDensity.fontScale, uiScale, uiZoom) {
         Density(density = baseDensity.density * uiZoom, fontScale = baseDensity.fontScale * uiScale)
     }
@@ -817,6 +821,7 @@ fun TrefoilTheme(
         LocalCodeFontSizeSp provides codeFontSize,
         LocalFontWeightOffset provides fontWeightOffset,
         LocalTimestampFormat provides appearance.timestampFormat,
+        LocalUnscaledDensity provides baseDensity,
         LocalDensity provides scaledDensity,
     ) {
         MaterialTheme(

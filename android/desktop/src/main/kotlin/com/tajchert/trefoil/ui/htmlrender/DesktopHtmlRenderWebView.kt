@@ -194,6 +194,7 @@ internal fun HtmlRenderWebView(
     onContentHeight: (Float) -> Unit,
     onFailure: () -> Unit,
     modifier: Modifier = Modifier,
+    networkKey: String? = null,
 ) {
     val c = Tf.colors
     val heightCallback by rememberUpdatedState(onContentHeight)
@@ -216,7 +217,7 @@ internal fun HtmlRenderWebView(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(c.bg)
+            .background(c.screenBg)
             .padding(if (fullScreen) 24.dp else 12.dp),
         contentAlignment = Alignment.Center,
     ) {

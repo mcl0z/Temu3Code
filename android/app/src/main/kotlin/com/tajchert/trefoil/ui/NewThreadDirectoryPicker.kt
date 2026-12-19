@@ -527,7 +527,7 @@ private fun DirectoryTabChip(
 ) {
     val c = Tf.colors
     Box(
-        modifier.height(30.dp).clip(RoundedCornerShape(8.dp))
+        modifier.heightIn(min = 30.dp).clip(RoundedCornerShape(8.dp))
             .background(if (selected) c.sheet else Color.Transparent)
             .focusRing().handPointer()
             .clickable(role = Role.Tab, onClick = onClick)

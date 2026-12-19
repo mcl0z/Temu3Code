@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -784,7 +786,7 @@ private fun SettingsSearchField(
         shape = RoundedCornerShape(10.dp),
         color = c.s1,
         border = BorderStroke(1.dp, c.line),
-        modifier = modifier.fillMaxWidth().height(38.dp),
+        modifier = modifier.fillMaxWidth().heightIn(min = 38.dp),
     ) {
         Row(
             Modifier.fillMaxSize().padding(horizontal = 10.dp),
@@ -1414,65 +1416,63 @@ private fun ThemeBackdropSettingsSection(
                 border = BorderStroke(1.dp, if (imageActive) c.accent else c.line),
                 modifier = Modifier.fillMaxWidth().focusRing(RoundedCornerShape(12.dp)).handPointer(),
             ) {
-                Row(
+                Column(
                     Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (loadedBgImage != null) {
-                        Image(
-                            bitmap = loadedBgImage,
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(RoundedCornerShape(9.dp))
-                                .border(BorderStroke(1.dp, c.line), RoundedCornerShape(9.dp)),
-                        )
-                    } else {
-                        Box(
-                            Modifier
-                                .size(44.dp)
-                                .clip(RoundedCornerShape(9.dp))
-                                .background(c.s3)
-                                .border(BorderStroke(1.dp, c.line), RoundedCornerShape(9.dp)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(Icons.Default.Palette, null, Modifier.size(20.dp), tint = c.muted)
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (loadedBgImage != null) {
+                            Image(
+                                bitmap = loadedBgImage,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .border(BorderStroke(1.dp, c.line), RoundedCornerShape(9.dp)),
+                            )
+                        } else {
+                            Box(
+                                Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(c.s3)
+                                    .border(BorderStroke(1.dp, c.line), RoundedCornerShape(9.dp)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(Icons.Default.Palette, null, Modifier.size(20.dp), tint = c.muted)
+                            }
                         }
-                    }
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = if (hasCustomBg) bgLabel else tr("Choose wallpaper image", "选择本地图片作为背景"),
-                            style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold, fontSize = 14.sp),
-                            color = c.text,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = when {
-                                imageActive -> tr("Active · adjust blur & frosted gray below", "已启用 · 可在下方实时调节模糊与磨砂灰阶")
-                                hasCustomBg -> tr("Saved · toggle switch above to enable", "已保存 · 打开上方开关即可启用")
-                                else -> tr("Supports JPG, PNG, WebP (auto-scaled locally)", "支持 JPG / PNG / WebP，自动本地优化保存")
-                            },
-                            style = TrefoilType.meta.copy(fontSize = 12.sp),
-                            color = c.muted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedButton(
-                            onClick = pickCustomBg,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            modifier = Modifier.height(32.dp),
-                        ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                if (hasCustomBg) tr("Replace", "更换") else tr("Choose", "选图"),
-                                style = TrefoilType.meta,
+                                text = if (hasCustomBg) bgLabel else tr("Choose wallpaper image", "选择本地图片作为背景"),
+                                style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold, fontSize = 14.sp),
                                 color = c.text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = when {
+                                    imageActive -> tr("Active · adjust blur & frosted gray below", "已启用 · 可在下方实时调节模糊与磨砂灰阶")
+                                    hasCustomBg -> tr("Saved · toggle switch above to enable", "已保存 · 打开上方开关即可启用")
+                                    else -> tr("Supports JPG, PNG, WebP (auto-scaled locally)", "支持 JPG / PNG / WebP，自动本地优化保存")
+                                },
+                                style = TrefoilType.meta.copy(fontSize = 12.sp),
+                                color = c.muted,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         if (hasCustomBg) {
                             TextButton(
                                 onClick = {
@@ -1486,11 +1486,22 @@ private fun ThemeBackdropSettingsSection(
                                         ),
                                     )
                                 },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                modifier = Modifier.height(32.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.heightIn(min = 36.dp),
                             ) {
                                 Text(tr("Remove", "移除"), style = TrefoilType.meta, color = c.red)
                             }
+                        }
+                        OutlinedButton(
+                            onClick = pickCustomBg,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.heightIn(min = 36.dp),
+                        ) {
+                            Text(
+                                if (hasCustomBg) tr("Replace", "更换") else tr("Choose", "选图"),
+                                style = TrefoilType.meta,
+                                color = c.text,
+                            )
                         }
                     }
                 }
@@ -2130,7 +2141,7 @@ private fun DisplayTypographySettingsSection(
             )
             Surface(
                 shape = RoundedCornerShape(10.dp),
-                color = c.bg,
+                color = c.s2,
                 border = BorderStroke(1.dp, c.line),
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -2194,7 +2205,7 @@ private fun DisplayTypographySettingsSection(
             )
             Surface(
                 shape = RoundedCornerShape(10.dp),
-                color = c.bg,
+                color = c.s2,
                 border = BorderStroke(1.dp, c.line),
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -2452,6 +2463,7 @@ private fun ProvidersSettingsSection(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ProviderInstanceCard(
     provider: ProviderInstance,
@@ -2649,7 +2661,7 @@ private fun ProviderInstanceCard(
                             shape = RoundedCornerShape(8.dp),
                             border = BorderStroke(1.dp, c.accent.copy(alpha = 0.6f)),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                            modifier = Modifier.height(28.dp),
+                            modifier = Modifier.heightIn(min = 36.dp),
                         ) {
                             Text(
                                 text = when {
@@ -2718,9 +2730,9 @@ private fun ProviderInstanceCard(
 
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(tr("Accent color", "强调色"), style = TrefoilType.meta, color = c.muted)
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         providerAccentPalette.forEach { hex ->
                             val swatch = parsePlatformHexColor(hex) ?: c.accent
@@ -2767,7 +2779,7 @@ private fun ProviderInstanceCard(
                         Text(tr("Upgrade command", "升级命令"), style = TrefoilType.meta, color = c.muted)
                         Surface(
                             shape = RoundedCornerShape(10.dp),
-                            color = c.bg,
+                            color = c.s2,
                             border = BorderStroke(1.dp, c.line),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -2820,7 +2832,7 @@ private fun ProviderInstanceCard(
                                 val canEditPrefs = connected && state.canWriteSettings
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
-                                    color = c.bg,
+                                    color = c.s2,
                                     border = BorderStroke(1.dp, c.line),
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
@@ -2836,6 +2848,7 @@ private fun ProviderInstanceCard(
                                             ) {
                                                 Text(
                                                     model.label,
+                                                    modifier = Modifier.weight(1f, fill = false),
                                                     style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold),
                                                     color = if (isHidden) c.muted else c.text,
                                                     maxLines = 1,

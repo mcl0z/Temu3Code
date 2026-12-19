@@ -9,6 +9,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
@@ -17,6 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -130,8 +132,8 @@ internal fun UsageScreen(
             ) {
                 if (onBack != null) TfIconButton(TfIcons.Back, tr("Back", "返回"), onBack, iconSize = 22.dp, tint = c.text)
                 Column(Modifier.weight(1f).padding(start = if (onBack != null) 4.dp else 12.dp)) {
-                    if (paneTitle) Text(tr("Limits & usage", "额度与用量"), Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall, color = c.text)
-                    else Text(tr("Limits & usage", "额度与用量"), style = TrefoilType.rowTitle, color = c.text)
+                    if (paneTitle) Text(tr("Limits & usage", "额度与用量"), Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    else Text(tr("Limits & usage", "额度与用量"), style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     state.environment?.name?.let { Text(it, style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 }
                 if (canConfigureRings) {
@@ -213,7 +215,10 @@ private fun UsageTwoColumn(
                             )
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                         UsageRange.entries.forEach { option -> TfChip(usageRangeTr(option), { onSelectRange(option) }, Modifier.minimumInteractiveComponentSize(), selected = range == option) }
                     }
                 }
@@ -663,7 +668,10 @@ private fun UsageHistory(
         verticalArrangement = Arrangement.spacedBy(if (wideCards) 12.dp else 14.dp)) {
         header?.let { item(key = "usage-access") { it() } }
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 UsageRange.entries.forEach { option ->
                     TfChip(usageRangeTr(option), { onSelectRange(option) }, if (wideCards) Modifier.minimumInteractiveComponentSize() else Modifier, selected = range == option)
                 }

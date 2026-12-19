@@ -243,9 +243,10 @@ internal fun ThreadContextSidebar(
     val clipboard = LocalClipboardManager.current
     var copiedPath by remember(thread?.id, project?.path) { mutableStateOf(false) }
     var showAllPrs by remember(thread?.id) { mutableStateOf(false) }
-    var showAllRelations by remember(thread?.id) { mutableStateOf(false) }
+    var showFinishedRelations by remember(thread?.id) { mutableStateOf(false) }
     var showRelationsMenu by remember { mutableStateOf(false) }
     var showContextDialog by remember { mutableStateOf(false) }
+    val animationsOff = rememberAnimationsOff()
 
     LaunchedEffect(copiedPath) {
         if (copiedPath) {
@@ -643,8 +644,11 @@ internal fun ThreadContextSidebar(
                         )
                     }
 
-                    val visibleRelations = if (showAllRelations) relationRows else relationRows.take(4)
-                    visibleRelations.forEach { rel ->
+                    val partitionedRelations = remember(relationRows) {
+                        partitionSidebarRelations(relationRows)
+                    }
+                    @Composable
+                    fun RenderRelation(rel: SidebarRelationEntry) {
                         val relStatusLabel = when {
                             rel.remoteMachine != null -> rel.remoteMachine
                             rel.status == SidebarRelationStatus.Working -> tr("Working", "进行中")
@@ -663,32 +667,52 @@ internal fun ThreadContextSidebar(
                         )
                     }
 
-                    if (relationRows.size > 4) {
+                    partitionedRelations.active.forEach { rel ->
+                        RenderRelation(rel)
+                    }
+
+                    if (partitionedRelations.finished.isNotEmpty()) {
+                        val finishedCount = partitionedRelations.finished.size
                         Row(
                             Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(6.dp))
                                 .handPointer()
-                                .clickable(role = Role.Button) { showAllRelations = !showAllRelations }
-                                .padding(start = 16.dp, top = 2.dp, bottom = 2.dp),
+                                .clickable(role = Role.Button) { showFinishedRelations = !showFinishedRelations }
+                                .padding(start = 14.dp, top = 3.dp, bottom = 3.dp)
+                                .testTag("sidebar-finished-relations-toggle"),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
                             Icon(
-                                if (showAllRelations) TfIcons.ChevronUp else TfIcons.ChevronDown,
+                                if (showFinishedRelations) TfIcons.ChevronUp else TfIcons.ChevronDown,
                                 null,
                                 Modifier.size(13.dp),
                                 tint = c.muted,
                             )
                             Text(
-                                if (showAllRelations) {
-                                    tr("Collapse", "收起")
+                                if (showFinishedRelations) {
+                                    tr("Hide completed ($finishedCount)", "收起已完成 ($finishedCount)")
                                 } else {
-                                    tr("Show ${relationRows.size - 4} more", "再显示 ${relationRows.size - 4} 个")
+                                    tr("Completed ($finishedCount)", "已完成 ($finishedCount)")
                                 },
                                 style = TrefoilType.meta.copy(fontSize = 11.5.sp),
                                 color = c.muted,
                             )
+                        }
+                        AnimatedVisibility(
+                            visible = showFinishedRelations,
+                            enter = if (animationsOff) androidx.compose.animation.EnterTransition.None else androidx.compose.animation.expandVertically(tween(180, easing = EmphasizedDecelerate)) + androidx.compose.animation.fadeIn(tween(140)),
+                            exit = if (animationsOff) androidx.compose.animation.ExitTransition.None else androidx.compose.animation.shrinkVertically(tween(150)) + androidx.compose.animation.fadeOut(tween(100)),
+                        ) {
+                            Column(
+                                Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(7.dp),
+                            ) {
+                                partitionedRelations.finished.forEach { rel ->
+                                    RenderRelation(rel)
+                                }
+                            }
                         }
                     }
 
@@ -782,9 +806,9 @@ internal fun ThreadContextSidebar(
     }
 }
 
-private enum class SidebarRelationStatus { None, Working, NeedsYou, Done, Error }
+internal enum class SidebarRelationStatus { None, Working, NeedsYou, Done, Error }
 
-private data class SidebarRelationEntry(
+internal data class SidebarRelationEntry(
     val key: String,
     val title: String,
     val status: SidebarRelationStatus,
@@ -792,6 +816,35 @@ private data class SidebarRelationEntry(
     val threadId: String?,
     val remoteMachine: String?,
 )
+
+internal data class PartitionedSidebarRelations(
+    val active: List<SidebarRelationEntry>,
+    val finished: List<SidebarRelationEntry>,
+)
+
+/**
+ * Splits thread relationships into always-visible active rows (NeedsYou first, then Working)
+ * and collapsible finished rows (Error first, then Done) while preserving original order within each priority tier.
+ */
+internal fun partitionSidebarRelations(rows: List<SidebarRelationEntry>): PartitionedSidebarRelations {
+    if (rows.isEmpty()) return PartitionedSidebarRelations(emptyList(), emptyList())
+    val needsYou = mutableListOf<SidebarRelationEntry>()
+    val working = mutableListOf<SidebarRelationEntry>()
+    val failed = mutableListOf<SidebarRelationEntry>()
+    val done = mutableListOf<SidebarRelationEntry>()
+    for (row in rows) {
+        when (row.status) {
+            SidebarRelationStatus.NeedsYou -> needsYou += row
+            SidebarRelationStatus.Working -> working += row
+            SidebarRelationStatus.Error -> failed += row
+            SidebarRelationStatus.Done, SidebarRelationStatus.None -> done += row
+        }
+    }
+    return PartitionedSidebarRelations(
+        active = needsYou + working,
+        finished = failed + done,
+    )
+}
 
 @Composable
 private fun ContextSidebarProgressBar(

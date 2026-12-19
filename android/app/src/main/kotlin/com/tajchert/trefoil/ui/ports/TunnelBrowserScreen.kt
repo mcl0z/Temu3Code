@@ -199,7 +199,7 @@ internal fun TunnelBrowserLayout(
     val c = Tf.colors
     val compactHeight = LocalCompactHeight.current
     val addressLabel = stringResource(R.string.browser_address)
-    Column(modifier.fillMaxSize().background(c.bg)) {
+    Column(modifier.fillMaxSize().background(c.screenBg)) {
         if (singleToolbar) {
             Row(Modifier.fillMaxWidth().height(if (compactHeight) 48.dp else 52.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 TfIconButton(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.browser_back), onPageBack, enabled = canGoBack, tint = if (canGoBack) c.text else c.muted.copy(alpha = .5f))
@@ -257,7 +257,7 @@ internal fun TunnelBrowserLayout(
         Box(Modifier.weight(1f).fillMaxWidth()) {
             content()
             if (error != null) Column(
-                Modifier.fillMaxSize().background(c.bg).padding(32.dp),
+                Modifier.fillMaxSize().background(c.screenBg).padding(32.dp),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
             ) {
                 Box(Modifier.size(56.dp).background(c.s2, CircleShape), contentAlignment = Alignment.Center) { Icon(TfIcons.Alert, null, Modifier.size(26.dp), tint = c.red) }

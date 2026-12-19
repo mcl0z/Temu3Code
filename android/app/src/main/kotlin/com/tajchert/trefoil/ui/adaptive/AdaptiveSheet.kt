@@ -47,16 +47,18 @@ import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.tajchert.trefoil.ui.LocalUnscaledDensity
 import com.tajchert.trefoil.ui.Tf
 
 /** True when a sheet should open as a centred dialog: the window (not the pane) is at least [AdaptiveSpec.DialogMinWindowWidth] wide. */
 internal fun usesDialog(windowWidthDp: Float): Boolean = windowWidthDp >= AdaptiveSpec.DialogMinWindowWidth
 
-/** Current window size in dp (zero before the window is measured, which picks the sheet). */
+/** Current window size in unscaled dp (zero before the window is measured, which picks the sheet). */
 @Composable
 internal fun windowSizeDp(): DpSize {
     val size = LocalWindowInfo.current.containerSize
-    return with(LocalDensity.current) { DpSize(size.width.toDp(), size.height.toDp()) }
+    val density = LocalUnscaledDensity.current ?: LocalDensity.current
+    return with(density) { DpSize(size.width.toDp(), size.height.toDp()) }
 }
 
 /**
@@ -100,16 +102,31 @@ internal fun TfAdaptiveSheet(
     }
     // On a separating or half-open fold the dialog sits centred in one half (see dialogRegion); a flat window changes nothing.
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-    val region = dialogRegion(window.width.value, window.height.value, LocalFold.current, rtl, imeVisible)
-    val maxHeight = dialogMaxHeightDp(window.height.value, region, dialogMaxHeight.takeIf { it != Dp.Unspecified }?.value).dp
-    val maxWidth = dialogMaxWidthDp(dialogMaxWidth.value, region).dp
+    val currentDensity = LocalDensity.current
+    val unscaledDensity = LocalUnscaledDensity.current ?: currentDensity
+    val zoomScale = if (currentDensity.density > 0f) unscaledDensity.density / currentDensity.density else 1f
+    val scaledWindowWidth = window.width.value * zoomScale
+    val scaledWindowHeight = window.height.value * zoomScale
+    val imeVisible = WindowInsets.ime.getBottom(currentDensity) > 0
+    val region = dialogRegion(window.width.value, window.height.value, LocalFold.current, rtl, imeVisible)?.let {
+        DialogRegion(it.left * zoomScale, it.top * zoomScale, it.width * zoomScale, it.height * zoomScale)
+    }
+    val maxHeight = dialogMaxHeightDp(scaledWindowHeight, region, dialogMaxHeight.takeIf { it != Dp.Unspecified }?.value).dp
+    val maxWidth = minOf(
+        dialogMaxWidthDp(dialogMaxWidth.value, region),
+        (scaledWindowWidth - 2 * DialogMarginDp).coerceAtLeast(0f),
+    ).dp
     // The keyboard only needs making room for when the dialog spans the window's height; in a tabletop top half it sits below.
-    val imeAware = region == null || region.height >= window.height.value
+    val imeAware = region == null || region.height >= scaledWindowHeight
     // Same composables in both cases (a Box around the Surface), so a fold change keeps the content's state.
     // The region is in window coordinates (left and right, as the hinge is), so the padding must not mirror in RTL.
     val outer = if (region == null) Modifier else Modifier.fillMaxSize()
-        .absolutePadding(left = region.left.dp, top = region.top.dp, right = (window.width.value - region.right).dp, bottom = (window.height.value - region.bottom).dp)
+        .absolutePadding(
+            left = region.left.dp,
+            top = region.top.dp,
+            right = (scaledWindowWidth - region.right).coerceAtLeast(0f).dp,
+            bottom = (scaledWindowHeight - region.bottom).coerceAtLeast(0f).dp,
+        )
         // The region's Box covers the window, so outside taps arrive here (the window's own outside-tap never fires); taps on the dialog are consumed below.
         .pointerInput(onDismiss) { detectTapGestures { onDismiss() } }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {

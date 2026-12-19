@@ -126,4 +126,19 @@ class ThreadContextSidebarTest {
         assertEquals(24f, fullLayout.contentPadding, 0.001f)
         assertEquals(expectedEffectiveWidth - 48f, fullLayout.columnWidth, 0.001f)
     }
+
+    @Test
+    fun partitionsRelationsWithWorkingAndNeedsYouAboveCollapsedFinished() {
+        val rows = listOf(
+            SidebarRelationEntry("1", "Old done", SidebarRelationStatus.Done, false, "t1", null),
+            SidebarRelationEntry("2", "Working A", SidebarRelationStatus.Working, false, "t2", null),
+            SidebarRelationEntry("3", "Failed task", SidebarRelationStatus.Error, false, "t3", null),
+            SidebarRelationEntry("4", "Needs input", SidebarRelationStatus.NeedsYou, false, "t4", null),
+            SidebarRelationEntry("5", "Working B", SidebarRelationStatus.Working, true, "t5", null),
+            SidebarRelationEntry("6", "Another done", SidebarRelationStatus.Done, false, "t6", null),
+        )
+        val partitioned = partitionSidebarRelations(rows)
+        assertEquals(listOf("4", "2", "5"), partitioned.active.map { it.key })
+        assertEquals(listOf("3", "1", "6"), partitioned.finished.map { it.key })
+    }
 }

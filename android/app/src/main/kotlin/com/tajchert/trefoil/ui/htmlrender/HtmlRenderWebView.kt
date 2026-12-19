@@ -486,7 +486,6 @@ internal class HtmlRenderPage(
         (webView.parent as? ViewGroup)?.removeView(webView)
         webView.stopLoading()
         webView.clearHistory()
-        webView.clearCache(true)
         webView.removeAllViews()
         webView.destroy()
         HtmlRenderStorage.released(policy.origin)
@@ -508,6 +507,7 @@ internal fun HtmlRenderWebView(
     onContentHeight: (Float) -> Unit,
     onFailure: () -> Unit,
     modifier: Modifier = Modifier,
+    networkKey: String? = null,
 ) {
     val uriHandler = LocalUriHandler.current
     val heightCallback by rememberUpdatedState(onContentHeight)
@@ -529,7 +529,7 @@ internal fun HtmlRenderWebView(
     LaunchedEffect(network) {
         network.currentChanges.collect { current -> if (!current) holder[0]?.connectionLost() }
     }
-    key(html, attachmentId, fullScreen, network) {
+    key(html, attachmentId, fullScreen, networkKey) {
         AndroidView(
             modifier = modifier,
             factory = { context ->
@@ -556,6 +556,19 @@ internal fun platformOpenMermaidExternal(
     dark: Boolean,
     colors: TrefoilColors,
 ): Boolean = false
+
+private object MermaidAssetCache {
+    @Volatile private var cachedBytes: ByteArray? = null
+
+    fun get(context: Context): ByteArray? {
+        cachedBytes?.let { return it }
+        return synchronized(this) {
+            cachedBytes ?: runCatching {
+                context.applicationContext.assets.open("mermaid/mermaid.min.js").use { it.readBytes() }
+            }.getOrNull()?.also { cachedBytes = it }
+        }
+    }
+}
 
 /**
  * Android Mermaid surface: reuses the hardened [HtmlRenderPage] WebView sandbox completely offline,
@@ -609,8 +622,7 @@ internal fun MermaidPlatformSurface(
                 val appContext = context.applicationContext
                 val assetsMap: Map<String, () -> WebResourceResponse?> = mapOf(
                     "/mermaid.min.js" to {
-                        runCatching {
-                            val stream = appContext.assets.open("mermaid/mermaid.min.js")
+                        MermaidAssetCache.get(appContext)?.let { bytes ->
                             WebResourceResponse(
                                 "application/javascript",
                                 "UTF-8",
@@ -621,9 +633,9 @@ internal fun MermaidPlatformSurface(
                                     "X-Content-Type-Options" to "nosniff",
                                     "Access-Control-Allow-Origin" to "*",
                                 ),
-                                stream,
+                                ByteArrayInputStream(bytes),
                             )
-                        }.getOrNull()
+                        }
                     },
                 )
                 HtmlRenderPage(

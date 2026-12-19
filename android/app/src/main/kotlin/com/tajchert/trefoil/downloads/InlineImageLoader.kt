@@ -10,9 +10,12 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 private val imageExtensions = setOf("png", "jpg", "jpeg", "gif", "webp", "heic")
@@ -46,9 +49,13 @@ class InlineImageLoader(
     private val maxOversizedBytes: Long = MAX_OVERSIZED_IMAGE_BYTES,
 ) {
     private data class Key(val environmentId: String, val threadId: String, val referenceId: String)
+    private data class InFlightKey(val key: Key, val allowOversized: Boolean)
     private val cache = PlatformLruCache<Key, ImageBitmap>(cacheBytes) { _, value ->
         (value.width.toLong() * value.height.toLong() * 4L).coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
     }
+    private val decodeSemaphore = Semaphore(MAX_CONCURRENT_LOADS)
+    private val inFlightLock = Any()
+    private val inFlight = HashMap<InFlightKey, CompletableDeferred<InlineImageFetch>>()
 
     private fun isCurrent(environmentId: String, threadId: String): Boolean = client.state.value.let {
         // Not canRead: that blinks off on every thread event until the projection refetch lands.
@@ -86,29 +93,78 @@ class InlineImageLoader(
             if (!allowOversized && knownSize > maxSourceBytes) return InlineImageFetch.TooLarge(knownSize, allowForce = true)
         }
         if (!isCurrent(environmentId, threadId)) return InlineImageFetch.Failed
-        val limit = if (allowOversized) effectiveOversizedCap else maxSourceBytes
-        val sink = LimitedSink(limit) { isCurrent(environmentId, threadId) }
-        try {
-            client.downloadFile(reference, sink, environmentId, threadId)
-            currentCoroutineContext().ensureActive()
-            if (!isCurrent(environmentId, threadId)) return InlineImageFetch.Failed
-            val bytes = sink.bytes()
-            val bitmap = withContext(Dispatchers.Default) { platformDecodeImageBitmap(bytes, maxEdgePx) } ?: return InlineImageFetch.Failed
-            cache.put(Key(environmentId, threadId, reference.identity), bitmap)
-            return InlineImageFetch.Ready(bitmap)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            return if (sink.overflowed) {
-                InlineImageFetch.TooLarge(bytes = knownSize ?: sink.bytesWritten, allowForce = !allowOversized)
-            } else {
-                InlineImageFetch.Failed
+        val cacheKey = Key(environmentId, threadId, reference.identity)
+        val inFlightKey = InFlightKey(cacheKey, allowOversized)
+        var ownedDeferred: CompletableDeferred<InlineImageFetch>? = null
+        val activeDeferred = synchronized(inFlightLock) {
+            inFlight[inFlightKey] ?: CompletableDeferred<InlineImageFetch>().also {
+                inFlight[inFlightKey] = it
+                ownedDeferred = it
             }
+        }
+        val deferred = ownedDeferred ?: return activeDeferred.await()
+
+        var result: InlineImageFetch = InlineImageFetch.Failed
+        try {
+            cached(reference, environmentId, threadId)?.let {
+                result = InlineImageFetch.Ready(it)
+                return result
+            }
+            result = decodeSemaphore.withPermit {
+                cached(reference, environmentId, threadId)?.let { return@withPermit InlineImageFetch.Ready(it) }
+                if (!isCurrent(environmentId, threadId)) return@withPermit InlineImageFetch.Failed
+                val limit = if (allowOversized) effectiveOversizedCap else maxSourceBytes
+                val initialCapacity = knownSize?.takeIf { it in 1L..limit }?.toInt() ?: INITIAL_BUFFER_BYTES
+                val sink = LimitedSink(limit, initialCapacity) { isCurrent(environmentId, threadId) }
+                try {
+                    client.downloadFile(reference, sink, environmentId, threadId)
+                    currentCoroutineContext().ensureActive()
+                    if (!isCurrent(environmentId, threadId)) return@withPermit InlineImageFetch.Failed
+                    val bytes = sink.takeBytes()
+                    val bitmap = withContext(Dispatchers.Default) { platformDecodeImageBitmap(bytes, maxEdgePx) }
+                        ?: return@withPermit InlineImageFetch.Failed
+                    cache.put(cacheKey, bitmap)
+                    InlineImageFetch.Ready(bitmap)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    if (sink.overflowed) {
+                        InlineImageFetch.TooLarge(bytes = knownSize ?: sink.bytesWritten, allowForce = !allowOversized)
+                    } else {
+                        InlineImageFetch.Failed
+                    }
+                } finally {
+                    sink.release()
+                }
+            }
+            return result
+        } finally {
+            synchronized(inFlightLock) {
+                if (inFlight[inFlightKey] === deferred) inFlight.remove(inFlightKey)
+            }
+            deferred.complete(result)
         }
     }
 
-    private class LimitedSink(private val limit: Long, private val stillCurrent: () -> Boolean) : OutputStream() {
-        private val buffer = ByteArrayOutputStream()
+    private class DirectByteArrayOutputStream(initialSize: Int) : ByteArrayOutputStream(initialSize) {
+        fun takeBytes(): ByteArray {
+            val out = if (count == buf.size) buf else buf.copyOf(count)
+            release()
+            return out
+        }
+
+        fun release() {
+            buf = EMPTY_BYTES
+            count = 0
+        }
+    }
+
+    private class LimitedSink(
+        private val limit: Long,
+        initialSize: Int,
+        private val stillCurrent: () -> Boolean,
+    ) : OutputStream() {
+        private val buffer = DirectByteArrayOutputStream(initialSize)
         @Volatile var overflowed = false
         @Volatile var bytesWritten = 0L
         override fun write(b: Int) { guard(1); buffer.write(b); bytesWritten++ }
@@ -121,12 +177,16 @@ class InlineImageLoader(
             }
             if (!stillCurrent()) throw CancellationException("Context changed")
         }
-        fun bytes(): ByteArray = buffer.toByteArray()
+        fun takeBytes(): ByteArray = buffer.takeBytes()
+        fun release() { buffer.release() }
     }
 
     companion object {
         const val MAX_SOURCE_BYTES = 20L * 1024 * 1024
         const val MAX_OVERSIZED_IMAGE_BYTES = 60L * 1024 * 1024
         const val MAX_EDGE_PX = 1600
+        private const val MAX_CONCURRENT_LOADS = 3
+        private const val INITIAL_BUFFER_BYTES = 8 * 1024
+        private val EMPTY_BYTES = ByteArray(0)
     }
 }

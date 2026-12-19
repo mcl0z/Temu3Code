@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -278,7 +279,7 @@ internal fun ArchivedThreadsSettingsSection(
             shape = RoundedCornerShape(10.dp),
             color = c.s1,
             border = BorderStroke(1.dp, c.line),
-            modifier = Modifier.weight(1f).height(38.dp),
+            modifier = Modifier.weight(1f).heightIn(min = 38.dp),
         ) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 10.dp),
@@ -323,7 +324,7 @@ internal fun ArchivedThreadsSettingsSection(
             shape = RoundedCornerShape(10.dp),
             color = c.s1,
             border = BorderStroke(1.dp, c.line),
-            modifier = Modifier.height(38.dp).handPointer(connected && !anyLoading),
+            modifier = Modifier.heightIn(min = 38.dp).handPointer(connected && !anyLoading),
         ) {
             Row(
                 Modifier.padding(horizontal = 12.dp),

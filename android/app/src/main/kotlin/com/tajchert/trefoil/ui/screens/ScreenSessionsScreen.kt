@@ -139,7 +139,7 @@ fun ScreenSessionsScreen(
     val tabletop = bounds?.let { tabletopSplit(fold, it.top / density, it.bottom / density, target != null) }
     val foldedFullscreen = bounds?.let { foldedFullscreenSplit(fold, it.left / density, it.right / density, target != null, fullscreen) }
     val tracked = if (fold == null) modifier else modifier.onGloballyPositioned { bounds = it.boundsInWindow() }
-    BoxWithConstraints(tracked.fillMaxSize().background(if (fullscreen) Color.Black else c.bg)) {
+    BoxWithConstraints(tracked.fillMaxSize().background(if (fullscreen) Color.Black else c.screenBg)) {
         val wide = maxWidth.value >= ListDetailMinWidthDp && panel == null
         val readable = maxWidth.value >= AdaptiveSpec.MediumMinWidth
         when {
@@ -149,9 +149,17 @@ fun ScreenSessionsScreen(
             else -> SinglePaneLayout(state, viewerState.error, viewer, stage, readable, compactHeight, onRefresh, onOpen, onClose, onLeave, panel)
         }
     }
-    if (textEntry) AlertDialog(onDismissRequest = { textEntry = false; keyboardText = "" }, title = { Text(tr("Type on remote screen", "在远程屏幕输入文本")) }, text = {
-        OutlinedTextField(keyboardText, { keyboardText = it }, label = { Text(tr("Text", "文本")) }, modifier = Modifier.fillMaxWidth(), maxLines = 5)
-    }, confirmButton = { TextButton(onClick = { sendTyped() }, enabled = canInput && keyboardText.isNotEmpty()) { Text(tr("Send text", "发送文本")) } }, dismissButton = { TextButton(onClick = { textEntry = false; keyboardText = "" }) { Text(tr("Cancel", "取消")) } })
+    if (textEntry) AlertDialog(
+        onDismissRequest = { textEntry = false; keyboardText = "" },
+        containerColor = c.sheet,
+        shape = RoundedCornerShape(28.dp),
+        title = { Text(tr("Type on remote screen", "在远程屏幕输入文本")) },
+        text = {
+            OutlinedTextField(keyboardText, { keyboardText = it }, label = { Text(tr("Text", "文本")) }, modifier = Modifier.fillMaxWidth(), maxLines = 5)
+        },
+        confirmButton = { TextButton(onClick = { sendTyped() }, enabled = canInput && keyboardText.isNotEmpty()) { Text(tr("Send text", "发送文本")) } },
+        dismissButton = { TextButton(onClick = { textEntry = false; keyboardText = "" }) { Text(tr("Cancel", "取消")) } },
+    )
 }
 
 /** Everything the viewer chrome and the stage read, so the stage can live in a [movableContentOf] and still see fresh values. */

@@ -239,6 +239,7 @@ class TrefoilViewModel internal constructor(
             replyPreviewCache.keys.retainAll(out.keys)
             out
         }
+        .flowOn(Dispatchers.Default)
         .distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
     /** The client every composer send goes through: it counts the mutation and clears the accepted reply's draft. */
     private val composerClient = ComposerDraftSettlingClient(MutationTrackingClient(clientSlot, mutationsInFlight), composerDraftStore)

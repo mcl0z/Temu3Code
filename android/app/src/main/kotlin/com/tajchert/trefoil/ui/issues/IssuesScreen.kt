@@ -153,7 +153,7 @@ private fun SearchField(text: String, onText: (String) -> Unit) {
     var typed by remember { mutableStateOf(text) }
     LaunchedEffect(text) { if (text != typed.trim()) typed = text }
     val searchLabel = tr("Search issues", "搜索议题")
-    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 4.dp).height(44.dp).background(c.s2, RoundedCornerShape(22.dp)).padding(start = 14.dp, end = 2.dp),
+    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 4.dp).heightIn(min = 44.dp).background(c.s2, RoundedCornerShape(22.dp)).padding(start = 14.dp, end = 2.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Icon(TfIcons.Search, null, Modifier.size(18.dp), tint = c.muted)
         Box(Modifier.weight(1f).padding(horizontal = 10.dp), contentAlignment = Alignment.CenterStart) {
@@ -245,7 +245,7 @@ private fun FilterChipMenu(label: String, active: Boolean, content: @Composable 
     val changeFilterLabel = tr("Change filter", "更改筛选条件")
     Box {
         Box(Modifier.heightIn(min = 48.dp).focusRing().handPointer().clickable(role = Role.Button, onClickLabel = changeFilterLabel) { open = true }, contentAlignment = Alignment.Center) {
-            Row(Modifier.height(32.dp).background(if (active) c.accentSoft else c.s2, RoundedCornerShape(16.dp)).padding(start = 12.dp, end = 8.dp),
+            Row(Modifier.heightIn(min = 32.dp).background(if (active) c.accentSoft else c.s2, RoundedCornerShape(16.dp)).padding(start = 12.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 RollingNumericText(label, Modifier.widthIn(max = 180.dp), style = TrefoilType.meta, color = if (active) c.text else c.muted, overflow = TextOverflow.Ellipsis, allowTrailingEllipsis = true)
                 Icon(TfIcons.ChevronDown, null, Modifier.size(16.dp), tint = c.muted)

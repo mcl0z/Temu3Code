@@ -18,27 +18,64 @@ internal const val DIFF_TAB_WIDTH = 4
  * Called once per row (remembered by the row), never per frame. Never log the result: it is file content.
  */
 internal fun buildDiffLineText(text: String, wordRanges: IntArray?, highlight: Color): AnnotatedString {
-    var shown = text
-    var ranges = wordRanges
-    if (text.indexOf('\t') >= 0) {
-        val expanded = StringBuilder(text.length + 8)
-        // map[i] is where original index i lands in the expanded text; map[length] is its end.
-        val map = IntArray(text.length + 1)
-        for (i in text.indices) {
-            map[i] = expanded.length
-            if (text[i] == '\t') repeat(DIFF_TAB_WIDTH) { expanded.append(' ') } else expanded.append(text[i])
-        }
-        map[text.length] = expanded.length
-        shown = expanded.toString()
-        if (ranges != null) {
-            val mapped = IntArray(ranges.size)
-            for (i in ranges.indices) mapped[i] = map[ranges[i].coerceIn(0, text.length)]
-            ranges = mapped
+    val scanEnd = minOf(text.length, DIFF_MAX_RENDER_CHARS)
+    var hasTab = false
+    for (i in 0 until scanEnd) {
+        if (text[i] == '\t') {
+            hasTab = true
+            break
         }
     }
-    val clipped = shown.length > DIFF_MAX_RENDER_CHARS
-    val limit = if (clipped) DIFF_MAX_RENDER_CHARS else shown.length
-    val display = if (clipped) shown.substring(0, limit) + "…" else shown
+    val display: String
+    val limit: Int
+    val ranges: IntArray?
+    if (!hasTab) {
+        val clipped = text.length > DIFF_MAX_RENDER_CHARS
+        limit = if (clipped) DIFF_MAX_RENDER_CHARS else text.length
+        display = if (clipped) text.substring(0, limit) + "…" else text
+        ranges = wordRanges
+    } else {
+        val expanded = StringBuilder(minOf(scanEnd + 8, DIFF_MAX_RENDER_CHARS))
+        // map[i] is where original index i lands in the expanded prefix; map[rawLimit] is its end.
+        // Strictly bounded to <= DIFF_MAX_RENDER_CHARS + 1 so multi-MB minified lines never allocate huge arrays.
+        val map = IntArray(scanEnd + 1)
+        var i = 0
+        var clipped = false
+        while (i < scanEnd) {
+            map[i] = expanded.length
+            if (expanded.length >= DIFF_MAX_RENDER_CHARS) {
+                clipped = true
+                break
+            }
+            val ch = text[i]
+            if (ch == '\t') {
+                val remaining = DIFF_MAX_RENDER_CHARS - expanded.length
+                val count = minOf(DIFF_TAB_WIDTH, remaining)
+                repeat(count) { expanded.append(' ') }
+                if (remaining < DIFF_TAB_WIDTH) clipped = true
+            } else {
+                expanded.append(ch)
+            }
+            i++
+        }
+        val rawLimit = i
+        if (!clipped && text.length > rawLimit) clipped = true
+        map[rawLimit] = expanded.length
+        limit = expanded.length
+        display = if (clipped) "$expanded…" else expanded.toString()
+        ranges = if (wordRanges != null) {
+            IntArray(wordRanges.size) { idx ->
+                val raw = wordRanges[idx]
+                when {
+                    raw <= 0 -> 0
+                    raw >= rawLimit -> limit
+                    else -> map[raw]
+                }
+            }
+        } else {
+            null
+        }
+    }
     if (ranges == null || ranges.size < 2) return AnnotatedString(display)
     return buildAnnotatedString {
         append(display)

@@ -30,6 +30,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.painter.BitmapPainter
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import org.jetbrains.skia.Image as SkiaImage
 import androidx.compose.ui.unit.DpSize
@@ -66,7 +67,9 @@ import java.awt.dnd.DropTargetDropEvent
 import java.awt.dnd.DropTargetEvent
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val NoOpBooleanCallback: (Boolean) -> Unit = {}
 private val DropOverlayCardShape = RoundedCornerShape(18.dp)
@@ -77,16 +80,19 @@ fun main() {
     val model = DesktopAppModel()
     application {
         val windowState = rememberWindowState(size = DpSize(1280.dp, 840.dp))
-        val appIcon = remember {
-            runCatching {
-                Thread.currentThread().contextClassLoader
-                    ?.getResourceAsStream("icons/temu3code.png")
-                    ?.use { stream ->
-                        SkiaImage.makeFromEncoded(stream.readBytes()).use { img ->
-                            BitmapPainter(img.toComposeImageBitmap())
+        var appIcon by remember { mutableStateOf<Painter?>(null) }
+        LaunchedEffect(Unit) {
+            appIcon = withContext(Dispatchers.IO) {
+                runCatching {
+                    Thread.currentThread().contextClassLoader
+                        ?.getResourceAsStream("icons/temu3code.png")
+                        ?.use { stream ->
+                            SkiaImage.makeFromEncoded(stream.readBytes()).use { img ->
+                                BitmapPainter(img.toComposeImageBitmap())
+                            }
                         }
-                    }
-            }.getOrNull()
+                }.getOrNull()
+            }
         }
         Window(
             onCloseRequest = {
@@ -215,11 +221,13 @@ fun main() {
                     LocalDesktopWindowMetrics provides metrics,
                     LocalDesktopBackDispatcher provides backDispatcher,
                 ) {
-                    Box(Modifier.fillMaxSize()) {
-                        ProvideDesktopLocals(model) {
-                            DesktopAppContent(model, appearance, onThreadVisibleChanged)
+                    TrefoilTheme(appearance = appearance) {
+                        Box(Modifier.fillMaxSize()) {
+                            ProvideDesktopLocals(model) {
+                                DesktopAppContent(model, appearance, onThreadVisibleChanged)
+                            }
+                            DesktopDropFilesHost(draggingFilesState)
                         }
-                        DesktopDropFilesHost(draggingFilesState, appearance)
                     }
                 }
             }
@@ -230,7 +238,6 @@ fun main() {
 @Composable
 private fun DesktopDropFilesHost(
     draggingFilesState: State<Boolean>,
-    appearance: ClientAppearanceSettings,
 ) {
     val animationsOff = rememberAnimationsOff()
     val enterTransition = remember(animationsOff) {
@@ -249,9 +256,7 @@ private fun DesktopDropFilesHost(
         exit = exitTransition,
         modifier = Modifier.fillMaxSize(),
     ) {
-        TrefoilTheme(appearance = appearance) {
-            DesktopDropFilesOverlay()
-        }
+        DesktopDropFilesOverlay()
     }
 }
 
@@ -493,7 +498,7 @@ private fun DesktopAppContent(
     }
     LaunchedEffect(threadVisibleOnScreen, activeThreadReadAnchor) {
         if (threadVisibleOnScreen && activeThreadReadAnchor != null) {
-            kotlinx.coroutines.delay(160L)
+            kotlinx.coroutines.delay(300L)
             model.markThreadRead(activeThreadReadAnchor.first, activeThreadReadAnchor.second, activeThreadReadAnchor.third)
         }
     }
@@ -533,7 +538,7 @@ private fun DesktopAppContent(
             onClearPeerLinksBanner = model.peerLinks::clearBanner,
             providerActionBusy = providerActionBusy,
             settingsNotice = settingsNotice,
-            appVersionLabel = "v0.37.41",
+            appVersionLabel = "v0.37.42",
         )
     }
 

@@ -6,8 +6,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -234,7 +236,8 @@ internal fun CustomThreadIconBox(
             }
         }
         is ThreadIconSpec.ImageFile -> {
-            val bitmap = rememberPlatformLocalImageThumbnail(uriString = spec.path, isImage = true, maxEdgePx = 256)
+            val maxEdgePx = with(density) { size.roundToPx().coerceIn(48, 256) }
+            val bitmap = rememberPlatformLocalImageThumbnail(uriString = spec.path, isImage = true, maxEdgePx = maxEdgePx)
             if (bitmap != null) {
                 Image(
                     bitmap = bitmap,
@@ -335,7 +338,7 @@ internal fun ThreadIconEditorDialog(
         },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 // Live preview
@@ -530,6 +533,11 @@ internal fun ThreadIconEditorDialog(
                 }
             }
         },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(tr("Cancel", "取消"), color = c.muted)
+            }
+        },
         confirmButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (existing != null) {
@@ -541,9 +549,6 @@ internal fun ThreadIconEditorDialog(
                     ) {
                         Text(tr("Reset", "恢复默认"), color = c.muted)
                     }
-                }
-                TextButton(onClick = onDismiss) {
-                    Text(tr("Cancel", "取消"), color = c.muted)
                 }
                 Button(
                     onClick = {

@@ -396,7 +396,7 @@ fun TfChip(
         color = containerColor, contentColor = contentColor,
         border = if (selected) null else BorderStroke(1.dp, c.line),
         modifier = modifier.tactileSpringPress(enabled = enabled, pressedScale = 0.94f).focusRing(ChipShape).handPointer(enabled).semantics { this.selected = selected; role = Role.Tab }) {
-        Row(Modifier.height(36.dp).padding(horizontal = if (dense) 10.dp else 14.dp), verticalAlignment = Alignment.CenterVertically,
+        Row(Modifier.heightIn(min = 36.dp).padding(horizontal = if (dense) 10.dp else 14.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(if (dense) 5.dp else 8.dp)) {
             leading?.invoke()
             Text(label, color = contentColor, fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.Medium, fontSize = 14.sp, maxLines = 1)

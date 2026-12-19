@@ -48,6 +48,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -362,7 +363,7 @@ private fun InboxHeader(
             modifier = Modifier.focusRing(RoundedCornerShape(10.dp)).handPointer(!isRefreshing && machineCount > 0),
         ) {
             Row(
-                Modifier.height(34.dp).padding(horizontal = 12.dp),
+                Modifier.heightIn(min = 34.dp).padding(horizontal = 12.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -593,6 +594,7 @@ private fun InboxGroupHeader(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(
+            modifier = Modifier.weight(1f, fill = false),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -601,6 +603,8 @@ private fun InboxGroupHeader(
                 text = "${title.uppercase(Locale.ROOT)} · $count",
                 style = TrefoilType.section,
                 color = c.muted,
+                overflow = TextOverflow.Ellipsis,
+                allowTrailingEllipsis = true,
             )
         }
         if (!hint.isNullOrBlank()) {
@@ -763,30 +767,25 @@ private fun InboxEntryRow(
                     val (_, fg) = machineBadgeColors(entry.environmentId, c.isDark)
                     Text(
                         entry.environmentName,
+                        modifier = Modifier.weight(1f, fill = false),
                         style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
                         color = Color(fg),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Row(
-                        modifier = Modifier.weight(1f, fill = false),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            "· $statusPhrase",
+                    Text(
+                        "· $statusPhrase",
+                        style = TrefoilType.meta.copy(fontSize = 12.sp),
+                        color = c.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (timeLabel.isNotEmpty()) {
+                        RollingNumericText(
+                            text = " · $timeLabel",
                             style = TrefoilType.meta.copy(fontSize = 12.sp),
                             color = c.muted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
                         )
-                        if (timeLabel.isNotEmpty()) {
-                            RollingNumericText(
-                                text = " · $timeLabel",
-                                style = TrefoilType.meta.copy(fontSize = 12.sp),
-                                color = c.muted,
-                            )
-                        }
                     }
                 }
             } else {
@@ -930,6 +929,7 @@ private fun InboxEmptyState(
                 },
                 style = TrefoilType.rowTitle,
                 color = c.text,
+                textAlign = TextAlign.Center,
             )
             Text(
                 when {
@@ -938,6 +938,7 @@ private fun InboxEmptyState(
                 },
                 style = TrefoilType.meta,
                 color = c.muted,
+                textAlign = TextAlign.Center,
             )
             if (hasMachines && !filtered) {
                 Surface(

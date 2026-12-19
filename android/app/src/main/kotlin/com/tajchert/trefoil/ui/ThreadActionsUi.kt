@@ -262,11 +262,23 @@ internal fun ThreadActionsDropdown(
             onDismiss = { confirmDelete = false },
             onConfirm = { confirmDelete = false; onAction(target, ThreadAction.Delete, null) },
         )
-        if (rename) AlertDialog(onDismissRequest = { rename = false }, title = { Text(tr("Rename thread", "重命名对话")) }, text = {
-            OutlinedTextField(title, { title = it }, label = { Text(tr("Title", "标题")) }, singleLine = true)
-        }, confirmButton = { TextButton(enabled = writable && title.isNotBlank(), onClick = { rename = false; act(ThreadAction.Rename, title) }) { Text(tr("Save", "保存")) } },
-            dismissButton = { TextButton(onClick = { rename = false }) { Text(tr("Cancel", "取消")) } })
-        if (snooze) AlertDialog(onDismissRequest = { snooze = false }, title = { Text(tr("Snooze thread", "延后对话")) }, text = {
+        if (rename) AlertDialog(
+            onDismissRequest = { rename = false },
+            containerColor = Tf.colors.sheet,
+            shape = RoundedCornerShape(28.dp),
+            title = { Text(tr("Rename thread", "重命名对话")) },
+            text = {
+                OutlinedTextField(title, { title = it }, label = { Text(tr("Title", "标题")) }, singleLine = true)
+            },
+            confirmButton = { TextButton(enabled = writable && title.isNotBlank(), onClick = { rename = false; act(ThreadAction.Rename, title) }) { Text(tr("Save", "保存")) } },
+            dismissButton = { TextButton(onClick = { rename = false }) { Text(tr("Cancel", "取消")) } },
+        )
+        if (snooze) AlertDialog(
+            onDismissRequest = { snooze = false },
+            containerColor = Tf.colors.sheet,
+            shape = RoundedCornerShape(28.dp),
+            title = { Text(tr("Snooze thread", "延后对话")) },
+            text = {
             Column {
                 val now = ZonedDateTime.now()
                 listOf(

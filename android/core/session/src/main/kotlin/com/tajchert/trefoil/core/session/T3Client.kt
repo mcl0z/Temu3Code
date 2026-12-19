@@ -277,7 +277,10 @@ class T3Client(
     private val lifecycleLock = Any()
     private data class UsageKey(val environmentId: String, val range: UsageRange, val timeZone: String, val untilDay: String)
     private data class CachedUsage(val report: UsageReport, val at: Long)
-    private val usageCache = mutableMapOf<UsageKey, CachedUsage>()
+    private val usageCache = object : LinkedHashMap<UsageKey, CachedUsage>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<UsageKey, CachedUsage>?): Boolean =
+            size > USAGE_CACHE_MAX_ENTRIES
+    }
     private val limitsFinished = mutableMapOf<String, Long>()
     private var limitsInFlight: Pair<Long, Deferred<Boolean>>? = null
     /** Validated base of the live connection's route; HTTP side calls (media tickets, downloads, link-state) use it. */
@@ -297,6 +300,9 @@ class T3Client(
     private val threadSnapshots = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 8, onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST)
     /** Emits `(environmentId, threadId)` whenever an authoritative thread projection is published, for lightweight disk persistence. */
     val threadSnapshotUpdated: Flow<Pair<String, String>> = threadSnapshots.asSharedFlow()
+    private var lastIncrementalSnapshotEmitAtMillis = 0L
+    /** Background prefetch of recently updated threads into memory; disable for background pooled clients. */
+    @Volatile var enableThreadPrefetch: Boolean = true
     /** Environments whose server answered 404 to `/api/auth/websocket-ticket/rpc`; reconnects skip straight to the legacy ticket route. */
     private val legacyTicketEnvironments = ConcurrentHashMap.newKeySet<String>()
     private var prefetchJob: Job? = null
@@ -428,6 +434,7 @@ class T3Client(
             environmentStates.remove(evicted)
             retainedRawThreads.remove(evicted)
             if (evicted != state.value.environment?.id) shellCheckpoints.remove(evicted)
+            forgetPullRequests { it == evicted }
             shellResume.forget(evicted)
             threadProjections.forgetEnvironment(evicted)
             turnDiffs.forgetEnvironment(evicted)
@@ -2875,7 +2882,10 @@ class T3Client(
         val environmentId = current.environment?.id
         if (environmentId != null && threadId != null) {
             threadProjections.put(environmentId to threadId, CachedThread(value, shown))
-            if (projectionLive) threadSnapshots.tryEmit(environmentId to threadId)
+            if (projectionLive) {
+                lastIncrementalSnapshotEmitAtMillis = usageClockMillis()
+                threadSnapshots.tryEmit(environmentId to threadId)
+            }
         }
         // Small lists read straight from the projection (a cached repaint parses them again); unchanged ones keep their instances.
         val sameThread = current.selectedThreadId == threadId
@@ -3110,7 +3120,11 @@ class T3Client(
             cached.presentation.copy(messages = nextMessages, activities = nextActivities)
         }
         threadProjections.put(environmentId to threadId, CachedThread(value, shown))
-        threadSnapshots.tryEmit(environmentId to threadId)
+        val nowMillis = usageClockMillis()
+        if (nowMillis - lastIncrementalSnapshotEmitAtMillis !in 0L until INCREMENTAL_SNAPSHOT_EMIT_INTERVAL_MS) {
+            lastIncrementalSnapshotEmitAtMillis = nowMillis
+            threadSnapshots.tryEmit(environmentId to threadId)
+        }
         val live = current.connection == ConnectionStatus.Connected && projectionLive
         update {
             it.copy(
@@ -5827,6 +5841,7 @@ class T3Client(
      * synchronized, so tapping them paints instantly from memory. Best-effort: failures never affect the live session.
      */
     private fun scheduleThreadPrefetch(epoch: Long) {
+        if (!enableThreadPrefetch) return
         prefetchJob?.cancel()
         prefetchJob = scope.launch(Dispatchers.Default) {
             delay(PREFETCH_INITIAL_DELAY_MS)
@@ -5873,8 +5888,8 @@ class T3Client(
             if (current.environment?.id == environmentId && current.selectedThreadId == threadId && historyWindow != null) historyWindow
             else threadProjections[environmentId to threadId]?.projection
         } ?: return null
-        val bytes = raw.toString().toByteArray(Charsets.UTF_8)
-        return bytes.takeIf { it.size <= MAX_THREAD_SNAPSHOT_BYTES }
+        val out = BoundedByteArrayOutputStream(MAX_THREAD_SNAPSHOT_BYTES)
+        return if (writeJsonElementBounded(raw, out)) out.toByteArray() else null
     }
 
     /**
@@ -5934,6 +5949,7 @@ class T3Client(
     override fun close() {
         childApprovalWatcher.cancel()
         disconnectNow(); forgetPullRequests { true }; environmentStates.clear(); retainedRawThreads.clear(); rawShellThreads = emptyList(); shellCheckpoints.clear(); shellResume.forget(null); threadProjections.clear(); turnDiffs.retainOnly(null)
+        synchronized(lifecycleLock) { usageCache.clear(); limitsFinished.clear() }
         // Only this client's own calls and socket end above; a pool shared with the probe, the renewer and sibling clients keeps its warm connections.
         if (ownsPool) http.connectionPool.evictAll()
     }
@@ -6186,6 +6202,111 @@ private const val THREAD_REFRESH_DEBOUNCE_MS = 180L
 private const val PREFETCH_INITIAL_DELAY_MS = 350L
 private const val PREFETCH_THREAD_LIMIT = 4
 private const val MAX_THREAD_SNAPSHOT_BYTES = 512 * 1024
+private const val USAGE_CACHE_MAX_ENTRIES = 16
+private const val INCREMENTAL_SNAPSHOT_EMIT_INTERVAL_MS = 1_000L
+
+private class BoundedByteArrayOutputStream(private val maxBytes: Int) : java.io.ByteArrayOutputStream(minOf(maxBytes, 16 * 1024)) {
+    var overflowed = false; private set
+
+    fun appendAscii(value: Int): Boolean {
+        if (count + 1 > maxBytes) { overflowed = true; return false }
+        write(value)
+        return true
+    }
+
+    fun appendAscii(value: String): Boolean {
+        if (count + value.length > maxBytes) { overflowed = true; return false }
+        for (i in value.indices) write(value[i].code)
+        return true
+    }
+
+    fun appendUtf8(value: String): Boolean {
+        var i = 0
+        val len = value.length
+        while (i < len) {
+            val ch = value[i++]
+            val code = ch.code
+            if (code < 0x80) {
+                if (count + 1 > maxBytes) { overflowed = true; return false }
+                write(code)
+            } else if (code < 0x800) {
+                if (count + 2 > maxBytes) { overflowed = true; return false }
+                write(0xC0 or (code ushr 6))
+                write(0x80 or (code and 0x3F))
+            } else if (Character.isHighSurrogate(ch) && i < len && Character.isLowSurrogate(value[i])) {
+                val cp = Character.toCodePoint(ch, value[i++])
+                if (count + 4 > maxBytes) { overflowed = true; return false }
+                write(0xF0 or (cp ushr 18))
+                write(0x80 or ((cp ushr 12) and 0x3F))
+                write(0x80 or ((cp ushr 6) and 0x3F))
+                write(0x80 or (cp and 0x3F))
+            } else {
+                if (count + 3 > maxBytes) { overflowed = true; return false }
+                write(0xE0 or (code ushr 12))
+                write(0x80 or ((code ushr 6) and 0x3F))
+                write(0x80 or (code and 0x3F))
+            }
+        }
+        return true
+    }
+}
+
+private val SNAPSHOT_HEX_CHARS = "0123456789abcdef".toCharArray()
+
+private fun writeJsonStringBounded(value: String, out: BoundedByteArrayOutputStream): Boolean {
+    if (!out.appendAscii('"'.code)) return false
+    var runStart = 0
+    for (i in value.indices) {
+        val ch = value[i]
+        val esc = when (ch) {
+            '"' -> "\\\""
+            '\\' -> "\\\\"
+            '\b' -> "\\b"
+            '\u000C' -> "\\f"
+            '\n' -> "\\n"
+            '\r' -> "\\r"
+            '\t' -> "\\t"
+            else -> if (ch.code < 0x20) null else continue
+        }
+        if (i > runStart && !out.appendUtf8(value.substring(runStart, i))) return false
+        if (esc != null) {
+            if (!out.appendAscii(esc)) return false
+        } else {
+            val code = ch.code
+            if (!out.appendAscii("\\u00")) return false
+            if (!out.appendAscii(SNAPSHOT_HEX_CHARS[(code ushr 4) and 0x0F].code)) return false
+            if (!out.appendAscii(SNAPSHOT_HEX_CHARS[code and 0x0F].code)) return false
+        }
+        runStart = i + 1
+    }
+    if (runStart < value.length && !out.appendUtf8(if (runStart == 0) value else value.substring(runStart))) return false
+    return out.appendAscii('"'.code)
+}
+
+private fun writeJsonElementBounded(element: JsonElement, out: BoundedByteArrayOutputStream): Boolean = when (element) {
+    is JsonNull -> out.appendAscii("null")
+    is JsonPrimitive -> if (element.isString) writeJsonStringBounded(element.content, out) else out.appendAscii(element.content)
+    is JsonArray -> {
+        if (!out.appendAscii('['.code)) return false
+        for (i in element.indices) {
+            if (i > 0 && !out.appendAscii(','.code)) return false
+            if (!writeJsonElementBounded(element[i], out)) return false
+        }
+        out.appendAscii(']'.code)
+    }
+    is JsonObject -> {
+        if (!out.appendAscii('{'.code)) return false
+        var first = true
+        for ((k, v) in element) {
+            if (!first && !out.appendAscii(','.code)) return false
+            first = false
+            if (!writeJsonStringBounded(k, out)) return false
+            if (!out.appendAscii(':'.code)) return false
+            if (!writeJsonElementBounded(v, out)) return false
+        }
+        out.appendAscii('}'.code)
+    }
+}
 private val WHITESPACE_REGEX = Regex("\\s+")
 
 private inline fun <T> List<T>.replaceById(item: T, idOf: (T) -> String): List<T> {

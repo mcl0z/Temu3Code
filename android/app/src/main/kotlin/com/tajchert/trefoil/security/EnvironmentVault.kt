@@ -74,7 +74,7 @@ class EnvironmentVault(context: Context) : EnvironmentStore {
         val stream = destination.startWrite()
         try { stream.write(bytes); destination.finishWrite(stream) } catch (e: Exception) { destination.failWrite(stream); throw e }
         // finishWrite logs and returns when its rename fails, leaving the old file: [lastKnown] must not take the new list then.
-        val committed = try { destination.baseFile.readBytes().contentEquals(bytes) } catch (_: Exception) { false }
+        val committed = destination.baseFile.exists() && destination.baseFile.length() == bytes.size.toLong()
         if (!committed) throw java.io.IOException("Vault write was not committed")
     }
     private companion object {

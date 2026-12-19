@@ -51,6 +51,8 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -87,6 +89,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -621,18 +624,37 @@ internal fun Conversation(
         LazyListState(Snapshot.withoutReadObservation { if (followingState.value) endIndex else 0 })
     }
     val scope = rememberCoroutineScope()
-    val nearBottom by remember(isWatchMode, list) {
+    val nearBottomThresholdPx = with(LocalDensity.current) { if (isWatchMode) 24 else 48.dp.roundToPx() }
+    val nearBottom by remember(list, nearBottomThresholdPx) {
         derivedStateOf {
-            if (isWatchMode) {
-                if (!list.canScrollForward) true
-                else {
-                    val info = list.layoutInfo
-                    val last = info.visibleItemsInfo.lastOrNull()
-                    last != null && last.index >= info.totalItemsCount - 1 &&
-                        (last.offset + last.size) <= info.viewportEndOffset + 24
+            val info = list.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()
+            isNearConversationBottom(
+                canScrollForward = list.canScrollForward,
+                totalItemsCount = info.totalItemsCount,
+                lastVisibleIndex = last?.index,
+                lastVisibleEndOffset = if (last != null) last.offset + last.size + info.afterContentPadding else 0,
+                viewportEndOffset = info.viewportEndOffset,
+                thresholdPx = nearBottomThresholdPx,
+            )
+        }
+    }
+    // Immediately release auto-follow on the very first upward user drag or mouse-wheel tick so neither a tall trailing
+    // message nor a discrete desktop wheel scroll can yank the reader back to the bottom on release.
+    val userScrollFollowConnection = remember(list, followingState) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y > 0f && followingState.value) {
+                    followingState.value = false
                 }
-            } else {
-                !list.canScrollForward || (list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= list.layoutInfo.totalItemsCount - 2
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && (consumed.y + available.y) < 0f && !list.canScrollForward) {
+                    followingState.value = true
+                }
+                return Offset.Zero
             }
         }
     }
@@ -647,7 +669,14 @@ internal fun Conversation(
         }
     }
     LaunchedEffect(list) {
-        snapshotFlow { list.isScrollInProgress to nearBottom }.collect { (scrolling, bottom) -> if (scrolling) followingState.value = bottom }
+        snapshotFlow { list.isScrollInProgress to nearBottom }.collect { (scrolling, bottom) ->
+            if (scrolling) {
+                if (!bottom) followingState.value = false
+                else if (!list.canScrollForward) followingState.value = true
+            } else if (!bottom && followingState.value) {
+                followingState.value = false
+            }
+        }
     }
     // Keyed on the full timeline, not the window: revealing earlier turns must not yank the list to the bottom.
     val targetProjectId = draft?.projectId ?: thread?.projectId
@@ -683,17 +712,12 @@ internal fun Conversation(
     SideEffect {
         if (optimisticMessage != null) optimisticShownText[0] = optimisticMessage.text.trim()
     }
-    val activeRunStartOrdinal = remember(state.activeRunId, state.runs, state.messages, state.activities) {
-        val runId = state.activeRunId ?: return@remember null
-        val run = state.runs.firstOrNull { it.id == runId }
-        val userMsgOrd = run?.userMessageId?.let { uid -> state.messages.firstOrNull { it.id == uid }?.ordinal }
-        val firstRunMsgOrd = state.messages.asSequence().filter { it.runId == runId }.mapNotNull { it.ordinal }.minOrNull()
-        val firstRunActOrd = state.activities.asSequence().filter { it.runId == runId }.mapNotNull { it.ordinal }.minOrNull()
-        listOfNotNull(userMsgOrd, firstRunMsgOrd, firstRunActOrd).minOrNull()
+    val activeRunStartOrdinalMemo = remember(currentEnvId, composerKey) { ActiveRunStartOrdinalMemo() }
+    val activeRunStartOrdinal = remember(activeRunStartOrdinalMemo, state.activeRunId, state.runs, state.messages, state.activities) {
+        activeRunStartOrdinalMemo.resolve(state.activeRunId, state.runs, state.messages, state.activities)
     }
     val lastMessageId = state.messages.lastOrNull()?.id
     val autoFollowSignals = remember(list) { Channel<Unit>(Channel.CONFLATED) }
-    val entriesSize = entries.size
     val lastEntryKey = entries.lastOrNull()?.key
     val requestsSize = state.requests.size
     val lastRequestId = state.requests.lastOrNull()?.id
@@ -702,8 +726,11 @@ internal fun Conversation(
     val backgroundWorkItemCount = backgroundWork?.items?.size ?: 0
     val providerStartingShown = providerStartingUi != null
     val optimisticMessageId = optimisticMessage?.id
+    val latestActiveBottomFollow by rememberUpdatedState(
+        streaming || state.activeRunId != null || optimisticMessage != null || providerStartingShown,
+    )
+    // Keyed only on tail signals (never total entriesSize), so prepending older history pages never yanks to the bottom.
     remember(
-        entriesSize,
         lastEntryKey,
         requestsSize,
         lastRequestId,
@@ -731,7 +758,7 @@ internal fun Conversation(
     // Keep the viewport anchored to the bottom frame-by-frame while following: when an expanding branch
     // summary or growing streaming row adds Δh pixels, push the timeline upward by Δh via dispatchRawDelta
     // instead of letting trailing text slip beneath the composer and snap back with a jarring jump.
-    // Falls back to scrollToItem only if a single frame pushed the trailing spacer just out of view.
+    // Falls back to scrollToItem only while actively streaming/working if a single frame pushed the trailing spacer just out of view.
     LaunchedEffect(list) {
         snapshotFlow {
             if (!followingState.value || list.isScrollInProgress) return@snapshotFlow null
@@ -744,7 +771,7 @@ internal fun Conversation(
                     val overflow = (last.offset + last.size + info.afterContentPadding) - info.viewportEndOffset
                     if (overflow > 0) overflow else null
                 }
-                last.index == total - 2 && list.canScrollForward -> -1
+                last.index == total - 2 && list.canScrollForward && latestActiveBottomFollow -> -1
                 else -> null
             }
         }.collect { sample ->
@@ -758,16 +785,18 @@ internal fun Conversation(
         }
     }
     // The keyboard opening (or the composer growing) shrinks the viewport, and LazyColumn keeps its top
-    // anchored, which would push the latest messages under the keyboard. Stay pinned to the bottom only if
-    // the list was at its end before the resize; a position the reader scrolled to is left untouched.
+    // anchored, which would push the latest messages under the keyboard. Stay pinned to the bottom only when
+    // the viewport actually shrank while the reader was following at the end and not actively scrolling.
     LaunchedEffect(list) {
         var lastHeight = -1
         var wasAtEnd = true
         snapshotFlow { list.layoutInfo.viewportSize.height to !list.canScrollForward }.collect { (height, atEnd) ->
-            if (height != lastHeight && lastHeight > 0 && wasAtEnd) {
+            if (height < lastHeight && lastHeight > 0 && wasAtEnd && followingState.value && !list.isScrollInProgress) {
                 val count = list.layoutInfo.totalItemsCount
                 if (!atEnd && count > 0) list.scrollToItem(count - 1, Int.MAX_VALUE / 2)
-            } else wasAtEnd = atEnd
+            } else {
+                wasAtEnd = atEnd
+            }
             lastHeight = height
         }
     }
@@ -778,15 +807,14 @@ internal fun Conversation(
     }
     /** Reveals [TURN_WINDOW_PAGE] more turns and keeps the entry the reader was looking at in place (prepend anchoring). */
     fun loadEarlier() {
+        followingState.value = false
         val anchor = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key != LOAD_EARLIER_KEY }
         val expanded = turnWindow.expanded(turnCount, window)
         val next = windowConversationTimeline(entries, expanded.visibleTurns(turnCount), liveIndex)
         turnWindow = expanded
         if (anchor == null) return
         // Applied on the next measure together with the revealed rows, instead of LazyColumn's key tracking, which would
-        // keep the (still first) "Load earlier turns" row in place and push the reader's entry down. `following` is left
-        // alone: requestScrollToItem runs no scroll pass of its own (it only cancels one already in progress), so the
-        // isScrollInProgress observer above sees nothing and only real user scrolls change it.
+        // keep the (still first) "Load earlier turns" row in place and push the reader's entry down.
         list.requestScrollToItem(prependedAnchorIndex(anchor.index, window, next), -anchor.offset)
     }
     // One stable callback, so the row does not recompose on every streaming delta.
@@ -796,7 +824,13 @@ internal fun Conversation(
     val historyRow = if (draft == null) historyRowState(window, history, state.selectedThreadId) else null
     val historyRowShown = historyRow != null
     val latestLoadHistory by rememberUpdatedState(onLoadEarlierHistory)
-    PrefetchEarlierHistoryEffect(list, history, historyRow, latestLoadHistory)
+    val onPrefetchHistory = remember(followingState) {
+        {
+            followingState.value = false
+            latestLoadHistory()
+        }
+    }
+    PrefetchEarlierHistoryEffect(list, history, historyRow, onPrefetchHistory)
     // A page arrived (the cursor advanced): the older rows land above the reader, so put the row they were looking at back
     // where it was. The list layout still describes the frame before this state, which is what identifies that row. The
     // history row is first, so key tracking alone would keep it in place and push the reader's row down.
@@ -881,7 +915,7 @@ internal fun Conversation(
             )
         }
     } else {
-        isComposerCollapsed = { false }
+        isComposerCollapsed = AlwaysFalse
         autoHideConnection = null
     }
     val extras = LocalConversationExtras.current
@@ -1017,8 +1051,6 @@ internal fun Conversation(
                     onDismiss = { headerIconEditorOpen = false },
                 )
             }
-            val emptyPhoneHeader: @Composable () -> Unit = {}
-            val emptyBottomDock: @Composable (Boolean, () -> Unit) -> Unit = { _, _ -> }
             val conversationSyncingNow = conversationSyncing(state, isDraft = draft != null)
             val conversationSyncLabelNow = conversationSyncLabel(state)
             ConversationChromeScaffold(
@@ -1028,7 +1060,7 @@ internal fun Conversation(
                 startingLabel = conversationStartingLabel,
                 forceShowBottomDock = entries.isEmpty() && !conversationSyncingNow,
                 trailingSidebar = if (isWatchMode) null else trailingSidebar,
-                phoneHeader = if (isWatchMode) emptyPhoneHeader else ({
+                phoneHeader = if (isWatchMode) EmptyPhoneHeader else ({
                     ConversationHeader(
                         title = conversationTitle,
                         projectTitle = project?.title, branch = thread?.branch?.takeIf { it.isNotBlank() },
@@ -1107,7 +1139,12 @@ internal fun Conversation(
                 ) { Box(frameModifier) {
                     // Wide: the list spans the pane (scrolling and the scrollbar work anywhere) and centres the reading column with its side padding.
                     val sidePadding = if (isWatchMode) (if (watchEnv.isRound) 18.dp else 10.dp) else if (layout.wide) layout.contentPadding.dp else 16.dp
-                    val listModifier = if (isWatchMode) Modifier.fillMaxSize().then(watchEnv.rotaryScroll(list)) else autoHideConnection?.let { Modifier.fillMaxSize().nestedScroll(it) } ?: Modifier.fillMaxSize()
+                    val listModifier = if (isWatchMode) {
+                        Modifier.fillMaxSize().nestedScroll(userScrollFollowConnection).then(watchEnv.rotaryScroll(list))
+                    } else {
+                        val base = Modifier.fillMaxSize().nestedScroll(userScrollFollowConnection)
+                        autoHideConnection?.let { base.nestedScroll(it) } ?: base
+                    }
                     val listTopPad = if (isWatchMode) (if (watchEnv.isRound) 34.dp else 26.dp) else (if (compactHeight) 8.dp else 16.dp)
                     val listBottomPad = if (isWatchMode) (if (watchEnv.isRound) 50.dp else 42.dp) else 8.dp
                     val unifiedLiveStatus = remember(
@@ -1270,7 +1307,8 @@ internal fun Conversation(
                                         isTrailingMessage = entry.message.id == lastMessageId,
                                     )
                                 }
-                                val movedMachineName = if (entry.message.role == "user" && isThreadMoveMessage(entry.message.id, entry.message.linkedSender)) {
+                                val isMoved = entry.message.role == "user" && isThreadMoveMessage(entry.message.id, entry.message.linkedSender)
+                                val movedMachineName = if (isMoved) {
                                     entry.message.linkedSenderEnvironmentId?.let(handoff.machineNames::get)
                                 } else null
                                 TimelineMessageEntryItem(
@@ -1285,7 +1323,7 @@ internal fun Conversation(
                                     shareTitle = threadShareTitle,
                                     deferArtifacts = defer,
                                     overrideArtifactFiles = aggregatedFiles,
-                                    isMovedDivider = entry.message.role == "user" && isThreadMoveMessage(entry.message.id, entry.message.linkedSender),
+                                    isMovedDivider = isMoved,
                                     movedMachineName = movedMachineName,
                                 )
                             } else {
@@ -1329,7 +1367,8 @@ internal fun Conversation(
                                             isTrailingMessage = entry.message.id == lastMessageId,
                                         )
                                     }
-                                    val movedMachineName = if (entry.message.role == "user" && isThreadMoveMessage(entry.message.id, entry.message.linkedSender)) {
+                                    val isMoved = entry.message.role == "user" && isThreadMoveMessage(entry.message.id, entry.message.linkedSender)
+                                    val movedMachineName = if (isMoved) {
                                         entry.message.linkedSenderEnvironmentId?.let(handoff.machineNames::get)
                                     } else null
                                     TimelineMessageEntryItem(
@@ -1344,7 +1383,7 @@ internal fun Conversation(
                                         shareTitle = threadShareTitle,
                                         deferArtifacts = defer,
                                         overrideArtifactFiles = aggregatedFiles,
-                                        isMovedDivider = entry.message.role == "user" && isThreadMoveMessage(entry.message.id, entry.message.linkedSender),
+                                        isMovedDivider = isMoved,
                                         movedMachineName = movedMachineName,
                                     )
                                 } else {
@@ -1469,7 +1508,19 @@ internal fun Conversation(
                     ) {
                         AnimatedVisibility(visible = !nearBottom, enter = pillEnter, exit = pillExit) {
                             val pendingCardCount = remember(state.activities) { countActionablePendingCards(state.activities) }
-                            val jumpToLatest: () -> Unit = { followingState.value = true; pendingComposerFocus = false; resetAutoHide(); scope.launch { list.animateScrollToItem(list.layoutInfo.totalItemsCount - 1) } }
+                            val latestResetAutoHide by rememberUpdatedState(::resetAutoHide)
+                            val jumpToLatest = remember(list, scope, followingState) {
+                                {
+                                    followingState.value = true
+                                    pendingComposerFocus = false
+                                    latestResetAutoHide()
+                                    scope.launch {
+                                        val lastIdx = (list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                        list.animateScrollToItem(lastIdx)
+                                    }
+                                    Unit
+                                }
+                            }
                             AnimatedContent(
                                 targetState = pendingCardCount > 0,
                                 transitionSpec = {
@@ -1520,7 +1571,7 @@ internal fun Conversation(
                     }
                 } }
                 },
-                bottomDock = if (isWatchMode) emptyBottomDock else ({ _, onDoneAction ->
+                bottomDock = if (isWatchMode) EmptyBottomDock else ({ _, onDoneAction ->
                 // The composer owns its bottom insets: it rides above the keyboard, or above the navigation bar when closed.
                 ConversationBottomDock(
                     state = state,
@@ -4585,4 +4636,98 @@ private fun ComposerBasicTextField(
         modifier = modifier,
         decorationBox = decorationBox,
     )
+}
+
+private val AlwaysFalse: () -> Boolean = { false }
+private val EmptyPhoneHeader: @Composable () -> Unit = {}
+private val EmptyBottomDock: @Composable (Boolean, () -> Unit) -> Unit = { _, _ -> }
+
+/**
+ * Pixel-accurate bottom proximity check for conversation timelines.
+ *
+ * Checking only `lastVisibleIndex >= totalItemsCount - 2` fails on tall trailing assistant messages
+ * (e.g. 2000–6000px) once the live "Thinking…" row disappears: scrolling upward inside that message
+ * would still report "near bottom" and snap back to the end on finger release. Requiring the trailing
+ * spacer item (`totalItemsCount - 1`) to be visible within [thresholdPx] of the viewport bottom keeps
+ * scrolled-up reading rock-solid in both live and settled long conversations.
+ */
+internal fun isNearConversationBottom(
+    canScrollForward: Boolean,
+    totalItemsCount: Int,
+    lastVisibleIndex: Int?,
+    lastVisibleEndOffset: Int,
+    viewportEndOffset: Int,
+    thresholdPx: Int,
+): Boolean {
+    if (!canScrollForward) return true
+    if (totalItemsCount <= 0 || lastVisibleIndex == null) return true
+    return lastVisibleIndex >= totalItemsCount - 1 &&
+        lastVisibleEndOffset <= viewportEndOffset + thresholdPx
+}
+
+/**
+ * Memoizes the start ordinal of [activeRunId] across streaming text deltas so steady-state token
+ * updates avoid three full linear scans over `messages` and `activities` on every frame.
+ */
+private class ActiveRunStartOrdinalMemo {
+    private var lastRunId: String? = null
+    private var lastRunsSize: Int = -1
+    private var lastMessagesSize: Int = -1
+    private var lastActivitiesSize: Int = -1
+    private var lastFirstMessageId: String? = null
+    private var lastTailMessageId: String? = null
+    private var lastTailMessageRunId: String? = null
+    private var cached: Int? = null
+
+    fun resolve(
+        activeRunId: String?,
+        runs: List<ConversationRun>,
+        messages: List<ConversationMessage>,
+        activities: List<ToolActivity>,
+    ): Int? {
+        if (activeRunId == null) {
+            lastRunId = null
+            cached = null
+            return null
+        }
+        val firstMsgId = messages.firstOrNull()?.id
+        val tailMsg = messages.lastOrNull()
+        if (cached != null &&
+            activeRunId == lastRunId &&
+            runs.size == lastRunsSize &&
+            messages.size == lastMessagesSize &&
+            activities.size == lastActivitiesSize &&
+            firstMsgId == lastFirstMessageId &&
+            tailMsg?.id == lastTailMessageId &&
+            tailMsg?.runId == lastTailMessageRunId
+        ) {
+            return cached
+        }
+        val run = runs.firstOrNull { it.id == activeRunId }
+        val userMsgOrd = run?.userMessageId?.let { uid -> messages.firstOrNull { it.id == uid }?.ordinal }
+        var minOrd: Int? = userMsgOrd
+        for (i in messages.indices) {
+            val m = messages[i]
+            if (m.runId == activeRunId) {
+                val ord = m.ordinal
+                if (ord != null && (minOrd == null || ord < minOrd)) minOrd = ord
+            }
+        }
+        for (i in activities.indices) {
+            val a = activities[i]
+            if (a.runId == activeRunId) {
+                val ord = a.ordinal
+                if (ord != null && (minOrd == null || ord < minOrd)) minOrd = ord
+            }
+        }
+        lastRunId = activeRunId
+        lastRunsSize = runs.size
+        lastMessagesSize = messages.size
+        lastActivitiesSize = activities.size
+        lastFirstMessageId = firstMsgId
+        lastTailMessageId = tailMsg?.id
+        lastTailMessageRunId = tailMsg?.runId
+        cached = minOrd
+        return minOrd
+    }
 }

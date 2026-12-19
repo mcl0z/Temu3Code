@@ -16,6 +16,7 @@ import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.format.DateFormat
+import android.util.LruCache
 import android.content.res.Configuration
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
@@ -75,6 +76,7 @@ import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -257,17 +259,42 @@ private fun decodeScaledAndroidBitmap(context: Context?, uriString: String, maxE
     }
 }
 
+private const val THUMBNAIL_CACHE_MAX_BYTES = 8 * 1024 * 1024
+private val androidThumbnailCache = object : LruCache<String, ImageBitmap>(THUMBNAIL_CACHE_MAX_BYTES) {
+    override fun sizeOf(key: String, value: ImageBitmap): Int =
+        (value.width.toLong() * value.height.toLong() * 4L).coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+}
+
+private fun thumbnailCacheKey(uriString: String, maxEdgePx: Int): String {
+    val lastModified = when {
+        uriString.startsWith("/") -> runCatching { File(uriString).takeIf { it.isFile }?.lastModified() }.getOrNull()
+        uriString.startsWith("file://") -> runCatching { File(java.net.URI(uriString)).takeIf { it.isFile }?.lastModified() }.getOrNull()
+        else -> null
+    } ?: 0L
+    return "$uriString|$maxEdgePx|$lastModified"
+}
+
 @Composable
 internal fun rememberPlatformLocalImageThumbnail(uriString: String, isImage: Boolean, maxEdgePx: Int = 96): ImageBitmap? {
     if (!isImage) return null
     val context = LocalContext.current
     cachedAndroidAppContext = context.applicationContext
-    var bitmap by remember(uriString, maxEdgePx) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(uriString, maxEdgePx) {
-        bitmap = withContext(Dispatchers.IO) {
+    val cacheKey = remember(uriString, maxEdgePx) { thumbnailCacheKey(uriString, maxEdgePx) }
+    val cached = remember(cacheKey) { androidThumbnailCache.get(cacheKey) }
+    var bitmap by remember(cacheKey) { mutableStateOf(cached) }
+    LaunchedEffect(cacheKey) {
+        if (cached != null) {
+            bitmap = cached
+            return@LaunchedEffect
+        }
+        val decoded = withContext(Dispatchers.IO) {
             runCatching {
                 decodeScaledAndroidBitmap(context, uriString, maxEdgePx)?.asImageBitmap()
             }.getOrNull()
+        }
+        if (decoded != null) {
+            androidThumbnailCache.put(cacheKey, decoded)
+            bitmap = decoded
         }
     }
     return bitmap
@@ -802,6 +829,31 @@ internal fun platformCustomBackgroundImage(): ImageBitmap? = androidCustomBgImag
 // Android always pre-blurs wallpapers off-thread into a cached bitmap to avoid full-screen live RenderEffect cost.
 internal fun platformSupportsNativeBlur(): Boolean = false
 
+private const val BLURRED_BG_CACHE_MAX_ENTRIES = 2
+private const val BLURRED_BG_DEBOUNCE_MS = 45L
+private val androidBlurredBgCacheLock = Any()
+private val androidBlurredBgCache = object : LinkedHashMap<Pair<Long, Int>, ImageBitmap>(4, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<Long, Int>, ImageBitmap>?): Boolean =
+        size > BLURRED_BG_CACHE_MAX_ENTRIES
+}
+
+private fun getCachedBlurredBg(key: Pair<Long, Int>): ImageBitmap? = synchronized(androidBlurredBgCacheLock) {
+    androidBlurredBgCache[key]
+}
+
+private fun putCachedBlurredBg(key: Pair<Long, Int>, bitmap: ImageBitmap) = synchronized(androidBlurredBgCacheLock) {
+    androidBlurredBgCache[key] = bitmap
+}
+
+private fun clearBlurredBgCache() = synchronized(androidBlurredBgCacheLock) {
+    androidBlurredBgCache.clear()
+}
+
+internal fun clearPlatformImageCaches() {
+    androidThumbnailCache.evictAll()
+    clearBlurredBgCache()
+}
+
 @Composable
 internal fun rememberPlatformBlurredBackgroundImage(
     base: ImageBitmap?,
@@ -810,15 +862,35 @@ internal fun rememberPlatformBlurredBackgroundImage(
 ): ImageBitmap? {
     if (base == null || blurDp <= 0.5f) return base
     val quantizedStep = (blurDp * 2f).toInt().coerceIn(1, 64)
-    var blurred by remember(base, revision) { mutableStateOf<ImageBitmap?>(base) }
-    LaunchedEffect(base, quantizedStep, revision) {
+    val cacheKey = revision to quantizedStep
+    val cached = remember(cacheKey) { getCachedBlurredBg(cacheKey) }
+    var blurred by remember(base, revision) { mutableStateOf<ImageBitmap?>(cached ?: base) }
+    if (cached != null) {
+        return cached
+    }
+    LaunchedEffect(base, cacheKey) {
+        getCachedBlurredBg(cacheKey)?.let {
+            blurred = it
+            return@LaunchedEffect
+        }
+        delay(BLURRED_BG_DEBOUNCE_MS)
+        getCachedBlurredBg(cacheKey)?.let {
+            blurred = it
+            return@LaunchedEffect
+        }
         val raw = androidCustomBgRawBitmap
         if (raw == null || raw.isRecycled) {
             blurred = base
             return@LaunchedEffect
         }
-        blurred = withContext(Dispatchers.IO) {
-            runCatching { boxBlurBitmapFast(raw, quantizedStep / 2f).asImageBitmap() }.getOrDefault(base)
+        val computed = withContext(Dispatchers.IO) {
+            runCatching { boxBlurBitmapFast(raw, quantizedStep / 2f).asImageBitmap() }.getOrNull()
+        }
+        if (computed != null) {
+            putCachedBlurredBg(cacheKey, computed)
+            blurred = computed
+        } else {
+            blurred = base
         }
     }
     return blurred ?: base
@@ -872,6 +944,7 @@ internal fun rememberPlatformCustomBackgroundPicker(onResult: (Result<String>) -
                 }
             }
             imported.onSuccess { (bitmap, name) ->
+                clearBlurredBgCache()
                 androidCustomBgLoaded = true
                 androidCustomBgRawBitmap = bitmap
                 androidCustomBgImage = bitmap.asImageBitmap()
@@ -891,6 +964,7 @@ internal fun rememberPlatformClearCustomBackground(): () -> Unit {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     return {
+        clearBlurredBgCache()
         androidCustomBgLoaded = true
         androidCustomBgRawBitmap = null
         androidCustomBgImage = null

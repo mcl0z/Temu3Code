@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -143,6 +144,7 @@ internal fun PullRequestFiles(
     viewed: PrViewedState = PrViewedState(), hideViewed: Boolean = false, onHideViewedChange: (Boolean) -> Unit = {}, onToggleViewed: (String) -> Unit = {},
     canMarkViewed: Boolean = true, initialViewedListOpen: Boolean = false,
     prKey: PullRequestKey? = null, headSha: String? = null,
+    showOfflineBanner: Boolean = true,
 ) {
     val c = Tf.colors
     val document = files.document
@@ -152,7 +154,11 @@ internal fun PullRequestFiles(
                 tr("Diff unavailable", "差异不可用"),
                 tr("The server cannot show the diff of this pull request.", "服务器无法显示此拉取请求的差异。"),
             )
-            files.error != null -> Column(Modifier.weight(1f).fillMaxWidth()) {
+            files.error != null -> Column(
+                Modifier.weight(1f).fillMaxWidth(),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
                 val errorText = if (files.error == PR_FILES_FALLBACK_ERROR) {
                     tr(PR_FILES_FALLBACK_ERROR, "无法加载拉取请求差异。")
                 } else {
@@ -177,7 +183,7 @@ internal fun PullRequestFiles(
                 tr("This pull request has no changes to show.", "此拉取请求没有可显示的变更。"),
             )
         } else {
-            if (!live) Text(
+            if (!live && showOfflineBanner) Text(
                 tr("Offline. Showing the loaded files; loading more is unavailable.", "当前离线，仅显示已加载的文件，暂无法加载更多。"),
                 style = TrefoilType.meta, color = c.muted,
                 modifier = Modifier.fillMaxWidth().background(c.s2).padding(horizontal = 12.dp, vertical = 8.dp),
@@ -185,6 +191,7 @@ internal fun PullRequestFiles(
             // Keep files toggled while Hide viewed is already on so marking one never pulls it out from under the reader.
             // Keyed by PR and head commit so toggling in one PR/commit never leaks into another.
             var keptWhileHiding by remember(prKey, headSha) { mutableStateOf(emptySet<String>()) }
+            val diffListState = remember(prKey, headSha) { LazyListState() }
             LaunchedEffect(hideViewed, prKey, headSha) { if (!hideViewed) keptWhileHiding = emptySet() }
             val filter = remember(document, viewed, keptWhileHiding) { filterViewedFilePaths(document, viewed, keptWhileHiding) }
             val toggleAndKeep: (String) -> Unit = { path ->
@@ -219,7 +226,7 @@ internal fun PullRequestFiles(
                     action = { TextButton(onClick = { onHideViewedChange(false) }) { Text(tr("Show viewed files", "显示已查看文件")) } },
                 )
             } else {
-                DiffViewer(shown, Modifier.weight(1f).fillMaxWidth(), wrap = wrap, onWrapChange = onWrapChange)
+                DiffViewer(shown, Modifier.weight(1f).fillMaxWidth(), wrap = wrap, onWrapChange = onWrapChange, state = diffListState)
             }
             Footer(files, live, onLoadMore, onRetry)
         }

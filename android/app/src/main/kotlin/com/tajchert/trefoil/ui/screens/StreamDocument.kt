@@ -4,6 +4,11 @@ package com.tajchert.trefoil.ui.screens
 import java.net.URI
 import kotlinx.serialization.json.*
 
+private val ENCODED_PATH_TRAVERSAL_REGEX = Regex("%2e|%2f|%5c|\\\\", RegexOption.IGNORE_CASE)
+private val BRIDGE_NAME_REGEX = Regex("[a-zA-Z0-9_]+")
+private val NONCE_REGEX = Regex("[a-zA-Z0-9]+")
+private val CLOSING_SCRIPT_TAG_REGEX = Regex("</script", RegexOption.IGNORE_CASE)
+
 internal fun escapeStreamConfiguration(value: String): String = value.replace("<", "\\u003c")
 
 /** Defense in depth for the trusted pixel viewer; this is never a general-purpose browser. */
@@ -30,7 +35,7 @@ internal class StreamResourcePolicy(httpBase: String, wsBase: String) {
         val uri = URI(value)
         uri.rawUserInfo == null && uri.rawFragment == null && origin(uri) == httpOrigin &&
             uri.rawPath.startsWith("$rootPath/") && uri.rawPath == uri.normalize().rawPath &&
-            !Regex("%2e|%2f|%5c|\\\\", RegexOption.IGNORE_CASE).containsMatchIn(uri.rawPath)
+            !ENCODED_PATH_TRAVERSAL_REGEX.containsMatchIn(uri.rawPath)
     }.getOrDefault(false)
     // loadDataWithBaseURL is the sole document load; no subsequent navigation is permitted.
     fun allowsNavigation(@Suppress("UNUSED_PARAMETER") value: String): Boolean = false
@@ -131,9 +136,9 @@ internal fun parseStreamMessage(value: String): StreamMessage? {
 
 internal fun streamDocument(configuration: String, script: String, browser: Boolean, bridgeName: String,
                             nonce: String, policy: StreamResourcePolicy, interactive: Boolean): String {
-    require(bridgeName.matches(Regex("[a-zA-Z0-9_]+")) && nonce.matches(Regex("[a-zA-Z0-9]+")))
+    require(bridgeName.matches(BRIDGE_NAME_REGEX) && nonce.matches(NONCE_REGEX))
     val viewer = if (browser) "T3PreviewStream" else "T3DeviceStream"
-    val safeScript = script.replace(Regex("</script", RegexOption.IGNORE_CASE)) { "<\\/script" }
+    val safeScript = script.replace(CLOSING_SCRIPT_TAG_REGEX) { "<\\/script" }
     val csp = "${policy.csp} script-src 'nonce-$nonce';".replace("\"", "&quot;")
     // Gate synchronously before the original viewer's handlers run. Its connection callbacks clear
     // this flag before native status delivery, so stale events can never become deferred inputs.

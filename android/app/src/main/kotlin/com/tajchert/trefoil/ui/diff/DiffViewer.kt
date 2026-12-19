@@ -45,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -279,9 +280,6 @@ private fun decimalDigits(n: Int): Int = when {
     else -> n.toString().length
 }
 
-@Volatile
-private var learnedMinNumberDigits: Int = 0
-
 private fun scanDiffLayoutMetrics(document: DiffDocument): DiffLayoutScan {
     val rows = document.rows
     var maxLineNumber = 0
@@ -301,21 +299,7 @@ private fun scanDiffLayoutMetrics(document: DiffDocument): DiffLayoutScan {
         if (cols > bestCols) bestCols = cols
     }
     val rawDigits = decimalDigits(maxLineNumber)
-    val numberDigits = if (rawDigits >= 4) {
-        rawDigits
-    } else {
-        val minDigits = learnedMinNumberDigits
-        if (minDigits > 0 && rows.size > 128) {
-            maxOf(minDigits, rawDigits)
-        } else {
-            val exact = DiffMetrics.of(document)
-            if (maxLineNumber < 10) {
-                learnedMinNumberDigits = exact.numberDigits
-            }
-            maxChars = exact.maxChars
-            exact.numberDigits
-        }
-    }
+    val numberDigits = maxOf(2, rawDigits)
     return DiffLayoutScan(
         numberDigits = numberDigits,
         maxChars = maxChars,
@@ -572,7 +556,8 @@ private fun DiffFileHeader(file: DiffFile, collapsed: Boolean, onToggle: () -> U
     val collapsible = file.isCollapsible()
     val toggleLabel = if (collapsed) tr("Expand file", "展开文件") else tr("Collapse file", "折叠文件")
     val stateDesc = if (collapsed) tr("Collapsed", "已折叠") else tr("Expanded", "已展开")
-    Column(Modifier.fillMaxWidth().background(c.s2)) {
+    val headerBg = if (c.hasBackdrop) c.s2.copy(alpha = 0.96f).compositeOver(c.bg) else c.s2
+    Column(Modifier.fillMaxWidth().background(headerBg)) {
         Row(
             Modifier.fillMaxWidth().heightIn(min = 48.dp)
                 .then(

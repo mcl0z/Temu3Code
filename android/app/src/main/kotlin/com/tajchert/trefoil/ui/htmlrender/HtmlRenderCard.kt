@@ -97,6 +97,7 @@ internal fun HtmlRenderCard(reference: HtmlRenderReference, modifier: Modifier =
     val network = remember(loader, environment, thread) {
         if (loader != null && environment != null && thread != null) loader.networkAccess(environment, thread) else HtmlRenderNetworkAccess.Offline
     }
+    val networkKey = if (loader != null && environment != null && thread != null) "$environment\u0000$thread" else "offline"
     val canRetry = ui.canDownload || cachedState() != null
     HtmlRenderCardContent(
         reference = reference,
@@ -108,6 +109,7 @@ internal fun HtmlRenderCard(reference: HtmlRenderReference, modifier: Modifier =
             attempt++
         },
         network = network,
+        networkKey = networkKey,
         onPageFailure = {
             failedAttempt = attempt
             state = HtmlRenderState.Failed
@@ -154,6 +156,7 @@ internal fun HtmlRenderCardContent(
     network: HtmlRenderNetworkAccess = HtmlRenderNetworkAccess.Offline,
     onPageFailure: () -> Unit = {},
     onForceLoad: (() -> Unit)? = null,
+    networkKey: String? = null,
 ) {
     val c = Tf.colors
     val shape = RoundedCornerShape(14.dp)
@@ -189,6 +192,7 @@ internal fun HtmlRenderCardContent(
                                     attachmentId = reference.attachmentId,
                                     theme = theme,
                                     network = network,
+                                    networkKey = networkKey,
                                     fullScreen = false,
                                     onContentHeight = { contentHeight = it },
                                     onFailure = onPageFailure,
@@ -226,7 +230,7 @@ internal fun HtmlRenderCardContent(
         }
     }
     if (fullScreen && ready != null) {
-        HtmlRenderFullScreen(reference, ready.html, theme, network) { fullScreen = false }
+        HtmlRenderFullScreen(reference, ready.html, theme, network, networkKey) { fullScreen = false }
     }
 }
 
@@ -240,7 +244,14 @@ private fun StateMessage(text: String, action: @Composable () -> Unit = {}) {
 
 /** Full-screen page: scrolls and pinch-zooms. Reuses the bytes the card already holds; never refetches. */
 @Composable
-private fun HtmlRenderFullScreen(reference: HtmlRenderReference, html: String, theme: HtmlRenderTheme, network: HtmlRenderNetworkAccess, onClose: () -> Unit) {
+private fun HtmlRenderFullScreen(
+    reference: HtmlRenderReference,
+    html: String,
+    theme: HtmlRenderTheme,
+    network: HtmlRenderNetworkAccess,
+    networkKey: String? = null,
+    onClose: () -> Unit,
+) {
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         val c = Tf.colors
         var failed by remember { mutableStateOf(false) }
@@ -260,6 +271,7 @@ private fun HtmlRenderFullScreen(reference: HtmlRenderReference, html: String, t
                             attachmentId = reference.attachmentId,
                             theme = theme,
                             network = network,
+                            networkKey = networkKey,
                             fullScreen = true,
                             onContentHeight = {},
                             onFailure = { failed = true },

@@ -43,10 +43,10 @@ internal val EmphasizedAccelerate = CubicBezierEasing(0.3f, 0.0f, 0.8f, 0.15f)
 
 private const val PUSH_DURATION_MS = 260
 private const val POP_DURATION_MS = 240
-private const val LATERAL_FADE_IN_MS = 200
-private const val LATERAL_FADE_IN_DELAY_MS = 24
+private const val LATERAL_FADE_IN_MS = 150
+private const val LATERAL_FADE_IN_DELAY_MS = 60
 private const val LATERAL_SCALE_IN_MS = 230
-private const val LATERAL_FADE_OUT_MS = 110
+private const val LATERAL_FADE_OUT_MS = 80
 private const val TAB_FADE_IN_MS = 170
 private const val TAB_FADE_OUT_MS = 95
 private const val THREAD_SLIDE_DURATION_MS = 230
