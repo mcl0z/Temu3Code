@@ -1,5 +1,6 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -7,9 +8,14 @@ import androidx.compose.ui.test.onNodeWithText
 import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.ConnectionStatus
 import com.tajchert.trefoil.core.model.ConversationMessage
+import com.tajchert.trefoil.core.model.InboxAggregationResult
+import com.tajchert.trefoil.core.model.InboxMachineStatus
+import com.tajchert.trefoil.core.model.InboxMachineSyncState
 import com.tajchert.trefoil.core.model.Project
 import com.tajchert.trefoil.core.model.SavedEnvironment
 import com.tajchert.trefoil.core.model.ThreadSummary
+import com.tajchert.trefoil.ui.inbox.InboxUi
+import com.tajchert.trefoil.ui.inbox.LocalInboxUi
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -175,9 +181,10 @@ class SyncingIndicatorTest {
     }
 
     @Test
-    fun threadListShowsSyncBannerInsteadOfEmptyStateWhenEmptyCacheNotLive() {
+    fun threadListShowsMachinePillSyncInsteadOfGlobalBannerOrEmptyStateWhenEmptyCacheNotLive() {
         rule.mainClock.autoAdvance = false
         val syncingEmptyCache = ClientState(
+            environment = SavedEnvironment(id = "e1", name = "Mac", baseUrl = "https://example.invalid", accessToken = "tok"),
             connection = ConnectionStatus.Connected,
             shellLoaded = true,
             shellLive = false,
@@ -190,9 +197,50 @@ class SyncingIndicatorTest {
             }
         }
         rule.mainClock.advanceTimeBy(300)
-        rule.onNodeWithTag("thread-list-syncing-banner").assertIsDisplayed()
+        rule.onNodeWithTag("machine-pill-syncing", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithTag("thread-list-syncing-banner").assertDoesNotExist()
         rule.onNodeWithText("Your next idea starts here").assertDoesNotExist()
         rule.onNodeWithText("你的下一个想法，从这里开始").assertDoesNotExist()
+    }
+
+    @Test
+    fun multiMachineShowsPerMachineSyncIndicatorWithoutGlobalBannerOrTopPillSpinner() {
+        rule.mainClock.autoAdvance = false
+        val envLocal = SavedEnvironment(id = "local", name = "local", baseUrl = "https://local.invalid", accessToken = "t1")
+        val envMcl = SavedEnvironment(id = "mcl", name = "mcl", baseUrl = "https://mcl.invalid", accessToken = "t2")
+        val state = ClientState(
+            environment = envLocal,
+            connection = ConnectionStatus.Connected,
+            shellLoaded = true,
+            shellLive = true,
+            projects = listOf(Project("p1", "Proj")),
+            threads = listOf(sampleThread),
+        )
+        val inboxUi = InboxUi(
+            aggregation = InboxAggregationResult(
+                machines = listOf(
+                    InboxMachineStatus("local", "local", isCurrent = true, isSsh = false, syncState = InboxMachineSyncState.Live, entryCount = 1, needsYouCount = 0, lastSyncedAtMillis = 1_000L),
+                    InboxMachineStatus("mcl", "mcl", isCurrent = false, isSsh = true, syncState = InboxMachineSyncState.Refreshing, entryCount = 0, needsYouCount = 0, lastSyncedAtMillis = null),
+                ),
+            ),
+            savedEnvironments = listOf(envLocal, envMcl),
+            scopedMachineIds = setOf("local", "mcl"),
+            isRefreshing = true,
+        )
+        rule.setContent {
+            TrefoilTheme {
+                CompositionLocalProvider(LocalInboxUi provides inboxUi) {
+                    ThreadList(state, select = {}, create = {})
+                }
+            }
+        }
+        rule.mainClock.advanceTimeBy(300)
+        // Global banner is gone and the top "All (2)" pill must NOT spin globally.
+        rule.onNodeWithTag("thread-list-syncing-banner").assertDoesNotExist()
+        rule.onNodeWithTag("machine-pill-syncing", useUnmergedTree = true).assertDoesNotExist()
+        // Only the actually syncing machine ("mcl") shows its syncing indicator; "local" stays calm.
+        rule.onNodeWithTag("machine-chip-syncing-mcl", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithTag("machine-chip-syncing-local", useUnmergedTree = true).assertDoesNotExist()
     }
 
     @Test

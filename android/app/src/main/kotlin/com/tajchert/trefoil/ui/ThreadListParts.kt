@@ -1,5 +1,6 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -15,7 +16,10 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -149,14 +153,18 @@ internal fun ThreadListHeader(
     onStartSelection: (() -> Unit)? = null,
     scopePickerExpanded: Boolean = false,
     onScopePickerExpandedChange: ((Boolean) -> Unit)? = null,
+    singleSyncing: Boolean = false,
+    singleSyncShortLabel: String? = null,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val inboxUi = LocalInboxUi.current
     val effectiveScopeIds = remember(inboxUi.savedEnvironments, slice.environment?.id, inboxUi.scopedMachineIds) {
         resolveEffectiveScopedMachineIds(inboxUi.savedEnvironments, slice.environment?.id, inboxUi.scopedMachineIds)
     }
     val multiScopeAvailable = inboxUi.savedEnvironments.size > 1
     val multiScopeActive = isMultiMachineScopeActive(effectiveScopeIds, slice.environment?.id)
+    val pillSyncing = !multiScopeActive && singleSyncing
     var localScopeOpen by remember { mutableStateOf(false) }
     val pickerOpen = if (onScopePickerExpandedChange != null) scopePickerExpanded else localScopeOpen
     val setPickerOpen: (Boolean) -> Unit = { open ->
@@ -192,7 +200,8 @@ internal fun ThreadListHeader(
                             compact = true,
                             labelOverride = scopeTitle,
                             multiActive = multiScopeActive,
-                            multiRefreshing = multiScopeActive && inboxUi.isRefreshing,
+                            syncing = pillSyncing,
+                            syncShortLabel = singleSyncShortLabel,
                         )
                         MachineScopePickerMenu(
                             expanded = pickerOpen,
@@ -203,8 +212,49 @@ internal fun ThreadListHeader(
                             onManageMachines = { shell?.onMachines?.invoke() },
                         )
                     } else {
-                        Text(slice.environment?.name ?: tr("Threads", "对话"), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge,
-                            color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val singleSweep = rememberSyncPillSweepState(active = pillSyncing, animationsOff = animationsOff)
+                        Row(
+                            Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .drawSyncPillSweep(sweep = singleSweep, accent = c.accent, cornerRadius = 14.dp)
+                                .padding(horizontal = if (pillSyncing) 8.dp else 0.dp, vertical = if (pillSyncing) 4.dp else 0.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            AnimatedVisibility(
+                                visible = pillSyncing,
+                                enter = if (animationsOff) EnterTransition.None else fadeIn(tween(150)) + scaleIn(tween(180), initialScale = 0.72f),
+                                exit = if (animationsOff) ExitTransition.None else fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.72f),
+                                label = "rail-single-sync-dot",
+                            ) {
+                                Md3MorphingLoadingIndicator(
+                                    size = 14.dp,
+                                    color = c.accent,
+                                    modifier = Modifier.testTag("machine-pill-syncing"),
+                                )
+                            }
+                            Text(
+                                slice.environment?.name ?: tr("Threads", "对话"),
+                                Modifier.weight(1f, fill = false).semantics { heading() },
+                                style = MaterialTheme.typography.titleLarge,
+                                color = c.text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            AnimatedVisibility(
+                                visible = pillSyncing && !singleSyncShortLabel.isNullOrBlank(),
+                                enter = if (animationsOff) EnterTransition.None else expandHorizontally(tween(180)) + fadeIn(tween(150)),
+                                exit = if (animationsOff) ExitTransition.None else shrinkHorizontally(tween(140)) + fadeOut(tween(110)),
+                                label = "rail-single-sync-label",
+                            ) {
+                                Text(
+                                    singleSyncShortLabel.orEmpty(),
+                                    style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                                    color = c.accent,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                     }
                 }
                 TfIconButton(TfIcons.Search, tr("Search", "搜索"), onSearch, iconSize = 20.dp, tint = c.text, tooltip = tooltipWithShortcut(tr("Search threads", "搜索对话"), ShortcutId.SearchThreads))
@@ -230,7 +280,8 @@ internal fun ThreadListHeader(
                             compact = true,
                             labelOverride = scopeTitle,
                             multiActive = multiScopeActive,
-                            multiRefreshing = multiScopeActive && inboxUi.isRefreshing,
+                            syncing = pillSyncing,
+                            syncShortLabel = singleSyncShortLabel,
                         )
                         if (multiScopeAvailable) {
                             MachineScopePickerMenu(
@@ -282,7 +333,8 @@ internal fun ThreadListHeader(
                             compact = true,
                             labelOverride = scopeTitle,
                             multiActive = multiScopeActive,
-                            multiRefreshing = multiScopeActive && inboxUi.isRefreshing,
+                            syncing = pillSyncing,
+                            syncShortLabel = singleSyncShortLabel,
                         )
                         if (multiScopeAvailable) {
                             MachineScopePickerMenu(
@@ -586,7 +638,8 @@ internal fun MachinePill(
     compact: Boolean = false,
     labelOverride: String? = null,
     multiActive: Boolean = false,
-    multiRefreshing: Boolean = false,
+    syncing: Boolean = false,
+    syncShortLabel: String? = null,
 ) {
     MachinePillContent(
         environment = slice.environment,
@@ -598,7 +651,8 @@ internal fun MachinePill(
         compact = compact,
         labelOverride = labelOverride,
         multiActive = multiActive,
-        multiRefreshing = multiRefreshing,
+        syncing = syncing,
+        syncShortLabel = syncShortLabel,
     )
 }
 
@@ -613,38 +667,67 @@ private fun MachinePillContent(
     compact: Boolean,
     labelOverride: String? = null,
     multiActive: Boolean = false,
-    multiRefreshing: Boolean = false,
+    syncing: Boolean = false,
+    syncShortLabel: String? = null,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val status = machineStatus(environment, busy, connection)
     val route = activeRoute?.takeIf { connection == ConnectionStatus.Connected }
     val switchLabel = if (multiActive) tr("Select machines", "选择聚合设备") else tr("Switch machine", "切换设备")
     val displayTitle = labelOverride ?: environment?.name ?: tr("Machines", "设备")
+    val effectiveSyncLabel = syncShortLabel?.takeIf { it.isNotBlank() } ?: tr("Syncing", "同步中")
     val pillState = listOfNotNull(
         displayTitle,
-        status.label,
+        if (syncing) effectiveSyncLabel else status.label,
         route?.renderViaText?.invoke(),
     ).joinToString(tr(", ", "，"))
+    val sweep = rememberSyncPillSweepState(active = syncing, animationsOff = animationsOff)
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(18.dp),
         color = if (multiActive) c.accentSoft else c.s2,
         contentColor = c.text,
-        border = if (multiActive) BorderStroke(1.dp, c.accent.copy(alpha = 0.45f)) else null,
+        border = when {
+            syncing -> null
+            multiActive -> BorderStroke(1.dp, c.accent.copy(alpha = 0.45f))
+            else -> null
+        },
         modifier = Modifier.focusRing(RoundedCornerShape(18.dp)).handPointer().testTag("machine-scope-pill").semantics {
             contentDescription = switchLabel
             stateDescription = pillState
         },
     ) {
         Row(
-            Modifier.height(if (compact) 34.dp else 38.dp).padding(start = if (compact) 10.dp else 12.dp, end = if (compact) 8.dp else 10.dp),
+            Modifier
+                .height(if (compact) 34.dp else 38.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .drawSyncPillSweep(sweep = sweep, accent = c.accent, cornerRadius = 18.dp)
+                .padding(start = if (compact) 10.dp else 12.dp, end = if (compact) 8.dp else 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            if (multiRefreshing) {
-                Md3MorphingLoadingIndicator(size = 13.dp, color = c.accent)
-            } else {
-                StatusDot(if (multiActive) c.accent else status.color(c))
+            AnimatedContent(
+                targetState = syncing,
+                transitionSpec = {
+                    if (animationsOff) {
+                        EnterTransition.None togetherWith ExitTransition.None
+                    } else {
+                        (fadeIn(tween(160)) + scaleIn(tween(180), initialScale = 0.72f)) togetherWith
+                            (fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.72f))
+                    }
+                },
+                label = "machine-pill-status-indicator",
+            ) { isSyncing ->
+                if (isSyncing) {
+                    Md3MorphingLoadingIndicator(
+                        size = 14.dp,
+                        color = c.accent,
+                        modifier = Modifier.testTag("machine-pill-syncing"),
+                    )
+                } else {
+                    StatusDot(if (multiActive) c.accent else status.color(c))
+                }
             }
             Text(
                 displayTitle,
@@ -655,7 +738,20 @@ private fun MachinePillContent(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (route != null && showRoute) route.renderIcon(c.muted)
+            AnimatedVisibility(
+                visible = syncing,
+                enter = if (animationsOff) EnterTransition.None else expandHorizontally(tween(180)) + fadeIn(tween(160)),
+                exit = if (animationsOff) ExitTransition.None else shrinkHorizontally(tween(140)) + fadeOut(tween(110)),
+                label = "machine-pill-sync-label",
+            ) {
+                Text(
+                    effectiveSyncLabel,
+                    style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                    color = c.accent,
+                    maxLines = 1,
+                )
+            }
+            if (!syncing && route != null && showRoute) route.renderIcon(c.muted)
             Icon(TfIcons.ChevronDown, null, Modifier.size(15.dp))
         }
     }
@@ -710,14 +806,20 @@ internal fun DesktopThreadListChrome(
     onScopePickerExpandedChange: (Boolean) -> Unit,
     onStartSelection: (() -> Unit)?,
     onResetToSingleMachine: (() -> Unit)?,
+    singleSyncing: Boolean = false,
+    singleSyncShortLabel: String? = null,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val inboxUi = LocalInboxUi.current
     val effectiveScopeIds = remember(inboxUi.savedEnvironments, slice.environment?.id, inboxUi.scopedMachineIds) {
         resolveEffectiveScopedMachineIds(inboxUi.savedEnvironments, slice.environment?.id, inboxUi.scopedMachineIds)
     }
     val multiScopeAvailable = inboxUi.savedEnvironments.size > 1
     val multiScopeActive = isMultiMachineScopeActive(effectiveScopeIds, slice.environment?.id)
+    val pillSyncing = !multiScopeActive && singleSyncing
+    val effectiveSyncLabel = singleSyncShortLabel?.takeIf { it.isNotBlank() } ?: tr("Syncing", "同步中")
+    val pillSweep = rememberSyncPillSweepState(active = pillSyncing, animationsOff = animationsOff)
     val status = machineStatus(slice.environment, slice.busy, slice.connection)
     val displayTitle = if (multiScopeActive) {
         formatMachineScopePillTitle(
@@ -775,21 +877,39 @@ internal fun DesktopThreadListChrome(
                 val isScopeHovered by scopeHover.collectIsHoveredAsState()
                 Row(
                     Modifier
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(RoundedCornerShape(10.dp))
                         .background(if (isScopeHovered || scopePickerExpanded) c.s2 else Color.Transparent)
+                        .drawSyncPillSweep(sweep = pillSweep, accent = c.accent, cornerRadius = 10.dp)
                         .hoverable(scopeHover)
-                        .focusRing(RoundedCornerShape(8.dp))
+                        .focusRing(RoundedCornerShape(10.dp))
                         .handPointer()
                         .clickable(role = Role.Button, onClick = onMachineClick)
-                        .padding(horizontal = 6.dp, vertical = 5.dp)
+                        .padding(horizontal = if (pillSyncing) 8.dp else 6.dp, vertical = 5.dp)
                         .testTag("machine-scope-pill"),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    if (multiScopeActive && inboxUi.isRefreshing) {
-                        Md3MorphingLoadingIndicator(size = 11.dp, color = c.accent)
-                    } else {
-                        StatusDot(if (multiScopeActive) c.accent else status.color(c), size = 7.dp)
+                    AnimatedContent(
+                        targetState = pillSyncing,
+                        transitionSpec = {
+                            if (animationsOff) {
+                                EnterTransition.None togetherWith ExitTransition.None
+                            } else {
+                                (fadeIn(tween(160)) + scaleIn(tween(180), initialScale = 0.72f)) togetherWith
+                                    (fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.72f))
+                            }
+                        },
+                        label = "desktop-machine-pill-status",
+                    ) { isSyncing ->
+                        if (isSyncing) {
+                            Md3MorphingLoadingIndicator(
+                                size = 12.dp,
+                                color = c.accent,
+                                modifier = Modifier.testTag("machine-pill-syncing"),
+                            )
+                        } else {
+                            StatusDot(if (multiScopeActive) c.accent else status.color(c), size = 7.dp)
+                        }
                     }
                     Text(
                         displayTitle,
@@ -799,6 +919,19 @@ internal fun DesktopThreadListChrome(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    AnimatedVisibility(
+                        visible = pillSyncing,
+                        enter = if (animationsOff) EnterTransition.None else expandHorizontally(tween(180)) + fadeIn(tween(150)),
+                        exit = if (animationsOff) ExitTransition.None else shrinkHorizontally(tween(140)) + fadeOut(tween(110)),
+                        label = "desktop-machine-pill-sync-label",
+                    ) {
+                        Text(
+                            effectiveSyncLabel,
+                            style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                            color = c.accent,
+                            maxLines = 1,
+                        )
+                    }
                     Icon(TfIcons.ChevronDown, null, Modifier.size(14.dp), tint = c.muted)
                 }
                 if (multiScopeAvailable) {

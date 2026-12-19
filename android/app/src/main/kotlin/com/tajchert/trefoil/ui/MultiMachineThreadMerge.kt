@@ -158,6 +158,7 @@ internal fun mergeMultiMachineThreads(
     query: String,
     filter: ThreadFilter,
     nowMillis: Long,
+    currentRefreshing: Boolean = false,
 ): MultiMachineMergedList {
     val currentEnvId = currentSlice.environment?.id
     val snapshotById = aggregation.snapshots.associateBy { it.environmentId }
@@ -186,10 +187,14 @@ internal fun mergeMultiMachineThreads(
         val envName = saved?.name ?: snap?.environmentName ?: status?.environmentName ?: envId
         val isSsh = saved?.ssh != null || snap?.isSsh == true || status?.isSsh == true
         val syncState = when {
+            isCurrent && (currentRefreshing || threadListSyncing(currentSlice, currentRefreshing)) ->
+                InboxMachineSyncState.Refreshing
             isCurrent && currentSlice.connection == ConnectionStatus.Connected && (currentSlice.shellLive || currentSlice.shellLoaded) ->
                 InboxMachineSyncState.Live
-            isCurrent && (currentSlice.busy || currentSlice.connection == ConnectionStatus.Connecting || currentSlice.connection == ConnectionStatus.Reconnecting) ->
-                InboxMachineSyncState.Refreshing
+            isCurrent && currentSlice.connection == ConnectionStatus.Error ->
+                InboxMachineSyncState.Error
+            isCurrent ->
+                InboxMachineSyncState.Cached
             status != null -> status.syncState
             snap?.isRefreshing == true -> InboxMachineSyncState.Refreshing
             snap?.errorMessage != null -> InboxMachineSyncState.Error

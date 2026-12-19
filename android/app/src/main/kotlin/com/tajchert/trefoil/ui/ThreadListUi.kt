@@ -783,6 +783,12 @@ internal fun threadListSyncLabel(state: ClientState, isRefreshing: Boolean = fal
     else -> l10n("Syncing threads…", "正在同步会话…")
 }
 
+internal fun threadListSyncShortLabel(slice: ThreadListStateSlice): String = when (slice.connection) {
+    ConnectionStatus.Connecting -> l10n("Connecting", "连接中")
+    ConnectionStatus.Reconnecting -> l10n("Reconnecting", "重连中")
+    else -> l10n("Syncing", "同步中")
+}
+
 internal fun threadListSyncLabel(slice: ThreadListStateSlice, isRefreshing: Boolean = false): String = when {
     slice.connection == ConnectionStatus.Connecting -> l10n("Connecting & syncing…", "正在连接并同步…")
     slice.connection == ConnectionStatus.Reconnecting -> l10n("Reconnecting & syncing…", "正在重连并同步…")
@@ -1056,6 +1062,7 @@ internal fun ThreadList(
         filter,
         fixedClock,
         snoozeTick,
+        isRefreshing,
     ) {
         if (!multiMachineMode) null
         else mergeMultiMachineThreads(
@@ -1067,6 +1074,7 @@ internal fun ThreadList(
             query = trimmedQuery,
             filter = filter,
             nowMillis = fixedClock ?: System.currentTimeMillis(),
+            currentRefreshing = isRefreshing,
         )
     }
     LaunchedEffect(multiModel?.projects, scopedProjectKey) {
@@ -1458,6 +1466,8 @@ internal fun ThreadList(
     // A rail beside the list already has the New action, so the list shows neither a FAB nor a button.
     val railBeside = chrome.railPresent
     val isTabletChrome = chrome != ThreadListChrome()
+    val singleSyncing = multiModel == null && threadListSyncing(slice, isRefreshing)
+    val singleSyncShortLabel = if (singleSyncing) threadListSyncShortLabel(slice) else null
     CompositionLocalProvider(LocalSharedWorkingSpinnerAngle provides sharedSpinnerAngle) {
     Column(Modifier.fillMaxSize().background(c.screenBg)) {
         AnimatedContent(
@@ -1506,6 +1516,8 @@ internal fun ThreadList(
                         inboxUi.onSetScopedMachines(onlyCurrent)
                         scopedProjectKey = null
                     }) else null,
+                    singleSyncing = singleSyncing,
+                    singleSyncShortLabel = singleSyncShortLabel,
                 )
             } else {
                 ThreadListHeader(
@@ -1517,6 +1529,8 @@ internal fun ThreadList(
                     onStartSelection = if (canBulkSelect) ({ bulkSelection = bulkSelection.enter() }) else null,
                     scopePickerExpanded = scopePickerOpen,
                     onScopePickerExpandedChange = { scopePickerOpen = it },
+                    singleSyncing = singleSyncing,
+                    singleSyncShortLabel = singleSyncShortLabel,
                 )
             }
         }
@@ -1565,6 +1579,12 @@ internal fun ThreadList(
                     },
                     tabletChrome = false,
                 )
+            } else {
+                DesktopSyncingMachinesStrip(
+                    machines = multiModel.scopedMachines,
+                    onRefreshMachine = inboxUi.onRefreshMachine,
+                    onOpenPicker = { scopePickerOpen = true },
+                )
             }
             inboxUi.openError?.let { err ->
                 Surface(
@@ -1587,17 +1607,10 @@ internal fun ThreadList(
             }
         }
         val loading = if (multiModel != null) false else threadListLoading(slice)
-        val effectiveRefreshing = isRefreshing || (multiModel?.anyRefreshing == true)
-        val syncing = if (multiModel != null) multiModel.anyRefreshing else threadListSyncing(slice, isRefreshing)
-        val syncLabel = if (multiModel != null) {
-            tr("Syncing selected machines…", "正在同步已选设备会话…")
-        } else {
-            threadListSyncLabel(slice, isRefreshing)
-        }
-        ThreadListSyncBanner(visible = syncing, label = syncLabel)
+        val syncing = if (multiModel != null) multiModel.anyRefreshing else singleSyncing
         val pullState = rememberPullToRefreshState()
         PullToRefreshBox(
-            isRefreshing = effectiveRefreshing,
+            isRefreshing = isRefreshing,
             onRefresh = {
                 if (multiModel != null) {
                     onRefresh()
@@ -1610,7 +1623,7 @@ internal fun ThreadList(
             state = pullState,
             indicator = {
                 Md3PullToRefreshIndicator(
-                    isRefreshing = effectiveRefreshing,
+                    isRefreshing = isRefreshing,
                     state = pullState,
                     modifier = Modifier.align(Alignment.TopCenter),
                 )
@@ -2221,64 +2234,6 @@ private fun DraftRowItem(
         modifier = modifier,
         onDiscard = onDiscard,
     )
-}
-
-@Composable
-private fun ThreadListSyncBanner(visible: Boolean, label: String) {
-    val c = Tf.colors
-    val animationsOff = rememberAnimationsOff()
-    AnimatedVisibility(
-        visible = visible,
-        enter = if (animationsOff) EnterTransition.None else expandVertically(spring(dampingRatio = 0.80f, stiffness = 420f)) + fadeIn(tween(150)),
-        exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(150, easing = FastOutSlowInEasing)) + fadeOut(tween(120)),
-    ) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 4.dp)
-                .testTag("thread-list-syncing-banner"),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = c.accent.copy(alpha = 0.08f),
-                border = BorderStroke(1.dp, c.accent.copy(alpha = 0.22f)),
-            ) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Md3MorphingLoadingIndicator(size = 18.dp, color = c.accent)
-                    AnimatedContent(
-                        targetState = label,
-                        transitionSpec = {
-                            if (animationsOff) EnterTransition.None togetherWith ExitTransition.None
-                            else (fadeIn(tween(180)) + slideInVertically(spring(dampingRatio = 0.82f, stiffness = 460f)) { it / 2 }) togetherWith
-                                (fadeOut(tween(120)) + slideOutVertically(tween(140)) { -it / 2 })
-                        },
-                        label = "thread-list-sync-label",
-                    ) { text ->
-                        Text(
-                            text = text,
-                            style = TrefoilType.meta,
-                            color = c.accent,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-            Md3WavyLinearProgressIndicator(
-                Modifier.fillMaxWidth(),
-                color = c.accent,
-                trackColor = c.s2,
-                height = 6.dp,
-            )
-        }
-    }
 }
 
 @Composable

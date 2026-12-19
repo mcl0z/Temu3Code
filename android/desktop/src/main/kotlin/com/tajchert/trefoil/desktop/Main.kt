@@ -533,7 +533,7 @@ private fun DesktopAppContent(
             onClearPeerLinksBanner = model.peerLinks::clearBanner,
             providerActionBusy = providerActionBusy,
             settingsNotice = settingsNotice,
-            appVersionLabel = "v0.37.38",
+            appVersionLabel = "v0.37.39",
         )
     }
 

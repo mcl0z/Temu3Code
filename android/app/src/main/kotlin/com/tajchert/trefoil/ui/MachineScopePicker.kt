@@ -1,5 +1,24 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -29,18 +48,27 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.InboxMachineStatus
@@ -146,7 +174,7 @@ internal fun MachineScopePickerMenu(
                 isCurrent && syncState == InboxMachineSyncState.Live -> tr("Current · Live", "当前 · 实时")
                 isCurrent -> tr("Current", "当前主设备")
                 syncState == InboxMachineSyncState.Live -> tr("Connected · Live", "已连接 · 实时")
-                syncState == InboxMachineSyncState.Refreshing -> tr("Connecting…", "连接中…")
+                syncState == InboxMachineSyncState.Refreshing -> tr("Syncing…", "正在同步…")
                 syncState == InboxMachineSyncState.Synced -> tr("Synced", "已同步")
                 syncState == InboxMachineSyncState.Error -> status.errorMessage?.take(28) ?: tr("Offline", "离线")
                 env.ssh != null -> tr("SSH · tap refresh", "SSH · 点击右侧刷新")
@@ -213,12 +241,20 @@ internal fun MachineScopePickerMenu(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
                         )
-                        Box(Modifier.size(6.dp).clip(CircleShape).background(statusColor))
+                        if (syncState == InboxMachineSyncState.Refreshing) {
+                            Md3MorphingLoadingIndicator(size = 11.dp, color = c.accent)
+                        } else {
+                            Box(Modifier.size(6.dp).clip(CircleShape).background(statusColor))
+                        }
                     }
                     Text(
                         statusText,
                         style = TrefoilType.meta.copy(fontSize = 11.sp),
-                        color = if (syncState == InboxMachineSyncState.Error) c.red else c.muted,
+                        color = when (syncState) {
+                            InboxMachineSyncState.Error -> c.red
+                            InboxMachineSyncState.Refreshing -> c.accent
+                            else -> c.muted
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -280,8 +316,90 @@ internal fun MachineScopePickerMenu(
 }
 
 /**
+ * Draw-phase-only animation state for machine capsules that are actively syncing:
+ * a soft diagonal sheen sweep across the pill plus a gently breathing accent border.
+ */
+@Stable
+internal class SyncPillSweepState(
+    val progress: State<Float>?,
+    val pulse: State<Float>?,
+)
+
+@Composable
+internal fun rememberSyncPillSweepState(
+    active: Boolean,
+    animationsOff: Boolean = rememberAnimationsOff(),
+): SyncPillSweepState? {
+    if (!active) return null
+    if (animationsOff) return remember { SyncPillSweepState(null, null) }
+    val transition = rememberInfiniteTransition(label = "machine-sync-pill-sweep")
+    val progress = transition.animateFloat(
+        initialValue = -0.55f,
+        targetValue = 1.55f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1500, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "sweep-progress",
+    )
+    val pulse = transition.animateFloat(
+        initialValue = 0.38f,
+        targetValue = 0.88f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 950, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "border-pulse",
+    )
+    return remember(progress, pulse) { SyncPillSweepState(progress, pulse) }
+}
+
+internal fun Modifier.drawSyncPillSweep(
+    sweep: SyncPillSweepState?,
+    accent: Color,
+    cornerRadius: Dp,
+): Modifier {
+    if (sweep == null) return this
+    return this.drawWithContent {
+        val radiusPx = minOf(cornerRadius.toPx(), size.height / 2f)
+        val corner = CornerRadius(radiusPx, radiusPx)
+        val pulse = sweep.pulse?.value ?: 0.65f
+        val progress = sweep.progress?.value
+        // Subtle ambient tint behind content
+        drawRoundRect(
+            color = accent.copy(alpha = 0.08f + 0.06f * pulse),
+            cornerRadius = corner,
+        )
+        // Diagonal flowing sheen sweep across the pill (skipped cleanly when reduced motion is enabled)
+        if (progress != null && size.width > 0f && size.height > 0f) {
+            val bandHalf = (size.width * 0.34f).coerceAtLeast(28.dp.toPx())
+            val centerX = size.width * progress
+            val slant = size.height * 0.45f
+            val brush = Brush.linearGradient(
+                colorStops = arrayOf(
+                    0f to Color.Transparent,
+                    0.5f to accent.copy(alpha = 0.24f),
+                    1f to Color.Transparent,
+                ),
+                start = Offset(centerX - bandHalf, 0f),
+                end = Offset(centerX + bandHalf + slant, size.height),
+            )
+            drawRoundRect(brush = brush, cornerRadius = corner)
+        }
+        drawContent()
+        // Soft breathing accent outline
+        val strokeWidth = 1.dp.toPx()
+        drawRoundRect(
+            color = accent.copy(alpha = 0.34f + 0.44f * pulse),
+            cornerRadius = corner,
+            style = Stroke(width = strokeWidth),
+        )
+    }
+}
+
+/**
  * Compact status strip shown under the filter chips when multiple machines are selected.
- * Displays each selected machine's sync state and allows one-tap refresh or returning to single-machine view.
+ * Displays each selected machine's individual sync animation and allows one-tap refresh or returning to single-machine view.
  */
 @Composable
 internal fun MultiMachineScopeStrip(
@@ -292,6 +410,7 @@ internal fun MultiMachineScopeStrip(
     tabletChrome: Boolean = false,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val scroll = rememberScrollState()
     Row(
         modifier = Modifier
@@ -309,41 +428,95 @@ internal fun MultiMachineScopeStrip(
         machines.forEach { machine ->
             val dotColor = machineSyncDotColor(machine.syncState, machine.isCurrent, c)
             val refreshing = machine.syncState == InboxMachineSyncState.Refreshing
+            val sweep = rememberSyncPillSweepState(active = refreshing, animationsOff = animationsOff)
+            val syncStateDesc = when (machine.syncState) {
+                InboxMachineSyncState.Refreshing -> tr("Syncing", "正在同步")
+                InboxMachineSyncState.Error -> tr("Sync error", "同步失败")
+                InboxMachineSyncState.Live -> tr("Connected", "已连接")
+                InboxMachineSyncState.Synced -> tr("Synced", "已同步")
+                InboxMachineSyncState.Cached -> tr("Cached", "缓存")
+            }
             Surface(
                 onClick = {
                     if (!machine.isCurrent) onRefreshMachine(machine.environmentId) else onOpenPicker()
                 },
                 shape = RoundedCornerShape(999.dp),
                 color = c.s2,
-                border = BorderStroke(
-                    1.dp,
-                    if (machine.syncState == InboxMachineSyncState.Error) c.red.copy(alpha = 0.5f) else c.line,
-                ),
-                modifier = Modifier.focusRing(RoundedCornerShape(999.dp)).handPointer(),
+                border = if (refreshing) {
+                    null
+                } else {
+                    BorderStroke(
+                        1.dp,
+                        if (machine.syncState == InboxMachineSyncState.Error) c.red.copy(alpha = 0.5f) else c.line,
+                    )
+                },
+                modifier = Modifier
+                    .focusRing(RoundedCornerShape(999.dp))
+                    .handPointer()
+                    .testTag("machine-chip-${machine.environmentId}")
+                    .semantics {
+                        stateDescription = "${machine.environmentName}: $syncStateDesc"
+                    },
             ) {
                 Row(
-                    Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .drawSyncPillSweep(sweep = sweep, accent = c.accent, cornerRadius = 999.dp)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    if (refreshing) {
-                        Md3MorphingLoadingIndicator(size = 11.dp, color = c.accent)
-                    } else {
-                        Box(Modifier.size(6.dp).clip(CircleShape).background(dotColor))
+                    AnimatedContent(
+                        targetState = refreshing,
+                        transitionSpec = {
+                            if (animationsOff) {
+                                EnterTransition.None togetherWith ExitTransition.None
+                            } else {
+                                (fadeIn(tween(160)) + scaleIn(tween(180), initialScale = 0.72f)) togetherWith
+                                    (fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.72f))
+                            }
+                        },
+                        label = "machine-chip-indicator-${machine.environmentId}",
+                    ) { isSyncing ->
+                        if (isSyncing) {
+                            Md3MorphingLoadingIndicator(
+                                size = 12.dp,
+                                color = c.accent,
+                                modifier = Modifier.testTag("machine-chip-syncing-${machine.environmentId}"),
+                            )
+                        } else {
+                            Box(Modifier.size(6.dp).clip(CircleShape).background(dotColor))
+                        }
                     }
                     Icon(
                         imageVector = if (machine.isSsh) TfIcons.Terminal else TfIcons.Server,
                         contentDescription = null,
                         modifier = Modifier.size(11.dp),
-                        tint = c.muted,
+                        tint = if (refreshing) c.accent.copy(alpha = 0.9f) else c.muted,
                     )
                     Text(
                         machine.environmentName,
-                        style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                        style = TrefoilType.meta.copy(
+                            fontSize = 11.5.sp,
+                            fontWeight = if (refreshing) FontWeight.SemiBold else FontWeight.Medium,
+                        ),
                         color = c.text,
                         maxLines = 1,
                     )
-                    if (machine.syncState == InboxMachineSyncState.Error) {
+                    AnimatedVisibility(
+                        visible = refreshing,
+                        enter = if (animationsOff) EnterTransition.None else expandHorizontally(tween(180)) + fadeIn(tween(160)),
+                        exit = if (animationsOff) ExitTransition.None else shrinkHorizontally(tween(140)) + fadeOut(tween(110)),
+                        label = "machine-chip-sync-label-${machine.environmentId}",
+                    ) {
+                        Text(
+                            tr("Syncing", "同步中"),
+                            style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
+                            color = c.accent,
+                            maxLines = 1,
+                        )
+                    }
+                    if (!refreshing && machine.syncState == InboxMachineSyncState.Error) {
                         Text(
                             tr("Retry", "重试"),
                             style = TrefoilType.meta.copy(fontSize = 11.sp),
@@ -372,6 +545,88 @@ internal fun MultiMachineScopeStrip(
                     style = TrefoilType.meta.copy(fontSize = 11.sp),
                     color = c.muted,
                 )
+            }
+        }
+    }
+}
+
+/**
+ * Quiet, zero-rest-footprint desktop strip that appears beneath the compact search bar ONLY while one or more
+ * selected machines are actively syncing, showing exactly which machine(s) are syncing without misleading globally.
+ */
+@Composable
+internal fun DesktopSyncingMachinesStrip(
+    machines: List<InboxMachineStatus>,
+    onRefreshMachine: (String) -> Unit,
+    onOpenPicker: () -> Unit,
+) {
+    val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
+    val syncingMachines = remember(machines) {
+        machines.filter { it.syncState == InboxMachineSyncState.Refreshing }
+    }
+    AnimatedVisibility(
+        visible = syncingMachines.isNotEmpty(),
+        enter = if (animationsOff) EnterTransition.None else expandVertically(tween(180)) + fadeIn(tween(160)),
+        exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(150)) + fadeOut(tween(120)),
+        label = "desktop-syncing-machines-strip",
+    ) {
+        val scroll = rememberScrollState()
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(scroll)
+                .padding(start = 10.dp, end = 10.dp, bottom = 6.dp)
+                .testTag("desktop-syncing-machines-strip"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            syncingMachines.forEach { machine ->
+                val sweep = rememberSyncPillSweepState(active = true, animationsOff = animationsOff)
+                Surface(
+                    onClick = {
+                        if (!machine.isCurrent) onRefreshMachine(machine.environmentId) else onOpenPicker()
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    color = c.s2,
+                    modifier = Modifier
+                        .focusRing(RoundedCornerShape(999.dp))
+                        .handPointer()
+                        .testTag("machine-chip-${machine.environmentId}"),
+                ) {
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .drawSyncPillSweep(sweep = sweep, accent = c.accent, cornerRadius = 999.dp)
+                            .padding(horizontal = 8.dp, vertical = 3.5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Md3MorphingLoadingIndicator(
+                            size = 11.dp,
+                            color = c.accent,
+                            modifier = Modifier.testTag("machine-chip-syncing-${machine.environmentId}"),
+                        )
+                        Icon(
+                            imageVector = if (machine.isSsh) TfIcons.Terminal else TfIcons.Server,
+                            contentDescription = null,
+                            modifier = Modifier.size(11.dp),
+                            tint = c.accent.copy(alpha = 0.9f),
+                        )
+                        Text(
+                            machine.environmentName,
+                            style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                            color = c.text,
+                            maxLines = 1,
+                        )
+                        Text(
+                            tr("Syncing", "同步中"),
+                            style = TrefoilType.meta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
+                            color = c.accent,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
         }
     }
