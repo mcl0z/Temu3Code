@@ -66,6 +66,7 @@ import com.tajchert.trefoil.core.model.DiscoveredLocalServer
 import com.tajchert.trefoil.core.model.HandoffState
 import com.tajchert.trefoil.core.model.PrState
 import com.tajchert.trefoil.core.model.Project
+import com.tajchert.trefoil.core.model.ProviderInstance
 import com.tajchert.trefoil.core.model.Subagent
 import com.tajchert.trefoil.core.model.ThreadHandoff
 import com.tajchert.trefoil.core.model.ThreadPullRequest
@@ -76,6 +77,7 @@ import com.tajchert.trefoil.ui.ContextWindowDetailDialog
 import com.tajchert.trefoil.ui.ContextWindowTone
 import com.tajchert.trefoil.ui.Md3MorphingLoadingIndicator
 import com.tajchert.trefoil.ui.ProjectTile
+import com.tajchert.trefoil.ui.ProviderAccountMark
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.TrefoilType
@@ -84,9 +86,13 @@ import com.tajchert.trefoil.ui.adaptive.TfTooltip
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.contextWindowCompactAvailable
 import com.tajchert.trefoil.ui.contextWindowTone
+import com.tajchert.trefoil.ui.formatSubagentDisplayTitle
+import com.tajchert.trefoil.ui.l10n
 import com.tajchert.trefoil.ui.rememberAnimationsOff
+import com.tajchert.trefoil.ui.rememberThreadWorkClock
 import com.tajchert.trefoil.ui.threadIndicator
 import com.tajchert.trefoil.ui.tr
+import java.time.Instant
 import kotlinx.coroutines.delay
 
 /** Width of the desktop/wide-screen right-hand thread context sidebar, matching official T3 Code desktop proportions. */
@@ -244,6 +250,7 @@ internal fun ThreadContextSidebar(
     var copiedPath by remember(thread?.id, project?.path) { mutableStateOf(false) }
     var showAllPrs by remember(thread?.id) { mutableStateOf(false) }
     var showFinishedRelations by remember(thread?.id) { mutableStateOf(false) }
+    var finishedVisibleCount by remember(thread?.id) { mutableStateOf(SIDEBAR_FINISHED_INITIAL_COUNT) }
     var showRelationsMenu by remember { mutableStateOf(false) }
     var showContextDialog by remember { mutableStateOf(false) }
     val animationsOff = rememberAnimationsOff()
@@ -263,6 +270,7 @@ internal fun ThreadContextSidebar(
         val currentId = thread?.id ?: return@remember emptyList<ThreadSummary>()
         state.threads.filter {
             it.deletedAt == null &&
+                !it.workflowStep &&
                 it.parentThreadId == currentId &&
                 (it.sideChat || it.relationshipToParent == "subagent")
         }
@@ -271,49 +279,98 @@ internal fun ThreadContextSidebar(
         val currentId = thread?.id ?: return@remember emptyList<Subagent>()
         state.subagents.filter { it.threadId == currentId || it.threadId.isBlank() }
     }
+    val providersById = remember(state.providers) {
+        state.providers.associateBy { it.instanceId }
+    }
     val defaultSubagentTitle = tr("Subagent", "子代理")
     val defaultSideChatTitle = tr("Side chat", "旁支对话")
-    val relationRows = remember(subagents, childThreads, defaultSubagentTitle, defaultSideChatTitle) {
+    val relationRows = remember(subagents, childThreads, providersById, defaultSubagentTitle, defaultSideChatTitle) {
         buildList {
+            val childById = childThreads.associateBy { it.id }
             val coveredChildIds = HashSet<String>()
             for (agent in subagents) {
-                agent.childThreadId?.let { coveredChildIds += it }
-                val label = agent.title?.takeIf { it.isNotBlank() }
+                val linkedChild = agent.childThreadId?.let { id ->
+                    coveredChildIds += id
+                    childById[id]
+                }
+                val rawLabel = agent.title?.takeIf { it.isNotBlank() }
                     ?: agent.remoteChild?.title?.takeIf { it.isNotBlank() }
+                    ?: linkedChild?.title?.takeIf { it.isNotBlank() }
                     ?: agent.prompt.lineSequence().firstOrNull()?.trim()?.take(48)?.takeIf { it.isNotBlank() }
                     ?: agent.driver.ifBlank { defaultSubagentTitle }
+                val label = formatSubagentDisplayTitle(rawLabel)
+                val status = sidebarRelationStatusFromSubagent(agent, linkedChild)
+                val providerId = agent.providerInstanceId
+                    ?: agent.selectionInstanceId
+                    ?: linkedChild?.providerInstanceId
+                    ?: linkedChild?.modelInstanceId
+                val driver = agent.driver.takeIf { it.isNotBlank() }
+                    ?: providerId?.let(providersById::get)?.driver
+                val startedMs = parseSidebarIsoMillis(agent.startedAt)
+                    ?: parseSidebarIsoMillis(linkedChild?.activityRunStartedAt)
+                    ?: parseSidebarIsoMillis(linkedChild?.latestRunStartedAt)
+                    ?: parseSidebarIsoMillis(linkedChild?.createdAt)
+                val completedMs = if (status == SidebarRelationStatus.Working || status == SidebarRelationStatus.NeedsYou) {
+                    null
+                } else {
+                    parseSidebarIsoMillis(agent.completedAt)
+                        ?: parseSidebarIsoMillis(linkedChild?.latestRunCompletedAt)
+                        ?: parseSidebarIsoMillis(agent.updatedAt)
+                        ?: parseSidebarIsoMillis(linkedChild?.updatedAt)
+                }
+                val sortMs = completedMs
+                    ?: parseSidebarIsoMillis(agent.updatedAt)
+                    ?: parseSidebarIsoMillis(linkedChild?.updatedAt)
+                    ?: startedMs
+                    ?: 0L
                 add(
                     SidebarRelationEntry(
                         key = "sub:${agent.id}",
                         title = label,
-                        status = when {
-                            agent.hasPendingRequest -> SidebarRelationStatus.NeedsYou
-                            agent.isActive -> SidebarRelationStatus.Working
-                            agent.status.equals("failed", ignoreCase = true) -> SidebarRelationStatus.Error
-                            else -> SidebarRelationStatus.Done
-                        },
+                        status = status,
                         isSideChat = false,
                         threadId = agent.childThreadId,
                         remoteMachine = agent.remoteChild?.label,
+                        driver = driver,
+                        providerInstanceId = providerId,
+                        startedAtMs = startedMs,
+                        completedAtMs = completedMs,
+                        sortOrderMs = sortMs,
                     ),
                 )
             }
             for (child in childThreads) {
                 if (child.id in coveredChildIds) continue
-                val ind = threadIndicator(child, ConnectionStatus.Connected)
+                val status = sidebarRelationStatusFromThread(child, ConnectionStatus.Connected)
+                val providerId = child.providerInstanceId ?: child.modelInstanceId
+                val driver = providerId?.let(providersById::get)?.driver
+                val startedMs = parseSidebarIsoMillis(child.activityRunStartedAt)
+                    ?: parseSidebarIsoMillis(child.latestRunStartedAt)
+                    ?: parseSidebarIsoMillis(child.createdAt)
+                val completedMs = if (status == SidebarRelationStatus.Working || status == SidebarRelationStatus.NeedsYou) {
+                    null
+                } else {
+                    parseSidebarIsoMillis(child.latestRunCompletedAt)
+                        ?: parseSidebarIsoMillis(child.updatedAt)
+                }
+                val sortMs = completedMs
+                    ?: parseSidebarIsoMillis(child.updatedAt)
+                    ?: startedMs
+                    ?: 0L
+                val rawTitle = child.title.ifBlank { if (child.sideChat) defaultSideChatTitle else defaultSubagentTitle }
                 add(
                     SidebarRelationEntry(
                         key = "child:${child.id}",
-                        title = child.title.ifBlank { defaultSideChatTitle },
-                        status = when (ind.kind) {
-                            "working" -> SidebarRelationStatus.Working
-                            "error" -> SidebarRelationStatus.Error
-                            "waiting" -> SidebarRelationStatus.NeedsYou
-                            else -> SidebarRelationStatus.Done
-                        },
+                        title = if (child.sideChat) rawTitle else formatSubagentDisplayTitle(rawTitle),
+                        status = status,
                         isSideChat = child.sideChat,
                         threadId = child.id,
                         remoteMachine = null,
+                        driver = driver,
+                        providerInstanceId = providerId,
+                        startedAtMs = startedMs,
+                        completedAtMs = completedMs,
+                        sortOrderMs = sortMs,
                     ),
                 )
             }
@@ -618,14 +675,8 @@ internal fun ThreadContextSidebar(
                     }
 
                     if (thread != null) {
-                        val currentIndicator = remember(thread, state.connection) {
-                            threadIndicator(thread, state.connection)
-                        }
-                        val currentStatus = when (currentIndicator.kind) {
-                            "working" -> SidebarRelationStatus.Working
-                            "error" -> SidebarRelationStatus.Error
-                            "waiting" -> SidebarRelationStatus.NeedsYou
-                            else -> SidebarRelationStatus.Done
+                        val currentStatus = remember(thread, state.connection) {
+                            sidebarRelationStatusFromThread(thread, state.connection)
                         }
                         val currentStatusText = when (currentStatus) {
                             SidebarRelationStatus.Working -> tr("Working", "进行中")
@@ -649,20 +700,27 @@ internal fun ThreadContextSidebar(
                     }
                     @Composable
                     fun RenderRelation(rel: SidebarRelationEntry) {
-                        val relStatusLabel = when {
+                        val fallbackStatusLabel = when {
                             rel.remoteMachine != null -> rel.remoteMachine
                             rel.status == SidebarRelationStatus.Working -> tr("Working", "进行中")
                             rel.status == SidebarRelationStatus.NeedsYou -> tr("Needs you", "待处理")
                             rel.status == SidebarRelationStatus.Error -> tr("Failed", "失败")
                             else -> tr("Done", "完成")
                         }
+                        val provider = rel.providerInstanceId?.let(providersById::get)
                         SidebarRelationRow(
                             icon = if (rel.isSideChat) TfIcons.Fork else TfIcons.Agents,
                             title = rel.title,
                             status = rel.status,
-                            statusLabel = relStatusLabel,
+                            statusLabel = fallbackStatusLabel,
                             highlight = false,
                             indented = true,
+                            driver = rel.driver,
+                            provider = provider,
+                            providersCatalog = state.providers,
+                            badgeBorderColor = cardBg,
+                            startedAtMs = rel.startedAtMs,
+                            completedAtMs = rel.completedAtMs,
                             onClick = rel.threadId?.let { targetId -> { actions.onOpenThread(targetId) } },
                         )
                     }
@@ -673,31 +731,55 @@ internal fun ThreadContextSidebar(
 
                     if (partitionedRelations.finished.isNotEmpty()) {
                         val finishedCount = partitionedRelations.finished.size
+                        val failedCount = remember(partitionedRelations.finished) {
+                            partitionedRelations.finished.count { it.status == SidebarRelationStatus.Error }
+                        }
                         Row(
                             Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(RoundedCornerShape(8.dp))
                                 .handPointer()
                                 .clickable(role = Role.Button) { showFinishedRelations = !showFinishedRelations }
-                                .padding(start = 14.dp, top = 3.dp, bottom = 3.dp)
+                                .padding(start = 2.dp, end = 2.dp, top = 4.dp, bottom = 4.dp)
                                 .testTag("sidebar-finished-relations-toggle"),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Icon(
-                                if (showFinishedRelations) TfIcons.ChevronUp else TfIcons.ChevronDown,
+                                TfIcons.Agents,
                                 null,
-                                Modifier.size(13.dp),
+                                Modifier.size(14.dp),
                                 tint = c.muted,
                             )
                             Text(
-                                if (showFinishedRelations) {
-                                    tr("Hide completed ($finishedCount)", "收起已完成 ($finishedCount)")
-                                } else {
-                                    tr("Completed ($finishedCount)", "已完成 ($finishedCount)")
-                                },
-                                style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                                tr("Previous agents", "之前的智能体"),
+                                style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
                                 color = c.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (failedCount > 0) {
+                                Text(
+                                    tr("$failedCount failed", "$failedCount 个失败"),
+                                    style = TrefoilType.meta.copy(fontSize = 11.sp),
+                                    color = c.red,
+                                    maxLines = 1,
+                                )
+                            }
+                            if (!showFinishedRelations) {
+                                Text(
+                                    finishedCount.toString(),
+                                    style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontFeatureSettings = "tnum"),
+                                    color = c.muted,
+                                    maxLines = 1,
+                                )
+                            }
+                            Icon(
+                                if (showFinishedRelations) TfIcons.ChevronDown else TfIcons.ChevronRight,
+                                null,
+                                Modifier.size(13.dp),
+                                tint = c.muted,
                             )
                         }
                         AnimatedVisibility(
@@ -705,12 +787,36 @@ internal fun ThreadContextSidebar(
                             enter = if (animationsOff) androidx.compose.animation.EnterTransition.None else androidx.compose.animation.expandVertically(tween(180, easing = EmphasizedDecelerate)) + androidx.compose.animation.fadeIn(tween(140)),
                             exit = if (animationsOff) androidx.compose.animation.ExitTransition.None else androidx.compose.animation.shrinkVertically(tween(150)) + androidx.compose.animation.fadeOut(tween(100)),
                         ) {
+                            val visibleFinished = partitionedRelations.finished.take(finishedVisibleCount)
+                            val hiddenFinished = (finishedCount - visibleFinished.size).coerceAtLeast(0)
                             Column(
                                 Modifier.fillMaxWidth(),
                                 verticalArrangement = Arrangement.spacedBy(7.dp),
                             ) {
-                                partitionedRelations.finished.forEach { rel ->
+                                visibleFinished.forEach { rel ->
                                     RenderRelation(rel)
+                                }
+                                if (hiddenFinished > 0) {
+                                    val nextStep = minOf(hiddenFinished, SIDEBAR_FINISHED_PAGE_COUNT)
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .handPointer()
+                                            .clickable(role = Role.Button) {
+                                                finishedVisibleCount += SIDEBAR_FINISHED_PAGE_COUNT
+                                            }
+                                            .padding(start = 14.dp, top = 2.dp, bottom = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        Icon(TfIcons.Plus, null, Modifier.size(12.dp), tint = c.muted)
+                                        Text(
+                                            tr("Show $nextStep more", "再显示 $nextStep 个"),
+                                            style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                                            color = c.muted,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -806,6 +912,9 @@ internal fun ThreadContextSidebar(
     }
 }
 
+private const val SIDEBAR_FINISHED_INITIAL_COUNT = 6
+private const val SIDEBAR_FINISHED_PAGE_COUNT = 12
+
 internal enum class SidebarRelationStatus { None, Working, NeedsYou, Done, Error }
 
 internal data class SidebarRelationEntry(
@@ -815,6 +924,11 @@ internal data class SidebarRelationEntry(
     val isSideChat: Boolean,
     val threadId: String?,
     val remoteMachine: String?,
+    val driver: String? = null,
+    val providerInstanceId: String? = null,
+    val startedAtMs: Long? = null,
+    val completedAtMs: Long? = null,
+    val sortOrderMs: Long = 0L,
 )
 
 internal data class PartitionedSidebarRelations(
@@ -822,28 +936,86 @@ internal data class PartitionedSidebarRelations(
     val finished: List<SidebarRelationEntry>,
 )
 
+private fun parseSidebarIsoMillis(iso: String?): Long? {
+    if (iso.isNullOrBlank()) return null
+    return runCatching { Instant.parse(iso).toEpochMilli() }.getOrNull()
+}
+
+/**
+ * Maps a [ThreadSummary] to its right-sidebar relationship status, matching official T3 Code
+ * (`isFinishedAgentStatus` treats `idle` / `completed` as finished, never as `NeedsYou`).
+ */
+internal fun sidebarRelationStatusFromThread(
+    thread: ThreadSummary,
+    connection: ConnectionStatus = ConnectionStatus.Connected,
+): SidebarRelationStatus {
+    val ind = threadIndicator(thread, connection)
+    return when {
+        ind.kind == "input" || ind.kind == "attention" -> SidebarRelationStatus.NeedsYou
+        ind.kind == "working" || thread.blockedOnThreadWait == true -> SidebarRelationStatus.Working
+        ind.kind == "error" -> SidebarRelationStatus.Error
+        else -> SidebarRelationStatus.Done
+    }
+}
+
+/**
+ * Maps a [Subagent] (reconciled with its local [childThread] when present, matching official
+ * `currentSubagent`) so settled/idle subagents never stick as `NeedsYou`.
+ */
+internal fun sidebarRelationStatusFromSubagent(
+    agent: Subagent,
+    childThread: ThreadSummary? = null,
+): SidebarRelationStatus {
+    val childStatus = childThread?.let { sidebarRelationStatusFromThread(it, ConnectionStatus.Connected) }
+    return when {
+        agent.isActive && agent.hasPendingRequest -> SidebarRelationStatus.NeedsYou
+        childStatus == SidebarRelationStatus.NeedsYou -> SidebarRelationStatus.NeedsYou
+        agent.isActive || childStatus == SidebarRelationStatus.Working -> SidebarRelationStatus.Working
+        agent.status.equals("failed", ignoreCase = true) ||
+            agent.status.equals("error", ignoreCase = true) ||
+            childStatus == SidebarRelationStatus.Error -> SidebarRelationStatus.Error
+        else -> SidebarRelationStatus.Done
+    }
+}
+
 /**
  * Splits thread relationships into always-visible active rows (NeedsYou first, then Working)
- * and collapsible finished rows (Error first, then Done) while preserving original order within each priority tier.
+ * and collapsible previous-agent rows (newest first when timestamps exist, otherwise preserving input order).
  */
 internal fun partitionSidebarRelations(rows: List<SidebarRelationEntry>): PartitionedSidebarRelations {
     if (rows.isEmpty()) return PartitionedSidebarRelations(emptyList(), emptyList())
     val needsYou = mutableListOf<SidebarRelationEntry>()
     val working = mutableListOf<SidebarRelationEntry>()
-    val failed = mutableListOf<SidebarRelationEntry>()
-    val done = mutableListOf<SidebarRelationEntry>()
+    val finished = mutableListOf<SidebarRelationEntry>()
     for (row in rows) {
         when (row.status) {
             SidebarRelationStatus.NeedsYou -> needsYou += row
             SidebarRelationStatus.Working -> working += row
-            SidebarRelationStatus.Error -> failed += row
-            SidebarRelationStatus.Done, SidebarRelationStatus.None -> done += row
+            SidebarRelationStatus.Error, SidebarRelationStatus.Done, SidebarRelationStatus.None -> finished += row
         }
+    }
+    val hasOrderTimestamps = rows.any { it.sortOrderMs > 0L }
+    if (hasOrderTimestamps) {
+        needsYou.sortByDescending { it.sortOrderMs }
+        working.sortByDescending { it.sortOrderMs }
+        finished.sortByDescending { it.sortOrderMs }
     }
     return PartitionedSidebarRelations(
         active = needsYou + working,
-        finished = failed + done,
+        finished = finished,
     )
+}
+
+/** Compact duration readout matching official T3 Code's sidebar (`4 分钟` / `4m`, `25 秒` / `25s`). */
+internal fun formatCompactSidebarDuration(elapsedMillis: Long): String {
+    val safe = elapsedMillis.coerceAtLeast(0L)
+    val totalSecs = (safe / 1_000L).coerceAtLeast(1L)
+    if (totalSecs < 60L) return l10n("${totalSecs}s", "$totalSecs 秒")
+    val totalMins = Math.round(totalSecs / 60.0)
+    if (totalMins < 60L) return l10n("${totalMins}m", "$totalMins 分钟")
+    val hours = totalMins / 60L
+    val remMins = totalMins % 60L
+    return if (remMins > 0L) l10n("${hours}h ${remMins}m", "${hours}小时${remMins}分") else l10n("${hours}h", "$hours 小时")
 }
 
 @Composable
@@ -981,6 +1153,12 @@ private fun SidebarRelationRow(
     statusLabel: String,
     highlight: Boolean,
     indented: Boolean = false,
+    driver: String? = null,
+    provider: ProviderInstance? = null,
+    providersCatalog: List<ProviderInstance> = emptyList(),
+    badgeBorderColor: Color = Tf.colors.s1,
+    startedAtMs: Long? = null,
+    completedAtMs: Long? = null,
     onClick: (() -> Unit)?,
 ) {
     val c = Tf.colors
@@ -991,6 +1169,13 @@ private fun SidebarRelationRow(
         SidebarRelationStatus.Done -> c.muted
         SidebarRelationStatus.None -> c.muted
     }
+    val dotColor = when (status) {
+        SidebarRelationStatus.Working -> c.blue
+        SidebarRelationStatus.NeedsYou -> c.amber
+        SidebarRelationStatus.Error -> c.red
+        SidebarRelationStatus.Done -> c.accent
+        SidebarRelationStatus.None -> null
+    }
     Row(
         Modifier
             .fillMaxWidth()
@@ -1000,34 +1185,99 @@ private fun SidebarRelationRow(
                     Modifier.handPointer().clickable(role = Role.Button, onClick = onClick)
                 } else Modifier,
             )
-            .padding(start = if (indented) 14.dp else 0.dp, top = 3.dp, bottom = 3.dp),
+            .padding(start = if (indented) 6.dp else 0.dp, end = 2.dp, top = 3.dp, bottom = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
-        Icon(icon, null, Modifier.size(13.dp), tint = if (highlight) c.text else c.muted)
+        if (!driver.isNullOrBlank()) {
+            Box(Modifier.size(width = 22.dp, height = 18.dp), contentAlignment = Alignment.CenterStart) {
+                ProviderAccountMark(
+                    driver = driver,
+                    provider = provider,
+                    catalog = providersCatalog,
+                    iconSize = 15.dp,
+                    badgeBorderColor = badgeBorderColor,
+                )
+                if (dotColor != null) {
+                    Box(
+                        Modifier
+                            .align(Alignment.TopEnd)
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(badgeBorderColor)
+                            .padding(1.dp)
+                            .clip(CircleShape)
+                            .background(dotColor),
+                    )
+                }
+            }
+        } else {
+            Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
+                Icon(icon, null, Modifier.size(13.dp), tint = if (highlight) c.text else c.muted)
+                if (!highlight && dotColor != null) {
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomEnd)
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(badgeBorderColor)
+                            .padding(1.dp)
+                            .clip(CircleShape)
+                            .background(dotColor),
+                    )
+                }
+            }
+        }
         Text(
             title,
             style = TrefoilType.meta.copy(
                 fontSize = 12.5.sp,
                 fontWeight = if (highlight) FontWeight.Medium else FontWeight.Normal,
             ),
-            color = if (highlight) c.text else c.text.copy(alpha = 0.85f),
+            color = if (highlight) c.text else c.text.copy(alpha = 0.88f),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
         if (status == SidebarRelationStatus.Working) {
-            Md3MorphingLoadingIndicator(size = 12.dp, color = c.blue)
-        } else if (status == SidebarRelationStatus.NeedsYou || status == SidebarRelationStatus.Error) {
-            Box(Modifier.size(6.dp).clip(CircleShape).background(statusColor))
+            Md3MorphingLoadingIndicator(size = 11.dp, color = c.blue)
         }
-        if (statusLabel.isNotBlank()) {
-            Text(
-                statusLabel,
-                style = TrefoilType.meta.copy(fontSize = 11.5.sp),
-                color = statusColor,
-                maxLines = 1,
-            )
+        SidebarRelationTrailingText(
+            status = status,
+            fallbackLabel = statusLabel,
+            statusColor = statusColor,
+            startedAtMs = startedAtMs,
+            completedAtMs = completedAtMs,
+        )
+    }
+}
+
+@Composable
+private fun SidebarRelationTrailingText(
+    status: SidebarRelationStatus,
+    fallbackLabel: String,
+    statusColor: Color,
+    startedAtMs: Long?,
+    completedAtMs: Long?,
+) {
+    val label = when {
+        status == SidebarRelationStatus.Error || status == SidebarRelationStatus.NeedsYou -> fallbackLabel
+        status == SidebarRelationStatus.Working && startedAtMs != null -> {
+            val now = rememberThreadWorkClock(true)
+            val elapsed = (now - startedAtMs).coerceAtLeast(0L)
+            if (elapsed > 0L) formatCompactSidebarDuration(elapsed) else fallbackLabel
         }
+        status == SidebarRelationStatus.Done && startedAtMs != null && completedAtMs != null && completedAtMs > startedAtMs -> {
+            formatCompactSidebarDuration(completedAtMs - startedAtMs)
+        }
+        else -> fallbackLabel
+    }
+    if (label.isNotBlank()) {
+        Text(
+            label,
+            style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontFeatureSettings = "tnum"),
+            color = if (status == SidebarRelationStatus.Working || status == SidebarRelationStatus.Error || status == SidebarRelationStatus.NeedsYou) statusColor else Tf.colors.muted,
+            maxLines = 1,
+        )
     }
 }

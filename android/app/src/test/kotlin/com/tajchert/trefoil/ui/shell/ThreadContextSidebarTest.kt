@@ -1,6 +1,8 @@
 package com.tajchert.trefoil.ui.shell
 
 import com.tajchert.trefoil.core.model.ContextWindowUsage
+import com.tajchert.trefoil.core.model.Subagent
+import com.tajchert.trefoil.core.model.ThreadSummary
 import com.tajchert.trefoil.ui.conversationContentWidthDp
 import com.tajchert.trefoil.ui.conversationLayoutFor
 import com.tajchert.trefoil.ui.settings.ChatWidthMode
@@ -130,15 +132,50 @@ class ThreadContextSidebarTest {
     @Test
     fun partitionsRelationsWithWorkingAndNeedsYouAboveCollapsedFinished() {
         val rows = listOf(
-            SidebarRelationEntry("1", "Old done", SidebarRelationStatus.Done, false, "t1", null),
-            SidebarRelationEntry("2", "Working A", SidebarRelationStatus.Working, false, "t2", null),
-            SidebarRelationEntry("3", "Failed task", SidebarRelationStatus.Error, false, "t3", null),
-            SidebarRelationEntry("4", "Needs input", SidebarRelationStatus.NeedsYou, false, "t4", null),
-            SidebarRelationEntry("5", "Working B", SidebarRelationStatus.Working, true, "t5", null),
-            SidebarRelationEntry("6", "Another done", SidebarRelationStatus.Done, false, "t6", null),
+            SidebarRelationEntry("1", "Old done", SidebarRelationStatus.Done, false, "t1", null, sortOrderMs = 1_000L),
+            SidebarRelationEntry("2", "Working A", SidebarRelationStatus.Working, false, "t2", null, sortOrderMs = 2_000L),
+            SidebarRelationEntry("3", "Failed task", SidebarRelationStatus.Error, false, "t3", null, sortOrderMs = 5_000L),
+            SidebarRelationEntry("4", "Needs input", SidebarRelationStatus.NeedsYou, false, "t4", null, sortOrderMs = 3_000L),
+            SidebarRelationEntry("5", "Working B", SidebarRelationStatus.Working, true, "t5", null, sortOrderMs = 4_000L),
+            SidebarRelationEntry("6", "Newest done", SidebarRelationStatus.Done, false, "t6", null, sortOrderMs = 6_000L),
         )
         val partitioned = partitionSidebarRelations(rows)
-        assertEquals(listOf("4", "2", "5"), partitioned.active.map { it.key })
-        assertEquals(listOf("3", "1", "6"), partitioned.finished.map { it.key })
+        assertEquals(listOf("4", "5", "2"), partitioned.active.map { it.key })
+        assertEquals(listOf("6", "3", "1"), partitioned.finished.map { it.key })
+    }
+
+    @Test
+    fun idleSubagentChildThreadMapsToDoneNeverNeedsYou() {
+        val idleChild = ThreadSummary(
+            id = "c1",
+            projectId = "p1",
+            title = "Audiobook UX fixes",
+            status = "idle",
+            parentThreadId = "parent",
+            relationshipToParent = "subagent",
+            creationSource = "provider",
+        )
+        assertEquals(SidebarRelationStatus.Done, sidebarRelationStatusFromThread(idleChild))
+
+        val inputChild = idleChild.copy(id = "c2", pendingRequestKind = "user_input")
+        assertEquals(SidebarRelationStatus.NeedsYou, sidebarRelationStatusFromThread(inputChild))
+
+        val approvalChild = idleChild.copy(id = "c3", pendingRequestKind = "approval")
+        assertEquals(SidebarRelationStatus.NeedsYou, sidebarRelationStatusFromThread(approvalChild))
+
+        val runningChild = idleChild.copy(id = "c4", activityRunStatus = "running")
+        assertEquals(SidebarRelationStatus.Working, sidebarRelationStatusFromThread(runningChild))
+
+        val completedSubagentWithStalePending = Subagent(
+            id = "s1",
+            threadId = "parent",
+            childThreadId = "c1",
+            status = "completed",
+            pendingRequestKind = "approval",
+        )
+        assertEquals(
+            SidebarRelationStatus.Done,
+            sidebarRelationStatusFromSubagent(completedSubagentWithStalePending, idleChild),
+        )
     }
 }

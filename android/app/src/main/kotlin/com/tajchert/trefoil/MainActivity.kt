@@ -639,7 +639,7 @@ class MainActivity : ComponentActivity() {
                 onClearPeerLinksBanner = model.peerLinks::clearBanner,
                 providerActionBusy = providerActionBusy,
                 settingsNotice = settingsNotice,
-                appVersionLabel = "v0.37.42",
+                appVersionLabel = "v0.37.43",
             )
         }
         val canDownload = state.connection == com.tajchert.trefoil.core.model.ConnectionStatus.Connected && (state.canRead || state.canWrite)
