@@ -3,6 +3,7 @@ package com.tajchert.trefoil.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -16,6 +17,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
@@ -246,10 +248,9 @@ internal fun ConnectionBanner(
     val failed = state.error != null
     val connected = state.connection == ConnectionStatus.Connected
     val connecting = state.connection == ConnectionStatus.Connecting || state.connection == ConnectionStatus.Reconnecting
-    if (suppressConnecting && !failed && !rejected && connecting) return
     var delayed by remember(state.environment?.id, connecting) { mutableStateOf(false) }
     LaunchedEffect(state.environment?.id, connecting) {
-        if (connecting) { delay(1_500); delayed = true }
+        if (connecting && !suppressConnecting) { delay(1_500); delayed = true }
     }
     // Transient action notices (e.g. "The thread changed; try again") while the socket itself is still Connected
     // should not sit permanently as a scary red reconnect banner.
@@ -260,6 +261,7 @@ internal fun ConnectionBanner(
             dismissedNotice = true
         }
     }
+    if (suppressConnecting && !failed && !rejected && connecting) return
     if (connected && dismissedNotice) return
     if (!failed && (connected || state.environment == null || (connecting && !delayed))) return
     val c = Tf.colors
@@ -287,7 +289,7 @@ internal fun ConnectionBanner(
                     Modifier.border(1.dp, tone.copy(alpha = 0.34f), shape)
                 },
             )
-            .heightIn(min = 38.dp)
+            .heightIn(min = 40.dp)
             .padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp)
             .testTag("connection-banner"),
         verticalAlignment = Alignment.CenterVertically,
@@ -299,14 +301,16 @@ internal fun ConnectionBanner(
             StatusDot(tone, size = 7.dp)
         }
         if (!machineBadge.isNullOrBlank()) {
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = tone.copy(alpha = if (c.isDark) 0.18f else 0.14f),
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(tone.copy(alpha = if (c.isDark) 0.18f else 0.14f))
+                    .padding(horizontal = 6.dp, vertical = 1.5.dp),
+                contentAlignment = Alignment.Center,
             ) {
                 Text(
                     machineBadge,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.5.dp),
-                    style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                    style = TrefoilType.meta.copy(fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold),
                     color = tone,
                     maxLines = 1,
                 )
@@ -331,9 +335,28 @@ internal fun ConnectionBanner(
             BannerActionPill(
                 label = tr("Reconnect", "重新连接"),
                 tone = tone,
-                enabled = !connecting && !state.busy,
+                enabled = failed || (!connecting && !state.busy),
                 onClick = reconnect,
             )
+        } else if (!rejected) {
+            // Keep identical vertical height between connecting (no button) and error (with action pill) so transitions never jump.
+            Box(
+                modifier = Modifier
+                    .width(0.dp)
+                    .padding(vertical = 3.dp)
+                    .clearAndSetSemantics {},
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    " ",
+                    color = Color.Transparent,
+                    fontFamily = TrefoilType.uiFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    maxLines = 1,
+                )
+            }
         }
         if (rejected) PairAgainButton(state.busy, pairAgain)
     }
@@ -347,21 +370,24 @@ private fun BannerActionPill(
     onClick: () -> Unit,
 ) {
     val shape = RoundedCornerShape(999.dp)
-    Surface(
-        onClick = onClick,
-        enabled = enabled,
-        shape = shape,
-        color = tone.copy(alpha = if (enabled) 0.16f else 0.08f),
-        contentColor = if (enabled) tone else tone.copy(alpha = 0.45f),
-        border = BorderStroke(1.dp, tone.copy(alpha = if (enabled) 0.36f else 0.16f)),
-        modifier = Modifier.focusRing(shape).handPointer(enabled),
+    Box(
+        modifier = Modifier
+            .clip(shape)
+            .background(tone.copy(alpha = if (enabled) 0.16f else 0.08f), shape)
+            .border(1.dp, tone.copy(alpha = if (enabled) 0.36f else 0.16f), shape)
+            .focusRing(shape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .handPointer(enabled)
+            .padding(horizontal = 10.dp, vertical = 3.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
             label,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            color = if (enabled) tone else tone.copy(alpha = 0.45f),
             fontFamily = TrefoilType.uiFontFamily,
             fontWeight = FontWeight.SemiBold,
             fontSize = 12.sp,
+            lineHeight = 16.sp,
             maxLines = 1,
         )
     }

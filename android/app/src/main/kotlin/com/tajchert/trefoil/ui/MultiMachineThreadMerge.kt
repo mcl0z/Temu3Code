@@ -16,6 +16,30 @@ import java.util.IdentityHashMap
 
 private const val SCOPED_KEY_SEPARATOR = "\u0000"
 
+private val stableProvidersLock = Any()
+
+private class CachedMachineProviders(
+    val rawRef: List<ProviderInstance>,
+    val stable: List<ProviderInstance>,
+)
+
+private val stableProvidersCache = HashMap<String, CachedMachineProviders>()
+
+internal fun cachedStableProvidersForChrome(
+    environmentId: String,
+    providers: List<ProviderInstance>,
+): List<ProviderInstance> {
+    if (providers.isEmpty()) return emptyList()
+    synchronized(stableProvidersLock) {
+        val hit = stableProvidersCache[environmentId]
+        if (hit != null && hit.rawRef === providers) return hit.stable
+        val computed = stableProvidersForChrome(providers)
+        if (stableProvidersCache.size > 32) stableProvidersCache.clear()
+        stableProvidersCache[environmentId] = CachedMachineProviders(providers, computed)
+        return computed
+    }
+}
+
 internal fun scopedKey(environmentId: String, localId: String): String =
     "$environmentId$SCOPED_KEY_SEPARATOR$localId"
 
@@ -222,7 +246,7 @@ internal fun mergeMultiMachineThreads(
         val machineProviders = if (isCurrent) {
             currentSlice.rowProviders
         } else {
-            stableProvidersForChrome(snap?.providers.orEmpty())
+            cachedStableProvidersForChrome(envId, snap?.providers.orEmpty())
         }
         // Run top-level normalization strictly within each machine so subagent/side-chat parent links never cross machines.
         val normalized = threadListRows(machineThreads, envId)
@@ -303,7 +327,7 @@ internal fun mergeMultiMachineThreads(
         proxyThreads += proxy
     }
 
-    val shelves = threadShelves(proxyThreads, nowMillis)
+    val shelves = threadShelves(proxyThreads, nowMillis, alreadyNormalized = true)
     val rawSections = threadSections(shelves, filter)
     val counts = threadFilterCounts(shelves)
     val scopedSections = rawSections.mapNotNull { section ->

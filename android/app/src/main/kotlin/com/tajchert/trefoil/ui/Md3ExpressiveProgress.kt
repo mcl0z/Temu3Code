@@ -11,6 +11,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
@@ -21,11 +22,13 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -121,16 +124,17 @@ internal fun Md3MorphingLoadingIndicator(
     sharedPhase: State<Float>? = null,
 ) {
     val animationsOff = !animated || rememberAnimationsOff()
-    val resolvedColor by animateColorAsState(
+    val resolvedColorState = animateColorAsState(
         targetValue = color,
         animationSpec = tween(durationMillis = if (animationsOff) 0 else 220),
         label = "md3-morph-color",
     )
     val shapeCount = Md3MorphShapeCount
+    val effectiveSharedPhase = if (animationsOff) null else (sharedPhase ?: LocalSharedWorkingSpinnerAngle.current)
     val cycleState = if (animationsOff) {
         null
     } else {
-        sharedPhase ?: rememberInfiniteTransition(label = "md3-morph").animateFloat(
+        effectiveSharedPhase ?: rememberInfiniteTransition(label = "md3-morph").animateFloat(
             initialValue = 0f,
             targetValue = shapeCount.toFloat(),
             animationSpec = infiniteRepeatable(
@@ -199,7 +203,7 @@ internal fun Md3MorphingLoadingIndicator(
         // Signature MD3 Expressive motion: stepped +90 deg quarter-turn per morph plus gentle continuous drift.
         val rotationDeg = if (animationsOff) 0f else (idx + morphProgress) * 90f + phase * (360f / shapeCount) * 0.4f
         rotate(degrees = rotationDeg, pivot = Offset(cx, cy)) {
-            drawPath(path = path, color = resolvedColor)
+            drawPath(path = path, color = resolvedColorState.value)
         }
     }
 }
@@ -220,20 +224,22 @@ internal fun Md3PullToRefreshIndicator(
     val density = LocalDensity.current
     val thresholdPx = with(density) { threshold.toPx() }
     val restingOffsetPx = with(density) { (-44).dp.toPx() }
-    val show = isRefreshing || state.distanceFraction > 0.01f
-    if (!show) return
-    val progress = if (isRefreshing) 1f else state.distanceFraction.coerceIn(0f, 1.35f)
-    val scale = if (isRefreshing) 1f else (progress.coerceIn(0f, 1f) * 0.65f + 0.35f)
-    val translationY = if (isRefreshing) {
-        with(density) { 12.dp.toPx() }
-    } else {
-        restingOffsetPx + (progress.coerceAtMost(1.25f) * thresholdPx)
+    val refreshingOffsetPx = with(density) { 12.dp.toPx() }
+    val show by remember(isRefreshing, state) {
+        derivedStateOf { isRefreshing || state.distanceFraction > 0.01f }
     }
+    if (!show) return
     Surface(
         modifier = modifier
             .size(42.dp)
             .graphicsLayer {
-                this.translationY = translationY
+                val progress = if (isRefreshing) 1f else state.distanceFraction.coerceIn(0f, 1.35f)
+                val scale = if (isRefreshing) 1f else (progress.coerceIn(0f, 1f) * 0.65f + 0.35f)
+                this.translationY = if (isRefreshing) {
+                    refreshingOffsetPx
+                } else {
+                    restingOffsetPx + (progress.coerceAtMost(1.25f) * thresholdPx)
+                }
                 this.scaleX = scale
                 this.scaleY = scale
                 this.alpha = if (isRefreshing) 1f else (progress * 1.4f).coerceIn(0f, 1f)
@@ -313,56 +319,67 @@ internal fun Md3WavyLinearProgressIndicator(
     )
     val wavePath = remember { Path() }
 
-    Canvas(modifier.fillMaxWidth().height(height)) {
-        val w = this.size.width
-        val h = this.size.height
-        if (w <= 0f || h <= 0f) return@Canvas
-        val cy = h / 2f
-        val strokePx = strokeWidth.toPx().coerceAtLeast(1.5f)
-        val amp = ((h - strokePx) * 0.42f).coerceAtLeast(0.8f)
-        val wlPx = wavelength.toPx().coerceAtLeast(8f)
+    Spacer(
+        modifier
+            .fillMaxWidth()
+            .height(height)
+            .drawWithCache {
+                val w = this.size.width
+                val h = this.size.height
+                val cy = h / 2f
+                val strokePx = strokeWidth.toPx().coerceAtLeast(1.5f)
+                val halfStroke = strokePx / 2f
+                val maxX = (w - halfStroke).coerceAtLeast(halfStroke)
+                val trackStrokePx = strokePx * 0.72f
+                val amp = ((h - strokePx) * 0.42f).coerceAtLeast(0.8f)
+                val wlPx = wavelength.toPx().coerceAtLeast(8f)
+                val stepPx = maxOf(3f, wlPx / 10f)
+                val freq = (2.0 * PI).toFloat() / wlPx
+                val waveStroke = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                onDrawBehind {
+                    if (w <= 0f || h <= 0f) return@onDrawBehind
 
-        // Subtle rounded track
-        drawLine(
-            color = trackColor,
-            start = Offset(strokePx / 2f, cy),
-            end = Offset((w - strokePx / 2f).coerceAtLeast(strokePx / 2f), cy),
-            strokeWidth = strokePx * 0.72f,
-            cap = StrokeCap.Round,
-        )
+                    // Subtle rounded track
+                    drawLine(
+                        color = trackColor,
+                        start = Offset(halfStroke, cy),
+                        end = Offset(maxX, cy),
+                        strokeWidth = trackStrokePx,
+                        cap = StrokeCap.Round,
+                    )
 
-        val p = sweepProgress?.value ?: 0.35f
-        val phase = waveShift?.value ?: 0f
+                    val p = sweepProgress?.value ?: 0.35f
+                    val phase = waveShift?.value ?: 0f
 
-        // Smooth indeterminate head/tail sweep (expressive stretch & compress)
-        val head = if (animationsOff) 0.75f else (p * 1.45f).coerceIn(0f, 1f)
-        val tail = if (animationsOff) 0.25f else ((p - 0.34f) * 1.52f).coerceIn(0f, 1f)
-        val startX = (tail * w).coerceIn(strokePx / 2f, w - strokePx / 2f)
-        val endX = (head * w).coerceIn(startX, w - strokePx / 2f)
+                    // Smooth indeterminate head/tail sweep (expressive stretch & compress)
+                    val head = if (animationsOff) 0.75f else (p * 1.45f).coerceIn(0f, 1f)
+                    val tail = if (animationsOff) 0.25f else ((p - 0.34f) * 1.52f).coerceIn(0f, 1f)
+                    val startX = (tail * w).coerceIn(halfStroke, maxX)
+                    val endX = (head * w).coerceIn(startX, maxX)
 
-        if (endX - startX > 2f) {
-            wavePath.reset()
-            val stepPx = maxOf(3f, wlPx / 10f)
-            val freq = (2.0 * PI).toFloat() / wlPx
-            var x = startX
-            var first = true
-            while (x <= endX) {
-                val y = cy + sin(x * freq - phase) * amp
-                if (first) {
-                    wavePath.moveTo(x, y)
-                    first = false
-                } else {
-                    wavePath.lineTo(x, y)
+                    if (endX - startX > 2f) {
+                        wavePath.reset()
+                        var x = startX
+                        var first = true
+                        while (x <= endX) {
+                            val y = cy + sin(x * freq - phase) * amp
+                            if (first) {
+                                wavePath.moveTo(x, y)
+                                first = false
+                            } else {
+                                wavePath.lineTo(x, y)
+                            }
+                            x += stepPx
+                        }
+                        val endY = cy + sin(endX * freq - phase) * amp
+                        wavePath.lineTo(endX, endY)
+                        drawPath(
+                            path = wavePath,
+                            color = color,
+                            style = waveStroke,
+                        )
+                    }
                 }
-                x += stepPx
-            }
-            val endY = cy + sin(endX * freq - phase) * amp
-            wavePath.lineTo(endX, endY)
-            drawPath(
-                path = wavePath,
-                color = color,
-                style = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round),
-            )
-        }
-    }
+            },
+    )
 }

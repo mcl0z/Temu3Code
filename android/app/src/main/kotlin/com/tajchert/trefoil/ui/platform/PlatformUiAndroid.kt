@@ -718,7 +718,7 @@ private fun loadAndroidCustomBackgroundBitmap(file: File): Bitmap? {
 }
 
 private fun boxBlurBitmapFast(source: Bitmap, blurDp: Float): Bitmap {
-    val maxThumbEdge = 260
+    val maxThumbEdge = 420
     val srcEdge = maxOf(source.width, source.height).coerceAtLeast(1)
     val scale = (maxThumbEdge.toFloat() / srcEdge.toFloat()).coerceAtMost(1f)
     val w = (source.width * scale).toInt().coerceAtLeast(2)
@@ -730,7 +730,7 @@ private fun boxBlurBitmapFast(source: Bitmap, blurDp: Float): Bitmap {
     val pixels = IntArray(w * h)
     val temp = IntArray(w * h)
     argb.getPixels(pixels, 0, w, 0, 0, w, h)
-    val radius = (blurDp * 0.45f).toInt().coerceIn(1, 14)
+    val radius = (blurDp * 0.72f).toInt().coerceIn(1, 22)
     val div = radius * 2 + 1
     repeat(3) {
         // Horizontal pass
@@ -799,7 +799,8 @@ internal fun rememberPlatformEnsureCustomBackgroundLoaded() {
 
 internal fun platformCustomBackgroundImage(): ImageBitmap? = androidCustomBgImage
 
-internal fun platformSupportsNativeBlur(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+// Android always pre-blurs wallpapers off-thread into a cached bitmap to avoid full-screen live RenderEffect cost.
+internal fun platformSupportsNativeBlur(): Boolean = false
 
 @Composable
 internal fun rememberPlatformBlurredBackgroundImage(
@@ -807,7 +808,7 @@ internal fun rememberPlatformBlurredBackgroundImage(
     blurDp: Float,
     revision: Long,
 ): ImageBitmap? {
-    if (base == null || blurDp <= 0.5f || platformSupportsNativeBlur()) return base
+    if (base == null || blurDp <= 0.5f) return base
     val quantizedStep = (blurDp * 2f).toInt().coerceIn(1, 64)
     var blurred by remember(base, revision) { mutableStateOf<ImageBitmap?>(base) }
     LaunchedEffect(base, quantizedStep, revision) {

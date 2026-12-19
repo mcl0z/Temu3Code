@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.BlurredEdgeTreatment
@@ -92,12 +93,21 @@ internal fun AppBackgroundBackdrop(
     val rawBitmap = imageOverride ?: platformCustomBackgroundImage()
     val showImage = appearance.customBackgroundImageEnabled && rawBitmap != null
     val blurDp = appearance.backgroundBlurDp.coerceIn(MIN_BG_BLUR_DP, MAX_BG_BLUR_DP)
-    val frostColor = computeFrostOverlayColor(
-        baseBg = c.bg,
-        isDark = c.isDark,
-        grayFactor = appearance.backgroundFrostGray,
-        opacity = appearance.backgroundFrostOpacity,
-    )
+    val frostOpacity = appearance.backgroundFrostOpacity.coerceIn(0f, 1f)
+    val frostColor = remember(c.bg, c.isDark, appearance.backgroundFrostGray, appearance.backgroundFrostOpacity) {
+        computeFrostOverlayColor(
+            baseBg = c.bg,
+            isDark = c.isDark,
+            grayFactor = appearance.backgroundFrostGray,
+            opacity = appearance.backgroundFrostOpacity,
+        )
+    }
+    val sheenBrush = remember(c.isDark, frostOpacity) {
+        val sheenTop = Color.White.copy(
+            alpha = (if (c.isDark) 0.055f else 0.14f) * (0.35f + 0.65f * frostOpacity),
+        )
+        Brush.verticalGradient(colors = listOf(sheenTop, Color.Transparent))
+    }
 
     Box(modifier.fillMaxSize().background(c.bg).clipToBounds()) {
         if (showImage) {
@@ -106,6 +116,7 @@ internal fun AppBackgroundBackdrop(
                 blurDp = blurDp,
                 revision = appearance.customBackgroundImageRevision,
             )
+            // Keep GPU blur for platforms that return the unblurred base (Desktop); Android pre-blurs off-thread.
             val blurModifier = if (platformSupportsNativeBlur() && blurDp > 0.25f) {
                 Modifier.blur(radius = blurDp.dp, edgeTreatment = BlurredEdgeTreatment.Unbounded)
             } else {
@@ -122,15 +133,7 @@ internal fun AppBackgroundBackdrop(
             // Primary frosted-glass veil carrying user-selected gray factor & opacity.
             Box(Modifier.fillMaxSize().background(frostColor))
             // Subtle top-down glass sheen so frosted images feel dimensional rather than flat tint.
-            val sheenTop = (if (c.isDark) Color.White else Color.White).copy(
-                alpha = (if (c.isDark) 0.055f else 0.14f) * (0.35f + 0.65f * appearance.backgroundFrostOpacity.coerceIn(0f, 1f)),
-            )
-            val sheenBottom = Color.Transparent
-            Box(
-                Modifier.fillMaxSize().background(
-                    Brush.verticalGradient(colors = listOf(sheenTop, sheenBottom)),
-                ),
-            )
+            Box(Modifier.fillMaxSize().background(sheenBrush))
         }
     }
 }

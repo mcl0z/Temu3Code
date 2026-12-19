@@ -2510,14 +2510,24 @@ class TrefoilViewModel internal constructor(
             reconnect()
         }
         _isRefreshing.value = true
+        inboxController.onCurrentRefreshingChanged(true)
         viewModelScope.launch {
+            val startedAt = System.currentTimeMillis()
             try {
                 // A reconnect that stops at a host-key or login prompt is the user's turn, not a refresh in progress.
-                if (live) shellReads.refreshThreads()
-                else combine(_working, _sshHostKey, _sshLogin) { working, hostKey, login -> !working || hostKey != null || login != null }.first { it }
+                if (live) {
+                    shellReads.refreshThreads()
+                    val elapsed = System.currentTimeMillis() - startedAt
+                    if (elapsed in 0L until 320L) delay(320L - elapsed)
+                } else {
+                    combine(_working, _sshHostKey, _sshLogin) { working, hostKey, login -> !working || hostKey != null || login != null }.first { it }
+                }
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { _notice.value = "Could not refresh threads. Check the connection and try again." }
-            finally { _isRefreshing.value = false }
+            catch (_: Exception) { _notice.value = l10n("Could not refresh threads. Check the connection and try again.", "刷新对话列表失败，请检查连接后重试。") }
+            finally {
+                _isRefreshing.value = false
+                inboxController.onCurrentRefreshingChanged(false)
+            }
         }
     }
 

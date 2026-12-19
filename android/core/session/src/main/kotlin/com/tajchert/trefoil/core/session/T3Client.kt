@@ -394,8 +394,21 @@ class T3Client(
     private fun shownShellThreads(threads: List<ThreadSummary>, groupsEnabled: Boolean = threadGroupsEnabled): List<ThreadSummary> =
         visibleShellThreads(shellExtras.merge(threads), groupsEnabled)
     private fun visibleShellThreads(threads: List<ThreadSummary>, groupsEnabled: Boolean = threadGroupsEnabled): List<ThreadSummary> {
-        if (groupsEnabled || threads.none { it.group != null }) return threads
-        return threads.map { if (it.group == null) it else it.copy(group = null) }
+        if (groupsEnabled || threads.isEmpty()) return threads
+        var copy: ArrayList<ThreadSummary>? = null
+        for (i in threads.indices) {
+            val thread = threads[i]
+            if (thread.group != null) {
+                val out = copy ?: ArrayList<ThreadSummary>(threads.size).also { list ->
+                    for (j in 0 until i) list.add(threads[j])
+                    copy = list
+                }
+                out.add(thread.copy(group = null))
+            } else {
+                copy?.add(thread)
+            }
+        }
+        return copy ?: threads
     }
 
     private fun cacheState() {
@@ -2686,6 +2699,11 @@ class T3Client(
         var sequence: Long? = envId?.let(shellResume::sequence)
         val initialProjects = state.value.projects
         val initialThreads = rawShellThreads
+        val patchOnlyFastPath = deltas.size <= 4 && deltas.all { d ->
+            val kind = d.string("kind")
+            kind == "cursor" || (kind == "thread.patched" && d.string("location").let { it == "active" || it == "archive" })
+        }
+        var patchedList: ArrayList<ThreadSummary>? = null
         var projectMap: LinkedHashMap<String, Project>? = null
         var projectsChanged = false
         fun ensureProjectMap(): LinkedHashMap<String, Project> = projectMap ?: LinkedHashMap<String, Project>(initialProjects.size * 2 + 4).also { map ->
@@ -2728,13 +2746,32 @@ class T3Client(
                     val location = delta.string("location")
                     if (location == "active" || location == "archive") {
                         val expectArchived = location == "archive"
-                        val map = ensureThreadMap()
-                        val existing = map[threadId]
-                        if (existing == null || existing.archived != expectArchived) return false
-                        val patched = applyThreadSummaryPatch(existing, delta.obj("patch"))
-                        if (patched !== existing) {
-                            map[threadId] = patched
-                            threadsChanged = true
+                        if (patchOnlyFastPath) {
+                            val list = patchedList ?: initialThreads
+                            var idx = -1
+                            for (i in list.indices) {
+                                if (list[i].id == threadId) {
+                                    idx = i
+                                    break
+                                }
+                            }
+                            val existing = if (idx >= 0) list[idx] else null
+                            if (existing == null || existing.archived != expectArchived) return false
+                            val patched = applyThreadSummaryPatch(existing, delta.obj("patch"))
+                            if (patched !== existing) {
+                                val target = patchedList ?: ArrayList(initialThreads).also { patchedList = it }
+                                target[idx] = patched
+                                threadsChanged = true
+                            }
+                        } else {
+                            val map = ensureThreadMap()
+                            val existing = map[threadId]
+                            if (existing == null || existing.archived != expectArchived) return false
+                            val patched = applyThreadSummaryPatch(existing, delta.obj("patch"))
+                            if (patched !== existing) {
+                                map[threadId] = patched
+                                threadsChanged = true
+                            }
                         }
                     } else {
                         if (ensureThreadMap().remove(threadId) != null) threadsChanged = true
@@ -2758,7 +2795,11 @@ class T3Client(
             sequence = if (deltaSeq != null && sequence != null) maxOf(deltaSeq, sequence) else if (deltaSeq == null) null else sequence
             applied += delta
         }
-        val nextThreads = if (threadsChanged) threadMap!!.values.toList() else initialThreads
+        val nextThreads = when {
+            !threadsChanged -> initialThreads
+            patchedList != null -> patchedList!!
+            else -> threadMap!!.values.toList()
+        }
         // A held row that unsettles, settles below the cut or changes project moves the counts too (T3 `olderSettledCountKey`).
         state.value.olderSettled?.takeIf { !olderCountsStale && threadsChanged }?.let { older ->
             if (olderSettledCountKey(nextThreads, older.beforeMillis) != olderSettledCountKey(initialThreads, older.beforeMillis)) olderCountsStale = true
@@ -2766,10 +2807,24 @@ class T3Client(
         if (projectsChanged || threadsChanged || olderCountsStale) {
             val nextProjects = if (projectsChanged) projectMap!!.values.toList() else initialProjects
             rawShellThreads = nextThreads
-            val activeIds = nextThreads.mapNotNullTo(HashSet()) { if (!it.archived && it.archivedAt == null) it.id else null }
+            val hasArchivedThreads = state.value.archived.threads.isNotEmpty()
+            val activeIds = if (hasArchivedThreads) {
+                HashSet<String>(nextThreads.size * 2).also { ids ->
+                    for (t in nextThreads) {
+                        if (!t.archived && t.archivedAt == null) ids.add(t.id)
+                    }
+                }
+            } else null
             update { st ->
-                val prunedArchived = if (st.archived.threads.any { it.id in activeIds }) {
-                    st.archived.copy(threads = st.archived.threads.filterNot { it.id in activeIds })
+                val prunedArchived = if (st.archived.threads.isNotEmpty()) {
+                    val ids = activeIds ?: HashSet<String>(nextThreads.size * 2).also { set ->
+                        for (t in nextThreads) {
+                            if (!t.archived && t.archivedAt == null) set.add(t.id)
+                        }
+                    }
+                    if (st.archived.threads.any { it.id in ids }) {
+                        st.archived.copy(threads = st.archived.threads.filterNot { it.id in ids })
+                    } else st.archived
                 } else st.archived
                 st.copy(projects = nextProjects, threads = shownShellThreads(nextThreads), archived = prunedArchived)
             }

@@ -27,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -336,7 +337,7 @@ internal fun MermaidBlockCard(
     val clipboard = LocalClipboardManager.current
     val slotId = rememberSaveable { UUID.randomUUID().toString() }
     val summary = remember(code) { summarizeMermaid(code) }
-    val plan = remember(code) { computeCodeCollapsePlan(code) }
+    val plan = rememberCodeCollapsePlan(code, streaming = streaming)
     var sourceExpanded by rememberSaveable { mutableStateOf(false) }
     var copied by remember { mutableStateOf(false) }
     var fullScreen by rememberSaveable { mutableStateOf(false) }
@@ -344,7 +345,9 @@ internal fun MermaidBlockCard(
     var failed by remember(code) { mutableStateOf(false) }
 
     val canRenderDiagram = !streaming || closed
-    val showDiagram = canRenderDiagram && ActiveMermaidSlot.isActive(slotId)
+    val showDiagram by remember(slotId, canRenderDiagram) {
+        derivedStateOf { canRenderDiagram && ActiveMermaidSlot.isActive(slotId) }
+    }
 
     DisposableEffect(slotId) {
         onDispose { ActiveMermaidSlot.deactivate(slotId) }

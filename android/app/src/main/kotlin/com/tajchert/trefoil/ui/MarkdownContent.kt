@@ -560,8 +560,9 @@ private const val INLINE_ANNOTATED_CACHE_CAPACITY = 512
 private const val INLINE_ANNOTATED_CACHE_MAX_LENGTH = 2_000
 
 /**
- * Bounded thread-safe LRU cache for link-free inline markdown [AnnotatedString] spans.
- * Prevents long-conversation scroll recycling from re-running [inlineRegex] on every reappear.
+ * Bounded thread-safe LRU cache for parsed inline markdown templates.
+ * Cached entries never retain [LinkAnnotation] listeners or `UriHandler` / `Context` instances;
+ * link ranges are stored as plain offsets and re-bound to the caller's live handler on lookup.
  */
 internal object InlineAnnotatedCache {
     internal data class Key(
@@ -574,15 +575,30 @@ internal object InlineAnnotatedCache {
         val fontWeightOffset: Int = 0,
     )
 
+    internal data class LinkSpan(val start: Int, val end: Int, val url: String)
+
+    internal class Template(
+        val annotated: AnnotatedString,
+        val links: List<LinkSpan>,
+    )
+
     private val lock = Any()
-    private val map = object : LinkedHashMap<Key, AnnotatedString>(INLINE_ANNOTATED_CACHE_CAPACITY, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, AnnotatedString>?): Boolean =
+    private val map = object : LinkedHashMap<Key, Template>(INLINE_ANNOTATED_CACHE_CAPACITY, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, Template>?): Boolean =
             size > INLINE_ANNOTATED_CACHE_CAPACITY
     }
 
-    fun get(key: Key): AnnotatedString? = synchronized(lock) { map[key] }
+    fun get(key: Key): AnnotatedString? =
+        synchronized(lock) { map[key]?.takeIf { it.links.isEmpty() }?.annotated }
 
     fun put(key: Key, value: AnnotatedString) {
+        if (key.text.length > INLINE_ANNOTATED_CACHE_MAX_LENGTH) return
+        synchronized(lock) { map[key] = Template(value, emptyList()) }
+    }
+
+    internal fun getTemplate(key: Key): Template? = synchronized(lock) { map[key] }
+
+    internal fun putTemplate(key: Key, value: Template) {
         if (key.text.length > INLINE_ANNOTATED_CACHE_MAX_LENGTH) return
         synchronized(lock) { map[key] = value }
     }
@@ -592,6 +608,24 @@ internal object InlineAnnotatedCache {
     }
 }
 
+private fun attachInlineLinks(
+    template: InlineAnnotatedCache.Template,
+    accent: Color,
+    onLink: (String) -> Unit,
+): AnnotatedString {
+    if (template.links.isEmpty()) return template.annotated
+    val linkStyle = TextLinkStyles(SpanStyle(color = accent))
+    return AnnotatedString.Builder(template.annotated).apply {
+        for (link in template.links) {
+            addLink(
+                LinkAnnotation.Clickable(link.url, linkStyle) { onLink(link.url) },
+                start = link.start,
+                end = link.end,
+            )
+        }
+    }.toAnnotatedString()
+}
+
 private fun AnnotatedString.Builder.appendInline(
     text: String,
     c: TrefoilColors,
@@ -599,7 +633,7 @@ private fun AnnotatedString.Builder.appendInline(
     codeBg: Color,
     codeFont: FontFamily = TrefoilType.codeFontFamily,
     mutedTone: Boolean = false,
-    onLinkAdded: (() -> Unit)? = null,
+    linkRanges: MutableList<InlineAnnotatedCache.LinkSpan>? = null,
     onLink: (String) -> Unit,
 ) {
     if (!hasInlineSyntax(text)) {
@@ -613,11 +647,23 @@ private fun AnnotatedString.Builder.appendInline(
             background = if (base.background != Color.Transparent) base.background.copy(alpha = base.background.alpha * 0.72f) else base.background,
         )
     }
+    fun recordOrAppendLink(url: String, content: AnnotatedString.Builder.() -> Unit) {
+        if (linkRanges != null) {
+            val start = length
+            content()
+            val end = length
+            if (end > start) {
+                linkRanges.add(InlineAnnotatedCache.LinkSpan(start, end, url))
+            }
+        } else {
+            appendLink(url, c, onLink, content)
+        }
+    }
     var cursor = 0
     inlineRegex.findAll(text).forEach { m ->
         append(text.substring(cursor, m.range.first))
         val g = m.groups
-        fun inner(s: String) = appendInline(s, c, codeSize, codeBg, codeFont, mutedTone, onLinkAdded, onLink)
+        fun inner(s: String) = appendInline(s, c, codeSize, codeBg, codeFont, mutedTone, linkRanges, onLink)
         when {
             g[1] != null -> append(g[1]!!.value)
             g[2] != null -> withStyle(tonedCodeStyle(g[2]!!.value)) { append(g[2]!!.value) }
@@ -625,22 +671,19 @@ private fun AnnotatedString.Builder.appendInline(
                 val label = g[3]!!.value
                 val url = (g[4] ?: g[5])!!.value
                 if (isSafeLink(url)) {
-                    onLinkAdded?.invoke()
-                    appendLink(url, c, onLink) { inner(label) }
+                    recordOrAppendLink(url) { inner(label) }
                 } else if (url.startsWith("/") || url.startsWith("file://", true) || (label.contains('.') && fileExtensionPattern.matches(label.trim()))) {
                     withStyle(tonedCodeStyle(label)) { append(label) }
                 } else inner(label)
             }
             g[6] != null -> g[6]!!.value.let { url ->
-                onLinkAdded?.invoke()
-                appendLink(url, c, onLink) { append(url) }
+                recordOrAppendLink(url) { append(url) }
             }
             g[7] != null -> {
                 // Trimmed punctuation and markers go back to the scanner, so `**https://x**` still closes its bold.
                 val url = trimBareUrl(g[7]!!.value)
                 if (url.substringAfter("://").isEmpty()) append(url) else {
-                    onLinkAdded?.invoke()
-                    appendLink(url, c, onLink) { append(url) }
+                    recordOrAppendLink(url) { append(url) }
                 }
                 cursor = m.range.first + url.length
                 return@forEach
@@ -674,12 +717,13 @@ private fun rememberInline(
     val c = Tf.colors
     val codeFont = LocalCodeFontFamily.current
     val weightOffset = LocalFontWeightOffset.current
-    val uri = LocalUriHandler.current
-    val paletteHash = c.hashCode()
+    val currentUri by rememberUpdatedState(LocalUriHandler.current)
+    val paletteHash = remember(c) { c.hashCode() }
     val codeSizeSp = codeSize.value
     val codeBgArgb = codeBg.toArgb()
-    val codeFontHash = codeFont.hashCode()
-    return remember(text, c, codeSizeSp, codeBgArgb, codeFontHash, mutedTone, weightOffset, uri) {
+    val codeFontHash = remember(codeFont) { codeFont.hashCode() }
+    return remember(text, paletteHash, codeSizeSp, codeBgArgb, codeFontHash, mutedTone, weightOffset) {
+        val openLink: (String) -> Unit = { url -> runCatching { currentUri.openUri(url) } }
         val cacheKey = if (text.length <= INLINE_ANNOTATED_CACHE_MAX_LENGTH) {
             InlineAnnotatedCache.Key(
                 text = text,
@@ -693,9 +737,12 @@ private fun rememberInline(
         } else {
             null
         }
-        cacheKey?.let(InlineAnnotatedCache::get) ?: run {
-            var hasLinks = false
-            val built = buildAnnotatedString {
+        if (cacheKey != null) {
+            InlineAnnotatedCache.getTemplate(cacheKey)?.let { cached ->
+                return@remember attachInlineLinks(cached, c.accent, openLink)
+            }
+            val links = mutableListOf<InlineAnnotatedCache.LinkSpan>()
+            val base = buildAnnotatedString {
                 appendInline(
                     text = text,
                     c = c,
@@ -703,13 +750,28 @@ private fun rememberInline(
                     codeBg = codeBg,
                     codeFont = codeFont,
                     mutedTone = mutedTone,
-                    onLinkAdded = { hasLinks = true },
-                ) { runCatching { uri.openUri(it) } }
+                    linkRanges = links,
+                    onLink = {},
+                )
             }
-            if (cacheKey != null && !hasLinks) {
-                InlineAnnotatedCache.put(cacheKey, built)
+            val template = InlineAnnotatedCache.Template(
+                annotated = base,
+                links = if (links.isEmpty()) emptyList() else links,
+            )
+            InlineAnnotatedCache.putTemplate(cacheKey, template)
+            attachInlineLinks(template, c.accent, openLink)
+        } else {
+            buildAnnotatedString {
+                appendInline(
+                    text = text,
+                    c = c,
+                    codeSize = codeSize,
+                    codeBg = codeBg,
+                    codeFont = codeFont,
+                    mutedTone = mutedTone,
+                    onLink = openLink,
+                )
             }
-            built
         }
     }
 }
@@ -912,11 +974,14 @@ private val MaxInlineImage = 480.dp
 private fun MdImage(node: MdNode.Image, modifier: Modifier) {
     val c = Tf.colors
     val ui = LocalFileDownloadUi.current
-    val path = remember(node.destination) { markdownImageHostPath(node.destination) }
-    if (path != null && drawsImageInline(node, ui.imageLoader != null)) {
+    val inlineImageRef = remember(node.destination) {
+        markdownImageHostPath(node.destination)
+            ?.let { path -> RemoteFileReference(path = path, fileName = path.substringAfterLast('/')) }
+            ?.takeIf { it.isInlineImage() }
+    }
+    if (ui.imageLoader != null && inlineImageRef != null) {
         Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            val reference = remember(path) { RemoteFileReference(path = path, fileName = path.substringAfterLast('/')) }
-            InlineOrCard(reference, Modifier.widthIn(max = MaxInlineImage))
+            InlineOrCard(inlineImageRef, Modifier.widthIn(max = MaxInlineImage))
             if (node.alt.isNotBlank()) Text(node.alt, Modifier.widthIn(max = MaxInlineImage), style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.muted)
         }
     } else {
@@ -1169,12 +1234,15 @@ private fun MarkdownSegmentItem(
 }
 
 private const val TABLE_SKIP_MIN_INTRINSIC_CELLS = 60
-private const val TABLE_STREAMING_SKIP_MIN_INTRINSIC_CELLS = 20
 private val TableOuterShape = RoundedCornerShape(10.dp)
 
 private class TableMeasureCache {
+    var naturalWidths: IntArray? = null
     var widths: IntArray? = null
     var heights: IntArray? = null
+    var rowCount: Int = 0
+    var lastRows: List<List<String>> = emptyList()
+    var measuredStreaming: Boolean = false
 }
 
 @Composable
@@ -1261,7 +1329,8 @@ private fun MdTable(
         val currentDensity = LocalDensity.current
         val codeFont = LocalCodeFontFamily.current
         val codeFontSizeSp = LocalCodeFontSizeSp.current
-        val measureCache = remember(table, wide, available, currentDensity, codeFont, codeFontSizeSp) { TableMeasureCache() }
+        val cacheKey = if (streaming) table.header else table
+        val measureCache = remember(cacheKey, cols, wide, available, currentDensity, codeFont, codeFontSizeSp) { TableMeasureCache() }
 
         Column(
             Modifier
@@ -1336,7 +1405,84 @@ private fun MdTable(
                         )
                     }
                 }) { measurables, _ ->
-                    val widths = measureCache.widths ?: run {
+                    val prevNatural = measureCache.naturalWidths
+                    val prevWidths = measureCache.widths
+                    val prevHeights = measureCache.heights
+                    val prevRowCount = measureCache.rowCount
+                    val prevRows = measureCache.lastRows
+                    val canIncremental = streaming &&
+                        measureCache.measuredStreaming &&
+                        prevNatural != null &&
+                        prevWidths != null &&
+                        prevHeights != null &&
+                        prevNatural.size == cols &&
+                        prevWidths.size == cols &&
+                        prevRowCount > 0 &&
+                        rowCount >= prevRowCount
+
+                    val widths: IntArray
+                    val heights: IntArray
+                    if (canIncremental) {
+                        var dirtyStartRow = prevRowCount
+                        val checkCount = minOf(prevRows.size, table.rows.size)
+                        for (i in 0 until checkCount) {
+                            if (prevRows[i] !== table.rows[i] && prevRows[i] != table.rows[i]) {
+                                dirtyStartRow = i + 1
+                                break
+                            }
+                        }
+                        if (dirtyStartRow >= rowCount) {
+                            widths = prevWidths!!
+                            heights = prevHeights!!
+                        } else {
+                            val minW = TableMinColumn.roundToPx()
+                            val maxW = tableMaxColumnPx(wide, available, density).coerceAtLeast(minW)
+                            val updatedNatural = prevNatural!!.copyOf()
+                            var naturalChanged = false
+                            for (col in 0 until cols) {
+                                var colMax = updatedNatural[col]
+                                for (r in dirtyStartRow until rowCount) {
+                                    val w = measurables[r * cols + col].maxIntrinsicWidth(Int.MAX_VALUE).coerceIn(minW, maxW)
+                                    if (w > colMax) colMax = w
+                                }
+                                if (colMax > updatedNatural[col]) {
+                                    updatedNatural[col] = colMax
+                                    naturalChanged = true
+                                }
+                            }
+                            val fitted = if (!naturalChanged) {
+                                prevWidths!!
+                            } else if (available == Constraints.Infinity || updatedNatural.sum() <= available) {
+                                expandTableColumnWidthsToFill(updatedNatural, available)
+                            } else {
+                                // Streaming tables always skip expensive per-cell minIntrinsicWidth scans.
+                                val tightest = IntArray(cols) { col -> minW.coerceAtMost(updatedNatural[col]) }
+                                tableColumnWidths(updatedNatural, tightest, available)
+                            }
+                            val widthsChanged = naturalChanged && !fitted.contentEquals(prevWidths!!)
+                            val updatedHeights = if (!widthsChanged && prevHeights!!.size >= dirtyStartRow) {
+                                IntArray(rowCount) { r ->
+                                    if (r < dirtyStartRow) prevHeights[r]
+                                    else (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(fitted[col]) }
+                                }
+                            } else {
+                                IntArray(rowCount) { r ->
+                                    (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(fitted[col]) }
+                                }
+                            }
+                            measureCache.naturalWidths = updatedNatural
+                            measureCache.widths = fitted
+                            measureCache.heights = updatedHeights
+                            measureCache.rowCount = rowCount
+                            measureCache.lastRows = table.rows
+                            measureCache.measuredStreaming = true
+                            widths = fitted
+                            heights = updatedHeights
+                        }
+                    } else if (!streaming && prevWidths != null && prevHeights != null && prevWidths.size == cols && prevRowCount == rowCount) {
+                        widths = prevWidths
+                        heights = prevHeights
+                    } else {
                         val minW = TableMinColumn.roundToPx()
                         val maxW = tableMaxColumnPx(wide, available, density).coerceAtLeast(minW)
                         val natural = IntArray(cols) { col ->
@@ -1345,9 +1491,8 @@ private fun MdTable(
                         val fitted = if (available == Constraints.Infinity || natural.sum() <= available) {
                             expandTableColumnWidthsToFill(natural, available)
                         } else {
-                            // Large or streaming tables skip expensive per-cell minIntrinsicWidth scans and shrink down to minW.
-                            val skipThreshold = if (streaming) TABLE_STREAMING_SKIP_MIN_INTRINSIC_CELLS else TABLE_SKIP_MIN_INTRINSIC_CELLS
-                            val tightest = if (rowCount * cols > skipThreshold) {
+                            // Streaming tables always skip minIntrinsicWidth scans; large settled tables skip past threshold.
+                            val tightest = if (streaming || rowCount * cols > TABLE_SKIP_MIN_INTRINSIC_CELLS) {
                                 IntArray(cols) { col -> minW.coerceAtMost(natural[col]) }
                             } else {
                                 IntArray(cols) { col ->
@@ -1356,12 +1501,18 @@ private fun MdTable(
                             }
                             tableColumnWidths(natural, tightest, available)
                         }
+                        val measuredHeights = IntArray(rowCount) { r ->
+                            (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(fitted[col]) }
+                        }
+                        measureCache.naturalWidths = natural
                         measureCache.widths = fitted
-                        fitted
+                        measureCache.heights = measuredHeights
+                        measureCache.rowCount = rowCount
+                        measureCache.lastRows = table.rows
+                        measureCache.measuredStreaming = streaming
+                        widths = fitted
+                        heights = measuredHeights
                     }
-                    val heights = measureCache.heights ?: IntArray(rowCount) { r ->
-                        (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(widths[col]) }
-                    }.also { measureCache.heights = it }
                     val placeables = measurables.mapIndexed { index, m -> m.measure(Constraints.fixed(widths[index % cols], heights[index / cols])) }
                     layout(widths.sum(), heights.sum()) {
                         var y = 0

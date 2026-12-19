@@ -49,6 +49,7 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
         }
         val fastTailFolded = if (hit == null && prev != null && prev.groupUngroupedActivities == groupUngroupedActivities) {
             fastPatchStreamingTail(prev, messages, activities, activeRunId, runs, activeSubagentIds)
+                ?: fastPatchStreamingActivity(prev, messages, activities, activeRunId, runs, activeSubagentIds)
         } else null
         val entry = hit ?: Entry(
             messages, activities, activeRunId, runs, activeSubagentIds, groupUngroupedActivities,
@@ -105,6 +106,99 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
             this[lastIndex] = prevFoldedLast.copy(message = nextLast)
         }
     }
+
+    /**
+     * Fast path for streaming tool activity deltas: when only a single active [ToolActivity]'s
+     * mutable output/progress/timestamp fields changed while all structural keys and timeline
+     * inputs are unchanged, patch its top-level [ConversationEntry.Activities] entry in place.
+     */
+    private fun fastPatchStreamingActivity(
+        prev: Entry,
+        messages: List<ConversationMessage>,
+        activities: List<ToolActivity>,
+        activeRunId: String?,
+        runs: List<ConversationRun>,
+        activeSubagentIds: Set<String>,
+    ): List<ConversationEntry>? {
+        if (prev.messages !== messages || prev.runs !== runs ||
+            prev.activeRunId != activeRunId || prev.activeSubagentIds != activeSubagentIds
+        ) return null
+        if (activities.isEmpty() || activities.size != prev.activities.size) return null
+        var changedIdx = -1
+        for (i in activities.indices) {
+            if (prev.activities[i] !== activities[i]) {
+                if (changedIdx >= 0) return null
+                changedIdx = i
+            }
+        }
+        if (changedIdx < 0) return null
+        val prevAct = prev.activities[changedIdx]
+        val nextAct = activities[changedIdx]
+        if (prevAct == nextAct) return prev.folded
+        if (!nextAct.isRunning && (activeRunId == null || nextAct.runId != activeRunId)) return null
+        if (prevAct.htmlRender != null || nextAct.htmlRender != null) return null
+        if (prevAct.id != nextAct.id ||
+            prevAct.kind != nextAct.kind ||
+            prevAct.runId != nextAct.runId ||
+            prevAct.runAttemptId != nextAct.runAttemptId ||
+            prevAct.providerTurnId != nextAct.providerTurnId ||
+            prevAct.parentItemId != nextAct.parentItemId ||
+            prevAct.ordinal != nextAct.ordinal ||
+            prevAct.status != nextAct.status ||
+            prevAct.subagentId != nextAct.subagentId ||
+            prevAct.standalone != nextAct.standalone ||
+            prevAct.handoffRequest != nextAct.handoffRequest ||
+            prevAct.secretRequest != nextAct.secretRequest ||
+            prevAct.linkRequest != nextAct.linkRequest ||
+            prevAct.feedbackRequest != nextAct.feedbackRequest ||
+            prevAct.answeredUserInput != nextAct.answeredUserInput ||
+            prevAct.todoList != nextAct.todoList ||
+            prevAct.structuredFailure != nextAct.structuredFailure ||
+            prevAct.compactionInfo != nextAct.compactionInfo ||
+            prevAct.contextHandoff != nextAct.contextHandoff ||
+            prevAct.threadJump != nextAct.threadJump ||
+            prevAct.htmlRender != nextAct.htmlRender ||
+            prevAct.mcpSignIn != nextAct.mcpSignIn ||
+            prevAct.startedAt != nextAct.startedAt ||
+            prevAct.completedAt != nextAct.completedAt ||
+            prevAct.title != nextAct.title ||
+            prevAct.needsAttention != nextAct.needsAttention ||
+            prevAct.displayFailure != nextAct.displayFailure
+        ) return null
+        var targetEntryIdx = -1
+        var targetInnerIdx = -1
+        for (entryIdx in prev.folded.indices) {
+            val entry = prev.folded[entryIdx]
+            if (entry is ConversationEntry.Activities) {
+                val innerIdx = entry.activities.indexOfFirst { it.id == nextAct.id }
+                if (innerIdx >= 0) {
+                    if (targetEntryIdx >= 0) return null
+                    targetEntryIdx = entryIdx
+                    targetInnerIdx = innerIdx
+                }
+            } else if (entry is ConversationEntry.Work && entry.containsActivityId(nextAct.id)) {
+                return null
+            }
+        }
+        if (targetEntryIdx < 0) return null
+        val targetEntry = prev.folded[targetEntryIdx] as ConversationEntry.Activities
+        val nextGroupActivities = ArrayList(targetEntry.activities).apply {
+            this[targetInnerIdx] = nextAct
+        }
+        return ArrayList(prev.folded).apply {
+            this[targetEntryIdx] = targetEntry.copy(activities = nextGroupActivities)
+        }
+    }
+
+    private fun ConversationEntry.Work.containsActivityId(id: String): Boolean =
+        entries.any { child ->
+            when (child) {
+                is ConversationEntry.Activities -> child.activities.any { it.id == id }
+                is ConversationEntry.HtmlRender -> child.activity.id == id
+                is ConversationEntry.Work -> child.containsActivityId(id)
+                is ConversationEntry.Message -> false
+            }
+        }
 }
 
 internal val LocalTimelineFoldMemo = staticCompositionLocalOf<TimelineFoldMemo?> { null }

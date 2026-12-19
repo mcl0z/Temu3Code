@@ -190,4 +190,57 @@ class MultiMachineLivePoolTest {
         assertEquals(30_000L, MultiMachineInboxController.liveReconnectDelayMillis(4))
         assertEquals(30_000L, MultiMachineInboxController.liveReconnectDelayMillis(20))
     }
+
+    @Test
+    fun manualRefreshTracksCurrentMachineAndPooledMachineRefreshingState() = runBlocking {
+        val rootScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val envA = SavedEnvironment("env-a", "Mac", "https://a.invalid", "tok-a")
+            val envB = SavedEnvironment("env-b", "Local", "https://b.invalid", "tok-b")
+            var currentRefreshed = 0
+            val controller = MultiMachineInboxController(
+                scope = rootScope,
+                shellCache = InMemoryShellCacheStore(),
+                createShortClient = { s -> T3Client(s) },
+                onRefreshCurrent = { currentRefreshed++ },
+                resolveRoutes = { emptyList() },
+            )
+            controller.onEnvironmentsChanged(listOf(envA, envB))
+            controller.onClientState(
+                ClientState(
+                    environment = envA,
+                    connection = ConnectionStatus.Connected,
+                    shellLive = true,
+                    shellLoaded = true,
+                ),
+            )
+            controller.setScopedMachineIds(setOf(envA.id, envB.id))
+
+            // Refreshing the current machine delegates to onRefreshCurrent and reflects Refreshing state.
+            controller.refreshMachine(envA.id)
+            assertEquals(1, currentRefreshed)
+            controller.onCurrentRefreshingChanged(true)
+            assertEquals(
+                com.tajchert.trefoil.core.model.InboxMachineSyncState.Refreshing,
+                controller.result.value.machines.first { it.environmentId == envA.id }.syncState,
+            )
+            assertTrue(controller.isRefreshingAny.value)
+
+            controller.onCurrentRefreshingChanged(false)
+            assertEquals(
+                com.tajchert.trefoil.core.model.InboxMachineSyncState.Live,
+                controller.result.value.machines.first { it.environmentId == envA.id }.syncState,
+            )
+
+            // Refreshing a pooled machine immediately transitions it into Refreshing so UI gives instant feedback.
+            controller.refreshMachine(envB.id)
+            assertEquals(
+                com.tajchert.trefoil.core.model.InboxMachineSyncState.Refreshing,
+                controller.result.value.machines.first { it.environmentId == envB.id }.syncState,
+            )
+            controller.close()
+        } finally {
+            rootScope.cancel()
+        }
+    }
 }

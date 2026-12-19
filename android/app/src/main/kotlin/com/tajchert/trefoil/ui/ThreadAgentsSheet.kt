@@ -69,6 +69,8 @@ internal data class AgentRowUi(
     val isWorkflow: Boolean = false,
     val children: List<AgentRowUi> = emptyList(),
     val pendingRequest: SubagentPendingRequest? = null,
+    val startedAtMs: Long? = null,
+    val liveElapsed: Boolean = false,
 ) {
     /** True when this node or any descendant is actively running or awaiting user action (lights up ancestor tree branches). */
     val subtreeActive: Boolean
@@ -99,10 +101,10 @@ private fun workflowMemberRow(
     } else {
         member.state
     }
-    val elapsedMs = childThread?.takeIf { childWorking }
+    val childStartedAtMs = childThread?.takeIf { childWorking }
         ?.let(::threadWorkStartedAt)
         ?.let(::validThreadInstant)
-        ?.let { (now - it).coerceAtLeast(0L).takeIf { ms -> ms > 0L } }
+    val elapsedMs = childStartedAtMs?.let { (now - it).coerceAtLeast(0L).takeIf { ms -> ms > 0L } }
     val label = member.label.trim().ifEmpty { l10n("Agent ${member.index + 1}", "代理 ${member.index + 1}") }
     val baseTone = workflowAgentTone(effectiveState)
     return AgentRowUi(
@@ -122,6 +124,8 @@ private fun workflowMemberRow(
         driver = parentDriver,
         provider = parentProvider,
         pendingRequest = pending,
+        startedAtMs = childStartedAtMs,
+        liveElapsed = childWorking && childStartedAtMs != null,
     )
 }
 
@@ -155,6 +159,12 @@ internal fun agentRows(
         val driver = provider?.driver?.takeIf { it.isNotBlank() } ?: effectiveSubagent.driver
         val childThread = effectiveSubagent.childThreadId?.let(threadById::get)
         val childWorking = childThread != null && childThreadIsActivelyRunning(childThread)
+        val liveStartedAtMs = when {
+            effectiveSubagent.isActive -> validThreadInstant(effectiveSubagent.startedAt)
+            else -> null
+        } ?: childThread?.takeIf { childWorking }
+            ?.let(::threadWorkStartedAt)
+            ?.let(::validThreadInstant)
         val elapsedMs = subagentElapsedMs(effectiveSubagent, now)
             ?: childThread?.takeIf { childWorking }
                 ?.let(::threadWorkStartedAt)
@@ -188,6 +198,8 @@ internal fun agentRows(
             provider = provider,
             isWorkflow = isWorkflow,
             pendingRequest = pending,
+            startedAtMs = liveStartedAtMs,
+            liveElapsed = (effectiveSubagent.isActive || childWorking) && liveStartedAtMs != null,
         )
         baseById[row.id] = row
         row.openThreadId?.let { tid -> threadOwnerId.putIfAbsent(tid, row.id) }
@@ -285,16 +297,7 @@ internal fun ThreadAgentsSheet(
     val c = Tf.colors
     val effectiveThreadId = threadId ?: roster.subagents.firstOrNull()?.threadId
     val fixedClock = LocalFixedClock.current
-    val anyActive = remember(roster, threads, childApprovals) {
-        effectiveSubagents(roster.subagents, threads, childApprovals).any { sub ->
-            sub.isActive || sub.workflow?.agents?.any { workflowAgentTone(it.state) == SubagentTone.Working } == true
-        }
-    }
-    var now by remember { mutableLongStateOf(fixedClock ?: System.currentTimeMillis()) }
-    LaunchedEffect(anyActive) {
-        now = fixedClock ?: System.currentTimeMillis()
-        while (anyActive) { delay(1000); now = fixedClock ?: System.currentTimeMillis() }
-    }
+    val initialNow = remember(fixedClock) { fixedClock ?: System.currentTimeMillis() }
     // One stop per agent scoped to the active thread; auto-unlocks after 10s if the host never settles the stop.
     var requestedDeadlines by remember(effectiveThreadId) { mutableStateOf<Map<String, Long>>(emptyMap()) }
     LaunchedEffect(requestedDeadlines) {
@@ -303,8 +306,9 @@ internal fun ThreadAgentsSheet(
         val currentMs = System.currentTimeMillis()
         requestedDeadlines = requestedDeadlines.filterValues { it > currentMs }
     }
-    val rows = remember(roster, providers, models, now, canWrite, requestedDeadlines.keys, threads, childApprovals) {
-        markRowsStopping(agentRows(roster, providers, models, now, canWrite, threads, childApprovals), requestedDeadlines.keys)
+    // Live elapsed timers tick inside AgentElapsedText leaves via rememberThreadWorkClock (foreground-only).
+    val rows = remember(roster, providers, models, initialNow, canWrite, requestedDeadlines.keys, threads, childApprovals) {
+        markRowsStopping(agentRows(roster, providers, models, initialNow, canWrite, threads, childApprovals), requestedDeadlines.keys)
     }
     val onStopRow = { id: String ->
         requestedDeadlines = requestedDeadlines + (id to (System.currentTimeMillis() + AGENT_STOP_REQUEST_TIMEOUT_MS))
@@ -836,13 +840,8 @@ private fun TreeRow(
                                     maxLines = 1,
                                     softWrap = false,
                                 )
-                                if (row.elapsed != null) {
-                                    Text("·", style = TrefoilType.meta, color = c.muted, maxLines = 1, softWrap = false)
-                                    RollingNumericText(
-                                        text = row.elapsed,
-                                        style = TrefoilType.meta.copy(fontFeatureSettings = "tnum"),
-                                        color = c.muted,
-                                    )
+                                if (row.elapsed != null || (row.liveElapsed && row.startedAtMs != null)) {
+                                    AgentElapsedText(row = row)
                                 }
                                 if (row.modelLine != null) {
                                     Text("·", style = TrefoilType.meta, color = c.muted, maxLines = 1, softWrap = false)
@@ -907,6 +906,29 @@ private fun TreeRow(
                 }
             }
         }
+    }
+}
+
+/**
+ * Leaf composable that owns the 1Hz elapsed clock only for actively running agents,
+ * using [rememberThreadWorkClock] (respects [LocalFixedClock] and stops ticking in background).
+ */
+@Composable
+private fun AgentElapsedText(row: AgentRowUi) {
+    val c = Tf.colors
+    val text = if (row.liveElapsed && row.startedAtMs != null) {
+        val now = rememberThreadWorkClock(true)
+        (now - row.startedAtMs).coerceAtLeast(0L).takeIf { it > 0L }?.let(::formatSubagentDuration) ?: row.elapsed
+    } else {
+        row.elapsed
+    }
+    if (text != null) {
+        Text("·", style = TrefoilType.meta, color = c.muted, maxLines = 1, softWrap = false)
+        RollingNumericText(
+            text = text,
+            style = TrefoilType.meta.copy(fontFeatureSettings = "tnum"),
+            color = c.muted,
+        )
     }
 }
 

@@ -176,8 +176,8 @@ class ConnectionNavigationTest {
         }
         compose.mainClock.advanceTimeBy(2_500)
         compose.onNodeWithText("Connecting…").assertDoesNotExist()
+        compose.mainClock.autoAdvance = true
         compose.runOnIdle { state.value = fixture.copy(connection = ConnectionStatus.Error, error = "Host unreachable") }
-        compose.mainClock.advanceTimeByFrame()
         compose.onNodeWithText("local").assertExists()
         compose.onNodeWithText("Host unreachable").assertExists()
         compose.onNodeWithText("Reconnect").assertExists()

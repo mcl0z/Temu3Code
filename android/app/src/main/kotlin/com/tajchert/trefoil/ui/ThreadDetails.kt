@@ -14,6 +14,13 @@ private val whitespaceSplitRegex = Regex("\\s+")
 private val nonInitialCharsRegex = Regex("[^\\p{L}\\p{N}'’]+")
 
 internal fun validThreadInstant(value: String?): Long? = value?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
+internal fun threadWorkStartedAtMillis(thread: ThreadSummary): Long? {
+    if (thread.activityRunStartedAtPresent) return validThreadInstant(thread.activityRunStartedAt)
+    if (thread.latestRunCompletedAt == null && thread.latestRunId != null && thread.latestRunId == thread.activeRunId) {
+        return validThreadInstant(thread.latestRunStartedAt) ?: validThreadInstant(thread.latestRunRequestedAt)
+    }
+    return null
+}
 internal fun threadWorkStartedAt(thread: ThreadSummary): String? {
     fun valid(value: String?) = value?.takeIf { validThreadInstant(it) != null }
     if (thread.activityRunStartedAtPresent) return valid(thread.activityRunStartedAt)
@@ -32,19 +39,28 @@ internal fun formatWorkDuration(elapsedMillis: Long): String {
 }
 internal fun threadStatusLabel(thread: ThreadSummary, now: Long, connection: ConnectionStatus = ConnectionStatus.Connected): String {
     val status = threadIndicator(thread, connection)
-    val anchor = when (status.kind) {
-        "working" -> threadWorkStartedAt(thread)
-        "waiting" -> thread.latestRunCompletedAt
+    val anchorMillis = when (status.kind) {
+        "working" -> threadWorkStartedAtMillis(thread)
+        "waiting" -> validThreadInstant(thread.latestRunCompletedAt)
         else -> null
     }
-    val elapsed = validThreadInstant(anchor)?.let { " ${formatWorkDuration(now - it)}" }.orEmpty()
+    val elapsed = anchorMillis?.let { " ${formatWorkDuration(now - it)}" }.orEmpty()
     return status.label + elapsed
 }
 internal fun threadProviders(thread: ThreadSummary, catalog: List<ProviderInstance>): List<ProviderInstance> {
     val currentId = thread.providerInstanceId ?: thread.modelInstanceId ?: return emptyList()
     val current = catalog.firstOrNull { it.instanceId == currentId } ?: return emptyList()
     val previous = thread.providerInstanceHistory.filter { it != currentId }.takeLast(2)
-    return previous.mapNotNull { id -> catalog.firstOrNull { it.instanceId == id } } + current
+    return if (previous.isEmpty()) listOf(current)
+    else previous.mapNotNull { id -> catalog.firstOrNull { it.instanceId == id } } + current
+}
+internal fun threadProviders(thread: ThreadSummary, catalogById: Map<String, ProviderInstance>): List<ProviderInstance> {
+    if (catalogById.isEmpty()) return emptyList()
+    val currentId = thread.providerInstanceId ?: thread.modelInstanceId ?: return emptyList()
+    val current = catalogById[currentId] ?: return emptyList()
+    val previous = thread.providerInstanceHistory.filter { it != currentId }.takeLast(2)
+    return if (previous.isEmpty()) listOf(current)
+    else previous.mapNotNull { catalogById[it] } + current
 }
 internal fun providerDisplayName(provider: ProviderInstance): String {
     val kind = when (provider.driver) { "codex" -> "Codex"; "claudeAgent" -> "Claude"; "opencode" -> "OpenCode"; "cursor" -> "Grok Build"; "grok" -> l10n("Grok Build (legacy ACP)", "Grok Build（旧版 ACP）"); else -> humanizeProviderSlug(provider.driver) }

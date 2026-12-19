@@ -2217,12 +2217,31 @@ internal class DesktopAppModel(
 
     fun refresh() {
         if (_isRefreshing.value) return
+        val current = state.value
+        val live = current.connection == ConnectionStatus.Connected && current.environment != null && !_working.value
+        if (!live && !_working.value) {
+            if (selectedEnvironment == null && current.environment == null) return
+            reconnect()
+        }
+        _isRefreshing.value = true
+        inboxController.onCurrentRefreshingChanged(true)
         scope.launch {
-            _isRefreshing.value = true
-            try { client.refreshThreads() }
-            catch (e: CancellationException) { throw e }
-            catch (_: Exception) {}
-            finally { _isRefreshing.value = false }
+            val startedAt = System.currentTimeMillis()
+            try {
+                if (live) {
+                    client.refreshThreads()
+                    val elapsed = System.currentTimeMillis() - startedAt
+                    if (elapsed in 0L until 320L) delay(320L - elapsed)
+                } else {
+                    combine(_working, _sshHostKey, _sshLogin) { working, hostKey, login -> !working || hostKey != null || login != null }.first { it }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                _notice.value = l10n("Could not refresh threads. Check the connection and try again.", "刷新对话列表失败，请检查连接后重试。")
+            } finally {
+                _isRefreshing.value = false
+                inboxController.onCurrentRefreshingChanged(false)
+            }
         }
     }
 

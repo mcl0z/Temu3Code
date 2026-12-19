@@ -159,14 +159,14 @@ internal fun ThreadContextSidebarToggle(
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     val targetTile = if (open) c.accentSoft else Color.Transparent
-    val tileColor = if (animationsOff) {
-        targetTile
+    val tileColorState = if (animationsOff) {
+        null
     } else {
         animateColorAsState(
             targetValue = targetTile,
             animationSpec = tween(160, easing = EmphasizedDecelerate),
             label = "contextSidebarToggleTile",
-        ).value
+        )
     }
     val defaultTint = LocalContentColor.current
     val targetTint = if (open) c.accent else defaultTint
@@ -179,15 +179,18 @@ internal fun ThreadContextSidebarToggle(
             label = "contextSidebarToggleTint",
         ).value
     }
-    val active = if (tileColor.alpha > 0.005f) Modifier.drawBehind {
-        val side = 36.dp.toPx()
-        drawRoundRect(
-            tileColor,
-            Offset((size.width - side) / 2f, (size.height - side) / 2f),
-            Size(side, side),
-            CornerRadius(10.dp.toPx()),
-        )
-    } else Modifier
+    val active = Modifier.drawBehind {
+        val tc = tileColorState?.value ?: targetTile
+        if (tc.alpha > 0.005f) {
+            val side = 36.dp.toPx()
+            drawRoundRect(
+                tc,
+                Offset((size.width - side) / 2f, (size.height - side) / 2f),
+                Size(side, side),
+                CornerRadius(10.dp.toPx()),
+            )
+        }
+    }
     val label = if (open) {
         tr("Hide thread overview", "隐藏对话信息侧栏")
     } else {
@@ -715,15 +718,6 @@ internal fun ThreadContextSidebar(
                 val ratioText = remember(usage) { formatContextSidebarRatio(usage) }
                 val targetFraction = remember(usage) { contextSidebarFraction(usage) }
                 val animationsOff = rememberAnimationsOff()
-                val fraction = if (animationsOff) {
-                    targetFraction
-                } else {
-                    animateFloatAsState(
-                        targetValue = targetFraction,
-                        animationSpec = tween(260),
-                        label = "contextSidebarBar",
-                    ).value
-                }
                 val tone = contextWindowTone(usage?.usedPercentage)
                 val barColor = when (tone) {
                     ContextWindowTone.Normal -> if (c.isDark) c.text.copy(alpha = 0.72f) else c.accent
@@ -749,23 +743,13 @@ internal fun ThreadContextSidebar(
                         style = TrefoilType.meta.copy(fontSize = 12.sp),
                         color = c.muted,
                     )
-                    Box(
-                        Modifier
-                            .weight(1f)
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(c.line.copy(alpha = 0.75f)),
-                    ) {
-                        if (fraction > 0f) {
-                            Box(
-                                Modifier
-                                    .fillMaxWidth(fraction.coerceIn(0.03f, 1f))
-                                    .fillMaxHeight()
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(barColor),
-                            )
-                        }
-                    }
+                    ContextSidebarProgressBar(
+                        targetFraction = targetFraction,
+                        barColor = barColor,
+                        trackColor = c.line.copy(alpha = 0.75f),
+                        animationsOff = animationsOff,
+                        modifier = Modifier.weight(1f),
+                    )
                     Text(
                         ratioText,
                         style = TrefoilType.mono.copy(fontSize = 11.5.sp),
@@ -808,6 +792,43 @@ private data class SidebarRelationEntry(
     val threadId: String?,
     val remoteMachine: String?,
 )
+
+@Composable
+private fun ContextSidebarProgressBar(
+    targetFraction: Float,
+    barColor: Color,
+    trackColor: Color,
+    animationsOff: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val fractionState = if (animationsOff) {
+        null
+    } else {
+        animateFloatAsState(
+            targetValue = targetFraction,
+            animationSpec = tween(260),
+            label = "contextSidebarBar",
+        )
+    }
+    Spacer(
+        modifier
+            .height(4.dp)
+            .drawBehind {
+                val radius = CornerRadius(2.dp.toPx())
+                drawRoundRect(color = trackColor, cornerRadius = radius)
+                val fraction = fractionState?.value ?: targetFraction
+                if (fraction > 0f) {
+                    val fillWidth = size.width * fraction.coerceIn(0.03f, 1f)
+                    drawRoundRect(
+                        color = barColor,
+                        topLeft = Offset.Zero,
+                        size = Size(fillWidth, size.height),
+                        cornerRadius = radius,
+                    )
+                }
+            },
+    )
+}
 
 @Composable
 private fun SidebarSectionDivider() {

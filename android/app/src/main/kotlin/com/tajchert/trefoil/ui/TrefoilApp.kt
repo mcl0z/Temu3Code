@@ -1021,10 +1021,12 @@ fun TrefoilApp(
                 // The pull request: docked as the PR tab where a panel fits, otherwise a sheet. The header chip is the way in.
                 val hasPullRequests = state.threadPullRequests.isNotEmpty()
                 val openPullRequest: () -> Unit = { if (canDock) openPanelTab(SidePanelTab.PullRequest) else openPanel(SidePanelTab.PullRequest) }
-                // From 460dp panes (and in windows narrower than 600dp, which keep every chip) the chip stays; below that it leads the thread menu.
-                val prChipInHeader by remember(hasPullRequests, windowWidthDp, panesState) {
+                // Phone narrow screens (< 600dp) already host artifacts, search and the overflow menu in the header;
+                // demote extra chips (PR / servers / issues) into the top of the thread menu so `⋮` is never clipped.
+                val compactPhoneHeader = windowWidthDp < 600f
+                val prChipInHeader by remember(hasPullRequests, compactPhoneHeader, panesState) {
                     derivedStateOf {
-                        hasPullRequests && (windowWidthDp < 600f || panesState.value.conversation >= HeaderChipsBelow)
+                        hasPullRequests && !compactPhoneHeader && panesState.value.conversation >= HeaderChipsBelow
                     }
                 }
                 val changesEntry = remember(hasCheckpoints) { if (hasCheckpoints) ChangesEntry { runId -> latestOpenChanges(runId) } else null }
@@ -1468,10 +1470,12 @@ fun TrefoilApp(
                                                             onOpenBrowser = { browser -> onOpenScreen(browser); openScreens() },
                                                             onOpenCatalog = openScreens,
                                                         )
+                                                        val showServersChipInHeader = portsAvailable && budget.serversChip && !compactPhoneHeader
+                                                        val showIssuesChipInHeader = budget.issuesChip && !compactPhoneHeader
                                                         if (twoPane && pill != null && budget.agentsChip) AgentsChip(pill, openAgents)
-                                                        if (portsAvailable && budget.serversChip) ThreadPortsChip(threadServers, onClick = openServers)
+                                                        if (showServersChipInHeader) ThreadPortsChip(threadServers, onClick = openServers)
                                                         if (prChipInHeader) PullRequestChip(state.threadPullRequests, live, pullRequests, openPullRequest)
-                                                        if (budget.issuesChip) ThreadIssueChip(issueLinks, onClick = { showIssueLinks = true })
+                                                        if (showIssuesChipInHeader) ThreadIssueChip(issueLinks, onClick = { showIssueLinks = true })
                                                         if (budget.fullScreen) FullScreenButton(goFullScreen)
                                                         if (canShowContextSidebar && !docked) {
                                                             ThreadContextSidebarToggle(
@@ -1482,17 +1486,24 @@ fun TrefoilApp(
                                                         if (budget.toggle) SidePanelToggle(docked, toggleOpen, toggleFocus)
                                                         // Chips that do not fit lead the thread menu and do exactly what the chip would do.
                                                         val prInMenu = hasPullRequests && !prChipInHeader
+                                                        val serversInMenu = budget.menuServers || (portsAvailable && budget.serversChip && compactPhoneHeader)
+                                                        val issuesInMenu = budget.menuIssues || (budget.issuesChip && compactPhoneHeader)
                                                         val demoted: (@Composable ColumnScope.(() -> Unit) -> Unit) = { close ->
                                                             if (budget.menuFullScreen) DropdownMenuItem(text = { Text(tr(FullScreenLabel, "全屏")) },
                                                                 leadingIcon = { Icon(TfIcons.Expand, null, Modifier.size(18.dp)) }, onClick = { close(); goFullScreen() })
                                                             ThreadBrowserHeaderMenuItem(state, state.selectedThreadId, close)
-                                                            if (prInMenu) DropdownMenuItem(text = { Text(tr("Pull request #${state.threadPullRequests.first().key.number}", "拉取请求 #${state.threadPullRequests.first().key.number}")) },
-                                                                leadingIcon = { Icon(TfIcons.Branch, null, Modifier.size(18.dp)) }, onClick = { close(); openPullRequest() })
+                                                            if (prInMenu) {
+                                                                val firstPr = state.threadPullRequests.first().key.number
+                                                                val extraPrs = state.threadPullRequests.size - 1
+                                                                val prSuffix = if (extraPrs > 0) " +$extraPrs" else ""
+                                                                DropdownMenuItem(text = { Text(tr("Pull request #$firstPr$prSuffix", "拉取请求 #$firstPr$prSuffix")) },
+                                                                    leadingIcon = { Icon(TfIcons.Branch, null, Modifier.size(18.dp)) }, onClick = { close(); openPullRequest() })
+                                                            }
                                                             if (budget.menuAgents && pill != null) DropdownMenuItem(text = { Text(tr("Agents (${pill.label})", "代理 (${pill.label})")) },
                                                                 leadingIcon = { Icon(TfIcons.Agents, null, Modifier.size(18.dp)) }, onClick = { close(); openAgents() })
-                                                            if (budget.menuServers) DropdownMenuItem(text = { Text(serversMenuLabel(threadPorts)) },
+                                                            if (serversInMenu) DropdownMenuItem(text = { Text(serversMenuLabel(threadPorts)) },
                                                                 leadingIcon = { Icon(TfIcons.Globe, null, Modifier.size(18.dp)) }, onClick = { close(); openServers() })
-                                                            if (budget.menuIssues) DropdownMenuItem(text = { Text(issuesMenuLabel(issueLinks.size)) },
+                                                            if (issuesInMenu) DropdownMenuItem(text = { Text(issuesMenuLabel(issueLinks.size)) },
                                                                 leadingIcon = { Icon(TfIcons.Link, null, Modifier.size(18.dp)) }, onClick = { close(); showIssueLinks = true })
                                                         }
                                                         state.findThread(state.selectedThreadId)?.let { ThreadActionsMenu(state, it, leadingItems = demoted,

@@ -25,9 +25,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -426,18 +429,21 @@ private fun RollingDigitSlot(
         if (shouldAnimateMount) Animatable(0f) else null
     }
     val mountRollUp = remember { if (shouldAnimateMount) increasingState.value else true }
+    var mountDone by remember { mutableStateOf(!shouldAnimateMount) }
     if (mountProgress != null) {
         LaunchedEffect(mountProgress) {
-            if (mountProgress.value < 1f) {
-                mountProgress.animateTo(1f, spring(dampingRatio = 0.82f, stiffness = 240f))
+            try {
+                if (mountProgress.value < 1f) {
+                    mountProgress.animateTo(1f, spring(dampingRatio = 0.82f, stiffness = 240f))
+                }
+            } finally {
+                mountDone = true
             }
         }
     }
-    val isMounting = mountProgress != null && mountProgress.value < 1f
-    val mountModifier = if (isMounting) {
-        val anim = mountProgress!!
+    val mountModifier = if (!mountDone && mountProgress != null) {
         Modifier.graphicsLayer {
-            val p = anim.value
+            val p = mountProgress.value
             if (p < 1f) {
                 val sign = if (mountRollUp) 1f else -1f
                 translationY = (1f - p) * size.height * 1.05f * sign

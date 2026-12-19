@@ -1464,6 +1464,9 @@ private val SelectedBarShape = RoundedCornerShape(topEnd = 2.dp, bottomEnd = 2.d
 private val SkeletonTileShape = RoundedCornerShape(12.dp)
 private val SkeletonBarShape = RoundedCornerShape(4.dp)
 
+/** Shared 1Hz clock provided by [ThreadList] only while at least one visible active row is within its first 60s. */
+internal val LocalSharedSecondClock = compositionLocalOf<State<Long>?> { null }
+
 /** Narrow immutable slice of [ClientState] needed to render a thread row without subscribing to streaming message updates. */
 @Immutable
 internal data class ThreadRowEnv(
@@ -1475,7 +1478,11 @@ internal data class ThreadRowEnv(
     val providers: List<ProviderInstance>,
     val sidebarThreadGroupTint: Boolean,
     val hostPressure: HostPressure?,
-)
+) {
+    val providersById: Map<String, ProviderInstance> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (providers.isEmpty()) emptyMap() else providers.associateBy { it.instanceId }
+    }
+}
 
 internal fun ClientState.toThreadRowEnv(): ThreadRowEnv = ThreadRowEnv(
     environmentId = environment?.id,
@@ -1511,7 +1518,7 @@ private fun doneMark(thread: ThreadSummary) =
 
 /** Right-aligned row time: work duration while working, otherwise time since the last update. */
 internal fun threadRowTime(thread: ThreadSummary, now: Long, connection: ConnectionStatus = ConnectionStatus.Connected): String {
-    if (threadIndicator(thread, connection).kind == "working") threadWorkStartedAt(thread)?.let(::validThreadInstant)?.let { return formatWorkDuration(now - it) }
+    if (threadIndicator(thread, connection).kind == "working") threadWorkStartedAtMillis(thread)?.let { return formatWorkDuration(now - it) }
     return relativeThreadTime(thread.updatedAt ?: thread.latestRunCompletedAt ?: thread.createdAt, now)
 }
 
@@ -1618,6 +1625,7 @@ internal fun ThreadRow(
     justMovedToRecent: Boolean = false,
     canMarkRead: Boolean = false,
     onMarkRead: ((ThreadSummary) -> Unit)? = null,
+    onMarkReadInEnv: ((environmentId: String?, thread: ThreadSummary) -> Unit)? = null,
     canEditGroup: Boolean = false,
     onEditGroup: ((ThreadGroupRow) -> Unit)? = null,
     machineBadgeName: String? = null,
@@ -1626,6 +1634,7 @@ internal fun ThreadRow(
     actionsMenuEnabled: Boolean = true,
     modifier: Modifier = Modifier,
     onSelect: (ThreadSummary) -> Unit,
+    onSelectInEnv: ((environmentId: String?, thread: ThreadSummary) -> Unit)? = null,
 ) {
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
@@ -1633,7 +1642,7 @@ internal fun ThreadRow(
     val mark = remember(thread, indicator) { threadRowMarkFor(thread, indicator) }
     val statusAnchorMillis = remember(thread, indicator.kind) {
         when (indicator.kind) {
-            "working" -> threadWorkStartedAt(thread)?.let(::validThreadInstant)
+            "working" -> threadWorkStartedAtMillis(thread)
             "waiting" -> validThreadInstant(thread.latestRunCompletedAt)
             else -> null
         }
@@ -1825,7 +1834,7 @@ internal fun ThreadRow(
                 thread.modelInstanceId,
                 thread.providerInstanceHistory,
                 env.providers,
-            ) { threadProviders(thread, env.providers) }
+            ) { threadProviders(thread, env.providersById) }
             val metaStyle = TrefoilType.meta.copy(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Normal)
             val projectLabel = project?.title?.takeIf { it.isNotBlank() }
             val branchLabel = thread.branch?.takeIf { it.isNotBlank() }
@@ -1853,7 +1862,10 @@ internal fun ThreadRow(
                     onClickLabel = openLabel,
                     onLongClickLabel = if (hasMenu) actionsLabel else null,
                     onLongClick = if (hasMenu) ({ openMenu() }) else null,
-                    onClick = { onSelect(thread) },
+                    onClick = {
+                        if (onSelectInEnv != null) onSelectInEnv(env.environmentId, thread)
+                        else onSelect(thread)
+                    },
                 )) {
                 Row(
                     Modifier
@@ -2242,6 +2254,7 @@ internal fun ThreadRow(
             if (hasMenu && menuMounted) {
                 ThreadRowActionsMenuHost(
                     readState = readMenuState,
+                    environmentId = env.environmentId,
                     thread = thread,
                     onAction = onAction,
                     expanded = menu,
@@ -2249,6 +2262,7 @@ internal fun ThreadRow(
                     offset = menuOffset,
                     canMarkRead = canMarkRead,
                     onMarkRead = onMarkRead,
+                    onMarkReadInEnv = onMarkReadInEnv,
                 )
             }
         }
@@ -2259,6 +2273,7 @@ internal fun ThreadRow(
 @Composable
 private fun ThreadRowActionsMenuHost(
     readState: () -> ClientState,
+    environmentId: String?,
     thread: ThreadSummary,
     onAction: (ThreadTarget, ThreadAction, String?) -> Unit,
     expanded: Boolean,
@@ -2266,15 +2281,20 @@ private fun ThreadRowActionsMenuHost(
     offset: DpOffset,
     canMarkRead: Boolean,
     onMarkRead: ((ThreadSummary) -> Unit)?,
+    onMarkReadInEnv: ((environmentId: String?, thread: ThreadSummary) -> Unit)?,
 ) {
     val state = readState()
     val markReadLeading: (@Composable ColumnScope.(close: () -> Unit) -> Unit)? =
-        if (canMarkRead && onMarkRead != null) {
+        if (canMarkRead && (onMarkReadInEnv != null || onMarkRead != null)) {
             { close ->
                 DropdownMenuItem(
                     text = { Text(tr("Mark as read", "标为已读")) },
                     leadingIcon = { Icon(TfIcons.Check, null, Modifier.size(18.dp)) },
-                    onClick = { close(); onMarkRead(thread) },
+                    onClick = {
+                        close()
+                        if (onMarkReadInEnv != null) onMarkReadInEnv(environmentId, thread)
+                        else onMarkRead?.invoke(thread)
+                    },
                 )
             }
         } else {
@@ -2418,9 +2438,15 @@ private fun RowTime(
 ) {
     val c = Tf.colors
     val fixedClock = LocalFixedClock.current
+    val sharedSecondClock = LocalSharedSecondClock.current
     val needsLiveDuration = (indicator.kind == "working" || indicator.kind == "waiting") && statusAnchorMillis != null
     val now: Long = if (fixedClock != null) {
         fixedClock
+    } else if (needsLiveDuration && statusAnchorMillis != null && sharedSecondClock != null) {
+        val withinFirstMinute by remember(statusAnchorMillis, sharedSecondClock) {
+            derivedStateOf { (sharedSecondClock.value - statusAnchorMillis) < 60_000L }
+        }
+        if (withinFirstMinute) sharedSecondClock.value else maxOf(statusAnchorMillis + 60_000L, minuteClock.value)
     } else if (needsLiveDuration && statusAnchorMillis != null) {
         var liveNow by remember(statusAnchorMillis) { mutableLongStateOf(System.currentTimeMillis()) }
         var handedOffToMinuteClock by remember(statusAnchorMillis) {

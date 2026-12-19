@@ -96,9 +96,9 @@ class ShellRefreshTest {
             try { f.client.refreshThreads(); fail("An unsynchronized refresh must not look done") } catch (_: T3Client.RequestTimedOut) { }
             assertEquals("Heartbeat is fresh: in-flight work stays certain", ConnectionStatus.Connected, f.client.state.value.connection)
             assertTrue(f.client.state.value.canWriteThreads)
-            // A retry joins the pending refresh rather than restarting the snapshot.
+            // After a timeout on a healthy link, the next retry clears the stalled pending handle and resubscribes cleanly.
             try { f.client.refreshThreads(); fail("Still unsynchronized") } catch (_: T3Client.RequestTimedOut) { }
-            assertEquals(2, shellIds.size)
+            assertEquals(3, shellIds.size)
             // The slow snapshot finally lands on the still-open stream.
             f.socket()!!.send("""{"_tag":"Chunk","requestId":"${shellIds.last()}","values":[${snapshot(row("running", ""","activityRunStatus":"running""""))},{"kind":"synchronized"}]}""")
             withTimeout(5_000) { f.client.state.first { it.threads.single().status == "running" } }
@@ -124,8 +124,8 @@ class ShellRefreshTest {
             try { f.client.resyncThreads(); fail("An unsynchronized resync must not look done") } catch (_: T3Client.RequestTimedOut) { }
             assertEquals("Healthy link: only the resync is reported", ConnectionStatus.Connected, f.client.state.value.connection)
             f.client.ageLink(SHELL_REFRESH_STALE_LINK_MS + 5_000)
-            try { f.client.resyncThreads(); fail("Joins the pending resync, which is still silent") } catch (_: T3Client.RequestTimedOut) { }
-            assertEquals(2, f.requests.count { it.first == "orchestration.subscribeShell" })
+            try { f.client.resyncThreads(); fail("Resubscribed resync is still silent") } catch (_: T3Client.RequestTimedOut) { }
+            assertEquals(3, f.requests.count { it.first == "orchestration.subscribeShell" })
             assertEquals("Stale link: dropped so reconnect runs", ConnectionStatus.Error, f.client.state.value.connection)
             try { f.client.resyncThreads(); fail("Resync needs a live connection") } catch (_: IllegalStateException) { }
         } finally { f.close() }

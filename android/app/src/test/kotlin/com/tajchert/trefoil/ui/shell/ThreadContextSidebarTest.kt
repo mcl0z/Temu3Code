@@ -112,17 +112,18 @@ class ThreadContextSidebarTest {
     fun subtractingContextSidebarWidthPreservesFullReadingColumnAndAlignsPadding() {
         val totalPaneWidth = 1120f
         val effectiveWidth = conversationContentWidthDp(totalPaneWidth, ThreadContextSidebarWidth.value)
-        assertEquals(848f, effectiveWidth, 0.001f)
+        val expectedEffectiveWidth = totalPaneWidth - ThreadContextSidebarWidth.value
+        assertEquals(expectedEffectiveWidth, effectiveWidth, 0.001f)
 
         val layout = conversationLayoutFor(effectiveWidth, ChatWidthMode.Comfortable)
         assertTrue(layout.wide)
         assertEquals(760f, layout.columnWidth, 0.001f)
-        // Real list width (848) minus 2 * contentPadding (44) equals the full 760dp reading column (matching the composer).
-        assertEquals(44f, layout.contentPadding, 0.001f)
+        // Real list width minus 2 * contentPadding equals the full 760dp reading column (matching the composer).
+        assertEquals((expectedEffectiveWidth - 760f) / 2f, layout.contentPadding, 0.001f)
         assertEquals(760f, effectiveWidth - 2f * layout.contentPadding, 0.001f)
 
         val fullLayout = conversationLayoutFor(effectiveWidth, ChatWidthMode.Full)
         assertEquals(24f, fullLayout.contentPadding, 0.001f)
-        assertEquals(800f, fullLayout.columnWidth, 0.001f)
+        assertEquals(expectedEffectiveWidth - 48f, fullLayout.columnWidth, 0.001f)
     }
 }

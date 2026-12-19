@@ -245,13 +245,115 @@ private fun computeCodeCollapsePlanInternal(
 }
 
 private class StreamingCollapsePlanHolder {
+    var lastCode: String = ""
+    var lastLength: Int = 0
+    var lastTotalLines: Int = 0
+    var lastCutIndex: Int = -1
     var lastPlan: CodeCollapsePlan? = null
 }
 
+private fun computeCodeCollapsePlanWithHolder(
+    code: String,
+    maxLines: Int,
+    holder: StreamingCollapsePlanHolder,
+    streaming: Boolean,
+): CodeCollapsePlan {
+    val safeMax = maxLines.coerceAtLeast(1)
+    if (code.isEmpty()) {
+        val empty = CodeCollapsePlan(
+            totalLines = 0,
+            collapsible = false,
+            visibleLines = 0,
+            hiddenLines = 0,
+            previewText = "",
+        )
+        holder.lastCode = ""
+        holder.lastLength = 0
+        holder.lastTotalLines = 0
+        holder.lastCutIndex = -1
+        holder.lastPlan = empty
+        return empty
+    }
+    val prevPlan = holder.lastPlan
+    val canIncremental = streaming &&
+        prevPlan != null &&
+        holder.lastCode.isNotEmpty() &&
+        code.length >= holder.lastLength &&
+        code.startsWith(holder.lastCode)
+
+    if (canIncremental && code.length == holder.lastLength) {
+        return prevPlan!!
+    }
+
+    var total: Int
+    var cutIndex: Int
+    var pos: Int
+    if (canIncremental) {
+        total = holder.lastTotalLines
+        cutIndex = holder.lastCutIndex
+        pos = holder.lastLength
+    } else {
+        total = 1
+        cutIndex = -1
+        pos = 0
+    }
+    while (true) {
+        val nl = code.indexOf('\n', pos)
+        if (nl < 0) break
+        if (total == safeMax) {
+            cutIndex = nl
+        }
+        total++
+        pos = nl + 1
+    }
+    val plan = if (total <= safeMax) {
+        CodeCollapsePlan(
+            totalLines = total,
+            collapsible = false,
+            visibleLines = total,
+            hiddenLines = 0,
+            previewText = code,
+        )
+    } else {
+        val safeCut = if (cutIndex >= 0) cutIndex else code.length
+        val previewText = if (
+            canIncremental &&
+            prevPlan != null &&
+            prevPlan.collapsible &&
+            prevPlan.previewText.length == safeCut
+        ) {
+            prevPlan.previewText
+        } else if (
+            streaming &&
+            prevPlan != null &&
+            prevPlan.collapsible &&
+            prevPlan.previewText.length == safeCut &&
+            code.regionMatches(0, prevPlan.previewText, 0, safeCut)
+        ) {
+            prevPlan.previewText
+        } else {
+            code.substring(0, safeCut)
+        }
+        CodeCollapsePlan(
+            totalLines = total,
+            collapsible = true,
+            visibleLines = safeMax,
+            hiddenLines = total - safeMax,
+            previewText = previewText,
+        )
+    }
+    holder.lastCode = code
+    holder.lastLength = code.length
+    holder.lastTotalLines = total
+    holder.lastCutIndex = cutIndex
+    holder.lastPlan = plan
+    return plan
+}
+
 /**
- * Streaming-aware helper that reuses the already sliced [CodeCollapsePlan.previewText] instance once
- * a streaming code block exceeds [maxLines], avoiding repeated prefix allocations while still
- * keeping total/hidden line counts exact.
+ * Streaming-aware helper that incrementally counts appended newlines and reuses the already sliced
+ * [CodeCollapsePlan.previewText] once a streaming code block exceeds [maxLines], turning line
+ * counting from O(N^2) into O(N) while keeping total/hidden line counts exact.
  */
 @Composable
 internal fun rememberCodeCollapsePlan(
@@ -261,10 +363,7 @@ internal fun rememberCodeCollapsePlan(
 ): CodeCollapsePlan {
     val holder = remember(maxLines) { StreamingCollapsePlanHolder() }
     return remember(code, maxLines) {
-        val prevPreview = if (streaming) holder.lastPlan?.takeIf { it.collapsible }?.previewText else null
-        computeCodeCollapsePlanInternal(code, maxLines, reusePreviewText = prevPreview).also {
-            holder.lastPlan = it
-        }
+        computeCodeCollapsePlanWithHolder(code, maxLines, holder, streaming)
     }
 }
 

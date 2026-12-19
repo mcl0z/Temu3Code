@@ -24,7 +24,7 @@ private val StreamingEaseOut = CubicBezierEasing(0f, 0f, 0.2f, 1f)
 private const val STREAMING_BLOCK_REVEAL_MS = 420
 private const val STREAMING_TAIL_FADE_MS = 160
 private const val STREAMING_TAIL_FADE_STEPS = 4
-private const val STREAMING_MAX_TAIL_FADE_BASE_LENGTH = 1_800
+private const val STREAMING_MAX_TAIL_FADE_BASE_LENGTH = 600
 
 /**
  * Tracks streaming reply IDs that have already mounted, so remounting after scroll recycling

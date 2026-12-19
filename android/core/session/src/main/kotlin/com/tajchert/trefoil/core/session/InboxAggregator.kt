@@ -76,6 +76,15 @@ fun aggregateInbox(
 
     val allEntriesByKey = LinkedHashMap<String, InboxEntry>()
     val machineStatuses = mutableListOf<InboxMachineStatus>()
+    val parsedCache = HashMap<String, Long?>()
+    fun parseIso(value: String?): Long? {
+        if (value.isNullOrBlank()) return null
+        val cached = parsedCache[value]
+        if (cached != null || parsedCache.containsKey(value)) return cached
+        val parsed = runCatching { Instant.parse(value).toEpochMilli() }.getOrNull()
+        parsedCache[value] = parsed
+        return parsed
+    }
 
     for (snap in orderedSnapshots) {
         val projectTitles = snap.projects.associate { it.id to it.title }
@@ -89,6 +98,7 @@ fun aggregateInbox(
                 projectName = projectTitles[thread.projectId]?.takeIf { it.isNotBlank() }.orEmpty(),
                 nowMillis = nowMillis,
                 recentWindowMillis = recentWindowMillis,
+                parseIso = ::parseIso,
             ) ?: continue
 
             val existing = allEntriesByKey[entry.stableKey]
@@ -100,8 +110,8 @@ fun aggregateInbox(
 
         val syncedAt = snap.syncedAtMillis
         val syncState = when {
-            snap.isLive -> InboxMachineSyncState.Live
             snap.isRefreshing -> InboxMachineSyncState.Refreshing
+            snap.isLive -> InboxMachineSyncState.Live
             snap.errorMessage != null -> InboxMachineSyncState.Error
             syncedAt != null && !snap.isSsh && (nowMillis - syncedAt) < INBOX_AUTO_REFRESH_INTERVAL_MILLIS * 2 ->
                 InboxMachineSyncState.Synced
@@ -230,9 +240,10 @@ private fun classifyThreadForInbox(
     projectName: String,
     nowMillis: Long,
     recentWindowMillis: Long,
+    parseIso: (String?) -> Long? = ::parseIsoMillis,
 ): InboxEntry? {
     val settled = thread.settledOverride == "settled"
-    val snoozed = isThreadSnoozed(thread, nowMillis)
+    val snoozed = isThreadSnoozed(thread, nowMillis, parseIso)
     val needsYouKind = resolveNeedsYouKind(thread)
 
     if (!settled && !snoozed && needsYouKind != null) {
@@ -242,6 +253,7 @@ private fun classifyThreadForInbox(
             NeedsYouKind.Plan, NeedsYouKind.Other -> InboxActionKind.Open
         }
         val ts = firstPositiveTimestamp(
+            parseIso,
             thread.pendingRequestCreatedAt,
             thread.backgroundWorkUserActionAt,
             thread.updatedAt,
@@ -268,11 +280,13 @@ private fun classifyThreadForInbox(
 
     if (!settled && !snoozed && isThreadWorking(thread)) {
         val workStarted = firstPositiveTimestampOrNull(
+            parseIso,
             thread.activityRunStartedAt,
             thread.latestRunStartedAt,
             thread.latestRunRequestedAt,
         )
         val ts = workStarted ?: firstPositiveTimestamp(
+            parseIso,
             thread.latestUserAuthoredMessageAt,
             thread.updatedAt,
             thread.createdAt,
@@ -298,6 +312,7 @@ private fun classifyThreadForInbox(
     // Recently completed: completed or updated within the last 24h (excluding snoozed).
     if (!snoozed) {
         val completedAt = firstPositiveTimestampOrNull(
+            parseIso,
             thread.latestRunCompletedAt,
             thread.updatedAt,
             thread.latestUserMessageAt,
@@ -369,33 +384,40 @@ private fun isThreadWorking(thread: ThreadSummary): Boolean {
     return !(thread.interactionMode == "plan" && thread.hasActionableProposedPlan && terminalRun)
 }
 
-private fun newestPendingUserInputAt(thread: ThreadSummary): Long? {
+private fun newestPendingUserInputAt(
+    thread: ThreadSummary,
+    parseIso: (String?) -> Long? = ::parseIsoMillis,
+): Long? {
     var newest: Long? = null
     if (thread.pendingRequestKind == "user_input") {
-        newest = parseIsoMillis(thread.pendingRequestCreatedAt) ?: return null
+        newest = parseIso(thread.pendingRequestCreatedAt) ?: return null
     }
     if (thread.backgroundWorkNeedsUserAction && thread.backgroundWorkUserActionAt != null) {
-        val marked = parseIsoMillis(thread.backgroundWorkUserActionAt) ?: return null
+        val marked = parseIso(thread.backgroundWorkUserActionAt) ?: return null
         if (newest == null || marked > newest) newest = marked
     }
     return newest
 }
 
-private fun isThreadSnoozed(thread: ThreadSummary, nowMillis: Long): Boolean {
-    val until = parseIsoMillis(thread.snoozedUntil) ?: return false
+private fun isThreadSnoozed(
+    thread: ThreadSummary,
+    nowMillis: Long,
+    parseIso: (String?) -> Long? = ::parseIsoMillis,
+): Boolean {
+    val until = parseIso(thread.snoozedUntil) ?: return false
     if (until <= nowMillis) return false
     val request = thread.pendingRequestKind
     if (request != null && request != "user_input") return false
     if (request == "user_input" || thread.backgroundWorkNeedsUserAction) {
-        val question = newestPendingUserInputAt(thread)
-        val snoozedAt = parseIsoMillis(thread.snoozedAt)
+        val question = newestPendingUserInputAt(thread, parseIso)
+        val snoozedAt = parseIso(thread.snoozedAt)
         if (question == null || snoozedAt == null || question > snoozedAt) return false
     }
     if (thread.pendingChildRequestKind != null || thread.pendingGuestMessageCount > 0) return false
     val runtimeStatus = if (thread.completionHeldBackgroundWork && thread.status != "failed") "idle" else thread.activityRunStatus ?: thread.status
     if (runtimeStatus in FAILED_THREAD_STATUSES) {
-        val failed = if (thread.latestRunId != null && thread.status == "failed") parseIsoMillis(thread.latestRunCompletedAt) else parseIsoMillis(thread.updatedAt)
-        val snoozedAt = parseIsoMillis(thread.snoozedAt)
+        val failed = if (thread.latestRunId != null && thread.status == "failed") parseIso(thread.latestRunCompletedAt) else parseIso(thread.updatedAt)
+        val snoozedAt = parseIso(thread.snoozedAt)
         if (snoozedAt == null || (failed != null && failed > snoozedAt)) return false
     }
     return true
@@ -404,8 +426,12 @@ private fun isThreadSnoozed(thread: ThreadSummary, nowMillis: Long): Boolean {
 private fun parseIsoMillis(value: String?): Long? =
     value?.takeIf { it.isNotBlank() }?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
 
-private fun firstPositiveTimestampOrNull(vararg values: String?): Long? =
-    values.firstNotNullOfOrNull { parseIsoMillis(it)?.takeIf { ms -> ms > 0L } }
+private fun firstPositiveTimestampOrNull(
+    parseIso: (String?) -> Long?,
+    vararg values: String?,
+): Long? = values.firstNotNullOfOrNull { parseIso(it)?.takeIf { ms -> ms > 0L } }
 
-private fun firstPositiveTimestamp(vararg values: String?): Long =
-    firstPositiveTimestampOrNull(*values) ?: 0L
+private fun firstPositiveTimestamp(
+    parseIso: (String?) -> Long?,
+    vararg values: String?,
+): Long = firstPositiveTimestampOrNull(parseIso, *values) ?: 0L

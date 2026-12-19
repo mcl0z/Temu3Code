@@ -13,11 +13,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
@@ -162,26 +162,28 @@ private fun RailButton(selected: Boolean, description: String, compact: Boolean,
     val animationsOff = rememberAnimationsOff()
     val rowH = if (compact) 42.dp else 48.dp
     val boxSize = if (compact) 36.dp else 40.dp
-    val bg by animateColorAsState(
+    val bgState = animateColorAsState(
         targetValue = if (selected) (if (c.isDark) c.s2 else c.accentSoft) else Color.Transparent,
         animationSpec = if (animationsOff) tween(0) else TfMotion.md3eFastEffects(),
         label = "tabletRailBg",
     )
-    val indicatorScale by animateFloatAsState(
+    val indicatorScaleState = animateFloatAsState(
         targetValue = if (selected) 1f else 0f,
         animationSpec = if (animationsOff) tween(0) else TfMotion.md3eFastSpatial(),
         label = "tabletRailIndicator",
     )
     Box(Modifier.fillMaxWidth().height(rowH)) {
-        if (indicatorScale > 0.02f) {
-            Box(
-                Modifier
-                    .align(Alignment.CenterStart)
-                    .size(3.dp, if (compact) 20.dp else 24.dp)
-                    .graphicsLayer { scaleY = indicatorScale; alpha = indicatorScale }
-                    .background(c.accent, RoundedCornerShape(topEnd = 2.dp, bottomEnd = 2.dp)),
-            )
-        }
+        Box(
+            Modifier
+                .align(Alignment.CenterStart)
+                .size(3.dp, if (compact) 20.dp else 24.dp)
+                .graphicsLayer {
+                    val s = indicatorScaleState.value.coerceAtLeast(0f)
+                    scaleY = s
+                    alpha = s.coerceIn(0f, 1f)
+                }
+                .background(c.accent, RoundedCornerShape(topEnd = 2.dp, bottomEnd = 2.dp)),
+        )
         Box(
             Modifier
                 .align(Alignment.Center)
@@ -194,7 +196,10 @@ private fun RailButton(selected: Boolean, description: String, compact: Boolean,
             contentAlignment = Alignment.Center,
         ) {
             Box(
-                Modifier.size(boxSize).clip(RoundedCornerShape(10.dp)).background(bg),
+                Modifier
+                    .size(boxSize)
+                    .clip(RoundedCornerShape(10.dp))
+                    .drawBehind { drawRect(color = bgState.value) },
                 contentAlignment = Alignment.Center,
             ) { icon() }
         }

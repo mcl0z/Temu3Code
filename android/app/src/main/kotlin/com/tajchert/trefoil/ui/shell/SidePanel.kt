@@ -27,7 +27,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -48,7 +47,6 @@ import com.tajchert.trefoil.core.model.ChildPendingApproval
 import com.tajchert.trefoil.core.model.ModelOption
 import com.tajchert.trefoil.core.model.ProviderInstance
 import com.tajchert.trefoil.core.model.ThreadSummary
-import com.tajchert.trefoil.ui.effectiveSubagents
 import com.tajchert.trefoil.core.model.SideThreadKind
 import com.tajchert.trefoil.ui.AGENT_STOP_REQUEST_TIMEOUT_MS
 import com.tajchert.trefoil.ui.EmphasizedDecelerate
@@ -281,14 +279,14 @@ internal fun SidePanelToggle(open: Boolean, onClick: () -> Unit, focus: FocusReq
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     val targetTile = if (open) c.accentSoft else Color.Transparent
-    val tileColor = if (animationsOff) {
-        targetTile
+    val tileColorState = if (animationsOff) {
+        null
     } else {
         animateColorAsState(
             targetValue = targetTile,
             animationSpec = tween(160, easing = EmphasizedDecelerate),
             label = "sidePanelToggleTile",
-        ).value
+        )
     }
     val defaultTint = LocalContentColor.current
     val targetTint = if (open) c.accent else defaultTint
@@ -301,10 +299,13 @@ internal fun SidePanelToggle(open: Boolean, onClick: () -> Unit, focus: FocusReq
             label = "sidePanelToggleTint",
         ).value
     }
-    val active = if (tileColor.alpha > 0.005f) Modifier.drawBehind {
-        val side = 36.dp.toPx()
-        drawRoundRect(tileColor, Offset((size.width - side) / 2f, (size.height - side) / 2f), Size(side, side), CornerRadius(10.dp.toPx()))
-    } else Modifier
+    val active = Modifier.drawBehind {
+        val tc = tileColorState?.value ?: targetTile
+        if (tc.alpha > 0.005f) {
+            val side = 36.dp.toPx()
+            drawRoundRect(tc, Offset((size.width - side) / 2f, (size.height - side) / 2f), Size(side, side), CornerRadius(10.dp.toPx()))
+        }
+    }
     val toggleLabel = if (open) tr("Close side panel", "关闭侧边栏") else tr("Open side panel", "打开侧边栏")
     TfIconButton(
         TfIcons.PanelRight,
@@ -331,18 +332,7 @@ internal fun SidePanelAgents(
 ) {
     val effectiveThreadId = threadId ?: roster.subagents.firstOrNull()?.threadId
     val fixedClock = LocalFixedClock.current
-    val anyActive = remember(roster, threads, childApprovals) {
-        effectiveSubagents(roster.subagents, threads, childApprovals).any { it.isActive }
-    }
-    var now by remember { mutableLongStateOf(fixedClock ?: System.currentTimeMillis()) }
-    LaunchedEffect(anyActive, fixedClock) {
-        now = fixedClock ?: System.currentTimeMillis()
-        if (fixedClock != null) return@LaunchedEffect
-        while (anyActive) {
-            delay(1000)
-            now = System.currentTimeMillis()
-        }
-    }
+    val initialNow = remember(fixedClock) { fixedClock ?: System.currentTimeMillis() }
     var requestedDeadlines by remember(effectiveThreadId) { mutableStateOf<Map<String, Long>>(emptyMap()) }
     LaunchedEffect(requestedDeadlines) {
         val nextExpiry = requestedDeadlines.values.minOrNull() ?: return@LaunchedEffect
@@ -350,8 +340,9 @@ internal fun SidePanelAgents(
         val currentMs = System.currentTimeMillis()
         requestedDeadlines = requestedDeadlines.filterValues { it > currentMs }
     }
-    val rows = remember(roster, providers, models, now, canWrite, requestedDeadlines.keys, threads, childApprovals) {
-        markRowsStopping(agentRows(roster, providers, models, now, canWrite, threads, childApprovals), requestedDeadlines.keys)
+    // Live elapsed timers tick inside AgentElapsedText leaves via rememberThreadWorkClock (foreground-only).
+    val rows = remember(roster, providers, models, initialNow, canWrite, requestedDeadlines.keys, threads, childApprovals) {
+        markRowsStopping(agentRows(roster, providers, models, initialNow, canWrite, threads, childApprovals), requestedDeadlines.keys)
     }
     val currentOnStop by rememberUpdatedState(onStop)
     val handleStop = remember(effectiveThreadId) {

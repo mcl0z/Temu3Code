@@ -54,12 +54,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
@@ -274,10 +280,10 @@ internal fun MachineScopePickerMenu(
 
                 if (isRefreshing) {
                     Md3MorphingLoadingIndicator(size = 15.dp, color = c.accent)
-                } else if (!isCurrent) {
+                } else {
                     IconButton(
                         onClick = { inboxUi.onRefreshMachine(env.id) },
-                        modifier = Modifier.size(28.dp),
+                        modifier = Modifier.size(28.dp).testTag("machine-scope-refresh-${env.id}"),
                     ) {
                         Icon(
                             TfIcons.Refresh,
@@ -360,40 +366,51 @@ internal fun Modifier.drawSyncPillSweep(
     cornerRadius: Dp,
 ): Modifier {
     if (sweep == null) return this
-    return this.drawWithContent {
+    return this.drawWithCache {
         val radiusPx = minOf(cornerRadius.toPx(), size.height / 2f)
         val corner = CornerRadius(radiusPx, radiusPx)
-        val pulse = sweep.pulse?.value ?: 0.65f
-        val progress = sweep.progress?.value
-        // Subtle ambient tint behind content
-        drawRoundRect(
-            color = accent.copy(alpha = 0.08f + 0.06f * pulse),
-            cornerRadius = corner,
-        )
-        // Diagonal flowing sheen sweep across the pill (skipped cleanly when reduced motion is enabled)
-        if (progress != null && size.width > 0f && size.height > 0f) {
-            val bandHalf = (size.width * 0.34f).coerceAtLeast(28.dp.toPx())
-            val centerX = size.width * progress
-            val slant = size.height * 0.45f
-            val brush = Brush.linearGradient(
-                colorStops = arrayOf(
-                    0f to Color.Transparent,
-                    0.5f to accent.copy(alpha = 0.24f),
-                    1f to Color.Transparent,
-                ),
-                start = Offset(centerX - bandHalf, 0f),
-                end = Offset(centerX + bandHalf + slant, size.height),
-            )
-            drawRoundRect(brush = brush, cornerRadius = corner)
+        val borderStroke = Stroke(width = 1.dp.toPx())
+        val bandHalf = (size.width * 0.34f).coerceAtLeast(28.dp.toPx())
+        val slant = size.height * 0.45f
+        val sweepWidth = bandHalf * 2f + slant
+        val sweepSize = Size(sweepWidth, size.height)
+        val pillPath = Path().apply {
+            addRoundRect(RoundRect(Rect(Offset.Zero, size), corner))
         }
-        drawContent()
-        // Soft breathing accent outline
-        val strokeWidth = 1.dp.toPx()
-        drawRoundRect(
-            color = accent.copy(alpha = 0.34f + 0.44f * pulse),
-            cornerRadius = corner,
-            style = Stroke(width = strokeWidth),
+        val sweepBrush = Brush.linearGradient(
+            colorStops = arrayOf(
+                0f to Color.Transparent,
+                0.5f to accent.copy(alpha = 0.24f),
+                1f to Color.Transparent,
+            ),
+            start = Offset.Zero,
+            end = Offset(sweepWidth, size.height),
         )
+        onDrawWithContent {
+            val pulse = sweep.pulse?.value ?: 0.65f
+            val progress = sweep.progress?.value
+            // Subtle ambient tint behind content
+            drawRoundRect(
+                color = accent.copy(alpha = 0.08f + 0.06f * pulse),
+                cornerRadius = corner,
+            )
+            // Diagonal flowing sheen sweep across the pill (skipped cleanly when reduced motion is enabled)
+            if (progress != null && size.width > 0f && size.height > 0f) {
+                val centerX = size.width * progress
+                clipPath(pillPath) {
+                    translate(left = centerX - bandHalf) {
+                        drawRect(brush = sweepBrush, size = sweepSize)
+                    }
+                }
+            }
+            drawContent()
+            // Soft breathing accent outline
+            drawRoundRect(
+                color = accent.copy(alpha = 0.34f + 0.44f * pulse),
+                cornerRadius = corner,
+                style = borderStroke,
+            )
+        }
     }
 }
 
@@ -443,9 +460,7 @@ internal fun MultiMachineScopeStrip(
                 InboxMachineSyncState.Cached -> tr("Cached", "缓存")
             }
             Surface(
-                onClick = {
-                    if (!machine.isCurrent) onRefreshMachine(machine.environmentId) else onOpenPicker()
-                },
+                onClick = { onRefreshMachine(machine.environmentId) },
                 shape = RoundedCornerShape(999.dp),
                 color = c.s2,
                 border = if (refreshing) {
@@ -591,9 +606,7 @@ internal fun DesktopSyncingMachinesStrip(
             syncingMachines.forEach { machine ->
                 val sweep = rememberSyncPillSweepState(active = true, animationsOff = animationsOff)
                 Surface(
-                    onClick = {
-                        if (!machine.isCurrent) onRefreshMachine(machine.environmentId) else onOpenPicker()
-                    },
+                    onClick = { onRefreshMachine(machine.environmentId) },
                     shape = RoundedCornerShape(999.dp),
                     color = c.s2,
                     modifier = Modifier

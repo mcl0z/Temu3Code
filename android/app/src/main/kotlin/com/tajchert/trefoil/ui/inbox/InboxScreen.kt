@@ -476,21 +476,30 @@ private fun InboxMachineCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (machine.isSsh) {
-                    Surface(
-                        onClick = onRefresh,
-                        enabled = machine.syncState != InboxMachineSyncState.Refreshing,
-                        shape = RoundedCornerShape(8.dp),
-                        color = c.s2,
-                        contentColor = c.text,
-                        border = BorderStroke(1.dp, c.line),
-                        modifier = Modifier.handPointer(machine.syncState != InboxMachineSyncState.Refreshing),
+                Surface(
+                    onClick = onRefresh,
+                    enabled = machine.syncState != InboxMachineSyncState.Refreshing,
+                    shape = RoundedCornerShape(8.dp),
+                    color = c.s2,
+                    contentColor = c.text,
+                    border = BorderStroke(1.dp, c.line),
+                    modifier = Modifier.handPointer(machine.syncState != InboxMachineSyncState.Refreshing),
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
+                        Icon(
+                            TfIcons.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(12.dp),
+                            tint = if (machine.syncState == InboxMachineSyncState.Refreshing) c.muted else c.text,
+                        )
                         Text(
                             tr("Refresh", "刷新"),
-                            Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                             style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
-                            color = c.text,
+                            color = if (machine.syncState == InboxMachineSyncState.Refreshing) c.muted else c.text,
                         )
                     }
                 }

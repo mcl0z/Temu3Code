@@ -267,8 +267,9 @@ internal fun PendingAttachmentChips(
 ) {
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
-    val shape = RoundedCornerShape(12.dp)
+    val shape = remember { RoundedCornerShape(12.dp) }
     var annotating by remember { mutableStateOf<PendingComposerAttachment?>(null) }
+    val onAnnotateItem: (PendingComposerAttachment) -> Unit = remember { { target -> annotating = target } }
     annotating?.let { target ->
         if (enabled && onReplace != null) {
             ImageAnnotationDialog(
@@ -295,194 +296,236 @@ internal fun PendingAttachmentChips(
     ) {
         attachments.forEach { item ->
             key(item.localId) {
-            val isActive = uploadProgress?.activeLocalId == item.localId
-            val isCompleted = uploadProgress != null && item.localId in uploadProgress.completedIds
-            val isQueued = uploadProgress != null && !isActive && !isCompleted
-            val isImage = item.spec.kind == OutgoingAttachmentKind.Image
-            val canAnnotate = isImage && enabled && onReplace != null && !isActive && !isCompleted
-            val thumb = rememberPlatformLocalImageThumbnail(item.uriString, isImage)
-            val activeFractionState = animateFloatAsState(
-                targetValue = when {
+                val isActive = uploadProgress?.activeLocalId == item.localId
+                val isCompleted = uploadProgress != null && item.localId in uploadProgress.completedIds
+                val isQueued = uploadProgress != null && !isActive && !isCompleted
+                val isImage = item.spec.kind == OutgoingAttachmentKind.Image
+                val canAnnotate = isImage && enabled && onReplace != null && !isActive && !isCompleted
+                val fraction = when {
                     isActive -> uploadProgress!!.fraction.coerceIn(0.03f, 1f)
                     isCompleted -> 1f
                     else -> 0f
-                },
-                animationSpec = tween(durationMillis = if (animationsOff) 0 else 160),
-                label = "chip-upload-fraction",
-            )
-            val borderColor by animateColorAsState(
-                targetValue = when {
-                    isActive -> c.blue.copy(alpha = 0.55f)
-                    isCompleted -> c.green.copy(alpha = 0.45f)
-                    else -> c.line
-                },
-                animationSpec = tween(durationMillis = if (animationsOff) 0 else 160, easing = ComposerEmphasizedDecelerate),
-                label = "chip-border-color",
-            )
-            val subtitle = when {
-                isActive && uploadProgress!!.isFinalizing -> tr("Processing…", "处理中…")
-                isActive -> tr("Uploading ${uploadProgress!!.percent}%", "上传中 ${uploadProgress.percent}%")
-                isCompleted -> tr("Uploaded", "已上传")
-                isQueued -> tr("Queued", "等待上传")
-                else -> formatAttachmentSize(item.spec.sizeBytes)
+                }
+                val percent = when {
+                    isActive -> uploadProgress!!.percent
+                    isCompleted -> 100
+                    else -> 0
+                }
+                val isFinalizing = isActive && uploadProgress!!.isFinalizing
+                PendingAttachmentChip(
+                    item = item,
+                    enabled = enabled,
+                    animationsOff = animationsOff,
+                    shape = shape,
+                    isActive = isActive,
+                    isCompleted = isCompleted,
+                    isQueued = isQueued,
+                    fraction = fraction,
+                    percent = percent,
+                    isFinalizing = isFinalizing,
+                    canAnnotate = canAnnotate,
+                    onRemove = onRemove,
+                    onAnnotate = onAnnotateItem,
+                )
             }
-            val subtitleColor by animateColorAsState(
-                targetValue = when {
-                    isActive -> c.blue
-                    isCompleted -> c.green
-                    else -> c.muted
-                },
-                animationSpec = tween(durationMillis = if (animationsOff) 0 else 160, easing = ComposerEmphasizedDecelerate),
-                label = "chip-subtitle-color",
-            )
-            val annotateLabel = tr("Annotate image", "标注图片")
-            Column(
-                Modifier
-                    .width(IntrinsicSize.Max)
-                    .widthIn(min = 108.dp, max = 228.dp)
-                    .clip(shape)
-                    .background(c.s2)
-                    .border(BorderStroke(1.dp, borderColor), shape)
-                    .then(
-                        if (canAnnotate) {
-                            Modifier
-                                .handPointer()
-                                .clickable(role = Role.Button, onClickLabel = annotateLabel) { annotating = item }
-                        } else Modifier,
-                    )
-                    .testTag("pending-attachment-chip"),
-            ) {
-                Row(
+        }
+    }
+}
+
+@Composable
+private fun PendingAttachmentChip(
+    item: PendingComposerAttachment,
+    enabled: Boolean,
+    animationsOff: Boolean,
+    shape: RoundedCornerShape,
+    isActive: Boolean,
+    isCompleted: Boolean,
+    isQueued: Boolean,
+    fraction: Float,
+    percent: Int,
+    isFinalizing: Boolean,
+    canAnnotate: Boolean,
+    onRemove: (String) -> Unit,
+    onAnnotate: (PendingComposerAttachment) -> Unit,
+) {
+    val c = Tf.colors
+    val isImage = item.spec.kind == OutgoingAttachmentKind.Image
+    val thumb = rememberPlatformLocalImageThumbnail(item.uriString, isImage)
+    val activeFractionState = animateFloatAsState(
+        targetValue = fraction,
+        animationSpec = tween(durationMillis = if (animationsOff) 0 else 160),
+        label = "chip-upload-fraction",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            isActive -> c.blue.copy(alpha = 0.55f)
+            isCompleted -> c.green.copy(alpha = 0.45f)
+            else -> c.line
+        },
+        animationSpec = tween(durationMillis = if (animationsOff) 0 else 160, easing = ComposerEmphasizedDecelerate),
+        label = "chip-border-color",
+    )
+    val subtitle = when {
+        isActive && isFinalizing -> tr("Processing…", "处理中…")
+        isActive -> tr("Uploading $percent%", "上传中 $percent%")
+        isCompleted -> tr("Uploaded", "已上传")
+        isQueued -> tr("Queued", "等待上传")
+        else -> formatAttachmentSize(item.spec.sizeBytes)
+    }
+    val subtitleColor by animateColorAsState(
+        targetValue = when {
+            isActive -> c.blue
+            isCompleted -> c.green
+            else -> c.muted
+        },
+        animationSpec = tween(durationMillis = if (animationsOff) 0 else 160, easing = ComposerEmphasizedDecelerate),
+        label = "chip-subtitle-color",
+    )
+    val annotateLabel = tr("Annotate image", "标注图片")
+    Column(
+        Modifier
+            .width(IntrinsicSize.Max)
+            .widthIn(min = 108.dp, max = 228.dp)
+            .clip(shape)
+            .background(c.s2)
+            .border(BorderStroke(1.dp, borderColor), shape)
+            .then(
+                if (canAnnotate) {
                     Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 42.dp)
-                        .padding(start = if (thumb != null) 6.dp else 10.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (thumb != null) {
-                        Box(Modifier.size(30.dp)) {
-                            Image(
-                                bitmap = thumb,
-                                contentDescription = item.spec.name,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .border(BorderStroke(0.5.dp, c.line), RoundedCornerShape(8.dp)),
-                            )
-                            if (canAnnotate) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.BottomEnd)
-                                        .size(14.dp)
-                                        .clip(CircleShape)
-                                        .background(c.accent)
-                                        .border(BorderStroke(1.dp, c.s2), CircleShape)
-                                        .testTag("attachment-annotate-badge"),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        TfIcons.Edit,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(8.dp),
-                                        tint = c.onAccent,
-                                    )
-                                }
-                            }
-                        }
-                    } else {
-                        Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
-                            Icon(TfIcons.File, null, Modifier.size(16.dp), tint = c.muted)
-                            if (canAnnotate) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.BottomEnd)
-                                        .size(11.dp)
-                                        .clip(CircleShape)
-                                        .background(c.accent)
-                                        .testTag("attachment-annotate-badge"),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        TfIcons.Edit,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(7.dp),
-                                        tint = c.onAccent,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    Column(Modifier.weight(1f, fill = false)) {
-                        Text(item.spec.name, style = TrefoilType.meta, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(
-                            subtitle,
-                            style = TrefoilType.mono.copy(fontSize = 11.sp, fontFeatureSettings = "tnum"),
-                            color = subtitleColor,
-                            maxLines = 1,
-                        )
-                    }
-                    val trailingState = when {
-                        isActive -> AttachmentChipTrailingState.Active
-                        isCompleted -> AttachmentChipTrailingState.Completed
-                        else -> AttachmentChipTrailingState.Idle
-                    }
-                    AnimatedContent(
-                        targetState = trailingState,
-                        transitionSpec = {
-                            if (animationsOff) {
-                                EnterTransition.None togetherWith ExitTransition.None using null
-                            } else {
-                                (fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) +
-                                    scaleIn(tween(150, easing = ComposerEmphasizedDecelerate), initialScale = 0.78f)) togetherWith
-                                    (fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.78f)) using null
-                            }
-                        },
-                        label = "attachment-chip-trailing",
-                    ) { state ->
-                        when (state) {
-                            AttachmentChipTrailingState.Active -> Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
-                                WorkingSpinner(size = 13.dp, animated = !animationsOff)
-                            }
-                            AttachmentChipTrailingState.Completed -> Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
-                                Icon(TfIcons.Check, tr("Uploaded", "已上传"), Modifier.size(14.dp), tint = c.green)
-                            }
-                            AttachmentChipTrailingState.Idle -> TfIconButton(
-                                TfIcons.Close,
-                                tr("Remove ${item.spec.name}", "移除 ${item.spec.name}"),
-                                { onRemove(item.localId) },
-                                Modifier.size(30.dp),
-                                enabled = enabled,
-                                iconSize = 14.dp,
-                                tint = c.muted,
+                        .handPointer()
+                        .clickable(role = Role.Button, onClickLabel = annotateLabel) { onAnnotate(item) }
+                } else Modifier,
+            )
+            .testTag("pending-attachment-chip"),
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 42.dp)
+                .padding(start = if (thumb != null) 6.dp else 10.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (thumb != null) {
+                Box(Modifier.size(30.dp)) {
+                    Image(
+                        bitmap = thumb,
+                        contentDescription = item.spec.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .border(BorderStroke(0.5.dp, c.line), RoundedCornerShape(8.dp)),
+                    )
+                    if (canAnnotate) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .size(14.dp)
+                                .clip(CircleShape)
+                                .background(c.accent)
+                                .border(BorderStroke(1.dp, c.s2), CircleShape)
+                                .testTag("attachment-annotate-badge"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                TfIcons.Edit,
+                                contentDescription = null,
+                                modifier = Modifier.size(8.dp),
+                                tint = c.onAccent,
                             )
                         }
                     }
                 }
-                AnimatedVisibility(
-                    visible = isActive,
-                    enter = if (animationsOff) EnterTransition.None else expandVertically(tween(160, easing = ComposerEmphasizedDecelerate)) + fadeIn(tween(140)),
-                    exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(140, easing = ComposerEmphasizedAccelerate)) + fadeOut(tween(100)),
-                ) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(2.dp)
-                            .background(c.line.copy(alpha = 0.5f)),
-                    ) {
+            } else {
+                Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+                    Icon(TfIcons.File, null, Modifier.size(16.dp), tint = c.muted)
+                    if (canAnnotate) {
                         Box(
-                            Modifier
-                                .fillMaxSize()
-                                .graphicsLayer {
-                                    transformOrigin = TransformOrigin(0f, 0.5f)
-                                    scaleX = activeFractionState.value
-                                }
-                                .background(c.blue),
-                        )
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .size(11.dp)
+                                .clip(CircleShape)
+                                .background(c.accent)
+                                .testTag("attachment-annotate-badge"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                TfIcons.Edit,
+                                contentDescription = null,
+                                modifier = Modifier.size(7.dp),
+                                tint = c.onAccent,
+                            )
+                        }
                     }
                 }
             }
+            Column(Modifier.weight(1f, fill = false)) {
+                Text(item.spec.name, style = TrefoilType.meta, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    subtitle,
+                    style = TrefoilType.mono.copy(fontSize = 11.sp, fontFeatureSettings = "tnum"),
+                    color = subtitleColor,
+                    maxLines = 1,
+                )
+            }
+            val trailingState = when {
+                isActive -> AttachmentChipTrailingState.Active
+                isCompleted -> AttachmentChipTrailingState.Completed
+                else -> AttachmentChipTrailingState.Idle
+            }
+            AnimatedContent(
+                targetState = trailingState,
+                transitionSpec = {
+                    if (animationsOff) {
+                        EnterTransition.None togetherWith ExitTransition.None using null
+                    } else {
+                        (fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) +
+                            scaleIn(tween(150, easing = ComposerEmphasizedDecelerate), initialScale = 0.78f)) togetherWith
+                            (fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.78f)) using null
+                    }
+                },
+                label = "attachment-chip-trailing",
+            ) { state ->
+                when (state) {
+                    AttachmentChipTrailingState.Active -> Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
+                        WorkingSpinner(size = 13.dp, animated = !animationsOff)
+                    }
+                    AttachmentChipTrailingState.Completed -> Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
+                        Icon(TfIcons.Check, tr("Uploaded", "已上传"), Modifier.size(14.dp), tint = c.green)
+                    }
+                    AttachmentChipTrailingState.Idle -> TfIconButton(
+                        TfIcons.Close,
+                        tr("Remove ${item.spec.name}", "移除 ${item.spec.name}"),
+                        { onRemove(item.localId) },
+                        Modifier.size(30.dp),
+                        enabled = enabled,
+                        iconSize = 14.dp,
+                        tint = c.muted,
+                    )
+                }
+            }
+        }
+        AnimatedVisibility(
+            visible = isActive,
+            enter = if (animationsOff) EnterTransition.None else expandVertically(tween(160, easing = ComposerEmphasizedDecelerate)) + fadeIn(tween(140)),
+            exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(140, easing = ComposerEmphasizedAccelerate)) + fadeOut(tween(100)),
+        ) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(2.dp)
+                    .background(c.line.copy(alpha = 0.5f)),
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            transformOrigin = TransformOrigin(0f, 0.5f)
+                            scaleX = activeFractionState.value
+                        }
+                        .background(c.blue),
+                )
             }
         }
     }

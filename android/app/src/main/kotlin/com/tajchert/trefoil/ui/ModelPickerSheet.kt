@@ -52,10 +52,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
@@ -282,18 +284,18 @@ internal fun ModelPickerSheet(
         val shape = RoundedCornerShape(16.dp)
         val spatialSpec = remember { TfMotion.md3eFastSpatial<Float>() }
         val effectsSpec = remember { TfMotion.md3eFastEffects<Float>() }
-        val scale by animateFloatAsState(
+        val scaleState = animateFloatAsState(
             targetValue = if (visible) 1f else 0.92f,
             animationSpec = if (animationsOff) tween(0) else spatialSpec,
             label = "popoverScale",
         )
-        val alpha by animateFloatAsState(
+        val alphaState = animateFloatAsState(
             targetValue = if (visible) 1f else 0f,
             animationSpec = if (animationsOff) tween(0) else effectsSpec,
             label = "popoverAlpha",
         )
         val shiftPx = with(density) { 10.dp.toPx() }
-        val offsetY by animateFloatAsState(
+        val offsetYState = animateFloatAsState(
             targetValue = if (visible) 0f else if (opensAbove) shiftPx else -shiftPx,
             animationSpec = if (animationsOff) tween(0) else spatialSpec,
             label = "popoverOffsetY",
@@ -308,10 +310,11 @@ internal fun ModelPickerSheet(
                     .width(maxW)
                     .heightIn(max = maxH)
                     .graphicsLayer {
-                        this.alpha = alpha
-                        this.scaleX = scale
-                        this.scaleY = scale
-                        this.translationY = offsetY
+                        val s = scaleState.value
+                        this.alpha = alphaState.value
+                        this.scaleX = s
+                        this.scaleY = s
+                        this.translationY = offsetYState.value
                         this.transformOrigin = TransformOrigin(0.18f, if (opensAbove) 1f else 0f)
                     }
                     .onPreviewKeyEvent {
@@ -343,17 +346,17 @@ internal fun ModelPickerSheet(
     val spatialSpec = remember { TfMotion.md3eDefaultSpatial<Float>() }
     val effectsSpec = remember { TfMotion.md3eFastEffects<Float>() }
     val enterShiftPx = with(density) { 28.dp.toPx() }
-    val sheetAlpha by animateFloatAsState(
+    val sheetAlphaState = animateFloatAsState(
         targetValue = if (visible) 1f else 0f,
         animationSpec = if (animationsOff) tween(0) else effectsSpec,
         label = "phonePickerAlpha",
     )
-    val sheetScale by animateFloatAsState(
+    val sheetScaleState = animateFloatAsState(
         targetValue = if (visible) 1f else 0.965f,
         animationSpec = if (animationsOff) tween(0) else spatialSpec,
         label = "phonePickerScale",
     )
-    val sheetOffsetY by animateFloatAsState(
+    val sheetOffsetYState = animateFloatAsState(
         targetValue = if (visible) 0f else enterShiftPx,
         animationSpec = if (animationsOff) tween(0) else spatialSpec,
         label = "phonePickerOffsetY",
@@ -367,10 +370,11 @@ internal fun ModelPickerSheet(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    this.alpha = sheetAlpha
-                    this.scaleX = sheetScale
-                    this.scaleY = sheetScale
-                    this.translationY = sheetOffsetY
+                    val s = sheetScaleState.value
+                    this.alpha = sheetAlphaState.value
+                    this.scaleX = s
+                    this.scaleY = s
+                    this.translationY = sheetOffsetYState.value
                 }
                 .onPreviewKeyEvent {
                     if (it.key == Key.Escape && it.type == KeyEventType.KeyUp) {
@@ -654,12 +658,12 @@ private fun PhoneRailItem(selected: Boolean, description: String, onClick: () ->
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     val shape = RoundedCornerShape(14.dp)
-    val bg by animateColorAsState(
+    val bgState = animateColorAsState(
         targetValue = if (selected) (if (c.isDark) c.s2 else c.accentSoft) else Color.Transparent,
         animationSpec = if (animationsOff) tween(0) else TfMotion.md3eFastEffects(),
         label = "phoneRailBg",
     )
-    val iconScale by animateFloatAsState(
+    val iconScaleState = animateFloatAsState(
         targetValue = if (selected) 1.06f else 1f,
         animationSpec = if (animationsOff) tween(0) else TfMotion.md3eFastSpatial(),
         label = "phoneRailScale",
@@ -669,14 +673,20 @@ private fun PhoneRailItem(selected: Boolean, description: String, onClick: () ->
             .size(46.dp)
             .tactileSpringPress(pressedScale = 0.90f)
             .clip(shape)
-            .background(bg)
+            .drawBehind { drawRoundRect(color = bgState.value, cornerRadius = CornerRadius(14.dp.toPx())) }
             .focusRing(shape)
             .handPointer()
             .selectable(selected, role = Role.Tab, onClick = onClick)
             .semantics { contentDescription = description },
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.graphicsLayer { scaleX = iconScale; scaleY = iconScale }) {
+        Box(
+            Modifier.graphicsLayer {
+                val s = iconScaleState.value
+                scaleX = s
+                scaleY = s
+            },
+        ) {
             icon()
         }
     }
@@ -799,7 +809,7 @@ private fun PhoneOptionsCard(ui: PickerUi) {
                     val choices = reasoning.selectableChoices
                     val currentChoice = reasoningChoice(highlighted, ui.values, ui.threadSelection)
                     val reasoningTitle = if (reasoning.label.isBlank() || reasoning.label == "Reasoning") tr("Thinking", "Thinking") else reasoning.label
-                    val chevronRot by animateFloatAsState(if (reasoningExpanded) 180f else 0f, tween(180), label = "phoneReasoningChevron")
+                    val chevronRotState = animateFloatAsState(if (reasoningExpanded) 180f else 0f, tween(180), label = "phoneReasoningChevron")
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -830,7 +840,7 @@ private fun PhoneOptionsCard(ui: PickerUi) {
                                 maxLines = 1,
                             )
                         }
-                        Icon(TfIcons.ChevronDown, null, Modifier.size(16.dp).rotate(chevronRot), tint = c.muted)
+                        Icon(TfIcons.ChevronDown, null, Modifier.size(16.dp).graphicsLayer { rotationZ = chevronRotState.value }, tint = c.muted)
                     }
                     AnimatedVisibility(
                         visible = reasoningExpanded,
@@ -911,7 +921,7 @@ private fun PhoneOptionsCard(ui: PickerUi) {
                     if (mode != null && onSetMode != null) {
                         if (itemCount > 0) HorizontalDivider(Modifier.padding(horizontal = 14.dp), color = c.line.copy(alpha = 0.6f))
                         val allowedModes = remember(highlighted) { allowedRuntimeModes(highlighted) }
-                        val chevronRot by animateFloatAsState(if (runtimeExpanded) 180f else 0f, tween(180), label = "phoneRuntimeChevron")
+                        val chevronRotState = animateFloatAsState(if (runtimeExpanded) 180f else 0f, tween(180), label = "phoneRuntimeChevron")
                         Row(
                             Modifier
                                 .fillMaxWidth()
@@ -936,7 +946,7 @@ private fun PhoneOptionsCard(ui: PickerUi) {
                                 color = c.muted,
                                 maxLines = 1,
                             )
-                            Icon(TfIcons.ChevronDown, null, Modifier.size(16.dp).rotate(chevronRot), tint = c.muted)
+                            Icon(TfIcons.ChevronDown, null, Modifier.size(16.dp).graphicsLayer { rotationZ = chevronRotState.value }, tint = c.muted)
                         }
                         AnimatedVisibility(
                             visible = runtimeExpanded,
@@ -1406,12 +1416,12 @@ private fun ModelRadioDot(selected: Boolean, enabled: Boolean, modifier: Modifie
         selected -> c.muted
         else -> c.muted.copy(alpha = if (enabled) 0.72f else 0.4f)
     }
-    val ringColor by animateColorAsState(
+    val ringColorState = animateColorAsState(
         targetValue = targetRing,
         animationSpec = if (animationsOff) tween(0) else TfMotion.md3eFastEffects(),
         label = "radioRingColor",
     )
-    val dotScale by animateFloatAsState(
+    val dotScaleState = animateFloatAsState(
         targetValue = if (selected) 1f else 0f,
         animationSpec = if (animationsOff) tween(0) else TfMotion.md3eFastSpatial(),
         label = "radioDotScale",
@@ -1419,18 +1429,23 @@ private fun ModelRadioDot(selected: Boolean, enabled: Boolean, modifier: Modifie
     Box(
         modifier
             .size(18.dp)
-            .border(1.75.dp, ringColor, CircleShape),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (dotScale > 0.02f) {
-            Box(
-                Modifier
-                    .size(9.dp)
-                    .graphicsLayer { scaleX = dotScale; scaleY = dotScale }
-                    .background(ringColor, CircleShape),
-            )
-        }
-    }
+            .drawBehind {
+                val strokePx = 1.75.dp.toPx()
+                val ringColor = ringColorState.value
+                drawCircle(
+                    color = ringColor,
+                    radius = (size.minDimension - strokePx) / 2f,
+                    style = Stroke(width = strokePx),
+                )
+                val s = dotScaleState.value.coerceAtLeast(0f)
+                if (s > 0.02f) {
+                    drawCircle(
+                        color = ringColor,
+                        radius = (9.dp.toPx() / 2f) * s,
+                    )
+                }
+            },
+    )
 }
 
 /**
@@ -1530,7 +1545,7 @@ private fun ModelRow(
 @Composable
 private fun VersionPill(pill: VersionPillSpec, selected: Boolean, enabled: Boolean) {
     val c = Tf.colors
-    val rotation by animateFloatAsState(if (pill.expanded) 180f else 0f, tween(180), label = "versionChevron")
+    val rotationState = animateFloatAsState(if (pill.expanded) 180f else 0f, tween(180), label = "versionChevron")
     val expandedState = if (pill.expanded) tr("Expanded", "已展开") else tr("Collapsed", "已折叠")
     Box(
         Modifier.minimumInteractiveComponentSize().focusRing().handPointer().clickable(role = Role.Button, onClick = pill.toggle).semantics { contentDescription = pill.description; stateDescription = expandedState },
@@ -1543,7 +1558,7 @@ private fun VersionPill(pill: VersionPillSpec, selected: Boolean, enabled: Boole
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(pill.label, style = TrefoilType.mono.copy(fontSize = 12.sp), color = if (highlighted) c.accent else if (enabled) c.text else c.muted, maxLines = 1)
-            Icon(TfIcons.ChevronDown, null, Modifier.size(12.dp).rotate(rotation), tint = if (highlighted) c.accent else c.muted)
+            Icon(TfIcons.ChevronDown, null, Modifier.size(12.dp).graphicsLayer { rotationZ = rotationState.value }, tint = if (highlighted) c.accent else c.muted)
         }
     }
 }

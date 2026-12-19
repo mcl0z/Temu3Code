@@ -86,7 +86,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -100,9 +105,17 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.constrainHeight
+import androidx.compose.ui.unit.constrainWidth
+import androidx.compose.ui.unit.offset
 import com.tajchert.trefoil.ui.adaptive.LocalCompactHeight
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.TfTooltip
@@ -588,7 +601,8 @@ internal fun Conversation(
     // persisted): the shell's per-thread SaveableStateProvider would otherwise reopen a thread with old pages showing, so
     // entering or re-entering a thread starts from the latest turns.
     var turnWindow by remember(currentEnvId, composerKey) { mutableStateOf(TurnWindowState()) }
-    val turnCount = remember(entries) { entries.count { it.startsUserTurn } }
+    val turnCountMemo = remember(currentEnvId, composerKey) { TurnCountMemo() }
+    val turnCount = remember(turnCountMemo, entries) { turnCountMemo.resolve(entries) }
     val liveIndex = remember(entries, state.activeRunId, liveTurn.headerIndex) { liveTimelineIndex(entries, state.activeRunId, liveTurn.headerIndex) }
     val window = remember(entries, turnWindow, turnCount, liveIndex) { windowConversationTimeline(entries, turnWindow.visibleTurns(turnCount), liveIndex) }
     // Record what is on screen: the first load, rewinds, and live work that widened the window (so it stays put after).
@@ -679,7 +693,28 @@ internal fun Conversation(
     }
     val lastMessageId = state.messages.lastOrNull()?.id
     val autoFollowSignals = remember(list) { Channel<Unit>(Channel.CONFLATED) }
-    remember(entries, state.requests, state.activeRunId, liveTurn, backgroundWork, providerStartingUi, optimisticMessage) {
+    val entriesSize = entries.size
+    val lastEntryKey = entries.lastOrNull()?.key
+    val requestsSize = state.requests.size
+    val lastRequestId = state.requests.lastOrNull()?.id
+    val orphanSubagentCount = liveTurn.orphanSubagents.size
+    val thinkingShown = liveTurn.thinkingLabel != null
+    val backgroundWorkItemCount = backgroundWork?.items?.size ?: 0
+    val providerStartingShown = providerStartingUi != null
+    val optimisticMessageId = optimisticMessage?.id
+    remember(
+        entriesSize,
+        lastEntryKey,
+        requestsSize,
+        lastRequestId,
+        state.activeRunId,
+        liveTurn.headerIndex,
+        orphanSubagentCount,
+        thinkingShown,
+        backgroundWorkItemCount,
+        providerStartingShown,
+        optimisticMessageId,
+    ) {
         if (followingState.value) autoFollowSignals.trySend(Unit)
         Unit
     }
@@ -696,6 +731,7 @@ internal fun Conversation(
     // Keep the viewport anchored to the bottom frame-by-frame while following: when an expanding branch
     // summary or growing streaming row adds Δh pixels, push the timeline upward by Δh via dispatchRawDelta
     // instead of letting trailing text slip beneath the composer and snap back with a jarring jump.
+    // Falls back to scrollToItem only if a single frame pushed the trailing spacer just out of view.
     LaunchedEffect(list) {
         snapshotFlow {
             if (!followingState.value || list.isScrollInProgress) return@snapshotFlow null
@@ -703,12 +739,22 @@ internal fun Conversation(
             val total = info.totalItemsCount
             if (total == 0) return@snapshotFlow null
             val last = info.visibleItemsInfo.lastOrNull() ?: return@snapshotFlow null
-            if (last.index != total - 1) return@snapshotFlow null
-            val overflow = (last.offset + last.size + info.afterContentPadding) - info.viewportEndOffset
-            if (overflow > 0) Triple(last.index, overflow, last.offset + last.size) else null
+            when {
+                last.index == total - 1 -> {
+                    val overflow = (last.offset + last.size + info.afterContentPadding) - info.viewportEndOffset
+                    if (overflow > 0) overflow else null
+                }
+                last.index == total - 2 && list.canScrollForward -> -1
+                else -> null
+            }
         }.collect { sample ->
             if (sample == null || !followingState.value || list.isScrollInProgress) return@collect
-            list.dispatchRawDelta(sample.second.toFloat())
+            if (sample > 0) {
+                list.dispatchRawDelta(sample.toFloat())
+            } else {
+                val count = list.layoutInfo.totalItemsCount
+                if (count > 0 && list.canScrollForward) list.scrollToItem(count - 1, Int.MAX_VALUE / 2)
+            }
         }
     }
     // The keyboard opening (or the composer growing) shrinks the viewport, and LazyColumn keeps its top
@@ -1108,8 +1154,10 @@ internal fun Conversation(
                     val shownAfter = remember(shownAfterMemo, shown, headerAt) {
                         if (headerAt != null) shownAfterMemo.slice(shown, headerAt, shown.size) else emptyList()
                     }
-                    val beforeSpacings = remember(shownBefore) { computeTimelineTopSpacings(shownBefore) }
-                    val afterSpacings = remember(shownAfter) { computeTimelineTopSpacings(shownAfter) }
+                    val beforeSpacingsMemo = remember(currentEnvId, composerKey) { TimelineTopSpacingsMemo() }
+                    val afterSpacingsMemo = remember(currentEnvId, composerKey) { TimelineTopSpacingsMemo() }
+                    val beforeSpacings = remember(beforeSpacingsMemo, shownBefore) { beforeSpacingsMemo.resolve(shownBefore) }
+                    val afterSpacings = remember(afterSpacingsMemo, shownAfter) { afterSpacingsMemo.resolve(shownAfter) }
                     val hasVisibleBefore = remember(shownBefore) { shownBefore.any { !it.isInvisibleEmptyWorkGroup() } }
                     val hasVisibleAfter = remember(shownAfter) { shownAfter.any { !it.isInvisibleEmptyWorkGroup() } }
                     val hasVisibleEntries = hasVisibleBefore || hasVisibleAfter
@@ -1409,7 +1457,6 @@ internal fun Conversation(
                     val pillExit = if (reducedMotion) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) +
                         scaleOut(tween(130, easing = ComposerEmphasizedAccelerate), targetScale = 0.9f) +
                         slideOutVertically(tween(140, easing = ComposerEmphasizedAccelerate)) { it / 2 }
-                    val pendingCardCount = remember(state.activities) { countActionablePendingCards(state.activities) }
                     val floatingBottomPad = if (watchChrome != null) (if (watchEnv.isRound) 46.dp else 40.dp) else 12.dp
                     val floatingPillHeight = if (watchChrome != null) 28.dp else 32.dp
                     Row(
@@ -1421,6 +1468,7 @@ internal fun Conversation(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         AnimatedVisibility(visible = !nearBottom, enter = pillEnter, exit = pillExit) {
+                            val pendingCardCount = remember(state.activities) { countActionablePendingCards(state.activities) }
                             val jumpToLatest: () -> Unit = { followingState.value = true; pendingComposerFocus = false; resetAutoHide(); scope.launch { list.animateScrollToItem(list.layoutInfo.totalItemsCount - 1) } }
                             AnimatedContent(
                                 targetState = pendingCardCount > 0,
@@ -1736,6 +1784,7 @@ private fun ConversationHeader(
     HeaderLayout(
         Modifier.fillMaxWidth().heightIn(min = if (compact) 48.dp else if (wide) 64.dp else 68.dp)
             .padding(start = if (leading) (if (wide && navigationIcon == null) 2.dp else 4.dp) else 16.dp, end = 4.dp, top = if (compact) 0.dp else if (wide) 4.dp else 6.dp, bottom = if (compact) 0.dp else if (wide) 4.dp else 6.dp),
+        titleMinWidth = if (wide) HeaderTitleMinWidth else PhoneHeaderTitleMinWidth,
         navigation = {
             if (navigationIcon != null) navigationIcon()
             else if (onBack != null) TfTooltip(backDescription(otherNeedsYou)) {
@@ -1747,7 +1796,7 @@ private fun ConversationHeader(
             }
         },
         title = {
-            Column(Modifier.fillMaxWidth().padding(start = if (leading) 2.dp else 0.dp), verticalArrangement = Arrangement.Center) {
+            Column(Modifier.fillMaxWidth().padding(start = if (leading) 2.dp else 0.dp, end = 6.dp), verticalArrangement = Arrangement.Center) {
                 if (compact) {
                     // One line: the title, then the (capped) project name and work status; the title takes whatever they leave.
                     val customizeIconLabel = tr("Customize icon", "自定义图标")
@@ -1823,16 +1872,25 @@ private fun ConversationHeader(
 /** Narrowest the header title may be squeezed to by trailing actions before the actions give way instead. */
 private val HeaderTitleMinWidth = 160.dp
 
+/** Slightly slimmer title reserve on narrow phones so artifacts + search + overflow menu never clip even on 360dp screens. */
+private val PhoneHeaderTitleMinWidth = 136.dp
+
 /**
  * Navigation icon, title, trailing actions. The title fills what the others leave, but the actions can never take more than the
- * width that keeps [HeaderTitleMinWidth] for it (the actions clip first), so a crowded header never shrinks the title to nothing.
+ * width that keeps [titleMinWidth] for it (the actions clip first), so a crowded header never shrinks the title to nothing.
  */
 @Composable
-private fun HeaderLayout(modifier: Modifier, navigation: @Composable () -> Unit, title: @Composable () -> Unit, actions: @Composable () -> Unit) {
+private fun HeaderLayout(
+    modifier: Modifier,
+    titleMinWidth: Dp = HeaderTitleMinWidth,
+    navigation: @Composable () -> Unit,
+    title: @Composable () -> Unit,
+    actions: @Composable () -> Unit,
+) {
     Layout(content = { Box { navigation() }; Box { title() }; Box { actions() } }, modifier = modifier) { measurables, constraints ->
         val loose = Constraints(maxWidth = constraints.maxWidth, maxHeight = constraints.maxHeight)
         val nav = measurables[0].measure(loose)
-        val titleReserve = minOf(HeaderTitleMinWidth.roundToPx(), (constraints.maxWidth - nav.width).coerceAtLeast(0))
+        val titleReserve = minOf(titleMinWidth.roundToPx(), (constraints.maxWidth - nav.width).coerceAtLeast(0))
         val trailing = measurables[2].measure(Constraints(maxWidth = (constraints.maxWidth - nav.width - titleReserve).coerceAtLeast(0), maxHeight = constraints.maxHeight))
         val titleWidth = (constraints.maxWidth - nav.width - trailing.width).coerceAtLeast(0)
         val titlePlaceable = measurables[1].measure(Constraints(minWidth = titleWidth, maxWidth = titleWidth, maxHeight = constraints.maxHeight))
@@ -2095,7 +2153,7 @@ internal fun ConversationComposer(
         }
     }
     val fieldIndent by animateDpAsState(if (ghostOn) PromptSuggestionIndent else 0.dp, tween(if (reducedMotion) 0 else 180), label = "suggestion-indent")
-    val fieldColor = lerp(c.muted, c.text, solidify.value)
+    val solidifyState = remember(solidify) { solidify.asState() }
     val placeholderAlphaState = animateFloatAsState(if (ghostOn) 0f else 1f, tween(if (reducedMotion) 0 else if (ghostOn) 220 else 120), label = "placeholder-alpha")
     openCitation?.takeIf { it in split.citations }?.let { citation ->
         CitationEditDialog(citation, { openCitation = null },
@@ -2196,7 +2254,10 @@ internal fun ConversationComposer(
         )
         val imeDensity = LocalDensity.current
         val softwareKeyboard = LocalSoftwareKeyboardController.current
-        val imeVisible = WindowInsets.ime.getBottom(imeDensity) > 0
+        val imeInsets = WindowInsets.ime
+        val imeVisible by remember(imeDensity, imeInsets) {
+            derivedStateOf { imeInsets.getBottom(imeDensity) > 0 }
+        }
         var fieldFocused by remember(envId, composerKey) { mutableStateOf(false) }
         var toolbarHasFocus by remember(envId, composerKey) { mutableStateOf(false) }
         var toolbarPointerDown by remember(envId, composerKey) { mutableStateOf(false) }
@@ -2262,29 +2323,24 @@ internal fun ConversationComposer(
         }
         val stageDurationMs = if (reducedMotion) 0 else 200
         val stageEasing = ComposerEmphasizedDecelerate
-        val stageProgress by animateFloatAsState(
+        val stageProgressState = animateFloatAsState(
             targetValue = if (composerExpanded) 1f else 0f,
             animationSpec = tween(stageDurationMs, easing = stageEasing),
             label = "composer-stage-progress",
         )
+        val composerShape = remember(stageProgressState) {
+            InterpolatedRoundedRectShape(stageProgressState, 28.dp, 24.dp)
+        }
         val hasTopChips = split.citations.isNotEmpty() || split.references.isNotEmpty() || pendingAttachments.isNotEmpty()
         val expandedContextUsage = if (draft == null) state.contextWindow else null
-        val composerCorner = androidx.compose.ui.unit.lerp(28.dp, 24.dp, stageProgress)
         val targetFieldTop = when {
             compactHeight -> if (showAnyBorderPill && !hasTopChips) 12.dp else 10.dp
             else -> if (showAnyBorderPill && !hasTopChips) 16.dp else 14.dp
         }
-        val fieldTopPadding = androidx.compose.ui.unit.lerp(10.dp, targetFieldTop, stageProgress)
-        val fieldBottomPadding = androidx.compose.ui.unit.lerp(10.dp, 2.dp, stageProgress)
-        val fieldStartPadding = androidx.compose.ui.unit.lerp(4.dp, 16.dp, stageProgress)
-        val fieldEndPadding = androidx.compose.ui.unit.lerp(4.dp, if (expandedContextUsage != null) 8.dp else 16.dp, stageProgress)
-        val rowStartPad = androidx.compose.ui.unit.lerp(8.dp, 0.dp, stageProgress)
-        val rowEndPad = androidx.compose.ui.unit.lerp(4.dp, if (expandedContextUsage != null) 6.dp else 0.dp, stageProgress)
-        val rowVerticalPad = androidx.compose.ui.unit.lerp(3.dp, 0.dp, stageProgress)
         Box(Modifier.fillMaxWidth()) {
             Surface(
                 Modifier.fillMaxWidth().padding(top = pillTopOverhang),
-                shape = RoundedCornerShape(composerCorner),
+                shape = composerShape,
                 color = c.s1,
                 contentColor = c.text,
                 border = BorderStroke(1.dp, c.line),
@@ -2340,11 +2396,16 @@ internal fun ConversationComposer(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(
-                                start = rowStartPad,
-                                end = rowEndPad,
-                                top = rowVerticalPad,
-                                bottom = rowVerticalPad,
+                            .interpolatedPadding(
+                                progress = stageProgressState,
+                                startStart = 8.dp,
+                                endStart = 0.dp,
+                                startTop = 3.dp,
+                                endTop = 0.dp,
+                                startEnd = 4.dp,
+                                endEnd = if (expandedContextUsage != null) 6.dp else 0.dp,
+                                startBottom = 3.dp,
+                                endBottom = 0.dp,
                             ),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -2366,13 +2427,16 @@ internal fun ConversationComposer(
                             value = value,
                             maxLines = if (compactHeight) 2 else 6,
                             textStyle = MaterialTheme.typography.bodyLarge,
-                            verticalPadding = fieldTopPadding + fieldBottomPadding,
+                            verticalPadding = if (composerExpanded) targetFieldTop + 2.dp else 20.dp,
                         )
-                        BasicTextField(
+                        ComposerBasicTextField(
                             value = value,
                             onValueChange = ::edited,
                             maxLines = if (!composerExpanded) 1 else Int.MAX_VALUE,
-                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = fieldColor),
+                            baseTextStyle = MaterialTheme.typography.bodyLarge,
+                            solidifyState = solidifyState,
+                            ghostColor = c.muted,
+                            textColor = c.text,
                             cursorBrush = SolidColor(c.accent),
                             onTextLayout = fieldScroll.onTextLayout,
                             modifier = pasteAttachmentKeys.then(slashKeys).then(suggestionKeys).then(enterKeys).then(suggestionSwipe)
@@ -2382,11 +2446,16 @@ internal fun ConversationComposer(
                                 .onFocusChanged { fieldFocused = it.hasFocus },
                             decorationBox = { inner ->
                                 Box(
-                                    Modifier.padding(
-                                        start = fieldStartPadding,
-                                        end = fieldEndPadding,
-                                        top = fieldTopPadding,
-                                        bottom = fieldBottomPadding,
+                                    Modifier.interpolatedPadding(
+                                        progress = stageProgressState,
+                                        startStart = 4.dp,
+                                        endStart = 16.dp,
+                                        startTop = 10.dp,
+                                        endTop = targetFieldTop,
+                                        startEnd = 4.dp,
+                                        endEnd = if (expandedContextUsage != null) 8.dp else 16.dp,
+                                        startBottom = 10.dp,
+                                        endBottom = 2.dp,
                                     ),
                                 ) {
                                     if (text.isEmpty()) Text(
@@ -4354,4 +4423,166 @@ private class TimelineSliceMemo {
         }
         return true
     }
+}
+
+/**
+ * Caches `entries.count { it.startsUserTurn }` across streaming tail updates when only the trailing
+ * entry instance changed and its `startsUserTurn` flag is unchanged (e.g. assistant token deltas).
+ */
+private class TurnCountMemo {
+    private var lastEntries: List<ConversationEntry> = emptyList()
+    private var lastCount: Int = 0
+
+    fun resolve(entries: List<ConversationEntry>): Int {
+        val prev = lastEntries
+        if (prev === entries) return lastCount
+        val size = entries.size
+        if (size > 0 && prev.size == size) {
+            val lastIdx = size - 1
+            if (prev[lastIdx].startsUserTurn == entries[lastIdx].startsUserTurn &&
+                samePrefixRefsFromEnd(prev, entries, lastIdx)
+            ) {
+                lastEntries = entries
+                return lastCount
+            }
+        }
+        val count = entries.count { it.startsUserTurn }
+        lastEntries = entries
+        lastCount = count
+        return count
+    }
+}
+
+/**
+ * Reuses the computed `List<Dp>` of top spacings when only the trailing entry instance changed
+ * (e.g. streaming assistant message text delta or in-place tool output delta) without changing
+ * the trailing item's spacing relative to the last visible entry before it.
+ */
+private class TimelineTopSpacingsMemo {
+    private var lastEntries: List<ConversationEntry> = emptyList()
+    private var lastSpacings: List<Dp> = emptyList()
+
+    fun resolve(entries: List<ConversationEntry>): List<Dp> {
+        val size = entries.size
+        if (size == 0) {
+            if (lastEntries.isNotEmpty()) {
+                lastEntries = emptyList()
+                lastSpacings = emptyList()
+            }
+            return emptyList()
+        }
+        val prev = lastEntries
+        if (prev === entries) return lastSpacings
+        if (prev.size == size) {
+            val lastIdx = size - 1
+            val prevLastVisible = lastVisibleBefore(prev, lastIdx)
+            if (timelineItemTopSpacingDp(prevLastVisible, prev[lastIdx]) ==
+                timelineItemTopSpacingDp(prevLastVisible, entries[lastIdx]) &&
+                samePrefixRefsFromEnd(prev, entries, lastIdx)
+            ) {
+                lastEntries = entries
+                return lastSpacings
+            }
+        }
+        val fresh = computeTimelineTopSpacings(entries)
+        lastEntries = entries
+        lastSpacings = fresh
+        return fresh
+    }
+
+    private fun lastVisibleBefore(list: List<ConversationEntry>, endExclusive: Int): ConversationEntry? {
+        for (i in (endExclusive - 1) downTo 0) {
+            val entry = list[i]
+            if (!entry.isInvisibleEmptyWorkGroup()) return entry
+        }
+        return null
+    }
+}
+
+private fun samePrefixRefsFromEnd(
+    a: List<ConversationEntry>,
+    b: List<ConversationEntry>,
+    endExclusive: Int,
+): Boolean {
+    for (i in (endExclusive - 1) downTo 0) {
+        if (a[i] !== b[i]) return false
+    }
+    return true
+}
+
+/** Shape that defers reading animated corner radius [progress] to outline/draw time. */
+private class InterpolatedRoundedRectShape(
+    private val progress: State<Float>,
+    private val startRadius: Dp,
+    private val endRadius: Dp,
+) : Shape {
+    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
+        val radiusPx = with(density) {
+            androidx.compose.ui.unit.lerp(startRadius, endRadius, progress.value).toPx()
+        }
+        return Outline.Rounded(
+            RoundRect(
+                left = 0f,
+                top = 0f,
+                right = size.width,
+                bottom = size.height,
+                cornerRadius = CornerRadius(radiusPx, radiusPx),
+            ),
+        )
+    }
+}
+
+/** Defers reading animated padding [progress] to the layout phase to avoid recomposing composer children. */
+private fun Modifier.interpolatedPadding(
+    progress: State<Float>,
+    startStart: Dp,
+    endStart: Dp,
+    startTop: Dp,
+    endTop: Dp,
+    startEnd: Dp,
+    endEnd: Dp,
+    startBottom: Dp,
+    endBottom: Dp,
+): Modifier = layout { measurable, constraints ->
+    val p = progress.value
+    val startPx = androidx.compose.ui.unit.lerp(startStart, endStart, p).roundToPx()
+    val endPx = androidx.compose.ui.unit.lerp(startEnd, endEnd, p).roundToPx()
+    val topPx = androidx.compose.ui.unit.lerp(startTop, endTop, p).roundToPx()
+    val bottomPx = androidx.compose.ui.unit.lerp(startBottom, endBottom, p).roundToPx()
+    val horizontal = startPx + endPx
+    val vertical = topPx + bottomPx
+    val placeable = measurable.measure(constraints.offset(-horizontal, -vertical))
+    val width = constraints.constrainWidth(placeable.width + horizontal)
+    val height = constraints.constrainHeight(placeable.height + vertical)
+    layout(width, height) {
+        placeable.placeRelative(startPx, topPx)
+    }
+}
+
+/** Isolates [solidifyState] reads so accepted-suggestion color transitions only recompose the text field itself. */
+@Composable
+private fun ComposerBasicTextField(
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
+    maxLines: Int,
+    baseTextStyle: TextStyle,
+    solidifyState: State<Float>,
+    ghostColor: Color,
+    textColor: Color,
+    cursorBrush: Brush,
+    onTextLayout: (TextLayoutResult) -> Unit,
+    modifier: Modifier,
+    decorationBox: @Composable (@Composable () -> Unit) -> Unit,
+) {
+    val fieldColor = lerp(ghostColor, textColor, solidifyState.value)
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        maxLines = maxLines,
+        textStyle = baseTextStyle.copy(color = fieldColor),
+        cursorBrush = cursorBrush,
+        onTextLayout = onTextLayout,
+        modifier = modifier,
+        decorationBox = decorationBox,
+    )
 }
