@@ -386,7 +386,7 @@ internal object ThreadEventApply {
     private fun JsonObject.nullableString(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
 }
 
-private val WHITESPACE_COLLAPSE_REGEX = Regex("(?U)\\s+")
+private val WHITESPACE_COLLAPSE_REGEX = Regex("[\\s\\p{Z}]+")
 
 internal fun JsonObject.longField(key: String): Long? = (get(key) as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
 
