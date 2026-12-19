@@ -17,7 +17,10 @@ import android.view.Menu
 import com.tajchert.trefoil.ui.shell.keyboardShortcutGroups
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.Composable
@@ -199,6 +202,7 @@ class MainActivity : ComponentActivity() {
         if (!model.keepAliveActive.value) unregisterNetworkCallback()
         super.onStop()
     }
+    @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
@@ -210,8 +214,14 @@ class MainActivity : ComponentActivity() {
         unregisterNetworkCallback()
         super.onDestroy()
     }
+    private var pendingCrashReport by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        installLastCrashRecorder(applicationContext)
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) {
+            pendingCrashReport = consumeRecentCrashReport(applicationContext)
+        }
         // Synchronize watch mode before onStart()/model.resume() runs so cold-start skips phone-only probes/caches.
         model.setWatchMode(com.tajchert.trefoil.watch.shouldUseWatchUi(this, model.appearance.value.watchUiMode))
         // Only a fresh launch consumes the widget intent; recreation (rotation) must not reopen Usage.
@@ -264,6 +274,41 @@ class MainActivity : ComponentActivity() {
                 )
             } else {
                 StandardActivityRoot(appearance = appearance)
+            }
+            val crashLog = pendingCrashReport
+            if (crashLog != null) {
+                androidx.compose.material3.AlertDialog(
+                    onDismissRequest = { pendingCrashReport = null },
+                    title = { androidx.compose.material3.Text("检测到上次异常退出") },
+                    text = {
+                        val scroll = rememberScrollState()
+                        androidx.compose.foundation.layout.Column(
+                            modifier = Modifier
+                                .heightIn(max = 360.dp)
+                                .verticalScroll(scroll),
+                        ) {
+                            androidx.compose.material3.Text(
+                                text = crashLog.take(6000),
+                                style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        androidx.compose.material3.TextButton(onClick = {
+                            val cm = getSystemService(android.content.ClipboardManager::class.java)
+                            cm?.setPrimaryClip(android.content.ClipData.newPlainText("Temu3Code Crash Log", crashLog))
+                            Toast.makeText(this@MainActivity, "已复制崩溃日志", Toast.LENGTH_SHORT).show()
+                            pendingCrashReport = null
+                        }) {
+                            androidx.compose.material3.Text("复制日志")
+                        }
+                    },
+                    dismissButton = {
+                        androidx.compose.material3.TextButton(onClick = { pendingCrashReport = null }) {
+                            androidx.compose.material3.Text("关闭")
+                        }
+                    },
+                )
             }
         }
     }
@@ -639,7 +684,7 @@ class MainActivity : ComponentActivity() {
                 onClearPeerLinksBanner = model.peerLinks::clearBanner,
                 providerActionBusy = providerActionBusy,
                 settingsNotice = settingsNotice,
-                appVersionLabel = "v0.37.43",
+                appVersionLabel = "v0.37.44",
             )
         }
         val canDownload = state.connection == com.tajchert.trefoil.core.model.ConnectionStatus.Connected && (state.canRead || state.canWrite)
@@ -1236,4 +1281,38 @@ private fun ActiveThreadReadTracker(
             onMarkRead(anchor.first, anchor.second, anchor.third)
         }
     }
+}
+
+private const val LAST_CRASH_FILE_NAME = "last_crash.txt"
+private const val LAST_CRASH_MAX_AGE_MS = 24L * 60 * 60 * 1000
+private val crashRecorderInstalled = java.util.concurrent.atomic.AtomicBoolean(false)
+
+private fun installLastCrashRecorder(appContext: android.content.Context) {
+    if (!crashRecorderInstalled.compareAndSet(false, true)) return
+    val crashFile = java.io.File(appContext.filesDir, LAST_CRASH_FILE_NAME)
+    val previous = Thread.getDefaultUncaughtExceptionHandler()
+    Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+        try {
+            val trace = java.io.StringWriter().also { sw ->
+                java.io.PrintWriter(sw).use { pw ->
+                    pw.println("Temu3Code v0.37.44 | SDK=${Build.VERSION.SDK_INT} | Thread=${thread.name}")
+                    throwable.printStackTrace(pw)
+                }
+            }.toString()
+            crashFile.writeText(trace.take(16_384))
+        } catch (_: Throwable) {
+            // Never mask the original uncaught exception.
+        }
+        previous?.uncaughtException(thread, throwable)
+    }
+}
+
+private fun consumeRecentCrashReport(appContext: android.content.Context): String? {
+    val crashFile = java.io.File(appContext.filesDir, LAST_CRASH_FILE_NAME)
+    if (!crashFile.isFile) return null
+    val ageMs = System.currentTimeMillis() - crashFile.lastModified()
+    val content = runCatching { crashFile.readText() }.getOrNull()
+    runCatching { crashFile.delete() }
+    if (ageMs !in 0L..LAST_CRASH_MAX_AGE_MS) return null
+    return content?.takeIf { it.isNotBlank() }
 }

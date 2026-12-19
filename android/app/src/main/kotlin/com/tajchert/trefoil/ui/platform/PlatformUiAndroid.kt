@@ -752,7 +752,9 @@ private fun boxBlurBitmapFast(source: Bitmap, blurDp: Float): Bitmap {
     val h = (source.height * scale).toInt().coerceAtLeast(2)
     val scaled = Bitmap.createScaledBitmap(source, w, h, true)
     val argb = if (scaled.config == Bitmap.Config.ARGB_8888) scaled else {
-        scaled.copy(Bitmap.Config.ARGB_8888, true).also { scaled.recycle() }
+        scaled.copy(Bitmap.Config.ARGB_8888, true).also {
+            if (scaled !== source) scaled.recycle()
+        }
     }
     val pixels = IntArray(w * h)
     val temp = IntArray(w * h)
@@ -832,6 +834,7 @@ internal fun platformSupportsNativeBlur(): Boolean = false
 private const val BLURRED_BG_CACHE_MAX_ENTRIES = 2
 private const val BLURRED_BG_DEBOUNCE_MS = 45L
 private val androidBlurredBgCacheLock = Any()
+private var androidBlurredBgCacheGeneration = 0L
 private val androidBlurredBgCache = object : LinkedHashMap<Pair<Long, Int>, ImageBitmap>(4, 0.75f, true) {
     override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<Long, Int>, ImageBitmap>?): Boolean =
         size > BLURRED_BG_CACHE_MAX_ENTRIES
@@ -841,11 +844,18 @@ private fun getCachedBlurredBg(key: Pair<Long, Int>): ImageBitmap? = synchronize
     androidBlurredBgCache[key]
 }
 
-private fun putCachedBlurredBg(key: Pair<Long, Int>, bitmap: ImageBitmap) = synchronized(androidBlurredBgCacheLock) {
-    androidBlurredBgCache[key] = bitmap
+private fun currentBlurredBgCacheGeneration(): Long = synchronized(androidBlurredBgCacheLock) {
+    androidBlurredBgCacheGeneration
+}
+
+private fun putCachedBlurredBg(key: Pair<Long, Int>, bitmap: ImageBitmap, expectedGeneration: Long) = synchronized(androidBlurredBgCacheLock) {
+    if (androidBlurredBgCacheGeneration == expectedGeneration) {
+        androidBlurredBgCache[key] = bitmap
+    }
 }
 
 private fun clearBlurredBgCache() = synchronized(androidBlurredBgCacheLock) {
+    androidBlurredBgCacheGeneration++
     androidBlurredBgCache.clear()
 }
 
@@ -878,6 +888,7 @@ internal fun rememberPlatformBlurredBackgroundImage(
             blurred = it
             return@LaunchedEffect
         }
+        val gen = currentBlurredBgCacheGeneration()
         val raw = androidCustomBgRawBitmap
         if (raw == null || raw.isRecycled) {
             blurred = base
@@ -887,7 +898,7 @@ internal fun rememberPlatformBlurredBackgroundImage(
             runCatching { boxBlurBitmapFast(raw, quantizedStep / 2f).asImageBitmap() }.getOrNull()
         }
         if (computed != null) {
-            putCachedBlurredBg(cacheKey, computed)
+            putCachedBlurredBg(cacheKey, computed, gen)
             blurred = computed
         } else {
             blurred = base

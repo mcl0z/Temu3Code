@@ -319,6 +319,7 @@ internal fun mergeMultiMachineThreads(
     val proxyThreads = ArrayList<ThreadSummary>(filtered.size)
     for (entry in filtered) {
         val proxyId = scopedKey(entry.environmentId, entry.thread.id)
+        if (proxyId in entryByProxyId) continue
         val scopedGroup: ThreadGroup? = entry.thread.group?.let { group ->
             group.copy(id = scopedKey(entry.environmentId, group.id))
         }

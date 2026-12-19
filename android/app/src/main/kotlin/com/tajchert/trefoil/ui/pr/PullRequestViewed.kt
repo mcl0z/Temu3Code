@@ -255,7 +255,7 @@ internal fun ViewedFilesBar(
 ) {
     val c = Tf.colors
     var listOpen by rememberSaveable { mutableStateOf(initialListOpen) }
-    val paths = remember(document) { document.files.map { it.path } }
+    val paths = remember(document) { document.files.map { it.path }.distinct() }
     val count = remember(paths, viewed) { paths.count { viewed.isViewed(it) } }
     val viewedSuffix = if (viewed.truncated) "+" else ""
     val totalSuffix = if (moreFiles) "+" else ""

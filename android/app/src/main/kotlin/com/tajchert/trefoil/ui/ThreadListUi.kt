@@ -138,7 +138,7 @@ internal fun relativeThreadTime(value: String?, now: Long = System.currentTimeMi
  * [environmentId] once its continuation is listed too (T3 `movedThreadCopyKeys`).
  */
 internal fun threadListRows(threads: List<ThreadSummary>, environmentId: String? = null): List<ThreadSummary> {
-    val active = threads.filter { !it.archived && it.archivedAt == null && it.deletedAt == null }
+    val active = threads.filter { !it.archived && it.archivedAt == null && it.deletedAt == null }.distinctBy { it.id }
     val byId = active.associateBy { it.id }
     val requests = mutableMapOf<String, String>()
     fun flag(id: String, kind: String) { if (requests[id] != "approval") requests[id] = kind }
@@ -172,10 +172,13 @@ internal fun threadListRows(threads: List<ThreadSummary>, environmentId: String?
         }
     }
     val movedCopies = movedThreadCopyIds(threads, environmentId)
-    return threads.filter { it.deletedAt == null && it.relationshipToParent != "subagent" && !it.sideChat && !it.workflowStep && it.id !in movedCopies }.map {
-        val request = requests[it.id] ?: it.pendingChildRequestKind
-        if (request == it.pendingChildRequestKind) it else it.copy(pendingChildRequestKind = request)
-    }
+    return threads
+        .filter { it.deletedAt == null && it.relationshipToParent != "subagent" && !it.sideChat && !it.workflowStep && it.id !in movedCopies }
+        .distinctBy { it.id }
+        .map {
+            val request = requests[it.id] ?: it.pendingChildRequestKind
+            if (request == it.pendingChildRequestKind) it else it.copy(pendingChildRequestKind = request)
+        }
 }
 
 private fun parsedTimestamp(value: String?): Long? = runCatching { Instant.parse(value).toEpochMilli() }.getOrNull()
@@ -1208,7 +1211,7 @@ internal fun ThreadList(
                     thread.latestMessage.contains(trimmedQuery, ignoreCase = true) ||
                     archivedProjectsMap[thread.projectId]?.title?.contains(trimmedQuery, ignoreCase = true) == true ||
                     thread.branch?.contains(trimmedQuery, ignoreCase = true) == true)
-        }
+        }.distinctBy { it.id }
     }
     val showSingleOnDemandArchived = !multiMachineMode &&
         filter == ThreadFilter.All &&

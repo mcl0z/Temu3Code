@@ -2663,7 +2663,17 @@ class T3Client(
                         update { current -> current.copy(projects = current.projects.filterNot { p -> projects.any { it.id == p.id } } + projects) }
                     } else {
                         // An authoritative snapshot: from here on an empty list means "no threads", not "loading".
-                        val parsedThreads = snapshot.objects("threads").map { threadSummary(it) } + snapshot.objects("archivedThreads").map { threadSummary(it, archived = true) }
+                        // Deduplicate by thread id (active rows win over archive duplicates) so LazyColumn keys stay unique.
+                        val activeThreads = snapshot.objects("threads").map { threadSummary(it) }
+                        val seenIds = HashSet<String>(activeThreads.size * 2 + 8)
+                        val parsedThreads = ArrayList<ThreadSummary>(activeThreads.size)
+                        for (t in activeThreads) {
+                            if (seenIds.add(t.id)) parsedThreads.add(t)
+                        }
+                        for (rawArchived in snapshot.objects("archivedThreads")) {
+                            val archived = threadSummary(rawArchived, archived = true)
+                            if (seenIds.add(archived.id)) parsedThreads.add(archived)
+                        }
                         rawShellThreads = parsedThreads
                         // On-demand rows are read again for this snapshot; a complete shell has no cut.
                         shellExtras.clear(); familiesRead.clear(); olderCountJob?.cancel(); olderCountJob = null; shellSnapshots++
@@ -6204,6 +6214,7 @@ private const val PREFETCH_THREAD_LIMIT = 4
 private const val MAX_THREAD_SNAPSHOT_BYTES = 512 * 1024
 private const val USAGE_CACHE_MAX_ENTRIES = 16
 private const val INCREMENTAL_SNAPSHOT_EMIT_INTERVAL_MS = 1_000L
+private const val MAX_SNAPSHOT_JSON_DEPTH = 64
 
 private class BoundedByteArrayOutputStream(private val maxBytes: Int) : java.io.ByteArrayOutputStream(minOf(maxBytes, 16 * 1024)) {
     var overflowed = false; private set
@@ -6283,28 +6294,31 @@ private fun writeJsonStringBounded(value: String, out: BoundedByteArrayOutputStr
     return out.appendAscii('"'.code)
 }
 
-private fun writeJsonElementBounded(element: JsonElement, out: BoundedByteArrayOutputStream): Boolean = when (element) {
-    is JsonNull -> out.appendAscii("null")
-    is JsonPrimitive -> if (element.isString) writeJsonStringBounded(element.content, out) else out.appendAscii(element.content)
-    is JsonArray -> {
-        if (!out.appendAscii('['.code)) return false
-        for (i in element.indices) {
-            if (i > 0 && !out.appendAscii(','.code)) return false
-            if (!writeJsonElementBounded(element[i], out)) return false
+private fun writeJsonElementBounded(element: JsonElement, out: BoundedByteArrayOutputStream, depth: Int = 0): Boolean {
+    if (depth > MAX_SNAPSHOT_JSON_DEPTH) return false
+    return when (element) {
+        is JsonNull -> out.appendAscii("null")
+        is JsonPrimitive -> if (element.isString) writeJsonStringBounded(element.content, out) else out.appendAscii(element.content)
+        is JsonArray -> {
+            if (!out.appendAscii('['.code)) return false
+            for (i in element.indices) {
+                if (i > 0 && !out.appendAscii(','.code)) return false
+                if (!writeJsonElementBounded(element[i], out, depth + 1)) return false
+            }
+            out.appendAscii(']'.code)
         }
-        out.appendAscii(']'.code)
-    }
-    is JsonObject -> {
-        if (!out.appendAscii('{'.code)) return false
-        var first = true
-        for ((k, v) in element) {
-            if (!first && !out.appendAscii(','.code)) return false
-            first = false
-            if (!writeJsonStringBounded(k, out)) return false
-            if (!out.appendAscii(':'.code)) return false
-            if (!writeJsonElementBounded(v, out)) return false
+        is JsonObject -> {
+            if (!out.appendAscii('{'.code)) return false
+            var first = true
+            for ((k, v) in element) {
+                if (!first && !out.appendAscii(','.code)) return false
+                first = false
+                if (!writeJsonStringBounded(k, out)) return false
+                if (!out.appendAscii(':'.code)) return false
+                if (!writeJsonElementBounded(v, out, depth + 1)) return false
+            }
+            out.appendAscii('}'.code)
         }
-        out.appendAscii('}'.code)
     }
 }
 private val WHITESPACE_REGEX = Regex("\\s+")

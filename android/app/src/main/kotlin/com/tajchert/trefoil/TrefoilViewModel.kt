@@ -213,7 +213,7 @@ class TrefoilViewModel internal constructor(
     val newThreadComposerDrafts: StateFlow<Map<ComposerDraftKey, ComposerDraft>> = composerDraftStore.records
         .map { all -> all.filterKeys { it is ComposerDraftKey.NewThread } }.distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
-    private val replyPreviewCache = HashMap<ComposerDraftKey, Pair<String, String>>()
+    private val replyPreviewCache = java.util.concurrent.ConcurrentHashMap<ComposerDraftKey, Pair<String, String>>()
     /** Reply drafts with content reduced to their first line (the thread-row preview); unchanged while typing past it. */
     val replyDraftPreviews: StateFlow<Map<ComposerDraftKey, ComposerDraft>> = composerDraftStore.drafts
         .map { all ->
@@ -1333,7 +1333,7 @@ class TrefoilViewModel internal constructor(
                 }
                 if (threadSnapshotGeneration.get() != latest.generation) continue
                 if (_environments.value.none { it.id == latest.environmentId }) continue
-                val bytes = client.exportThreadSnapshot(latest.environmentId, latest.threadId) ?: continue
+                val bytes = runCatching { client.exportThreadSnapshot(latest.environmentId, latest.threadId) }.getOrNull() ?: continue
                 if (threadSnapshotGeneration.get() != latest.generation) continue
                 if (_environments.value.none { it.id == latest.environmentId }) continue
                 threadSnapshotStore.writeAsync(latest.environmentId, latest.threadId, bytes)

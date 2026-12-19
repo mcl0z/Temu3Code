@@ -665,7 +665,7 @@ internal fun Conversation(
     SideEffect {
         if (awaitingRows[0] && entries.isNotEmpty()) {
             awaitingRows[0] = false
-            if (followingState.value) list.requestScrollToItem(endIndex)
+            if (followingState.value) list.requestScrollToItem(endIndex, Int.MAX_VALUE / 2)
         }
     }
     LaunchedEffect(list) {
@@ -673,8 +673,6 @@ internal fun Conversation(
             if (scrolling) {
                 if (!bottom) followingState.value = false
                 else if (!list.canScrollForward) followingState.value = true
-            } else if (!bottom && followingState.value) {
-                followingState.value = false
             }
         }
     }
@@ -726,9 +724,13 @@ internal fun Conversation(
     val backgroundWorkItemCount = backgroundWork?.items?.size ?: 0
     val providerStartingShown = providerStartingUi != null
     val optimisticMessageId = optimisticMessage?.id
-    val latestActiveBottomFollow by rememberUpdatedState(
-        streaming || state.activeRunId != null || optimisticMessage != null || providerStartingShown,
-    )
+    // Submitting a new message always re-engages bottom follow so the reader jumps straight to the latest turn.
+    LaunchedEffect(optimisticMessageId) {
+        if (optimisticMessageId != null) {
+            followingState.value = true
+            autoFollowSignals.trySend(Unit)
+        }
+    }
     // Keyed only on tail signals (never total entriesSize), so prepending older history pages never yanks to the bottom.
     remember(
         lastEntryKey,
@@ -771,7 +773,7 @@ internal fun Conversation(
                     val overflow = (last.offset + last.size + info.afterContentPadding) - info.viewportEndOffset
                     if (overflow > 0) overflow else null
                 }
-                last.index == total - 2 && list.canScrollForward && latestActiveBottomFollow -> -1
+                last.index == total - 2 && list.canScrollForward -> -1
                 else -> null
             }
         }.collect { sample ->

@@ -157,22 +157,22 @@ class SshTunnel internal constructor(private val client: SSHClient, val hostKey:
         /** Bounded daemon pool for outer async SSH commands, separated from stream drainers to avoid nested starvation. */
         val commandPool: ExecutorService = ThreadPoolExecutor(
             0,
-            16,
+            32,
             60L,
             TimeUnit.SECONDS,
             SynchronousQueue(),
             ThreadFactory { task -> Thread(task, "trefoil-ssh-cmd").apply { isDaemon = true } },
-            ThreadPoolExecutor.CallerRunsPolicy(),
+            ThreadPoolExecutor.AbortPolicy(),
         )
-        /** Bounded daemon pool for draining SSH exec stdout/stderr without starving nested command tasks. */
+        /** Elastic daemon pool for draining SSH exec stdout/stderr; never runs on caller thread so stdout/stderr cannot deadlock. */
         val outputPool: ExecutorService = ThreadPoolExecutor(
             0,
-            16,
+            64,
             60L,
             TimeUnit.SECONDS,
             SynchronousQueue(),
             ThreadFactory { task -> Thread(task, "trefoil-ssh-output").apply { isDaemon = true } },
-            ThreadPoolExecutor.CallerRunsPolicy(),
+            ThreadPoolExecutor.AbortPolicy(),
         )
     }
 

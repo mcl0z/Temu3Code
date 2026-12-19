@@ -141,7 +141,7 @@ class HtmlRenderLoader internal constructor(
         val deferred = ownedDeferred ?: return activeDeferred.await()
 
         val limit = if (allowOversized) effectiveOversizedCap else maxSourceBytes
-        val initialCapacity = knownSize?.takeIf { it in 1L..limit }?.toInt() ?: INITIAL_BUFFER_BYTES
+        val initialCapacity = knownSize?.takeIf { it in 1L..limit }?.coerceAtMost(MAX_INITIAL_BUFFER_BYTES.toLong())?.toInt() ?: INITIAL_BUFFER_BYTES
         val sink = LimitedSink(limit, initialCapacity) { isCurrent(environmentId, threadId) }
         var result: HtmlRenderFetch = HtmlRenderFetch.NotCurrent
         try {
@@ -208,12 +208,14 @@ class HtmlRenderLoader internal constructor(
     )
 
     private class DirectByteArrayOutputStream(initialSize: Int) : ByteArrayOutputStream(initialSize) {
+        @Synchronized
         fun toUtf8StringAndRelease(): String {
             val text = String(buf, 0, count, Charsets.UTF_8)
             release()
             return text
         }
 
+        @Synchronized
         fun release() {
             buf = EMPTY_BYTES
             count = 0
@@ -243,6 +245,7 @@ class HtmlRenderLoader internal constructor(
         const val MAX_OVERSIZED_HTML_BYTES = 50L * 1024 * 1024
         const val CACHE_BYTES = 8 * 1024 * 1024
         private const val INITIAL_BUFFER_BYTES = 8 * 1024
+        private const val MAX_INITIAL_BUFFER_BYTES = 256 * 1024
         private val EMPTY_BYTES = ByteArray(0)
     }
 }

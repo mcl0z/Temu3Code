@@ -114,7 +114,7 @@ class InlineImageLoader(
                 cached(reference, environmentId, threadId)?.let { return@withPermit InlineImageFetch.Ready(it) }
                 if (!isCurrent(environmentId, threadId)) return@withPermit InlineImageFetch.Failed
                 val limit = if (allowOversized) effectiveOversizedCap else maxSourceBytes
-                val initialCapacity = knownSize?.takeIf { it in 1L..limit }?.toInt() ?: INITIAL_BUFFER_BYTES
+                val initialCapacity = knownSize?.takeIf { it in 1L..limit }?.coerceAtMost(MAX_INITIAL_BUFFER_BYTES.toLong())?.toInt() ?: INITIAL_BUFFER_BYTES
                 val sink = LimitedSink(limit, initialCapacity) { isCurrent(environmentId, threadId) }
                 try {
                     client.downloadFile(reference, sink, environmentId, threadId)
@@ -147,12 +147,14 @@ class InlineImageLoader(
     }
 
     private class DirectByteArrayOutputStream(initialSize: Int) : ByteArrayOutputStream(initialSize) {
+        @Synchronized
         fun takeBytes(): ByteArray {
             val out = if (count == buf.size) buf else buf.copyOf(count)
             release()
             return out
         }
 
+        @Synchronized
         fun release() {
             buf = EMPTY_BYTES
             count = 0
@@ -187,6 +189,7 @@ class InlineImageLoader(
         const val MAX_EDGE_PX = 1600
         private const val MAX_CONCURRENT_LOADS = 3
         private const val INITIAL_BUFFER_BYTES = 8 * 1024
+        private const val MAX_INITIAL_BUFFER_BYTES = 256 * 1024
         private val EMPTY_BYTES = ByteArray(0)
     }
 }

@@ -1025,6 +1025,7 @@ class MultiMachineInboxController(
             }
             if (loaded.isEmpty()) return@launch
             var anyChanged = false
+            val toRestore = ArrayList<Pair<T3Client, CachedShell>>()
             synchronized(lock) {
                 val validIds = savedEnvironments.mapTo(HashSet()) { it.id }
                 for ((id, shell) in loaded) {
@@ -1036,10 +1037,13 @@ class MultiMachineInboxController(
                     }
                     val pooledClient = liveSessions[id]?.handle?.client
                     if (pooledClient != null && !pooledClient.state.value.shellLoaded) {
-                        pooledClient.restoreShell(shell)
+                        toRestore.add(pooledClient to shell)
                         anyChanged = true
                     }
                 }
+            }
+            for ((pooledClient, shell) in toRestore) {
+                pooledClient.restoreShell(shell)
             }
             if (anyChanged) {
                 recompute()
@@ -1260,6 +1264,7 @@ class MultiMachineInboxController(
                         if (elapsed < 0L) 0L else (STREAM_RECOMPUTE_THROTTLE_MS - elapsed).coerceAtLeast(0L)
                     }
                     if (remaining > 0L) delay(remaining)
+                    // Drain any signal already queued before we start recompute(); signals arriving after stay queued.
                     throttledRecomputeChannel.tryReceive()
                     recompute()
                 }
