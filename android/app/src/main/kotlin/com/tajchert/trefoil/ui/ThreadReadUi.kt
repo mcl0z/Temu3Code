@@ -30,7 +30,11 @@ private const val UNREAD_DEFAULT_WINDOW_MILLIS = 24L * 60L * 60L * 1000L
 @Immutable
 internal data class ThreadReadUi(
     val readWatermarks: Map<String, Long> = emptyMap(),
+    val recentPromotions: Map<String, Long> = emptyMap(),
     val onMarkRead: (environmentId: String, threadId: String, atMillis: Long) -> Unit = { _, _, _ -> },
+    val onPromoteUnreadToRecent: (environmentId: String, threadId: String, atMillis: Long, floorMillis: Long) -> Unit = { envId, tid, at, _ ->
+        onMarkRead(envId, tid, at)
+    },
 )
 
 internal val LocalThreadReadUi = compositionLocalOf { ThreadReadUi() }
@@ -39,6 +43,76 @@ internal fun threadReadKey(environmentId: String, threadId: String): String = "$
 
 internal fun parseThreadTimestampMillis(value: String?): Long =
     value?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() } ?: 0L
+
+/** Reference activity timestamp (epoch millis) used when comparing a thread against unread-to-recent promotions. */
+internal fun threadRecentSortMillis(thread: ThreadSummary): Long =
+    maxOf(
+        parseThreadTimestampMillis(thread.updatedAt),
+        parseThreadTimestampMillis(thread.latestRunCompletedAt),
+        parseThreadTimestampMillis(thread.createdAt),
+    )
+
+/** Maximum activity timestamp across [threads] so a newly promoted unread thread always lands at index 0 of Recent. */
+internal fun maxRecentSortMillis(threads: List<ThreadSummary>): Long {
+    var maxTs = 0L
+    for (i in threads.indices) {
+        val ts = threadRecentSortMillis(threads[i])
+        if (ts > maxTs) maxTs = ts
+    }
+    return maxTs
+}
+
+/**
+ * Computes a strictly monotonic promotion rank guaranteed to beat [existingMaxPromotion],
+ * [floorMillis] (to survive server/client clock skew), and [nowMillis].
+ */
+internal fun nextRecentPromotionOrder(
+    nowMillis: Long,
+    existingMaxPromotion: Long,
+    floorMillis: Long = 0L,
+): Long = maxOf(
+    nowMillis.coerceAtLeast(1L),
+    if (existingMaxPromotion > 0L) existingMaxPromotion + 1L else 0L,
+    if (floorMillis > 0L) floorMillis + 1L else 0L,
+)
+
+private data class PromotedRecentItem<T>(
+    val item: T,
+    val effectiveTs: Long,
+    val originalIndex: Int,
+)
+
+/**
+ * Reorders threads inside the "Recent" shelf so items clicked out of "Unread" move to the top in
+ * most-recently-opened order (LIFO: latest clicked unread lands first, previous one shifts to second, etc.),
+ * while still letting genuinely newer activity overtake older promotions naturally.
+ */
+internal fun <T> orderRecentEntriesWithPromotions(
+    items: List<T>,
+    recentPromotions: Map<String, Long>,
+    keyOf: (T) -> String?,
+    activityMillisOf: (T) -> Long,
+): List<T> {
+    if (items.size <= 1 || recentPromotions.isEmpty()) return items
+    var hasPromoted = false
+    for (i in items.indices) {
+        val k = keyOf(items[i])
+        if (k != null && recentPromotions.containsKey(k)) {
+            hasPromoted = true
+            break
+        }
+    }
+    if (!hasPromoted) return items
+    val ranked = ArrayList<PromotedRecentItem<T>>(items.size)
+    for (i in items.indices) {
+        val item = items[i]
+        val promo = keyOf(item)?.let { recentPromotions[it] } ?: 0L
+        val effective = maxOf(activityMillisOf(item), promo)
+        ranked.add(PromotedRecentItem(item, effective, i))
+    }
+    ranked.sortWith(compareByDescending<PromotedRecentItem<T>> { it.effectiveTs }.thenBy { it.originalIndex })
+    return ranked.map { it.item }
+}
 
 /**
  * Returns the completion timestamp (epoch millis) when the agent finished work on [thread]

@@ -633,7 +633,7 @@ class MainActivity : ComponentActivity() {
                 onClearPeerLinksBanner = model.peerLinks::clearBanner,
                 providerActionBusy = providerActionBusy,
                 settingsNotice = settingsNotice,
-                appVersionLabel = "v0.37.37",
+                appVersionLabel = "v0.37.38",
             )
         }
         val canDownload = state.connection == com.tajchert.trefoil.core.model.ConnectionStatus.Connected && (state.canRead || state.canWrite)
@@ -980,10 +980,13 @@ private fun ProvideStandardLocals(
         )
     }
     val threadReadWatermarks by model.threadReadWatermarks.collectAsStateWithLifecycle()
-    val threadReadUi = remember(threadReadWatermarks, model) {
+    val recentUnreadPromotions by model.recentUnreadPromotions.collectAsStateWithLifecycle()
+    val threadReadUi = remember(threadReadWatermarks, recentUnreadPromotions, model) {
         com.tajchert.trefoil.ui.ThreadReadUi(
             readWatermarks = threadReadWatermarks,
+            recentPromotions = recentUnreadPromotions,
             onMarkRead = model::markThreadRead,
+            onPromoteUnreadToRecent = model::promoteUnreadToRecent,
         )
     }
     val answersPending by model.answersPending.collectAsStateWithLifecycle()
@@ -1089,10 +1092,13 @@ private fun ProvideWatchLocals(
         )
     }
     val threadReadWatermarks by model.threadReadWatermarks.collectAsStateWithLifecycle()
-    val threadReadUi = remember(threadReadWatermarks, model) {
+    val recentUnreadPromotions by model.recentUnreadPromotions.collectAsStateWithLifecycle()
+    val threadReadUi = remember(threadReadWatermarks, recentUnreadPromotions, model) {
         com.tajchert.trefoil.ui.ThreadReadUi(
             readWatermarks = threadReadWatermarks,
+            recentPromotions = recentUnreadPromotions,
             onMarkRead = model::markThreadRead,
+            onPromoteUnreadToRecent = model::promoteUnreadToRecent,
         )
     }
     val answersPending by model.answersPending.collectAsStateWithLifecycle()

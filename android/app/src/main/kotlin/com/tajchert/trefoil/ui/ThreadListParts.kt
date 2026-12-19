@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -1481,6 +1482,7 @@ internal fun ThreadRow(
     selectable: Boolean = true,
     unread: Boolean = false,
     inRecentShelf: Boolean = false,
+    justMovedToRecent: Boolean = false,
     canMarkRead: Boolean = false,
     onMarkRead: ((ThreadSummary) -> Unit)? = null,
     canEditGroup: Boolean = false,
@@ -1695,6 +1697,14 @@ internal fun ThreadRow(
             val projectLabel = project?.title?.takeIf { it.isNotBlank() }
             val branchLabel = thread.branch?.takeIf { it.isNotBlank() }
             val selectedBorderColor = if (tabletChrome && !selectionMode && selected) c.line.copy(alpha = 0.85f) else Color.Transparent
+            val moveGlowAnim = if (!animationsOff && justMovedToRecent) {
+                val glowAnim = remember { Animatable(1f) }
+                LaunchedEffect(Unit) {
+                    glowAnim.snapTo(1f)
+                    glowAnim.animateTo(0f, tween(durationMillis = 620, easing = FastOutSlowInEasing))
+                }
+                glowAnim
+            } else null
 
             Box(Modifier.fillMaxWidth()
                 .semantics {
@@ -1724,9 +1734,23 @@ internal fun ThreadRow(
                                 if (bg.alpha > 0f) {
                                     drawRoundRect(color = bg, cornerRadius = cornerRadius)
                                 }
+                                val glow = moveGlowAnim?.value ?: 0f
+                                if (glow > 0.01f) {
+                                    drawRoundRect(
+                                        color = c.accent.copy(alpha = 0.16f * glow),
+                                        cornerRadius = cornerRadius,
+                                    )
+                                }
                                 if (selectedBorderColor.alpha > 0f) {
                                     drawRoundRect(
                                         color = selectedBorderColor,
+                                        cornerRadius = cornerRadius,
+                                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = strokePx),
+                                    )
+                                }
+                                if (glow > 0.01f) {
+                                    drawRoundRect(
+                                        color = c.accent.copy(alpha = 0.55f * glow),
                                         cornerRadius = cornerRadius,
                                         style = androidx.compose.ui.graphics.drawscope.Stroke(width = strokePx),
                                     )

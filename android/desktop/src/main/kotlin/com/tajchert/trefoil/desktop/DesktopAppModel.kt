@@ -115,8 +115,10 @@ internal class DesktopAppModel(
     val pinnedBrowserHeaderThreads: StateFlow<Set<String>> = _pinnedBrowserHeaderThreads.asStateFlow()
     private val _hiddenBrowserHeaderThreads = MutableStateFlow(loadCsvSetPref("hidden_browser_header_threads"))
     val hiddenBrowserHeaderThreads: StateFlow<Set<String>> = _hiddenBrowserHeaderThreads.asStateFlow()
-    private val _threadReadWatermarks = MutableStateFlow(loadThreadReadWatermarks())
+    private val _threadReadWatermarks = MutableStateFlow(loadTimestampMapPref("thread_read_watermarks"))
     val threadReadWatermarks: StateFlow<Map<String, Long>> = _threadReadWatermarks.asStateFlow()
+    private val _recentUnreadPromotions = MutableStateFlow(loadTimestampMapPref("thread_recent_promotions"))
+    val recentUnreadPromotions: StateFlow<Map<String, Long>> = _recentUnreadPromotions.asStateFlow()
     private val answerSubmissions = AnswerSubmissions().also { guard ->
         scope.launch {
             state
@@ -258,8 +260,8 @@ internal class DesktopAppModel(
         }
     }
 
-    private fun loadThreadReadWatermarks(): Map<String, Long> {
-        val raw = prefs.getString("thread_read_watermarks").orEmpty()
+    private fun loadTimestampMapPref(prefKey: String): Map<String, Long> {
+        val raw = prefs.getString(prefKey).orEmpty()
         if (raw.isBlank()) return emptyMap()
         val result = LinkedHashMap<String, Long>()
         raw.lineSequence().forEach { line ->
@@ -286,6 +288,45 @@ internal class DesktopAppModel(
         } else updated
         _threadReadWatermarks.value = bounded
         prefs.setString("thread_read_watermarks", bounded.entries.joinToString("\n") { "${it.key}=${it.value}" })
+    }
+
+    fun promoteUnreadToRecent(environmentId: String, threadId: String, atMillis: Long, floorMillis: Long) {
+        if (environmentId.isBlank() || threadId.isBlank()) return
+        val key = com.tajchert.trefoil.ui.threadReadKey(environmentId, threadId)
+        val currentPromos = _recentUnreadPromotions.value
+        val maxExistingPromo = currentPromos.values.maxOrNull() ?: 0L
+        val promoRank = com.tajchert.trefoil.ui.nextRecentPromotionOrder(
+            nowMillis = System.currentTimeMillis(),
+            existingMaxPromotion = maxExistingPromo,
+            floorMillis = floorMillis,
+        )
+        val updatedPromos = LinkedHashMap(currentPromos)
+        updatedPromos[key] = promoRank
+        val boundedPromos = if (updatedPromos.size > 200) {
+            updatedPromos.entries.sortedByDescending { it.value }.take(200).associate { it.key to it.value }
+        } else updatedPromos
+        _recentUnreadPromotions.value = boundedPromos
+
+        var boundedMarks = _threadReadWatermarks.value
+        var marksChanged = false
+        if (atMillis > 0L) {
+            val existing = boundedMarks[key] ?: 0L
+            if (atMillis > existing) {
+                val updatedMarks = LinkedHashMap(boundedMarks)
+                updatedMarks[key] = atMillis
+                boundedMarks = if (updatedMarks.size > 500) {
+                    updatedMarks.entries.sortedByDescending { it.value }.take(500).associate { it.key to it.value }
+                } else updatedMarks
+                _threadReadWatermarks.value = boundedMarks
+                marksChanged = true
+            }
+        }
+        prefs.edit { map ->
+            map["thread_recent_promotions"] = boundedPromos.entries.joinToString("\n") { "${it.key}=${it.value}" }
+            if (marksChanged) {
+                map["thread_read_watermarks"] = boundedMarks.entries.joinToString("\n") { "${it.key}=${it.value}" }
+            }
+        }
     }
 
     fun consumeOpenedThread() {

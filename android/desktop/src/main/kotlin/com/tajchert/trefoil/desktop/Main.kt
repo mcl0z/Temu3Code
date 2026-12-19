@@ -397,10 +397,13 @@ private fun ProvideDynamicDesktopLocals(
         )
     }
     val threadReadWatermarks by model.threadReadWatermarks.collectAsState()
-    val threadReadUi = remember(threadReadWatermarks, model) {
+    val recentUnreadPromotions by model.recentUnreadPromotions.collectAsState()
+    val threadReadUi = remember(threadReadWatermarks, recentUnreadPromotions, model) {
         com.tajchert.trefoil.ui.ThreadReadUi(
             readWatermarks = threadReadWatermarks,
+            recentPromotions = recentUnreadPromotions,
             onMarkRead = model::markThreadRead,
+            onPromoteUnreadToRecent = model::promoteUnreadToRecent,
         )
     }
     val answersPending by model.answersPending.collectAsState()
@@ -530,7 +533,7 @@ private fun DesktopAppContent(
             onClearPeerLinksBanner = model.peerLinks::clearBanner,
             providerActionBusy = providerActionBusy,
             settingsNotice = settingsNotice,
-            appVersionLabel = "v0.37.37",
+            appVersionLabel = "v0.37.38",
         )
     }
 

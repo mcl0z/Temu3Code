@@ -395,6 +395,8 @@ class TrefoilViewModel internal constructor(
     val hiddenBrowserHeaderThreads: StateFlow<Set<String>> = _hiddenBrowserHeaderThreads.asStateFlow()
     private val _threadReadWatermarks = MutableStateFlow(loadThreadReadWatermarks())
     val threadReadWatermarks: StateFlow<Map<String, Long>> = _threadReadWatermarks.asStateFlow()
+    private val _recentUnreadPromotions = MutableStateFlow(loadTimestampMapPref(THREAD_RECENT_PROMOTIONS_KEY))
+    val recentUnreadPromotions: StateFlow<Map<String, Long>> = _recentUnreadPromotions.asStateFlow()
     private val answerSubmissions = AnswerSubmissions().also { guard ->
         viewModelScope.launch {
             state
@@ -578,8 +580,8 @@ class TrefoilViewModel internal constructor(
             .apply()
     }
 
-    private fun loadThreadReadWatermarks(): Map<String, Long> {
-        val raw = prefs.getString(THREAD_READ_WATERMARKS_KEY, null).orEmpty()
+    private fun loadTimestampMapPref(prefKey: String): Map<String, Long> {
+        val raw = prefs.getString(prefKey, null).orEmpty()
         if (raw.isBlank()) return emptyMap()
         val result = LinkedHashMap<String, Long>()
         raw.lineSequence().forEach { line ->
@@ -592,6 +594,9 @@ class TrefoilViewModel internal constructor(
         }
         return result
     }
+
+    private fun loadThreadReadWatermarks(): Map<String, Long> =
+        loadTimestampMapPref(THREAD_READ_WATERMARKS_KEY)
 
     private var watermarkPersistJob: Job? = null
     private val watchCacheIo = Dispatchers.IO.limitedParallelism(1)
@@ -632,9 +637,25 @@ class TrefoilViewModel internal constructor(
     private fun flushThreadReadWatermarksNow() {
         watermarkPersistJob?.cancel()
         watermarkPersistJob = null
-        val snapshot = _threadReadWatermarks.value
-        val serialized = snapshot.entries.joinToString("\n") { "${it.key}=${it.value}" }
-        prefs.edit().putString(THREAD_READ_WATERMARKS_KEY, serialized).apply()
+        val watermarksSerialized = _threadReadWatermarks.value.entries.joinToString("\n") { "${it.key}=${it.value}" }
+        val promosSerialized = _recentUnreadPromotions.value.entries.joinToString("\n") { "${it.key}=${it.value}" }
+        prefs.edit()
+            .putString(THREAD_READ_WATERMARKS_KEY, watermarksSerialized)
+            .putString(THREAD_RECENT_PROMOTIONS_KEY, promosSerialized)
+            .apply()
+    }
+
+    private fun scheduleThreadReadPersist() {
+        watermarkPersistJob?.cancel()
+        watermarkPersistJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(1_500L)
+            val watermarksSerialized = _threadReadWatermarks.value.entries.joinToString("\n") { "${it.key}=${it.value}" }
+            val promosSerialized = _recentUnreadPromotions.value.entries.joinToString("\n") { "${it.key}=${it.value}" }
+            prefs.edit()
+                .putString(THREAD_READ_WATERMARKS_KEY, watermarksSerialized)
+                .putString(THREAD_RECENT_PROMOTIONS_KEY, promosSerialized)
+                .apply()
+        }
     }
 
     fun markThreadRead(environmentId: String, threadId: String, atMillis: Long) {
@@ -649,12 +670,41 @@ class TrefoilViewModel internal constructor(
             updated.entries.sortedByDescending { it.value }.take(500).associate { it.key to it.value }
         } else updated
         _threadReadWatermarks.value = bounded
-        watermarkPersistJob?.cancel()
-        watermarkPersistJob = viewModelScope.launch(Dispatchers.IO) {
-            delay(1_500L)
-            val serialized = _threadReadWatermarks.value.entries.joinToString("\n") { "${it.key}=${it.value}" }
-            prefs.edit().putString(THREAD_READ_WATERMARKS_KEY, serialized).apply()
+        scheduleThreadReadPersist()
+    }
+
+    /**
+     * Marks an unread thread as read and promotes it to the top of the "Recent" shelf in a single
+     * UI turn (updating promotion order before read watermark so the list animates directly to index 0).
+     */
+    fun promoteUnreadToRecent(environmentId: String, threadId: String, atMillis: Long, floorMillis: Long) {
+        if (environmentId.isBlank() || threadId.isBlank()) return
+        val key = com.tajchert.trefoil.ui.threadReadKey(environmentId, threadId)
+        val currentPromos = _recentUnreadPromotions.value
+        val maxExistingPromo = currentPromos.values.maxOrNull() ?: 0L
+        val promoRank = com.tajchert.trefoil.ui.nextRecentPromotionOrder(
+            nowMillis = System.currentTimeMillis(),
+            existingMaxPromotion = maxExistingPromo,
+            floorMillis = floorMillis,
+        )
+        val updatedPromos = LinkedHashMap(currentPromos)
+        updatedPromos[key] = promoRank
+        _recentUnreadPromotions.value = if (updatedPromos.size > 200) {
+            updatedPromos.entries.sortedByDescending { it.value }.take(200).associate { it.key to it.value }
+        } else updatedPromos
+
+        if (atMillis > 0L) {
+            val currentMarks = _threadReadWatermarks.value
+            val existing = currentMarks[key] ?: 0L
+            if (atMillis > existing) {
+                val updatedMarks = LinkedHashMap(currentMarks)
+                updatedMarks[key] = atMillis
+                _threadReadWatermarks.value = if (updatedMarks.size > 500) {
+                    updatedMarks.entries.sortedByDescending { it.value }.take(500).associate { it.key to it.value }
+                } else updatedMarks
+            }
         }
+        scheduleThreadReadPersist()
     }
 
     private fun markVisibleThreadReadIfNeeded() {
@@ -2697,8 +2747,17 @@ class TrefoilViewModel internal constructor(
         purgeWatchCacheForEnvironment(environment.id)
         val envPrefix = "${environment.id}:"
         val remainingWatermarks = _threadReadWatermarks.value.filterKeys { !it.startsWith(envPrefix) }
+        val remainingPromos = _recentUnreadPromotions.value.filterKeys { !it.startsWith(envPrefix) }
+        var readStateChanged = false
         if (remainingWatermarks.size != _threadReadWatermarks.value.size) {
             _threadReadWatermarks.value = remainingWatermarks
+            readStateChanged = true
+        }
+        if (remainingPromos.size != _recentUnreadPromotions.value.size) {
+            _recentUnreadPromotions.value = remainingPromos
+            readStateChanged = true
+        }
+        if (readStateChanged) {
             flushThreadReadWatermarksNow()
         }
         if (pendingOpen?.environmentId == environment.id) dropPendingOpen()
@@ -3173,6 +3232,7 @@ class TrefoilViewModel internal constructor(
         const val PINNED_BROWSER_HEADER_THREADS_KEY = "pinned_browser_header_threads"
         const val HIDDEN_BROWSER_HEADER_THREADS_KEY = "hidden_browser_header_threads"
         const val THREAD_READ_WATERMARKS_KEY = "thread_read_watermarks"
+        const val THREAD_RECENT_PROMOTIONS_KEY = "thread_recent_promotions"
         const val THREAD_ICON_PREFIX = "thread_icon_"
         const val THREAD_SNAPSHOT_SAVE_DEBOUNCE_MS = 1_500L
         const val KEEP_CONNECTED = "keepConnectedInBackground"

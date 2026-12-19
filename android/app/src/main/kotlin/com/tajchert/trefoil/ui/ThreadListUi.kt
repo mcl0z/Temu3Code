@@ -44,6 +44,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.tajchert.trefoil.ui.shell.RegisterShortcut
 import com.tajchert.trefoil.ui.shell.ShortcutId
 import com.tajchert.trefoil.ui.adaptive.LocalCompactHeight
@@ -565,8 +566,11 @@ private val defaultExpanded = listOf("Drafts", "Needs you", "Pinned", "Working",
 internal fun splitUnreadFromRecentSections(
     sections: List<ThreadSection>,
     unreadIds: Set<String>,
+    environmentId: String? = null,
+    recentPromotions: Map<String, Long> = emptyMap(),
 ): List<ThreadSection> {
-    if (unreadIds.isEmpty()) return sections
+    val hasPromotions = !environmentId.isNullOrBlank() && recentPromotions.isNotEmpty()
+    if (unreadIds.isEmpty() && !hasPromotions) return sections
     val out = ArrayList<ThreadSection>(sections.size + 1)
     for (section in sections) {
         if (section.title != "Recent" || section.folded) {
@@ -579,7 +583,17 @@ internal fun splitUnreadFromRecentSections(
             if (thread.id in unreadIds) unread.add(thread) else read.add(thread)
         }
         if (unread.isNotEmpty()) out.add(ThreadSection("Unread", normalizeThreadSectionGroups(unread)))
-        if (read.isNotEmpty()) out.add(section.copy(threads = normalizeThreadSectionGroups(read)))
+        if (read.isNotEmpty()) {
+            val orderedRead = if (hasPromotions) {
+                orderRecentEntriesWithPromotions(
+                    items = read,
+                    recentPromotions = recentPromotions,
+                    keyOf = { threadReadKey(environmentId!!, it.id) },
+                    activityMillisOf = ::threadRecentSortMillis,
+                )
+            } else read
+            out.add(section.copy(threads = normalizeThreadSectionGroups(orderedRead)))
+        }
     }
     return out
 }
@@ -588,8 +602,9 @@ internal fun splitUnreadFromRecentSections(
 internal fun splitUnreadFromScopedSections(
     sections: List<ScopedThreadSection>,
     unreadKeys: Set<String>,
+    recentPromotions: Map<String, Long> = emptyMap(),
 ): List<ScopedThreadSection> {
-    if (unreadKeys.isEmpty()) return sections
+    if (unreadKeys.isEmpty() && recentPromotions.isEmpty()) return sections
     val out = ArrayList<ScopedThreadSection>(sections.size + 1)
     for (section in sections) {
         if (section.title != "Recent" || section.folded) {
@@ -602,7 +617,15 @@ internal fun splitUnreadFromScopedSections(
             if (entry.stableKey in unreadKeys) unread.add(entry) else read.add(entry)
         }
         if (unread.isNotEmpty()) out.add(ScopedThreadSection("Unread", unread))
-        if (read.isNotEmpty()) out.add(section.copy(entries = read))
+        if (read.isNotEmpty()) {
+            val orderedRead = orderRecentEntriesWithPromotions(
+                items = read,
+                recentPromotions = recentPromotions,
+                keyOf = { it.stableKey },
+                activityMillisOf = { threadRecentSortMillis(it.thread) },
+            )
+            out.add(section.copy(entries = orderedRead))
+        }
     }
     return out
 }
@@ -1062,8 +1085,11 @@ internal fun ThreadList(
             ?: emptySet()
     }
     val recentUnreadCount = recentUnreadIds.size
-    val displaySections = remember(sections, recentUnreadIds) {
-        splitUnreadFromRecentSections(sections, recentUnreadIds)
+    val singleRecentFloorMillis = remember(recentSection) {
+        maxRecentSortMillis(recentSection?.threads.orEmpty())
+    }
+    val displaySections = remember(sections, recentUnreadIds, envId, readUi.recentPromotions) {
+        splitUnreadFromRecentSections(sections, recentUnreadIds, envId, readUi.recentPromotions)
     }
     val displayCounts = multiModel?.counts ?: counts
     val forceExpanded = trimmedQuery.isNotEmpty() || filter != ThreadFilter.All
@@ -1137,9 +1163,18 @@ internal fun ThreadList(
             .filter { isThreadUnreadInRecent(it.environmentId, it.thread, readUi.readWatermarks, now) }
             .mapTo(HashSet()) { it.stableKey }
     }
-    val multiDisplaySections = remember(multiModel?.sections, multiRecentUnreadKeys) {
+    val multiRecentFloorMillis = remember(multiModel?.sections) {
+        val entries = multiModel?.sections?.firstOrNull { it.title == "Recent" }?.entries.orEmpty()
+        var maxTs = 0L
+        for (i in entries.indices) {
+            val ts = threadRecentSortMillis(entries[i].thread)
+            if (ts > maxTs) maxTs = ts
+        }
+        maxTs
+    }
+    val multiDisplaySections = remember(multiModel?.sections, multiRecentUnreadKeys, readUi.recentPromotions) {
         val secs = multiModel?.sections ?: return@remember emptyList<ScopedThreadSection>()
-        splitUnreadFromScopedSections(secs, multiRecentUnreadKeys)
+        splitUnreadFromScopedSections(secs, multiRecentUnreadKeys, readUi.recentPromotions)
     }
     val archivedProjectsMap = remember(projects, slice.archived.projects) {
         if (slice.archived.projects.isEmpty()) projects
@@ -1331,8 +1366,31 @@ internal fun ThreadList(
     val latestSelect = rememberUpdatedState(select)
     val latestReadUi = rememberUpdatedState(readUi)
     val latestEnvId = rememberUpdatedState(envId)
+    val latestRecentUnreadIds = rememberUpdatedState(recentUnreadIds)
+    val latestSingleRecentFloor = rememberUpdatedState(singleRecentFloorMillis)
+    val latestExpanded = rememberUpdatedState(expanded)
+    val latestOnToggleSection = rememberUpdatedState(onToggleSection)
+    val latestAnimationsOff = rememberUpdatedState(animationsOff)
     val latestOnAction = rememberUpdatedState(onAction)
     val latestOnUpdateGroup = rememberUpdatedState(onUpdateGroup)
+    var movedFromUnreadKey by remember { mutableStateOf<String?>(null) }
+    var movedFromUnreadNonce by remember { mutableIntStateOf(0) }
+    LaunchedEffect(movedFromUnreadKey, movedFromUnreadNonce) {
+        if (movedFromUnreadKey != null) {
+            delay(680L)
+            movedFromUnreadKey = null
+        }
+    }
+    fun promoteUnreadEntry(targetEnvId: String, thread: ThreadSummary, floorMillis: Long) {
+        if ("Recent" !in latestExpanded.value) {
+            latestOnToggleSection.value("Recent")
+        }
+        if (!latestAnimationsOff.value) {
+            movedFromUnreadKey = threadReadKey(targetEnvId, thread.id)
+            movedFromUnreadNonce++
+        }
+        latestReadUi.value.onPromoteUnreadToRecent(targetEnvId, thread.id, threadReadMarkTimestamp(thread), floorMillis)
+    }
     val onRowClick = remember {
         { thread: ThreadSummary ->
             val currentBulk = latestBulkSelection.value
@@ -1341,7 +1399,11 @@ internal fun ThreadList(
             } else {
                 val currentEnvId = latestEnvId.value
                 if (currentEnvId != null) {
-                    latestReadUi.value.onMarkRead(currentEnvId, thread.id, threadReadMarkTimestamp(thread))
+                    if (thread.id in latestRecentUnreadIds.value) {
+                        promoteUnreadEntry(currentEnvId, thread, latestSingleRecentFloor.value)
+                    } else {
+                        latestReadUi.value.onMarkRead(currentEnvId, thread.id, threadReadMarkTimestamp(thread))
+                    }
                 }
                 latestSelect.value(thread.id)
             }
@@ -1351,7 +1413,11 @@ internal fun ThreadList(
         { thread: ThreadSummary ->
             val currentEnvId = latestEnvId.value
             if (currentEnvId != null) {
-                latestReadUi.value.onMarkRead(currentEnvId, thread.id, threadReadMarkTimestamp(thread))
+                if (thread.id in latestRecentUnreadIds.value) {
+                    promoteUnreadEntry(currentEnvId, thread, latestSingleRecentFloor.value)
+                } else {
+                    latestReadUi.value.onMarkRead(currentEnvId, thread.id, threadReadMarkTimestamp(thread))
+                }
             }
         }
     }
@@ -1375,8 +1441,8 @@ internal fun ThreadList(
     }
     val itemPlacementSpec = remember(animationsOff) {
         if (animationsOff) null else spring<IntOffset>(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessMediumLow,
+            dampingRatio = 0.86f,
+            stiffness = 260f,
             visibilityThreshold = IntOffset.VisibilityThreshold,
         )
     }
@@ -1642,6 +1708,7 @@ internal fun ThreadList(
                                     }
                                 }
                                 val rowUnread = isUnreadSection || (isRecentSection && entry.stableKey in multiRecentUnreadKeys)
+                                val isJustMoved = !animationsOff && movedFromUnreadKey == entry.stableKey
                                 val isSwitching = !isCurrent &&
                                     inboxUi.openingEnvironmentId == entry.environmentId &&
                                     inboxUi.openingThreadId == entry.thread.id
@@ -1661,9 +1728,14 @@ internal fun ThreadList(
                                     selectable = false,
                                     unread = rowUnread,
                                     inRecentShelf = isRecentSection || isUnreadSection,
+                                    justMovedToRecent = isJustMoved,
                                     canMarkRead = rowUnread,
                                     onMarkRead = { thread ->
-                                        readUi.onMarkRead(entry.environmentId, thread.id, threadReadMarkTimestamp(thread))
+                                        if (rowUnread) {
+                                            promoteUnreadEntry(entry.environmentId, thread, multiRecentFloorMillis)
+                                        } else {
+                                            readUi.onMarkRead(entry.environmentId, thread.id, threadReadMarkTimestamp(thread))
+                                        }
                                     },
                                     canEditGroup = isCurrent && canEditGroups,
                                     onEditGroup = if (isCurrent) onRowEditGroup else null,
@@ -1671,13 +1743,19 @@ internal fun ThreadList(
                                     machineBadgeIsSsh = entry.isSsh,
                                     machineSwitching = isSwitching,
                                     actionsMenuEnabled = isCurrent,
-                                    modifier = Modifier.animateItem(
-                                        fadeInSpec = itemFadeInSpec,
-                                        placementSpec = itemPlacementSpec,
-                                        fadeOutSpec = itemFadeOutSpec,
-                                    ),
+                                    modifier = Modifier
+                                        .zIndex(if (isJustMoved) 1f else 0f)
+                                        .animateItem(
+                                            fadeInSpec = itemFadeInSpec,
+                                            placementSpec = itemPlacementSpec,
+                                            fadeOutSpec = itemFadeOutSpec,
+                                        ),
                                     onSelect = { thread ->
-                                        readUi.onMarkRead(entry.environmentId, thread.id, threadReadMarkTimestamp(thread))
+                                        if (rowUnread) {
+                                            promoteUnreadEntry(entry.environmentId, thread, multiRecentFloorMillis)
+                                        } else {
+                                            readUi.onMarkRead(entry.environmentId, thread.id, threadReadMarkTimestamp(thread))
+                                        }
                                         if (isCurrent) {
                                             select(thread.id)
                                         } else {
@@ -1879,6 +1957,7 @@ internal fun ThreadList(
                         items(section.threads, key = { "thread:${it.id}" }, contentType = { "thread" }) { thread ->
                             val rowSelectable = thread.id in selectableIdSet
                             val rowUnread = isUnreadSection || (isRecentSection && thread.id in recentUnreadIds)
+                            val isJustMoved = !animationsOff && envId != null && movedFromUnreadKey == threadReadKey(envId, thread.id)
                             ThreadRowItem(
                                 env = rowEnv,
                                 thread = thread,
@@ -1895,15 +1974,18 @@ internal fun ThreadList(
                                 selectable = rowSelectable,
                                 unread = rowUnread,
                                 inRecentShelf = isRecentSection || isUnreadSection,
+                                justMovedToRecent = isJustMoved,
                                 canMarkRead = rowUnread && envId != null,
                                 onMarkRead = onRowMarkRead,
                                 canEditGroup = canEditGroups,
                                 onEditGroup = onRowEditGroup,
-                                modifier = Modifier.animateItem(
-                                    fadeInSpec = itemFadeInSpec,
-                                    placementSpec = itemPlacementSpec,
-                                    fadeOutSpec = itemFadeOutSpec,
-                                ),
+                                modifier = Modifier
+                                    .zIndex(if (isJustMoved) 1f else 0f)
+                                    .animateItem(
+                                        fadeInSpec = itemFadeInSpec,
+                                        placementSpec = itemPlacementSpec,
+                                        fadeOutSpec = itemFadeOutSpec,
+                                    ),
                                 onSelect = onRowClick,
                             )
                         }
@@ -2078,6 +2160,7 @@ private fun ThreadRowItem(
     selectable: Boolean = true,
     unread: Boolean = false,
     inRecentShelf: Boolean = false,
+    justMovedToRecent: Boolean = false,
     canMarkRead: Boolean = false,
     onMarkRead: ((ThreadSummary) -> Unit)? = null,
     canEditGroup: Boolean = false,
@@ -2105,6 +2188,7 @@ private fun ThreadRowItem(
         selectable = selectable,
         unread = unread,
         inRecentShelf = inRecentShelf,
+        justMovedToRecent = justMovedToRecent,
         canMarkRead = canMarkRead,
         onMarkRead = onMarkRead,
         canEditGroup = canEditGroup,

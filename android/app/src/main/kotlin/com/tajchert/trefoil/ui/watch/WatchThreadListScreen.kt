@@ -204,11 +204,27 @@ internal fun WatchThreadListScreen(
         else -> tr("Connection error", "连接异常")
     }
 
+    val watchRecentFloorMillis = remember(recentThreads) { maxRecentSortMillis(recentThreads) }
+    val allSectionsWithPromotions = remember(allSections, envId, readUi.recentPromotions) {
+        if (envId.isNullOrBlank() || readUi.recentPromotions.isEmpty()) allSections
+        else allSections.map { section ->
+            if (section.title != "Recent" || section.folded) section
+            else section.copy(
+                threads = orderRecentEntriesWithPromotions(
+                    items = section.threads,
+                    recentPromotions = readUi.recentPromotions,
+                    keyOf = { threadReadKey(envId, it.id) },
+                    activityMillisOf = ::threadRecentSortMillis,
+                ),
+            )
+        }
+    }
+
     val visibleSections: List<ThreadSection> = remember(
-        filter, allSections, needsThreads, workingThreads, recentThreads, unreadIds, settledThreads, archivedThreads, olderCanLoadMore,
+        filter, allSectionsWithPromotions, needsThreads, workingThreads, recentThreads, unreadIds, settledThreads, archivedThreads, olderCanLoadMore,
     ) {
         when (filter) {
-            WatchListFilter.All -> allSections
+            WatchListFilter.All -> allSectionsWithPromotions
             WatchListFilter.NeedsYou -> listOf(ThreadSection("Needs you", needsThreads)).filter { it.threads.isNotEmpty() }
             WatchListFilter.Working -> listOf(ThreadSection("Working", workingThreads)).filter { it.threads.isNotEmpty() }
             WatchListFilter.Unread -> listOf(ThreadSection("Unread", recentThreads.filter { it.id in unreadIds })).filter { it.threads.isNotEmpty() }
@@ -310,12 +326,18 @@ internal fun WatchThreadListScreen(
 
     val currentEnvId by rememberUpdatedState(envId)
     val currentReadUi by rememberUpdatedState(readUi)
+    val currentUnreadIds by rememberUpdatedState(unreadIds)
+    val currentRecentFloor by rememberUpdatedState(watchRecentFloorMillis)
     val currentOnOpenThread by rememberUpdatedState(onOpenThread)
     val onThreadClick = remember {
         { thread: ThreadSummary ->
             val activeEnvId = currentEnvId
             if (activeEnvId != null) {
-                currentReadUi.onMarkRead(activeEnvId, thread.id, threadReadMarkTimestamp(thread))
+                if (thread.id in currentUnreadIds) {
+                    currentReadUi.onPromoteUnreadToRecent(activeEnvId, thread.id, threadReadMarkTimestamp(thread), currentRecentFloor)
+                } else {
+                    currentReadUi.onMarkRead(activeEnvId, thread.id, threadReadMarkTimestamp(thread))
+                }
             }
             currentOnOpenThread(thread)
         }
