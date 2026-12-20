@@ -136,7 +136,15 @@ class MainActivity : ComponentActivity() {
         permissionRequests.finished()
     }
     /** Every notification permission request goes through here, so one user action never opens two dialogs. */
-    private val permissionRequests: SinglePermissionRequest = SinglePermissionRequest { notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS) }
+    private val permissionRequests: SinglePermissionRequest = SinglePermissionRequest {
+        externalActivityPending = true
+        try {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } catch (e: RuntimeException) {
+            externalActivityPending = false
+            throw e
+        }
+    }
     private fun notificationPermissionGranted() = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
         checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
     private fun requestNotificationPermission() {
@@ -165,6 +173,10 @@ class MainActivity : ComponentActivity() {
         model.setAgentNotifications(enabled)
         if (enabled) requestNotificationPermission()
     }
+    private var hostAnimationsPaused by mutableStateOf(false)
+    private var activityResumed by mutableStateOf(false)
+    private var watchHighRefreshSpec by mutableStateOf(com.tajchert.trefoil.watch.WatchHighRefreshSpec())
+    private var externalActivityPending = false
     private var ignoringBatteryOptimizations by mutableStateOf(false)
     private fun queryIgnoringBatteryOptimizations(): Boolean = try {
         getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(packageName) == true
@@ -178,9 +190,11 @@ class MainActivity : ComponentActivity() {
         )
         for (intent in intents) {
             try {
+                externalActivityPending = true
                 startActivity(intent)
                 return
             } catch (_: Exception) {
+                externalActivityPending = false
                 // Fall back to app details if the watch ROM omits battery optimization settings.
             }
         }
@@ -191,13 +205,29 @@ class MainActivity : ComponentActivity() {
     }
     override fun onResume() {
         super.onResume()
+        hostAnimationsPaused = false
+        activityResumed = true
+        externalActivityPending = false
         ignoringBatteryOptimizations = queryIgnoringBatteryOptimizations()
+        watchHighRefreshSpec = com.tajchert.trefoil.watch.queryWatchHighRefreshSpec(this)
+    }
+    override fun onPause() {
+        hostAnimationsPaused = true
+        activityResumed = false
+        com.tajchert.trefoil.watch.applyWatchWindowRefreshRate(
+            window,
+            watchHighRefreshSpec,
+            com.tajchert.trefoil.watch.WatchRefreshMode.SystemDefault,
+        )
+        super.onPause()
     }
     override fun onStop() {
         model.pause()
         // While keep-alive runs, link checks and reconnect-when-online need network changes in the background too.
-        if (!model.keepAliveActive.value) unregisterNetworkCallback()
+        if (!model.keepAliveActive.value || model.noBackgroundMode.value) unregisterNetworkCallback()
+        val exitNow = model.shouldExitOnBackground() && !isChangingConfigurations && !isFinishing && !externalActivityPending
         super.onStop()
+        if (exitNow) finishAndRemoveTask()
     }
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
@@ -261,15 +291,26 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             val appearance by model.appearance.collectAsStateWithLifecycle()
+            val watchHighRefreshRate by model.watchHighRefreshRate.collectAsStateWithLifecycle()
             val watchHardware = remember { com.tajchert.trefoil.watch.isWatchHardware(this@MainActivity) }
             val roundWatch = remember { com.tajchert.trefoil.watch.isRoundWatchScreen(this@MainActivity) }
             val useWatchUi = com.tajchert.trefoil.watch.shouldUseWatchUi(this@MainActivity, appearance.watchUiMode)
             LaunchedEffect(useWatchUi) { model.setWatchMode(useWatchUi) }
+            LaunchedEffect(activityResumed, useWatchUi, watchHighRefreshRate, watchHighRefreshSpec) {
+                val mode = when {
+                    !activityResumed || !useWatchUi || !watchHighRefreshSpec.supported -> com.tajchert.trefoil.watch.WatchRefreshMode.SystemDefault
+                    watchHighRefreshRate -> com.tajchert.trefoil.watch.WatchRefreshMode.HighRefresh
+                    else -> com.tajchert.trefoil.watch.WatchRefreshMode.StandardSaver
+                }
+                com.tajchert.trefoil.watch.applyWatchWindowRefreshRate(window, watchHighRefreshSpec, mode)
+            }
             if (useWatchUi) {
                 WatchActivityRoot(
                     appearance = appearance,
                     watchHardware = watchHardware,
                     roundWatch = roundWatch,
+                    maxRefreshRateHz = watchHighRefreshSpec.maxRefreshRateHz,
+                    watchHighRefreshRate = watchHighRefreshRate,
                 )
             } else {
                 StandardActivityRoot(appearance = appearance)
@@ -282,6 +323,8 @@ class MainActivity : ComponentActivity() {
         appearance: com.tajchert.trefoil.ui.settings.ClientAppearanceSettings,
         watchHardware: Boolean,
         roundWatch: Boolean,
+        maxRefreshRateHz: Float,
+        watchHighRefreshRate: Boolean,
     ) {
         val state by model.state.collectAsStateWithLifecycle()
         val screenViewer by model.screenSessions.state.collectAsStateWithLifecycle()
@@ -393,11 +436,14 @@ class MainActivity : ComponentActivity() {
         val limitOrder by model.limitOrder.collectAsStateWithLifecycle()
         val keepConnected by model.keepConnected.collectAsStateWithLifecycle()
         val keepAliveActive by model.keepAliveActive.collectAsStateWithLifecycle()
+        val noBackgroundMode by model.noBackgroundMode.collectAsStateWithLifecycle()
         val agentNotifications by model.agentNotifications.collectAsStateWithLifecycle()
         ProvideWatchLocals(
             model = model,
             roundWatch = roundWatch,
             watchHardware = watchHardware,
+            maxRefreshRateHz = maxRefreshRateHz,
+            hostAnimationsPaused = hostAnimationsPaused,
         ) {
             com.tajchert.trefoil.ui.TrefoilTheme(
                 darkTheme = if (watchHardware) true else androidx.compose.foundation.isSystemInDarkTheme(),
@@ -475,6 +521,10 @@ class MainActivity : ComponentActivity() {
                         keepConnected = keepConnected,
                         keepAliveActive = keepAliveActive,
                         onKeepConnectedChange = ::onKeepConnectedChange,
+                        noBackgroundMode = noBackgroundMode,
+                        onNoBackgroundModeChange = model::setNoBackgroundMode,
+                        watchHighRefreshRate = watchHighRefreshRate,
+                        onWatchHighRefreshRateChange = model::setWatchHighRefreshRate,
                         agentNotifications = agentNotifications,
                         onAgentNotificationsChange = ::onAgentNotificationsChange,
                         ignoringBatteryOptimizations = ignoringBatteryOptimizations,
@@ -520,6 +570,7 @@ class MainActivity : ComponentActivity() {
                 issueLinkNotice, model::retryIssueLink, model::dismissIssueLinkNotice, onRetryTracker = model.issuesController::retryTracker)
         }
         val keepConnected by model.keepConnected.collectAsStateWithLifecycle()
+        val noBackgroundMode by model.noBackgroundMode.collectAsStateWithLifecycle()
         val hideTestFiles by model.hideTestFiles.collectAsStateWithLifecycle()
         val changesUi = remember(hideTestFiles) { ChangesUi(model::loadTurnDiff, hideTestFiles, model::setHideTestFiles) }
         val pullRequestUi = remember {
@@ -616,12 +667,14 @@ class MainActivity : ComponentActivity() {
         val providerActionBusy by model.providerActionBusy.collectAsStateWithLifecycle()
         val settingsNotice by model.settingsNotice.collectAsStateWithLifecycle()
         val peerLinksState by model.peerLinks.state.collectAsStateWithLifecycle()
-        val settingsActions = remember(keepConnected, agentNotifications, hideTestFiles, providerActionBusy, settingsNotice, peerLinksState, environments) {
+        val settingsActions = remember(keepConnected, noBackgroundMode, agentNotifications, hideTestFiles, providerActionBusy, settingsNotice, peerLinksState, environments) {
             SettingsActions(
                 onUpdateAppearance = model::updateAppearance,
                 onResetAppearance = model::resetAppearance,
                 keepConnected = keepConnected,
                 onKeepConnectedChange = ::onKeepConnectedChange,
+                noBackgroundMode = noBackgroundMode,
+                onNoBackgroundModeChange = model::setNoBackgroundMode,
                 agentNotifications = agentNotifications,
                 onAgentNotificationsChange = ::onAgentNotificationsChange,
                 hideTestFiles = hideTestFiles,
@@ -692,13 +745,19 @@ class MainActivity : ComponentActivity() {
                 model.setThreadShown(shown)
             }
         }
-        val onSshKeyPickerActive = remember(model) { { active: Boolean -> model.sshFilePickerActive = active } }
+        val onSshKeyPickerActive = remember(model) {
+            { active: Boolean ->
+                model.sshFilePickerActive = active
+                externalActivityPending = active
+            }
+        }
         ProvideWindowFold {
             ProvideStandardLocals(
                 model = model,
                 environmentId = state.environment?.id,
                 connection = state.connection,
                 canManageProviders = state.canManageProviders,
+                hostAnimationsPaused = hostAnimationsPaused,
             ) {
                 TrefoilApp(
                     onThreadShown = onThreadShown,
@@ -880,6 +939,7 @@ private fun ProvideStandardLocals(
     environmentId: String?,
     connection: com.tajchert.trefoil.core.model.ConnectionStatus,
     canManageProviders: Boolean,
+    hostAnimationsPaused: Boolean,
     content: @Composable () -> Unit,
 ) {
     val mcpSignInState by model.mcpSignIn.state.collectAsStateWithLifecycle()
@@ -1034,6 +1094,7 @@ private fun ProvideStandardLocals(
         com.tajchert.trefoil.ui.LocalThreadEnvModeUi provides threadEnvModeUi,
         com.tajchert.trefoil.ui.screens.LocalThreadBrowserUi provides threadBrowserUi,
         com.tajchert.trefoil.ui.LocalThreadReadUi provides threadReadUi,
+        com.tajchert.trefoil.ui.LocalHostAnimationsPaused provides hostAnimationsPaused,
         content = content,
     )
 }
@@ -1043,6 +1104,8 @@ private fun ProvideWatchLocals(
     model: TrefoilViewModel,
     roundWatch: Boolean,
     watchHardware: Boolean,
+    maxRefreshRateHz: Float,
+    hostAnimationsPaused: Boolean,
     content: @Composable () -> Unit,
 ) {
     val conversationExtrasUi = remember(model) {
@@ -1135,10 +1198,11 @@ private fun ProvideWatchLocals(
             onImportImage = model::importThreadIconImage,
         )
     }
-    val watchEnv = remember(roundWatch, watchHardware) {
+    val watchEnv = remember(roundWatch, watchHardware, maxRefreshRateHz) {
         com.tajchert.trefoil.ui.watch.WatchEnv(
             isRound = roundWatch,
             isWatchHardware = watchHardware,
+            maxRefreshRateHz = maxRefreshRateHz,
             rotaryScroll = { scrollable ->
                 with(com.tajchert.trefoil.watch.WatchRotaryBridge) { scrollable.rotaryModifier() }
             },
@@ -1211,6 +1275,7 @@ private fun ProvideWatchLocals(
         com.tajchert.trefoil.ui.LocalThreadReadUi provides threadReadUi,
         com.tajchert.trefoil.ui.watch.LocalWatchEnv provides watchEnv,
         com.tajchert.trefoil.ui.watch.LocalWatchCacheStorage provides watchCacheStorage,
+        com.tajchert.trefoil.ui.LocalHostAnimationsPaused provides hostAnimationsPaused,
         content = content,
     )
 }

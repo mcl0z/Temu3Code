@@ -67,7 +67,7 @@ class SshTunnelConnector internal constructor(private val keyLoader: KeyLoader) 
         val keyPool = ThreadPoolExecutor(2, 2, 10, TimeUnit.SECONDS, LinkedBlockingQueue()) { task -> Thread(task, "trefoil-ssh-keys").apply { isDaemon = true } }
             .apply { allowCoreThreadTimeOut(true) }
     }
-    suspend fun open(input: SshConnectionInput, expectedFingerprint: String?): SshTunnel = coroutineScope {
+    suspend fun open(input: SshConnectionInput, expectedFingerprint: String?, lowPower: Boolean = false): SshTunnel = coroutineScope {
         sshInputValidationError(input)?.let { throw SshConnectionException(it) }
         synchronized(SshTunnelConnector::class.java) {
             if (Security.getProvider("BC") !is BouncyCastleProvider) { Security.removeProvider("BC"); Security.insertProviderAt(BouncyCastleProvider(), 1) }
@@ -75,7 +75,7 @@ class SshTunnelConnector internal constructor(private val keyLoader: KeyLoader) 
         val client = SSHClient(DefaultConfig().apply { keepAliveProvider = KeepAliveProvider.KEEP_ALIVE })
         val attempt = async(Dispatchers.IO) {
             val context = currentCoroutineContext()
-            try { connect(client, input, expectedFingerprint) { !context.isActive } } catch (e: Exception) { context.ensureActive(); throw e }
+            try { connect(client, input, expectedFingerprint, lowPower) { !context.isActive } } catch (e: Exception) { context.ensureActive(); throw e }
         }
         try { attempt.await() } catch (e: kotlinx.coroutines.CancellationException) {
             withContext(NonCancellable + Dispatchers.IO) { runCatching { client.close() } }
@@ -90,7 +90,7 @@ class SshTunnelConnector internal constructor(private val keyLoader: KeyLoader) 
             catch (_: ExecutionException) { throw SshConnectionException("Could not unlock the private key. Check its format and passphrase; select the private key, not its .pub file.") }
         }
     }
-    private fun connect(client: SSHClient, input: SshConnectionInput, pin: String?, cancelled: () -> Boolean): SshTunnel {
+    private fun connect(client: SSHClient, input: SshConnectionInput, pin: String?, lowPower: Boolean, cancelled: () -> Boolean): SshTunnel {
         val presented = AtomicReference<SshHostKey>()
         var tunnel: SshTunnel? = null
         var keyLoad: Future<net.schmizz.sshj.userauth.keyprovider.KeyProvider>? = null
@@ -108,7 +108,7 @@ class SshTunnelConnector internal constructor(private val keyLoader: KeyLoader) 
             // connect() returned, i.e. after the host key was verified; a failure surfaces after that too.
             if (input.authMethod == SshAuthMethod.PrivateKey) keyLoad = keyPool.submit(Callable { keyLoader.load(client, input) })
             client.connect(input.host, input.port)
-            client.connection.keepAlive.keepAliveInterval = 15
+            client.connection.keepAlive.keepAliveInterval = if (lowPower) 60 else 15
             val keys = keyLoad?.let { awaitKeys(it, cancelled) }
             // Nothing is sent to the server once the caller gave up.
             if (cancelled()) throw kotlinx.coroutines.CancellationException("SSH connect cancelled")
@@ -116,7 +116,7 @@ class SshTunnelConnector internal constructor(private val keyLoader: KeyLoader) 
                 SshAuthMethod.Password -> client.authPassword(input.username.trim(), input.password.toCharArray())
                 SshAuthMethod.PrivateKey -> client.authPublickey(input.username.trim(), keys!!)
             }
-            tunnel = SshTunnel(client, presented.get(), input.copy(password = "", privateKey = "", passphrase = ""))
+            tunnel = SshTunnel(client, presented.get(), input.copy(password = "", privateKey = "", passphrase = ""), lowPower)
             tunnel.initialize()
             return tunnel
         } catch (e: Exception) {
@@ -136,7 +136,12 @@ class SshTunnelConnector internal constructor(private val keyLoader: KeyLoader) 
     }
 }
 
-class SshTunnel internal constructor(private val client: SSHClient, val hostKey: SshHostKey, private val input: SshConnectionInput) {
+class SshTunnel internal constructor(
+    private val client: SSHClient,
+    val hostKey: SshHostKey,
+    private val input: SshConnectionInput,
+    private val lowPower: Boolean = false,
+) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutableActive = MutableStateFlow(false)
     val active: StateFlow<Boolean> = mutableActive.asStateFlow()
@@ -253,7 +258,8 @@ class SshTunnel internal constructor(private val client: SSHClient, val hostKey:
             check(!closed.get()) { "SSH tunnel closed during discovery" }
             mutableActive.value = true
         }
-        scope.launch { while (isActive) { delay(2_000L); if (!client.isConnected) { close(); break } } }
+        val pollIntervalMs = if (lowPower) 10_000L else 2_000L
+        scope.launch { while (isActive) { delay(pollIntervalMs); if (!client.isConnected) { close(); break } } }
     }
     private fun validateDescriptor() {
         val connection = URI(baseUrl + ".well-known/t3/environment").toURL().openConnection() as HttpURLConnection

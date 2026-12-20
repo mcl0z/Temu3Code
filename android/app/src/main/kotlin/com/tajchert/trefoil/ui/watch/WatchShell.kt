@@ -63,6 +63,7 @@ import java.time.format.DateTimeFormatter
 data class WatchEnv(
     val isRound: Boolean = false,
     val isWatchHardware: Boolean = false,
+    val maxRefreshRateHz: Float = 60f,
     val rotaryScroll: (ScrollableState) -> Modifier = { Modifier },
     /** Optional Android StreamWebView renderer injected by MainActivity so WatchBrowserScreen stays 100% KMP-safe. */
     val screenStreamContent: (@Composable (

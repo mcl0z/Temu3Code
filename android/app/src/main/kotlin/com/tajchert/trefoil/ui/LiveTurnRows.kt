@@ -58,13 +58,15 @@ import com.tajchert.trefoil.core.model.Subagent
 import com.tajchert.trefoil.core.model.ToolActivity
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.focusRing
+import com.tajchert.trefoil.ui.watch.LocalWatchConversationChrome
 
 private val LocalSharedWorkingPulse = staticCompositionLocalOf<State<Float>?> { null }
 
 @Composable
 private fun rememberWorkingPulseAlphaState(active: Boolean): State<Float>? {
     val animationsOff = rememberAnimationsOff()
-    if (!active || animationsOff) return null
+    val inWatch = LocalWatchConversationChrome.current != null
+    if (!active || animationsOff || inWatch) return null
     return rememberInfiniteTransition(label = "subagent-dot-pulse").animateFloat(
         initialValue = 0.45f,
         targetValue = 1f,
@@ -160,11 +162,11 @@ internal fun resolveProviderStartingUi(
  * of a generic "Working…".
  */
 @Composable
-internal fun WorkingTurnHeader(startedAt: Long?, startingLabel: String? = null) {
+internal fun WorkingTurnHeader(startedAt: Long?, startingLabel: String? = null, lowPower: Boolean = false) {
     val c = Tf.colors
     Column(Modifier.fillMaxWidth().testTag("working-header")) {
         Row(Modifier.fillMaxWidth().heightIn(min = 32.dp).padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            WorkingTurnHeaderLabel(startedAt = startedAt, startingLabel = startingLabel)
+            WorkingTurnHeaderLabel(startedAt = startedAt, startingLabel = startingLabel, lowPower = lowPower)
         }
         HorizontalDivider(color = c.line)
     }
@@ -172,8 +174,9 @@ internal fun WorkingTurnHeader(startedAt: Long?, startingLabel: String? = null) 
 
 /** Isolated 1Hz timer leaf so ticking never recomposes [WorkingTurnHeader]'s layout container or divider. */
 @Composable
-private fun WorkingTurnHeaderLabel(startedAt: Long?, startingLabel: String?) {
+private fun WorkingTurnHeaderLabel(startedAt: Long?, startingLabel: String?, lowPower: Boolean = false) {
     val c = Tf.colors
+    val disableEffects = lowPower || LocalWatchConversationChrome.current != null
     val now = rememberThreadWorkClock(startedAt != null)
     val enLabel = when {
         startedAt != null -> "Working for ${workingTimerLabel(now - startedAt)}"
@@ -190,8 +193,9 @@ private fun WorkingTurnHeaderLabel(startedAt: Long?, startingLabel: String?) {
         style = WorkRowText.copy(fontFeatureSettings = "tnum"),
         baseColor = c.muted,
         highlightColor = c.text.copy(alpha = 0.85f),
+        enabled = !disableEffects,
         transitionKey = workingHeaderTransitionKey(enLabel),
-        rollingNumbers = true,
+        rollingNumbers = !disableEffects,
     )
 }
 
@@ -205,8 +209,10 @@ internal fun ThinkingRow(
     icon: androidx.compose.ui.graphics.vector.ImageVector = TfIcons.Reasoning,
     accent: Boolean = false,
     providerDriver: String? = null,
+    lowPower: Boolean = false,
 ) {
     val c = Tf.colors
+    val disableEffects = lowPower || LocalWatchConversationChrome.current != null
     val baseColor = if (accent) c.text.copy(alpha = 0.78f) else c.muted
     val highlightColor = if (c.isDark) androidx.compose.ui.graphics.Color.White else c.text
     val tint = if (accent) c.accent else c.muted.copy(alpha = 0.78f)
@@ -222,7 +228,8 @@ internal fun ThinkingRow(
             baseColor = baseColor,
             highlightColor = highlightColor,
             iconTint = tint,
-            rollingNumbers = true,
+            enabled = !disableEffects,
+            rollingNumbers = !disableEffects,
             leading = { snap ->
                 val driver = snap.providerDriver
                 if (driver != null) {

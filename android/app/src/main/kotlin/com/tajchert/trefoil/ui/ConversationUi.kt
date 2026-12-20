@@ -1219,12 +1219,20 @@ internal fun Conversation(
                     val offlineEmptyNow = conversationOfflineEmpty(state, isDraft = draft != null)
                     LazyColumn(listModifier, state = list, contentPadding = PaddingValues(start = sidePadding, end = sidePadding, top = listTopPad, bottom = listBottomPad)) {
                         if (conversationSyncingNow && entries.isEmpty()) item(key = "loading-bar", contentType = "loading-bar") {
-                            Md3WavyLinearProgressIndicator(
-                                Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                                color = c.accent,
-                                trackColor = c.s2,
-                                height = 5.dp,
-                            )
+                            if (isWatchMode) {
+                                LinearProgressIndicator(
+                                    Modifier.fillMaxWidth().padding(bottom = 8.dp).height(3.dp),
+                                    color = c.accent,
+                                    trackColor = c.s2,
+                                )
+                            } else {
+                                Md3WavyLinearProgressIndicator(
+                                    Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                                    color = c.accent,
+                                    trackColor = c.s2,
+                                    height = 5.dp,
+                                )
+                            }
                         }
                         if (conversationSyncingNow && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null) item(key = "syncing-empty-state", contentType = "syncing-empty-state") {
                             Column(
@@ -1352,7 +1360,7 @@ internal fun Conversation(
                             val headerKey = state.activeRunId?.let(::workingHeaderKey)?.takeIf { key -> entries.none { it.key == key } } ?: "working-header"
                             val headerTop = if (hasVisibleBefore) 18.dp else 0.dp
                             val headerBottom = if (hasVisibleAfter || liveTurn.orphanSubagents.isNotEmpty() || liveTurn.thinkingLabel != null || backgroundWork != null || state.requests.isNotEmpty()) 14.dp else 0.dp
-                            item(key = headerKey, contentType = "working-header") { Box(Modifier.padding(top = headerTop, bottom = headerBottom)) { ProseBlock { WorkingTurnHeader(turnStartedAt, startingLabel = conversationStartingLabel) } } }
+                            item(key = headerKey, contentType = "working-header") { Box(Modifier.padding(top = headerTop, bottom = headerBottom)) { ProseBlock { WorkingTurnHeader(turnStartedAt, startingLabel = conversationStartingLabel, lowPower = isWatchMode) } } }
                             itemsIndexed(shownAfter, key = { _, it -> it.key }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
                                 if (entry is ConversationEntry.Message) {
                                     val isAssistant = entry.message.role == "assistant"
@@ -1459,7 +1467,7 @@ internal fun Conversation(
                             }
                             item(key = "thinking", contentType = "thinking") {
                                 Box(if (thinkingTop > 0.dp) Modifier.padding(top = thinkingTop) else Modifier) {
-                                    ProseBlock { ThinkingRow(status.label, icon = status.icon ?: TfIcons.Reasoning, accent = streaming, providerDriver = status.providerDriver) }
+                                    ProseBlock { ThinkingRow(status.label, icon = status.icon ?: TfIcons.Reasoning, accent = streaming, providerDriver = status.providerDriver, lowPower = isWatchMode) }
                                 }
                             }
                         }

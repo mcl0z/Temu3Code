@@ -1,8 +1,13 @@
 package com.tajchert.trefoil.watch
 
+import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.os.Build
+import android.view.Display
+import android.view.Window
+import kotlin.math.abs
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.ScrollableState
 import androidx.compose.foundation.gestures.scrollBy
@@ -52,6 +57,129 @@ internal fun shouldUseWatchUi(context: Context, mode: WatchUiMode): Boolean = wh
     WatchUiMode.Watch -> true
     WatchUiMode.Standard -> false
     WatchUiMode.Auto -> isWatchHardware(context)
+}
+
+internal const val WATCH_HIGH_REFRESH_THRESHOLD_HZ = 61f
+
+internal enum class WatchRefreshMode {
+    SystemDefault,
+    HighRefresh,
+    StandardSaver,
+}
+
+internal data class WatchDisplayMode(
+    val modeId: Int,
+    val physicalWidth: Int,
+    val physicalHeight: Int,
+    val refreshRate: Float,
+    val alternativeRefreshRates: List<Float> = emptyList(),
+)
+
+internal data class WatchHighRefreshSpec(
+    val maxRefreshRateHz: Float = 60f,
+    val preferredModeId: Int = 0,
+    val preferredRefreshRateHz: Float = 0f,
+    val standardModeId: Int = 0,
+    val standardRefreshRateHz: Float = 0f,
+) {
+    val supported: Boolean get() = maxRefreshRateHz > WATCH_HIGH_REFRESH_THRESHOLD_HZ
+}
+
+internal fun resolveWatchHighRefreshSpec(
+    modes: List<WatchDisplayMode>,
+    currentMode: WatchDisplayMode?,
+): WatchHighRefreshSpec {
+    if (currentMode == null) return WatchHighRefreshSpec()
+    val sameResolution = modes.filter {
+        it.physicalWidth == currentMode.physicalWidth && it.physicalHeight == currentMode.physicalHeight
+    }.ifEmpty { listOf(currentMode) }
+    val bestHighMode = sameResolution.maxByOrNull { it.refreshRate }
+    val bestAltHz = currentMode.alternativeRefreshRates.maxOrNull() ?: 0f
+    val maxHz = maxOf(currentMode.refreshRate, bestHighMode?.refreshRate ?: 0f, bestAltHz)
+    if (maxHz <= WATCH_HIGH_REFRESH_THRESHOLD_HZ) {
+        return WatchHighRefreshSpec(maxRefreshRateHz = maxHz.coerceAtLeast(60f))
+    }
+    val preferredModeId = when {
+        bestHighMode != null && bestHighMode.refreshRate > WATCH_HIGH_REFRESH_THRESHOLD_HZ &&
+            (bestHighMode.modeId == currentMode.modeId ||
+                currentMode.alternativeRefreshRates.isEmpty() ||
+                currentMode.alternativeRefreshRates.any { abs(it - bestHighMode.refreshRate) < 1f }) -> bestHighMode.modeId
+        bestHighMode != null && bestHighMode.refreshRate > WATCH_HIGH_REFRESH_THRESHOLD_HZ -> bestHighMode.modeId
+        else -> 0
+    }
+    val standardMode = sameResolution
+        .filter { it.refreshRate <= WATCH_HIGH_REFRESH_THRESHOLD_HZ }
+        .maxByOrNull { it.refreshRate }
+    val standardAltHz = currentMode.alternativeRefreshRates
+        .filter { it <= WATCH_HIGH_REFRESH_THRESHOLD_HZ }
+        .maxOrNull()
+    val standardHz = standardMode?.refreshRate ?: standardAltHz ?: 60f
+    return WatchHighRefreshSpec(
+        maxRefreshRateHz = maxHz,
+        preferredModeId = preferredModeId,
+        preferredRefreshRateHz = maxHz,
+        standardModeId = standardMode?.modeId ?: 0,
+        standardRefreshRateHz = standardHz,
+    )
+}
+
+@Suppress("DEPRECATION")
+internal fun queryWatchHighRefreshSpec(activity: Activity): WatchHighRefreshSpec = runCatching {
+    val display: Display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        activity.display
+    } else {
+        activity.windowManager?.defaultDisplay
+    } ?: return WatchHighRefreshSpec()
+    fun Display.Mode.toWatchMode(): WatchDisplayMode = WatchDisplayMode(
+        modeId = modeId,
+        physicalWidth = physicalWidth,
+        physicalHeight = physicalHeight,
+        refreshRate = refreshRate,
+        alternativeRefreshRates = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            alternativeRefreshRates.toList()
+        } else {
+            emptyList()
+        },
+    )
+    val current = display.mode?.toWatchMode()
+    val supported = display.supportedModes?.map { it.toWatchMode() }.orEmpty()
+    resolveWatchHighRefreshSpec(supported, current)
+}.getOrDefault(WatchHighRefreshSpec())
+
+internal fun applyWatchWindowRefreshRate(
+    window: Window,
+    spec: WatchHighRefreshSpec,
+    mode: WatchRefreshMode,
+) {
+    runCatching {
+        val targetModeId: Int
+        val targetHz: Float
+        when {
+            !spec.supported || mode == WatchRefreshMode.SystemDefault -> {
+                targetModeId = 0
+                targetHz = 0f
+            }
+            mode == WatchRefreshMode.HighRefresh -> {
+                targetModeId = spec.preferredModeId
+                targetHz = spec.preferredRefreshRateHz
+            }
+            else -> {
+                targetModeId = spec.standardModeId
+                targetHz = spec.standardRefreshRateHz
+            }
+        }
+        val lp = window.attributes
+        if (lp.preferredDisplayModeId != targetModeId || abs(lp.preferredRefreshRate - targetHz) > 0.1f) {
+            lp.preferredDisplayModeId = targetModeId
+            lp.preferredRefreshRate = targetHz
+            window.attributes = lp
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            val highActive = spec.supported && mode == WatchRefreshMode.HighRefresh
+            window.setFrameRateBoostOnTouchEnabled(highActive)
+            window.setFrameRatePowerSavingsBalanced(true)
+        }
+    }
 }
 
 internal object WatchRotaryBridge {

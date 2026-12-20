@@ -399,13 +399,10 @@ internal fun WatchThreadListScreen(
 
         if (showLoadingBar) {
             item(key = "watch-loading", contentType = "watch-loading") {
-                Md3WavyLinearProgressIndicator(
-                    Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                LinearProgressIndicator(
+                    Modifier.fillMaxWidth().padding(horizontal = 8.dp).height(3.dp),
                     color = c.blue,
                     trackColor = c.s2,
-                    height = 5.dp,
-                    wavelength = 14.dp,
-                    strokeWidth = 2.dp,
                 )
             }
         }

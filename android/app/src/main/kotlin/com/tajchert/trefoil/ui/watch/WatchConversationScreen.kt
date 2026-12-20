@@ -693,7 +693,11 @@ private fun WatchWorkTimerPill(
     val c = Tf.colors
     val baseMeta = TrefoilType.meta
     val labelStyle = remember(baseMeta) {
-        baseMeta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+        baseMeta.copy(
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Medium,
+            fontFeatureSettings = "tnum",
+        )
     }
     Surface(
         shape = CircleShape,
@@ -753,10 +757,11 @@ private fun WatchWorkTimerLabel(
             }
         }
     }
-    RollingNumericText(
+    Text(
         text = text,
         style = style,
         color = color,
+        maxLines = 1,
     )
 }
 
@@ -951,6 +956,23 @@ private fun WatchSubagentsOverlay(
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val hasLive = roster.liveCount > 0
+    val anyTimedLive = remember(roster.subagents) {
+        roster.subagents.any { subagent ->
+            val tone = subagentTone(subagent)
+            (tone == SubagentTone.Working || tone == SubagentTone.NeedsAttention) &&
+                subagent.isActive &&
+                validThreadInstant(subagent.startedAt) != null
+        }
+    }
+    val sharedNowMs = remember(anyTimedLive) { mutableLongStateOf(System.currentTimeMillis()) }
+    if (anyTimedLive) {
+        PlatformForegroundEffect(Unit) {
+            while (isActive) {
+                sharedNowMs.longValue = System.currentTimeMillis()
+                delay(1_000L)
+            }
+        }
+    }
     var stoppingIds by remember { mutableStateOf(emptySet<String>()) }
     LaunchedEffect(roster.subagents) {
         if (stoppingIds.isNotEmpty()) {
@@ -1098,6 +1120,7 @@ private fun WatchSubagentsOverlay(
                             workflowText = workflowText,
                             tone = tone,
                             accent = accent,
+                            nowMsState = sharedNowMs,
                         )
                         if (!modelLine.isNullOrBlank()) {
                             Text(
@@ -1133,8 +1156,8 @@ private fun WatchSubagentsOverlay(
 }
 
 /**
- * Leaf composable for a subagent's live elapsed-time meta line: ticks every 1s via
- * [PlatformForegroundEffect] only for actively running subagents so settled cards never recompose.
+ * Leaf composable for a subagent's live elapsed-time meta line: reads the parent-shared 1s clock
+ * so N running subagents share a single coroutine instead of spawning N timers.
  */
 @Composable
 private fun WatchSubagentMetaLine(
@@ -1143,17 +1166,13 @@ private fun WatchSubagentMetaLine(
     workflowText: String?,
     tone: SubagentTone,
     accent: Color,
+    nowMsState: State<Long>? = null,
 ) {
     val isLive = (tone == SubagentTone.Working || tone == SubagentTone.NeedsAttention) && subagent.isActive
-    val hasStarted = remember(subagent.startedAt) { validThreadInstant(subagent.startedAt) != null }
-    var nowMs by remember(subagent.id, isLive) { mutableLongStateOf(System.currentTimeMillis()) }
-    if (isLive && hasStarted) {
-        PlatformForegroundEffect(subagent.id, subagent.startedAt) {
-            while (isActive) {
-                nowMs = System.currentTimeMillis()
-                delay(1_000L)
-            }
-        }
+    val nowMs = if (isLive && nowMsState != null) {
+        nowMsState.value
+    } else {
+        remember(subagent.id) { System.currentTimeMillis() }
     }
     val elapsedText = remember(subagent, nowMs) {
         subagentElapsedMs(subagent, nowMs)?.let(::formatSubagentDuration)
@@ -1162,19 +1181,21 @@ private fun WatchSubagentMetaLine(
         listOfNotNull(statusLabel, elapsedText, workflowText).joinToString(" · ")
     }
     val isEmphasized = tone == SubagentTone.Working || tone == SubagentTone.NeedsAttention
-    val metaStyle = remember(TrefoilType.meta, isEmphasized) {
-        TrefoilType.meta.copy(
+    val baseMeta = TrefoilType.meta
+    val metaStyle = remember(baseMeta, isEmphasized) {
+        baseMeta.copy(
             fontSize = 10.sp,
             fontWeight = if (isEmphasized) FontWeight.SemiBold else FontWeight.Normal,
+            fontFeatureSettings = "tnum",
         )
     }
     if (metaLine.isNotEmpty()) {
-        RollingNumericText(
+        Text(
             text = metaLine,
             style = metaStyle,
             color = accent,
+            maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            allowTrailingEllipsis = true,
         )
     }
 }

@@ -1280,9 +1280,13 @@ private fun PickerHeader(text: String, top: Dp, bg: Color = Tf.colors.sheet) {
     SectionLabel(text, Modifier.fillMaxWidth().background(bg).padding(start = 10.dp, top = top, bottom = 4.dp))
 }
 
-/** True when the system animator duration scale is 0 (animations off). */
+/** True while the host window is paused / screen is off so infinite animations freeze immediately. */
+val LocalHostAnimationsPaused = staticCompositionLocalOf { false }
+
+/** True when the system animator duration scale is 0 (animations off) or the host paused animations. */
 @Composable
-internal fun rememberAnimationsOff(): Boolean = platformReducedMotion()
+internal fun rememberAnimationsOff(): Boolean =
+    platformReducedMotion() || LocalHostAnimationsPaused.current
 
 /** Pulsing alpha for placeholder bars (0.55..1.0), read lazily from a graphics layer; static when animations are off. */
 @Composable

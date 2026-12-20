@@ -141,6 +141,8 @@ import kotlin.math.roundToInt
 data class SettingsActions(
     val onUpdateAppearance: (ClientAppearanceSettings) -> Unit = {},
     val onResetAppearance: () -> Unit = {},
+    val noBackgroundMode: Boolean = false,
+    val onNoBackgroundModeChange: (Boolean) -> Unit = {},
     val keepConnected: Boolean = false,
     val onKeepConnectedChange: (Boolean) -> Unit = {},
     val agentNotifications: Boolean = true,
@@ -1085,6 +1087,13 @@ private fun GeneralSettingsSection(
     if (!actions.isDesktop) {
         SectionLabel(tr("Background & alerts", "后台与通知"))
         SettingsCard {
+            SettingsSwitchRow(
+                title = tr("No background mode", "不挂后台（省电）"),
+                subtitle = tr("Disconnect and exit immediately when leaving the app.", "切到后台或熄屏时立即断开连接并退出，不驻留后台。"),
+                checked = actions.noBackgroundMode,
+                onCheckedChange = actions.onNoBackgroundModeChange,
+            )
+            HorizontalDivider(color = c.line)
             SettingsSwitchRow(
                 title = tr("Keep connected in background", "后台保持连接"),
                 subtitle = tr("Maintain live streams while the app is minimized.", "切到后台时维持服务连接与实时流。"),

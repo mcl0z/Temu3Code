@@ -83,6 +83,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlin.coroutines.coroutineContext
 
 internal const val BACKGROUND_CONNECTION_GRACE_MS = 60_000L
+internal const val WATCH_BACKGROUND_CONNECTION_GRACE_MS = 5_000L
 internal const val RETAINED_CONNECTION_FRESHNESS_MS = 20_000L
 /** A resume re-reads the thread list only after at least this long in the background (not rotation or a quick switch). */
 internal const val RESUME_SHELL_REFRESH_MIN_BACKGROUND_MS = 30_000L
@@ -359,6 +360,16 @@ class TrefoilViewModel internal constructor(
     private val _keepConnected = MutableStateFlow(prefs.getBoolean(KEEP_CONNECTED, false))
     /** Opt-in: a foreground service keeps a live connection open (and auto-reconnect working) while in the background. */
     val keepConnected: StateFlow<Boolean> = _keepConnected.asStateFlow()
+    private val _noBackgroundMode = MutableStateFlow(prefs.getBoolean(NO_BACKGROUND_MODE, false))
+    /** Opt-in: disconnects immediately and removes the task when leaving the foreground, never running keep-alive. */
+    val noBackgroundMode: StateFlow<Boolean> = _noBackgroundMode.asStateFlow()
+    private val _watchHighRefreshRate = MutableStateFlow(prefs.getBoolean(WATCH_HIGH_REFRESH_RATE, true))
+    /** Device-local: allows watch UI to unlock high refresh rate (>60Hz) on supported screens while keeping LTPO savings when idle. */
+    val watchHighRefreshRate: StateFlow<Boolean> = _watchHighRefreshRate.asStateFlow()
+    fun shouldExitOnBackground(): Boolean = _noBackgroundMode.value && !sshFilePickerActive
+    private fun evictSharedHttpPool() {
+        try { AppHttp.client.connectionPool.evictAll() } catch (_: Exception) {}
+    }
     private val _hideTestFiles = MutableStateFlow(prefs.getBoolean(HIDE_TEST_FILES, false))
     /** Device-local: the Changes screen leaves test files out of the file list and the diff. */
     val hideTestFiles: StateFlow<Boolean> = _hideTestFiles.asStateFlow()
@@ -434,7 +445,11 @@ class TrefoilViewModel internal constructor(
         if (watchMode == enabled) return
         watchMode = enabled
         client.setWatchCompactMode(enabled)
-        if (!enabled) {
+        if (enabled) {
+            inboxController.setForegroundActive(false)
+            hostResourcesJob?.cancel()
+            hostResourcesJob = null
+        } else {
             inboxController.onEnvironmentsChanged(_environments.value)
             inboxController.onClientState(client.state.value)
             val cur = client.state.value
@@ -624,10 +639,10 @@ class TrefoilViewModel internal constructor(
                 if (!raw.contains(environmentId)) return@runCatching
                 val root = kotlinx.serialization.json.Json.parseToJsonElement(raw) as? kotlinx.serialization.json.JsonObject
                     ?: run { watchCacheFile.delete(); return@runCatching }
-                val envs = root["environments"] as? kotlinx.serialization.json.JsonObject
+                val envs = root["envs"] as? kotlinx.serialization.json.JsonObject
                 if (envs == null || environmentId !in envs) return@runCatching
                 val nextEnvs = kotlinx.serialization.json.JsonObject(envs.filterKeys { it != environmentId })
-                val nextRoot = kotlinx.serialization.json.JsonObject(root + ("environments" to nextEnvs))
+                val nextRoot = kotlinx.serialization.json.JsonObject(root + ("envs" to nextEnvs))
                 val tmp = File(watchCacheFile.parentFile, "watch_home_cache_v1.json.tmp")
                 tmp.writeText(nextRoot.toString(), Charsets.UTF_8)
                 tmp.renameTo(watchCacheFile)
@@ -768,7 +783,7 @@ class TrefoilViewModel internal constructor(
             SshAuthMethod.PrivateKey -> input.privateKey.isNotEmpty()
         }
         if (!hasCred) error(l10n("Open this SSH machine to sign in first.", "请先打开该 SSH 机器完成登录。"))
-        val opened = SshTunnelConnector().open(input, pinned)
+        val opened = SshTunnelConnector().open(input, pinned, lowPower = watchMode)
         return InboxSshEndpoint(opened.baseUrl) { runCatching { opened.close() } }
     }
 
@@ -1168,7 +1183,7 @@ class TrefoilViewModel internal constructor(
     private val prober = MachineProber(
         // Adapter over the single-route probe; EnvironmentProbe's multi-route probe has the same contract.
         direct = { environment, routes -> probeRoutes(routes) { environmentProbe.probe(environment, it.baseUrl) } },
-        openSsh = { input, pinned -> connector.open(input, pinned).let { opened -> object : ProbeTunnel {
+        openSsh = { input, pinned -> connector.open(input, pinned, lowPower = watchMode).let { opened -> object : ProbeTunnel {
             override val baseUrl = opened.baseUrl
             override fun close() = opened.close()
         } } },
@@ -1838,7 +1853,7 @@ class TrefoilViewModel internal constructor(
             ?: saved?.ssh?.takeIf { it.host.equals(normalized.host, ignoreCase = true) && it.port == normalized.port }?.fingerprint
         pendingInput = normalized
         connectionStage("Testing SSH login and locating the T3 server…")
-        val opened = connector.open(normalized, expected)
+        val opened = connector.open(normalized, expected, lowPower = watchMode)
         pendingInput = null
         var adopted = false
         try {
@@ -2678,10 +2693,25 @@ class TrefoilViewModel internal constructor(
 
     /** Persists the opt-in; the keep-alive service follows it (turning it off in the background restores the grace timeout). */
     fun setKeepConnected(enabled: Boolean) {
+        if (enabled && _noBackgroundMode.value) {
+            prefs.edit().putBoolean(NO_BACKGROUND_MODE, false).apply()
+            _noBackgroundMode.value = false
+        }
         prefs.edit().putBoolean(KEEP_CONNECTED, enabled).apply()
         keepAliveRefused = false
         _keepConnected.value = enabled
         postKeepAliveCheck()
+    }
+    /** Persists no-background mode; mutually exclusive with keep-alive so enabling it disables keep-alive. */
+    fun setNoBackgroundMode(enabled: Boolean) {
+        prefs.edit().putBoolean(NO_BACKGROUND_MODE, enabled).apply()
+        _noBackgroundMode.value = enabled
+        if (enabled && _keepConnected.value) setKeepConnected(false)
+        postKeepAliveCheck()
+    }
+    fun setWatchHighRefreshRate(enabled: Boolean) {
+        prefs.edit().putBoolean(WATCH_HIGH_REFRESH_RATE, enabled).apply()
+        _watchHighRefreshRate.value = enabled
     }
     fun setHideTestFiles(hidden: Boolean) {
         prefs.edit().putBoolean(HIDE_TEST_FILES, hidden).apply()
@@ -2820,7 +2850,7 @@ class TrefoilViewModel internal constructor(
         _machineProbes.update { probes -> probes.mapValues { (_, probe) -> if (probe == MachineProbe.Checking) MachineProbe.Unknown else probe } }
         resumeEnvironment = if (state.value.connection in setOf(ConnectionStatus.Connected, ConnectionStatus.Connecting, ConnectionStatus.Reconnecting))
             selectedEnvironment ?: state.value.environment?.forStorage() else null
-        if (keepAlive) {
+        if (keepAlive && !_noBackgroundMode.value) {
             // The service keeps the connection, auto-reconnect and a running attempt going; interactive SSH prompts still
             // wait for the foreground, as without it.
             if (_sshHostKey.value != null || (_sshLogin.value != null && !sshFilePickerActive)) cancelSsh()
@@ -2837,21 +2867,38 @@ class TrefoilViewModel internal constructor(
 
     /**
      * Background without keep-alive: lifecycle code owns reconnecting, pending handshakes and trust are cancelled, and an
-     * established socket and SSH tunnel get [BACKGROUND_CONNECTION_GRACE_MS] to stay live.
+     * established socket and SSH tunnel get [BACKGROUND_CONNECTION_GRACE_MS] to stay live (or [WATCH_BACKGROUND_CONNECTION_GRACE_MS]
+     * in watch mode, or disconnect immediately when [noBackgroundMode] is enabled).
      */
     private fun releaseInBackground() {
         autoReconnectJob?.cancel(); autoReconnectJob = null; reconnectWhenOnline = null
         if (sshFilePickerActive) { connectionEpoch++; connectionJob?.cancel(); _working.value = false } else cancelSsh()
         val epoch = connectionEpoch
         backgroundDisconnectJob?.cancel()
+        if (_noBackgroundMode.value) {
+            threadSnapshotGeneration.incrementAndGet()
+            backgroundDisconnectJob = viewModelScope.launch {
+                connectionMutex.withLock {
+                    if (!foreground && epoch == connectionEpoch) {
+                        portForwards.graceDisconnecting()
+                        if (!watchMode) inboxController.setForegroundActive(false)
+                        disconnectCurrent()
+                        evictSharedHttpPool()
+                    }
+                }
+            }
+            return
+        }
+        val graceMs = if (watchMode) WATCH_BACKGROUND_CONNECTION_GRACE_MS else BACKGROUND_CONNECTION_GRACE_MS
         backgroundDisconnectJob = viewModelScope.launch {
-            delay(BACKGROUND_CONNECTION_GRACE_MS)
+            delay(graceMs)
             connectionMutex.withLock {
                 // A resume, explicit disconnect or newer connection attempt supersedes this timeout.
                 if (!foreground && epoch == connectionEpoch) {
                     portForwards.graceDisconnecting()
                     if (!watchMode) inboxController.setForegroundActive(false)
                     disconnectCurrent()
+                    if (watchMode) evictSharedHttpPool()
                 }
             }
         }
@@ -3037,6 +3084,10 @@ class TrefoilViewModel internal constructor(
 
     /** Watches for a better route while the foreground connection is on a route its plan ranks lower. */
     private fun refreshRouteMonitor() {
+        if (watchMode) {
+            routeMonitor.watch(null)
+            return
+        }
         val current = state.value
         val active = current.activeRoute
         val saved = current.environment?.id?.let { id -> _environments.value.firstOrNull { it.id == id } }
@@ -3185,7 +3236,7 @@ class TrefoilViewModel internal constructor(
         // A forward opened in an external browser holds the connection while it lives (setting off or not); it never
         // holds a reconnect, since nothing restarts a forward after a drop.
         val forwardHold = portForwards.externalForwards.value.isNotEmpty() && current.connection == ConnectionStatus.Connected
-        val wanted = !keepAliveLatched && (keepAliveWanted(_keepConnected.value, current.connection, reconnectPending) || forwardHold)
+        val wanted = !_noBackgroundMode.value && !keepAliveLatched && (keepAliveWanted(_keepConnected.value, current.connection, reconnectPending) || forwardHold)
         if (!wanted) keepAliveRefused = false
         // Keeps the shown name while the client has no environment, so fallbacks never flap the notification.
         val machine = current.environment?.name ?: keepAliveMachine ?: liveEnvironment?.name ?: reconnectWhenOnline?.name ?: selectedEnvironment?.name ?: "your machine"
@@ -3247,6 +3298,8 @@ class TrefoilViewModel internal constructor(
         const val THREAD_ICON_PREFIX = "thread_icon_"
         const val THREAD_SNAPSHOT_SAVE_DEBOUNCE_MS = 1_500L
         const val KEEP_CONNECTED = "keepConnectedInBackground"
+        const val NO_BACKGROUND_MODE = "noBackgroundMode"
+        const val WATCH_HIGH_REFRESH_RATE = "watchHighRefreshRate"
         const val AGENT_NOTIFICATIONS = "agentNotifications"
         const val AGENT_NOTIFICATIONS_ONLY_WHEN_NEEDED = "agentNotificationsOnlyWhenNeeded"
         const val HIDE_TEST_FILES = "changesHideTestFiles"

@@ -627,6 +627,17 @@ class T3Client(
     fun setWatchCompactMode(enabled: Boolean) {
         watchCompactMode = enabled
     }
+    private fun effectiveHeartbeatIntervalMillis(): Long =
+        if (watchCompactMode) maxOf(heartbeatIntervalMillis, 60_000L) else heartbeatIntervalMillis
+    private fun effectiveClientActivityIntervalMillis(): Long =
+        if (watchCompactMode) maxOf(clientActivityIntervalMillis, 60_000L) else clientActivityIntervalMillis
+    private fun effectiveUnansweredRequestMillis(): Long =
+        if (watchCompactMode) 5_000L else UNANSWERED_REQUEST_MS
+    private fun effectiveSilentSocketRecheckMillis(): Long =
+        if (watchCompactMode) 4_000L else SILENT_SOCKET_RECHECK_MS
+    private fun effectiveShellRefreshStaleLinkMillis(): Long =
+        if (watchCompactMode) maxOf(SHELL_REFRESH_STALE_LINK_MS, effectiveHeartbeatIntervalMillis() * 2 + 10_000L)
+        else SHELL_REFRESH_STALE_LINK_MS
 
     /** Connects to `environment.baseUrl` as a single route (an SSH environment's ephemeral loopback is an `Ssh` route). */
     override suspend fun connect(environment: SavedEnvironment) {
@@ -881,7 +892,7 @@ class T3Client(
                 // the clock keeps a device waking from doze from dropping a socket whose pong arrived before it slept.
                 var framesAtPing: Long? = null
                 while (isActive && epoch == generation) {
-                    delay(heartbeatIntervalMillis)
+                    delay(effectiveHeartbeatIntervalMillis())
                     // A socket torn down between the delay and the ping must not crash the app scope.
                     synchronized(lifecycleLock) {
                         if (epoch != generation) return@launch
@@ -1364,7 +1375,7 @@ class T3Client(
                 if (epoch != generation || !awaitingReply) { if (replyWatch === self) replyWatch = null; return }
                 inboundFrames.value
             }
-            if (withTimeoutOrNull(UNANSWERED_REQUEST_MS) { inboundFrames.first { it != frames } } != null) continue
+            if (withTimeoutOrNull(effectiveUnansweredRequestMillis()) { inboundFrames.first { it != frames } } != null) continue
             // During the connect, its own timeout covers a silent socket.
             if (state.value.connection != ConnectionStatus.Connected) continue
             if (!probeStalledSocket(epoch, frames)) return
@@ -1400,7 +1411,7 @@ class T3Client(
                 flow {
                     if (probe.base == null || probe.environmentId == null) return@flow
                     delay(SILENT_SOCKET_CHECK_AFTER_MS)
-                    while (!hostAnswers(probe.base, probe.environmentId)) delay(SILENT_SOCKET_RECHECK_MS)
+                    while (!hostAnswers(probe.base, probe.environmentId)) delay(effectiveSilentSocketRecheckMillis())
                     if (!probe.quick) {
                         val remaining = REMOTE_SILENT_SOCKET_AFTER_MS - java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
                         if (remaining > 0) delay(remaining)
@@ -2309,7 +2320,7 @@ class T3Client(
             catch (_: ServerRejected) { return }
             catch (_: Exception) { /* Best effort; see scheduleActivityReports. */ }
             if (!foreground) return
-            delay((clientActivityIntervalMillis - java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)).coerceAtLeast(0))
+            delay((effectiveClientActivityIntervalMillis() - java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)).coerceAtLeast(0))
         }
     }
     /** Records a visit (T3 `thread.visit`) once, fire-and-forget: a failure is dropped, never retried or surfaced. */
@@ -2570,7 +2581,7 @@ class T3Client(
             throw RequestTimedOut()
         }
     }
-    private fun linkStale(): Boolean = System.currentTimeMillis() - maxOf(pongAt, frameAt) > SHELL_REFRESH_STALE_LINK_MS
+    private fun linkStale(): Boolean = System.currentTimeMillis() - maxOf(pongAt, frameAt) > effectiveShellRefreshStaleLinkMillis()
     private fun writable() { updateWritable(); noteThreadVisit() }
     private fun updateWritable() = update {
         val fresh = shellReady && (it.selectedThreadId == null || threadReady) && it.connection == ConnectionStatus.Connected
@@ -5851,7 +5862,7 @@ class T3Client(
      * synchronized, so tapping them paints instantly from memory. Best-effort: failures never affect the live session.
      */
     private fun scheduleThreadPrefetch(epoch: Long) {
-        if (!enableThreadPrefetch) return
+        if (!enableThreadPrefetch || watchCompactMode) return
         prefetchJob?.cancel()
         prefetchJob = scope.launch(Dispatchers.Default) {
             delay(PREFETCH_INITIAL_DELAY_MS)

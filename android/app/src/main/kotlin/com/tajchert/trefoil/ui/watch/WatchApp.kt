@@ -184,6 +184,10 @@ fun WatchApp(
     keepConnected: Boolean = false,
     keepAliveActive: Boolean = false,
     onKeepConnectedChange: ((Boolean) -> Unit)? = null,
+    noBackgroundMode: Boolean = false,
+    onNoBackgroundModeChange: ((Boolean) -> Unit)? = null,
+    watchHighRefreshRate: Boolean = true,
+    onWatchHighRefreshRateChange: ((Boolean) -> Unit)? = null,
     agentNotifications: Boolean = true,
     onAgentNotificationsChange: ((Boolean) -> Unit)? = null,
     ignoringBatteryOptimizations: Boolean? = null,
@@ -255,7 +259,7 @@ fun WatchApp(
     }
     LaunchedEffect(persistSig, diskCacheReady) {
         if (diskCacheReady && persistSig.isNotEmpty()) {
-            delay(1200L)
+            delay(6_000L)
             withContext(Dispatchers.Default) {
                 cache.flushPendingToDisk()
             }
@@ -766,6 +770,10 @@ fun WatchApp(
                                     keepConnected = keepConnected,
                                     keepAliveActive = keepAliveActive,
                                     onKeepConnectedChange = onKeepConnectedChange,
+                                    noBackgroundMode = noBackgroundMode,
+                                    onNoBackgroundModeChange = onNoBackgroundModeChange,
+                                    watchHighRefreshRate = watchHighRefreshRate,
+                                    onWatchHighRefreshRateChange = onWatchHighRefreshRateChange,
                                     agentNotifications = agentNotifications,
                                     onAgentNotificationsChange = onAgentNotificationsChange,
                                     ignoringBatteryOptimizations = ignoringBatteryOptimizations,

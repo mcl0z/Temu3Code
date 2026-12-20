@@ -518,6 +518,10 @@ internal fun WatchMachinesScreen(
     keepConnected: Boolean = false,
     keepAliveActive: Boolean = false,
     onKeepConnectedChange: ((Boolean) -> Unit)? = null,
+    noBackgroundMode: Boolean = false,
+    onNoBackgroundModeChange: ((Boolean) -> Unit)? = null,
+    watchHighRefreshRate: Boolean = true,
+    onWatchHighRefreshRateChange: ((Boolean) -> Unit)? = null,
     agentNotifications: Boolean = true,
     onAgentNotificationsChange: ((Boolean) -> Unit)? = null,
     ignoringBatteryOptimizations: Boolean? = null,
@@ -834,8 +838,24 @@ internal fun WatchMachinesScreen(
                 }
             }
 
-            if (onKeepConnectedChange != null || onAgentNotificationsChange != null) {
+            if (onNoBackgroundModeChange != null || onKeepConnectedChange != null || onAgentNotificationsChange != null) {
                 item(key = "watch-background-header") { WatchSectionTitle(tr("Background & alerts", "后台与通知")) }
+                if (onNoBackgroundModeChange != null) {
+                    item(key = "watch-no-background-toggle") {
+                        WatchTogglePill(
+                            label = tr("No background", "不挂后台"),
+                            subtitle = if (noBackgroundMode) {
+                                tr("Disconnect & exit immediately on sleep", "息屏/切回表盘立即断开并退出，最省电")
+                            } else {
+                                tr("Off · Stays briefly after leaving", "已关闭 · 离开后短暂保留连接")
+                            },
+                            icon = TfIcons.Disconnect,
+                            checked = noBackgroundMode,
+                            highlightColor = c.green,
+                            onCheckedChange = onNoBackgroundModeChange,
+                        )
+                    }
+                }
                 if (onKeepConnectedChange != null) {
                     item(key = "watch-keep-alive-toggle") {
                         val statusSubtitle = when {
@@ -852,7 +872,7 @@ internal fun WatchMachinesScreen(
                             onCheckedChange = onKeepConnectedChange,
                         )
                     }
-                    if (keepConnected && onOpenBatteryOptimizationSettings != null) {
+                    if (keepConnected && !noBackgroundMode && onOpenBatteryOptimizationSettings != null) {
                         item(key = "watch-battery-optimization") {
                             val unrestricted = ignoringBatteryOptimizations == true
                             WatchActionPill(
@@ -889,6 +909,26 @@ internal fun WatchMachinesScreen(
                             onCheckedChange = onAgentNotificationsChange,
                         )
                     }
+                }
+            }
+
+            // High refresh rate toggle (shown only when the watch display supports >60Hz)
+            if (env.maxRefreshRateHz > 61f && onWatchHighRefreshRateChange != null) {
+                item(key = "watch-refresh-header") { WatchSectionTitle(tr("Display", "屏幕刷新率")) }
+                item(key = "watch-high-refresh-toggle") {
+                    val hz = env.maxRefreshRateHz.roundToInt()
+                    WatchTogglePill(
+                        label = tr("High refresh · ${hz}Hz", "高刷新率 · ${hz}Hz"),
+                        subtitle = if (watchHighRefreshRate) {
+                            tr("Smooth scrolling & crown; drops when idle", "滑动与表冠高刷丝滑，静止自动省电")
+                        } else {
+                            tr("Capped at 60Hz to save extra battery", "已锁定 60Hz 以进一步省电")
+                        },
+                        icon = TfIcons.Bolt,
+                        checked = watchHighRefreshRate,
+                        highlightColor = c.accent,
+                        onCheckedChange = onWatchHighRefreshRateChange,
+                    )
                 }
             }
 

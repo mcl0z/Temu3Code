@@ -198,8 +198,10 @@ internal fun WatchUsageScreen(
         if (animationsOff) null else TfMotion.SpatialIntOffsetSpring
     }
 
-    WatchPageScaffold(
-        title = tr("Limits", "模型额度"),
+    val sharedSpinnerAngle = rememberSharedWorkingSpinnerAngle(!offline && usage.limitsRefreshing)
+    CompositionLocalProvider(LocalSharedWorkingSpinnerAngle provides sharedSpinnerAngle) {
+        WatchPageScaffold(
+            title = tr("Limits", "模型额度"),
         subtitle = tightest?.let { tr("Lowest $it% left", "最低剩余 $it%") }
             ?: state.environment?.name,
         statusDotColor = headerDotColor,
@@ -335,6 +337,7 @@ internal fun WatchUsageScreen(
                 )
             }
         }
+    }
     }
 }
 
