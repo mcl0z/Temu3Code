@@ -214,11 +214,6 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         hostAnimationsPaused = true
         activityResumed = false
-        com.tajchert.trefoil.watch.applyWatchWindowRefreshRate(
-            window,
-            watchHighRefreshSpec,
-            com.tajchert.trefoil.watch.WatchRefreshMode.SystemDefault,
-        )
         super.onPause()
     }
     override fun onStop() {
@@ -253,6 +248,7 @@ class MainActivity : ComponentActivity() {
         }
         // Synchronize watch mode before onStart()/model.resume() runs so cold-start skips phone-only probes/caches.
         model.setWatchMode(com.tajchert.trefoil.watch.shouldUseWatchUi(this, model.appearance.value.watchUiMode))
+        watchHighRefreshSpec = com.tajchert.trefoil.watch.queryWatchHighRefreshSpec(this)
         // Only a fresh launch consumes the widget intent; recreation (rotation) must not reopen Usage.
         if (savedInstanceState == null) { handleUsageIntent(intent); handlePairLinkIntent(intent); handleOpenThreadIntent(intent) }
         enableEdgeToEdge()

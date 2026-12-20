@@ -367,8 +367,10 @@ class TrefoilViewModel internal constructor(
     /** Device-local: allows watch UI to unlock high refresh rate (>60Hz) on supported screens while keeping LTPO savings when idle. */
     val watchHighRefreshRate: StateFlow<Boolean> = _watchHighRefreshRate.asStateFlow()
     fun shouldExitOnBackground(): Boolean = _noBackgroundMode.value && !sshFilePickerActive
-    private fun evictSharedHttpPool() {
-        try { AppHttp.client.connectionPool.evictAll() } catch (_: Exception) {}
+    private suspend fun evictSharedHttpPool() {
+        withContext(NonCancellable + Dispatchers.IO) {
+            try { AppHttp.client.connectionPool.evictAll() } catch (_: Exception) {}
+        }
     }
     private val _hideTestFiles = MutableStateFlow(prefs.getBoolean(HIDE_TEST_FILES, false))
     /** Device-local: the Changes screen leaves test files out of the file list and the diff. */
@@ -1602,10 +1604,10 @@ class TrefoilViewModel internal constructor(
     private suspend fun disconnectCurrent() {
         liveEnvironment = null
         tunnelMonitor?.cancel(); tunnelMonitor = null
-        client.disconnect()
         val closing = tunnel; tunnel = null
         val handle = clientSlot.handle
         withContext(NonCancellable + Dispatchers.IO) {
+            client.disconnect()
             handle.closeSshOnly()
             closing?.close()
         }
@@ -2877,7 +2879,7 @@ class TrefoilViewModel internal constructor(
         backgroundDisconnectJob?.cancel()
         if (_noBackgroundMode.value) {
             threadSnapshotGeneration.incrementAndGet()
-            backgroundDisconnectJob = viewModelScope.launch {
+            backgroundDisconnectJob = viewModelScope.launch(Dispatchers.Main) {
                 connectionMutex.withLock {
                     if (!foreground && epoch == connectionEpoch) {
                         portForwards.graceDisconnecting()

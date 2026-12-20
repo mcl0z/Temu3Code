@@ -219,6 +219,18 @@ class WatchKeepAliveSettingsTest {
         assertEquals(1, spec.standardModeId)
         assertEquals(60f, spec.standardRefreshRateHz, 0.01f)
 
+        val nonSeamlessCurrent = WatchDisplayMode(modeId = 1, physicalWidth = 466, physicalHeight = 466, refreshRate = 60f)
+        val nonSeamlessSpec = resolveWatchHighRefreshSpec(
+            listOf(
+                nonSeamlessCurrent,
+                WatchDisplayMode(modeId = 2, physicalWidth = 466, physicalHeight = 466, refreshRate = 120f),
+            ),
+            nonSeamlessCurrent,
+        )
+        assertTrue(nonSeamlessSpec.supported)
+        assertEquals(0, nonSeamlessSpec.preferredModeId)
+        assertEquals(120f, nonSeamlessSpec.preferredRefreshRateHz, 0.01f)
+
         val standardOnly = resolveWatchHighRefreshSpec(
             listOf(WatchDisplayMode(modeId = 1, physicalWidth = 450, physicalHeight = 450, refreshRate = 60f)),
             WatchDisplayMode(modeId = 1, physicalWidth = 450, physicalHeight = 450, refreshRate = 60f),

@@ -1281,7 +1281,7 @@ private fun PickerHeader(text: String, top: Dp, bg: Color = Tf.colors.sheet) {
 }
 
 /** True while the host window is paused / screen is off so infinite animations freeze immediately. */
-val LocalHostAnimationsPaused = staticCompositionLocalOf { false }
+val LocalHostAnimationsPaused = compositionLocalOf { false }
 
 /** True when the system animator duration scale is 0 (animations off) or the host paused animations. */
 @Composable

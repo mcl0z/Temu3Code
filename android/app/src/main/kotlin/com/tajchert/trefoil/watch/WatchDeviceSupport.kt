@@ -99,26 +99,36 @@ internal fun resolveWatchHighRefreshSpec(
     if (maxHz <= WATCH_HIGH_REFRESH_THRESHOLD_HZ) {
         return WatchHighRefreshSpec(maxRefreshRateHz = maxHz.coerceAtLeast(60f))
     }
-    val preferredModeId = when {
-        bestHighMode != null && bestHighMode.refreshRate > WATCH_HIGH_REFRESH_THRESHOLD_HZ &&
-            (bestHighMode.modeId == currentMode.modeId ||
-                currentMode.alternativeRefreshRates.isEmpty() ||
-                currentMode.alternativeRefreshRates.any { abs(it - bestHighMode.refreshRate) < 1f }) -> bestHighMode.modeId
-        bestHighMode != null && bestHighMode.refreshRate > WATCH_HIGH_REFRESH_THRESHOLD_HZ -> bestHighMode.modeId
-        else -> 0
+    val seamlessAltRates = currentMode.alternativeRefreshRates
+    val isSeamlessMode: (WatchDisplayMode?) -> Boolean = { candidate ->
+        candidate != null && (
+            candidate.modeId == currentMode.modeId ||
+                seamlessAltRates.any { abs(it - candidate.refreshRate) < 1f }
+            )
+    }
+    // Only request a concrete Display.Mode id when it is proven seamless with the current mode;
+    // otherwise rely on preferredRefreshRate alone so non-seamless watch panels never stall or flicker.
+    val preferredModeId = if (bestHighMode != null &&
+        bestHighMode.refreshRate > WATCH_HIGH_REFRESH_THRESHOLD_HZ &&
+        isSeamlessMode(bestHighMode)
+    ) {
+        bestHighMode.modeId
+    } else {
+        0
     }
     val standardMode = sameResolution
         .filter { it.refreshRate <= WATCH_HIGH_REFRESH_THRESHOLD_HZ }
         .maxByOrNull { it.refreshRate }
-    val standardAltHz = currentMode.alternativeRefreshRates
+    val standardAltHz = seamlessAltRates
         .filter { it <= WATCH_HIGH_REFRESH_THRESHOLD_HZ }
         .maxOrNull()
     val standardHz = standardMode?.refreshRate ?: standardAltHz ?: 60f
+    val standardModeId = if (isSeamlessMode(standardMode)) standardMode?.modeId ?: 0 else 0
     return WatchHighRefreshSpec(
         maxRefreshRateHz = maxHz,
         preferredModeId = preferredModeId,
         preferredRefreshRateHz = maxHz,
-        standardModeId = standardMode?.modeId ?: 0,
+        standardModeId = standardModeId,
         standardRefreshRateHz = standardHz,
     )
 }

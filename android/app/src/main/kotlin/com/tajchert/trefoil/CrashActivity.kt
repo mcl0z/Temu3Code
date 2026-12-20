@@ -176,8 +176,18 @@ internal object CrashReportStore {
                 else -> "REASON_${match.reason}"
             }
             val traceText = runCatching {
-                match.traceInputStream?.bufferedReader()?.use { it.readText() }
-            }.getOrNull()?.take(32 * 1024).orEmpty()
+                match.traceInputStream?.bufferedReader()?.use { reader ->
+                    val maxChars = 32 * 1024
+                    val buf = CharArray(4096)
+                    val sb = StringBuilder(minOf(maxChars, 8192))
+                    while (sb.length < maxChars) {
+                        val read = reader.read(buf, 0, minOf(buf.size, maxChars - sb.length))
+                        if (read <= 0) break
+                        sb.append(buf, 0, read)
+                    }
+                    sb.toString()
+                }
+            }.getOrNull().orEmpty()
             val timeStr = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date(match.timestamp))
             buildString {
                 appendLine("=== Temu3Code System Exit Report ===")
