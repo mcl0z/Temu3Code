@@ -1047,7 +1047,7 @@ internal fun Conversation(
     val conversationStartingLabel = resolveStartingLabelText(compactionUi.isCompacting, providerStartingUi)
     val hasActiveSpinners = hasActiveConversationSpinners(isWatchMode, conversationWorking, streaming, historyRow, roster, backgroundWork != null) || forkingRunId != null
     val sharedSpinnerAngle = if (isWatchMode) LocalSharedWorkingSpinnerAngle.current else rememberSharedWorkingSpinnerAngle(hasActiveSpinners)
-    val sharedShimmerProgress = if (isWatchMode) LocalSharedLiveStatusShimmerProgress.current else rememberSharedLiveStatusShimmerProgress(conversationWorking || streaming)
+    val sharedShimmerProgress = LocalSharedLiveStatusShimmerProgress.current ?: rememberSharedLiveStatusShimmerProgress(conversationWorking || streaming)
     // The layout follows the width of the pane this conversation is given, never the window: a pane under 600dp is the phone UI.
     // Subtract the docked trailing sidebar width so timeline padding and ReadingDock align with the real reading column.
     val chatWidth = com.tajchert.trefoil.ui.settings.LocalClientAppearance.current.chatWidth
