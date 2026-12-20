@@ -7,11 +7,14 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -21,6 +24,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 /** Material 3 emphasized curves shared by composer collapse/expand and floating pill motions. */
@@ -199,48 +203,62 @@ private const val ASSISTANT_REPLY_DURATION_MS = 220
 internal fun SentMessageReveal(
     style: MessageEntranceStyle?,
     reducedMotion: Boolean,
+    onRevealed: (() -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
     if (style == null || reducedMotion) {
+        if (style != null && onRevealed != null) {
+            SideEffect { onRevealed() }
+        }
         content()
         return
     }
+    val latestOnRevealed by rememberUpdatedState(onRevealed)
     val density = LocalDensity.current
     val userOffsetY = with(density) { USER_SEND_OFFSET_Y_DP.toPx() }
     val userOffsetX = with(density) { USER_SEND_OFFSET_X_DP.toPx() }
     val replyOffsetY = with(density) { ASSISTANT_REPLY_OFFSET_Y_DP.toPx() }
     val progress = remember { Animatable(0f) }
     val alpha = remember { Animatable(0f) }
+    DisposableEffect(Unit) {
+        onDispose { latestOnRevealed?.invoke() }
+    }
     LaunchedEffect(Unit) {
-        when (style) {
-            MessageEntranceStyle.UserSend -> {
-                launch {
-                    progress.animateTo(
-                        targetValue = 1f,
-                        animationSpec = spring(dampingRatio = 0.74f, stiffness = 420f),
-                    )
-                }
-                launch {
-                    alpha.animateTo(
-                        targetValue = 1f,
-                        animationSpec = tween(USER_SEND_FADE_MS, easing = ComposerEmphasizedDecelerate),
-                    )
+        try {
+            coroutineScope {
+                when (style) {
+                    MessageEntranceStyle.UserSend -> {
+                        launch {
+                            progress.animateTo(
+                                targetValue = 1f,
+                                animationSpec = spring(dampingRatio = 0.74f, stiffness = 420f),
+                            )
+                        }
+                        launch {
+                            alpha.animateTo(
+                                targetValue = 1f,
+                                animationSpec = tween(USER_SEND_FADE_MS, easing = ComposerEmphasizedDecelerate),
+                            )
+                        }
+                    }
+                    MessageEntranceStyle.AssistantReply -> {
+                        launch {
+                            progress.animateTo(
+                                targetValue = 1f,
+                                animationSpec = TfMotion.RevealSpring,
+                            )
+                        }
+                        launch {
+                            alpha.animateTo(
+                                targetValue = 1f,
+                                animationSpec = tween(ASSISTANT_REPLY_DURATION_MS, easing = ComposerEmphasizedDecelerate),
+                            )
+                        }
+                    }
                 }
             }
-            MessageEntranceStyle.AssistantReply -> {
-                launch {
-                    progress.animateTo(
-                        targetValue = 1f,
-                        animationSpec = TfMotion.RevealSpring,
-                    )
-                }
-                launch {
-                    alpha.animateTo(
-                        targetValue = 1f,
-                        animationSpec = tween(ASSISTANT_REPLY_DURATION_MS, easing = ComposerEmphasizedDecelerate),
-                    )
-                }
-            }
+        } finally {
+            latestOnRevealed?.invoke()
         }
     }
     Box(

@@ -66,19 +66,46 @@ class SshTunnelConnector internal constructor(private val keyLoader: KeyLoader) 
         /** Bounded: decryption ignores interruption, so abandoned attempts can occupy at most these threads until they finish. */
         val keyPool = ThreadPoolExecutor(2, 2, 10, TimeUnit.SECONDS, LinkedBlockingQueue()) { task -> Thread(task, "trefoil-ssh-keys").apply { isDaemon = true } }
             .apply { allowCoreThreadTimeOut(true) }
+
+        @Volatile
+        private var cachedConfig: DefaultConfig? = null
+
+        /**
+         * Registers BouncyCastle and builds sshj's [DefaultConfig] (which probes all JCE ciphers) once
+         * off the caller/main thread, avoiding multi-second ANRs and repeated CPU burn on watch reconnects.
+         */
+        fun ensureSshConfig(): DefaultConfig {
+            cachedConfig?.let { return it }
+            return synchronized(SshTunnelConnector::class.java) {
+                cachedConfig?.let { return it }
+                if (Security.getProvider("BC") !is BouncyCastleProvider) {
+                    Security.removeProvider("BC")
+                    Security.insertProviderAt(BouncyCastleProvider(), 1)
+                }
+                DefaultConfig().apply {
+                    keepAliveProvider = KeepAliveProvider.KEEP_ALIVE
+                }.also { cachedConfig = it }
+            }
+        }
     }
     suspend fun open(input: SshConnectionInput, expectedFingerprint: String?, lowPower: Boolean = false): SshTunnel = coroutineScope {
         sshInputValidationError(input)?.let { throw SshConnectionException(it) }
-        synchronized(SshTunnelConnector::class.java) {
-            if (Security.getProvider("BC") !is BouncyCastleProvider) { Security.removeProvider("BC"); Security.insertProviderAt(BouncyCastleProvider(), 1) }
-        }
-        val client = SSHClient(DefaultConfig().apply { keepAliveProvider = KeepAliveProvider.KEEP_ALIVE })
+        val cancelledFlag = AtomicBoolean(false)
+        val clientRef = AtomicReference<SSHClient?>(null)
         val attempt = async(Dispatchers.IO) {
             val context = currentCoroutineContext()
-            try { connect(client, input, expectedFingerprint, lowPower) { !context.isActive } } catch (e: Exception) { context.ensureActive(); throw e }
+            val client = SSHClient(ensureSshConfig())
+            clientRef.set(client)
+            if (cancelledFlag.get() || !context.isActive) {
+                runCatching { client.close() }
+                throw kotlinx.coroutines.CancellationException("SSH connect cancelled")
+            }
+            try { connect(client, input, expectedFingerprint, lowPower) { cancelledFlag.get() || !context.isActive } }
+            catch (e: Exception) { context.ensureActive(); throw e }
         }
         try { attempt.await() } catch (e: kotlinx.coroutines.CancellationException) {
-            withContext(NonCancellable + Dispatchers.IO) { runCatching { client.close() } }
+            cancelledFlag.set(true)
+            withContext(NonCancellable + Dispatchers.IO) { runCatching { clientRef.get()?.close() } }
             throw e
         }
     }

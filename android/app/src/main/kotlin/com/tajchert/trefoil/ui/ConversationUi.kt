@@ -557,8 +557,17 @@ internal fun Conversation(
     val seenEntryKeys = remember(state.environment?.id, composerKey) { entries.mapTo(mutableSetOf()) { it.key } }
     val hadInitialSnapshot = remember(state.environment?.id, composerKey) { booleanArrayOf(entries.isNotEmpty()) }
     val animatedMessageStyles = remember(state.environment?.id, composerKey) { mutableMapOf<String, MessageEntranceStyle>() }
+    val playedEntranceKeys = remember(state.environment?.id, composerKey) { mutableSetOf<String>() }
+    val markEntrancePlayed = remember(playedEntranceKeys, animatedMessageStyles) {
+        { key: String ->
+            playedEntranceKeys.add(key)
+            animatedMessageStyles.remove(key)
+            Unit
+        }
+    }
     val rawNewlyAppendedStyles = remember(entries) {
         newlyAppendedMessageStyles(seenEntryKeys, entries, hadInitialSnapshot[0], expectingSentBubble[0])
+            .filterKeys { it !in playedEntranceKeys }
     }
     val newlyAppendedStyles = remember(rawNewlyAppendedStyles, entries) {
         val prevOptimistic = optimisticShownText[0]
@@ -569,6 +578,9 @@ internal fun Conversation(
                 entry is ConversationEntry.Message &&
                     rawNewlyAppendedStyles[entry.key] == MessageEntranceStyle.UserSend &&
                     entry.message.text.trim() == prevOptimistic
+            }?.key ?: entries.asReversed().firstOrNull { entry ->
+                entry is ConversationEntry.Message &&
+                    rawNewlyAppendedStyles[entry.key] == MessageEntranceStyle.UserSend
             }?.key
             if (matchedKey != null) rawNewlyAppendedStyles - matchedKey else rawNewlyAppendedStyles
         }
@@ -577,11 +589,16 @@ internal fun Conversation(
     SideEffect {
         val prevOptimistic = optimisticShownText[0]
         if (prevOptimistic != null && rawNewlyAppendedStyles.size != newlyAppendedStyles.size) {
+            rawNewlyAppendedStyles.keys.forEach { key ->
+                if (key !in newlyAppendedStyles) playedEntranceKeys.add(key)
+            }
             optimisticShownText[0] = null
             expectingSentBubble[0] = false
         }
         if (newlyAppendedStyles.isNotEmpty()) {
-            animatedMessageStyles.putAll(newlyAppendedStyles)
+            newlyAppendedStyles.forEach { (key, style) ->
+                if (key !in playedEntranceKeys) animatedMessageStyles[key] = style
+            }
             if (MessageEntranceStyle.UserSend in newlyAppendedStyles.values) expectingSentBubble[0] = false
         }
         if (entries.isNotEmpty()) hadInitialSnapshot[0] = true
@@ -639,6 +656,13 @@ internal fun Conversation(
             )
         }
     }
+    // Single source of truth shared between the floating "Latest" pill and auto-follow:
+    // whenever "Latest" is visible (user is reading history), auto-follow never yanks the list;
+    // when "Latest" is absent (following mode), streaming text & new items stay pinned to the bottom.
+    val showJumpToLatest by remember(list, nearBottomThresholdPx) {
+        derivedStateOf { !nearBottom && !followingState.value }
+    }
+    val programmaticScroll = remember(list) { booleanArrayOf(false) }
     // Immediately release auto-follow on the very first upward user drag or mouse-wheel tick so neither a tall trailing
     // message nor a discrete desktop wheel scroll can yank the reader back to the bottom on release.
     val userScrollFollowConnection = remember(list, followingState) {
@@ -670,7 +694,7 @@ internal fun Conversation(
     }
     LaunchedEffect(list) {
         snapshotFlow { list.isScrollInProgress to nearBottom }.collect { (scrolling, bottom) ->
-            if (scrolling) {
+            if (scrolling && !programmaticScroll[0]) {
                 if (!bottom) followingState.value = false
                 else if (!list.canScrollForward) followingState.value = true
             }
@@ -714,7 +738,10 @@ internal fun Conversation(
     val activeRunStartOrdinal = remember(activeRunStartOrdinalMemo, state.activeRunId, state.runs, state.messages, state.activities) {
         activeRunStartOrdinalMemo.resolve(state.activeRunId, state.runs, state.messages, state.activities)
     }
-    val lastMessageId = state.messages.lastOrNull()?.id
+    val lastMessage = state.messages.lastOrNull()
+    val lastMessageId = lastMessage?.id
+    val lastMessageTextLength = lastMessage?.text?.length ?: 0
+    val lastMessageStreaming = lastMessage?.streaming == true
     val autoFollowSignals = remember(list) { Channel<Unit>(Channel.CONFLATED) }
     val lastEntryKey = entries.lastOrNull()?.key
     val requestsSize = state.requests.size
@@ -731,9 +758,13 @@ internal fun Conversation(
             autoFollowSignals.trySend(Unit)
         }
     }
-    // Keyed only on tail signals (never total entriesSize), so prepending older history pages never yanks to the bottom.
+    // Keyed only on tail signals (including streaming body growth, never total entriesSize), so prepending older
+    // history pages never yanks to the bottom while streaming assistant prose always stays pinned when following.
     remember(
         lastEntryKey,
+        lastMessageId,
+        lastMessageTextLength,
+        lastMessageStreaming,
         requestsSize,
         lastRequestId,
         state.activeRunId,
@@ -744,45 +775,58 @@ internal fun Conversation(
         providerStartingShown,
         optimisticMessageId,
     ) {
-        if (followingState.value) autoFollowSignals.trySend(Unit)
+        if (followingState.value && !showJumpToLatest) autoFollowSignals.trySend(Unit)
         Unit
     }
     LaunchedEffect(list) {
         for (signal in autoFollowSignals) {
-            if (!followingState.value || list.isScrollInProgress) continue
-            // Let LazyColumn measure new rows before scrolling to the trailing anchor.
+            if (!followingState.value || showJumpToLatest || list.isScrollInProgress) continue
+            // Let LazyColumn measure new rows or growing prose before scrolling to the trailing anchor.
             withFrameNanos { }
-            if (!followingState.value || list.isScrollInProgress) continue
+            if (!followingState.value || showJumpToLatest || list.isScrollInProgress) continue
             val count = list.layoutInfo.totalItemsCount
-            if (count > 0 && list.canScrollForward) list.scrollToItem(count - 1, Int.MAX_VALUE / 2)
+            if (count > 0 && list.canScrollForward) {
+                programmaticScroll[0] = true
+                try {
+                    list.scrollToItem(count - 1, Int.MAX_VALUE / 2)
+                } finally {
+                    programmaticScroll[0] = false
+                }
+            }
         }
     }
-    // Keep the viewport anchored to the bottom frame-by-frame while following: when an expanding branch
-    // summary or growing streaming row adds Δh pixels, push the timeline upward by Δh via dispatchRawDelta
-    // instead of letting trailing text slip beneath the composer and snap back with a jarring jump.
-    // Falls back to scrollToItem only while actively streaming/working if a single frame pushed the trailing spacer just out of view.
+    // Keep the viewport anchored to the bottom frame-by-frame while following (i.e. "Latest" pill is absent):
+    // when streaming prose or expanding rows push content past the viewport bottom, follow immediately even if
+    // a tall streaming paragraph pushed multiple trailing items (thinking/spacer) below the viewport.
     LaunchedEffect(list) {
         snapshotFlow {
-            if (!followingState.value || list.isScrollInProgress) return@snapshotFlow null
+            if (!followingState.value || showJumpToLatest || list.isScrollInProgress) return@snapshotFlow null
             val info = list.layoutInfo
             val total = info.totalItemsCount
-            if (total == 0) return@snapshotFlow null
+            if (total == 0 || !list.canScrollForward) return@snapshotFlow null
             val last = info.visibleItemsInfo.lastOrNull() ?: return@snapshotFlow null
-            when {
-                last.index == total - 1 -> {
-                    val overflow = (last.offset + last.size + info.afterContentPadding) - info.viewportEndOffset
-                    if (overflow > 0) overflow else null
-                }
-                last.index == total - 2 && list.canScrollForward -> -1
-                else -> null
+            if (last.index == total - 1) {
+                val overflow = (last.offset + last.size + info.afterContentPadding) - info.viewportEndOffset
+                if (overflow > 0) Triple(total, last.index, overflow) else null
+            } else {
+                // Any trailing item pushed out of view while following (not only total - 2) must snap back to the end.
+                Triple(total, last.index, -1)
             }
         }.collect { sample ->
-            if (sample == null || !followingState.value || list.isScrollInProgress) return@collect
-            if (sample > 0) {
-                list.dispatchRawDelta(sample.toFloat())
+            if (sample == null || !followingState.value || showJumpToLatest || list.isScrollInProgress) return@collect
+            val overflow = sample.third
+            if (overflow > 0) {
+                list.dispatchRawDelta(overflow.toFloat())
             } else {
                 val count = list.layoutInfo.totalItemsCount
-                if (count > 0 && list.canScrollForward) list.scrollToItem(count - 1, Int.MAX_VALUE / 2)
+                if (count > 0 && list.canScrollForward) {
+                    programmaticScroll[0] = true
+                    try {
+                        list.scrollToItem(count - 1, Int.MAX_VALUE / 2)
+                    } finally {
+                        programmaticScroll[0] = false
+                    }
+                }
             }
         }
     }
@@ -793,9 +837,16 @@ internal fun Conversation(
         var lastHeight = -1
         var wasAtEnd = true
         snapshotFlow { list.layoutInfo.viewportSize.height to !list.canScrollForward }.collect { (height, atEnd) ->
-            if (height < lastHeight && lastHeight > 0 && wasAtEnd && followingState.value && !list.isScrollInProgress) {
+            if (height < lastHeight && lastHeight > 0 && wasAtEnd && followingState.value && !showJumpToLatest && !list.isScrollInProgress) {
                 val count = list.layoutInfo.totalItemsCount
-                if (!atEnd && count > 0) list.scrollToItem(count - 1, Int.MAX_VALUE / 2)
+                if (!atEnd && count > 0) {
+                    programmaticScroll[0] = true
+                    try {
+                        list.scrollToItem(count - 1, Int.MAX_VALUE / 2)
+                    } finally {
+                        programmaticScroll[0] = false
+                    }
+                }
             } else {
                 wasAtEnd = atEnd
             }
@@ -1321,11 +1372,13 @@ internal fun Conversation(
                                 val movedMachineName = if (isMoved) {
                                     entry.message.linkedSenderEnvironmentId?.let(handoff.machineNames::get)
                                 } else null
+                                val entryEntranceStyle = if (entry.key in playedEntranceKeys) null else (newlyAppendedStyles[entry.key] ?: animatedMessageStyles[entry.key])
                                 TimelineMessageEntryItem(
                                     message = entry.message,
                                     stacked = entry.stacked,
                                     topSpacing = beforeSpacings[index],
-                                    entranceStyle = newlyAppendedStyles[entry.key] ?: animatedMessageStyles[entry.key],
+                                    entranceStyle = entryEntranceStyle,
+                                    onEntranceRevealed = if (entryEntranceStyle != null) ({ markEntrancePlayed(entry.key) }) else null,
                                     reducedMotion = reducedMotion,
                                     showMetadata = entryShowsMetadata(entry, metadataIds),
                                     showStreamingIndicator = showStreamingIndicator && entry.message.streaming,
@@ -1381,11 +1434,13 @@ internal fun Conversation(
                                     val movedMachineName = if (isMoved) {
                                         entry.message.linkedSenderEnvironmentId?.let(handoff.machineNames::get)
                                     } else null
+                                    val entryEntranceStyle = if (entry.key in playedEntranceKeys) null else (newlyAppendedStyles[entry.key] ?: animatedMessageStyles[entry.key])
                                     TimelineMessageEntryItem(
                                         message = entry.message,
                                         stacked = entry.stacked,
                                         topSpacing = afterSpacings[index],
-                                        entranceStyle = newlyAppendedStyles[entry.key] ?: animatedMessageStyles[entry.key],
+                                        entranceStyle = entryEntranceStyle,
+                                        onEntranceRevealed = if (entryEntranceStyle != null) ({ markEntrancePlayed(entry.key) }) else null,
                                         reducedMotion = reducedMotion,
                                         showMetadata = entryShowsMetadata(entry, metadataIds),
                                         showStreamingIndicator = showStreamingIndicator && entry.message.streaming,
@@ -1420,8 +1475,13 @@ internal fun Conversation(
                         optimisticMessage?.let { pendingMsg ->
                             item(key = pendingMsg.id, contentType = "optimistic-user") {
                                 val topPad = if (hasVisibleEntries || headerAt != null) 18.dp else 0.dp
+                                val pendingEntrance = if (pendingMsg.id in playedEntranceKeys) null else MessageEntranceStyle.UserSend
                                 Box(Modifier.padding(top = topPad).testTag("optimistic-user-message")) {
-                                    SentMessageReveal(MessageEntranceStyle.UserSend, reducedMotion) {
+                                    SentMessageReveal(
+                                        style = pendingEntrance,
+                                        reducedMotion = reducedMotion,
+                                        onRevealed = if (pendingEntrance != null) ({ markEntrancePlayed(pendingMsg.id) }) else null,
+                                    ) {
                                         MessageRow(
                                             message = pendingMsg,
                                             stacked = false,
@@ -1516,7 +1576,7 @@ internal fun Conversation(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        AnimatedVisibility(visible = !nearBottom, enter = pillEnter, exit = pillExit) {
+                        AnimatedVisibility(visible = showJumpToLatest, enter = pillEnter, exit = pillExit) {
                             val pendingCardCount = remember(state.activities) { countActionablePendingCards(state.activities) }
                             val latestResetAutoHide by rememberUpdatedState(::resetAutoHide)
                             val jumpToLatest = remember(list, scope, followingState) {
@@ -1525,8 +1585,15 @@ internal fun Conversation(
                                     pendingComposerFocus = false
                                     latestResetAutoHide()
                                     scope.launch {
-                                        val lastIdx = (list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
-                                        list.animateScrollToItem(lastIdx)
+                                        programmaticScroll[0] = true
+                                        try {
+                                            val lastIdx = (list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                            list.animateScrollToItem(lastIdx, Int.MAX_VALUE / 2)
+                                            val finalIdx = (list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                            if (list.canScrollForward) list.scrollToItem(finalIdx, Int.MAX_VALUE / 2)
+                                        } finally {
+                                            programmaticScroll[0] = false
+                                        }
                                     }
                                     Unit
                                 }
@@ -3487,6 +3554,7 @@ private fun TimelineMessageEntryItem(
     stacked: Boolean,
     topSpacing: Dp,
     entranceStyle: MessageEntranceStyle?,
+    onEntranceRevealed: (() -> Unit)? = null,
     reducedMotion: Boolean,
     showMetadata: Boolean,
     showStreamingIndicator: Boolean,
@@ -3502,7 +3570,7 @@ private fun TimelineMessageEntryItem(
         if (isMovedDivider) {
             ProseBlock { ThreadMovedDivider(movedMachineName) }
         } else {
-            SentMessageReveal(entranceStyle, reducedMotion) {
+            SentMessageReveal(entranceStyle, reducedMotion, onRevealed = onEntranceRevealed) {
                 MessageRow(
                     message = message,
                     stacked = stacked,

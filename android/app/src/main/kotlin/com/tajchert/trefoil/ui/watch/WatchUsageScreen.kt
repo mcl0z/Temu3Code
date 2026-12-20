@@ -6,10 +6,13 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -24,6 +27,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -177,11 +181,22 @@ internal fun WatchUsageScreen(
     }
     val visibleIds = remember(visibleProviders) { visibleProviders.map { it.instanceId } }
     val reorderable = onLimitOrderChange != null && visibleProviders.size >= 2
+    val limitArcs = rememberLimitArcs(state.providers, currentOrder)
+    val shownArcs = remember(limitArcs) { shownLimitArcs(limitArcs) }
+    val customRings = remember(currentOrder) { hasCustomLimitRings(currentOrder) }
     val tightestWindow = remember(visibleProviders) {
         visibleProviders.flatMap { it.usageLimits?.windows.orEmpty() }.minByOrNull { it.remainingPercent }
     }
     val tightest = tightestWindow?.remainingPercent ?: remember(state.providers) { watchOverallTightestPercent(state.providers) }
     val snapshotNow = remember(visibleProviders) { System.currentTimeMillis() }
+    val ringSlots = remember(state.providers, currentOrder, snapshotNow) {
+        effectiveLimitRingSlots(state.providers, currentOrder, snapshotNow)
+    }
+    val ringOptions = remember(state.providers, currentOrder, snapshotNow) {
+        availableLimitRingOptions(state.providers, currentOrder, snapshotNow)
+    }
+    var configuringRings by remember { mutableStateOf(false) }
+    var selectedRingIndex by remember { mutableIntStateOf(0) }
     val headerDotColor = tightestWindow?.let { limitPace(it, snapshotNow).color(c) }
         ?: tightest?.let { watchLimitTint(it, c) }
         ?: c.muted
@@ -290,6 +305,35 @@ internal fun WatchUsageScreen(
                 )
             }
         } else {
+            if (shownArcs.isNotEmpty() || ringOptions.isNotEmpty()) {
+                item(key = "wu-rings-hero", contentType = "rings-hero") {
+                    WatchLimitRingsHeroCard(
+                        shownArcs = shownArcs,
+                        slots = ringSlots,
+                        options = ringOptions,
+                        custom = customRings,
+                        configuring = configuringRings,
+                        selectedRingIndex = selectedRingIndex,
+                        canConfigure = onLimitOrderChange != null && ringOptions.isNotEmpty(),
+                        onToggleConfigure = {
+                            configuringRings = !configuringRings
+                            if (configuringRings) selectedRingIndex = selectedRingIndex.coerceIn(0, MaxLimitRings - 1)
+                        },
+                        onSelectRing = { selectedRingIndex = it.coerceIn(0, MaxLimitRings - 1) },
+                        onPickOption = { chosen ->
+                            val nextSlots = assignLimitRingSlot(ringSlots, selectedRingIndex, chosen)
+                            val updated = withCustomLimitRingSlots(currentOrder, nextSlots)
+                            pendingOrder = updated
+                            onLimitOrderChange?.invoke(updated)
+                        },
+                        onResetAuto = {
+                            val updated = withCustomLimitRingSlots(currentOrder, null)
+                            pendingOrder = updated
+                            onLimitOrderChange?.invoke(updated)
+                        },
+                    )
+                }
+            }
             itemsIndexed(visibleProviders, key = { _, it -> "wu-prov:${it.instanceId}" }, contentType = { _, _ -> "limit-card" }) { index, provider ->
                 WatchProviderLimitCard(
                     provider = provider,
@@ -684,6 +728,259 @@ internal fun WatchProviderQuotaStrip(
                         color = tint,
                         height = 4.dp,
                     )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Watch-native concentric rings summary card (matching mobile's [LimitRings]) with optional inline
+ * per-ring selector designed for round screens and rotary scrolling.
+ */
+@Composable
+private fun WatchLimitRingsHeroCard(
+    shownArcs: List<LimitArc>,
+    slots: List<LimitRingSlot>,
+    options: List<LimitRingOption>,
+    custom: Boolean,
+    configuring: Boolean,
+    selectedRingIndex: Int,
+    canConfigure: Boolean,
+    onToggleConfigure: () -> Unit,
+    onSelectRing: (Int) -> Unit,
+    onPickOption: (LimitRingSlot?) -> Unit,
+    onResetAuto: () -> Unit,
+) {
+    val c = Tf.colors
+    val maxSlots = minOf(MaxLimitRings, maxOf(slots.size + 1, options.size.coerceAtLeast(1)))
+    val activeSlot = slots.getOrNull(selectedRingIndex)
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = c.s1,
+        border = BorderStroke(1.dp, if (configuring) c.accent.copy(alpha = 0.55f) else c.line),
+        modifier = Modifier.fillMaxWidth().testTag("watch-limit-rings-card"),
+    ) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Box(
+                Modifier
+                    .size(74.dp)
+                    .background(c.s2, CircleShape)
+                    .border(1.dp, c.line, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (shownArcs.isEmpty()) {
+                    Icon(TfIcons.Gauge, null, Modifier.size(26.dp), tint = c.muted)
+                } else {
+                    LimitRings(
+                        arcs = shownArcs,
+                        sizeDp = 62.dp,
+                        highlightIndex = if (configuring) selectedRingIndex else null,
+                    )
+                }
+            }
+
+            if (shownArcs.isNotEmpty()) {
+                Column(
+                    Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    shownArcs.forEachIndexed { index, arc ->
+                        val arcColor = arc.pace.color(c)
+                        val highlighted = !configuring || selectedRingIndex == index
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .then(
+                                    if (canConfigure) {
+                                        Modifier.clickable {
+                                            if (!configuring) onToggleConfigure()
+                                            onSelectRing(index)
+                                        }
+                                    } else {
+                                        Modifier
+                                    },
+                                )
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(if (highlighted) arcColor else arcColor.copy(alpha = 0.35f)),
+                            )
+                            Text(
+                                text = arc.label,
+                                style = TrefoilType.meta.copy(
+                                    fontSize = 10.5.sp,
+                                    fontWeight = if (highlighted) FontWeight.Medium else FontWeight.Normal,
+                                ),
+                                color = if (highlighted) c.text else c.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = "${arc.remainingPercent}%",
+                                style = TrefoilType.meta.copy(
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFeatureSettings = "tnum",
+                                ),
+                                color = if (highlighted) arcColor else arcColor.copy(alpha = 0.45f),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (canConfigure) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = if (configuring) c.accent.copy(alpha = 0.18f) else c.s2,
+                        border = BorderStroke(1.dp, if (configuring) c.accent.copy(alpha = 0.55f) else c.line),
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable(onClick = onToggleConfigure),
+                    ) {
+                        Text(
+                            text = if (configuring) tr("Done", "完成") else tr("Customize rings", "自选同心圆"),
+                            style = TrefoilType.meta.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
+                            color = if (configuring) c.accent else c.text,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                    if (custom) {
+                        Surface(
+                            shape = CircleShape,
+                            color = c.s2,
+                            border = BorderStroke(1.dp, c.line),
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable(onClick = onResetAuto),
+                        ) {
+                            Text(
+                                text = tr("Auto", "自动"),
+                                style = TrefoilType.meta.copy(fontSize = 10.sp),
+                                color = c.muted,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+
+                if (configuring) {
+                    HorizontalDivider(color = c.line.copy(alpha = 0.7f))
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        for (ringIndex in 0 until maxSlots) {
+                            val selected = ringIndex == selectedRingIndex
+                            Surface(
+                                shape = CircleShape,
+                                color = if (selected) c.accent else c.s2,
+                                border = BorderStroke(1.dp, if (selected) c.accent else c.line),
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable { onSelectRing(ringIndex) },
+                            ) {
+                                Text(
+                                    text = limitRingShortLabel(ringIndex),
+                                    style = TrefoilType.meta.copy(
+                                        fontSize = 10.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    ),
+                                    color = if (selected) c.onAccent else c.text,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    Column(
+                        Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        options.forEach { option ->
+                            val isSelected = activeSlot == option.slot
+                            val assignedElsewhere = slots.indexOf(option.slot).takeIf { it >= 0 && it != selectedRingIndex }
+                            val optColor = option.arc.pace.color(c)
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isSelected) c.accent.copy(alpha = 0.16f) else c.s2,
+                                border = BorderStroke(1.dp, if (isSelected) c.accent.copy(alpha = 0.65f) else Color.Transparent),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onPickOption(option.slot) },
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Box(Modifier.size(6.dp).clip(CircleShape).background(optColor))
+                                    Text(
+                                        text = limitRingOptionTitle(option),
+                                        style = TrefoilType.meta.copy(
+                                            fontSize = 10.sp,
+                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                        ),
+                                        color = if (isSelected) c.text else c.text.copy(alpha = 0.9f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        text = if (assignedElsewhere != null) {
+                                            "#${assignedElsewhere + 1}"
+                                        } else {
+                                            "${option.arc.remainingPercent}%"
+                                        },
+                                        style = TrefoilType.meta.copy(
+                                            fontSize = 9.5.sp,
+                                            fontFeatureSettings = "tnum",
+                                        ),
+                                        color = if (assignedElsewhere != null) c.muted else optColor,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                        if (activeSlot != null) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = c.s2,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onPickOption(null) },
+                            ) {
+                                Text(
+                                    text = tr("Hide this ring", "隐藏此圈"),
+                                    style = TrefoilType.meta.copy(fontSize = 10.sp),
+                                    color = c.red,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

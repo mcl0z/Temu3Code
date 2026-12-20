@@ -609,6 +609,7 @@ fun WatchApp(
                                     onOpenSsh = onOpenSsh,
                                     onOpenBrowser = onOpenBrowserRoot,
                                     onLoadOlderThreads = onLoadOlderThreads,
+                                    limitOrder = limitOrder,
                                 )
 
                                 is WatchRoute.Thread -> {

@@ -60,6 +60,7 @@ internal fun WatchThreadListScreen(
     onOpenSsh: () -> Unit,
     onOpenBrowser: () -> Unit,
     onLoadOlderThreads: (String?) -> Unit = {},
+    limitOrder: List<String> = emptyList(),
 ) {
     val c = Tf.colors
     val readUi = LocalThreadReadUi.current
@@ -90,6 +91,9 @@ internal fun WatchThreadListScreen(
         state.screens.effectiveAllBrowsers.size + state.screens.effectiveAllDevices.size
     }
     val overallLimitPct = remember(state.providers) { watchOverallTightestPercent(state.providers) }
+    val limitArcs = rememberLimitArcs(state.providers, limitOrder)
+    val shownLimitArcs = remember(limitArcs) { shownLimitArcs(limitArcs) }
+    val tightestLimitArc = remember(shownLimitArcs) { tightestLimitArc(shownLimitArcs) }
     val fixedClock = LocalFixedClock.current
     // Isolated minute clock: parent never reads .longValue so minute ticks only recompose leaf time text nodes.
     val sharedMinuteClock = remember(fixedClock) { mutableLongStateOf(fixedClock ?: System.currentTimeMillis()) }
@@ -475,8 +479,9 @@ internal fun WatchThreadListScreen(
                         }
                     }
                 }
-                if (overallLimitPct != null) {
-                    val qTint = watchLimitTint(overallLimitPct, c)
+                if (shownLimitArcs.isNotEmpty() || overallLimitPct != null) {
+                    val displayPct = tightestLimitArc?.remainingPercent ?: overallLimitPct ?: 0
+                    val qTint = tightestLimitArc?.pace?.color(c) ?: watchLimitTint(displayPct, c)
                     Surface(
                         modifier = Modifier
                             .height(28.dp)
@@ -484,17 +489,21 @@ internal fun WatchThreadListScreen(
                             .clip(CircleShape)
                             .clickable(onClick = onOpenUsage),
                         shape = CircleShape,
-                        color = if (overallLimitPct <= 30) qTint.copy(alpha = 0.16f) else c.s2,
-                        border = BorderStroke(1.dp, qTint.copy(alpha = if (overallLimitPct <= 30) 0.65f else 0.45f)),
+                        color = if (displayPct <= 30) qTint.copy(alpha = 0.16f) else c.s2,
+                        border = BorderStroke(1.dp, qTint.copy(alpha = if (displayPct <= 30) 0.65f else 0.45f)),
                     ) {
                         Row(
-                            Modifier.padding(horizontal = 8.dp),
+                            Modifier.padding(horizontal = if (shownLimitArcs.isNotEmpty()) 7.dp else 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
-                            WatchQuotaRingIcon(percent = overallLimitPct, color = qTint, size = 12.dp)
+                            if (shownLimitArcs.isNotEmpty()) {
+                                LimitRings(arcs = shownLimitArcs, sizeDp = 18.dp)
+                            } else {
+                                WatchQuotaRingIcon(percent = displayPct, color = qTint, size = 12.dp)
+                            }
                             RollingNumberText(
-                                value = overallLimitPct,
+                                value = displayPct,
                                 suffix = "%",
                                 style = TrefoilType.meta.copy(
                                     fontSize = 11.sp,
