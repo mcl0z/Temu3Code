@@ -83,7 +83,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlin.coroutines.coroutineContext
 
 internal const val BACKGROUND_CONNECTION_GRACE_MS = 60_000L
-internal const val WATCH_BACKGROUND_CONNECTION_GRACE_MS = 5_000L
+internal const val WATCH_BACKGROUND_CONNECTION_GRACE_MS = 15_000L
 internal const val RETAINED_CONNECTION_FRESHNESS_MS = 20_000L
 /** A resume re-reads the thread list only after at least this long in the background (not rotation or a quick switch). */
 internal const val RESUME_SHELL_REFRESH_MIN_BACKGROUND_MS = 30_000L
@@ -118,7 +118,9 @@ class TrefoilViewModel internal constructor(
     private val clientSlot = ActiveClientSlot(viewModelScope) { childScope ->
         T3Client(childScope, tokens = tokens, http = http, clientActivityId = clientActivityId(application))
     }
+    // Backing field kept for reflective unit tests; runtime reads always resolve through clientSlot.
     @Volatile private var client: T3Client = clientSlot.client
+        get() = clientSlot.client
     /** Shell re-reads (pull-to-refresh, resume catch-up) go through this; replaced only by tests. */
     internal var shellReads: TrefoilClient = clientSlot
     val usageController = UsageController(viewModelScope, { client }, onReport = {
@@ -367,11 +369,6 @@ class TrefoilViewModel internal constructor(
     /** Device-local: allows watch UI to unlock high refresh rate (>60Hz) on supported screens while keeping LTPO savings when idle. */
     val watchHighRefreshRate: StateFlow<Boolean> = _watchHighRefreshRate.asStateFlow()
     fun shouldExitOnBackground(): Boolean = _noBackgroundMode.value && !sshFilePickerActive
-    private suspend fun evictSharedHttpPool() {
-        withContext(NonCancellable + Dispatchers.IO) {
-            try { AppHttp.client.connectionPool.evictAll() } catch (_: Exception) {}
-        }
-    }
     private val _hideTestFiles = MutableStateFlow(prefs.getBoolean(HIDE_TEST_FILES, false))
     /** Device-local: the Changes screen leaves test files out of the file list and the diff. */
     val hideTestFiles: StateFlow<Boolean> = _hideTestFiles.asStateFlow()
@@ -421,16 +418,25 @@ class TrefoilViewModel internal constructor(
         }
     }
     internal val answersPending: StateFlow<Set<String>> = answerSubmissions.pending
+    @Volatile private var watchMode: Boolean = com.tajchert.trefoil.watch.shouldUseWatchUi(application, _appearance.value.watchUiMode)
     val inboxController = MultiMachineInboxController(
         scope = viewModelScope,
         shellCache = shellCache,
-        createShortClient = { scope -> T3Client(scope, tokens = tokens, http = http, clientActivityId = clientActivityId(application)) },
+        createShortClient = { scope ->
+            T3Client(scope, tokens = tokens, http = http, clientActivityId = clientActivityId(application)).apply {
+                setWatchCompactMode(watchMode)
+                setBackgroundPoolMode(true)
+            }
+        },
         readHostKeys = { withContext(Dispatchers.IO) { vault.readHostKeys() } },
         openSshTunnel = ::openInboxSshEndpoint,
         canAutoConnectSsh = ::canAutoConnectSshMachine,
         onRefreshCurrent = { refresh() },
         onRouteHints = { hints -> viewModelScope.launch { learnRoutes(hints) } },
         resolveRoutes = { usableRoutes(it.candidateRoutes(), cellularOnly) },
+        maxLivePooledMachines = if (watchMode) 0 else 3,
+        isNetworkAvailable = { networkAvailable },
+        isAuthRejected = { id -> id in _authRejected.value },
     )
     val inbox = inboxController.result
     val inboxRefreshing = inboxController.isRefreshingAny
@@ -441,7 +447,6 @@ class TrefoilViewModel internal constructor(
     private val _hostResources = MutableStateFlow<HostResourcesSnapshot?>(null)
     val hostResources: StateFlow<HostResourcesSnapshot?> = _hostResources.asStateFlow()
     private var hostResourcesJob: Job? = null
-    @Volatile private var watchMode: Boolean = com.tajchert.trefoil.watch.shouldUseWatchUi(application, _appearance.value.watchUiMode)
 
     fun setWatchMode(enabled: Boolean) {
         if (watchMode == enabled) return
@@ -452,10 +457,11 @@ class TrefoilViewModel internal constructor(
             hostResourcesJob?.cancel()
             hostResourcesJob = null
         } else {
+            if (foreground) inboxController.setForegroundActive(true)
             inboxController.onEnvironmentsChanged(_environments.value)
             inboxController.onClientState(client.state.value)
             val cur = client.state.value
-            if (cur.environment != null && cur.connection == ConnectionStatus.Connected && _hostResources.value == null) {
+            if (cur.environment != null && cur.connection == ConnectionStatus.Connected && cur.shellLive && _hostResources.value == null) {
                 refreshHostResources()
             }
         }
@@ -463,6 +469,7 @@ class TrefoilViewModel internal constructor(
 
     init {
         client.setWatchCompactMode(watchMode)
+        inboxController.setPrimaryTargetEnvironment(prefs.getString(LAST_ENVIRONMENT, null))
         if (!watchMode && _scopedMachineIds.value.isNotEmpty()) {
             inboxController.setScopedMachineIds(_scopedMachineIds.value)
         }
@@ -490,11 +497,11 @@ class TrefoilViewModel internal constructor(
         }
         viewModelScope.launch {
             state
-                .map { it.environment?.id to it.connection }
+                .map { Triple(it.environment?.id, it.connection, it.shellLive) }
                 .distinctUntilChanged()
-                .collect { (envId, conn) ->
+                .collect { (envId, conn, shellLive) ->
                     if (envId != null && conn == ConnectionStatus.Connected) {
-                        if (!watchMode) refreshHostResources()
+                        if (shellLive && !watchMode) refreshHostResources()
                     } else {
                         hostResourcesJob?.cancel()
                         _hostResources.value = null
@@ -786,7 +793,7 @@ class TrefoilViewModel internal constructor(
         }
         if (!hasCred) error(l10n("Open this SSH machine to sign in first.", "请先打开该 SSH 机器完成登录。"))
         val opened = SshTunnelConnector().open(input, pinned, lowPower = watchMode)
-        return InboxSshEndpoint(opened.baseUrl) { runCatching { opened.close() } }
+        return InboxSshEndpoint(opened.baseUrl, { runCatching { opened.close() } }, active = opened.active)
     }
 
     fun setTodoBarTucked(tucked: Boolean) {
@@ -1606,10 +1613,14 @@ class TrefoilViewModel internal constructor(
         tunnelMonitor?.cancel(); tunnelMonitor = null
         val closing = tunnel; tunnel = null
         val handle = clientSlot.handle
-        withContext(NonCancellable + Dispatchers.IO) {
-            client.disconnect()
-            handle.closeSshOnly()
-            closing?.close()
+        val detachedEndpoint = handle.sshEndpoint
+        handle.sshEndpoint = null
+        client.disconnect()
+        if (detachedEndpoint != null || closing != null) {
+            viewModelScope.launch(NonCancellable + Dispatchers.IO) {
+                runCatching { detachedEndpoint?.close() }
+                runCatching { closing?.close() }
+            }
         }
     }
 
@@ -1635,9 +1646,10 @@ class TrefoilViewModel internal constructor(
         tunnel = null
         val oldHandle = clientSlot.handle
         if (detachedTunnel != null && oldHandle.sshEndpoint == null) {
-            oldHandle.sshEndpoint = InboxSshEndpoint(detachedTunnel.baseUrl) { runCatching { detachedTunnel.close() } }
+            oldHandle.sshEndpoint = InboxSshEndpoint(detachedTunnel.baseUrl, { runCatching { detachedTunnel.close() } }, active = detachedTunnel.active)
         }
         val fresh = clientSlot.newFreshHandle()
+        fresh.client.setBackgroundPoolMode(false)
         fresh.client.setWatchCompactMode(watchMode)
         fresh.client.setAppForeground(foreground)
         val previous = clientSlot.swap(fresh)
@@ -1647,49 +1659,90 @@ class TrefoilViewModel internal constructor(
     }
 
     /**
-     * Zero-handshake hot swap to an already-connected (or connecting) pooled [LiveClientHandle].
-     * Returns true when promoted from the pool (keeping the previous scoped machine live in pool).
+     * Zero-handshake hot swap to an already-[ConnectionStatus.Connected] pooled [LiveClientHandle],
+     * serialized through [connectionAction] / [connectionMutex]. Returns true when promoted from the pool.
      */
     private fun tryHotSwapToPooled(environment: SavedEnvironment): Boolean {
         if (watchMode) return false
-        val pooled = inboxController.checkoutLiveSession(environment.id) ?: return false
-        val pooledState = pooled.client.state.value
-        val usable = pooledState.connection == ConnectionStatus.Connected ||
-            pooledState.connection == ConnectionStatus.Connecting ||
-            pooledState.connection == ConnectionStatus.Reconnecting
-        if (!usable) {
-            viewModelScope.launch(Dispatchers.IO) { runCatching { pooled.close() } }
-            return false
-        }
+        val pooledPreview = inboxController.pooledClientState(environment.id) ?: return false
+        if (pooledPreview.connection != ConnectionStatus.Connected) return false
         if (draft.value != null && environment.id != drafts.environmentId) clearDraft()
-        val currentEnv = state.value.environment
-        val currentLive = state.value.connection == ConnectionStatus.Connected
-        val shouldParkCurrent = currentEnv != null &&
-            currentEnv.id != environment.id &&
-            currentEnv.id in _scopedMachineIds.value &&
-            currentLive
-        autoReconnectJob?.cancel(); autoReconnectJob = null
-        leaveMachine(environment.id)
-        tunnelMonitor?.cancel(); tunnelMonitor = null
-        val detachedTunnel = tunnel
-        tunnel = null
-        val oldHandle = clientSlot.handle
-        if (detachedTunnel != null && oldHandle.sshEndpoint == null) {
-            oldHandle.sshEndpoint = InboxSshEndpoint(detachedTunnel.baseUrl) { runCatching { detachedTunnel.close() } }
+        val kind = if (environment.ssh != null) ConnectionKind.Ssh else ConnectionKind.Saved
+        val failure = if (kind == ConnectionKind.Ssh) SSH_FAILURE else "Could not connect. Check the server or pair again if access has expired."
+        connectionAction(failure, kind) {
+            val epoch = connectionEpoch
+            leaveMachine(environment.id)
+            val target = _environments.value.firstOrNull { it.id == environment.id } ?: throw MachineRemovedException()
+            val pooled = inboxController.checkoutLiveSession(target.id)
+            val pooledState = pooled?.client?.state?.value
+            if (pooled == null || pooledState?.connection != ConnectionStatus.Connected) {
+                if (pooled != null) {
+                    viewModelScope.launch(NonCancellable + Dispatchers.IO) { runCatching { pooled.close() } }
+                }
+                connectThroughPlan(target)
+                return@connectionAction
+            }
+            inboxController.setPrimaryTargetEnvironment(target.id)
+            val currentEnv = state.value.environment
+            val currentLive = state.value.connection == ConnectionStatus.Connected
+            val shouldParkCurrent = currentEnv != null &&
+                currentEnv.id != target.id &&
+                currentEnv.id in _scopedMachineIds.value &&
+                currentLive
+            autoReconnectJob?.cancel(); autoReconnectJob = null
+            tunnelMonitor?.cancel(); tunnelMonitor = null
+            val detachedTunnel = tunnel
+            tunnel = null
+            val oldHandle = clientSlot.handle
+            if (detachedTunnel != null && oldHandle.sshEndpoint == null) {
+                oldHandle.sshEndpoint = InboxSshEndpoint(detachedTunnel.baseUrl, { runCatching { detachedTunnel.close() } }, active = detachedTunnel.active)
+            }
+            pooled.client.setBackgroundPoolMode(false)
+            pooled.client.setWatchCompactMode(watchMode)
+            pooled.client.setAppForeground(foreground)
+            val previous = clientSlot.swap(pooled)
+            client = pooled.client
+            val latestEnv = target.forStorage()
+            selectedEnvironment = latestEnv
+            liveEnvironment = latestEnv
+            clearSignInRejected(target.id)
+            prefs.edit().putString(LAST_ENVIRONMENT, target.id).apply()
+            inboxController.onClientState(state.value)
+            if (shouldParkCurrent) {
+                inboxController.parkLiveSession(currentEnv, previous)
+            } else {
+                viewModelScope.launch(NonCancellable + Dispatchers.IO) { runCatching { previous.close() } }
+            }
+            val endpoint = pooled.sshEndpoint
+            val endpointActive = endpoint?.active
+            if (endpoint != null && endpointActive != null) {
+                tunnelMonitor = viewModelScope.launch {
+                    endpointActive.filter { !it }.first()
+                    connectionMutex.withLock {
+                        if (clientSlot.handle === pooled && pooled.sshEndpoint === endpoint) {
+                            val closingEndpoint = pooled.sshEndpoint
+                            pooled.sshEndpoint = null
+                            withContext(NonCancellable + Dispatchers.IO) { client.disconnect() }
+                            if (closingEndpoint != null) {
+                                viewModelScope.launch(NonCancellable + Dispatchers.IO) { runCatching { closingEndpoint.close() } }
+                            }
+                            showConnectionFailure("SSH tunnel closed. Reconnect to refresh; pending command outcomes may be uncertain.")
+                        }
+                    }
+                }
+            }
+            val lastPong = pooled.client.millisSinceLastPong()
+            if (lastPong == null || lastPong > RETAINED_CONNECTION_FRESHNESS_MS) {
+                val swapEpoch = epoch
+                viewModelScope.launch {
+                    val ok = pooled.client.verifyLink(LINK_CHECK_TIMEOUT_MS)
+                    if (!ok && connectionEpoch == swapEpoch && foreground && clientSlot.handle === pooled) {
+                        connect(target)
+                    }
+                }
+            }
         }
-        pooled.client.setWatchCompactMode(watchMode)
-        pooled.client.setAppForeground(foreground)
-        val previous = clientSlot.swap(pooled)
-        client = pooled.client
-        val latestEnv = _environments.value.firstOrNull { it.id == environment.id } ?: environment
-        selectedEnvironment = latestEnv.forStorage()
-        liveEnvironment = if (state.value.connection == ConnectionStatus.Connected) selectedEnvironment else null
-        inboxController.onClientState(state.value)
-        if (shouldParkCurrent) {
-            inboxController.parkLiveSession(currentEnv, previous)
-        } else {
-            viewModelScope.launch(Dispatchers.IO) { runCatching { previous.close() } }
-        }
+        attemptEnvironmentId = environment.id
         return true
     }
 
@@ -1789,55 +1842,64 @@ class TrefoilViewModel internal constructor(
         interactive: Boolean = true,
         quiet: (() -> Boolean)? = null,
     ) {
-        parkOrDisconnectCurrent(requested.id)
-        // A request made before its machine was forgotten never connects it (nor pairs it anew).
-        val environment = _environments.value.firstOrNull { it.id == requested.id } ?: throw MachineRemovedException()
-        selectedEnvironment = environment.forStorage()
-        readShellCacheInBackground(environment.id)
-        val fullPlan = environment.candidateRoutes().let { plan -> startAt?.let { start -> plan.dropWhile { !sameRoute(it, start) } }?.ifEmpty { null } ?: plan }
-        val plan = usableRoutes(fullPlan, cellularOnly)
-        val skipped = fullPlan.filter { route -> plan.none { it === route } }
-        val input = environment.ssh?.let { environment.sshInput() }
-        // No leg connects for a machine forgotten while the plan runs; one that connected anyway is closed again.
-        fun ensureSaved() { if (_environments.value.none { it.id == environment.id }) throw MachineRemovedException() }
-        val direct: suspend (List<EnvironmentRoute>) -> Unit = { routes ->
-            ensureSaved()
-            client.connect(environment, routes)
-            try { ensureSaved() } catch (e: MachineRemovedException) { client.disconnect(); throw e }
+        inboxController.setPrimaryTargetEnvironment(requested.id)
+        inboxController.setPrimaryConnecting(true)
+        inboxController.checkoutLiveSession(requested.id)?.let { stalePooled ->
+            viewModelScope.launch(NonCancellable + Dispatchers.IO) { runCatching { stalePooled.close() } }
         }
-        val keys = if (environment.ssh != null) awaitHostKeys() else emptyList()
-        val reachability = if (quiet != null && environment.ssh == null) viewModelScope.async {
-            try { machineProbe(environment, keys) } catch (e: CancellationException) { throw e } catch (_: Exception) { MachineProbe.Unknown }
-        } else null
         try {
-            var failure: Exception? = null
-            var outcome = try { walkConnectionPlan(plan, input?.hasSavedLogin() == true, ::connectionStage, direct, ssh = { ensureSaved(); openSsh(checkNotNull(input)) }) }
-            catch (e: CancellationException) { throw e } catch (e: MachineRemovedException) { throw e } catch (e: SshHostKeyException) { throw e }
-            catch (e: Exception) { failure = e; null }
-            if (outcome != PlanOutcome.Connected && skipped.isNotEmpty() && cellularOnly != true) {
-                // Left out on plain cellular (only LAN and Tailnet routes are), and the network changed since. Its rejection
-                // of the saved sign-in is reported like the main walk's; any other failure keeps the main walk's.
-                outcome = try { walkConnectionPlan(skipped, false, ::connectionStage, direct, ssh = {}) }
-                catch (e: CancellationException) { throw e } catch (e: MachineRemovedException) { throw e }
-                catch (e: Exception) { failure = failure.orRejection(e); outcome }
+            parkOrDisconnectCurrent(requested.id)
+            // A request made before its machine was forgotten never connects it (nor pairs it anew).
+            val environment = _environments.value.firstOrNull { it.id == requested.id } ?: throw MachineRemovedException()
+            selectedEnvironment = environment.forStorage()
+            readShellCacheInBackground(environment.id)
+            val fullPlan = environment.candidateRoutes().let { plan -> startAt?.let { start -> plan.dropWhile { !sameRoute(it, start) } }?.ifEmpty { null } ?: plan }
+            val plan = usableRoutes(fullPlan, cellularOnly)
+            val skipped = fullPlan.filter { route -> plan.none { it === route } }
+            val input = environment.ssh?.let { environment.sshInput() }
+            // No leg connects for a machine forgotten while the plan runs; one that connected anyway is closed again.
+            fun ensureSaved() { if (_environments.value.none { it.id == environment.id }) throw MachineRemovedException() }
+            val direct: suspend (List<EnvironmentRoute>) -> Unit = { routes ->
+                ensureSaved()
+                client.connect(environment, routes)
+                try { ensureSaved() } catch (e: MachineRemovedException) { client.disconnect(); throw e }
             }
-            when (outcome) {
-                PlanOutcome.Connected -> return
-                PlanOutcome.NeedsSshLogin -> {
-                    if (interactive && quiet?.invoke() != true && input != null) throw SshLoginRequired(input)
-                    throw PairingException("Could not reach this machine without your SSH login. Connect to sign in again.")
+            val keys = if (environment.ssh != null) awaitHostKeys() else emptyList()
+            val reachability = if (quiet != null && environment.ssh == null) viewModelScope.async {
+                try { machineProbe(environment, keys) } catch (e: CancellationException) { throw e } catch (_: Exception) { MachineProbe.Unknown }
+            } else null
+            try {
+                var failure: Exception? = null
+                var outcome = try { walkConnectionPlan(plan, input?.hasSavedLogin() == true, ::connectionStage, direct, ssh = { ensureSaved(); openSsh(checkNotNull(input)) }) }
+                catch (e: CancellationException) { throw e } catch (e: MachineRemovedException) { throw e } catch (e: SshHostKeyException) { throw e }
+                catch (e: Exception) { failure = e; null }
+                if (outcome != PlanOutcome.Connected && skipped.isNotEmpty() && cellularOnly != true) {
+                    // Left out on plain cellular (only LAN and Tailnet routes are), and the network changed since. Its rejection
+                    // of the saved sign-in is reported like the main walk's; any other failure keeps the main walk's.
+                    outcome = try { walkConnectionPlan(skipped, false, ::connectionStage, direct, ssh = {}) }
+                    catch (e: CancellationException) { throw e } catch (e: MachineRemovedException) { throw e }
+                    catch (e: Exception) { failure = failure.orRejection(e); outcome }
                 }
-                null -> {
-                    val error = checkNotNull(failure)
-                    if (error.isAuthRejectedFailure()) _authRejected.update { it + (environment.id to (error.message ?: "Session expired; pair again.")) }
-                    // Quiet only when the connect itself failed to reach the machine: a sign-in rejected, an address refused by
-                    // the URL policy or anything after a successful session check is shown, whatever the probe found.
-                    if (reachability != null && error.isUnreachableFailure() && reachability.await() == MachineProbe.Unreachable && quiet?.invoke() == true)
-                        throw QuietStartupFailure(environment.id)
-                    throw error
+                when (outcome) {
+                    PlanOutcome.Connected -> return
+                    PlanOutcome.NeedsSshLogin -> {
+                        if (interactive && quiet?.invoke() != true && input != null) throw SshLoginRequired(input)
+                        throw PairingException("Could not reach this machine without your SSH login. Connect to sign in again.")
+                    }
+                    null -> {
+                        val error = checkNotNull(failure)
+                        if (error.isAuthRejectedFailure()) _authRejected.update { it + (environment.id to (error.message ?: "Session expired; pair again.")) }
+                        // Quiet only when the connect itself failed to reach the machine: a sign-in rejected, an address refused by
+                        // the URL policy or anything after a successful session check is shown, whatever the probe found.
+                        if (reachability != null && error.isUnreachableFailure() && reachability.await() == MachineProbe.Unreachable && quiet?.invoke() == true)
+                            throw QuietStartupFailure(environment.id)
+                        throw error
+                    }
                 }
-            }
-        } finally { reachability?.cancel() }
+            } finally { reachability?.cancel() }
+        } finally {
+            inboxController.setPrimaryConnecting(false)
+        }
     }
 
     private suspend fun openSsh(input: SshConnectionInput) {
@@ -1886,7 +1948,7 @@ class TrefoilViewModel internal constructor(
             if (_environments.value.none { it.id == configured.id }) throw MachineRemovedException()
             selectedEnvironment = _environments.value.firstOrNull { it.id == configured.id } ?: configured.forStorage()
             tunnel = opened; adopted = true
-            clientSlot.handle.sshEndpoint = InboxSshEndpoint(opened.baseUrl) { runCatching { opened.close() } }
+            clientSlot.handle.sshEndpoint = InboxSshEndpoint(opened.baseUrl, { runCatching { opened.close() } }, active = opened.active)
             tunnelMonitor = viewModelScope.launch {
                 opened.active.filter { !it }.first()
                 connectionMutex.withLock {
@@ -2530,13 +2592,10 @@ class TrefoilViewModel internal constructor(
         _isRefreshing.value = true
         inboxController.onCurrentRefreshingChanged(true)
         viewModelScope.launch {
-            val startedAt = System.currentTimeMillis()
             try {
                 // A reconnect that stops at a host-key or login prompt is the user's turn, not a refresh in progress.
                 if (live) {
                     shellReads.refreshThreads()
-                    val elapsed = System.currentTimeMillis() - startedAt
-                    if (elapsed in 0L until 320L) delay(320L - elapsed)
                 } else {
                     combine(_working, _sshHostKey, _sshLogin) { working, hostKey, login -> !working || hostKey != null || login != null }.first { it }
                 }
@@ -2843,6 +2902,7 @@ class TrefoilViewModel internal constructor(
         if (!foreground) return
         screenSessions.pause()
         foreground = false
+        inboxController.setForegroundActive(false)
         updateThreadViewing()
         agentAlerts.setForeground(false)
         backgroundedAt = android.os.SystemClock.elapsedRealtime()
@@ -2885,7 +2945,6 @@ class TrefoilViewModel internal constructor(
                         portForwards.graceDisconnecting()
                         if (!watchMode) inboxController.setForegroundActive(false)
                         disconnectCurrent()
-                        evictSharedHttpPool()
                     }
                 }
             }
@@ -2900,7 +2959,6 @@ class TrefoilViewModel internal constructor(
                     portForwards.graceDisconnecting()
                     if (!watchMode) inboxController.setForegroundActive(false)
                     disconnectCurrent()
-                    if (watchMode) evictSharedHttpPool()
                 }
             }
         }
@@ -3174,13 +3232,26 @@ class TrefoilViewModel internal constructor(
     fun onDefaultNetwork(handle: Long) {
         // Network callbacks can be the first thing the app runs after deep sleep.
         portForwards.checkDeadlines()
+        val wasOffline = !networkAvailable
         val changed = networkKnown && defaultNetwork != handle
         val wasCellular = cellularOnly
         if (defaultNetwork != handle) cellularOnly = null
         networkKnown = true; defaultNetwork = handle; networkAvailable = true
         if (!(foreground || keepAlive)) return
-        if (!watchMode) inboxController.wakeLiveSessions()
-        reconnectWhenOnline?.let { scheduleAutoReconnect(it, immediate = true); return }
+        val pendingReconnect = reconnectWhenOnline
+        if (pendingReconnect != null) {
+            scheduleAutoReconnect(pendingReconnect, immediate = true)
+            if ((changed || wasOffline) && foreground && !watchMode) {
+                val reconnectJob = autoReconnectJob
+                viewModelScope.launch {
+                    reconnectJob?.join()
+                    if (foreground && !watchMode && networkAvailable) {
+                        inboxController.wakeLiveSessions()
+                    }
+                }
+            }
+            return
+        }
         if (changed && state.value.connection == ConnectionStatus.Connected) {
             verifyLink()
             if (foreground) {
@@ -3188,6 +3259,9 @@ class TrefoilViewModel internal constructor(
                 if (wasCellular == true) refreshRouteMonitor()
                 routeMonitor.requestCheck(networkChanged = true)
             }
+        }
+        if ((changed || wasOffline) && foreground && !watchMode) {
+            inboxController.wakeLiveSessions()
         }
     }
 
@@ -3205,7 +3279,12 @@ class TrefoilViewModel internal constructor(
     /** Network [handle] stopped being the default; only the current default going away means offline. */
     fun onDefaultNetworkLost(handle: Long) {
         portForwards.checkDeadlines()
-        if (defaultNetwork == handle) { defaultNetwork = null; networkAvailable = false; cellularOnly = null }
+        if (defaultNetwork == handle) {
+            defaultNetwork = null
+            networkAvailable = false
+            cellularOnly = null
+            inboxController.onNetworkLost()
+        }
     }
 
     /** The transports of the default network [handle]: plain cellular leaves out routes that cannot work there. */

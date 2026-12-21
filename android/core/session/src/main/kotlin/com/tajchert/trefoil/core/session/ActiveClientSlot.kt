@@ -7,6 +7,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,13 +40,22 @@ class ActiveClientSlot(
     private val _state = MutableStateFlow(currentHandle.client.state.value)
     override val state: StateFlow<ClientState> = _state.asStateFlow()
 
-    private val _threadSnapshotUpdated = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 32)
+    private val _threadSnapshotUpdated = MutableSharedFlow<Pair<String, String>>(
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
     val threadSnapshotUpdated: SharedFlow<Pair<String, String>> = _threadSnapshotUpdated.asSharedFlow()
 
-    private val _shellCheckpointed = MutableSharedFlow<String>(extraBufferCapacity = 32)
+    private val _shellCheckpointed = MutableSharedFlow<String>(
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
     val shellCheckpointed: SharedFlow<String> = _shellCheckpointed.asSharedFlow()
 
-    private val _routeHints = MutableSharedFlow<RouteHints>(extraBufferCapacity = 32)
+    private val _routeHints = MutableSharedFlow<RouteHints>(
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
     override val routeHints: SharedFlow<RouteHints> = _routeHints.asSharedFlow()
 
     val client: T3Client get() = synchronized(lock) { currentHandle.client }
@@ -77,38 +87,39 @@ class ActiveClientSlot(
     }
 
     private fun attachForwarders(target: LiveClientHandle) {
-        stateForwardJob?.cancel()
-        snapshotForwardJob?.cancel()
-        shellForwardJob?.cancel()
-        routeForwardJob?.cancel()
-        stateForwardJob = parentScope.launch(Dispatchers.Unconfined) {
-            target.client.state.collect { st ->
-                if (synchronized(lock) { currentHandle === target }) {
-                    _state.value = st
+        val oldJobs = synchronized(lock) {
+            val old = listOfNotNull(stateForwardJob, snapshotForwardJob, shellForwardJob, routeForwardJob)
+            stateForwardJob = parentScope.launch(Dispatchers.Unconfined) {
+                target.client.state.collect { st ->
+                    if (synchronized(lock) { currentHandle === target }) {
+                        _state.value = st
+                    }
                 }
             }
-        }
-        snapshotForwardJob = parentScope.launch(Dispatchers.Unconfined) {
-            target.client.threadSnapshotUpdated.collect { event ->
-                if (synchronized(lock) { currentHandle === target }) {
-                    _threadSnapshotUpdated.tryEmit(event)
+            snapshotForwardJob = parentScope.launch(Dispatchers.Default) {
+                target.client.threadSnapshotUpdated.collect { event ->
+                    if (synchronized(lock) { currentHandle === target }) {
+                        _threadSnapshotUpdated.tryEmit(event)
+                    }
                 }
             }
-        }
-        shellForwardJob = parentScope.launch(Dispatchers.Unconfined) {
-            target.client.shellCheckpointed.collect { envId ->
-                if (synchronized(lock) { currentHandle === target }) {
-                    _shellCheckpointed.tryEmit(envId)
+            shellForwardJob = parentScope.launch(Dispatchers.Default) {
+                target.client.shellCheckpointed.collect { envId ->
+                    if (synchronized(lock) { currentHandle === target }) {
+                        _shellCheckpointed.tryEmit(envId)
+                    }
                 }
             }
-        }
-        routeForwardJob = parentScope.launch(Dispatchers.Unconfined) {
-            target.client.routeHints.collect { hints ->
-                if (synchronized(lock) { currentHandle === target }) {
-                    _routeHints.tryEmit(hints)
+            routeForwardJob = parentScope.launch(Dispatchers.Default) {
+                target.client.routeHints.collect { hints ->
+                    if (synchronized(lock) { currentHandle === target }) {
+                        _routeHints.tryEmit(hints)
+                    }
                 }
             }
+            old
         }
+        oldJobs.forEach { it.cancel() }
     }
 
     // ---- TrefoilClient transparent delegation ----
@@ -240,15 +251,15 @@ class ActiveClientSlot(
     override suspend fun reconnect() = client.reconnect()
 
     override fun close() {
-        stateForwardJob?.cancel()
-        snapshotForwardJob?.cancel()
-        shellForwardJob?.cancel()
-        routeForwardJob?.cancel()
-        stateForwardJob = null
-        snapshotForwardJob = null
-        shellForwardJob = null
-        routeForwardJob = null
-        val h = synchronized(lock) { currentHandle }
+        val (oldJobs, h) = synchronized(lock) {
+            val old = listOfNotNull(stateForwardJob, snapshotForwardJob, shellForwardJob, routeForwardJob)
+            stateForwardJob = null
+            snapshotForwardJob = null
+            shellForwardJob = null
+            routeForwardJob = null
+            old to currentHandle
+        }
+        oldJobs.forEach { it.cancel() }
         h.close()
     }
 }

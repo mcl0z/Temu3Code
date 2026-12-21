@@ -135,7 +135,7 @@ class SshTunnelConnector internal constructor(private val keyLoader: KeyLoader) 
             // connect() returned, i.e. after the host key was verified; a failure surfaces after that too.
             if (input.authMethod == SshAuthMethod.PrivateKey) keyLoad = keyPool.submit(Callable { keyLoader.load(client, input) })
             client.connect(input.host, input.port)
-            client.connection.keepAlive.keepAliveInterval = if (lowPower) 60 else 15
+            client.connection.keepAlive.keepAliveInterval = if (lowPower) 20 else 15
             val keys = keyLoad?.let { awaitKeys(it, cancelled) }
             // Nothing is sent to the server once the caller gave up.
             if (cancelled()) throw kotlinx.coroutines.CancellationException("SSH connect cancelled")
@@ -285,7 +285,7 @@ class SshTunnel internal constructor(
             check(!closed.get()) { "SSH tunnel closed during discovery" }
             mutableActive.value = true
         }
-        val pollIntervalMs = if (lowPower) 10_000L else 2_000L
+        val pollIntervalMs = if (lowPower) 1_000L else 500L
         scope.launch { while (isActive) { delay(pollIntervalMs); if (!client.isConnected) { close(); break } } }
     }
     private fun validateDescriptor() {

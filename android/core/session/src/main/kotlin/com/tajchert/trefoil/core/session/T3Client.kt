@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-private const val FRESH_THREAD_WAIT_MS = 6_000L
+private const val FRESH_THREAD_WAIT_MS = 3_500L
 /** After a route verifies, how long better-ranked routes still in flight may take to answer before it is chosen. */
 internal const val ROUTE_HEAD_START_MS = 500L
 private const val LINK_STATE_TIMEOUT_MS = 5_000L
@@ -31,13 +31,13 @@ internal const val THREAD_REFRESH_INTERVAL_MS = 400L
 /** Minimum gap between UI projection publishes for consecutive pure `text-delta` chunks; non-delta events and `done` flush immediately. */
 internal const val THREAD_TEXT_DELTA_BATCH_MS = 32L
 /** T3 `UNANSWERED_REQUEST_CHECK_EVERY`: a request no frame has followed for this long checks the socket ([probeStalledSocket]). */
-internal const val UNANSWERED_REQUEST_MS = 1_500L
+internal const val UNANSWERED_REQUEST_MS = 1_000L
 /** T3 `SILENT_SOCKET_CHECK_AFTER`: a socket probe still unanswered this long asks the host over HTTP. */
-internal const val SILENT_SOCKET_CHECK_AFTER_MS = 1_000L
+internal const val SILENT_SOCKET_CHECK_AFTER_MS = 500L
 /** T3 `SILENT_SOCKET_RECHECK_EVERY`: a radio still waking up or a stale pooled connection can fail one host check. */
-private const val SILENT_SOCKET_RECHECK_MS = 1_500L
+private const val SILENT_SOCKET_RECHECK_MS = 1_000L
 /** T3 `REMOTE_SILENT_SOCKET_AFTER`: off the LAN (e.g. 5G/tunnel), tolerate brief TCP stalls and large snapshot replies before dropping a live socket. */
-internal const val REMOTE_SILENT_SOCKET_AFTER_MS = 7_500L
+internal const val REMOTE_SILENT_SOCKET_AFTER_MS = 3_500L
 private const val UNSUPPORTED_PROTOCOL = "This environment does not support orchestration protocol 2"
 /** Maximum characters kept in memory for one live command-output stream (`orchestration.subscribeCommandOutput`). */
 private const val MAX_COMMAND_OUTPUT_CHARS = 120_000
@@ -112,7 +112,7 @@ class T3Client(
      * Ping interval. T3 `PING_TIMEOUT`: a server busy for a few seconds stops answering pings, so the socket is dropped
      * only when a whole interval (15 s) after a ping brought no frame of any kind.
      */
-    private val heartbeatIntervalMillis: Long = 25_000,
+    private val heartbeatIntervalMillis: Long = 15_000L,
     /** T3 `CONNECTION_PROBE_TIMEOUT`: how long [probeStalledSocket] waits for any frame when the host check cannot decide. */
     private val socketProbeTimeoutMillis: Long = 15_000,
     /**
@@ -195,6 +195,8 @@ class T3Client(
     private var shellRefreshTimedOut = false
     /** Compact mode for resource-constrained devices (e.g. Wear OS): skips local server discovery and limits prefetch to 1. */
     @Volatile private var watchCompactMode = false
+    /** Sheds non-essential background streams/prefetch for pooled background clients. */
+    @Volatile private var backgroundPoolMode: Boolean = false
     /** The live shell subscription sent `afterSequence` and is still replaying deltas; a full refresh upgrades it. */
     private var shellReplaying = false
     /** A full refresh asked for before the connect subscribed the shell: that subscription is then a full snapshot. */
@@ -627,17 +629,20 @@ class T3Client(
     fun setWatchCompactMode(enabled: Boolean) {
         watchCompactMode = enabled
     }
+    /** Enables background pool mode to skip optional discovery, screen streams, and thread prefetch. */
+    fun setBackgroundPoolMode(enabled: Boolean) {
+        backgroundPoolMode = enabled
+    }
     private fun effectiveHeartbeatIntervalMillis(): Long =
-        if (watchCompactMode) maxOf(heartbeatIntervalMillis, 60_000L) else heartbeatIntervalMillis
+        if (watchCompactMode) maxOf(heartbeatIntervalMillis, 20_000L) else heartbeatIntervalMillis
     private fun effectiveClientActivityIntervalMillis(): Long =
-        if (watchCompactMode) maxOf(clientActivityIntervalMillis, 60_000L) else clientActivityIntervalMillis
+        if (watchCompactMode) maxOf(clientActivityIntervalMillis, 30_000L) else clientActivityIntervalMillis
     private fun effectiveUnansweredRequestMillis(): Long =
-        if (watchCompactMode) 5_000L else UNANSWERED_REQUEST_MS
+        if (watchCompactMode) 2_000L else UNANSWERED_REQUEST_MS
     private fun effectiveSilentSocketRecheckMillis(): Long =
-        if (watchCompactMode) 4_000L else SILENT_SOCKET_RECHECK_MS
+        if (watchCompactMode) 1_500L else SILENT_SOCKET_RECHECK_MS
     private fun effectiveShellRefreshStaleLinkMillis(): Long =
-        if (watchCompactMode) maxOf(SHELL_REFRESH_STALE_LINK_MS, effectiveHeartbeatIntervalMillis() * 2 + 10_000L)
-        else SHELL_REFRESH_STALE_LINK_MS
+        if (watchCompactMode) maxOf(SHELL_REFRESH_STALE_LINK_MS, 45_000L) else SHELL_REFRESH_STALE_LINK_MS
 
     /** Connects to `environment.baseUrl` as a single route (an SSH environment's ephemeral loopback is an `Ssh` route). */
     override suspend fun connect(environment: SavedEnvironment) {
@@ -861,7 +866,8 @@ class T3Client(
                     catch (_: Exception) { synchronized(lifecycleLock) { if (epoch == generation) fail(epoch, "Invalid server RPC response") }; return }
                     for (frame in decoded) {
                         if (epoch != generation) break
-                        synchronized(lifecycleLock) { if (epoch == generation) receive(frame) }
+                        val preparedShell = prepareShellChunkIfCurrent(frame, epoch)
+                        synchronized(lifecycleLock) { if (epoch == generation) receive(frame, preparedShell) }
                     }
                 }
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -1449,7 +1455,9 @@ class T3Client(
         try { send(EffectRpc.request(id, tag, payload)) } catch (error: Exception) { streams.remove(id); throw error }
         return id
     }
-    private fun receive(frame: JsonObject) {
+    private fun receive(frame: JsonObject) = receive(frame, null)
+
+    private fun receive(frame: JsonObject, preparedShell: PreparedShellChunk?) {
         val id = frame.string("requestId")
         when (frame.string("_tag")) {
             "Pong" -> { pongAt = System.currentTimeMillis(); pongs.update { it + 1 } }
@@ -1459,7 +1467,7 @@ class T3Client(
                 if (pullRequestStream != null) (frame["values"] as? JsonArray)?.forEach(pullRequestStream.onValue)
                 // The suggestion stream's items may be `null` (no suggestion); it gets them as an empty object.
                 else if (id == suggestionSubscription) (frame["values"] as? JsonArray)?.forEach { streams[id]?.invoke(it as? JsonObject ?: JsonObject(emptyMap())) }
-                else if (id == shellSubscription) applyShellChunk(id, frame.objects("values"))
+                else if (id == shellSubscription) applyShellChunk(id, frame.objects("values"), preparedShell?.takeIf { it.streamId == id })
                 else if (id == threadSubscription && threadChunkHandler != null) threadChunkHandler?.invoke(frame.objects("values"))
                 else frame.objects("values").forEach { streams[id]?.invoke(it) }
                 // One Ack per Chunk, or per window of Chunks when the server advertised `wsAckWindow`.
@@ -2620,8 +2628,10 @@ class T3Client(
     /** Starts what waits for both a configured connection and a synchronized shell. Caller holds [lifecycleLock]. */
     private fun shellLive() {
         if (!shellReady || state.value.connection != ConnectionStatus.Connected) return
-        if (!watchCompactMode) startDiscovery()
-        startScreensLive()
+        if (!watchCompactMode && !backgroundPoolMode) {
+            startDiscovery()
+            startScreensLive()
+        }
         pullRequestSessionLive()
         pendingRouteHints?.let { pendingRouteHints = null; it() }
     }
@@ -2655,26 +2665,40 @@ class T3Client(
         shellReady = false; shellReplaying = false; writable()
         shellSubscription = subscribeShellStream(null)
     }
-    private fun applyShellChunk(streamId: String, rawValues: List<JsonObject>) {
-        if (streamId != shellSubscription || streams[streamId] == null) return
-        val items = rawValues.map(ShellWire::expandStreamItem)
-        val deltas = mutableListOf<JsonObject>()
-        for (item in items) {
-            if (streamId != shellSubscription) return
-            when (item.string("kind")) {
-                "snapshot-required" -> { triggerShellSnapshotReload(); return }
+    private class PreparedShellItem(
+        val item: JsonObject,
+        val projects: List<Project>? = null,
+        val threads: List<ThreadSummary>? = null,
+        val olderSettled: OlderSettledThreads? = null,
+        val updatedProject: Project? = null,
+        val updatedThread: ThreadSummary? = null,
+    )
+    private class PreparedShellChunk(
+        val streamId: String,
+        val scratchRoot: String?,
+        val slimShell: Boolean,
+        val items: List<PreparedShellItem>,
+    )
+    /** Expands wire items and parses shell snapshot/update models outside [lifecycleLock] to shorten lock hold time. */
+    private fun prepareShellChunkIfCurrent(frame: JsonObject, epoch: Long): PreparedShellChunk? {
+        if (frame.string("_tag") != "Chunk") return null
+        val id = frame.string("requestId")
+        val meta = synchronized(lifecycleLock) {
+            if (epoch != generation || id != shellSubscription || streams[id] == null) null
+            else Triple(scratchRoot, slimShell, id)
+        } ?: return null
+        val (capturedScratchRoot, capturedSlimShell, streamId) = meta
+        val rawValues = frame.objects("values")
+        val prepared = ArrayList<PreparedShellItem>(rawValues.size)
+        for (raw in rawValues) {
+            val item = ShellWire.expandStreamItem(raw)
+            val parsed = when (item.string("kind")) {
                 "snapshot" -> {
-                    if (!flushShellDeltas(deltas)) { triggerShellSnapshotReload(); return }
-                    deltas.clear()
                     val snapshot = item.obj("snapshot")
-                    val projects = snapshot.objects("projects").map(::project)
+                    val projects = snapshot.objects("projects").map { parseProject(it, capturedScratchRoot) }
                     if (item["resolvedRepositoryIdentityRoots"] is JsonArray) {
-                        // T3 marks project-only enrichment as a snapshot with empty thread arrays.
-                        // It supplements repository identity; it is never an authoritative thread reset.
-                        update { current -> current.copy(projects = current.projects.filterNot { p -> projects.any { it.id == p.id } } + projects) }
+                        PreparedShellItem(item = item, projects = projects)
                     } else {
-                        // An authoritative snapshot: from here on an empty list means "no threads", not "loading".
-                        // Deduplicate by thread id (active rows win over archive duplicates) so LazyColumn keys stay unique.
                         val activeThreads = snapshot.objects("threads").map { threadSummary(it) }
                         val seenIds = HashSet<String>(activeThreads.size * 2 + 8)
                         val parsedThreads = ArrayList<ThreadSummary>(activeThreads.size)
@@ -2685,17 +2709,68 @@ class T3Client(
                             val archived = threadSummary(rawArchived, archived = true)
                             if (seenIds.add(archived.id)) parsedThreads.add(archived)
                         }
+                        val cut = if (capturedSlimShell) olderSettledCut(snapshot) else null
+                        PreparedShellItem(item = item, projects = projects, threads = parsedThreads, olderSettled = cut)
+                    }
+                }
+                "project.updated" -> PreparedShellItem(item = item, updatedProject = parseProject(item.obj("project"), capturedScratchRoot))
+                "thread.updated" -> PreparedShellItem(
+                    item = item,
+                    updatedThread = threadSummary(item.obj("thread"), archived = item.string("location") == "archive"),
+                )
+                else -> PreparedShellItem(item = item)
+            }
+            prepared.add(parsed)
+        }
+        return PreparedShellChunk(streamId, capturedScratchRoot, capturedSlimShell, prepared)
+    }
+    private fun applyShellChunk(streamId: String, rawValues: List<JsonObject>, preparedChunk: PreparedShellChunk? = null) {
+        if (streamId != shellSubscription || streams[streamId] == null) return
+        val scratchMatches = preparedChunk != null && preparedChunk.scratchRoot == scratchRoot
+        val slimMatches = preparedChunk != null && preparedChunk.slimShell == slimShell
+        val items = preparedChunk?.items ?: rawValues.map { PreparedShellItem(ShellWire.expandStreamItem(it)) }
+        val deltas = mutableListOf<PreparedShellItem>()
+        for (entry in items) {
+            if (streamId != shellSubscription) return
+            val item = entry.item
+            when (item.string("kind")) {
+                "snapshot-required" -> { triggerShellSnapshotReload(); return }
+                "snapshot" -> {
+                    if (!flushShellDeltas(deltas, scratchMatches)) { triggerShellSnapshotReload(); return }
+                    deltas.clear()
+                    val snapshot = item.obj("snapshot")
+                    val projects = if (scratchMatches && entry.projects != null) entry.projects else snapshot.objects("projects").map(::project)
+                    if (item["resolvedRepositoryIdentityRoots"] is JsonArray) {
+                        // T3 marks project-only enrichment as a snapshot with empty thread arrays.
+                        // It supplements repository identity; it is never an authoritative thread reset.
+                        update { current -> current.copy(projects = current.projects.filterNot { p -> projects.any { it.id == p.id } } + projects) }
+                    } else {
+                        // An authoritative snapshot: from here on an empty list means "no threads", not "loading".
+                        // Deduplicate by thread id (active rows win over archive duplicates) so LazyColumn keys stay unique.
+                        val parsedThreads = entry.threads ?: run {
+                            val activeThreads = snapshot.objects("threads").map { threadSummary(it) }
+                            val seenIds = HashSet<String>(activeThreads.size * 2 + 8)
+                            val deduped = ArrayList<ThreadSummary>(activeThreads.size)
+                            for (t in activeThreads) {
+                                if (seenIds.add(t.id)) deduped.add(t)
+                            }
+                            for (rawArchived in snapshot.objects("archivedThreads")) {
+                                val archived = threadSummary(rawArchived, archived = true)
+                                if (seenIds.add(archived.id)) deduped.add(archived)
+                            }
+                            deduped
+                        }
                         rawShellThreads = parsedThreads
                         // On-demand rows are read again for this snapshot; a complete shell has no cut.
                         shellExtras.clear(); familiesRead.clear(); olderCountJob?.cancel(); olderCountJob = null; shellSnapshots++
-                        val cut = if (slimShell) olderSettledCut(snapshot) else null
+                        val cut = if (slimMatches) entry.olderSettled else if (slimShell) olderSettledCut(snapshot) else null
                         update { it.copy(projects = projects, threads = visibleShellThreads(parsedThreads), shellLoaded = true, olderSettled = cut) }
                     }
                     shellResume.applied(item, ShellRows(state.value.projects, rawShellThreads))
                     if (shellSynced) { checkpointShell(marker = false); inspector.shellChanged(state.value.threads) }
                 }
                 "synchronized" -> {
-                    if (!flushShellDeltas(deltas)) { triggerShellSnapshotReload(); return }
+                    if (!flushShellDeltas(deltas, scratchMatches)) { triggerShellSnapshotReload(); return }
                     deltas.clear()
                     shellReady = true; shellSynced = true; shellRefreshTimedOut = false; writable()
                     shellRefresh?.complete(Unit); shellRefresh = null; shellReplaying = false
@@ -2711,23 +2786,24 @@ class T3Client(
                     shellResume.applied(item, ShellRows(state.value.projects, rawShellThreads))
                     if (shellSynced) { checkpointShell(marker = true); inspector.shellChanged(state.value.threads) }
                 }
-                else -> deltas += item
+                else -> deltas += entry
             }
         }
-        if (!flushShellDeltas(deltas)) { triggerShellSnapshotReload(); return }
+        if (!flushShellDeltas(deltas, scratchMatches)) { triggerShellSnapshotReload(); return }
     }
     /**
      * Applies buffered shell deltas atomically against the current snapshot rows. Returns false when a live
      * `thread.patched` targets an active or archived thread absent from the snapshot, discarding the uncommitted batch
      * so the caller reloads a full snapshot without advancing the cursor past it.
      */
-    private fun flushShellDeltas(deltas: List<JsonObject>): Boolean {
+    private fun flushShellDeltas(deltas: List<PreparedShellItem>, scratchMatches: Boolean = false): Boolean {
         if (deltas.isEmpty()) return true
         val envId = state.value.environment?.id
         var sequence: Long? = envId?.let(shellResume::sequence)
         val initialProjects = state.value.projects
         val initialThreads = rawShellThreads
-        val patchOnlyFastPath = deltas.size <= 4 && deltas.all { d ->
+        val patchOnlyFastPath = deltas.size <= 4 && deltas.all { entry ->
+            val d = entry.item
             val kind = d.string("kind")
             kind == "cursor" || (kind == "thread.patched" && d.string("location").let { it == "active" || it == "archive" })
         }
@@ -2746,13 +2822,14 @@ class T3Client(
         }
         val applied = mutableListOf<JsonObject>()
         var olderCountsStale = false
-        for (delta in deltas) {
+        for (entry in deltas) {
+            val delta = entry.item
             val deltaSeq = (delta["sequence"] as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull?.takeIf { it >= 0 }
             if (deltaSeq != null && sequence != null && deltaSeq <= sequence) continue
             when (delta.string("kind")) {
                 "cursor" -> Unit
                 "project.updated" -> {
-                    val value = project(delta.obj("project"))
+                    val value = if (scratchMatches && entry.updatedProject != null) entry.updatedProject else project(delta.obj("project"))
                     val map = ensureProjectMap()
                     map.remove(value.id)
                     map[value.id] = value
@@ -2762,7 +2839,7 @@ class T3Client(
                     if (ensureProjectMap().remove(delta.string("projectId")) != null) projectsChanged = true
                 }
                 "thread.updated" -> {
-                    val value = threadSummary(delta.obj("thread"), archived = delta.string("location") == "archive")
+                    val value = entry.updatedThread ?: threadSummary(delta.obj("thread"), archived = delta.string("location") == "archive")
                     val map = ensureThreadMap()
                     if (!map.containsKey(value.id)) olderCountsStale = true
                     map.remove(value.id)
@@ -2865,10 +2942,11 @@ class T3Client(
     }
     /** `ServerConfig.scratchWorkspaceRoot` of the live connection; projects at it are scratch (T3 `isScratchProject`). */
     @Volatile private var scratchRoot: String? = null
-    private fun project(value: JsonObject) = value.string("workspaceRoot").let { root ->
+    private fun parseProject(value: JsonObject, currentScratchRoot: String?) = value.string("workspaceRoot").let { root ->
         Project(value.string("id"), value.string("title"), root,
-            isScratch = isScratchProject(root, (value["isScratch"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull == true, scratchRoot))
+            isScratch = isScratchProject(root, (value["isScratch"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull == true, currentScratchRoot))
     }
+    private fun project(value: JsonObject) = parseProject(value, scratchRoot)
     /** Marks listed projects at the config's scratch root (a cached shell predates it; the next snapshot re-parses). Caller holds [lifecycleLock]. */
     private fun applyScratchRoot(root: String?) {
         scratchRoot = root
@@ -3323,6 +3401,7 @@ class T3Client(
     }
     /** Auto-subscribes global preview/device streams once per connection so header badges stay live across threads. */
     private fun startScreensLive() {
+        if (watchCompactMode || backgroundPoolMode) return
         if (screensLiveEpoch == generation || socket == null || state.value.connection != ConnectionStatus.Connected) return
         val environment = state.value.environment ?: return
         screensLiveEpoch = generation
@@ -3478,6 +3557,7 @@ class T3Client(
      * unsupported and is never retried on this connection or surfaced as an error. Caller holds [lifecycleLock].
      */
     private fun startDiscovery() {
+        if (watchCompactMode || backgroundPoolMode) return
         if (discoveryEpoch == generation || socket == null || state.value.connection != ConnectionStatus.Connected) return
         val epoch = generation
         discoveryEpoch = epoch
@@ -5862,7 +5942,7 @@ class T3Client(
      * synchronized, so tapping them paints instantly from memory. Best-effort: failures never affect the live session.
      */
     private fun scheduleThreadPrefetch(epoch: Long) {
-        if (!enableThreadPrefetch || watchCompactMode) return
+        if (!enableThreadPrefetch || watchCompactMode || backgroundPoolMode) return
         prefetchJob?.cancel()
         prefetchJob = scope.launch(Dispatchers.Default) {
             delay(PREFETCH_INITIAL_DELAY_MS)
@@ -6220,8 +6300,8 @@ internal fun workspaceStrategyJson(mode: ThreadEnvMode): JsonObject = when (mode
 }
 
 private const val THREAD_REFRESH_DEBOUNCE_MS = 180L
-private const val PREFETCH_INITIAL_DELAY_MS = 350L
-private const val PREFETCH_THREAD_LIMIT = 4
+private const val PREFETCH_INITIAL_DELAY_MS = 1_500L
+private const val PREFETCH_THREAD_LIMIT = 2
 private const val MAX_THREAD_SNAPSHOT_BYTES = 512 * 1024
 private const val USAGE_CACHE_MAX_ENTRIES = 16
 private const val INCREMENTAL_SNAPSHOT_EMIT_INTERVAL_MS = 1_000L
