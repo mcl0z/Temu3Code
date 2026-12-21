@@ -33,12 +33,16 @@ class ActiveClientSlot(
     private val lock = Any()
     private var currentHandle: LiveClientHandle = newFreshHandle()
     private var stateForwardJob: Job? = null
+    private var maintenanceForwardJob: Job? = null
     private var snapshotForwardJob: Job? = null
     private var shellForwardJob: Job? = null
     private var routeForwardJob: Job? = null
 
     private val _state = MutableStateFlow(currentHandle.client.state.value)
     override val state: StateFlow<ClientState> = _state.asStateFlow()
+
+    private val _serverMaintenance = MutableStateFlow(currentHandle.client.serverMaintenance.value)
+    override val serverMaintenance: StateFlow<ServerMaintenance?> = _serverMaintenance.asStateFlow()
 
     private val _threadSnapshotUpdated = MutableSharedFlow<Pair<String, String>>(
         extraBufferCapacity = 64,
@@ -80,6 +84,7 @@ class ActiveClientSlot(
             val prev = currentHandle
             currentHandle = next
             _state.value = next.client.state.value
+            _serverMaintenance.value = next.client.serverMaintenance.value
             prev
         }
         attachForwarders(next)
@@ -88,11 +93,18 @@ class ActiveClientSlot(
 
     private fun attachForwarders(target: LiveClientHandle) {
         val oldJobs = synchronized(lock) {
-            val old = listOfNotNull(stateForwardJob, snapshotForwardJob, shellForwardJob, routeForwardJob)
+            val old = listOfNotNull(stateForwardJob, maintenanceForwardJob, snapshotForwardJob, shellForwardJob, routeForwardJob)
             stateForwardJob = parentScope.launch(Dispatchers.Unconfined) {
                 target.client.state.collect { st ->
                     if (synchronized(lock) { currentHandle === target }) {
                         _state.value = st
+                    }
+                }
+            }
+            maintenanceForwardJob = parentScope.launch(Dispatchers.Unconfined) {
+                target.client.serverMaintenance.collect { maintenance ->
+                    if (synchronized(lock) { currentHandle === target }) {
+                        _serverMaintenance.value = maintenance
                     }
                 }
             }
@@ -124,6 +136,17 @@ class ActiveClientSlot(
 
     // ---- TrefoilClient transparent delegation ----
 
+    override suspend fun checkServerRelease(environmentId: String) = client.checkServerRelease(environmentId)
+    override suspend fun serverLifecycleReady(environmentId: String, timeoutMillis: Long) =
+        client.serverLifecycleReady(environmentId, timeoutMillis)
+    override suspend fun updateServer(
+        environmentId: String,
+        targetVersion: String,
+        targetDatabaseMigration: Int?,
+        onStage: (ServerUpdateStage) -> Unit,
+    ) = client.updateServer(environmentId, targetVersion, targetDatabaseMigration, onStage)
+    override suspend fun updateProvider(environmentId: String, driver: String, instanceId: String, targetVersion: String?) =
+        client.updateProvider(environmentId, driver, instanceId, targetVersion)
     override suspend fun pair(pairingUrl: String, name: String, allowInsecureHttp: Boolean) =
         client.pair(pairingUrl, name, allowInsecureHttp)
     override suspend fun connect(environment: SavedEnvironment) = client.connect(environment)
@@ -132,6 +155,7 @@ class ActiveClientSlot(
         client.preflight(environmentId, route, allowInsecureHttp, timeoutMillis)
     override fun isIdleForRouteSwitch() = client.isIdleForRouteSwitch()
     override suspend fun verifyLink(timeoutMillis: Long) = client.verifyLink(timeoutMillis)
+    override suspend fun verifyResumedLink(timeoutMillis: Long) = client.verifyResumedLink(timeoutMillis)
     override suspend fun disconnect() = client.disconnect()
     override suspend fun selectThread(threadId: String) = client.selectThread(threadId)
     override suspend fun selectThreadIn(environmentId: String, threadId: String) = client.selectThreadIn(environmentId, threadId)
@@ -227,9 +251,41 @@ class ActiveClientSlot(
     override suspend fun moveThreadWorkspace(environmentId: String, threadId: String, target: ThreadWorkspaceTarget) =
         client.moveThreadWorkspace(environmentId, threadId, target)
     override suspend fun checkWorkspacePath(environmentId: String, path: String) = client.checkWorkspacePath(environmentId, path)
+    override suspend fun discoverSourceControl(environmentId: String) = client.discoverSourceControl(environmentId)
+    override suspend fun lookupRepository(environmentId: String, provider: String, repository: String) =
+        client.lookupRepository(environmentId, provider, repository)
+    override suspend fun browseDirectories(environmentId: String, partialPath: String) =
+        client.browseDirectories(environmentId, partialPath)
+    override suspend fun addLocalProject(environmentId: String, path: String) = client.addLocalProject(environmentId, path)
+    override suspend fun createNewProject(environmentId: String, name: String) = client.createNewProject(environmentId, name)
+    override suspend fun startProjectClone(
+        environmentId: String,
+        remoteUrl: String,
+        destinationPath: String,
+        title: String,
+        repository: RepositoryInfo?,
+    ) = client.startProjectClone(environmentId, remoteUrl, destinationPath, title, repository)
+    override suspend fun cancelProjectClone(environmentId: String, projectId: String) =
+        client.cancelProjectClone(environmentId, projectId)
+    override suspend fun retryProjectClone(environmentId: String, projectId: String) =
+        client.retryProjectClone(environmentId, projectId)
+    override suspend fun removeProject(environmentId: String, projectId: String) = client.removeProject(environmentId, projectId)
+    override suspend fun awaitProject(environmentId: String, projectId: String, timeoutMillis: Long) =
+        client.awaitProject(environmentId, projectId, timeoutMillis)
+    override suspend fun listWorkspaceEntries(environmentId: String, cwd: String, directoryPath: String) =
+        client.listWorkspaceEntries(environmentId, cwd, directoryPath)
+    override suspend fun searchWorkspaceEntries(environmentId: String, cwd: String, query: String, limit: Int) =
+        client.searchWorkspaceEntries(environmentId, cwd, query, limit)
+    override suspend fun readWorkspaceFile(environmentId: String, cwd: String, relativePath: String) =
+        client.readWorkspaceFile(environmentId, cwd, relativePath)
     override suspend fun startMcpSignIn(environmentId: String, target: McpSignInTarget) = client.startMcpSignIn(environmentId, target)
     override suspend fun completeMcpSignIn(environmentId: String, target: McpSignInTarget, callbackUrl: String) =
         client.completeMcpSignIn(environmentId, target, callbackUrl)
+    override suspend fun readMcpSettings(environmentId: String) = client.readMcpSettings(environmentId)
+    override suspend fun setMcpServerEnabled(environmentId: String, name: String, enabled: Boolean) =
+        client.setMcpServerEnabled(environmentId, name, enabled)
+    override suspend fun setAgentMcpServerOff(environmentId: String, name: String, off: Boolean) =
+        client.setAgentMcpServerOff(environmentId, name, off)
     override suspend fun loadTurnDiff(turnCount: Int) = client.loadTurnDiff(turnCount)
     override fun prPanel(key: PullRequestKey) = client.prPanel(key)
     override suspend fun refreshPullRequest(key: PullRequestKey) = client.refreshPullRequest(key)
@@ -240,6 +296,13 @@ class ActiveClientSlot(
     override suspend fun runPullRequestAction(key: PullRequestKey, action: PrAction, mergeMethod: PrMergeMethod?) =
         client.runPullRequestAction(key, action, mergeMethod)
     override suspend fun commentOnPullRequest(key: PullRequestKey, body: String) = client.commentOnPullRequest(key, body)
+    override suspend fun pullRequestList(query: PrListQuery, cursors: Map<String, String>?, limit: Int) =
+        client.pullRequestList(query, cursors, limit)
+    override suspend fun resolvePullRequestLink(link: PrLink) = client.resolvePullRequestLink(link)
+    override suspend fun pullRequestArtifacts(key: PullRequestKey, page: Int, headSha: String?) =
+        client.pullRequestArtifacts(key, page, headSha)
+    override suspend fun pullRequestHtmlArtifact(key: PullRequestKey, number: Int, updatedAt: String, page: Int, headSha: String?) =
+        client.pullRequestHtmlArtifact(key, number, updatedAt, page, headSha)
     override suspend fun issuesList(query: IssueQuery, cursors: Map<String, String>?, limit: Int, refresh: Boolean) =
         client.issuesList(query, cursors, limit, refresh)
     override suspend fun issueDetail(ref: IssueRef) = client.issueDetail(ref)
@@ -252,8 +315,9 @@ class ActiveClientSlot(
 
     override fun close() {
         val (oldJobs, h) = synchronized(lock) {
-            val old = listOfNotNull(stateForwardJob, snapshotForwardJob, shellForwardJob, routeForwardJob)
+            val old = listOfNotNull(stateForwardJob, maintenanceForwardJob, snapshotForwardJob, shellForwardJob, routeForwardJob)
             stateForwardJob = null
+            maintenanceForwardJob = null
             snapshotForwardJob = null
             shellForwardJob = null
             routeForwardJob = null

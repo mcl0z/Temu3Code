@@ -58,10 +58,11 @@ interface PullRequestTransport {
     suspend fun request(tag: String, payload: JsonObject): JsonElement
 
     /**
-     * `pullRequests.subscribeRefreshes {}`: emits the server's refresh counter. Collecting opens the stream and
-     * cancelling the collector interrupts it; an Interrupt-only Exit completes the flow normally.
+     * `pullRequests.subscribeRefreshes {scoped: true}`: emits each refresh signal (a scoped event, or a bare revision
+     * from an older server). Collecting opens the stream and cancelling the collector interrupts it; an
+     * Interrupt-only Exit completes the flow normally.
      */
-    fun refreshes(): Flow<Long>
+    fun refreshes(): Flow<PullRequestRefreshSignal>
 
     /** `POST /api/pull-requests/diff` through the authorized client and shared URL policy; returns the JSON body. */
     suspend fun postDiff(body: JsonObject): JsonObject
@@ -111,6 +112,11 @@ class PullRequestReads(
     private val entries = LinkedHashMap<PullRequestKey, Entry>(16, 0.75f, true)
     private var stream: Job? = null
     private var generation = 0L
+    /**
+     * The last refresh signal seen, kept across stream restarts (unwatched and watched again, a reconnect), so the
+     * server's replay of its current signal on resubscribe does not refetch every watched PR. Guarded by [lock].
+     */
+    private var lastSignal: PullRequestRefreshSignal? = null
 
     /**
      * The panel for [key]: [snapshot] (when given) over any cached detail, then a fresh `detail` read when live.
@@ -192,7 +198,7 @@ class PullRequestReads(
     fun forget() {
         synchronized(lock) {
             generation++
-            stream?.cancel(); stream = null
+            stream?.cancel(); stream = null; lastSignal = null
             entries.values.forEach { entry ->
                 entry.read?.cancel(); entry.watcher?.cancel()
                 entry.flow.value = PrPanelState()
@@ -345,7 +351,13 @@ class PullRequestReads(
                 val epoch = generation
                 stream = scope.launch {
                     try {
-                        transport.refreshes().collect { if (epoch == generation) tick() }
+                        transport.refreshes().collect { signal ->
+                            val last = synchronized(lock) {
+                                if (epoch != generation) return@collect
+                                lastSignal.also { lastSignal = signal }
+                            }
+                            if (!signal.replays(last)) tick(signal.takeUnless { it.missedSince(last) })
+                        }
                     } catch (error: CancellationException) {
                         throw error
                     } catch (_: Exception) {
@@ -358,9 +370,10 @@ class PullRequestReads(
         }
     }
 
-    private fun tick() {
+    /** Revalidates watched panels [signal] covers; a null [signal] (earlier signals may be missed) covers them all. */
+    private fun tick(signal: PullRequestRefreshSignal?) {
         val watched = synchronized(lock) { entries.filterValues { it.flow.subscriptionCount.value > 0 }.keys.toList() }
-        watched.forEach { refresh(it) }
+        watched.filter { signal == null || signal.matches(it) }.forEach { refresh(it) }
     }
 
     internal companion object {
@@ -432,6 +445,8 @@ internal fun decodePullRequestDetail(element: JsonElement, snapshot: PrSnapshot?
         canComment = caps?.bool("comment") == true && perms?.bool("comment") != false,
         canViewDiff = caps?.bool("diff") == true,
         viewedFilesStore = caps?.str("viewedFiles")?.takeIf { it.isNotBlank() },
+        mergeQueue = decodeMergeQueue(obj["mergeQueue"]),
+        artifactsSupported = caps?.bool("artifacts") == true,
     )
 }
 
@@ -455,7 +470,7 @@ private fun decodeCheckList(element: JsonElement?): List<PrCheck> =
         )
     }.orEmpty()
 
-private fun decodeActor(obj: JsonObject): PrActor? {
+internal fun decodeActor(obj: JsonObject): PrActor? {
     val login = obj.str("login")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     return PrActor(login = login, name = obj.str("name"), isBot = obj.bool("isBot") == true)
 }

@@ -160,6 +160,7 @@ internal fun SshConnectionDialog(busy: Boolean, initial: SshConnectionInput?, di
                 privateKey = if (method == SshAuthMethod.PrivateKey) privateKey else "",
                 passphrase = if (method == SshAuthMethod.PrivateKey) passphrase else "", rememberCredentials = saveLogin,
                 t3Home = home.trim(), executable = executable.trim(), savedEnvironmentId = initial?.savedEnvironmentId,
+                nameAtStart = initial?.nameAtStart,
             ))
         }) {
             if (busy) { Md3MorphingLoadingIndicator(size = 16.dp, color = Tf.colors.onAccent); Spacer(Modifier.width(8.dp)) }

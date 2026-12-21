@@ -138,6 +138,15 @@ object TfIcons {
     /** File with plus: changes / diff. */
     val Changes by lazy { strokeIcon("changes", "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z", "M14 3v5h5M12 11v6M9 14h6") }
     val Edit by lazy { strokeIcon("edit", "M4 20h4L19 9l-4-4L4 16z") }
+    /** Pin / unpin marker for machines and threads. */
+    val Pin by lazy { strokeIcon("pin", "M9 4h6l-1 6 3 3v2H7v-2l3-3z", "M12 15v6") }
+    val PinOff by lazy { strokeIcon("pinOff", "M9 4h6l-1 6 3 3v2H7v-2l3-3z", "M12 15v6", "M3 3l18 18") }
+    /** Playback & utility stroke icons shared across read-aloud, search, and swipe controls. */
+    val VolumeUp by lazy { strokeIcon("volumeUp", "M11 5L6 9H2v6h4l5 4V5z", "M15.5 8.5a5 5 0 0 1 0 7", "M19 5a9.5 9.5 0 0 1 0 14") }
+    val Pause by lazy { strokeIcon("pause", "M9 5v14M15 5v14") }
+    val Play by lazy { strokeIcon("play", "M7 5l12 7-12 7z") }
+    val Clock by lazy { strokeIcon("clock", circle(12f, 12f, 9f), "M12 7v5l3 2") }
+    val Copy by lazy { strokeIcon("copy", rect(9f, 9f, 12f, 12f, 2f), "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1") }
     /** Quotation marks: an assistant citation. */
     val Quote by lazy { strokeIcon("quote", "M10 7H6a1 1 0 0 0-1 1v4h5zM10 12c0 2.5-1 4-3.5 4.5", "M19 7h-4a1 1 0 0 0-1 1v4h5zM19 12c0 2.5-1 4-3.5 4.5") }
     /** Stacked lines: settled / archive shelf. */

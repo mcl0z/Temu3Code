@@ -7,6 +7,7 @@ import okhttp3.*
 import okhttp3.mockwebserver.*
 import okio.ByteString
 import okio.ByteString.Companion.encodeUtf8
+import okio.ByteString.Companion.toByteString
 import org.junit.Assert.*
 import org.junit.Assume
 import org.junit.Test
@@ -166,7 +167,7 @@ class PortForwardingTest {
             assertEquals(1, f.mints.get())
             assertEquals(PortForwardStatus.Active, forwarder.snapshot().status)
             assertNull(forwarder.snapshot().error)
-            // A FIN is only a half-close (see aHalfClosedRequest...); a page that drops the connection resets it.
+            // A FIN keeps the tunnel for a quiet period (see aCleanClose...); a reset releases it at once.
             first.setSoLinger(true, 0); first.close()
             waitFor { forwarder.snapshot().activeConnections == 1 }
             forwarder.close()
@@ -213,7 +214,7 @@ class PortForwardingTest {
             f.respond = { response() }
             val forwarder = f.forwarder(4321).also { it.bind() }
             val port = forwarder.snapshot().localPort!!
-            val socket = Socket(loopback, port).apply { soTimeout = 5_000 }
+            val socket = Socket(loopback, port).apply { soTimeout = IO_WAIT_MS.toInt() }
             assertEquals(-1, socket.getInputStream().read())
             waitFor { forwarder.snapshot().status == PortForwardStatus.Failed }
             assertEquals(expected, forwarder.snapshot().error)
@@ -259,7 +260,9 @@ class PortForwardingTest {
             val extra = f.open(forwarder)
             assertEquals(-1, extra.getInputStream().read())
             assertEquals(MAX_TUNNEL_CONNECTIONS, f.server.requestCount)
-            open.first().close()
+            // Reset, not a plain close: a FIN keeps the slot for the quiet period, which this fixture sets long. A plain
+            // close resets the connection only if the echo's "text!" has already arrived unread.
+            open.first().apply { setSoLinger(true, 0) }.close()
             waitFor { forwarder.snapshot().activeConnections == MAX_TUNNEL_CONNECTIONS - 1 }
             assertEquals("hello", f.open(forwarder).readText(5))
             forwarder.close()
@@ -300,7 +303,7 @@ class PortForwardingTest {
             val tickets = MediaTicketCache { minting.countDown(); release.await(); MintedMediaTicket("late", null) }
             val forwarder = f.forwarder(4102, tickets = tickets).also { it.bind() }
             val socket = f.open(forwarder)
-            assertTrue(minting.await(5, TimeUnit.SECONDS))
+            assertTrue(minting.await(IO_WAIT_SECONDS, TimeUnit.SECONDS))
             forwarder.close()
             release.countDown()
             assertClosed(socket)
@@ -332,6 +335,50 @@ class PortForwardingTest {
         }
     }
 
+    @Test fun aCleanCloseWithNothingUnreadReleasesItsSlot() = runBlocking {
+        TunnelFixture().use { f ->
+            f.respond = { MockResponse().withWebSocketUpgrade(f.echo) }
+            val admission = TunnelAdmission(1)
+            val forwarder = f.forwarder(4108, admission = admission, halfCloseIdleMillis = 200).also { it.bind() }
+            val page = f.open(forwarder)
+            assertEquals("hellotext!", page.readText(10))
+            page.close() // a FIN, and the server has nothing more to say
+            waitFor { forwarder.snapshot().activeConnections == 0 && admission.inUse == 0 }
+            waitFor { f.serverClosed.get() == 1 }
+            assertNull(forwarder.snapshot().error)
+            assertEquals("hello", f.open(forwarder).readText(5))
+            forwarder.close()
+        }
+    }
+
+    @Test fun aHalfClosedPageThatReadsLateLosesNoBytes() = runBlocking {
+        TunnelFixture().use { f ->
+            // Far more than the loopback socket buffers hold, so the write to the page blocks until it reads.
+            val payload = ByteArray(8 * 1024 * 1024) { (it % 251).toByte() }
+            val closes = AtomicInteger()
+            val large = object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) { webSocket.send(payload.toByteString()) }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(1000, null); closes.incrementAndGet() }
+            }
+            f.respond = { MockResponse().withWebSocketUpgrade(large) }
+            val forwarder = f.forwarder(4109, halfCloseIdleMillis = 1_000).also { it.bind() }
+            val slow = f.open(forwarder)
+            slow.getOutputStream().write("get".toByteArray())
+            slow.shutdownOutput()
+            assertEquals(payload[0].toInt(), slow.getInputStream().read())
+            // A second, quiet connection is the clock: once it is gone, a whole quiet period has passed for the first.
+            val clock = f.open(forwarder)
+            waitFor { forwarder.snapshot().activeConnections == 2 }
+            clock.close()
+            waitFor { forwarder.snapshot().activeConnections == 1 && closes.get() >= 1 }
+            assertEquals("a tunnel whose page write is blocked is not quiet", 1, closes.get())
+            assertArrayEquals(payload.copyOfRange(1, payload.size), slow.getInputStream().readBytes())
+            waitFor { forwarder.snapshot().activeConnections == 0 }
+            assertNull(forwarder.snapshot().error)
+            forwarder.close()
+        }
+    }
+
     @Test fun aTransportFailureAfterTheUpgradeReportsUnreachableButAPageResetDoesNot() = runBlocking {
         TunnelFixture().use { f ->
             f.respond = { MockResponse().withWebSocketUpgrade(f.echo) }
@@ -354,7 +401,7 @@ class PortForwardingTest {
             waitFor { forwarder.snapshot().error == null }
             page.setSoLinger(true, 0); page.close()
             waitFor { forwarder.snapshot().activeConnections == 0 }
-            withTimeout(5_000) { while (f.serverClosed.get() < 1) delay(10) }
+            withTimeout(IO_WAIT_MS) { while (f.serverClosed.get() < 1) delay(10) }
             assertNull(forwarder.snapshot().error)
             forwarder.close()
         }
@@ -483,7 +530,7 @@ class PortForwardingTest {
             forwarder.close()
             sockets.forEach { assertClosed(it) }
             assertRefused(port)
-            withTimeout(5_000) { while (f.serverClosed.get() < 3) delay(10) }
+            withTimeout(IO_WAIT_MS) { while (f.serverClosed.get() < 3) delay(10) }
             assertEquals(0, forwarder.snapshot().activeConnections)
         }
     }
@@ -498,7 +545,7 @@ class PortForwardingTest {
             f.respond = { MockResponse().withWebSocketUpgrade(f.echo) }
             val forwarder = f.forwarder(4010).also { assertTrue(it.bind()) }
             val port = forwarder.snapshot().localPort!!
-            val viaV6 = Socket(ipv6Loopback, port).apply { soTimeout = 5_000 }
+            val viaV6 = Socket(ipv6Loopback, port).apply { soTimeout = IO_WAIT_MS.toInt() }
             assertEquals("hello", viaV6.readText(5))
             val viaV4 = f.open(forwarder)
             assertEquals("hello", viaV4.readText(5))
@@ -538,12 +585,13 @@ class PortForwardingTest {
             server.start()
         }
         fun tunnelUrl(ticket: String): HttpUrl = server.url("/api/preview/tunnel").newBuilder().addQueryParameter("port", "5173").addQueryParameter("wsTicket", ticket).build()
-        fun forwarder(remotePort: Int, client: OkHttpClient = http, admission: TunnelAdmission? = null, tickets: MediaTicketCache = this.tickets) =
+        fun forwarder(remotePort: Int, client: OkHttpClient = http, admission: TunnelAdmission? = null, tickets: MediaTicketCache = this.tickets,
+                      halfCloseIdleMillis: Long = IO_WAIT_MS) =
             LoopbackPortForwarder("env", remotePort, client,
                 { ticket -> upgrades.incrementAndGet(); server.url("/api/preview/tunnel").newBuilder().addQueryParameter("port", remotePort.toString()).addQueryParameter("wsTicket", ticket).build() },
-                tickets, {}, admission = admission ?: TunnelAdmission(MAX_TUNNEL_CONNECTIONS))
+                tickets, {}, admission = admission ?: TunnelAdmission(MAX_TUNNEL_CONNECTIONS), halfCloseIdleMillis = halfCloseIdleMillis)
         fun open(forwarder: LoopbackPortForwarder): Socket =
-            Socket(InetAddress.getByAddress("localhost", byteArrayOf(127, 0, 0, 1)), forwarder.snapshot().localPort!!).apply { soTimeout = 5_000 }
+            Socket(InetAddress.getByAddress("localhost", byteArrayOf(127, 0, 0, 1)), forwarder.snapshot().localPort!!).apply { soTimeout = IO_WAIT_MS.toInt() }
         override fun close() { server.shutdown() }
     }
 
@@ -565,5 +613,15 @@ class PortForwardingTest {
     private fun assertRefused(port: Int) {
         try { Socket(loopback, port).close(); fail("Listener on $port is still open") } catch (_: ConnectException) {}
     }
-    private suspend fun waitFor(condition: () -> Boolean) = withTimeout(5_000) { while (!condition()) delay(10) }
+    /**
+     * These tests drive real loopback sockets, OkHttp WebSockets and MockWebServer threads, so time cannot be virtual.
+     * The wait is only a safety net for a hang, never a pacing device: a passing run returns as soon as the condition
+     * holds, so a generous bound costs nothing and keeps a loaded machine (many parallel Gradle builds) from failing.
+     */
+    private suspend fun waitFor(condition: () -> Boolean) = withTimeout(IO_WAIT_MS) { while (!condition()) delay(10) }
+
+    private companion object {
+        const val IO_WAIT_MS = 30_000L
+        const val IO_WAIT_SECONDS = 30L
+    }
 }

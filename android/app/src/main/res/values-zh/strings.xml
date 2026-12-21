@@ -49,8 +49,8 @@
     <string name="ports_manual_confirm">开始转发</string>
     <string name="ports_cancel">取消</string>
     <string name="ports_notice_dismiss">关闭</string>
-    <string name="ports_chip_single">开发服务 :%1$d</string>
-    <string name="ports_chip_multiple">%1$d 个开发服务</string>
+    <string name="ports_chip_single">:%1$d</string>
+    <string name="ports_chip_multiple">%1$d</string>
     <string name="ports_chip_description_single">端口 %1$d 上的开发服务，查看开发服务。</string>
     <string name="ports_chip_description_multiple">运行中的 %1$d 个开发服务，查看开发服务。</string>
     <string name="browser_close">关闭浏览器</string>

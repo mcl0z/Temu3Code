@@ -104,6 +104,10 @@ internal fun providerInstances(providers: List<JsonObject>): List<ProviderInstan
         accentColor = provider.optionalText("accentColor"),
         enabled = provider.optionalBoolean("enabled") != false,
         usageLimits = (provider["usageLimits"] as? JsonObject)?.let(::providerUsageLimits),
+        versionAdvisory = providerVersionAdvisory(provider["versionAdvisory"]),
+        updateState = providerUpdateState(provider["updateState"]),
+        latestVersionCompatibility = ((provider["compatibilityAdvisory"] as? JsonObject)?.get("latestVersionStatus") as? JsonPrimitive)
+            ?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() },
         status = provider.optionalText("status"),
         installed = installed,
         version = provider.optionalText("installedVersion") ?: provider.optionalText("version"),
@@ -288,6 +292,8 @@ internal fun threadSummary(value: JsonObject, archived: Boolean = false): Thread
                     value.string("status") in TERMINAL_THREAD_STATUSES
             },
         lastVisitedAt = value.optionalText("lastVisitedAt") ?: value.optionalText("visitedAt"),
+        lastVisitedAtPresent = "lastVisitedAt" in value,
+        latestRunQuiet = value.jsonLiteralTrue("latestRunQuiet"),
         latestRunStartedAt = value.optionalText("latestRunStartedAt"),
         activityRunStartedAt = value.optionalText("activityRunStartedAt"),
         activityRunStartedAtPresent = "activityRunStartedAt" in value,
@@ -384,6 +390,8 @@ internal fun applyThreadSummaryPatch(existing: ThreadSummary, patch: JsonObject)
         latestRunRequestedAt = if ("latestRunRequestedAt" in patch) patch.optionalText("latestRunRequestedAt") else existing.latestRunRequestedAt,
         latestRunCompletedAt = if ("latestRunCompletedAt" in patch) patch.optionalText("latestRunCompletedAt") else existing.latestRunCompletedAt,
         lastVisitedAt = if ("lastVisitedAt" in patch || "visitedAt" in patch) patch.optionalText("lastVisitedAt") ?: patch.optionalText("visitedAt") else existing.lastVisitedAt,
+        lastVisitedAtPresent = if ("lastVisitedAt" in patch) true else existing.lastVisitedAtPresent,
+        latestRunQuiet = if ("latestRunQuiet" in patch) patch.jsonLiteralTrue("latestRunQuiet") else existing.latestRunQuiet,
         latestRunStartedAt = if ("latestRunStartedAt" in patch) patch.optionalText("latestRunStartedAt") else existing.latestRunStartedAt,
         activityRunStartedAt = if ("activityRunStartedAt" in patch) patch.optionalText("activityRunStartedAt") else existing.activityRunStartedAt,
         activityRunStartedAtPresent = if ("activityRunStartedAt" in patch) true else existing.activityRunStartedAtPresent,
@@ -493,6 +501,11 @@ private fun pendingBackgroundWorkHoldsCompletion(tasks: List<JsonObject>): Boole
         task.optionalText("kind") !in NON_HOLDING_BACKGROUND_KINDS
 }
 
+internal fun rowPosition(row: JsonObject): Int = (row["position"] as? JsonPrimitive)?.intOrNull ?: Int.MAX_VALUE
+
+/** One `visibleTurnItems` row as [presentationItems] shows it; null for a row without an item. */
+internal fun presentationItem(row: JsonObject): JsonObject? = presentationItemFromVisibleRow(row)
+
 internal fun presentationItemFromVisibleRow(row: JsonObject): JsonObject? {
     val item = row["item"] as? JsonObject ?: return null
     return JsonObject(item + listOfNotNull(
@@ -508,8 +521,8 @@ internal fun presentationItemFromVisibleRow(row: JsonObject): JsonObject? {
 internal fun presentationItems(projection: JsonObject): List<JsonObject> {
     if (projection["visibleTurnItems"] !is JsonArray) return projection.objects("turnItems")
     return projection.objects("visibleTurnItems")
-        .sortedBy { (it["position"] as? JsonPrimitive)?.intOrNull ?: Int.MAX_VALUE }
-        .mapNotNull(::presentationItemFromVisibleRow)
+        .sortedBy(::rowPosition)
+        .mapNotNull(::presentationItem)
 }
 
 private fun JsonObject.detailsLoaded() = (this["_trefoilDetailsLoaded"] as? JsonPrimitive)?.booleanOrNull == true
@@ -538,9 +551,11 @@ private fun hydrateActivityItem(item: JsonObject, fullItem: JsonObject): JsonObj
     // Detail reads expand summarized input; retain its wire identity, including absent vs null.
     val compactInput = item["_trefoilCompactInput"] as? JsonObject ?: JsonObject(item.filterKeys { it == "input" })
     // The full read is untruncated; drop the snapshot's flag unless the reply repeats it.
+    // The item as the stream sent it, so a persisted window drops the fetched body ([withoutFetchedDetails]).
+    val base = item["_trefoilBase"] as? JsonObject ?: item
     return JsonObject(item.filterKeys { it != "detailTruncated" } + fullItem.filterKeys { it !in HYDRATE_METADATA_KEYS } + mapOf(
         "outputOmitted" to JsonPrimitive(false), "_trefoilDetailsLoaded" to JsonPrimitive(true),
-        "_trefoilCompactInput" to compactInput,
+        "_trefoilCompactInput" to compactInput, "_trefoilBase" to base,
     ))
 }
 
@@ -560,6 +575,27 @@ internal fun hydrateActivityProjection(projection: JsonObject, itemId: String, f
                 if (item.string("id") == itemId) hydrateActivityItem(item, fullItem) else item
             }))
         }
+    })
+}
+
+/**
+ * [projection] with every body read by `orchestration.getTurnItem` ([hydrateActivityProjection]) put back to the item the
+ * stream sent: what the thread's window holds, for the disk cache. The same instance when nothing was fetched.
+ */
+internal fun withoutFetchedDetails(projection: JsonObject): JsonObject {
+    fun base(item: JsonObject) = item["_trefoilBase"] as? JsonObject
+    val rows = projection["visibleTurnItems"] as? JsonArray
+    val items = projection["turnItems"] as? JsonArray
+    val fetched = rows.orEmpty().any { ((it as? JsonObject)?.get("item") as? JsonObject)?.let(::base) != null } ||
+        items.orEmpty().any { (it as? JsonObject)?.let(::base) != null }
+    if (!fetched) return projection
+    return JsonObject(projection + buildMap {
+        rows?.let { put("visibleTurnItems", JsonArray(it.map { element ->
+            val row = element as? JsonObject ?: return@map element
+            val item = row["item"] as? JsonObject ?: return@map row
+            base(item)?.let { original -> JsonObject(row + ("item" to original)) } ?: row
+        })) }
+        items?.let { put("turnItems", JsonArray(it.map { element -> (element as? JsonObject)?.let(::base) ?: element })) }
     })
 }
 

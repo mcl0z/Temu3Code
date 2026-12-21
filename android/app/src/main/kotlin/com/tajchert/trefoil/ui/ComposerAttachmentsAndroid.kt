@@ -1,12 +1,24 @@
 package com.tajchert.trefoil.ui
 
 import android.content.ContentResolver
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.tajchert.trefoil.core.model.MAX_FILE_ATTACHMENT_BYTES
+import com.tajchert.trefoil.core.model.OutgoingAttachmentKind
+import com.tajchert.trefoil.core.model.SUPPORTED_IMAGE_ATTACHMENT_MIME_TYPES
 import com.tajchert.trefoil.core.model.sanitizeAttachmentFileName
 import com.tajchert.trefoil.core.model.validateAttachmentUploadSpec
+import java.io.File
+import java.io.FileOutputStream
 import java.util.UUID
+
+/** Image MIME types that Android can decode and transcode to JPEG before uploading as an image attachment. */
+private val CONVERTIBLE_SHARED_IMAGE_MIME_TYPES = setOf("image/heic", "image/heif", "image/avif", "image/bmp")
+private const val SHARED_IMAGE_MAX_EDGE_PX = 4096
+private const val SHARED_IMAGE_JPEG_QUALITY = 90
 
 /** Reads display name, MIME type and exact byte size from [resolver] and validates against T3's upload limits. */
 internal fun readDocumentAttachment(resolver: ContentResolver, uri: Uri): Result<PendingComposerAttachment> {
@@ -46,4 +58,88 @@ internal fun readDocumentAttachment(resolver: ContentResolver, uri: Uri): Result
     return validateAttachmentUploadSpec(rawName, mimeType, sizeBytes).map { spec ->
         PendingComposerAttachment(UUID.randomUUID().toString(), uri.toString(), spec)
     }
+}
+
+/**
+ * Validates and prepares an image URI shared from another app.
+ *
+ * URIs whose MIME type is already in [SUPPORTED_IMAGE_ATTACHMENT_MIME_TYPES] are validated directly via
+ * [readDocumentAttachment] and rejected if they do not resolve as an [OutgoingAttachmentKind.Image].
+ * Convertible image formats (HEIC/HEIF/AVIF/BMP) are decoded safely and transcoded to JPEG in the app cache.
+ * Non-image or unreadable URIs are always rejected rather than uploaded as generic files.
+ */
+internal fun readSharedImageAttachment(context: Context, uri: Uri): Result<PendingComposerAttachment> {
+    val resolver = context.contentResolver
+    val rawMime = runCatching { resolver.getType(uri) }.getOrNull()
+        ?.lowercase()
+        ?.substringBefore(';')
+        ?.trim()
+    if (rawMime != null && rawMime in SUPPORTED_IMAGE_ATTACHMENT_MIME_TYPES) {
+        return readDocumentAttachment(resolver, uri).fold(
+            onSuccess = { item ->
+                if (item.spec.kind == OutgoingAttachmentKind.Image) Result.success(item)
+                else Result.failure(IllegalStateException(l10n("Shared item is not a supported image.", "分享的内容不是受支持的图片格式。")))
+            },
+            onFailure = { Result.failure(it) },
+        )
+    }
+    if (rawMime != null && rawMime in CONVERTIBLE_SHARED_IMAGE_MIME_TYPES) {
+        return transcodeSharedImageToJpeg(context, resolver, uri)
+    }
+    // Some providers return null or application/octet-stream: try decoding as a real image and transcode to JPEG.
+    if (rawMime == null || rawMime == "application/octet-stream") {
+        return transcodeSharedImageToJpeg(context, resolver, uri)
+    }
+    return Result.failure(IllegalStateException(l10n("Unsupported shared image format.", "不支持的分享图片格式。")))
+}
+
+private fun transcodeSharedImageToJpeg(
+    context: Context,
+    resolver: ContentResolver,
+    uri: Uri,
+): Result<PendingComposerAttachment> = runCatching {
+    val rawName = runCatching {
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && !cursor.isNull(idx)) cursor.getString(idx) else null
+            } else null
+        }
+    }.getOrNull()?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "shared-image"
+    val stem = sanitizeAttachmentFileName(rawName).substringBeforeLast('.', rawName).ifBlank { "shared-image" }
+
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        ?: throw IllegalStateException(l10n("Could not read $stem.", "无法读取 $stem。"))
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+        throw IllegalStateException(l10n("Shared item is not a valid image.", "分享的内容不是有效图片。"))
+    }
+    var sampleSize = 1
+    while (bounds.outWidth / (sampleSize * 2) >= SHARED_IMAGE_MAX_EDGE_PX ||
+        bounds.outHeight / (sampleSize * 2) >= SHARED_IMAGE_MAX_EDGE_PX
+    ) {
+        sampleSize *= 2
+    }
+    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    val decoded = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
+        ?: throw IllegalStateException(l10n("Could not decode shared image.", "无法解码分享的图片。"))
+    val dir = File(context.cacheDir, "shared_images").apply { mkdirs() }
+    val outFile = File(dir, "${UUID.randomUUID()}.jpg")
+    try {
+        FileOutputStream(outFile).use { out ->
+            check(decoded.compress(Bitmap.CompressFormat.JPEG, SHARED_IMAGE_JPEG_QUALITY, out)) {
+                l10n("Could not convert shared image.", "无法转换分享的图片。")
+            }
+        }
+    } catch (error: Throwable) {
+        runCatching { outFile.delete() }
+        throw error
+    } finally {
+        if (!decoded.isRecycled) decoded.recycle()
+    }
+    val spec = validateAttachmentUploadSpec("$stem.jpg", "image/jpeg", outFile.length()).getOrElse { error ->
+        runCatching { outFile.delete() }
+        throw error
+    }
+    PendingComposerAttachment(UUID.randomUUID().toString(), outFile.absolutePath, spec)
 }

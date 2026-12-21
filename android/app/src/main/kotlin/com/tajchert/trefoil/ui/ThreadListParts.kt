@@ -36,6 +36,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -116,6 +117,7 @@ internal fun ThreadListHeader(
 ) {
     val hasModels = state.models.isNotEmpty()
     val sidebarThreadGroupTint = state.serverSettings.sidebarThreadGroupTint
+    val updatesAvailable = currentMachineUpdateCount(state)
     val slice = remember(
         state.environment,
         state.connection,
@@ -133,8 +135,10 @@ internal fun ThreadListHeader(
         state.threadActionsConfigured,
         sidebarThreadGroupTint,
         state.hostPressure,
+        state.threadGroupsEnabled,
+        updatesAvailable,
     ) {
-        ThreadListStateSlice.from(state)
+        ThreadListStateSlice.from(state).copy(updatesAvailable = updatesAvailable)
     }
     ThreadListHeader(
         slice = slice,
@@ -156,6 +160,7 @@ internal fun ThreadListHeader(
     singleSyncing: Boolean = false,
     singleSyncShortLabel: String? = null,
 ) {
+    LocalRecompositionProbe.current?.invoke("ThreadListHeader")
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     val inboxUi = LocalInboxUi.current
@@ -619,6 +624,7 @@ private fun InboxHeaderButton(needsYou: Int, onClick: () -> Unit, size: Dp = 44.
 @Composable
 internal fun MachinePill(state: ClientState, onClick: () -> Unit, showRoute: Boolean = true, compact: Boolean = false) {
     val activeRoute = remember(state.activeRoute) { ActiveRouteSlice.from(state) }
+    val updates = currentMachineUpdateCount(state)
     MachinePillContent(
         environment = state.environment,
         busy = state.busy,
@@ -627,6 +633,7 @@ internal fun MachinePill(state: ClientState, onClick: () -> Unit, showRoute: Boo
         onClick = onClick,
         showRoute = showRoute,
         compact = compact,
+        updatesAvailable = updates,
     )
 }
 
@@ -653,6 +660,7 @@ internal fun MachinePill(
         multiActive = multiActive,
         syncing = syncing,
         syncShortLabel = syncShortLabel,
+        updatesAvailable = slice.updatesAvailable,
     )
 }
 
@@ -669,6 +677,7 @@ private fun MachinePillContent(
     multiActive: Boolean = false,
     syncing: Boolean = false,
     syncShortLabel: String? = null,
+    updatesAvailable: Int = 0,
 ) {
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
@@ -677,12 +686,15 @@ private fun MachinePillContent(
     val switchLabel = if (multiActive) tr("Select machines", "选择聚合设备") else tr("Switch machine", "切换设备")
     val displayTitle = labelOverride ?: environment?.name ?: tr("Machines", "设备")
     val effectiveSyncLabel = syncShortLabel?.takeIf { it.isNotBlank() } ?: tr("Syncing", "同步中")
+    val showUpdateDot = !multiActive && updatesAvailable > 0
     val pillState = listOfNotNull(
         displayTitle,
         if (syncing) effectiveSyncLabel else status.label,
         route?.renderViaText?.invoke(),
+        if (showUpdateDot) tr("updates available", "有可用更新") else null,
     ).joinToString(tr(", ", "，"))
     val sweep = rememberSyncPillSweepState(active = syncing, animationsOff = animationsOff)
+    Box {
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(18.dp),
@@ -755,10 +767,14 @@ private fun MachinePillContent(
             Icon(TfIcons.ChevronDown, null, Modifier.size(15.dp))
         }
     }
+    if (showUpdateDot) {
+        UpdateDot(c.screenBg, Modifier.align(Alignment.TopEnd).offset(x = 2.dp, y = (-2).dp).clearAndSetSemantics {})
+    }
+    }
 }
 
 @Composable
-internal fun ThreadSearchField(query: String, onQuery: (String) -> Unit, close: () -> Unit) {
+internal fun ThreadSearchField(query: String, onQuery: (String) -> Unit, onSubmit: () -> Unit = {}, close: () -> Unit) {
     val c = Tf.colors
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { if (query.isEmpty()) runCatching { focus.requestFocus() } }
@@ -769,6 +785,7 @@ internal fun ThreadSearchField(query: String, onQuery: (String) -> Unit, close: 
             BasicTextField(query, onQuery, Modifier.fillMaxWidth().focusRequester(focus), singleLine = true,
                 textStyle = TrefoilType.preview.copy(color = c.text, fontSize = 15.sp), cursorBrush = SolidColor(c.accent),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { onSubmit(); defaultKeyboardAction(ImeAction.Search) }),
                 decorationBox = { inner ->
                     if (query.isEmpty()) Text(tr("Search threads", "搜索对话"), style = TrefoilType.preview.copy(fontSize = 15.sp), color = c.muted)
                     inner()
@@ -809,6 +826,7 @@ internal fun DesktopThreadListChrome(
     singleSyncing: Boolean = false,
     singleSyncShortLabel: String? = null,
 ) {
+    LocalRecompositionProbe.current?.invoke("ThreadListHeader")
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     val inboxUi = LocalInboxUi.current
@@ -1513,8 +1531,12 @@ internal fun threadRowMarkFor(thread: ThreadSummary, indicator: ThreadIndicator)
 internal fun threadRowMark(thread: ThreadSummary, connection: ConnectionStatus = ConnectionStatus.Connected): RowMark =
     threadRowMarkFor(thread, threadIndicator(thread, connection))
 
-private fun doneMark(thread: ThreadSummary) =
-    if (thread.latestRunCompletedAt != null || thread.status.equals("completed", ignoreCase = true)) RowMark.Done else RowMark.None
+/** The done dot means unread (T3 "Completed" pill). Where the server records no visits (older ones) every finished thread keeps it. */
+private fun doneMark(thread: ThreadSummary) = when {
+    thread.tracksVisits -> if (thread.hasUnseenCompletion()) RowMark.Done else RowMark.None
+    thread.latestRunCompletedAt != null || thread.status.equals("completed", ignoreCase = true) -> RowMark.Done
+    else -> RowMark.None
+}
 
 /** Right-aligned row time: work duration while working, otherwise time since the last update. */
 internal fun threadRowTime(thread: ThreadSummary, now: Long, connection: ConnectionStatus = ConnectionStatus.Connected): String {
@@ -1559,6 +1581,9 @@ internal fun ThreadRow(
     selectionMode: Boolean = false, checked: Boolean = false, selectable: Boolean = true,
     unread: Boolean = false, inRecentShelf: Boolean = false, onMarkRead: (() -> Unit)? = null,
     onEditGroup: ((ThreadGroupRow) -> Unit)? = null,
+    swipes: SwipeActions = SwipeActions(),
+    groupMenu: (@Composable () -> Unit)? = null,
+    onLongPressSelect: (() -> Unit)? = null,
     select: () -> Unit,
 ) {
     val env = remember(
@@ -1599,6 +1624,9 @@ internal fun ThreadRow(
             onMarkRead = stableMarkRead,
             canEditGroup = onEditGroup != null,
             onEditGroup = onEditGroup,
+            swipes = swipes,
+            groupMenu = groupMenu,
+            onLongPressSelect = onLongPressSelect,
             onSelect = stableSelect,
         )
     }
@@ -1632,10 +1660,14 @@ internal fun ThreadRow(
     machineBadgeIsSsh: Boolean = false,
     machineSwitching: Boolean = false,
     actionsMenuEnabled: Boolean = true,
+    swipes: SwipeActions = SwipeActions(),
+    groupMenu: (@Composable () -> Unit)? = null,
+    onLongPressSelect: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     onSelect: (ThreadSummary) -> Unit,
     onSelectInEnv: ((environmentId: String?, thread: ThreadSummary) -> Unit)? = null,
 ) {
+    LocalRecompositionProbe.current?.invoke("ThreadRow")
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     val indicator = remember(thread, env.connection) { threadIndicator(thread, env.connection) }
@@ -1785,6 +1817,9 @@ internal fun ThreadRow(
                         tint = headingColor.copy(alpha = 0.55f),
                     )
                 }
+                if (groupMenu != null) {
+                    Box(Modifier.padding(start = 2.dp)) { groupMenu() }
+                }
             }
         }
         Box(
@@ -1848,10 +1883,20 @@ internal fun ThreadRow(
                 glowAnim
             } else null
 
+            val longPressAction: (() -> Unit)? = when {
+                !selectionMode && onLongPressSelect != null -> onLongPressSelect
+                hasMenu -> ({ openMenu() })
+                else -> null
+            }
+            val selectActionLabel = tr("Select ${thread.title}", "选择 ${thread.title}")
+            val rowContent: @Composable () -> Unit = {
             Box(Modifier.fillMaxWidth()
                 .semantics {
                     this.selected = if (selectionMode) checked else selected
-                    if (hasMenu) customActions = listOf(CustomAccessibilityAction(actionLabel) { openMenu(); true })
+                    if (hasMenu) customActions = listOfNotNull(
+                        CustomAccessibilityAction(actionLabel) { openMenu(); true },
+                        onLongPressSelect?.let { selectFn -> CustomAccessibilityAction(selectActionLabel) { selectFn(); true } },
+                    )
                 }
                 .hoverable(hover)
                 .then(if (hasMenu) Modifier.pointerInput(density) { openMenuOnSecondaryPress(density) { offset -> openMenu(offset) } } else Modifier)
@@ -1860,8 +1905,12 @@ internal fun ThreadRow(
                     interactionSource = hover,
                     indication = LocalIndication.current,
                     onClickLabel = openLabel,
-                    onLongClickLabel = if (hasMenu) actionsLabel else null,
-                    onLongClick = if (hasMenu) ({ openMenu() }) else null,
+                    onLongClickLabel = when {
+                        longPressAction == null -> null
+                        !selectionMode && onLongPressSelect != null -> tr("Select thread", "选择对话")
+                        else -> actionsLabel
+                    },
+                    onLongClick = longPressAction,
                     onClick = {
                         if (onSelectInEnv != null) onSelectInEnv(env.environmentId, thread)
                         else onSelect(thread)
@@ -1918,9 +1967,9 @@ internal fun ThreadRow(
                             shrinkTowards = Alignment.Start,
                         ) + fadeOut(tween(110)),
                     ) {
-                        BulkSelectionCheckCircle(
+                        SelectionMark(
                             checked = checked,
-                            enabled = selectable,
+                            size = 24.dp,
                             modifier = Modifier.padding(end = rowGap),
                         )
                     }
@@ -1972,6 +2021,7 @@ internal fun ThreadRow(
                                         minuteClock = minuteClock,
                                         unread = unread,
                                         hideDoneDot = inRecentShelf && !unread,
+                                        unseenCompletion = thread.hasUnseenCompletion(),
                                     )
                                 }
                             }
@@ -2127,6 +2177,7 @@ internal fun ThreadRow(
                                         minuteClock = minuteClock,
                                         unread = unread,
                                         hideDoneDot = inRecentShelf && !unread,
+                                        unseenCompletion = thread.hasUnseenCompletion(),
                                     )
                                 }
                             }
@@ -2250,6 +2301,12 @@ internal fun ThreadRow(
                             .background(c.accent, SelectedBarShape),
                     )
                 }
+            }
+            }
+            if (!selectionMode && env.environmentId != null && swipes != SwipeActions()) {
+                ThreadSwipeRow(readMenuState(), thread, swipes, onAction, rowContent)
+            } else {
+                rowContent()
             }
             if (hasMenu && menuMounted) {
                 ThreadRowActionsMenuHost(
@@ -2435,6 +2492,7 @@ private fun RowTime(
     minuteClock: State<Long>,
     unread: Boolean = false,
     hideDoneDot: Boolean = false,
+    unseenCompletion: Boolean = false,
 ) {
     val c = Tf.colors
     val fixedClock = LocalFixedClock.current
@@ -2472,7 +2530,7 @@ private fun RowTime(
     }
     val workStartedMillis = if (indicator.kind == "working") statusAnchorMillis else null
     val time = formatThreadRowTime(indicator.kind, workStartedMillis, rowTimeAnchorMillis, now)
-    val status = formatThreadStatusLabel(indicator, statusAnchorMillis, now)
+    val status = if (mark == RowMark.Done && unseenCompletion) l10n("Unread", "未读") else formatThreadStatusLabel(indicator, statusAnchorMillis, now)
     val unreadPrefix = if (unread) tr("Unread, ", "未读，") else ""
     val description = unreadPrefix + when { status.isBlank() -> time; time.isBlank() || status.endsWith(time) -> status; else -> tr("$status, $time", "$status，$time") }
     Row(Modifier.semantics(mergeDescendants = true) { contentDescription = description },

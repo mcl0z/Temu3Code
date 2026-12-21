@@ -100,7 +100,8 @@ internal fun markdownBlocksWithOffsets(text: String): List<MarkdownBlockSlice> {
         }
         val line = text.substring(pos, lineEnd)
         val trimmed = line.trimStart()
-        val fence = fenceRegex.matchEntire(trimmed)
+        // Only a line that starts with a fence character can be a fence; skip the regex for every other line.
+        val fence = if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) fenceRegex.matchEntire(trimmed) else null
         val marker = fence?.groupValues?.get(1)
         if (!code && marker != null) {
             flush(pos, blockClosed = true)
@@ -143,7 +144,7 @@ internal fun hasUnclosedCodeFence(text: String): Boolean {
             lineEnd + 1
         }
         val line = text.substring(pos, lineEnd).trimStart()
-        val fence = fenceRegex.matchEntire(line)
+        val fence = if (line.startsWith("```") || line.startsWith("~~~")) fenceRegex.matchEntire(line) else null
         val marker = fence?.groupValues?.get(1)
         if (!code && marker != null) {
             code = true
@@ -331,7 +332,92 @@ internal fun inlineImageReferences(markdown: String): List<RemoteFileReference> 
         .distinctBy { it.identity }
 }
 
-internal fun parseMarkdown(text: String): List<MdNode> = markdownBlocks(text).flatMap { it.toMdNodes() }
+/** The nodes of one block. Blocks never depend on each other (they split at blank lines outside a fence), so each parses alone. */
+internal fun parseMarkdownBlock(block: MarkdownBlock): List<MdNode> = block.toMdNodes()
+
+/** The reference parse, with no cache: [parseMarkdown] must always equal it. */
+internal fun parseMarkdownUncached(text: String): List<MdNode> = markdownBlocks(text).flatMap(::parseMarkdownBlock)
+
+/**
+ * Parses [text] block by block through [MarkdownParseCache]. While a reply streams only its last (open) block changes between
+ * frames, so every earlier block is a cache hit and only the tail is parsed again. The result equals [parseMarkdownUncached].
+ */
+internal fun parseMarkdown(text: String): List<MdNode> {
+    val blocks = markdownBlocks(text)
+    val out = ArrayList<MdNode>(blocks.size + 4)
+    blocks.forEachIndexed { index, block -> out += MarkdownParseCache.nodes(block, last = index == blocks.lastIndex) }
+    return out
+}
+
+/**
+ * Process-wide LRU of parsed markdown blocks keyed by the block itself (text, fence flag, language, closed), shared by every
+ * message, reasoning card and issue body. Bounded by entries and by total characters so a long transcript cannot grow it
+ * without limit. The last block of a message may still be growing, so it goes to a small separate tail LRU (a few messages
+ * stay visible at once, each with its own open last block) instead of the main one and joins that only once a later block
+ * follows it: streaming frames never evict the finished blocks. Safe from any thread; the parse runs outside the lock.
+ */
+internal object MarkdownParseCache {
+    private const val MAX_ENTRIES = 512
+    private const val MAX_CHARS = 2_000_000
+    private const val MAX_TAILS = 32
+    private const val MAX_TAIL_CHARS = MAX_CHARS / 4
+    private val entries = LinkedHashMap<MarkdownBlock, List<MdNode>>(64, .75f, true)
+    private val tails = LinkedHashMap<MarkdownBlock, List<MdNode>>(16, .75f, true)
+    private var chars = 0
+    private var tailChars = 0
+    private var hitCount = 0
+    private var missCount = 0
+
+    fun nodes(block: MarkdownBlock, last: Boolean): List<MdNode> {
+        synchronized(this) {
+            entries[block]?.let { hitCount++; return it }
+            val tail = if (last) tails[block] else tails.remove(block)?.also { tailChars -= block.text.length }
+            if (tail != null) {
+                hitCount++
+                if (!last) put(block, tail)
+                return tail
+            }
+            missCount++
+        }
+        val parsed = parseMarkdownBlock(block)
+        synchronized(this) {
+            if (last) putTail(block, parsed) else put(block, parsed)
+        }
+        return parsed
+    }
+
+    private fun putTail(block: MarkdownBlock, nodes: List<MdNode>) {
+        if (block.text.length > MAX_TAIL_CHARS) return
+        if (tails.put(block, nodes) == null) tailChars += block.text.length
+        val iterator = tails.entries.iterator()
+        while ((tails.size > MAX_TAILS || tailChars > MAX_TAIL_CHARS) && iterator.hasNext()) {
+            val eldest = iterator.next()
+            tailChars -= eldest.key.text.length
+            iterator.remove()
+        }
+    }
+
+    private fun put(block: MarkdownBlock, nodes: List<MdNode>) {
+        // A single huge block would flush everything else; it is parsed each time instead.
+        if (block.text.length > MAX_CHARS / 4) return
+        if (entries.put(block, nodes) == null) chars += block.text.length
+        val iterator = entries.entries.iterator()
+        while ((entries.size > MAX_ENTRIES || chars > MAX_CHARS) && iterator.hasNext()) {
+            val eldest = iterator.next()
+            chars -= eldest.key.text.length
+            iterator.remove()
+        }
+    }
+
+    /** Lookups served from the cache and parses done since the last [reset], for tests and measurement. */
+    @get:Synchronized val hits: Int get() = hitCount
+    @get:Synchronized val misses: Int get() = missCount
+    @get:Synchronized val size: Int get() = entries.size
+
+    @Synchronized fun reset() {
+        entries.clear(); tails.clear(); chars = 0; tailChars = 0; hitCount = 0; missCount = 0
+    }
+}
 
 /** Host image paths already rendered inline inside [MarkdownContent]; kept for callers that pass path exclusions explicitly. */
 internal fun inlineMarkdownImagePaths(text: String): Set<String> =
@@ -366,7 +452,7 @@ internal fun trimBareUrl(raw: String): String {
 }
 
 /** Ranges of bare http(s) URLs in plain text. */
-internal fun bareUrlRanges(text: String): List<IntRange> = bareUrlRegex.findAll(text).mapNotNull { m ->
+internal fun bareUrlRanges(text: String): List<IntRange> = if (!text.contains("://")) emptyList() else bareUrlRegex.findAll(text).mapNotNull { m ->
     val url = trimBareUrl(m.value)
     if (url.substringAfter("://").isEmpty()) null else m.range.first until m.range.first + url.length
 }.toList()

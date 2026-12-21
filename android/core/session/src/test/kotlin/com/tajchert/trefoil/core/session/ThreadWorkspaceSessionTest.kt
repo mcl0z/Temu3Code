@@ -21,6 +21,8 @@ class ThreadWorkspaceSessionTest {
         val row = threadSummary(json("""{"id":"thread:import:a","projectId":"p","title":"T","worktreePath":"/wt","lastError":"boom",
             "linkOrigin":{"sessionId":"s","label":"Laptop","access":"operate"},"delegatedFrom":{"environmentId":"e","threadId":"pt","title":"Parent"}}"""))
         assertEquals("/wt", row.worktreePath)
+        // A worktree path is sent back exactly as reported: edge spaces are part of the path, never trimmed.
+        assertEquals(" /wt dir ", threadSummary(json("""{"id":"t","projectId":"p","title":"T","worktreePath":" /wt dir "}""")).worktreePath)
         assertEquals("boom", row.lastError)
         assertEquals(ThreadLinkOrigin("Laptop", "operate", adopted = false), row.linkOrigin)
         assertEquals(ThreadDelegatedFrom("e", "pt", "Parent"), row.delegatedFrom)
@@ -127,7 +129,7 @@ class ThreadWorkspaceSessionTest {
         }
         suspend fun connect() {
             client.connect(SavedEnvironment("env", "Fixture", server.url("/").toString(), "bearer-secret"))
-            withTimeout(5000) { client.state.first { it.canWriteThreads } }
+            withTimeout(30_000) { client.state.first { it.canWriteThreads } }
         }
         fun calls(tag: String) = calls.filter { it.first == tag }.map { it.second }
         override fun close() { client.close(); scope.cancel(); server.shutdown() }
@@ -157,12 +159,12 @@ class ThreadWorkspaceSessionTest {
     @Test fun shellProjectsAtTheScratchRootAreScratch() = runBlocking<Unit> {
         Fixture(scratchRoot = "/w/").use { f ->
             f.connect()
-            withTimeout(5000) { f.client.state.first { it.projects.isNotEmpty() } }
+            withTimeout(30_000) { f.client.state.first { it.projects.isNotEmpty() } }
             assertTrue(f.client.state.value.projects.single().isScratch)
         }
         Fixture().use { f ->
             f.connect()
-            withTimeout(5000) { f.client.state.first { it.projects.isNotEmpty() } }
+            withTimeout(30_000) { f.client.state.first { it.projects.isNotEmpty() } }
             assertFalse(f.client.state.value.projects.single().isScratch)
         }
     }

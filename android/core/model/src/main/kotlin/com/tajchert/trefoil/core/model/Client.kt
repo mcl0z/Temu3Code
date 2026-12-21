@@ -14,19 +14,26 @@ data class SavedEnvironment(val id: String, val name: String, val baseUrl: Strin
     /** T3 `token_type`. A [AccessTokenType.DPoP] token is bound to this device's proof key; old vault JSON has none and stays Bearer. */
     val tokenType: AccessTokenType = AccessTokenType.Bearer,
     /** Expiry the server reported at pairing (`expires_in`), epoch millis; null when it did not say. Informational: the server decides. */
-    val accessTokenExpiresAtMillis: Long? = null) {
+    val accessTokenExpiresAtMillis: Long? = null,
+    /** Kept at the top of the machine list and switcher. Local to this device, like [name]. */
+    val pinned: Boolean = false) {
     override fun toString() = "SavedEnvironment(credentials=***)"
 }
+/** Pinned machines first, each group in its saved order. */
+fun List<SavedEnvironment>.pinnedFirst(): List<SavedEnvironment> = sortedByDescending { it.pinned }
 /** Authorization scheme of a saved access token: `Authorization: Bearer`, or `Authorization: DPoP` plus a per-request proof (RFC 9449). */
 @Serializable enum class AccessTokenType { Bearer, DPoP }
 /** [Serializable] for the encrypted on-device shell cache only; the wire format is parsed by the client, not by this. */
 @Serializable
 data class Project(val id: String, val title: String, val path: String = "",
     /** T3 `isScratchProject`: the server's scratch workspace (or a project the wire marks `isScratch`); it never changes project. */
-    val isScratch: Boolean = false)
+    val isScratch: Boolean = false,
+    /** T3 `repositoryIdentity.canonicalKey` (see [RepositoryKeys]); null for a folder with no remote or an older server. */
+    val repositoryKey: String? = null)
 data class ThreadTarget(val environmentId: String, val threadId: String)
-enum class ThreadAction { Settle, Unsettle, Pin, Unpin, Rename, Snooze, Wake, RegenerateTitle, Archive, Unarchive, Delete }
-data class SettlementUndo(val token: String, val target: ThreadTarget)
+enum class ThreadAction { Settle, Unsettle, Pin, Unpin, Rename, Snooze, Wake, RegenerateTitle, Archive, Unarchive, Delete, MarkUnread }
+/** The pending undo of the last settle; [count] rows when it was a bulk settle, [target] being the first of them. */
+data class SettlementUndo(val token: String, val target: ThreadTarget, val count: Int = 1)
 /** [Serializable] for the encrypted on-device shell cache only (see [Project]); new fields need defaults. */
 @Serializable
 data class ThreadSummary(
@@ -88,6 +95,10 @@ data class ThreadSummary(
     val hasPendingMonitor: Boolean = false,
     /** T3 shell `group`: optional group `{id, name}` this thread belongs to; blanked while [ClientState.threadGroupsEnabled] is off. */
     val group: ThreadGroup? = null,
+    /** The server sent `lastVisitedAt`, possibly null; see [tracksVisits]. */
+    val lastVisitedAtPresent: Boolean = false,
+    /** T3 shell `latestRunQuiet`: the latest run was a scheduled check that said nothing. */
+    val latestRunQuiet: Boolean = false,
     /** Derived from child shells for presentation; never supplied by a shell row, so never cached. */
     @Transient val pendingChildRequestKind: String? = null,
 )
@@ -215,6 +226,12 @@ data class ProviderInstance(
     val displayName: String? = null, val accentColor: String? = null, val enabled: Boolean = true,
     /** Server `ServerProvider.usageLimits`; null when the provider reports none. Last good value is kept by the server. */
     val usageLimits: ProviderUsageLimits? = null,
+    /** Server `ServerProvider.versionAdvisory`; null when absent. */
+    val versionAdvisory: ProviderVersionAdvisory? = null,
+    /** Server `ServerProvider.updateState`; null when absent. */
+    val updateState: ProviderUpdateState? = null,
+    /** Server `ServerProvider.compatibilityAdvisory.latestVersionStatus` ("compatible" | "broken" | "unsupported" | ...); null when absent. */
+    val latestVersionCompatibility: String? = null,
     val status: String? = null,
     val installed: Boolean? = null,
     val version: String? = null,
@@ -554,7 +571,20 @@ data class ClientState(
     val npmReleaseLookupSupported: Boolean = false,
     /** Server self-update mode (`capabilities.serverSelfUpdate`: "boot-service" | "respawn" | "desktop-managed"). */
     val serverSelfUpdateCapability: String? = null,
-)
+    /** What the live connection offers for adding a project; null until the config loads and when not connected. */
+    val addProjectConfig: AddProjectConfig? = null,
+    /** `subscribeProjectClones` of the live connection, by project id. Cleared on disconnect and environment switch. */
+    val projectClones: Map<String, ProjectCloneProgress> = emptyMap(),
+    /** The live connection's clone stream answered (or ended, or is not offered): until then [projectClones] may be missing a running clone. */
+    val projectClonesLoaded: Boolean = false,
+    /** Session grants `filesystem:read` (folder browsing for add project). */
+    val canReadFiles: Boolean = false,
+) {
+    /** Projects can be added: connected, fresh, `orchestration:operate` (same as [canWriteThreads]). */
+    val canCreateProjects: Boolean get() = canWriteThreads
+    /** Repositories can be cloned into new projects: [canCreateProjects], `source-control:write` and `projectCloneTracking`. */
+    val canCloneProjects: Boolean get() = canCreateProjects && canWriteSourceControl && addProjectConfig?.cloneSupported == true
+}
 
 /** Result of `server.getNpmRelease` (checking latest or nightly T3 Code release). */
 data class ServerNpmReleaseInfo(
@@ -634,11 +664,39 @@ val ClientState.threadBusy: Boolean get() {
 }
 
 /** A mutation may or may not have been applied; reconcile from server state, never resend it. */
-class UncertainOutcomeException(message: String) : IllegalStateException(message)
+open class UncertainOutcomeException(message: String) : IllegalStateException(message)
 
 /** All commands fail explicitly; implementations must never replay uncertain mutations. */
 interface TrefoilClient {
     val state: StateFlow<ClientState>
+    /** Self-update capabilities of the connected server; null when not connected. */
+    val serverMaintenance: StateFlow<ServerMaintenance?> get() = MutableStateFlow(null)
+    /** Read-only. server.getNpmRelease when npmReleaseLookup, else GitHub releases. Throws ServerUpdateException. */
+    suspend fun checkServerRelease(environmentId: String): ServerReleaseCheck = throw ServerUpdateException("Server updates are unavailable")
+    /** One lifecycle `ready` from subscribeServerLifecycle {} (replayed on subscribe), then unsubscribes. Read-only. */
+    suspend fun serverLifecycleReady(environmentId: String, timeoutMillis: Long = 10_000): ServerLifecycleReady =
+        throw ServerUpdateException("Server updates are unavailable")
+    /**
+     * Sends server.updateServerWithProgress (or server.updateServer) ONCE; returns when the server accepted (complete event,
+     * or transport loss after progress / unary on boot-service|respawn). Throws ServerUpdateException (refused or not sent)
+     * or UncertainOutcomeException. Never replayed.
+     */
+    suspend fun updateServer(
+        environmentId: String,
+        targetVersion: String,
+        targetDatabaseMigration: Int? = null,
+        onStage: (ServerUpdateStage) -> Unit = {},
+    ): ServerUpdateAccepted = throw ServerUpdateException("Server updates are unavailable")
+    /**
+     * Sends server.updateProvider {provider: driver, instanceId, targetVersion?} ONCE (agent CLI update, e.g. Codex, Claude).
+     * Requires `providers:manage` ([ClientState.canManageProviders]; T3 authorizes this RPC with it, not `environment:maintain`),
+     * a current Connected machine and a live, fresh shell. Returns when the server replied with the instance's update
+     * `succeeded` (the install can take minutes); progress and the refreshed providers arrive through the normal provider
+     * catalog. Throws ServerUpdateException (not sent, refused, or failed, with the server's reason) or
+     * UncertainOutcomeException (sent, no reply). Never replayed.
+     */
+    suspend fun updateProvider(environmentId: String, driver: String, instanceId: String, targetVersion: String? = null): Unit =
+        throw ServerUpdateException("Agent updates are unavailable")
     suspend fun pair(pairingUrl: String, name: String, allowInsecureHttp: Boolean = false): SavedEnvironment
     /** Connects to `environment.baseUrl` as a single route; sets [ClientState.activeRoute] to the classified paired route. */
     suspend fun connect(environment: SavedEnvironment)
@@ -656,6 +714,12 @@ interface TrefoilClient {
     fun isIdleForRouteSwitch(): Boolean = false
     /** Pings the live connection: true when a pong arrives within [timeoutMillis]; otherwise the connection fails (its drop handling runs) and false. */
     suspend fun verifyLink(timeoutMillis: Long): Boolean = true
+    /**
+     * Fast check of a connection retained across a background pause: true once the socket answers. A socket silent for
+     * a short grace while its host answers over HTTP is dead (the device slept through its drop): the connection fails at
+     * once, so the reconnect starts without waiting for [timeoutMillis]. Same drop handling as [verifyLink].
+     */
+    suspend fun verifyResumedLink(timeoutMillis: Long): Boolean = verifyLink(timeoutMillis)
     suspend fun disconnect()
     suspend fun selectThread(threadId: String)
     /**
@@ -913,6 +977,47 @@ interface TrefoilClient {
      * throws when the check cannot run, which callers must never treat as "missing" (a failing check never blocks sending).
      */
     suspend fun checkWorkspacePath(environmentId: String, path: String): Boolean { error("Checking the folder is unavailable") }
+    /* Add project (T3 `projects.mutate`, `projects.createNew`, `projectClone.*`, `filesystem.browse`, source control).
+     * Writes are sent once on the connected [environmentId] and never replayed: a definite refusal throws
+     * [ProjectCreationRefused]; a write that was not sent (offline, stale, wrong machine) throws [IllegalStateException];
+     * an unknown outcome throws [UncertainOutcomeException] and reconciles by project id ([awaitProject]). */
+    /** `server.discoverSourceControl` providers with readiness. Read-only; empty or a throw when the server lacks it. */
+    suspend fun discoverSourceControl(environmentId: String): List<SourceControlProvider> = emptyList()
+    /** `sourceControl.lookupRepository`. Read-only; a provider failure throws [ProjectCreationRefused] with its detail. */
+    suspend fun lookupRepository(environmentId: String, provider: String, repository: String): RepositoryInfo =
+        throw ProjectCreationRefused("Repository lookup is unavailable")
+    /** `filesystem.browse` directories for [partialPath] (`~` expands on the host). Read-only. */
+    suspend fun browseDirectories(environmentId: String, partialPath: String): BrowseResult = error("Browsing folders is unavailable")
+    /** `projects.mutate` `project.create` for an existing (or to-be-created) folder at [path]. */
+    suspend fun addLocalProject(environmentId: String, path: String): CreatedProject = throw ProjectCreationRefused("Adding projects is unavailable")
+    /** `projects.createNew`: a new Git repository named [name] under `newProjectsRoot`. */
+    suspend fun createNewProject(environmentId: String, name: String): CreatedProject = throw ProjectCreationRefused("Creating projects is unavailable")
+    /** `projectClone.start`: creates the project and clones [remoteUrl] into [destinationPath] in the background. */
+    suspend fun startProjectClone(environmentId: String, remoteUrl: String, destinationPath: String, title: String, repository: RepositoryInfo?): CreatedProject =
+        throw ProjectCreationRefused("Cloning repositories is unavailable")
+    /** `projectClone.cancel`; true when the server applied it. */
+    suspend fun cancelProjectClone(environmentId: String, projectId: String): Boolean = throw ProjectCreationRefused("Cloning repositories is unavailable")
+    /** `projectClone.retry`; true when the server applied it. */
+    suspend fun retryProjectClone(environmentId: String, projectId: String): Boolean = throw ProjectCreationRefused("Cloning repositories is unavailable")
+    /** `projects.mutate` `project.delete` (removes the project row, used after a failed clone). */
+    suspend fun removeProject(environmentId: String, projectId: String) { throw ProjectCreationRefused("Removing projects is unavailable") }
+    /** Waits until [projectId] is in the live shell of [environmentId]; false after [timeoutMillis]. Never sends anything. */
+    suspend fun awaitProject(environmentId: String, projectId: String, timeoutMillis: Long = 15_000): Boolean = false
+    /**
+     * Workspace files browser reads on the connected [environmentId] (`projects.listEntries`, `projects.searchEntries`,
+     * `projects.readFile`), never shell or SSH. [cwd] is the thread's worktree or project root; [directoryPath] is
+     * workspace-relative ("" is the root). Read-only and safe to repeat; a failure throws [WorkspaceFilesException] and
+     * never fails the session.
+     */
+    suspend fun listWorkspaceEntries(environmentId: String, cwd: String, directoryPath: String): WorkspaceListing {
+        throw WorkspaceFilesException(WorkspaceFilesFailure.Unavailable, "Browsing files is unavailable")
+    }
+    suspend fun searchWorkspaceEntries(environmentId: String, cwd: String, query: String, limit: Int = 200): WorkspaceListing {
+        throw WorkspaceFilesException(WorkspaceFilesFailure.Unavailable, "Browsing files is unavailable")
+    }
+    suspend fun readWorkspaceFile(environmentId: String, cwd: String, relativePath: String): WorkspaceFileContent {
+        throw WorkspaceFilesException(WorkspaceFilesFailure.Unavailable, "Browsing files is unavailable")
+    }
     /**
      * Starts signing the agent's MCP server [target] in (`provider.mcpSignIn.start`), only on the connected [environmentId]
      * with [ClientState.canManageProviders]. Sent once, never replayed: a rejection throws [McpSignInRefused], an unknown
@@ -927,6 +1032,21 @@ interface TrefoilClient {
      */
     suspend fun completeMcpSignIn(environmentId: String, target: McpSignInTarget, callbackUrl: String): String {
         throw McpSignInRefused("Signing in is unavailable")
+    }
+    /** Reads the MCP servers of the connected [environmentId] (`protocol/MCP_SERVERS.md`). Throws [McpSettingsException]. */
+    suspend fun readMcpSettings(environmentId: String): McpSettings {
+        throw McpSettingsException("MCP servers are unavailable")
+    }
+    /**
+     * Turns T3's own MCP server [name] on or off, with [ClientState.canManageProviders]. Sent once while the machine is
+     * fresh and never replayed; a failure or unknown outcome throws [McpSettingsException], and reading again shows it.
+     */
+    suspend fun setMcpServerEnabled(environmentId: String, name: String, enabled: Boolean) {
+        throw McpSettingsException("MCP servers are unavailable")
+    }
+    /** Turns a server an agent configures itself off or back on for agents in T3 Code, with [ClientState.canWriteSettings]. */
+    suspend fun setAgentMcpServerOff(environmentId: String, name: String, off: Boolean) {
+        throw McpSettingsException("MCP servers are unavailable")
     }
     /**
      * Reads and parses (off the main thread) the selected thread's diff for one turn of [ClientState.checkpoints]:
@@ -954,6 +1074,24 @@ interface TrefoilClient {
     suspend fun runPullRequestAction(key: PullRequestKey, action: PrAction, mergeMethod: PrMergeMethod? = null) { error("Pull request actions are unavailable") }
     /** Sends `pullRequests.comment` once; never retried or replayed. */
     suspend fun commentOnPullRequest(key: PullRequestKey, body: String) { error("Pull request comments are unavailable") }
+    /**
+     * One `pullRequests.list` page across the environment's projects; [cursors] continues the hosts they name. Read-only,
+     * safe to repeat; failures throw [PullRequestBrowseException] and never change the connection state.
+     */
+    suspend fun pullRequestList(query: PrListQuery, cursors: Map<String, String>? = null, limit: Int = 50): PrListPage =
+        throw PullRequestBrowseException(PrBrowseFailure.NotSupported, "Pull requests are unavailable")
+    /** Maps a pasted [link] to the key of a project on its host (`pullRequests.list` providers). Read-only. */
+    suspend fun resolvePullRequestLink(link: PrLink): PullRequestKey =
+        throw PullRequestBrowseException(PrBrowseFailure.NotSupported, "Pull requests are unavailable")
+    /** One page (from 1) of `pullRequests.artifacts`; only for a PR whose detail reports [PrDetail.artifactsSupported]. Read-only. */
+    suspend fun pullRequestArtifacts(key: PullRequestKey, page: Int, headSha: String?): PrArtifactsPage =
+        throw PullRequestBrowseException(PrBrowseFailure.NotSupported, "Pull request artifacts are unavailable")
+    /**
+     * The HTML source of one artifact (`pullRequests.artifacts {html}`), cut after [PR_ARTIFACT_SOURCE_LIMIT]. [updatedAt] is
+     * the item's `htmlUpdatedAt`; the server only searches the artifact [page] (and [headSha]) the item was listed on. Read-only.
+     */
+    suspend fun pullRequestHtmlArtifact(key: PullRequestKey, number: Int, updatedAt: String, page: Int, headSha: String?): String =
+        throw PullRequestBrowseException(PrBrowseFailure.NotSupported, "Pull request artifacts are unavailable")
     /**
      * One `issues.list` page across the environment's projects; [cursors] continues the scopes they name.
      * Read-only: failures throw [IssueException] and never change the connection state.

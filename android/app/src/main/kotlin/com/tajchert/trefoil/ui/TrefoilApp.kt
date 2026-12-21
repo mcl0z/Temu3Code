@@ -34,6 +34,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.core.session.ComposerDraftKey
+import com.tajchert.trefoil.core.session.ThreadWrite
+import com.tajchert.trefoil.ui.addproject.AddProjectSheet
+import com.tajchert.trefoil.ui.addproject.ProjectAddUi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -319,6 +323,25 @@ fun TrefoilApp(
     issues: IssuesUi = IssuesUi(),
     appearance: ClientAppearanceSettings = ClientAppearanceSettings(),
     settingsActions: SettingsActions = SettingsActions(),
+    swipeActions: SwipeActions = SwipeActions(),
+    onSwipeActionsChange: (SwipeActions) -> Unit = {},
+    onThreadWrites: (List<ThreadWrite>) -> Unit = {},
+    threadWriteReport: String? = null,
+    onDismissThreadWriteReport: () -> Unit = {},
+    /** The workspace Files browser; null hides it (previews, tests). */
+    workspaceFiles: com.tajchert.trefoil.ui.files.WorkspaceFilesCoordinator? = null,
+    /** The pull request list (search, paste a link); null hides it (previews, tests). */
+    pullRequestList: com.tajchert.trefoil.ui.pr.PullRequestListCoordinator? = null,
+    /** A text, link or image share from another app, waiting for a machine and project (see [IncomingShareHost]). */
+    incomingShare: IncomingShareUi = IncomingShareUi(),
+    /** Optional handler to attach shared image URIs to a new-thread draft on platforms that support it. */
+    onAttachSharedImages: ((ComposerDraftKey, List<String>) -> Unit)? = null,
+    /** "Add project" from the new-thread sheet and clone progress; without actions both stay hidden (previews, tests). */
+    projectAdd: ProjectAddUi = ProjectAddUi(),
+    /** Local rename and pin of saved machines; without it the machine list offers neither. */
+    machineEdits: MachineEdits? = null,
+    /** Optional persisted recent-search store (public bridge for internal [RecentSearchesUi]); null uses in-memory history. */
+    recentSearchStore: RecentSearchStoreContract? = null,
 ) {
     TrefoilTheme(appearance = appearance) {
         val conversationState = rememberSaveableStateHolder()
@@ -327,6 +350,7 @@ fun TrefoilApp(
         val shellContentState = rememberSaveableStateHolder()
         var adding by rememberSaveable { mutableStateOf(false) }
         var shortcutsOpen by rememberSaveable { mutableStateOf(false) }
+        var swipeSettings by rememberSaveable { mutableStateOf(false) }
         // The root key handler reads this at key time; the bindings are rebuilt after each composition (below) from the same actions the buttons call.
         val shortcutHost = remember { ShortcutHost() }
         // Key events only reach a window whose Compose tree holds focus, so the root takes focus once when nothing else has (a tap, Tab or a field keeps its own).
@@ -338,7 +362,8 @@ fun TrefoilApp(
         val undoLabel by rememberUpdatedState(tr("Undo", "撤销"))
         LaunchedEffect(state.settlementUndo) {
             state.settlementUndo?.let { undo ->
-                if (snackbar.showSnackbar(threadSettledMsg, undoLabel, duration = SnackbarDuration.Long) == SnackbarResult.ActionPerformed) onUndoSettlement(undo)
+                val settled = if (undo.count == 1) threadSettledMsg else l10n("${undo.count} threads settled", "已处理 ${undo.count} 个对话")
+                if (snackbar.showSnackbar(settled, undoLabel, duration = SnackbarDuration.Long) == SnackbarResult.ActionPerformed) onUndoSettlement(undo)
             }
         }
         var sshConnecting by rememberSaveable { mutableStateOf(false) }
@@ -361,6 +386,8 @@ fun TrefoilApp(
         var inspectorFrom by rememberSaveable { mutableStateOf(start.inspectorFrom) }
         // "Add to chat" from the Thread tab: a reference for the selected thread's composer, until that composer has taken it.
         var referenceInsert by remember { mutableStateOf<ThreadReferenceInsert?>(null) }
+        // "Add to draft" from the Files browser: a file mention for the selected thread's composer, until that composer has taken it.
+        var fileInsert by remember { mutableStateOf<com.tajchert.trefoil.ui.files.FileMentionInsert?>(null) }
         var inspectorParent by rememberSaveable { mutableStateOf(start.inspectorThreadId?.let { state.selectedThreadId }) }
         val dropInspector: () -> Unit = { inspectorThreadId = null; inspectorFrom = null; if (sidePanelTabName == SidePanelTab.Thread.name) sidePanelTabName = null }
         val panelEnvironmentMismatch = environmentId != null && panelEnvironment != environmentId
@@ -407,6 +434,9 @@ fun TrefoilApp(
         LaunchedEffect(environmentId) {
             if (environmentId != null && destinationEnvironment != environmentId) { if (savedDestination.environmentScoped) savedDestination = ShellDestination.Threads; destinationEnvironment = environmentId }
         }
+        // The shell's view of the state (no transcript): the thread list and the connection banners take it, so a streaming reply
+        // in the open thread does not recompose them; see threadListView.
+        val shellState = remember(state) { state.threadListView() }
         val choosingEnvironment = destination == ShellDestination.Machines
         val showInbox = destination == ShellDestination.Inbox
         val showUsage = destination == ShellDestination.Usage
@@ -540,6 +570,9 @@ fun TrefoilApp(
         var showAgents by rememberSaveable { mutableStateOf(false) }
         // Keyed by thread: another thread starts with the issue sheet closed.
         var showIssueLinks by rememberSaveable(state.selectedThreadId) { mutableStateOf(false) }
+        var showFiles by rememberSaveable(state.selectedThreadId) { mutableStateOf(false) }
+        // Keyed by machine: a switch closes the list instead of reopening it against the new machine.
+        var showPullRequestList by rememberSaveable(state.environment?.id) { mutableStateOf(false) }
         val selectedThread = remember(state.threads, state.archived.threads, state.selectedThreadId) {
             state.findThread(state.selectedThreadId)
         }
@@ -624,10 +657,12 @@ fun TrefoilApp(
                 onAgentNotificationsOnlyWhenNeededChange = { latestOnAgentNotificationsOnlyWhenNeededChange(it) },
             )
         }
+        val pullRequestsOpenable = pullRequestList != null && connected && state.connection == ConnectionStatus.Connected && state.pullRequestsSupported
         val shell = remember(
             connected,
             portsAvailable,
             issuesAvailable,
+            pullRequestsOpenable,
             inboxNeedsYou,
             keepConnected,
             agentNotifications,
@@ -646,6 +681,7 @@ fun TrefoilApp(
                 onDevServers = if (portsAvailable) ({ latestNavigate(ShellDestination.Servers) }) else null,
                 // Offline the screen shows cached limits; only a connection that can read usage fetches (the effect above covers a later connect).
                 onIssues = if (issuesAvailable) ({ issueDetailOpen = false; latestNavigate(ShellDestination.Issues) }) else null,
+                onPullRequests = if (pullRequestsOpenable) ({ showPullRequestList = true }) else null,
                 onUsage = if (connected) ({ usageTab = 0; latestNavigate(ShellDestination.Usage); if (latestCanReadUsage) latestOnOpenUsage() }) else null,
                 onSettings = { latestNavigate(ShellDestination.Settings) },
                 onDisconnect = if (connected) ({ latestOnDisconnect(); latestNavigate(ShellDestination.Machines); showThread = false }) else null,
@@ -659,6 +695,7 @@ fun TrefoilApp(
                 limitOrder = limitOrder,
                 onLimitOrderChange = if (hasLimitOrderChange) ({ latestOnLimitOrderChange?.invoke(it) }) else null,
                 onUpdateThreadGroup = if (hasUpdateThreadGroup) ({ id, name, icon -> latestOnUpdateThreadGroup?.invoke(id, name, icon) }) else null,
+                onSwipeActions = { swipeSettings = true },
                 isDesktop = isDesktop,
             )
         }
@@ -966,7 +1003,7 @@ fun TrefoilApp(
                         latestOnConnect(env)
                     }
                 }
-                val navModel = ShellNavModel(state, savedEnvironments, machineProbes, shell, destination, browserHosted, needsYou,
+                val navModel = ShellNavModel(state, savedEnvironments.pinnedFirst(), machineProbes, shell, destination, browserHosted, needsYou,
                     onThreads = onNavThreads,
                     onNewThread = onNavNewThread,
                     onShortcuts = onNavShortcuts,
@@ -1146,11 +1183,17 @@ fun TrefoilApp(
                 val latestSetRecentSwitcher = rememberUpdatedState<(RecentSwitcherOpen?) -> Unit> { recentSwitcher = it }
                 val latestRecentVisits = rememberUpdatedState(recentVisits)
                 val latestSwitchRecentThread = rememberUpdatedState(switchRecentThread)
+                val latestProjectAddFlow = rememberUpdatedState(projectAdd.state.flow != null)
+                val latestSwipeSettings = rememberUpdatedState(swipeSettings)
+                val latestThreadWriteReport = rememberUpdatedState(threadWriteReport)
+                val latestShowFiles = rememberUpdatedState(showFiles)
+                val latestShowPullRequestList = rememberUpdatedState(showPullRequestList)
 
                 val stableShortcuts = remember(shortcutHost) {
                     val modalOpenCheck: () -> Boolean = {
-                        creating || adding || sshConnecting || latestSshLogin.value != null || latestSshHostKey.value != null || pairing ||
-                            shortcutsOpen || showAgents || (latestShowIssueLinks.value && latestShortcutIssueLinks.value.isNotEmpty()) ||
+                        creating || latestProjectAddFlow.value || adding || sshConnecting || latestSshLogin.value != null || latestSshHostKey.value != null || pairing ||
+                            shortcutsOpen || latestSwipeSettings.value || latestThreadWriteReport.value != null || showAgents || latestShowFiles.value || latestShowPullRequestList.value ||
+                            (latestShowIssueLinks.value && latestShortcutIssueLinks.value.isNotEmpty()) ||
                             (latestPresentation.value.agentsSheet && latestHasRoster.value) ||
                             (latestPresentation.value.prSheet && latestHasPullRequests.value) ||
                             !latestDrawerState.value.isClosed || latestRecentSwitcher.value?.shown == true
@@ -1254,32 +1297,45 @@ fun TrefoilApp(
                 val onOpenDraftProject: (String) -> Unit = remember { { projectId -> creatingProject = projectId; creating = true } }
                 val sidebarThreadGroupTint = state.serverSettings.sidebarThreadGroupTint
                 val threadListSlice = remember(
-                    state.environment,
-                    state.connection,
-                    state.activeRoute,
-                    state.busy,
-                    state.shellLoaded,
-                    state.shellLive,
-                    state.threads,
-                    state.projects,
+                    shellState.environment,
+                    shellState.connection,
+                    shellState.activeRoute,
+                    shellState.busy,
+                    shellState.shellLoaded,
+                    shellState.shellLive,
+                    shellState.threads,
+                    shellState.projects,
                     hasModels,
-                    state.providers,
-                    state.olderSettled,
-                    state.archived,
-                    state.canLaunchThreads,
-                    state.canWriteThreads,
-                    state.threadActionsConfigured,
+                    shellState.providers,
+                    shellState.olderSettled,
+                    shellState.archived,
+                    shellState.canLaunchThreads,
+                    shellState.canWriteThreads,
+                    shellState.threadActionsConfigured,
                     sidebarThreadGroupTint,
-                    state.hostPressure,
+                    shellState.hostPressure,
                 ) {
-                    ThreadListStateSlice.from(state)
+                    ThreadListStateSlice.from(shellState)
                 }
-                val readThreadListMenuState: () -> ClientState = remember { { latestState } }
+                val latestShellState by rememberUpdatedState(shellState)
+                val readThreadListMenuState: () -> ClientState = remember { { latestShellState } }
+                val resolvedRecentSearches: RecentSearchesUi? = if (recentSearchStore != null) {
+                    val recents = rememberRecentSearches(environmentId, recentSearchStore)
+                    LaunchedEffect(recents) { recents.load() }
+                    remember(recents, recents.queries) {
+                        RecentSearchesUi(
+                            queries = recents.queries,
+                            onRemember = recents::remember,
+                            onRemove = recents::remove,
+                            onClear = recents::clear,
+                        )
+                    }
+                } else null
                 val inboxUi = com.tajchert.trefoil.ui.inbox.LocalInboxUi.current
-                val bannerMachineBadge = if (inboxUi.savedEnvironments.size > 1) state.environment?.name else null
+                val bannerMachineBadge = if (inboxUi.savedEnvironments.size > 1) shellState.environment?.name else null
                 val listBanner: @Composable () -> Unit = if (twoPane) EmptyListBanner else ({
                     ConnectionBanner(
-                        state = state,
+                        state = shellState,
                         reconnect = onReconnect,
                         signInRejection = signInRejection,
                         pairAgain = pairAgain,
@@ -1309,6 +1365,9 @@ fun TrefoilApp(
                                 // Two panes show one banner above both panes (ShellPanes); the phone keeps it in the list.
                                 banner = listBanner,
                                 chrome = listChrome,
+                                swipes = swipeActions,
+                                onWrite = onThreadWrites,
+                                recentSearches = resolvedRecentSearches,
                             )
                         }
                     }
@@ -1318,7 +1377,7 @@ fun TrefoilApp(
                 val detail: @Composable (Modifier) -> Unit = { modifier ->
                     Column(modifier.statusBarsPadding().windowInsetsPadding(BottomBarsAndIme)
                         .then(if (twoPane) Modifier.paneGroup(detailPaneTitle(destination, detailTitle), PaneOrder.Detail).then(trackFocus(PaneFocus.Conversation)) else Modifier)) {
-                        if (!twoPane || split) ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
+                        if (!twoPane || split) ConnectionBanner(shellState, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
                         Box(Modifier.weight(1f)) {
                             val pendingOpenId = if (draft == null && openingThreadId != null && state.selectedThreadId != openingThreadId) openingThreadId else null
                             val detailState = remember(state, pendingOpenId) {
@@ -1366,6 +1425,7 @@ fun TrefoilApp(
                             val latestOpenIssueDetail by rememberUpdatedState(openIssueDetail)
                             val latestIssues by rememberUpdatedState(issues)
                             val clearReferenceInsert = remember { { referenceInsert = null } }
+                            val clearFileInsert = remember { { fileInsert = null } }
                             val consumeSeedPrompt = remember { { seedPrompt = null } }
                             val closeConversationToList = remember { { latestCancelDraft(); openingThreadId = null; showThread = false } }
                             val stableOpenAgents = remember { { latestOpenAgents() } }
@@ -1460,6 +1520,14 @@ fun TrefoilApp(
                                             targetParent?.let { l10n("$label of ${it.title}", "${it.title} 的$label") } ?: label
                                         }
                                     }
+                                    val openCurrentFiles: (() -> Unit)? = if (
+                                        isCurrent &&
+                                        targetDraft == null &&
+                                        workspaceFiles != null &&
+                                        targetState.canReadFiles &&
+                                        targetThread != null &&
+                                        com.tajchert.trefoil.ui.files.threadWorkspaceCwd(targetState, targetThread) != null
+                                    ) ({ showFiles = true }) else null
                                     val slotKey = "${target.environmentId}:${target.draftKey ?: target.threadId}"
                                     Box(Modifier.fillMaxSize().background(c.screenBg)) {
                                         conversationState.SaveableStateProvider(slotKey) {
@@ -1469,6 +1537,9 @@ fun TrefoilApp(
                                                 leading = if (listHidden) ({ ShowThreadListButton(otherNeedsYou, showList, showListFocus) }) else null,
                                             ) else Conversation(targetState, onSend, onStop, onRespond, submitMessage = onSubmitMessage, sendOutcomes = sendOutcomes, sendsInFlight = sendsInFlight, onConsumeSendOutcome = onConsumeSendOutcome, stopPendingKeys = stopPendingKeys, queueOperationKeys = queueOperationKeys, onCancelQueued = onCancelQueued, onSteerQueued = onSteerQueued, onReorderQueued = onReorderQueued, onResumeQueue = onResumeQueue, onLoadActivity = onLoadActivity, history = history, onLoadEarlierHistory = onLoadEarlierHistory, composerDrafts = composerDrafts, composerAttachments = composerAttachments, sendWithAttachments = onSendWithAttachments, promptSuggestions = promptSuggestions, fileDownloadUi = fileDownloadUi,
                                                 sideChat = sideChat, handoff = conversationHandoff, workspace = workspace, threadReferenceInsert = if (isCurrent) referenceInsert else null, onThreadReferenceInserted = clearReferenceInsert,
+                                                onOpenFiles = openCurrentFiles,
+                                                pendingFileMention = if (isCurrent) fileInsert else null,
+                                                onConsumeFileMention = clearFileInsert,
                                                 onOpenIssueLink = conversationOpenIssueLink,
                                                 draft = targetDraft, onSetRuntimeMode = onSetRuntimeMode, onSetModel = onSetModel, onSetModelOption = onSetModelOption, onSetModelFavorite = onSetModelFavorite, sendFailed = sendFailed,
                                                 onBack = onConversationBack,
@@ -1526,6 +1597,7 @@ fun TrefoilApp(
                                                         state.findThread(state.selectedThreadId)?.let { ThreadActionsMenu(state, it, leadingItems = demoted,
                                                             onOpenAgents = if (roster != null && !budget.menuAgents) openAgents else null,
                                                             onOpenChanges = if (hasCheckpoints) ({ openChanges(null) }) else null,
+                                                            onOpenFiles = if (workspaceFiles != null && draft == null && state.canReadFiles && com.tajchert.trefoil.ui.files.threadWorkspaceCwd(state, it) != null) ({ showFiles = true }) else null,
                                                             onContinueElsewhere = if (canStartThreadHandoff(state)) handoff.onContinueElsewhere else null,
                                                             onChangeProject = if (workspace.canMove) ({ workspace.onOpenSheet(WorkspaceMoveMode.Project) }) else null, onAction = { target, operation, value ->
                                                             onThreadAction(target, operation, value)
@@ -1633,12 +1705,14 @@ fun TrefoilApp(
                         route = route,
                         modifier = m,
                         state = state,
+                        shellState = shellState,
                         inboxUi = inboxUi,
                         usage = usage,
                         usageTab = usageTab,
                         usageOpenRequest = usageOpenRequest,
                         savedEnvironments = savedEnvironments,
                         machineProbes = machineProbes,
+                        machineEdits = machineEdits,
                         shell = shell,
                         besideRail = besideRail,
                         connected = connected,
@@ -1648,6 +1722,8 @@ fun TrefoilApp(
                         appearance = appearance,
                         settingsActions = effectiveSettingsActions,
                         settingsSectionRequest = settingsSectionRequest,
+                        swipeActions = swipeActions,
+                        onSwipeActionsChange = onSwipeActionsChange,
                         limitOrder = limitOrder,
                         onLimitOrderChange = onLimitOrderChange,
                         navigate = navigate,
@@ -1678,7 +1754,7 @@ fun TrefoilApp(
                     when (target) {
                         // A separating hinge splits every destination: Threads' start region on the left (a brand panel without a machine), the destination on the right.
                         // Issues beside the rail or drawer: the list and the opened issue side by side, with a width of their own (not the thread list's).
-                        ShellRoute.IssuesTwoPane -> ShellPanes(policy.copy(listCollapsible = false), panesState.value, issuesPaneState, banner = { ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain) },
+                        ShellRoute.IssuesTwoPane -> ShellPanes(policy.copy(listCollapsible = false), panesState.value, issuesPaneState, banner = { ConnectionBanner(shellState, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain) },
                             list = { issueList(Modifier.fillMaxSize().statusBarsPadding().paneGroup(tr("Issues", "议题"), PaneOrder.List)) },
                             detail = { issueDetail(Modifier.fillMaxSize().statusBarsPadding().windowInsetsPadding(BottomBarsAndIme).paneGroup(detailPaneTitle(destination, null), PaneOrder.Detail)) })
                         is ShellRoute.SecondarySplit -> ShellPanes(policy, panesState.value, listState, banner = {},
@@ -1686,7 +1762,7 @@ fun TrefoilApp(
                         is ShellRoute.Secondary -> secondary(secondaryModifier, target.route)
                         // Narrow windows: Changes is a full-screen route over the conversation, with a back arrow.
                         ShellRoute.Changes -> Column(Modifier.fillMaxSize().statusBarsPadding().windowInsetsPadding(BottomBarsAndIme)) {
-                            ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
+                            ConnectionBanner(shellState, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
                             changesSurface(Modifier.weight(1f), closePanel)
                         }
                         ShellRoute.TwoPane -> ShellPanes(
@@ -1695,7 +1771,7 @@ fun TrefoilApp(
                             listState,
                             banner = {
                                 ConnectionBanner(
-                                    state = state,
+                                    state = shellState,
                                     reconnect = onReconnect,
                                     signInRejection = signInRejection,
                                     pairAgain = pairAgain,
@@ -1803,6 +1879,35 @@ fun TrefoilApp(
                 if (presentation.prSheet && panelTab == SidePanelTab.PullRequest && hasPullRequests && connected) PullRequestSheet(state, pullRequests, closePanel)
                 if ((showAgents || presentation.agentsSheet) && roster != null) ThreadAgentsSheet(roster, state.providers, state.models, steadyWrite,
                     { showAgents = false; if (presentation.agentsSheet) closePanel() }, { id -> showAgents = false; if (presentation.agentsSheet) closePanel(); openSideThread(id) }, onStopSubagent, threads = state.threads, threadId = state.selectedThreadId, childApprovals = state.childApprovals)
+                val filesThread = selectedThread?.takeIf { showFiles && workspaceFiles != null && draft == null && state.canReadFiles }
+                val filesCwd = filesThread?.let { com.tajchert.trefoil.ui.files.threadWorkspaceCwd(state, it) }
+                val filesEnvironment = state.environment?.id
+                if (filesThread != null && filesCwd != null && filesEnvironment != null && workspaceFiles != null) {
+                    val controller = remember(workspaceFiles, filesEnvironment, filesThread.id, filesCwd) { workspaceFiles.open(filesEnvironment, filesThread.id, filesCwd) }
+                    com.tajchert.trefoil.ui.files.WorkspaceFilesHost(
+                        controller = controller,
+                        connected = controller.isLive(state),
+                        workspaceName = filesCwd.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifEmpty { filesCwd },
+                        onAddToDraft = { mention -> fileInsert = com.tajchert.trefoil.ui.files.FileMentionInsert(filesEnvironment, filesThread.id, mention); showFiles = false },
+                        onClose = { showFiles = false },
+                    )
+                }
+                val listEnvironment = state.environment?.id
+                if (showPullRequestList && pullRequestList != null && listEnvironment != null && state.pullRequestsSupported) {
+                    val listController = remember(pullRequestList, listEnvironment) { pullRequestList.open(listEnvironment) }
+                    // Narrow inputs: the whole state changes with every streamed frame, these only when the list needs them.
+                    val paneClient = remember(state.environment, state.connection, state.canWrite, state.pullRequestsSupported, state.pullRequestChecksSupported, state.canWriteSourceControl) {
+                        com.tajchert.trefoil.ui.pr.pullRequestPaneClient(state)
+                    }
+                    com.tajchert.trefoil.ui.pr.PullRequestListHost(
+                        controller = listController,
+                        projects = state.projects,
+                        connected = state.connection == ConnectionStatus.Connected,
+                        paneClient = paneClient,
+                        ui = pullRequests,
+                        onClose = { pullRequestList.close(); showPullRequestList = false },
+                    )
+                }
                 if (showIssueLinks && issueLinks.isNotEmpty()) ThreadIssueLinksSheet(issueLinks, onOpen = { showIssueLinks = false; openIssueDetail(it, canDock) }, onDismiss = { showIssueLinks = false },
                     onUnlink = if (state.connection == ConnectionStatus.Connected && state.canWriteThreads && state.issuesSupported) ({ link -> issues.onUnlinkIssue(link.key) }) else null,
                     unlinkEnabled = issues.linkPending == null)
@@ -1847,6 +1952,8 @@ fun TrefoilApp(
             PairDialog(state.busy, { pairing = false; submittedPair = false; onCancelSsh() }, connectionAttempt.takeIf { it.kind == ConnectionKind.Pairing } ?: ConnectionAttempt(), pairLink?.second.orEmpty()) { url, name, insecure -> submittedPair = true; onPair(url, name, insecure) }
         }
         if (shortcutsOpen) KeyboardShortcutsDialog { shortcutsOpen = false }
+        if (swipeSettings) SwipeActionsDialog(swipeActions, onSwipeActionsChange) { swipeSettings = false }
+        threadWriteReport?.let { report -> ThreadWriteReportDialog(report, onDismissThreadWriteReport) }
         // Start thread from an issue: once the replace question is settled the sheet opens on the issue's project (the user may change it).
         val issueStart = issues.startRequest
         LaunchedEffect(issueStart) { if (issueStart != null && !issueStart.askReplace) { creatingProject = issueStart.projectId; creating = true } }
@@ -1860,6 +1967,24 @@ fun TrefoilApp(
         val linkNotice = issues.linkNotice
         LaunchedEffect(linkNotice) {
             if (linkNotice != null) showIssueLinkNotice(snackbar, linkNotice, issues.onRetryIssueLink, issues.onDismissIssueLinkNotice)
+        }
+        // A share from another app: the sheet picks machine and project, fills that project's draft, then the new-thread sheet opens on it.
+        IncomingShareHost(
+            ui = incomingShare,
+            state = state,
+            savedEnvironments = savedEnvironments,
+            onConnect = onConnect,
+            composerDrafts = composerDrafts,
+            onChosen = { projectId -> creatingProject = projectId; creating = true },
+            canAttachImages = state.connection == ConnectionStatus.Connected && state.canWrite,
+            onAttachImages = onAttachSharedImages,
+        )
+        // A project added from the sheet is selected there (the sheet consumes it); with the sheet closed it opens on the project.
+        val addedProject = projectAdd.state.added
+        LaunchedEffect(addedProject) {
+            if (addedProject == null) return@LaunchedEffect
+            if (addedProject.environmentId != state.environment?.id) projectAdd.actions?.consumeAdded()
+            else if (!creating) { creatingProject = addedProject.projectId; creating = true }
         }
         if (creating) NewThreadSheet(
             state = state,
@@ -1883,7 +2008,10 @@ fun TrefoilApp(
                 }
                 onConnect(target)
             },
+            projectAdd = projectAdd,
         )
+        // Composed after the new-thread sheet, so it sits on top of it.
+        AddProjectSheet(state, projectAdd)
     }
 }
 
@@ -1892,12 +2020,14 @@ private fun TrefoilSecondaryRoute(
     route: SecondaryRoute,
     modifier: Modifier,
     state: ClientState,
+    shellState: ClientState,
     inboxUi: com.tajchert.trefoil.ui.inbox.InboxUi,
     usage: UsageUiState,
     usageTab: Int,
     usageOpenRequest: Pair<Long, com.tajchert.trefoil.widget.UsageWidgetTab>?,
     savedEnvironments: List<SavedEnvironment>,
     machineProbes: Map<String, MachineProbe>,
+    machineEdits: MachineEdits?,
     shell: ShellActions,
     besideRail: Boolean,
     connected: Boolean,
@@ -1907,6 +2037,8 @@ private fun TrefoilSecondaryRoute(
     appearance: ClientAppearanceSettings,
     settingsActions: SettingsActions,
     settingsSectionRequest: Pair<Int, SettingsSection>?,
+    swipeActions: SwipeActions,
+    onSwipeActionsChange: (SwipeActions) -> Unit,
     limitOrder: List<String>,
     onLimitOrderChange: ((List<String>) -> Unit)?,
     navigate: (ShellDestination) -> Unit,
@@ -1947,19 +2079,20 @@ private fun TrefoilSecondaryRoute(
                 limitOrder = limitOrder, onLimitOrderChange = onLimitOrderChange)
         }
         SecondaryRoute.Machines -> Column(modifier.statusBarsPadding()) {
-            ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
+            ConnectionBanner(shellState, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
             MachinesScreen(state, savedEnvironments, { navigate(ShellDestination.Threads); onConnect(it) }, onForget, onStartPairing, onStartSsh,
                 onDisconnectMachine,
                 onBack = if (connected && !besideRail) ({ navigate(ShellDestination.Threads) }) else null,
                 modifier = Modifier.weight(1f).windowInsetsPadding(BottomBarsAndIme), probes = machineProbes,
-                onAllowLocalHttp = { environment, allowed -> onAllowLocalNetworkHttp(environment.id, allowed) }, onOpenUsage = shell.onUsage)
+                onAllowLocalHttp = { environment, allowed -> onAllowLocalNetworkHttp(environment.id, allowed) }, onOpenUsage = shell.onUsage,
+                machineEdits = machineEdits)
         }
         SecondaryRoute.DevServers -> Column(modifier.windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical))) {
-            ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
+            ConnectionBanner(shellState, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
             devServersSurface(Modifier.weight(1f))
         }
         SecondaryRoute.Issues -> Column(modifier.windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical))) {
-            ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
+            ConnectionBanner(shellState, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
             AnimatedContent(
                 targetState = issueOpen,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -1975,7 +2108,7 @@ private fun TrefoilSecondaryRoute(
             }
         }
         SecondaryRoute.Screens -> Column(modifier.then(if (screenFullscreen) Modifier else Modifier.windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical)))) {
-            if (!screenFullscreen) ConnectionBanner(state, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
+            if (!screenFullscreen) ConnectionBanner(shellState, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
             screensSurface(Modifier.weight(1f))
         }
         SecondaryRoute.Settings -> SettingsScreen(
@@ -1998,6 +2131,8 @@ private fun TrefoilSecondaryRoute(
             showBack = !besideRail,
             openSectionRequest = settingsSectionRequest,
             modifier = modifier.windowInsetsPadding(WindowInsets.systemBars),
+            swipeActions = swipeActions,
+            onSwipeActionsChange = onSwipeActionsChange,
         )
     }
 }

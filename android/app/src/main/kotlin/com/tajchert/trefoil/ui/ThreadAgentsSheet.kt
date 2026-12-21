@@ -9,10 +9,11 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -239,7 +240,8 @@ internal fun agentRows(
 
     val roots = reconciled.filter { it.id !in attachedChildIds }
     val orderedRoots = if (roots.isEmpty()) reconciled else roots
-    return orderedRoots.map { buildSubagentNode(it.id, HashSet()) }.sortedBy { !it.subtreeNeedsAttention }
+    // Rows are lazy-list keys by id, and a duplicate key crashes LazyColumn, so keep the first occurrence per id.
+    return orderedRoots.distinctBy { it.id }.map { buildSubagentNode(it.id, HashSet()) }.sortedBy { !it.subtreeNeedsAttention }
 }
 
 internal const val AGENT_STOP_REQUEST_TIMEOUT_MS = 10_000L
@@ -370,62 +372,75 @@ internal fun ThreadAgentsSheetContent(
         val currentMs = System.currentTimeMillis()
         localStoppingDeadlines = localStoppingDeadlines.filterValues { it > currentMs }
     }
-    val displayRows = remember(rows, localStoppingDeadlines.keys) { markRowsStopping(rows, localStoppingDeadlines.keys) }
+    val displayRows = remember(rows, localStoppingDeadlines.keys) {
+        markRowsStopping(rows, localStoppingDeadlines.keys).distinctBy { it.id }
+    }
     // Re-resolve the pending stop target from live rows so a settled agent cannot be stopped from a stale dialog.
     val stopping = stoppingId?.let { id -> findStoppableRow(displayRows, id) }
     val liveCount = remember(displayRows) { countLiveRows(displayRows) }
     val attentionCount = remember(displayRows) { countAttentionRows(displayRows) }
     val hasSecret = remember(displayRows) { hasSecretRequestRow(displayRows) }
-    val scroll = rememberScrollState()
+    val list = rememberLazyListState()
+    val onRequestStopRow: (String) -> Unit = remember { { id -> stoppingId = id } }
 
+    // A lazy list: only visible agent subtrees compose, and rows are keyed by unique agent id so the 1s elapsed tick
+    // stays isolated inside active AgentElapsedText leaves.
     @Composable
-    fun ColumnScope.Rows() {
-        if (displayRows.isEmpty()) {
-            Text(
-                tr("No agents in this turn.", "本轮暂无代理。"),
-                Modifier.padding(start = 4.dp, top = 6.dp, bottom = 12.dp),
-                style = TrefoilType.preview,
-                color = c.muted,
-            )
-        }
-        displayRows.forEachIndexed { index, row ->
-            AgentTreeSubtree(
-                row = row,
-                level = 0,
-                isLast = true,
-                branchActive = row.subtreeActive,
-                branchAttention = row.subtreeNeedsAttention,
-                nextSiblingsActive = false,
-                nextSiblingsAttention = false,
-                ancestorGuides = emptyList(),
-                onOpen = onOpen,
-                onRequestStop = { stoppingId = it },
-            )
-            if (index < displayRows.lastIndex) {
-                HorizontalDivider(color = c.line.copy(alpha = 0.7f))
+    fun AgentItems(heading: Boolean, horizontalPadding: Dp, bottomPadding: Dp, listModifier: Modifier) {
+        LazyColumn(
+            listModifier,
+            state = list,
+            contentPadding = PaddingValues(start = horizontalPadding, end = horizontalPadding, bottom = bottomPadding),
+        ) {
+            if (heading) {
+                item(key = "heading", contentType = "heading") {
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 4.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(tr("Agents", "代理"), style = MaterialTheme.typography.headlineSmall, color = c.text)
+                        if (attentionCount > 0) {
+                            AgentsAttentionBadge(attentionCount, hasSecret)
+                        }
+                        if (liveCount > 0) {
+                            AgentsLiveCountBadge(liveCount)
+                        }
+                    }
+                }
+            }
+            if (displayRows.isEmpty()) {
+                item(key = "empty", contentType = "empty") {
+                    Text(
+                        tr("No agents in this turn.", "本轮暂无代理。"),
+                        Modifier.padding(start = 4.dp, top = 6.dp, bottom = 12.dp),
+                        style = TrefoilType.preview,
+                        color = c.muted,
+                    )
+                }
+            }
+            itemsIndexed(displayRows, key = { _, row -> row.id }, contentType = { _, _ -> "agent" }) { index, row ->
+                AgentTreeSubtree(
+                    row = row,
+                    level = 0,
+                    isLast = true,
+                    branchActive = row.subtreeActive,
+                    branchAttention = row.subtreeNeedsAttention,
+                    nextSiblingsActive = false,
+                    nextSiblingsAttention = false,
+                    ancestorGuides = emptyList(),
+                    onOpen = onOpen,
+                    onRequestStop = onRequestStopRow,
+                )
+                if (index < displayRows.lastIndex) {
+                    HorizontalDivider(color = c.line.copy(alpha = 0.7f))
+                }
             }
         }
     }
 
     if (onClose == null) {
-        Column(modifier.fillMaxWidth().verticalScroll(scroll).padding(start = 12.dp, end = 12.dp, bottom = 20.dp)) {
-            if (showHeading) {
-                Row(
-                    Modifier.fillMaxWidth().padding(start = 4.dp, bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(tr("Agents", "代理"), style = MaterialTheme.typography.headlineSmall, color = c.text)
-                    if (attentionCount > 0) {
-                        AgentsAttentionBadge(attentionCount, hasSecret)
-                    }
-                    if (liveCount > 0) {
-                        AgentsLiveCountBadge(liveCount)
-                    }
-                }
-            }
-            Rows()
-        }
+        AgentItems(showHeading, horizontalPadding = 12.dp, bottomPadding = 20.dp, listModifier = modifier.fillMaxWidth())
     } else {
         Column(modifier.fillMaxWidth()) {
             Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -444,11 +459,9 @@ internal fun ThreadAgentsSheetContent(
                 }
                 TfIconButton(TfIcons.Close, tr("Close", "关闭"), onClose, Modifier.size(48.dp))
             }
-            Column(Modifier.weight(1f, fill = false).verticalScroll(scroll).padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
-                Rows()
-            }
+            AgentItems(false, horizontalPadding = 16.dp, bottomPadding = 12.dp, listModifier = Modifier.weight(1f, fill = false))
             // A fixed 1dp slot, so the hairline appearing and disappearing never moves the list.
-            Box(Modifier.fillMaxWidth().height(1.dp).testTag("agents-scroll-divider").background(if (scroll.canScrollForward) c.line else Color.Transparent))
+            Box(Modifier.fillMaxWidth().height(1.dp).testTag("agents-scroll-divider").background(if (list.canScrollForward) c.line else Color.Transparent))
         }
     }
     stopping?.let { target ->

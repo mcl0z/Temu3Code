@@ -54,6 +54,8 @@ import com.tajchert.trefoil.ui.platform.collectAsPlatformState
 import com.tajchert.trefoil.ui.LocalFixedClock
 import com.tajchert.trefoil.core.model.ConnectionStatus
 import com.tajchert.trefoil.core.model.PrAction
+import com.tajchert.trefoil.core.model.PrArtifact
+import com.tajchert.trefoil.core.model.PrArtifactsPage
 import com.tajchert.trefoil.core.model.PrCheck
 import com.tajchert.trefoil.core.model.PrCheckStatus
 import com.tajchert.trefoil.core.model.PrDiffPage
@@ -111,18 +113,29 @@ class PullRequestUi(
     /** Device-local preference: hide viewed files when `capabilities.viewedFiles` is present. */
     val hideViewed: StateFlow<Boolean> = MutableStateFlow(false),
     val onHideViewedChange: (Boolean) -> Unit = {},
+    /** `pullRequests.artifacts`: one page (from 1); used only when the detail reports `capabilities.artifacts`. */
+    val loadArtifacts: suspend (PullRequestKey, Int, String?) -> PrArtifactsPage = { _, _, _ -> error("Pull request artifacts are unavailable") },
+    /** The HTML source of one artifact (`pullRequests.artifacts {html}`): number, `htmlUpdatedAt`, its page and the head SHA. */
+    val loadHtmlArtifact: suspend (PullRequestKey, Int, String, Int, String?) -> String = { _, _, _, _, _ -> error("Pull request artifacts are unavailable") },
+    /** Optional HTML preview entry point for an artifact (title, raw HTML source). When null, artifacts stay read-only source view. */
+    val onPreviewHtml: ((title: String, html: String) -> Unit)? = null,
 )
 
 /** Sections of the panel, saved by name. */
 internal enum class PrSection {
-    Overview, Checks, Files, Actions;
+    Overview, Checks, Files, Artifacts, Actions;
     val label: String get() = when (this) {
         Overview -> l10n("Overview", "概览")
         Checks -> l10n("Checks", "检查项")
         Files -> l10n("Files", "文件")
+        Artifacts -> l10n("Artifacts", "产物")
         Actions -> l10n("Actions", "操作")
     }
 }
+
+/** The saved section is shared by every link, so a pull request without artifacts shows its overview instead of that tab. */
+internal fun shownSection(saved: String, artifactsSupported: Boolean): PrSection =
+    PrSection.entries.firstOrNull { it.name == saved && (it != PrSection.Artifacts || artifactsSupported) } ?: PrSection.Overview
 
 /** Everything the stateless panel needs besides the link and the panel state. */
 @Immutable
@@ -136,6 +149,7 @@ internal data class PrPanelEnv(
     /** The session may send viewed marks; otherwise the list is read-only. */
     val canMarkViewed: Boolean = true,
     val viewedListOpen: Boolean = false,
+    val artifacts: PrArtifactsState = PrArtifactsState(),
     val checksSupported: Boolean = true,
     val localError: String? = null,
     val busy: Boolean = false,
@@ -146,10 +160,17 @@ internal data class PrPanelEnv(
  * [onClose] adds a close button (the sheet); null where the side panel has its own.
  */
 @Composable
-internal fun PullRequestPanel(state: ClientState, ui: PullRequestUi, onClose: (() -> Unit)?, modifier: Modifier = Modifier) {
-    val links = state.threadPullRequests
+internal fun PullRequestPanel(
+    state: ClientState,
+    ui: PullRequestUi,
+    onClose: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+    /** Defaults to the selected thread's links; the pull request list passes the one it opened. */
+    links: List<ThreadPullRequest> = state.threadPullRequests,
+    saveKey: Any? = state.selectedThreadId,
+) {
     if (links.isEmpty()) { EmptyPanel(modifier); return }
-    var selected by rememberSaveable(state.selectedThreadId) { mutableStateOf(0) }
+    var selected by rememberSaveable(saveKey) { mutableStateOf(0) }
     val link = links[selected.coerceIn(0, links.lastIndex)]
     val key = link.key
     val environmentId = state.environment?.id
@@ -189,13 +210,26 @@ internal fun PullRequestPanel(state: ClientState, ui: PullRequestUi, onClose: ((
         PrViewedLoader(scope, viewedSupported, { loadViewed.value(key) }, { path, viewed -> setViewed.value(key, path, viewed) })
     }
     DisposableEffect(viewedLoader) { onDispose { viewedLoader.cancel() } }
+    // Artifacts are the host's, read only for a detail that reports `capabilities.artifacts`; a new head starts over.
+    val artifactsSupported = panel.detail?.artifactsSupported == true
+    val loadArtifacts = rememberUpdatedState(ui.loadArtifacts)
+    val loadHtmlArtifact = rememberUpdatedState(ui.loadHtmlArtifact)
+    val artifactsLoader = remember(environmentId, key, headSha, artifactsSupported) {
+        PrArtifactsLoader(
+            scope, artifactsSupported, { page -> loadArtifacts.value(key, page, headSha) },
+            { number, updatedAt, page -> loadHtmlArtifact.value(key, number, updatedAt, page, headSha) },
+        )
+    }
+    DisposableEffect(artifactsLoader) { onDispose { artifactsLoader.cancel() } }
     val hideViewedPref by ui.hideViewed.collectAsPlatformState()
     val hideViewed = viewedSupported && hideViewedPref
     var section by rememberSaveable { mutableStateOf(PrSection.Overview.name) }
-    val current = PrSection.entries.firstOrNull { it.name == section } ?: PrSection.Overview
+    val current = shownSection(section, artifactsSupported)
     val wantsFiles = current == PrSection.Files && panel.detail?.canViewDiff == true
+    val wantsArtifacts = current == PrSection.Artifacts && artifactsSupported
     LaunchedEffect(loader, wantsFiles, live) { if (wantsFiles && live) loader.ensure() }
     LaunchedEffect(viewedLoader, wantsFiles, live) { if (wantsFiles && live) viewedLoader.ensure() }
+    LaunchedEffect(artifactsLoader, wantsArtifacts, live) { if (wantsArtifacts && live) artifactsLoader.ensure() }
     // Another client may have changed the marks while offline: a reconnect reads them again immediately on Files,
     // or defers until the reader switches back to Files.
     val viewedWasLive = remember(viewedLoader) { booleanArrayOf(live) }
@@ -227,11 +261,13 @@ internal fun PullRequestPanel(state: ClientState, ui: PullRequestUi, onClose: ((
     val nowMillis = remember(panel.lastUpdatedMillis, live) { fixedClock ?: System.currentTimeMillis() }
     val env = PrPanelEnv(
         live = live, nowMillis = nowMillis, actions = prActionsModel(panel, state, key.number), files = loader.state, viewed = viewedLoader.state, hideViewed = hideViewed, canMarkViewed = canMarkViewedFiles(state),
-        checksSupported = state.pullRequestChecksSupported, localError = errors[key], busy = key in busyKeys,
+        artifacts = artifactsLoader.state, checksSupported = state.pullRequestChecksSupported, localError = errors[key], busy = key in busyKeys,
     )
     PullRequestPanelContent(
         link = link, panel = panel, env = env, section = current, onSection = { section = it.name }, handlers = handlers,
-        onLoadMore = loader::loadMore, onRetryFiles = loader::retry, onToggleViewed = viewedLoader::toggle, onHideViewedChange = ui.onHideViewedChange, others = links, selectedIndex = selected.coerceIn(0, links.lastIndex),
+        onLoadMore = loader::loadMore, onRetryFiles = loader::retry, onToggleViewed = viewedLoader::toggle, onHideViewedChange = ui.onHideViewedChange,
+        onArtifactsPage = artifactsLoader::goTo, onToggleArtifact = artifactsLoader::toggle, onRetryArtifacts = artifactsLoader::retry,
+        onPreviewHtml = ui.onPreviewHtml, others = links, selectedIndex = selected.coerceIn(0, links.lastIndex),
         onSelectLink = { selected = it }, onClose = onClose, modifier = modifier,
     )
 }
@@ -265,6 +301,8 @@ internal fun PullRequestPanelContent(
     link: ThreadPullRequest?, panel: PrPanelState, env: PrPanelEnv, section: PrSection, onSection: (PrSection) -> Unit,
     handlers: PrActionHandlers, onLoadMore: () -> Unit, onRetryFiles: () -> Unit, modifier: Modifier = Modifier,
     onToggleViewed: (String) -> Unit = {}, onHideViewedChange: (Boolean) -> Unit = {},
+    onArtifactsPage: (Int) -> Unit = {}, onToggleArtifact: (PrArtifact) -> Unit = {}, onRetryArtifacts: () -> Unit = {},
+    onPreviewHtml: ((title: String, html: String) -> Unit)? = null,
     others: List<ThreadPullRequest> = emptyList(), selectedIndex: Int = 0, onSelectLink: (Int) -> Unit = {}, onClose: (() -> Unit)? = null,
     onOpenUrl: (String) -> Unit = {},
 ) {
@@ -299,6 +337,16 @@ internal fun PullRequestPanelContent(
                         initialViewedListOpen = env.viewedListOpen,
                         prKey = link?.key, headSha = panel.detail?.headSha,
                         showOfflineBanner = lastUpdatedLabel(panel, env.live, env.nowMillis) == null,
+                    )
+                    PrSection.Artifacts -> PullRequestArtifacts(
+                        state = env.artifacts,
+                        live = env.live,
+                        pullRequestUrl = panel.detail?.url ?: link?.url,
+                        onPage = onArtifactsPage,
+                        onToggle = onToggleArtifact,
+                        onRetry = onRetryArtifacts,
+                        onOpenUrl = open,
+                        onPreviewHtml = onPreviewHtml,
                     )
                     PrSection.Actions -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                         PullRequestActionsSection(env.actions, panel.pendingAction, env.localError, env.busy, handlers, prKey = link?.key)
@@ -348,6 +396,7 @@ private fun prSectionLabelTr(section: PrSection): String = when (section) {
     PrSection.Overview -> tr("Overview", "概览")
     PrSection.Checks -> tr("Checks", "检查项")
     PrSection.Files -> tr("Files", "文件")
+    PrSection.Artifacts -> tr("Artifacts", "产物")
     PrSection.Actions -> tr("Actions", "操作")
 }
 
@@ -386,9 +435,15 @@ private fun LinkSwitcher(links: List<ThreadPullRequest>, selected: Int, onSelect
 private fun SectionTabs(section: PrSection, onSection: (PrSection) -> Unit, panel: PrPanelState, env: PrPanelEnv) {
     val filesCount = panel.detail?.changedFiles
     val checks = panel.visibleChecks.count { !it.placeholder }
+    val artifactsCount = env.artifacts.items.size.takeIf { env.artifacts.loaded && it > 0 }
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        PrSection.entries.forEach { s ->
-            val count = when (s) { PrSection.Checks -> checks.takeIf { it > 0 }; PrSection.Files -> filesCount?.takeIf { it > 0 }; else -> null }
+        PrSection.entries.filter { it != PrSection.Artifacts || panel.detail?.artifactsSupported == true }.forEach { s ->
+            val count = when (s) {
+                PrSection.Checks -> checks.takeIf { it > 0 }
+                PrSection.Files -> filesCount?.takeIf { it > 0 }
+                PrSection.Artifacts -> artifactsCount
+                else -> null
+            }
             TfChip(prSectionLabelTr(s), onClick = { onSection(s) }, selected = s == section, count = count, dense = true)
         }
     }
@@ -461,6 +516,28 @@ private fun OverviewSection(overview: PrOverview, panel: PrPanelState, env: PrPa
         if (mergeability != null) Fact(tr("Merge", "合并")) {
             val bad = overview.mergeability == PrMergeability.Conflicting || overview.rebaseRequired
             Text(mergeability, style = TrefoilType.preview, color = if (bad) c.amber else c.text)
+        }
+        panel.detail?.mergeQueue?.let { queue ->
+            Fact(tr("Queue", "队列")) {
+                val tone = when (queue.state) {
+                    com.tajchert.trefoil.core.model.PrMergeQueueState.Mergeable -> c.green
+                    com.tajchert.trefoil.core.model.PrMergeQueueState.Unmergeable -> c.red
+                    com.tajchert.trefoil.core.model.PrMergeQueueState.Locked -> c.amber
+                    com.tajchert.trefoil.core.model.PrMergeQueueState.AwaitingChecks -> c.amber
+                    com.tajchert.trefoil.core.model.PrMergeQueueState.Queued -> c.blue
+                }
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(tone.copy(alpha = 0.14f))
+                        .padding(horizontal = 9.dp, vertical = 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    StatusDot(tone, size = 7.dp)
+                    RollingNumericText(mergeQueueLabel(queue), style = TrefoilType.preview, color = c.text)
+                }
+            }
         }
         overview.reviewDecision?.let { Fact(tr("Review", "审查")) { Text(reviewDecisionLabel(it), style = TrefoilType.preview, color = c.text) } }
         if (tone != PrChecksTone.None) {

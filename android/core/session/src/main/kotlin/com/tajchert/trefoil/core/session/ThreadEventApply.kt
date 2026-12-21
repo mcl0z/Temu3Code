@@ -2,6 +2,7 @@
 // packages/client-runtime/src/state/threads.ts (applyEventsLocked) and packages/shared/src/orchestrationV2Timeline.ts @ bb6bb516b6
 package com.tajchert.trefoil.core.session
 
+import com.tajchert.trefoil.core.protocol.ThreadWire
 import com.tajchert.trefoil.core.protocol.obj
 import com.tajchert.trefoil.core.protocol.objects
 import com.tajchert.trefoil.core.protocol.string
@@ -20,9 +21,11 @@ import kotlinx.serialization.json.longOrNull
  * window for every event. Every function returns the next projection (the same instance when nothing changed), or null
  * when the item cannot be applied exactly: the caller then falls back to the bounded refetch.
  *
- * Trefoil opts into `acceptTextDeltas` only (not `acceptDedupedBodies`, `acceptCompactIds`, `acceptCompactTurnItems`,
- * `acceptCompactItemBodies` or `acceptPrunedOffWindowMessages`), so events carry whole bodies and T3's body restore
- * steps are not needed: payloads apply as sent, exactly as the bounded refetch would show them.
+ * Trefoil opts into `acceptTextDeltas` and `acceptDedupedBodies` (plus snapshot-only `acceptCompactIds`,
+ * `acceptCompactTurnItems` and `acceptPrunedOffWindowMessages`; not `acceptCompactItemBodies`). With deduped bodies the
+ * server blanks a `turn-item.updated` or repeated `subagent.updated` body the client already holds, so those payloads
+ * are restored from the projection's records first (T3 `latestBodies`). A body that stays blank (its record is missing)
+ * returns null, so the refetch repairs it. See protocol/THREAD_PAYLOAD.md.
  */
 internal object ThreadEventApply {
     /** T3 `ApplyOrchestrationV2ProjectionEventOptions`: older history exists that the projection does not hold. */
@@ -100,13 +103,19 @@ internal object ThreadEventApply {
             "provider-turn.updated" -> base.with("providerTurns", upsert(base.objects("providerTurns"), withPreviousProviderTurnUsage(base.objects("providerTurns"), payload)))
             "turn-item.updated" -> applyTurnItem(projection, base, payload, options)
             "checkpoint.rollback-requested" -> base
+            "subagent.updated" -> {
+                val known = base.objects("subagents").firstOrNull { it.string("id") == payload.string("id") }
+                val restored = ThreadWire.restoreSubagentBodies(payload, known)
+                if (ThreadWire.hasUnrestoredBody(restored)) null else base.with("subagents", upsert(base.objects("subagents"), restored))
+            }
             in UPSERTS -> base.with(UPSERTS.getValue(type), upsert(base.objects(UPSERTS.getValue(type)), payload))
             else -> null
         }
     }
 
     private fun applyTurnItem(projection: JsonObject, base: JsonObject, incoming: JsonObject, options: Options): JsonObject? {
-        var payload = incoming
+        var payload = ThreadWire.restoreTurnItemBodies(incoming, ThreadWire.projectionSource(projection))
+        if (ThreadWire.hasUnrestoredBody(payload)) return null
         val id = payload.string("id")
         if (id.isEmpty()) return null
         val turnItems = projection.objects("turnItems")
@@ -401,6 +410,8 @@ internal class ThreadLiveApply {
     var latestLocalTurnOrdinal: Long? = null; private set
     /** A local apply failed (or the sequence is unknown): only the refetch can repair the projection. */
     var stale = true; private set
+    /** Text deltas of this stream that failed to apply locally, each forcing a refetch (T3 `deltaResyncs`). */
+    var textDeltaResyncs = 0; private set
     private var fetching = false
     val isFetching: Boolean get() = fetching
     private val pending = ArrayList<JsonObject>()
@@ -445,7 +456,11 @@ internal class ThreadLiveApply {
         if (seq == null || known == null || stale) { stale = true; return Outcome.Refetch }
         val next = apply(item, projection, partial)
         val nextWindow = window?.let { apply(item, it, true) }
-        if (next == null || window != null && nextWindow == null) { stale = true; return Outcome.Refetch }
+        if (next == null || window != null && nextWindow == null) {
+            stale = true
+            if (item.string("kind") == "text-delta") textDeltaResyncs++
+            return Outcome.Refetch
+        }
         sequence = seq
         // T3 raises the partial timeline's watermark as turn items arrive.
         val event = item["event"] as? JsonObject

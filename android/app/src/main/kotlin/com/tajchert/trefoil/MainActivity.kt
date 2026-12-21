@@ -46,18 +46,41 @@ import com.tajchert.trefoil.ui.diff.ChangesUi
 import com.tajchert.trefoil.ui.pr.PullRequestUi
 import com.tajchert.trefoil.ui.ComposerAttachmentUi
 import com.tajchert.trefoil.ui.ComposerDraftUi
+import com.tajchert.trefoil.ui.IncomingShareData
+import com.tajchert.trefoil.ui.IncomingShareUi
+import com.tajchert.trefoil.ui.MachineEdits
+import com.tajchert.trefoil.ui.PendingShareData
 import com.tajchert.trefoil.ui.PromptSuggestionUi
+import com.tajchert.trefoil.ui.ReadAloudUi
+import com.tajchert.trefoil.ui.RecentSearchStoreContract
 import com.tajchert.trefoil.ui.SideChatUi
 import com.tajchert.trefoil.ui.ThreadWorkspaceUi
 import com.tajchert.trefoil.ui.TrefoilApp
+import com.tajchert.trefoil.ui.TrefoilTheme
+import com.tajchert.trefoil.ui.addproject.ProjectAddUi
 import com.tajchert.trefoil.ui.settings.SettingsActions
 import com.tajchert.trefoil.ui.ConversationExtrasUi
 import com.tajchert.trefoil.ui.LocalConversationExtras
+import com.tajchert.trefoil.ui.LocalMcpSettings
 import com.tajchert.trefoil.ui.LocalMcpSignIn
 import com.tajchert.trefoil.ui.LocalPromptTemplates
+import com.tajchert.trefoil.ui.LocalProviderUpdate
+import com.tajchert.trefoil.ui.LocalReadAloudUi
+import com.tajchert.trefoil.ui.LocalServerUpdate
 import com.tajchert.trefoil.ui.LocalThreadIcons
+import com.tajchert.trefoil.ui.McpSettingsActions
+import com.tajchert.trefoil.ui.McpSettingsSheet
 import com.tajchert.trefoil.ui.PromptTemplatesUi
+import com.tajchert.trefoil.ui.ProviderUpdateActions
+import com.tajchert.trefoil.ui.ProviderUpdateUi
+import com.tajchert.trefoil.ui.ServerUpdateActions
+import com.tajchert.trefoil.ui.ServerUpdateUi
 import com.tajchert.trefoil.ui.ThreadIconStoreUi
+import com.tajchert.trefoil.ui.mcpSettingsAccess
+import com.tajchert.trefoil.readaloud.ReadAloud
+import com.tajchert.trefoil.security.RecentSearchStore
+import com.tajchert.trefoil.share.offerFrom
+import kotlinx.coroutines.flow.StateFlow
 import com.tajchert.trefoil.ui.inbox.InboxUi
 import com.tajchert.trefoil.ui.inbox.LocalInboxUi
 import androidx.compose.runtime.CompositionLocalProvider
@@ -89,12 +112,18 @@ class MainActivity : ComponentActivity() {
         // Consumed once: recreation or a later resume must not reopen the thread.
         setIntent(Intent(Intent.ACTION_MAIN))
     }
+    /** A text, link or image share from another app (validated in share/IncomingShare.kt); consumed once like the other intents. */
+    private fun handleShareIntent(intent: Intent?) {
+        if (!model.incomingShares.offerFrom(this, intent)) return
+        setIntent(Intent(Intent.ACTION_MAIN))
+    }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleUsageIntent(intent)
         handlePairLinkIntent(intent)
         handleOpenThreadIntent(intent)
+        handleShareIntent(intent)
     }
     /** The system Keyboard Shortcut Helper (Meta+/) lists the same table the app dispatches from. */
     override fun onProvideKeyboardShortcuts(data: MutableList<KeyboardShortcutGroup>, menu: Menu?, deviceId: Int) {
@@ -250,7 +279,7 @@ class MainActivity : ComponentActivity() {
         model.setWatchMode(com.tajchert.trefoil.watch.shouldUseWatchUi(this, model.appearance.value.watchUiMode))
         watchHighRefreshSpec = com.tajchert.trefoil.watch.queryWatchHighRefreshSpec(this)
         // Only a fresh launch consumes the widget intent; recreation (rotation) must not reopen Usage.
-        if (savedInstanceState == null) { handleUsageIntent(intent); handlePairLinkIntent(intent); handleOpenThreadIntent(intent) }
+        if (savedInstanceState == null) { handleUsageIntent(intent); handlePairLinkIntent(intent); handleOpenThreadIntent(intent); handleShareIntent(intent) }
         enableEdgeToEdge()
         lifecycleScope.launch {
             // A forwarded dev server opens in the device browser; the loopback listener lives only while the forward does.
@@ -535,17 +564,15 @@ class MainActivity : ComponentActivity() {
     private fun StandardActivityRoot(
         appearance: com.tajchert.trefoil.ui.settings.ClientAppearanceSettings,
     ) {
-        val state by model.state.collectAsStateWithLifecycle()
+        val state by model.uiState.collectAsStateWithLifecycle()
         val screenViewer by model.screenSessions.state.collectAsStateWithLifecycle()
         val downloads by model.fileDownloads.state.collectAsStateWithLifecycle()
         val environments by model.environments.collectAsStateWithLifecycle()
         val draft by model.draft.collectAsStateWithLifecycle()
-        val notice by model.notice.collectAsStateWithLifecycle()
         val sendOutcomes by model.sendOutcomes.collectAsStateWithLifecycle()
         val sendsInFlight by model.sendsInFlight.collectAsStateWithLifecycle()
         val stopPending by model.stopPending.collectAsStateWithLifecycle()
         val queueOperations by model.queueOperationPending.collectAsStateWithLifecycle()
-        val working by model.working.collectAsStateWithLifecycle()
         val sshHostKey by model.sshHostKey.collectAsStateWithLifecycle()
         val sshLogin by model.sshLogin.collectAsStateWithLifecycle()
         val connectionAttempt by model.connectionAttempt.collectAsStateWithLifecycle()
@@ -557,6 +584,46 @@ class MainActivity : ComponentActivity() {
         val issueLinkPending by model.issueLinkPending.collectAsStateWithLifecycle()
         val issueStart by model.issueStart.collectAsStateWithLifecycle()
         val issueLinkNotice by model.issueLinkNotice.collectAsStateWithLifecycle()
+        val incomingPending by model.incomingShares.pending.collectAsStateWithLifecycle()
+        val incomingShareUi = remember(incomingPending, model) {
+            IncomingShareUi(
+                pending = incomingPending?.let { pending ->
+                    PendingShareData(
+                        token = pending.token,
+                        share = IncomingShareData(
+                            text = pending.share.text,
+                            imageUris = pending.share.images.map { it.toString() },
+                            skipped = pending.share.skipped,
+                            truncated = pending.share.truncated,
+                        ),
+                    )
+                },
+                onConsume = model.incomingShares::consume,
+            )
+        }
+        val recentSearchStore = remember(applicationContext) {
+            val backing = RecentSearchStore.get(applicationContext)
+            object : RecentSearchStoreContract {
+                override val searches: StateFlow<Map<String, List<String>>> get() = backing.searches
+                override fun load() { backing.load() }
+                override fun remember(environmentId: String, query: String) { backing.remember(environmentId, query) }
+                override fun clear(environmentId: String) { backing.clear(environmentId) }
+            }
+        }
+        val swipeActions by model.swipeActions.collectAsStateWithLifecycle()
+        val threadWriteReport by model.threadWriteReport.collectAsStateWithLifecycle()
+        val addProject by model.addProject.state.collectAsStateWithLifecycle()
+        val projectAddUi = remember(addProject, model) { ProjectAddUi(addProject, model.addProject) }
+        val machineEdits = remember(model) { MachineEdits(model::renameEnvironment, model::setEnvironmentPinned) }
+        val mcpSettingsState by model.mcpSettings.state.collectAsStateWithLifecycle()
+        val mcpSettingsActions = remember(model) {
+            McpSettingsActions(
+                onRefresh = model.mcpSettings::refresh,
+                onServer = model.mcpSettings::setServer,
+                onAgentServer = model.mcpSettings::setAgentServer,
+                onClose = model.mcpSettings::close,
+            )
+        }
         val issuesUi = remember(issueList, issueDetail, issueLinkPending, issueStart, issueLinkNotice) {
             IssuesUi(issueList, issueDetail, model.issuesController::open, model.issuesController::setQuery, model.issuesController::refresh,
                 model.issuesController::loadMore, model.issuesController::retry, model.issueDetailController::open,
@@ -575,6 +642,7 @@ class MainActivity : ComponentActivity() {
                 model.pullRequestBusy, model.pullRequestErrors, model::dismissPullRequestError,
                 loadFilesViewed = model::loadPullRequestFilesViewed, setFileViewed = model::setPullRequestFileViewed,
                 hideViewed = model.hideViewedFiles, onHideViewedChange = model::setHideViewedFiles,
+                loadArtifacts = model::loadPullRequestArtifacts, loadHtmlArtifact = model::loadPullRequestHtmlArtifact,
             )
         }
         val agentNotifications by model.agentNotifications.collectAsStateWithLifecycle()
@@ -729,12 +797,6 @@ class MainActivity : ComponentActivity() {
                 htmlLoader = model.fileDownloads.htmlRenders,
             )
         }
-        val mergedState = remember(state, notice, working) {
-            val effectiveError = notice ?: state.error
-            val effectiveBusy = working || state.busy
-            if (effectiveError == state.error && effectiveBusy == state.busy) state
-            else state.copy(error = effectiveError, busy = effectiveBusy)
-        }
         val onThreadShown = remember(model) {
             { shown: Boolean ->
                 threadVisibleOnScreen = shown
@@ -760,6 +822,8 @@ class MainActivity : ComponentActivity() {
                     onHtmlPreviewTheme = model::setHtmlPreviewTheme,
                     usageOpenRequest = usageRequest,
                     pairLinkRequest = pairLinkRequest,
+                    incomingShare = incomingShareUi,
+                    onAttachSharedImages = model::addSharedImages,
                     authRejected = authRejected,
                     openedThread = openedThread,
                     onOpenedThreadShown = model::consumeOpenedThread,
@@ -770,7 +834,7 @@ class MainActivity : ComponentActivity() {
                     onRefreshUsage = model.usageController::refresh,
                     onRetryUsage = model.usageController::retry,
                     onAnswerUsageAccess = model.usageController::answerAccess,
-                    state = mergedState,
+                    state = state,
                     savedEnvironments = environments,
                     onPair = model::pair,
                     onConnect = model::selectMachine,
@@ -801,9 +865,10 @@ class MainActivity : ComponentActivity() {
                     sideChat = sideChatUi,
                     handoff = handoffUi,
                     workspace = workspaceUi,
+                    projectAdd = projectAddUi,
                     onUndoSettlement = model::undoSettlement,
                     onLoadActivity = model::loadActivity,
-                    history = mergedState.threadHistory,
+                    history = state.threadHistory,
                     onLoadEarlierHistory = model::loadEarlierHistory,
                     screenViewer = screenViewer,
                     onRefreshScreens = model.screenSessions::refresh,
@@ -811,6 +876,8 @@ class MainActivity : ComponentActivity() {
                     onCloseScreen = model.screenSessions::close,
                     isScreenAccessCurrent = model.screenSessions::isCurrent,
                     fileDownloadUi = fileDownloadUiObj,
+                    workspaceFiles = model.workspaceFiles,
+                    pullRequestList = model.pullRequestList,
                     portBrowser = portBrowser,
                     onOpenPortInApp = model.portForwards::openInApp,
                     onOpenPortExternal = model.portForwards::openExternal,
@@ -831,6 +898,7 @@ class MainActivity : ComponentActivity() {
                     onReconnect = model::reconnect,
                     onDisconnect = model::disconnect,
                     onForget = model::forget,
+                    machineEdits = machineEdits,
                     onSshConnect = model::connectSsh,
                     sshHostKey = sshHostKey,
                     onTrustSsh = model::trustSsh,
@@ -848,12 +916,28 @@ class MainActivity : ComponentActivity() {
                     onAgentNotificationsOnlyWhenNeededChange = model::setAgentNotificationsOnlyWhenNeeded,
                     limitOrder = limitOrder,
                     onLimitOrderChange = model::setLimitOrder,
+                    swipeActions = swipeActions,
+                    onSwipeActionsChange = model::setSwipeActions,
+                    onThreadWrites = model::writeThreads,
+                    threadWriteReport = threadWriteReport,
+                    onDismissThreadWriteReport = model::dismissThreadWriteReport,
                     onUpdateThreadGroup = model::updateThreadGroup,
                     changes = changesUi,
                     pullRequests = pullRequestUi,
                     appearance = appearance,
                     settingsActions = settingsActions,
+                    recentSearchStore = recentSearchStore,
                 )
+                if (mcpSettingsState.environmentId != null) {
+                    TrefoilTheme(appearance = appearance) {
+                        McpSettingsSheet(
+                            view = mcpSettingsState,
+                            machine = state.environment?.name.orEmpty(),
+                            access = mcpSettingsAccess(state),
+                            actions = mcpSettingsActions,
+                        )
+                    }
+                }
             }
         }
     }
@@ -1022,7 +1106,7 @@ private fun ProvideStandardLocals(
     val pinnedEnvironmentIds by model.pinnedEnvironmentIds.collectAsStateWithLifecycle()
     val providerActionBusy by model.providerActionBusy.collectAsStateWithLifecycle()
     val settingsNotice by model.settingsNotice.collectAsStateWithLifecycle()
-    val serverUpdateState by model.serverUpdate.collectAsStateWithLifecycle()
+    val serverUpdateState by model.serverUpdateUiState.collectAsStateWithLifecycle()
     val machineExtrasUi = remember(hostResources, pinnedEnvironmentIds, serverUpdateState, providerActionBusy, settingsNotice, model) {
         com.tajchert.trefoil.ui.MachineExtrasUi(
             onRename = model::renameEnvironment,
@@ -1079,8 +1163,38 @@ private fun ProvideStandardLocals(
             onImportImage = model::importThreadIconImage,
         )
     }
+    val openMcpSettings = remember(model) { model.mcpSettings::open }
+    val serverUpdateView by model.serverUpdate.state.collectAsStateWithLifecycle()
+    val serverMaintenance by model.serverUpdate.maintenance.collectAsStateWithLifecycle()
+    val serverUpdateActions = remember(model) {
+        ServerUpdateActions(model.serverUpdate::check, model.serverUpdate::update, model.serverUpdate::dismiss, model::reconnect)
+    }
+    val serverUpdateUi = remember(serverUpdateView, serverMaintenance, serverUpdateActions) {
+        ServerUpdateUi(serverUpdateView, serverMaintenance, serverUpdateActions)
+    }
+    val providerUpdateView by model.providerUpdate.state.collectAsStateWithLifecycle()
+    val providerUpdateActions = remember(model) {
+        ProviderUpdateActions(model.providerUpdate::update, model.providerUpdate::updateAll, model.providerUpdate::dismiss)
+    }
+    val providerUpdateUi = remember(providerUpdateView, providerUpdateActions) {
+        ProviderUpdateUi(providerUpdateView, providerUpdateActions)
+    }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val readAloudController = remember(context) { ReadAloud.get(context) }
+    val readAloudState by readAloudController.state.collectAsStateWithLifecycle()
+    val readAloudUi = remember(readAloudState.speakingId, readAloudController) {
+        ReadAloudUi(
+            speakingId = readAloudState.speakingId,
+            onToggle = readAloudController::toggle,
+            onStop = readAloudController::stop,
+        )
+    }
     CompositionLocalProvider(
         LocalMcpSignIn provides mcpSignInUi,
+        LocalMcpSettings provides openMcpSettings,
+        LocalServerUpdate provides serverUpdateUi,
+        LocalProviderUpdate provides providerUpdateUi,
+        LocalReadAloudUi provides readAloudUi,
         LocalConversationExtras provides conversationExtrasUi,
         LocalThreadIcons provides threadIconStore,
         LocalPromptTemplates provides promptTemplatesUi,
@@ -1147,7 +1261,7 @@ private fun ProvideWatchLocals(
     val pinnedEnvironmentIds by model.pinnedEnvironmentIds.collectAsStateWithLifecycle()
     val providerActionBusy by model.providerActionBusy.collectAsStateWithLifecycle()
     val settingsNotice by model.settingsNotice.collectAsStateWithLifecycle()
-    val serverUpdateState by model.serverUpdate.collectAsStateWithLifecycle()
+    val serverUpdateState by model.serverUpdateUiState.collectAsStateWithLifecycle()
     val machineExtrasUi = remember(hostResources, pinnedEnvironmentIds, serverUpdateState, providerActionBusy, settingsNotice, model) {
         com.tajchert.trefoil.ui.MachineExtrasUi(
             onRename = model::renameEnvironment,

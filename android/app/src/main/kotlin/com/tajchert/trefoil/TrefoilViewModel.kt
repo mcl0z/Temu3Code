@@ -8,17 +8,22 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.ui.addproject.AddProjectController
 import com.tajchert.trefoil.ui.AttachmentUploadProgress
 import com.tajchert.trefoil.ui.ComposerSubmission
 import com.tajchert.trefoil.ui.PendingComposerAttachment
 import com.tajchert.trefoil.ui.SendOutcome
+import com.tajchert.trefoil.ui.SwipeAction
+import com.tajchert.trefoil.ui.SwipeActions
 import com.tajchert.trefoil.ui.ThreadIconSpec
 import com.tajchert.trefoil.ui.decodeThreadIconSpec
 import com.tajchert.trefoil.ui.encodeThreadIconSpec
 import com.tajchert.trefoil.ui.isChineseLocale
 import com.tajchert.trefoil.ui.l10n
 import com.tajchert.trefoil.ui.readDocumentAttachment
+import com.tajchert.trefoil.ui.readSharedImageAttachment
 import com.tajchert.trefoil.ui.threadIconKey
+import com.tajchert.trefoil.ui.threadWriteReport
 import com.tajchert.trefoil.ui.settings.ClientAppearanceSettings
 import com.tajchert.trefoil.ui.SideChatResult
 import com.tajchert.trefoil.ui.SideChatState
@@ -40,6 +45,9 @@ import com.tajchert.trefoil.core.session.CachedShell
 import com.tajchert.trefoil.core.session.ShellCacheStore
 import com.tajchert.trefoil.core.session.ShellCacheTicket
 import com.tajchert.trefoil.core.session.ShellCacheWriter
+import com.tajchert.trefoil.core.session.ThreadDiskCache
+import com.tajchert.trefoil.core.session.ThreadDiskStore
+import com.tajchert.trefoil.core.session.ThreadWrite
 import com.tajchert.trefoil.core.session.withTokenOf
 import com.tajchert.trefoil.core.session.ComposerDraft
 import com.tajchert.trefoil.core.session.ComposerDraftDiscard
@@ -68,6 +76,10 @@ import com.tajchert.trefoil.security.EnvironmentStore
 import com.tajchert.trefoil.security.EnvironmentWrites
 import com.tajchert.trefoil.security.EnvironmentVault
 import com.tajchert.trefoil.security.EncryptedShellCacheStore
+import com.tajchert.trefoil.security.EncryptedThreadDiskStore
+import com.tajchert.trefoil.security.RecentSearchStore
+import com.tajchert.trefoil.share.IncomingShare
+import com.tajchert.trefoil.share.IncomingShareController
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
@@ -101,6 +113,8 @@ private const val CLIENT_ACTIVITY_ID_KEY = "client_activity_id"
 internal val AUTO_RECONNECT_BACKOFF_MS = listOf(300L, 2_000L, 5_000L, 15_000L)
 /** After a default-network change, the live connection must answer a ping within this or it is dropped and reconnected. */
 internal const val LINK_CHECK_TIMEOUT_MS = 4_000L
+/** On resume, a retained socket silent for longer than this is probed ([TrefoilClient.verifyResumedLink]); one that just spoke is alive. */
+internal const val RESUME_PROBE_AFTER_MS = 2_000L
 /** Most dismissed prompt suggestion keys kept in memory; the oldest go first. */
 internal const val MAX_DISMISSED_SUGGESTIONS = 200
 
@@ -111,12 +125,23 @@ class TrefoilViewModel internal constructor(
     http: OkHttpClient = AppHttp.client,
     /** Encrypted on-device shell rows per machine; replaced only by tests. */
     private val shellCache: ShellCacheStore = EncryptedShellCacheStore.get(application),
+    /** Encrypted on-device copies of opened threads; replaced only by tests. */
+    threadDiskStore: ThreadDiskStore = EncryptedThreadDiskStore.get(application),
 ) : AndroidViewModel(application) {
     constructor(application: Application) : this(application, EnvironmentVault(application))
     /** One renewer for the client and the probe, so DPoP renewals of a machine are serialized and land in the vault. */
     private val tokens = EnvironmentTokenRenewer(DeviceDpopKey::loadOrCreate, http = http, storeRenewed = { renewed, replaces -> saveRenewedToken(renewed, replaces) })
+    /**
+     * Opened threads written to [threadDiskStore] off the main thread, debounced per thread, for saved machines only.
+     * Shared across [ActiveClientSlot.swap] so hot-swapping pooled clients keeps one cohesive cache lifecycle.
+     */
+    private val threadDiskCache = ThreadDiskCache(
+        threadDiskStore,
+        CoroutineScope(SupervisorJob() + Dispatchers.IO),
+        persistable = { id -> _environments.value.any { it.id == id } },
+    )
     private val clientSlot = ActiveClientSlot(viewModelScope) { childScope ->
-        T3Client(childScope, tokens = tokens, http = http, clientActivityId = clientActivityId(application))
+        T3Client(childScope, tokens = tokens, http = http, clientActivityId = clientActivityId(application), threadDiskCache = threadDiskCache)
     }
     // Backing field kept for reflective unit tests; runtime reads always resolve through clientSlot.
     @Volatile private var client: T3Client = clientSlot.client
@@ -145,6 +170,8 @@ class TrefoilViewModel internal constructor(
     private val issueStartController = IssueStartController(viewModelScope, { client.state.value },
         { key -> composerDraftStore.get(key)?.text }, { key, text -> composerDraftStore.updateText(key, text) }, { composerDraftStore.awaitLoaded() })
     val issueStart = issueStartController.request
+    /** The validated Android share (text, links, images) waiting for a machine and project; memory only. */
+    val incomingShares = IncomingShareController<IncomingShare>()
     fun startThreadFromIssue(environmentId: String?, summary: IssueSummary?) = issueStartController.start(environmentId, summary)
     fun replaceIssueStartDraft() = issueStartController.replace()
     fun keepIssueStartDraft() = issueStartController.keep()
@@ -178,6 +205,9 @@ class TrefoilViewModel internal constructor(
         imageMaxEdgePx = if (watchHardwareDevice) 640 else com.tajchert.trefoil.downloads.InlineImageLoader.MAX_EDGE_PX,
         imageCacheBytes = if (watchHardwareDevice) 8 * 1024 * 1024 else 32 * 1024 * 1024,
     )
+    val workspaceFiles = com.tajchert.trefoil.ui.files.WorkspaceFilesCoordinator(viewModelScope, clientSlot)
+    val pullRequestList = com.tajchert.trefoil.ui.pr.PullRequestListCoordinator(viewModelScope, clientSlot)
+    val serverMaintenance: StateFlow<ServerMaintenance?> = clientSlot.serverMaintenance
     private val connector = SshTunnelConnector()
     private val vaultMutex = Mutex()
     private val connectionMutex = Mutex()
@@ -199,6 +229,12 @@ class TrefoilViewModel internal constructor(
     fun externalOpenFailed() { _notice.value = "No browser found to open the dev server." }
     private val _working = MutableStateFlow(false)
     val working = _working.asStateFlow()
+    /**
+     * What the UI shows: [state] with this view model's overlays (a [notice] as the error, local [working] as busy).
+     * The same instance as [state] while neither applies.
+     */
+    val uiState: StateFlow<ClientState> = combine(state, notice, working, ::withUiOverlays)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, withUiOverlays(state.value, notice.value, working.value))
     private val _isRefreshing = MutableStateFlow(false)
     /** True while a [refresh] the user asked for runs (pull-to-refresh indicator); silent resume refreshes never set it. */
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
@@ -352,6 +388,7 @@ class TrefoilViewModel internal constructor(
     var sshFilePickerActive = false
     private val _composerAttachments = MutableStateFlow<Map<String, List<PendingComposerAttachment>>>(emptyMap())
     internal val composerAttachments: StateFlow<Map<String, List<PendingComposerAttachment>>> = _composerAttachments.asStateFlow()
+    private val pendingSharedImages = MutableStateFlow<Map<ComposerDraftKey, List<PendingComposerAttachment>>>(emptyMap())
     private val _attachmentUploading = MutableStateFlow(false)
     internal val attachmentUploading: StateFlow<Boolean> = _attachmentUploading.asStateFlow()
     private val _attachmentUploadProgress = MutableStateFlow<AttachmentUploadProgress?>(null)
@@ -384,6 +421,11 @@ class TrefoilViewModel internal constructor(
     private val _limitOrder = MutableStateFlow(decodeLimitOrder(prefs.getString(LIMIT_ARC_ORDER, null)))
     /** Device-local: provider instance ids in the order of the limit rings, outermost first; shared by all machines. */
     val limitOrder: StateFlow<List<String>> = _limitOrder.asStateFlow()
+    private val _swipeActions = MutableStateFlow(loadSwipeActions(prefs))
+    val swipeActions: StateFlow<SwipeActions> = _swipeActions.asStateFlow()
+    private val _threadWriteReport = MutableStateFlow<String?>(null)
+    /** Which threads of the last bulk or group change did not go through; null when nothing to report. */
+    val threadWriteReport: StateFlow<String?> = _threadWriteReport.asStateFlow()
     private val _appearance: MutableStateFlow<ClientAppearanceSettings>
     private val _threadIcons: MutableStateFlow<Map<String, ThreadIconSpec>>
     init {
@@ -423,7 +465,7 @@ class TrefoilViewModel internal constructor(
         scope = viewModelScope,
         shellCache = shellCache,
         createShortClient = { scope ->
-            T3Client(scope, tokens = tokens, http = http, clientActivityId = clientActivityId(application)).apply {
+            T3Client(scope, tokens = tokens, http = http, clientActivityId = clientActivityId(application), threadDiskCache = threadDiskCache).apply {
                 setWatchCompactMode(watchMode)
                 setBackgroundPoolMode(true)
             }
@@ -515,7 +557,7 @@ class TrefoilViewModel internal constructor(
     private val _settingsNotice = MutableStateFlow<String?>(null)
     val settingsNotice: StateFlow<String?> = _settingsNotice.asStateFlow()
     private val _serverUpdate = MutableStateFlow(com.tajchert.trefoil.ui.ServerUpdateUiState())
-    val serverUpdate: StateFlow<com.tajchert.trefoil.ui.ServerUpdateUiState> = _serverUpdate.asStateFlow()
+    val serverUpdateUiState: StateFlow<com.tajchert.trefoil.ui.ServerUpdateUiState> = _serverUpdate.asStateFlow()
 
     private fun loadAppearanceSettings(allPrefs: Map<String, *> = prefs.all): ClientAppearanceSettings {
         val map = buildMap {
@@ -1212,6 +1254,11 @@ class TrefoilViewModel internal constructor(
     private var quietAttemptEpoch: Long? = null
     /** The quiet attempt of this epoch failed as unreachable. */
     private var quietFailedEpoch: Long? = null
+    /**
+     * The [connectionEpoch] of a silent attempt (a server update's resume nudge, see [reconnectForUpdate]): it leaves
+     * the notice, busy state and [connectionAttempt] alone until it connects, and fails without a notice or prompt.
+     */
+    private var silentAttemptEpoch: Long? = null
     /** Probes one saved machine; replaced only by tests. */
     internal var machineProbe: suspend (SavedEnvironment, List<SshHostKey>) -> MachineProbe = { environment, keys -> prober.probe(environment, keys) }
     /**
@@ -1272,6 +1319,12 @@ class TrefoilViewModel internal constructor(
             vaultMutex.withLock {
                 _environments.value = withContext(Dispatchers.IO) { environmentWrites.load() }
                 vaultRead = true
+                // Warm up the device DPoP proof key alongside startup so the first connect does not block on Keystore.
+                if (_environments.value.any { it.tokenType == AccessTokenType.DPoP }) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        try { DeviceDpopKey.loadOrCreate() } catch (e: CancellationException) { throw e } catch (_: Exception) { }
+                    }
+                }
             }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { _notice.value = "Saved credentials could not be unlocked. Pair this device again." }
@@ -1340,7 +1393,11 @@ class TrefoilViewModel internal constructor(
     init {
         viewModelScope.launch {
             initialized.await()
-            if (vaultRead) shellCacheWriter.retainOnly(_environments.value.mapTo(HashSet()) { it.id })
+            if (vaultRead) {
+                val savedIds = _environments.value.mapTo(HashSet()) { it.id }
+                shellCacheWriter.retainOnly(savedIds)
+                threadDiskCache.retainOnly(savedIds)
+            }
         }
         // Persist the active thread's lightweight bounded projection off-thread (debounced 1.5s) for instant cold-start reopen.
         viewModelScope.launch(Dispatchers.Default) {
@@ -1382,7 +1439,10 @@ class TrefoilViewModel internal constructor(
         viewModelScope.launch { clientSlot.shellCheckpointed.collect(shellCacheWriter::changed) }
         viewModelScope.launch {
             state.map { it.environment?.id to it.connection }.distinctUntilChanged().collect { (id, connection) ->
-                if (id != null && (connection == ConnectionStatus.Disconnected || connection == ConnectionStatus.Error)) shellCacheWriter.flush(id)
+                if (id != null && (connection == ConnectionStatus.Disconnected || connection == ConnectionStatus.Error)) {
+                    shellCacheWriter.flush(id)
+                    threadDiskCache.flushAll()
+                }
             }
         }
         viewModelScope.launch { clientSlot.routeHints.collect { hints -> learnRoutes(hints) } }
@@ -1430,20 +1490,29 @@ class TrefoilViewModel internal constructor(
     /** A mutation the user started; counted so a route switch never abandons it. */
     private fun mutation(failure: String, block: suspend () -> Unit) = action(failure) { mutationsInFlight.tracked { block() } }
 
-    private fun connectionAction(failure: String, kind: ConnectionKind = ConnectionKind.Saved, block: suspend () -> Unit): Job {
+    private fun connectionAction(failure: String, kind: ConnectionKind = ConnectionKind.Saved, block: suspend () -> Unit): Job =
+        connectionAction(failure, kind, silent = false, block)
+
+    private fun connectionAction(failure: String, kind: ConnectionKind, silent: Boolean, block: suspend () -> Unit): Job {
         backgroundDisconnectJob?.cancel(); backgroundDisconnectJob = null
         reconnectWhenOnline = null
         keepAliveLatched = false
         val epoch = ++connectionEpoch
+        silentAttemptEpoch = if (silent) epoch else null
         attemptEnvironmentId = null
         autoConnectPending = false
         connectionJob?.cancel()
         _sshHostKey.value = null
         if (kind != ConnectionKind.Ssh) _sshLogin.value = null
         pendingInput = null
-        // A lost-forward banner a failure replaced unseen comes back; one on screen now is consumed by this attempt.
-        _notice.value = connectionNotice(); _working.value = true
-        _connectionAttempt.value = ConnectionAttempt(epoch, kind, ConnectionPhase.Testing, "Testing connection…")
+        if (silent) {
+            // Nothing on screen changes until it connects: the server update card says it is reconnecting.
+            _working.value = false
+        } else {
+            // A lost-forward banner a failure replaced unseen comes back; one on screen now is consumed by this attempt.
+            _notice.value = connectionNotice(); _working.value = true
+            _connectionAttempt.value = ConnectionAttempt(epoch, kind, ConnectionPhase.Testing, "Testing connection…")
+        }
         connectionJob = viewModelScope.launch {
             try {
                 initialized.await()
@@ -1452,6 +1521,8 @@ class TrefoilViewModel internal constructor(
                     try {
                         block()
                         if (epoch == connectionEpoch) {
+                            // What a normal attempt clears when it starts, a silent one clears once it connects.
+                            if (silent) _notice.value = connectionNotice()
                             _connectionAttempt.value = ConnectionAttempt(epoch, kind, ConnectionPhase.Succeeded, "Connected")
                             _sshLogin.value = null
                             if (state.value.connection == ConnectionStatus.Connected) liveEnvironment = selectedEnvironment ?: state.value.environment?.forStorage()
@@ -1468,9 +1539,9 @@ class TrefoilViewModel internal constructor(
                         if (epoch == connectionEpoch) {
                             if (e.changed) {
                                 pendingInput = null
-                                connectionFailed(epoch, kind, "SSH host key changed for ${e.presented.host}:${e.presented.port}. Connection blocked. Verify the server key independently before changing your saved trust.")
-                            } else if (!foreground) {
-                                // A background (keep-alive) attempt never raises the trust prompt; it fails like any other attempt.
+                                showAttemptFailure(epoch, kind, "SSH host key changed for ${e.presented.host}:${e.presented.port}. Connection blocked. Verify the server key independently before changing your saved trust.")
+                            } else if (!foreground || silent) {
+                                // A background (keep-alive) or silent attempt never raises the trust prompt; it fails like any other attempt.
                                 pendingInput = null
                                 connectionFailed(epoch, kind, "Confirm the SSH host fingerprint in Temu3Code to reconnect.")
                             } else {
@@ -1480,9 +1551,13 @@ class TrefoilViewModel internal constructor(
                         }
                     } catch (e: SshLoginRequired) {
                         // Every route before it failed and SSH is the last option: ask for the login, like a plain SSH connect.
-                        if (epoch == connectionEpoch) { pendingInput = null; _connectionAttempt.value = ConnectionAttempt(); _sshLogin.value = e.input }
+                        if (epoch == connectionEpoch) {
+                            pendingInput = null
+                            // A silent attempt never prompts; should one get here, it fails quietly.
+                            if (silent) connectionFailed(epoch, kind, failure) else { _connectionAttempt.value = ConnectionAttempt(); _sshLogin.value = e.input }
+                        }
                     } catch (e: QuietStartupFailure) {
-                        if (epoch == connectionEpoch) { pendingInput = null; quietStartupFailed(epoch, e.environmentId) }
+                        if (epoch == connectionEpoch) { pendingInput = null; if (silent) connectionFailed(epoch, kind, failure) else quietStartupFailed(epoch, e.environmentId) }
                     } catch (e: SshConnectionException) {
                         if (epoch == connectionEpoch) { pendingInput = null; connectionFailed(epoch, kind, e.message ?: failure) }
                     } catch (e: PairingException) {
@@ -1496,7 +1571,12 @@ class TrefoilViewModel internal constructor(
         return connectionJob!!
     }
 
+    /** A silent attempt's failure changes nothing on screen (a changed SSH host key still shows, see [showAttemptFailure]). */
     private fun connectionFailed(epoch: Long, kind: ConnectionKind, message: String) {
+        if (silentAttemptEpoch != epoch) showAttemptFailure(epoch, kind, message)
+    }
+
+    private fun showAttemptFailure(epoch: Long, kind: ConnectionKind, message: String) {
         showConnectionFailure(message)
         _connectionAttempt.value = ConnectionAttempt(epoch, kind, ConnectionPhase.Failed, message)
     }
@@ -1516,6 +1596,7 @@ class TrefoilViewModel internal constructor(
     }
 
     private fun connectionStage(message: String) {
+        if (silentAttemptEpoch == connectionEpoch) return
         _connectionAttempt.update { it.copy(phase = ConnectionPhase.Testing, message = message) }
     }
 
@@ -1540,7 +1621,9 @@ class TrefoilViewModel internal constructor(
         // A forgotten machine, or a new pairing over a vault never readable here: its rows must not stay on the device.
         if (removed || newPairing) {
             threadSnapshotGeneration.incrementAndGet()
-            shellCacheWriter.retainOnly(stored.mapTo(HashSet()) { it.id })
+            val savedIds = stored.mapTo(HashSet()) { it.id }
+            shellCacheWriter.retainOnly(savedIds)
+            threadDiskCache.retainOnly(savedIds)
             removedIds.forEach { id ->
                 if (lastObservedSnapshotTarget?.first == id) lastObservedSnapshotTarget = null
                 threadSnapshotStore.clearAsync(id)
@@ -1929,7 +2012,10 @@ class TrefoilViewModel internal constructor(
                 val link = opened.baseUrl.trimEnd('/') + "/pair#token=" + java.net.URLEncoder.encode(credential, "UTF-8")
                 client.pair(link, normalized.name)
             } else saved.copy(baseUrl = opened.baseUrl)
-            val configured = environment.copy(name = normalized.name, ssh = normalized.savedProfile(opened.hostKey))
+            val configured = environment.copy(
+                name = saved?.let { normalized.reconnectName(it.name) } ?: normalized.name,
+                ssh = normalized.savedProfile(opened.hostKey),
+            )
             connectionStage("Testing T3 session through the SSH tunnel…")
             client.connect(configured)
             coroutineContext.ensureActive()
@@ -1939,7 +2025,7 @@ class TrefoilViewModel internal constructor(
             vaultMutex.withLock {
                 save(newPairing = saved == null) { stored ->
                     if (saved == null) stored.filterNot { it.id == configured.id } + configured.withLearnedRoutesOf(stored)
-                    else stored.withReconnected(configured)
+                    else stored.withReconnected(configured, saved.name)
                 }
             }
             if (saved == null) clearSignInRejected(configured.id)
@@ -1947,6 +2033,8 @@ class TrefoilViewModel internal constructor(
             // (the finally block closes the tunnel and the client), and do not let the plan try another route.
             if (_environments.value.none { it.id == configured.id }) throw MachineRemovedException()
             selectedEnvironment = _environments.value.firstOrNull { it.id == configured.id } ?: configured.forStorage()
+            // Renamed while this attempt ran: the session it just opened still carries the earlier label.
+            selectedEnvironment?.name?.takeIf { it != configured.name }?.let { client.renameEnvironment(configured.id, it) }
             tunnel = opened; adopted = true
             clientSlot.handle.sshEndpoint = InboxSshEndpoint(opened.baseUrl, { runCatching { opened.close() } }, active = opened.active)
             tunnelMonitor = viewModelScope.launch {
@@ -2007,6 +2095,65 @@ class TrefoilViewModel internal constructor(
      */
     fun send(text: String) = drafts.send(text)
     internal fun clearAttachmentError() { _attachmentError.value = null }
+    /**
+     * Stages validated image URIs shared from another app into [draftKey]'s composer attachments.
+     * If a matching new-thread draft is already open, attaches directly; otherwise stages until [startDraft].
+     */
+    internal fun addSharedImages(draftKey: ComposerDraftKey, uriStrings: List<String>) {
+        if (uriStrings.isEmpty()) return
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            _attachmentError.value = null
+            val added = mutableListOf<PendingComposerAttachment>()
+            var firstError: String? = null
+            val seen = mutableSetOf<String>()
+            withContext(Dispatchers.IO) {
+                for (raw in uriStrings) {
+                    if (!seen.add(raw)) continue
+                    val uri = Uri.parse(raw)
+                    readSharedImageAttachment(app, uri).onSuccess { item ->
+                        val limitError = validateOutgoingAttachments((added + item).map { it.spec })
+                        if (limitError != null) { if (firstError == null) firstError = limitError }
+                        else added += item
+                    }.onFailure { err ->
+                        if (firstError == null) firstError = err.message ?: l10n("Could not attach shared image.", "无法添加分享的图片。")
+                    }
+                }
+            }
+            if (added.isNotEmpty()) {
+                val activeDraft = draft.value
+                val activeEnvId = state.value.environment?.id
+                if (draftKey is ComposerDraftKey.NewThread && activeDraft != null && activeEnvId == draftKey.environmentId && activeDraft.projectId == draftKey.projectId) {
+                    val key = "$activeEnvId:draft:${activeDraft.projectId}:${activeDraft.threadId}"
+                    mergeComposerAttachments(key, added)
+                } else {
+                    pendingSharedImages.update { map ->
+                        val current = map[draftKey].orEmpty()
+                        val merged = current + added.filterNot { item -> current.any { it.uriString == item.uriString } }
+                        map + (draftKey to merged)
+                    }
+                }
+            }
+            if (firstError != null) _attachmentError.value = firstError
+        }
+    }
+    private fun mergeComposerAttachments(key: String, added: List<PendingComposerAttachment>) {
+        if (added.isEmpty()) return
+        _composerAttachments.update { map ->
+            val existing = map[key].orEmpty()
+            val accepted = mutableListOf<PendingComposerAttachment>()
+            var firstError: String? = null
+            val seen = existing.mapTo(mutableSetOf()) { it.uriString }
+            for (item in added) {
+                if (!seen.add(item.uriString)) continue
+                val limitError = validateOutgoingAttachments((existing + accepted + item).map { it.spec })
+                if (limitError != null) { if (firstError == null) firstError = limitError }
+                else accepted += item
+            }
+            if (firstError != null) _attachmentError.value = firstError
+            if (accepted.isEmpty()) map else map + (key to (existing + accepted))
+        }
+    }
     internal fun addComposerAttachments(key: String, uriStrings: List<String>) {
         if (uriStrings.isEmpty()) return
         viewModelScope.launch {
@@ -2286,8 +2433,71 @@ class TrefoilViewModel internal constructor(
     val workspaceRecovery = WorkspaceRecoveryController(viewModelScope, clientSlot)
     /** "Change project" (`threads.moveWorkspace`, project and scratch targets); each move is a counted mutation, sent once. */
     val workspaceMoves = WorkspaceMoveController(viewModelScope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } }, notify = { _notice.value = it })
+    /** "Add project" flow (`projects.*`); each write is a counted mutation, sent once. */
+    val addProject = AddProjectController(viewModelScope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } }, notify = { _notice.value = it })
     /** Agent MCP server sign-in (`provider.mcpSignIn.*`) from `system_notice` rows; each step is a counted mutation, sent once. */
     val mcpSignIn = McpSignInController(viewModelScope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } })
+    /** The MCP servers screen; each switch is a counted mutation, sent once. */
+    val mcpSettings = McpSettingsController(viewModelScope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } })
+    /** "Update T3 Code" on the connected machine; install is a counted mutation, sent once, and silent reconnects run while it restarts. */
+    val serverUpdate = ServerUpdateController(
+        viewModelScope,
+        clientSlot,
+        track = { block -> mutationsInFlight.tracked { block() } },
+        nudgeReconnect = ::nudgeReconnectForUpdate,
+        autoCheckStore = object : ServerUpdateAutoCheckStore {
+            override fun lastCheck(environmentId: String) = prefs.getLong("server_update_auto_check_$environmentId", -1L).takeIf { it >= 0 }
+            override fun recordCheck(environmentId: String, at: Long) { prefs.edit().putLong("server_update_auto_check_$environmentId", at).apply() }
+            override fun foundRelease(environmentId: String): ServerReleaseCheck? {
+                val target = prefs.getString("server_update_found_target_$environmentId", null) ?: return null
+                val migration = prefs.getInt("server_update_found_migration_$environmentId", -1).takeIf { it >= 0 }
+                return ServerReleaseCheck("", target, migration)
+            }
+            override fun recordFoundRelease(environmentId: String, check: ServerReleaseCheck?) {
+                prefs.edit().apply {
+                    if (check?.targetVersion == null) {
+                        remove("server_update_found_target_$environmentId")
+                        remove("server_update_found_migration_$environmentId")
+                    } else {
+                        putString("server_update_found_target_$environmentId", check.targetVersion)
+                        putInt("server_update_found_migration_$environmentId", check.targetDatabaseMigration ?: -1)
+                    }
+                }.apply()
+            }
+        },
+    )
+    /** "Update" for the agents (Codex, Claude, ...) on the connected machine; each request is a counted mutation, sent once. */
+    val providerUpdate = ProviderUpdateController(viewModelScope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } })
+
+    /** One reconnect attempt for the machine a server update restarts; never while the user has an SSH login or rejected sign-in to deal with. */
+    private fun nudgeReconnectForUpdate(environmentId: String): ReconnectNudge {
+        val environment = selectedEnvironment ?: state.value.environment?.forStorage()
+        if (environment?.id != environmentId) return ReconnectNudge.OtherMachine
+        if (_sshLogin.value != null || _sshHostKey.value != null || signInRejected(environmentId)) return ReconnectNudge.NeedsUser
+        val input = environment.ssh?.let { environment.sshInput() }
+        if (input != null && !input.hasSavedLogin() && environment.candidateRoutes().all { it.kind == RouteKind.Ssh }) return ReconnectNudge.NeedsUser
+        if (_working.value || autoReconnectJob?.isActive == true || (silentAttemptEpoch == connectionEpoch && connectionJob?.isActive == true)) return ReconnectNudge.InFlight
+        reconnectForUpdate(environment)
+        return ReconnectNudge.Started
+    }
+
+    /**
+     * Silent reconnect used while a server update restarts: leaves notice/busy/connectionAttempt untouched until it
+     * connects, never prompts for SSH login or host-key trust, and never deselects the machine.
+     */
+    private fun reconnectForUpdate(environment: SavedEnvironment) {
+        val kind = if (environment.ssh != null) ConnectionKind.Ssh else ConnectionKind.Saved
+        connectionAction(if (environment.ssh != null) SSH_FAILURE else "Could not reconnect. Check the server or pair again.", kind, silent = true) {
+            leaveMachine(environment.id)
+            connectThroughPlan(environment, interactive = false)
+        }
+        attemptEnvironmentId = environment.id
+    }
+
+    private fun isServerUpdateRestarting(environmentId: String): Boolean {
+        val update = serverUpdate.state.value.update
+        return update is ServerUpdateState.Running && update.environmentId == environmentId
+    }
     internal fun consumeSideChatResult() = _sideChat.update { it.copy(result = null) }
     /**
      * Starts a side chat of the selected thread with [question] and reports the outcome in [sideChat]. Never replayed: a second call while one
@@ -2504,8 +2714,22 @@ class TrefoilViewModel internal constructor(
         if (target.environmentId != state.value.environment?.id && inboxController.threadActionOnPooled(target, operation, value)) return@mutation
         client.threadAction(target, operation, value)
     }
+    fun writeThreads(writes: List<ThreadWrite>) = mutation("Could not update the threads. Check their status before trying again.") {
+        val titles = client.state.value.threads.associate { it.id to it.title }
+        _threadWriteReport.value = threadWriteReport(client.writeThreads(writes), titles::get)
+    }
+    fun dismissThreadWriteReport() { _threadWriteReport.value = null }
+    fun setSwipeActions(actions: SwipeActions) {
+        saveSwipeActions(prefs, actions)
+        _swipeActions.value = actions
+    }
     fun deleteSideChat(target: ThreadTarget) = mutation("Could not delete the side chat. Check the thread list before trying again.") { client.deleteSideChat(target) }
-    fun undoSettlement(undo: SettlementUndo) = mutation("Could not undo settlement. Check the thread status.") { client.undoSettlement(undo) }
+    fun undoSettlement(undo: SettlementUndo) = mutation("Could not undo settlement. Check the thread status.") {
+        val titles = client.state.value.threads.associate { it.id to it.title }
+        val failures = client.undoSettlement(undo)
+        // One thread reads best as a notice; a bulk undo names the threads that stayed settled.
+        if (undo.count == 1) check(failures.isEmpty()) else _threadWriteReport.value = threadWriteReport(failures, titles::get)
+    }
     fun respond(id: String, decision: String, answers: Map<String,List<String>>) {
         if (!answerSubmissions.tryStart(id, state.value.selectedThreadId)) return
         mutation("Response outcome is uncertain. Check the request status before responding again.") {
@@ -2528,6 +2752,14 @@ class TrefoilViewModel internal constructor(
         val ids = if (launch == null) draft else draft.copy(threadId = launch.threadId, commandId = launch.commandId)
         // A thread started from an issue links it once after the launch; a request of another machine is dropped.
         drafts.start(issueStartController.take(state.value.environment?.id)?.let { ids.copy(issueLink = it) } ?: ids)
+        state.value.environment?.id?.let { envId ->
+            val draftKey = ComposerDraftKey.NewThread(envId, ids.projectId)
+            val staged = pendingSharedImages.value[draftKey].orEmpty()
+            if (staged.isNotEmpty()) {
+                pendingSharedImages.update { it - draftKey }
+                mergeComposerAttachments("$envId:draft:${ids.projectId}:${ids.threadId}", staged)
+            }
+        }
     }
     /** The composer draft for [key], including a NewThread draft that holds only sheet settings. */
     fun composerDraft(key: ComposerDraftKey): ComposerDraft? = composerDraftStore.get(key)
@@ -2789,6 +3021,10 @@ class TrefoilViewModel internal constructor(
     suspend fun refreshPullRequest(key: PullRequestKey) = client.refreshPullRequest(key)
     suspend fun loadPullRequestDiff(key: PullRequestKey, cursor: String?): PrDiffPage = client.loadPullRequestDiff(key, cursor)
     suspend fun loadPullRequestFilesViewed(key: PullRequestKey): PrFilesViewed = client.pullRequestFilesViewed(key)
+    suspend fun loadPullRequestArtifacts(key: PullRequestKey, page: Int, headSha: String?): PrArtifactsPage =
+        client.pullRequestArtifacts(key, page, headSha)
+    suspend fun loadPullRequestHtmlArtifact(key: PullRequestKey, number: Int, updatedAt: String, page: Int, headSha: String?): String =
+        client.pullRequestHtmlArtifact(key, number, updatedAt, page, headSha)
     /** Sent once on [viewModelScope]: closing the panel while a mark is in flight must not cancel it into an unknown outcome. */
     suspend fun setPullRequestFileViewed(key: PullRequestKey, path: String, viewed: Boolean) =
         viewModelScope.async { client.setPullRequestFileViewed(key, path, viewed) }.await()
@@ -2836,8 +3072,21 @@ class TrefoilViewModel internal constructor(
         vaultMutex.withLock {
             if (_environments.value.none { it.id == environment.id }) return@withLock
             save { saved -> saved.map { if (it.id == environment.id) it.copy(name = trimmed) else it } }
-            selectedEnvironment?.takeIf { it.id == environment.id }?.let { selectedEnvironment = it.copy(name = trimmed) }
+            fun SavedEnvironment?.relabelled() = if (this?.id == environment.id) this?.copy(name = trimmed) else this
+            selectedEnvironment = selectedEnvironment.relabelled()
+            resumeEnvironment = resumeEnvironment.relabelled()
+            autoReconnectEnvironment = autoReconnectEnvironment.relabelled()
+            reconnectWhenOnline = reconnectWhenOnline.relabelled()
+            liveEnvironment = liveEnvironment.relabelled()
             client.updateEnvironmentName(environment.id, trimmed)
+            client.renameEnvironment(environment.id, trimmed)
+        }
+    }
+    fun setEnvironmentPinned(environment: SavedEnvironment, pinned: Boolean) = action(l10n("Could not save the pin.", "无法保存置顶状态。")) {
+        initialized.await()
+        vaultMutex.withLock {
+            if (_environments.value.none { it.id == environment.id }) return@withLock
+            save { saved -> saved.map { if (it.id == environment.id) it.copy(pinned = pinned) else it } }
         }
     }
     fun forget(environment: SavedEnvironment) = action("Could not remove saved credentials.") {
@@ -2864,6 +3113,10 @@ class TrefoilViewModel internal constructor(
         }
         if (pendingOpen?.environmentId == environment.id) dropPendingOpen()
         composerDraftStore.clearEnvironment(environment.id)
+        pendingSharedImages.update { map ->
+            map.filterKeys { key -> !(key is ComposerDraftKey.NewThread && key.environmentId == environment.id) }
+        }
+        RecentSearchStore.get(getApplication()).clear(environment.id)
         if (drafts.environmentId == environment.id || state.value.environment?.id == environment.id) clearDraft()
         if (selectedEnvironment?.id == environment.id || state.value.environment?.id == environment.id) { cancelSsh(); keepAliveLatched = true; agentAlerts.cancelAll() }
         if (resumeEnvironment?.id == environment.id) resumeEnvironment = null
@@ -2882,6 +3135,7 @@ class TrefoilViewModel internal constructor(
             if (reconnectWhenOnline?.id == environment.id) reconnectWhenOnline = null
             client.forgetEnvironment(environment.id)
             shellCacheWriter.wipe(environment.id)
+            threadDiskCache.wipe(environment.id)
             fileDownloads.htmlRenders.evictEnvironment(environment.id)
             // Deleted before connection attempts run again: one queued behind this lock then finds no row and stops.
             initialized.await()
@@ -2899,6 +3153,7 @@ class TrefoilViewModel internal constructor(
         flushComposerDrafts()
         if (watermarkPersistJob?.isActive == true) flushThreadReadWatermarksNow()
         state.value.environment?.id?.let(shellCacheWriter::flush)
+        threadDiskCache.flushAll()
         if (!foreground) return
         screenSessions.pause()
         foreground = false
@@ -3032,7 +3287,13 @@ class TrefoilViewModel internal constructor(
         if (target != null && _sshLogin.value == null && !reconnectInFlight && !signInRejected(target.id) &&
             (state.value.connection != ConnectionStatus.Connected || state.value.environment?.id != target.id ||
                 (client.millisSinceLastPong()?.let { it > RETAINED_CONNECTION_FRESHNESS_MS } != false))) connect(target)
-        else if (environment != null && !reconnectInFlight && state.value.environment?.id == environment.id) refreshRetainedShell()
+        else if (environment != null && !reconnectInFlight && state.value.environment?.id == environment.id) {
+            refreshRetainedShell()
+            // A socket the device slept through answers nothing: find out quickly instead of waiting for the next heartbeat.
+            if (state.value.connection == ConnectionStatus.Connected && (client.millisSinceLastPong() ?: 0L) > RESUME_PROBE_AFTER_MS) {
+                verifyLink(resumed = true)
+            }
+        }
         // Set after any connect above (which clears notices), so the user learns why a page in their browser stopped
         // loading; once, and only while the machine it is about is the one shown. A loss published after this point is
         // announced by the stoppedNotices collector.
@@ -3187,6 +3448,8 @@ class TrefoilViewModel internal constructor(
         val afterNetworkChange = networkChangeEpoch == connectionEpoch
         networkChangeEpoch = null
         if (live.id != environmentId || !(foreground || keepAlive) || _working.value || _sshLogin.value != null) return
+        // During a server self-update restart, suppress noisy disconnect banners and let ServerUpdateController's silent nudge reconnect.
+        if (isServerUpdateRestarting(live.id)) return
         scheduleAutoReconnect(live, immediate = afterNetworkChange)
     }
 
@@ -3266,13 +3529,14 @@ class TrefoilViewModel internal constructor(
     }
 
     /** A failed check fails the connection inside the client; [connectionDropped] then reconnects through the plan. */
-    private fun verifyLink() {
+    private fun verifyLink(resumed: Boolean = false) {
         val epoch = connectionEpoch
         networkChangeEpoch = epoch
         linkCheckJob?.cancel()
         linkCheckJob = viewModelScope.launch {
             // A pong keeps this connection and its route; a later drop waits the normal backoff.
-            if (client.verifyLink(LINK_CHECK_TIMEOUT_MS) && networkChangeEpoch == epoch) networkChangeEpoch = null
+            val answered = if (resumed) client.verifyResumedLink(LINK_CHECK_TIMEOUT_MS) else client.verifyLink(LINK_CHECK_TIMEOUT_MS)
+            if (answered && networkChangeEpoch == epoch) networkChangeEpoch = null
         }
     }
 
@@ -3361,6 +3625,7 @@ class TrefoilViewModel internal constructor(
         if (closing != null) Thread({ closing.close() }, "trefoil-ssh-cleanup").apply { isDaemon = true; start() }
         // Taken now, written on the cache's own scope; nothing is captured after it.
         shellCacheWriter.close(state.value.environment?.id)
+        threadDiskCache.close()
         clientSlot.close()
     }
 
@@ -3515,18 +3780,24 @@ internal fun applyRouteHints(environments: List<SavedEnvironment>, hints: RouteH
     return if (updated == current) null else environments.map { if (it.id == current.id) updated else it }
 }
 
-/** The vault's learned routes for the same machine win over this copy's (re-pairing, or a copy older than the vault). */
+/** The vault's learned routes and pin for the same machine win over this copy's (re-pairing, or a copy older than the vault). */
 internal fun SavedEnvironment.withLearnedRoutesOf(environments: List<SavedEnvironment>): SavedEnvironment =
-    environments.firstOrNull { it.id == id }?.let { copy(routes = it.routes) } ?: this
+    environments.firstOrNull { it.id == id }?.let { copy(routes = it.routes, pinned = it.pinned) } ?: this
 
 /**
- * A saved machine reconnected as [configured], a copy taken before the network attempt: its name and SSH profile apply,
- * while routes, LAN HTTP consent and token stay the vault's current ones (a revoked consent is never granted again),
- * and a machine forgotten meanwhile is not re-created.
+ * A saved machine reconnected as [configured], a copy taken before the network attempt: its SSH profile applies, and its
+ * name when the attempt changed it from [nameAtStart] (else a rename made meanwhile stands), while routes, pin, LAN HTTP
+ * consent and token stay the vault's current ones (a revoked consent is never granted again), and a machine forgotten
+ * meanwhile is not re-created.
  */
-internal fun List<SavedEnvironment>.withReconnected(configured: SavedEnvironment): List<SavedEnvironment> = map { stored ->
+internal fun List<SavedEnvironment>.withReconnected(configured: SavedEnvironment, nameAtStart: String? = null): List<SavedEnvironment> = map { stored ->
     if (stored.id != configured.id) stored
-    else configured.copy(routes = stored.routes, allowInsecureHttp = stored.allowInsecureHttp).withTokenOf(stored)
+    else configured.copy(
+        name = if (configured.name == nameAtStart) stored.name else configured.name,
+        routes = stored.routes,
+        pinned = stored.pinned,
+        allowInsecureHttp = stored.allowInsecureHttp,
+    ).withTokenOf(stored)
 }
 
 /**
@@ -3608,6 +3879,25 @@ internal class MutationTrackingClient(private val inner: TrefoilClient, private 
 internal inline fun <T> AtomicInteger.tracked(block: () -> T): T {
     incrementAndGet()
     try { return block() } finally { decrementAndGet() }
+}
+
+/** [state] with a view-model [notice] shown as its error and local [working] as busy; [state] itself when neither applies. */
+internal fun withUiOverlays(state: ClientState, notice: String?, working: Boolean): ClientState =
+    if (notice == null && !working) state else state.copy(error = notice ?: state.error, busy = working || state.busy)
+
+private const val SWIPE_RIGHT_PREF = "threadSwipeRight"
+private const val SWIPE_LEFT_PREF = "threadSwipeLeft"
+
+internal fun loadSwipeActions(prefs: android.content.SharedPreferences): SwipeActions = SwipeActions(
+    right = SwipeAction.of(prefs.getString(SWIPE_RIGHT_PREF, null)),
+    left = SwipeAction.of(prefs.getString(SWIPE_LEFT_PREF, null)),
+)
+
+internal fun saveSwipeActions(prefs: android.content.SharedPreferences, actions: SwipeActions) {
+    prefs.edit()
+        .putString(SWIPE_RIGHT_PREF, actions.right.key)
+        .putString(SWIPE_LEFT_PREF, actions.left.key)
+        .apply()
 }
 
 private data class InboxSwitchSnapshot(

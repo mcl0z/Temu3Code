@@ -168,13 +168,23 @@ internal fun MachinesScreen(
     onOpenUsage: (() -> Unit)? = null,
     onRename: ((SavedEnvironment, String) -> Unit)? = null,
     hostResources: HostResourcesSnapshot? = null,
+    machineEdits: MachineEdits? = null,
 ) {
     val c = Tf.colors
     val extras = LocalMachineExtras.current
-    val effectiveRename = onRename ?: extras.onRename
+    val effectiveRename = machineEdits?.rename ?: onRename ?: extras.onRename
     val effectiveResources = hostResources ?: extras.hostResources
-    val pinnedIds = extras.pinnedEnvironmentIds
-    val onTogglePin = extras.onTogglePin
+    val pinnedIds = remember(saved, extras.pinnedEnvironmentIds) {
+        buildSet {
+            addAll(extras.pinnedEnvironmentIds)
+            saved.forEach { if (it.pinned) add(it.id) }
+        }
+    }
+    val onTogglePin: ((SavedEnvironment) -> Unit)? = when {
+        machineEdits != null -> { env -> machineEdits.setPinned(env, env.id !in pinnedIds) }
+        extras.onTogglePin != null -> extras.onTogglePin
+        else -> null
+    }
     val displaySaved = remember(saved, pinnedIds) { sortMachinesByPinned(saved, pinnedIds) }
     LaunchedEffect(state.environment?.id, state.connection) {
         if (state.connection == ConnectionStatus.Connected) extras.onRefreshHostResources?.invoke()
@@ -503,8 +513,9 @@ private fun MachineListCard(environment: SavedEnvironment, selected: Boolean, st
     val activeRoute = if (live) state.activeRoute else null
     val working = if (live) machineWorkingCount(state.threads) else 0
     val needsYou = if (live) state.threads.count { !it.archived && threadIndicator(it).kind in setOf("attention", "input") } else 0
+    val updatesAvailable = if (current) currentMachineUpdateCount(state) else 0
     val routeDesc = activeRoute?.let { tr("via ${routeKindLabel(it.kind)}", "通过 ${routeKindLabel(it.kind)}") }
-    val stateDesc = listOfNotNull(status.label, routeDesc).joinToString(tr(", ", "，"))
+    val stateDesc = listOfNotNull(status.label, routeDesc, if (updatesAvailable > 0) tr("updates available", "有可用更新") else null).joinToString(tr(", ", "，"))
     Row(
         modifier.fillMaxWidth().clip(shape).background(c.s1).border(if (selected) 2.dp else 1.dp, if (selected) c.accent else c.line, shape)
             .testTag("machine-list-card-${environment.id}")
@@ -513,17 +524,12 @@ private fun MachineListCard(environment: SavedEnvironment, selected: Boolean, st
             .padding(16.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        MachineAvatar(environment, status, size = 48.dp)
+        MachineAvatar(environment, status, size = 48.dp, updatesAvailable = updatesAvailable)
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(environment.name, Modifier.weight(1f, fill = false), style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (pinned) {
-                    Icon(
-                        Icons.Filled.PushPin,
-                        contentDescription = tr("Pinned", "已置顶"),
-                        modifier = Modifier.size(14.dp).testTag("machine-pin-badge-${environment.id}"),
-                        tint = c.accent,
-                    )
+                    PinnedMark(pinned = true, modifier = Modifier.testTag("machine-pin-badge-${environment.id}"))
                 }
             }
             Text(machineSubtitle(environment), style = TrefoilType.mono, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
@@ -557,14 +563,17 @@ private fun MachineCounts(working: Int, needsYou: Int, modifier: Modifier = Modi
     }
 }
 
-/** Device icon with the status dot (or spinner) cut into its bottom-end corner. */
+/** Device icon with the status dot (or spinner) cut into its bottom-end corner, and optional update dot at top-end. */
 @Composable
-private fun MachineAvatar(environment: SavedEnvironment, status: MachineStatus, size: Dp, cutoutColor: Color = Tf.colors.s1) {
+private fun MachineAvatar(environment: SavedEnvironment, status: MachineStatus, size: Dp, cutoutColor: Color = Tf.colors.s1, updatesAvailable: Int = 0) {
     val c = Tf.colors
     val big = size > 48.dp
     Box(Modifier.size(size)) {
         Box(Modifier.fillMaxSize().background(c.s2, RoundedCornerShape(if (big) 16.dp else 14.dp)), contentAlignment = Alignment.Center) {
             Icon(if (environment.ssh != null) TfIcons.Server else TfIcons.Desktop, null, Modifier.size(if (big) 28.dp else 24.dp), tint = c.text)
+        }
+        if (updatesAvailable > 0) {
+            UpdateDot(cutoutColor, Modifier.align(Alignment.TopEnd).offset(x = 2.dp, y = (-2).dp))
         }
         Box(Modifier.align(Alignment.BottomEnd).offset(if (status.inProgress) 4.dp else 2.dp, if (status.inProgress) 4.dp else 2.dp)
             .size(if (status.inProgress) 18.dp else 12.dp).background(cutoutColor, CircleShape), contentAlignment = Alignment.Center) {
@@ -595,17 +604,12 @@ private fun MachineInspector(
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                MachineAvatar(environment, status, size = 56.dp, cutoutColor = if (c.hasBackdrop) c.s1 else c.bg)
+                MachineAvatar(environment, status, size = 56.dp, cutoutColor = if (c.hasBackdrop) c.s1 else c.bg, updatesAvailable = if (current) currentMachineUpdateCount(state) else 0)
                 Column(Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(environment.name, Modifier.weight(1f, fill = false).semantics { heading() }, style = MaterialTheme.typography.headlineSmall, color = c.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         if (pinned) {
-                            Icon(
-                                Icons.Filled.PushPin,
-                                contentDescription = tr("Pinned", "已置顶"),
-                                modifier = Modifier.size(18.dp).testTag("machine-inspector-pin-badge"),
-                                tint = c.accent,
-                            )
+                            PinnedMark(pinned = true, modifier = Modifier.size(18.dp).testTag("machine-inspector-pin-badge"))
                         }
                     }
                     Text(machineSubtitle(environment), style = TrefoilType.mono, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
@@ -663,11 +667,37 @@ private fun MachineInspector(
                 if (resourcesLine != null) HostResourcesStrip(resourcesLine, Modifier.fillMaxWidth())
             }
             val card = RoundedCornerShape(16.dp)
+            val newServerUpdate = LocalServerUpdate.current?.takeIf { current && it.appliesTo(environment.id) }
+            val newProviderUpdate = LocalProviderUpdate.current?.takeIf { current && live }
+            val newAgentRows = newProviderUpdate?.rowsFor(environment.id, state.providers).orEmpty()
+            val showNewAgents = newProviderUpdate != null && newAgentRows.isNotEmpty()
+            if (newServerUpdate != null) {
+                ServerUpdateSection(
+                    environment = environment,
+                    live = live && state.shellLive,
+                    ui = newServerUpdate,
+                    modifier = Modifier.fillMaxWidth().testTag("server-update-card"),
+                )
+            }
+            if (showNewAgents && newProviderUpdate != null) {
+                AgentUpdatesSection(
+                    environmentName = environment.name,
+                    rows = newAgentRows,
+                    live = state.shellLive,
+                    canManage = state.canManageProviders,
+                    ui = newProviderUpdate,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
             RoutesSection(environment, activeRoute, onAllowLocalHttp, Modifier.fillMaxWidth().clip(card).background(c.s1).border(1.dp, c.line, card).padding(horizontal = 20.dp, vertical = 18.dp), enabled = !state.busy)
-            if (live) {
+            if (live && (newServerUpdate == null || !showNewAgents)) {
                 val extras = LocalMachineExtras.current
                 val envServerUpdate = extras.serverUpdate.takeIf { it.environmentId == null || it.environmentId == environment.id } ?: ServerUpdateUiState()
-                val statusBanner = extras.providerNotice ?: envServerUpdate.notice
+                val statusBanner = when {
+                    !showNewAgents && !extras.providerNotice.isNullOrBlank() -> extras.providerNotice
+                    newServerUpdate == null && !envServerUpdate.notice.isNullOrBlank() -> envServerUpdate.notice
+                    else -> null
+                }
                 if (!statusBanner.isNullOrBlank()) {
                     Text(
                         text = statusBanner,
@@ -676,21 +706,25 @@ private fun MachineInspector(
                         modifier = Modifier.padding(horizontal = 4.dp),
                     )
                 }
-                T3ServerUpdateSection(
-                    state = state,
-                    updateState = envServerUpdate,
-                    onCheckUpdate = extras.onCheckServerUpdate,
-                    onApplyUpdate = extras.onApplyServerUpdate,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                MachineProvidersSection(
-                    state = state,
-                    busyKeys = extras.providerActionBusy,
-                    onRefreshProviders = extras.onRefreshProviders,
-                    onUpdateProvider = extras.onUpdateProvider,
-                    onUpdateAllProviders = extras.onUpdateAllProviders,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                if (newServerUpdate == null) {
+                    T3ServerUpdateSection(
+                        state = state,
+                        updateState = envServerUpdate,
+                        onCheckUpdate = extras.onCheckServerUpdate,
+                        onApplyUpdate = extras.onApplyServerUpdate,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (!showNewAgents) {
+                    MachineProvidersSection(
+                        state = state,
+                        busyKeys = extras.providerActionBusy,
+                        onRefreshProviders = extras.onRefreshProviders,
+                        onUpdateProvider = extras.onUpdateProvider,
+                        onUpdateAllProviders = extras.onUpdateAllProviders,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         }
         }
@@ -1084,6 +1118,11 @@ private fun MachineCard(
     val c = Tf.colors
     var menu by remember { mutableStateOf(false) }
     var showRoutes by rememberSaveable(environment.id) { mutableStateOf(routesExpanded) }
+    var showServerUpdate by rememberSaveable(environment.id) { mutableStateOf(false) }
+    val serverUpdate = LocalServerUpdate.current?.takeIf { current && it.appliesTo(environment.id) }
+    val providerUpdate = LocalProviderUpdate.current
+    val agentRows = if (current && state.connection == ConnectionStatus.Connected) providerUpdate?.rowsFor(environment.id, state.providers).orEmpty() else emptyList()
+    val updatesAvailable = if (current) updatesAvailableCount(environment.id, state.connection == ConnectionStatus.Connected, serverUpdate, agentRows) else 0
     val icon = if (environment.ssh != null) TfIcons.Server else TfIcons.Desktop
     val live = current && state.connection == ConnectionStatus.Connected
     val shape = RoundedCornerShape(20.dp)
@@ -1094,7 +1133,7 @@ private fun MachineCard(
     val hover = remember { MutableInteractionSource() }
     val hovered by hover.collectIsHoveredAsState()
     val routeDesc = activeRoute?.let { tr("via ${routeKindLabel(it.kind)}", "通过 ${routeKindLabel(it.kind)}") }
-    val cardStateDesc = listOfNotNull(status.label, routeDesc).joinToString(tr(", ", "，"))
+    val cardStateDesc = listOfNotNull(status.label, routeDesc, if (updatesAvailable > 0) tr("updates available", "有可用更新") else null).joinToString(tr(", ", "，"))
     val routesStateDesc = if (showRoutes) tr("Expanded", "已展开") else tr("Collapsed", "已折叠")
     Column(modifier.fillMaxWidth().clip(shape).background(c.s1).hoverable(hover).background(if (hovered) c.s2.copy(alpha = .55f) else Color.Transparent)
         .onSecondaryPress(enabled = !state.busy) { menu = true }.border(if (current) 2.dp else 1.dp, if (current) c.accent else c.line, shape)) {
@@ -1107,6 +1146,9 @@ private fun MachineCard(
     ) {
         Box(Modifier.size(48.dp)) {
             Box(Modifier.fillMaxSize().background(c.s2, RoundedCornerShape(14.dp)), contentAlignment = Alignment.Center) { Icon(icon, null, tint = c.text) }
+            if (updatesAvailable > 0) {
+                UpdateDot(c.s1, Modifier.align(Alignment.TopEnd).offset(x = 2.dp, y = (-2).dp))
+            }
             Box(Modifier.align(Alignment.BottomEnd).offset(if (status.inProgress) 4.dp else 2.dp, if (status.inProgress) 4.dp else 2.dp)
                 .size(if (status.inProgress) 18.dp else 12.dp).background(c.s1, CircleShape), contentAlignment = Alignment.Center) {
                 MachineStatusIndicator(status, size = 8.dp)
@@ -1116,12 +1158,7 @@ private fun MachineCard(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(environment.name, Modifier.weight(1f, fill = false), style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (pinned) {
-                    Icon(
-                        Icons.Filled.PushPin,
-                        contentDescription = tr("Pinned", "已置顶"),
-                        modifier = Modifier.size(14.dp).testTag("machine-pin-badge-${environment.id}"),
-                        tint = c.accent,
-                    )
+                    PinnedMark(pinned = true, modifier = Modifier.testTag("machine-pin-badge-${environment.id}"))
                 }
             }
             Text(machineSubtitle(environment), style = TrefoilType.mono, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
@@ -1145,7 +1182,19 @@ private fun MachineCard(
         Box {
             TfIconButton(TfIcons.More, tr("Options for ${environment.name}", "${environment.name} 的选项"), { menu = true }, Modifier.size(if (roomy) 48.dp else 40.dp), iconSize = 20.dp, tint = c.muted)
             DropdownMenu(menu, { menu = false }, containerColor = c.sheet, shape = RoundedCornerShape(16.dp)) {
-                MachineMenuItems(current, state, onDisconnect, onForget, close = { menu = false }, onRename = onRename, pinned = pinned, onTogglePin = onTogglePin)
+                MachineMenuItems(
+                    current = current,
+                    state = state,
+                    onDisconnect = onDisconnect,
+                    onForget = onForget,
+                    close = { menu = false },
+                    onRename = onRename,
+                    pinned = pinned,
+                    onTogglePin = onTogglePin,
+                    onServerUpdate = if (serverUpdate != null || agentRows.isNotEmpty()) ({ showServerUpdate = true }) else null,
+                    agentsToo = agentRows.isNotEmpty(),
+                    updatesAvailable = updatesAvailable,
+                )
             }
         }
     }
@@ -1169,6 +1218,17 @@ private fun MachineCard(
     }
     if (showRoutes) RoutesSection(environment, activeRoute, onAllowLocalHttp, Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), enabled = !state.busy)
     }
+    if (showServerUpdate && (serverUpdate != null || agentRows.isNotEmpty())) {
+        ServerUpdateDialog(
+            environment = environment,
+            live = live && state.shellLive,
+            ui = serverUpdate,
+            agents = providerUpdate?.takeIf { agentRows.isNotEmpty() },
+            agentRows = agentRows,
+            canManageAgents = state.canManageProviders,
+            onClose = { showServerUpdate = false },
+        )
+    }
 }
 
 /** Items of the machine card overflow menu; split out so previews can render them without a popup window. */
@@ -1179,8 +1239,23 @@ internal fun ColumnScope.MachineMenuItems(
     onRename: (() -> Unit)? = null,
     pinned: Boolean = false,
     onTogglePin: (() -> Unit)? = null,
+    onServerUpdate: (() -> Unit)? = null,
+    agentsToo: Boolean = false,
+    updatesAvailable: Int = 0,
 ) {
     val c = Tf.colors
+    if (current && onServerUpdate != null) {
+        if (updatesAvailable > 0) {
+            DropdownMenuItem(
+                text = { Text(tr("Updates available…", "有可用更新…"), color = c.blue, fontWeight = FontWeight.Medium) },
+                leadingIcon = { Icon(TfIcons.Refresh, null, Modifier.size(20.dp), tint = c.blue) },
+                onClick = { close(); onServerUpdate() },
+            )
+        } else {
+            ServerUpdateMenuItem(agentsToo) { close(); onServerUpdate() }
+        }
+    }
+    if (current) McpSettingsMenuItem(state, close)
     if (current) DropdownMenuItem(
         text = { Text(tr("Disconnect", "断开")) }, leadingIcon = { Icon(TfIcons.Disconnect, null, Modifier.size(20.dp)) },
         onClick = { close(); onDisconnect() })

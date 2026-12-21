@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.ui.addproject.*
 import com.tajchert.trefoil.ui.platform.platformKeyRepeatCount
 import com.tajchert.trefoil.core.session.ComposerDraft
 import com.tajchert.trefoil.core.session.ComposerDraftDiscard
@@ -225,6 +226,7 @@ internal fun NewThreadSheet(
     scopedMachineIds: Set<String> = emptySet(),
     machineStatuses: List<InboxMachineStatus> = emptyList(),
     onSwitchMachine: ((SavedEnvironment) -> Unit)? = null,
+    projectAdd: ProjectAddUi = ProjectAddUi(),
 ) {
     // Today's bottom sheet below 600dp; a centred dialog above: 520dp in one column up to 839dp, 720x520dp in two panes from 840dp.
     val twoPane = windowSizeDp().width >= AdaptiveSpec.ExpandedMinWidth.dp
@@ -243,6 +245,7 @@ internal fun NewThreadSheet(
             scopedMachineIds = scopedMachineIds,
             machineStatuses = machineStatuses,
             onSwitchMachine = onSwitchMachine,
+            projectAdd = projectAdd,
         )
     }
 }
@@ -263,6 +266,8 @@ internal fun NewThreadSheetContent(
     scopedMachineIds: Set<String> = emptySet(),
     machineStatuses: List<InboxMachineStatus> = emptyList(),
     onSwitchMachine: ((SavedEnvironment) -> Unit)? = null,
+    /** The "Add project" entry, its result and the clone banner; hidden without actions. */
+    projectAdd: ProjectAddUi = ProjectAddUi(),
 ) {
     val c = Tf.colors
     val extras = LocalConversationExtras.current
@@ -486,7 +491,19 @@ internal fun NewThreadSheetContent(
             projectId = matchedId
         }
     }
-    val canStart = state.canLaunchThreads && !state.busy && !launchingProject && !isSwitchingMachine && hasDirectory && model != null
+    // A project just added via AddProjectSheet: select it, carrying the typed prompt over like any other pick.
+    val added = projectAdd.state.added?.takeIf { it.environmentId == environmentId }
+    LaunchedEffect(added, loaded, state.projects) {
+        if (added == null || !loaded) return@LaunchedEffect
+        val target = state.projects.firstOrNull { it.id == added.projectId } ?: return@LaunchedEffect
+        pickDirectory(target.path, target.id)
+        collapsePicker()
+        projectAdd.actions?.consumeAdded()
+    }
+    val clone = matchedProject?.let { state.unfinishedClone(it.id) }
+    // Until the clone stream has answered on this connection, an unfinished clone of the project is unknown: hold Start.
+    val cloneStatusLoading = matchedProject != null && state.addProjectConfig?.cloneSupported == true && !state.projectClonesLoaded
+    val canStart = state.canLaunchThreads && !state.busy && !launchingProject && !isSwitchingMachine && hasDirectory && model != null && clone == null && !cloneStatusLoading
     // Ctrl/Meta+Enter starts the thread exactly as the Start button does, under the same rule, once: a held key or a second press does nothing.
     var startedByKey by remember { mutableStateOf(false) }
     // The field edits a TextFieldValue that follows the prompt (as the message box does), so the key handler can see an IME composition.
@@ -603,6 +620,9 @@ internal fun NewThreadSheetContent(
             }
         }
     }
+    val addProjectEntry: @Composable (Modifier) -> Unit = { entryModifier ->
+        projectAdd.actions?.let { actions -> AddProjectEntry(state, actions::open, entryModifier) }
+    }
     val directoryPicker: @Composable () -> Unit = {
         machineSelector(false)
         Row(Modifier.fillMaxWidth().padding(start = 4.dp).heightIn(min = 32.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -618,19 +638,22 @@ internal fun NewThreadSheetContent(
                 if (target != null) {
                     SelectedDirectoryPill(target, matchedProject) { pickerCollapsed = false }
                 } else {
-                    key(environmentId) {
-                        WorkingDirectoryPicker(
-                            projects = state.projects,
-                            activity = activity,
-                            now = now,
-                            selectedDirectory = selectedDirectory,
-                            createIfMissing = createIfMissing,
-                            onCreateIfMissingChange = { createIfMissing = it },
-                            onSelectDirectory = { path, id -> pickDirectory(path, id); collapsePicker() },
-                            onBrowseFilesystem = extras.onBrowseFilesystem,
-                            compactColumn = false,
-                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                        )
+                    Column(Modifier.fillMaxWidth()) {
+                        key(environmentId) {
+                            WorkingDirectoryPicker(
+                                projects = state.projects,
+                                activity = activity,
+                                now = now,
+                                selectedDirectory = selectedDirectory,
+                                createIfMissing = createIfMissing,
+                                onCreateIfMissingChange = { createIfMissing = it },
+                                onSelectDirectory = { path, id -> pickDirectory(path, id); collapsePicker() },
+                                onBrowseFilesystem = extras.onBrowseFilesystem,
+                                compactColumn = false,
+                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                            )
+                        }
+                        addProjectEntry(Modifier.padding(top = 4.dp))
                     }
                 }
             }
@@ -663,14 +686,19 @@ internal fun NewThreadSheetContent(
                         onSelectDirectory = { path, id -> pickDirectory(path, id) },
                         onBrowseFilesystem = extras.onBrowseFilesystem,
                         compactColumn = true,
-                        modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp).padding(bottom = 10.dp),
+                        modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
                     )
                 }
+                addProjectEntry(Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
             }
         }
     }
 
     val editor: @Composable (Dp, Boolean) -> Unit = { top, collapsesPicker ->
+        if (clone != null) {
+            ProjectCloneBanner(state, clone, matchedProject?.title.orEmpty(), projectAdd, Modifier.padding(top = top))
+        }
+        val editorGap = if (clone != null) 8.dp else top
         val activeSlash = if (!state.busy && !launchingProject && loaded && promptValue.selection.collapsed) {
             detectSlashTrigger(promptValue.text, promptValue.selection.end)
         } else null
@@ -680,7 +708,7 @@ internal fun NewThreadSheetContent(
             else buildSlashMenuItems(activeSlash, state, previewDraft, hasAttachments = false, cwd = selectedDirectory, templates = sheetTemplates)
         }
         if (activeSlash != null && (sheetSlashItems.isNotEmpty() || sheetSlashScanning)) {
-            Box(Modifier.padding(top = top)) {
+            Box(Modifier.padding(top = editorGap)) {
                 SlashCommandMenu(
                     items = sheetSlashItems,
                     onSelect = { item ->
@@ -706,7 +734,7 @@ internal fun NewThreadSheetContent(
                 )
             }
         }
-        Column(Modifier.padding(top = if (activeSlash != null && (sheetSlashItems.isNotEmpty() || sheetSlashScanning)) 0.dp else top).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(c.s1).border(1.dp, c.line, RoundedCornerShape(24.dp))) {
+        Column(Modifier.padding(top = if (activeSlash != null && (sheetSlashItems.isNotEmpty() || sheetSlashScanning)) 0.dp else editorGap).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(c.s1).border(1.dp, c.line, RoundedCornerShape(24.dp))) {
             val promptEditable = !state.busy && !launchingProject && loaded
             val promptStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 17.sp, lineHeight = 24.sp)
             val promptColors = TextFieldDefaults.colors(
@@ -744,7 +772,11 @@ internal fun NewThreadSheetContent(
                 )
             }
             Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 8.dp, top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                Spacer(Modifier.weight(1f))
+                when {
+                    clone != null -> Text(CLONE_HOLD, Modifier.weight(1f).padding(start = 8.dp).testTag("clone-hold-notice"), style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.amber)
+                    cloneStatusLoading -> Text(CLONE_STATUS_HOLD, Modifier.weight(1f).padding(start = 8.dp).testTag("clone-status-hold-notice"), style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.muted)
+                    else -> Spacer(Modifier.weight(1f))
+                }
                 val startLabel = tr("Start", "开始")
                 TfTooltip(startLabel) { FilledIconButton(
                     onClick = ::launchThread, enabled = canStart, modifier = Modifier.size(48.dp).focusRing().handPointer(canStart),
@@ -896,6 +928,33 @@ internal fun NewThreadSheetContent(
             titleRow()
             directoryPicker()
             editor(16.dp, true)
+        }
+    }
+    if (projectAdd.actions != null && projectAdd.state.flow != null) {
+        AddProjectSheet(state, projectAdd)
+    }
+}
+
+/** "Add project" under the project/directory picker; explains why when the connection cannot add one. */
+@Composable
+private fun AddProjectEntry(state: ClientState, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val c = Tf.colors
+    val enabled = state.canCreateProjects
+    val reason = when {
+        enabled -> null
+        !state.addProjectOnline -> tr("Offline or out of date. Changes wait for a live connection.", "离线或状态已过期，恢复实时连接后再操作。")
+        else -> tr("This connection cannot add projects.", "当前连接无添加项目权限。")
+    }
+    Row(
+        modifier.fillMaxWidth().heightIn(min = 44.dp).clip(RoundedCornerShape(12.dp)).focusRing().handPointer(enabled)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick).semantics(mergeDescendants = true) {}.testTag("add-project-entry")
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(TfIcons.Plus, null, Modifier.size(18.dp), tint = if (enabled) c.accent else c.muted)
+        Column(Modifier.weight(1f)) {
+            Text(tr("Add project", "添加项目"), style = TrefoilType.meta.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium), color = if (enabled) c.accent else c.muted)
+            reason?.let { Text(it, style = TrefoilType.meta, color = c.muted) }
         }
     }
 }

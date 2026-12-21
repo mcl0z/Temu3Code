@@ -15,10 +15,13 @@ import com.tajchert.trefoil.security.EnvironmentStore
 import com.tajchert.trefoil.security.EnvironmentWrites
 import com.tajchert.trefoil.ui.*
 import com.tajchert.trefoil.ui.AttachmentUploadProgress as UiAttachmentUploadProgress
+import com.tajchert.trefoil.ui.addproject.AddProjectController
+import com.tajchert.trefoil.ui.files.WorkspaceFilesCoordinator
 import com.tajchert.trefoil.ui.settings.ClientAppearanceSettings
 import com.tajchert.trefoil.ui.platform.platformElapsedRealtime
 import com.tajchert.trefoil.ui.platform.platformOpenExternalUrl
 import com.tajchert.trefoil.ui.ports.PortForwardCoordinator
+import com.tajchert.trefoil.ui.pr.PullRequestListCoordinator
 import com.tajchert.trefoil.ui.pr.PullRequestSender
 import com.tajchert.trefoil.ui.screens.ScreenSessionCoordinator
 import java.awt.RenderingHints
@@ -110,6 +113,10 @@ internal class DesktopAppModel(
     val promptTemplateChipsVisible: StateFlow<Boolean> = _promptTemplateChipsVisible.asStateFlow()
     private val _pinnedEnvironmentIds = MutableStateFlow(loadPinnedEnvironmentIds())
     val pinnedEnvironmentIds: StateFlow<Set<String>> = _pinnedEnvironmentIds.asStateFlow()
+    private val _swipeActions = MutableStateFlow(loadSwipeActions())
+    val swipeActions: StateFlow<SwipeActions> = _swipeActions.asStateFlow()
+    private val _threadWriteReport = MutableStateFlow<String?>(null)
+    val threadWriteReport: StateFlow<String?> = _threadWriteReport.asStateFlow()
     private val _scopedMachineIds = MutableStateFlow(loadCsvSetPref("scoped_machines"))
     val scopedMachineIds: StateFlow<Set<String>> = _scopedMachineIds.asStateFlow()
     private val _pinnedBrowserHeaderThreads = MutableStateFlow(loadCsvSetPref("pinned_browser_header_threads"))
@@ -172,8 +179,8 @@ internal class DesktopAppModel(
     val providerActionBusy: StateFlow<Set<String>> = _providerActionBusy.asStateFlow()
     private val _settingsNotice = MutableStateFlow<String?>(null)
     val settingsNotice: StateFlow<String?> = _settingsNotice.asStateFlow()
-    private val _serverUpdate = MutableStateFlow(com.tajchert.trefoil.ui.ServerUpdateUiState())
-    val serverUpdate: StateFlow<com.tajchert.trefoil.ui.ServerUpdateUiState> = _serverUpdate.asStateFlow()
+    private val _serverUpdateLegacy = MutableStateFlow(com.tajchert.trefoil.ui.ServerUpdateUiState())
+    val serverUpdateLegacy: StateFlow<com.tajchert.trefoil.ui.ServerUpdateUiState> = _serverUpdateLegacy.asStateFlow()
 
     private fun loadAppearanceSettings(): ClientAppearanceSettings {
         val keys = ClientAppearanceSettings().toWireMap().keys
@@ -219,6 +226,23 @@ internal class DesktopAppModel(
         prefs.setBoolean("prompt_template_chips_visible", visible)
     }
 
+    private fun loadSwipeActions(): SwipeActions = SwipeActions(
+        right = SwipeAction.of(prefs.getString(KEY_SWIPE_RIGHT)),
+        left = SwipeAction.of(prefs.getString(KEY_SWIPE_LEFT)),
+    )
+
+    fun setSwipeActions(actions: SwipeActions) {
+        _swipeActions.value = actions
+        prefs.edit { map ->
+            map[KEY_SWIPE_RIGHT] = actions.right.key
+            map[KEY_SWIPE_LEFT] = actions.left.key
+        }
+    }
+
+    fun dismissThreadWriteReport() {
+        _threadWriteReport.value = null
+    }
+
     private fun loadPinnedEnvironmentIds(): Set<String> =
         prefs.getString("pinned_environments")?.split(',')?.map { it.trim() }?.filterTo(LinkedHashSet()) { it.isNotEmpty() } ?: emptySet()
 
@@ -228,9 +252,21 @@ internal class DesktopAppModel(
     }
 
     fun togglePinEnvironment(environment: SavedEnvironment) {
-        val current = _pinnedEnvironmentIds.value
-        val next = if (environment.id in current) current - environment.id else current + environment.id
-        persistPinnedEnvironmentIds(next)
+        val currentlyPinned = environment.pinned || environment.id in _pinnedEnvironmentIds.value
+        setEnvironmentPinned(environment, !currentlyPinned)
+    }
+
+    fun setEnvironmentPinned(environment: SavedEnvironment, pinned: Boolean) = action(l10n("Could not update pin state.", "无法更新置顶状态。")) {
+        initialized.await()
+        vaultMutex.withLock {
+            if (_environments.value.none { it.id == environment.id }) return@withLock
+            save { saved -> saved.map { if (it.id == environment.id) it.copy(pinned = pinned) else it } }
+            selectedEnvironment?.takeIf { it.id == environment.id }?.let { selectedEnvironment = it.copy(pinned = pinned) }
+            liveEnvironment?.takeIf { it.id == environment.id }?.let { liveEnvironment = it.copy(pinned = pinned) }
+            val current = _pinnedEnvironmentIds.value
+            val next = if (pinned) current + environment.id else current - environment.id
+            if (next != current) persistPinnedEnvironmentIds(next)
+        }
     }
 
     fun setScopedMachines(ids: Set<String>) {
@@ -655,21 +691,21 @@ internal class DesktopAppModel(
     fun checkServerUpdate() {
         val currentState = state.value
         val envId = currentState.environment?.id
-        if (_serverUpdate.value.checking || _serverUpdate.value.updating) return
+        if (_serverUpdateLegacy.value.checking || _serverUpdateLegacy.value.updating) return
         val currentVersion = currentState.serverVersion
         val spec = if (currentVersion?.contains("-nightly", ignoreCase = true) == true) "nightly" else "latest"
         scope.launch {
             _settingsNotice.value = null
-            _serverUpdate.value = com.tajchert.trefoil.ui.ServerUpdateUiState(
+            _serverUpdateLegacy.value = com.tajchert.trefoil.ui.ServerUpdateUiState(
                 environmentId = envId,
                 checking = true,
-                availableRelease = _serverUpdate.value.takeIf { it.environmentId == envId }?.availableRelease,
+                availableRelease = _serverUpdateLegacy.value.takeIf { it.environmentId == envId }?.availableRelease,
             )
             try {
                 val release = client.checkServerUpdate(spec)
                 if (state.value.environment?.id != envId) return@launch
                 val hasNew = currentVersion.isNullOrBlank() || release.version != currentVersion
-                _serverUpdate.value = com.tajchert.trefoil.ui.ServerUpdateUiState(
+                _serverUpdateLegacy.value = com.tajchert.trefoil.ui.ServerUpdateUiState(
                     environmentId = envId,
                     checking = false,
                     availableRelease = if (hasNew) release else null,
@@ -682,13 +718,13 @@ internal class DesktopAppModel(
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (state.value.environment?.id == envId) {
-                    _serverUpdate.value = _serverUpdate.value.copy(
+                    _serverUpdateLegacy.value = _serverUpdateLegacy.value.copy(
                         environmentId = envId,
                         checking = false,
                         notice = e.message ?: l10n("Could not check for updates.", "检查更新失败。"),
                     )
-                } else if (_serverUpdate.value.environmentId == envId) {
-                    _serverUpdate.value = _serverUpdate.value.copy(checking = false)
+                } else if (_serverUpdateLegacy.value.environmentId == envId) {
+                    _serverUpdateLegacy.value = _serverUpdateLegacy.value.copy(checking = false)
                 }
             }
         }
@@ -697,11 +733,11 @@ internal class DesktopAppModel(
     fun applyServerUpdate() {
         val currentState = state.value
         val envId = currentState.environment?.id
-        val release = _serverUpdate.value.takeIf { it.environmentId == envId }?.availableRelease ?: return
-        if (_serverUpdate.value.updating || _serverUpdate.value.checking) return
+        val release = _serverUpdateLegacy.value.takeIf { it.environmentId == envId }?.availableRelease ?: return
+        if (_serverUpdateLegacy.value.updating || _serverUpdateLegacy.value.checking) return
         scope.launch {
             _settingsNotice.value = null
-            _serverUpdate.value = _serverUpdate.value.copy(
+            _serverUpdateLegacy.value = _serverUpdateLegacy.value.copy(
                 environmentId = envId,
                 updating = true,
                 notice = l10n("Updating T3 Code to ${release.version}…", "正在更新 T3 Code 至 ${release.version}…"),
@@ -711,7 +747,7 @@ internal class DesktopAppModel(
                     client.updateServer(release.version, release.databaseMigration)
                 }
                 if (state.value.environment?.id == envId) {
-                    _serverUpdate.value = com.tajchert.trefoil.ui.ServerUpdateUiState(
+                    _serverUpdateLegacy.value = com.tajchert.trefoil.ui.ServerUpdateUiState(
                         environmentId = envId,
                         updating = false,
                         availableRelease = null,
@@ -720,19 +756,19 @@ internal class DesktopAppModel(
                             else -> l10n("Updating server to ${res.targetVersion}. Reconnecting shortly…", "已触发更新至 ${res.targetVersion}，服务端正在重启…")
                         },
                     )
-                } else if (_serverUpdate.value.environmentId == envId) {
-                    _serverUpdate.value = _serverUpdate.value.copy(updating = false)
+                } else if (_serverUpdateLegacy.value.environmentId == envId) {
+                    _serverUpdateLegacy.value = _serverUpdateLegacy.value.copy(updating = false)
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (state.value.environment?.id == envId) {
-                    _serverUpdate.value = _serverUpdate.value.copy(
+                    _serverUpdateLegacy.value = _serverUpdateLegacy.value.copy(
                         environmentId = envId,
                         updating = false,
                         notice = e.message ?: l10n("Server update failed.", "更新服务端失败。"),
                     )
-                } else if (_serverUpdate.value.environmentId == envId) {
-                    _serverUpdate.value = _serverUpdate.value.copy(updating = false)
+                } else if (_serverUpdateLegacy.value.environmentId == envId) {
+                    _serverUpdateLegacy.value = _serverUpdateLegacy.value.copy(updating = false)
                 }
             }
         }
@@ -935,6 +971,33 @@ internal class DesktopAppModel(
     val issueStart = issueStartController.request
     val screenSessions = ScreenSessionCoordinator(scope, clientSlot)
     val fileDownloads = FileDownloadCoordinator(scope, clientSlot, downloadStore)
+    val workspaceFiles = WorkspaceFilesCoordinator(scope, clientSlot)
+    val pullRequestList = PullRequestListCoordinator(scope, clientSlot)
+    val addProject = AddProjectController(
+        scope = scope,
+        client = clientSlot,
+        track = { block -> mutationsInFlight.tracked { block() } },
+        notify = { _notice.value = it },
+    )
+    val mcpSettings = McpSettingsController(
+        scope = scope,
+        client = clientSlot,
+        track = { block -> mutationsInFlight.tracked { block() } },
+    )
+    private val serverUpdateAutoCheckStore = DesktopServerUpdateAutoCheckStore(prefs)
+    val serverUpdate = ServerUpdateController(
+        scope = scope,
+        client = clientSlot,
+        track = { block -> mutationsInFlight.tracked { block() } },
+        nudgeReconnect = ::nudgeServerReconnect,
+        autoCheckStore = serverUpdateAutoCheckStore,
+    )
+    val serverMaintenance: StateFlow<ServerMaintenance?> = serverUpdate.maintenance
+    val providerUpdate = ProviderUpdateController(
+        scope = scope,
+        client = clientSlot,
+        track = { block -> mutationsInFlight.tracked { block() } },
+    )
     val portForwards = PortForwardCoordinator(scope, clientSlot, clock = ::platformElapsedRealtime) { _notice.value = it }
     val handoff = HandoffController(scope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } }, notify = { _notice.value = it })
     val peerLinks = PeerLinksController(
@@ -1028,7 +1091,22 @@ internal class DesktopAppModel(
     private val initialized = scope.async {
         try {
             vaultMutex.withLock {
-                _environments.value = withContext(Dispatchers.IO) { environmentWrites.load() }
+                val loaded = withContext(Dispatchers.IO) { environmentWrites.load() }
+                val legacyPins = _pinnedEnvironmentIds.value
+                val migrated = if (legacyPins.isNotEmpty() && loaded.any { !it.pinned && it.id in legacyPins }) {
+                    withContext(Dispatchers.IO) {
+                        environmentWrites.write(newPairing = false) { current ->
+                            current.map { env -> if (!env.pinned && env.id in legacyPins) env.copy(pinned = true) else env }
+                        }
+                    }
+                } else {
+                    loaded
+                }
+                _environments.value = migrated
+                val pinnedIds = migrated.mapNotNullTo(LinkedHashSet()) { if (it.pinned) it.id else null }
+                if (pinnedIds != _pinnedEnvironmentIds.value) {
+                    persistPinnedEnvironmentIds(pinnedIds)
+                }
             }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { _notice.value = l10n("Saved credentials could not be unlocked.", "无法解锁已保存的凭据。") }
@@ -2167,7 +2245,21 @@ internal class DesktopAppModel(
         if (target.environmentId != state.value.environment?.id && inboxController.threadActionOnPooled(target, operation, value)) return@mutation
         client.threadAction(target, operation, value)
     }
-    fun undoSettlement(undo: SettlementUndo) = mutation(l10n("Could not undo settlement.", "无法撤销归档。")) { client.undoSettlement(undo) }
+    fun writeThreads(writes: List<ThreadWrite>) {
+        if (writes.isEmpty()) return
+        val titles = state.value.threads.associate { it.id to it.title }
+        mutation(l10n("Could not update threads.", "无法更新对话。")) {
+            val failures = client.writeThreads(writes)
+            threadWriteReport(failures) { titles[it] }?.let { _threadWriteReport.value = it }
+        }
+    }
+    fun undoSettlement(undo: SettlementUndo) {
+        val titles = state.value.threads.associate { it.id to it.title }
+        mutation(l10n("Could not undo settlement.", "无法撤销归档。")) {
+            val failures = client.undoSettlement(undo)
+            threadWriteReport(failures) { titles[it] }?.let { _threadWriteReport.value = it }
+        }
+    }
     fun respond(id: String, decision: String, answers: Map<String, List<String>>) = mutation(l10n("Could not submit response.", "提交回复失败。")) { client.respond(id, decision, answers) }
     fun answer(id: String, answers: Map<String, List<String>>, customAnswers: Map<String, String>) {
         if (!answerSubmissions.tryStart(id, state.value.selectedThreadId)) return
@@ -2219,6 +2311,10 @@ internal class DesktopAppModel(
     suspend fun loadPullRequestFilesViewed(key: PullRequestKey): PrFilesViewed = client.pullRequestFilesViewed(key)
     suspend fun setPullRequestFileViewed(key: PullRequestKey, path: String, viewed: Boolean) =
         scope.async { client.setPullRequestFileViewed(key, path, viewed) }.await()
+    suspend fun loadPullRequestArtifacts(key: PullRequestKey, page: Int, headSha: String?): PrArtifactsPage =
+        client.pullRequestArtifacts(key, page, headSha)
+    suspend fun loadPullRequestHtmlArtifact(key: PullRequestKey, number: Int, updatedAt: String, page: Int, headSha: String?): String =
+        client.pullRequestHtmlArtifact(key, number, updatedAt, page, headSha)
     fun runPullRequestAction(key: PullRequestKey, action: PrAction, method: PrMergeMethod?) = pullRequestSender.run(key, action, method)
     fun commentOnPullRequest(key: PullRequestKey, body: String) = pullRequestSender.comment(key, body)
     fun dismissPullRequestError(key: PullRequestKey) = pullRequestSender.dismissError(key)
@@ -2228,6 +2324,25 @@ internal class DesktopAppModel(
     fun reconnect() {
         val target = selectedEnvironment ?: state.value.environment?.forStorage() ?: return
         selectMachine(target)
+    }
+
+    fun reconnectForServerUpdate() {
+        val targetId = serverUpdate.state.value.update.environmentIdOrNull()
+        val target = targetId?.let { id -> _environments.value.firstOrNull { it.id == id } }
+        if (target != null) selectMachine(target) else reconnect()
+    }
+
+    private fun nudgeServerReconnect(environmentId: String): ReconnectNudge {
+        val current = state.value
+        val activeId = selectedEnvironment?.id ?: current.environment?.id
+        if (activeId != environmentId) return ReconnectNudge.OtherMachine
+        if (_sshLogin.value != null || _sshHostKey.value != null) return ReconnectNudge.NeedsUser
+        if (_working.value || current.connection == ConnectionStatus.Connecting || current.connection == ConnectionStatus.Reconnecting) {
+            return ReconnectNudge.InFlight
+        }
+        val target = _environments.value.firstOrNull { it.id == environmentId } ?: return ReconnectNudge.OtherMachine
+        connectMachineInternal(target)
+        return ReconnectNudge.Started
     }
 
     fun refresh() {
@@ -2281,6 +2396,7 @@ internal class DesktopAppModel(
             if (_environments.value.none { it.id == environment.id }) return@withLock
             save { saved -> saved.map { if (it.id == environment.id) it.copy(name = trimmed) else it } }
             selectedEnvironment?.takeIf { it.id == environment.id }?.let { selectedEnvironment = it.copy(name = trimmed) }
+            liveEnvironment?.takeIf { it.id == environment.id }?.let { liveEnvironment = it.copy(name = trimmed) }
             client.updateEnvironmentName(environment.id, trimmed)
         }
     }
@@ -2298,6 +2414,7 @@ internal class DesktopAppModel(
         if (prefs.lastEnvironmentId == id) prefs.lastEnvironmentId = null
         if (id in _pinnedEnvironmentIds.value) persistPinnedEnvironmentIds(_pinnedEnvironmentIds.value - id)
         if (id in _scopedMachineIds.value) setScopedMachines(_scopedMachineIds.value - id)
+        serverUpdateAutoCheckStore.clear(id)
         connectionMutex.withLock {
             if (selectedEnvironment?.id == id || liveEnvironment?.id == id || state.value.environment?.id == id) {
                 autoReconnectJob?.cancel()
@@ -2332,6 +2449,7 @@ internal class DesktopAppModel(
         pendingOpenJob?.cancel()
         inboxController.close()
         autoReconnectJob?.cancel()
+        pullRequestList.close()
         screenSessions.close()
         tunnelMonitor?.cancel()
         val closing = tunnel; tunnel = null
@@ -2343,7 +2461,63 @@ internal class DesktopAppModel(
 
     private companion object {
         const val PROVIDER_UPDATE_ALL_KEY = "update_all"
+        const val KEY_SWIPE_RIGHT = "thread_swipe_right"
+        const val KEY_SWIPE_LEFT = "thread_swipe_left"
     }
+}
+
+private class DesktopServerUpdateAutoCheckStore(
+    private val prefs: DesktopPrefs,
+) : ServerUpdateAutoCheckStore {
+    override fun lastCheck(environmentId: String): Long? =
+        prefs.getString(lastCheckKey(environmentId))?.toLongOrNull()
+
+    override fun recordCheck(environmentId: String, at: Long) {
+        prefs.setString(lastCheckKey(environmentId), at.toString())
+    }
+
+    override fun foundRelease(environmentId: String): ServerReleaseCheck? {
+        val target = prefs.getString(foundTargetKey(environmentId))?.takeIf { it.isNotBlank() } ?: return null
+        val from = prefs.getString(foundFromKey(environmentId)).orEmpty()
+        val migration = prefs.getString(foundMigrationKey(environmentId))?.toIntOrNull()
+        return ServerReleaseCheck(fromVersion = from, targetVersion = target, targetDatabaseMigration = migration)
+    }
+
+    override fun recordFoundRelease(environmentId: String, check: ServerReleaseCheck?) {
+        prefs.edit { map ->
+            val targetKey = foundTargetKey(environmentId)
+            val fromKey = foundFromKey(environmentId)
+            val migrationKey = foundMigrationKey(environmentId)
+            val target = check?.targetVersion?.takeIf { it.isNotBlank() }
+            if (target == null) {
+                map.remove(targetKey)
+                map.remove(fromKey)
+                map.remove(migrationKey)
+            } else {
+                map[targetKey] = target
+                map[fromKey] = check.fromVersion
+                if (check.targetDatabaseMigration != null) {
+                    map[migrationKey] = check.targetDatabaseMigration.toString()
+                } else {
+                    map.remove(migrationKey)
+                }
+            }
+        }
+    }
+
+    fun clear(environmentId: String) {
+        prefs.edit { map ->
+            map.remove(lastCheckKey(environmentId))
+            map.remove(foundTargetKey(environmentId))
+            map.remove(foundFromKey(environmentId))
+            map.remove(foundMigrationKey(environmentId))
+        }
+    }
+
+    private fun lastCheckKey(id: String) = "server_update_last_check_$id"
+    private fun foundFromKey(id: String) = "server_update_found_from_$id"
+    private fun foundTargetKey(id: String) = "server_update_found_target_$id"
+    private fun foundMigrationKey(id: String) = "server_update_found_migration_$id"
 }
 
 private class DesktopMachineRemovedException : Exception("This machine was removed while connecting")

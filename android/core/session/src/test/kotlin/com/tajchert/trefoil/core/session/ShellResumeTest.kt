@@ -15,7 +15,7 @@ import org.junit.rules.Timeout
 
 class ShellResumeTest {
     /** A hang fails in seconds instead of parking the test worker. */
-    @get:Rule val timeout: Timeout = Timeout.seconds(30)
+    @get:Rule val timeout: Timeout = Timeout.seconds(120)
     private val origin = ShellOrigin("env", "1.2.3", 40)
     /** Rows as the client hands them over: compared by identity, so equal but different lists never resume. */
     private val rows = ShellRows(mutableListOf<Any>(), mutableListOf<Any>())
@@ -138,7 +138,7 @@ class ShellResumeTest {
         @Volatile var environmentId = "env"
         @Volatile var serverVersion: String? = "1.2.3"
         @Volatile var sessionDown = false
-        /** When set, the WebSocket ticket request waits for it: the connect is in progress and has not planned the shell. */
+        /** When set, the WebSocket upgrade waits for it: the connect is in progress and has not planned the shell. */
         @Volatile var ticketHold: java.util.concurrent.CountDownLatch? = null
         /** When false, first-config requests (`subscribeServerConfig`, or `server.getConfig`) wait in [heldConfigs] for [answerConfig]. */
         @Volatile var answerConfigs = true
@@ -149,17 +149,21 @@ class ShellResumeTest {
         @Volatile var rejectConfigStream = false
         /** Socket request tags and HTTP paths in arrival order. */
         val log = java.util.concurrent.CopyOnWriteArrayList<String>()
+        /** The `GET /api/orchestration/shell` body; null answers 404, like a server without the route. */
+        @Volatile var shellHttpBody: String? = null
+        /** When set, the HTTP shell read waits for it: a proxy that passes `/ws` but holds `/api`. */
+        @Volatile var shellHttpHold: java.util.concurrent.CountDownLatch? = null
+        /** The config stream's first event is a `compactSnapshot` that cannot be expanded (no settings in either form). */
+        @Volatile var malformedCompactConfig = false
+        val shellHttpRequests = Channel<RecordedRequest>(Channel.UNLIMITED)
         init {
             server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse = log.add(request.path.orEmpty().substringBefore("?")).let { when {
                     request.path == "/.well-known/t3/environment" -> json("""{"environmentId":"$environmentId","orchestrationProtocolVersion":2}""")
                     request.path == "/api/auth/session" && sessionDown -> MockResponse().setResponseCode(503)
                     request.path == "/api/auth/session" -> json("""{"authenticated":true,"permissions":["orchestration:read","orchestration:operate"]}""")
-                    request.path.orEmpty().startsWith("/api/auth/websocket-ticket") -> {
-                        ticketHold?.await(10, java.util.concurrent.TimeUnit.SECONDS)
-                        json("""{"ticket":"fixture"}""")
-                    }
-                    request.path.orEmpty().startsWith("/ws?") -> MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                    request.path.orEmpty().startsWith("/api/auth/websocket-ticket") -> json("""{"ticket":"fixture"}""")
+                    request.path.orEmpty().startsWith("/ws?") -> MockResponse().also { ticketHold?.await(10, java.util.concurrent.TimeUnit.SECONDS) }.withWebSocketUpgrade(object : WebSocketListener() {
                         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
                         override fun onMessage(webSocket: WebSocket, text: String) {
                             val frame = EffectRpc.decode(text).single()
@@ -178,6 +182,11 @@ class ShellResumeTest {
                             }
                         }
                     })
+                    request.path.orEmpty().startsWith("/api/orchestration/shell?") && shellHttpBody != null -> {
+                        shellHttpRequests.trySend(request)
+                        shellHttpHold?.await(30, java.util.concurrent.TimeUnit.SECONDS)
+                        json(shellHttpBody!!)
+                    }
                     else -> MockResponse().setResponseCode(404)
                 } }
             }
@@ -186,15 +195,16 @@ class ShellResumeTest {
         fun answerConfig(request: Pair<WebSocket, String>) {
             val environment = serverVersion?.let { """"environment":{"environmentId":"$environmentId","serverVersion":"$it","databaseMigration":40,"capabilities":{}},""" }.orEmpty()
             val config = """{$environment"providers":[]}"""
-            if (request.second in configStreams) request.first.send("""{"_tag":"Chunk","requestId":"${request.second}","values":[{"version":1,"type":"snapshot","config":$config}]}""")
+            if (request.second in configStreams && malformedCompactConfig) request.first.send("""{"_tag":"Chunk","requestId":"${request.second}","values":[{"version":1,"type":"compactSnapshot","config":{"providers":[]}}]}""")
+            else if (request.second in configStreams) request.first.send("""{"_tag":"Chunk","requestId":"${request.second}","values":[{"version":1,"type":"snapshot","config":$config}]}""")
             else request.first.send("""{"_tag":"Exit","requestId":"${request.second}","exit":{"_tag":"Success","value":$config}}""")
         }
         fun environment() = SavedEnvironment(environmentId, "Fixture", server.url("/").toString(), "fixture-token")
         suspend fun connect(): Triple<WebSocket, String, JsonObject> { client.connect(environment()); return nextShell() }
-        suspend fun nextShell() = withTimeout(5000) { shells.receive() }
+        suspend fun nextShell() = withTimeout(30_000) { shells.receive() }
         suspend fun chunk(stream: Triple<WebSocket, String, JsonObject>, values: String) {
             stream.first.send("""{"_tag":"Chunk","requestId":"${stream.second}","values":[$values]}""")
-            withTimeout(5000) { while (acks.receive() != stream.second) {} }
+            withTimeout(30_000) { while (acks.receive() != stream.second) {} }
         }
         fun rows() = client.state.value.threads.sortedBy { it.id } to client.state.value.projects.sortedBy { it.id }
         /** An app restart: a new client on the same server, with nothing in memory. */
@@ -272,9 +282,9 @@ class ShellResumeTest {
             val refresh = async { f.client.refreshThreads() }
             val full = f.nextShell()
             assertNull("A refresh never resumes from the cursor", full.afterSequence)
-            assertEquals(first.second, withTimeout(5000) { f.interrupts.receive() })
+            assertEquals(first.second, withTimeout(30_000) { f.interrupts.receive() })
             f.chunk(full, """${Fixture.shell(20, Fixture.project, Fixture.thread("a", "A2", "running"))}, {"kind":"synchronized"}""")
-            withTimeout(5000) { refresh.await() }
+            withTimeout(30_000) { refresh.await() }
             assertEquals("A2", f.client.state.value.threads.single().title)
             // Late frames of the replaced stream move neither the rows nor the cursor.
             first.first.send("""{"_tag":"Chunk","requestId":"${first.second}","values":[{"kind":"thread.updated","sequence":30,"location":"active","thread":${Fixture.thread("a", "Stale")}}]}""")
@@ -289,15 +299,15 @@ class ShellResumeTest {
             f.answerConfigs = false
             val connecting = async { runCatching { f.client.connect(f.environment()) } }
             val shell = f.nextShell()
-            val config = withTimeout(5000) { f.heldConfigs.receive() }
+            val config = withTimeout(30_000) { f.heldConfigs.receive() }
             // The early shell stream ends after the config answered, before the connection is published.
             f.client.beforeConnectPublished = {
                 shell.first.send("""{"_tag":"Exit","requestId":"${shell.second}","exit":{"_tag":"Success","value":null}}""")
-                val until = System.currentTimeMillis() + 5_000
+                val until = System.currentTimeMillis() + 30_000
                 while (f.client.state.value.connection != ConnectionStatus.Error && System.currentTimeMillis() < until) Thread.sleep(5)
             }
             f.answerConfig(config)
-            assertTrue("The connect reports the failure", withTimeout(5000) { connecting.await() }.isFailure)
+            assertTrue("The connect reports the failure", withTimeout(30_000) { connecting.await() }.isFailure)
             val state = f.client.state.value
             assertEquals(ConnectionStatus.Error, state.connection)
             assertFalse(state.canWrite || state.canWriteThreads || state.threadActionsConfigured)
@@ -312,11 +322,11 @@ class ShellResumeTest {
             val replay = f.connect()
             assertEquals(10L, replay.afterSequence)
             val pull = async { f.client.refreshThreads() }
-            assertEquals("The replay is interrupted", replay.second, withTimeout(5000) { f.interrupts.receive() })
+            assertEquals("The replay is interrupted", replay.second, withTimeout(30_000) { f.interrupts.receive() })
             val full = f.nextShell()
             assertNull("A pull corrects the rows: full snapshot", full.afterSequence)
             f.chunk(full, """${Fixture.shell(20, Fixture.project, Fixture.thread("b"))}, {"kind":"synchronized"}""")
-            withTimeout(5000) { pull.await() }
+            withTimeout(30_000) { pull.await() }
             assertEquals(listOf("b"), f.client.state.value.threads.map { it.id })
             assertTrue(f.client.state.value.canWriteThreads)
         }
@@ -335,7 +345,7 @@ class ShellResumeTest {
             assertTrue("The pull joins it instead of restarting it", f.shells.tryReceive().isFailure)
             assertEquals(listOf(first.second), generateSequence { f.interrupts.tryReceive().getOrNull() }.toList())
             f.chunk(full, """${Fixture.shell(20, Fixture.project, Fixture.thread("b"))}, {"kind":"synchronized"}""")
-            withTimeout(5000) { resync.await(); pull.await() }
+            withTimeout(30_000) { resync.await(); pull.await() }
             assertEquals(listOf("b"), f.client.state.value.threads.map { it.id })
         }
     }
@@ -346,7 +356,7 @@ class ShellResumeTest {
             val connecting = async { f.client.connect(f.environment()) }
             val shell = f.nextShell()
             assertNull(shell.afterSequence)
-            val config = withTimeout(5000) { f.heldConfigs.receive() }
+            val config = withTimeout(30_000) { f.heldConfigs.receive() }
             assertTrue("The config is asked first", f.log.indexOf("subscribeServerConfig") < f.log.indexOf("orchestration.subscribeShell"))
             assertFalse("The stream snapshot is the first config", "server.getConfig" in f.log)
             f.chunk(shell, """${Fixture.shell(10, Fixture.project, Fixture.thread("a"))}, {"kind":"synchronized"}""")
@@ -355,10 +365,10 @@ class ShellResumeTest {
             assertTrue(early.shellLoaded)
             assertFalse("Writes wait for a configured connection", early.canWrite || early.canWriteThreads || early.canRead || early.threadActionsConfigured)
             f.answerConfig(config)
-            withTimeout(5000) { connecting.await() }
-            val live = withTimeout(5000) { f.client.state.first { it.canWrite } }
+            withTimeout(30_000) { connecting.await() }
+            val live = withTimeout(30_000) { f.client.state.first { it.canWrite } }
             assertTrue(live.canWriteThreads && live.threadActionsConfigured && live.connection == ConnectionStatus.Connected)
-            withTimeout(5000) { while ("/api/connect/link-state" !in f.log) delay(10) }
+            withTimeout(30_000) { while ("/api/connect/link-state" !in f.log) delay(10) }
             // The early snapshot's cursor took its origin from the config, so the next connect resumes.
             f.client.disconnect(); f.answerConfigs = true
             assertEquals(10L, f.connect().afterSequence)
@@ -369,7 +379,7 @@ class ShellResumeTest {
         Fixture().use { f ->
             f.rejectConfigStream = true
             f.chunk(f.connect(), """${Fixture.shell(10, Fixture.project, Fixture.thread("a"))}, {"kind":"synchronized"}""")
-            withTimeout(5000) { f.client.state.first { it.canWrite } }
+            withTimeout(30_000) { f.client.state.first { it.canWrite } }
             assertTrue("server.getConfig" in f.log)
             assertTrue(f.log.indexOf("subscribeServerConfig") < f.log.indexOf("server.getConfig"))
             // The origin still came from the config, so the next connect resumes.
@@ -383,21 +393,21 @@ class ShellResumeTest {
         Fixture().use { f ->
             f.chunk(f.connect(), """${Fixture.shell(10, Fixture.project, Fixture.thread("a"))}, {"kind":"synchronized"}""")
             // This connection's own hints arrive first, so none of them count against the next one.
-            withTimeout(5000) { while ("/api/connect/link-state" !in f.log) delay(10) }
+            withTimeout(30_000) { while ("/api/connect/link-state" !in f.log) delay(10) }
             f.client.disconnect(); f.log.clear(); f.answerConfigs = false
             val connecting = async { f.client.connect(f.environment()) }
-            val config = withTimeout(5000) { f.heldConfigs.receive() }
+            val config = withTimeout(30_000) { f.heldConfigs.receive() }
             delay(200)
             assertTrue("The origin decides whether the cursor resumes", f.shells.tryReceive().isFailure)
             f.answerConfig(config)
             val resumed = f.nextShell()
             assertEquals(10L, resumed.afterSequence)
-            withTimeout(5000) { connecting.await() }
+            withTimeout(30_000) { connecting.await() }
             delay(200)
             assertFalse("No link-state read before the shell is synchronized", "/api/connect/link-state" in f.log)
             assertEquals("One config stream per connection, no second config", 1, f.log.count { it == "subscribeServerConfig" || it == "server.getConfig" })
             f.chunk(resumed, """{"kind":"synchronized"}""")
-            withTimeout(5000) { while ("/api/connect/link-state" !in f.log) delay(10) }
+            withTimeout(30_000) { while ("/api/connect/link-state" !in f.log) delay(10) }
             assertEquals(1, f.log.count { it == "subscribeServerConfig" || it == "server.getConfig" })
             assertTrue(f.client.state.value.canWrite)
         }
@@ -411,14 +421,14 @@ class ShellResumeTest {
             val resync = async { f.client.resyncThreads() }
             val resumed = f.nextShell()
             assertEquals("Only the missed changes are asked for", 12L, resumed.afterSequence)
-            assertEquals("The old stream is stopped first", first.second, withTimeout(5000) { f.interrupts.receive() })
+            assertEquals("The old stream is stopped first", first.second, withTimeout(30_000) { f.interrupts.receive() })
             // Late frames of the replaced stream are dropped.
             f.chunk(first, """{"kind":"thread.updated","sequence":13,"location":"active","thread":${Fixture.thread("a", "Stale")}}""")
             f.chunk(resumed, """{"kind":"thread.removed","sequence":13,"location":"active","threadId":"b"},{"kind":"thread.updated","sequence":14,"location":"active","thread":${Fixture.thread("a", "A2")}}""")
             assertFalse("Not done before the completion marker", resync.isCompleted)
             assertTrue("A catch-up on the same connection keeps writes", f.client.state.value.canWrite)
             f.chunk(resumed, """{"kind":"synchronized"}""")
-            withTimeout(5000) { resync.await() }
+            withTimeout(30_000) { resync.await() }
             assertEquals(listOf("a" to "A2"), f.client.state.value.threads.map { it.id to it.title })
             assertTrue(f.client.state.value.canWrite)
             f.client.disconnect()
@@ -435,7 +445,7 @@ class ShellResumeTest {
             val full = f.nextShell()
             assertNull("No origin, no cursor: a snapshot", full.afterSequence)
             f.chunk(full, """${Fixture.shell(11, Fixture.project, Fixture.thread("b"))}, {"kind":"synchronized"}""")
-            withTimeout(5000) { resync.await() }
+            withTimeout(30_000) { resync.await() }
             assertEquals(listOf("b"), f.client.state.value.threads.map { it.id })
         }
     }
@@ -448,12 +458,12 @@ class ShellResumeTest {
             val pull = async { f.client.refreshThreads() }
             val full = f.nextShell()
             assertNull(full.afterSequence)
-            assertEquals(first.second, withTimeout(5000) { f.interrupts.receive() })
+            assertEquals(first.second, withTimeout(30_000) { f.interrupts.receive() })
             val joined = async { f.client.resyncThreads() }
             delay(200)
             assertTrue("No second stream", f.shells.tryReceive().isFailure)
             f.chunk(full, """${Fixture.shell(20, Fixture.project, Fixture.thread("a", "A1"))}, {"kind":"synchronized"}""")
-            withTimeout(5000) { pull.await(); joined.await() }
+            withTimeout(30_000) { pull.await(); joined.await() }
 
             // A pull during a pending resync upgrades it to a full snapshot on the same completion.
             val resync = async { f.client.resyncThreads() }
@@ -462,12 +472,12 @@ class ShellResumeTest {
             val upgrade = async { f.client.refreshThreads() }
             val upgraded = f.nextShell()
             assertNull("A pull never resumes", upgraded.afterSequence)
-            assertEquals(full.second, withTimeout(5000) { f.interrupts.receive() })
-            assertEquals(resumed.second, withTimeout(5000) { f.interrupts.receive() })
+            assertEquals(full.second, withTimeout(30_000) { f.interrupts.receive() })
+            assertEquals(resumed.second, withTimeout(30_000) { f.interrupts.receive() })
             f.chunk(resumed, """{"kind":"thread.updated","sequence":21,"location":"active","thread":${Fixture.thread("a", "Stale")}}, {"kind":"synchronized"}""")
             assertFalse("The replaced resync stream completes nothing", resync.isCompleted)
             f.chunk(upgraded, """${Fixture.shell(30, Fixture.project, Fixture.thread("a", "A3"))}, {"kind":"synchronized"}""")
-            withTimeout(5000) { resync.await(); upgrade.await() }
+            withTimeout(30_000) { resync.await(); upgrade.await() }
             assertEquals("A3", f.client.state.value.threads.single().title)
             delay(100)
             assertTrue(f.shells.tryReceive().isFailure)
@@ -482,7 +492,7 @@ class ShellResumeTest {
             val resumed = f.connect()
             f.chunk(resumed, """{"kind":"thread.updated","sequence":11,"location":"active","thread":${Fixture.thread("a", "A1")}}""")
             resumed.first.close(1011, null)
-            withTimeout(5000) { while (f.client.state.value.connection != ConnectionStatus.Error) yield() }
+            withTimeout(30_000) { while (f.client.state.value.connection != ConnectionStatus.Error) yield() }
             assertFalse(f.client.state.value.canWrite)
             f.client.reconnect()
             val again = f.nextShell()
@@ -587,12 +597,109 @@ class ShellResumeTest {
             resumed.first.send("""{"_tag":"Chunk","requestId":"${resumed.second}","values":[{"kind":"snapshot-required"}]}""")
             val fresh = f.nextShell()
             assertNull(fresh.afterSequence)
-            assertEquals(resumed.second, withTimeout(5000) { f.interrupts.receive() })
+            assertEquals(resumed.second, withTimeout(30_000) { f.interrupts.receive() })
             assertEquals(ConnectionStatus.Connected, f.client.state.value.connection)
             assertFalse(f.client.state.value.canWrite)
             f.chunk(fresh, """${Fixture.shell(30, Fixture.project, Fixture.thread("b"))}, {"kind":"synchronized"}""")
             assertEquals(listOf("b"), f.client.state.value.threads.map { it.id })
             assertTrue(f.client.state.value.canWrite)
+        }
+    }
+
+    @Test fun snapshotRequiredLoadsTheShellOverHttpAndResumesFromItsCursor() = runBlocking {
+        Fixture().use { f ->
+            f.chunk(f.connect(), """${Fixture.shell(10, Fixture.project, Fixture.thread("a"))}, {"kind":"synchronized"}""")
+            f.client.disconnect()
+            f.shellHttpBody = """{"schemaVersion":2,"snapshotSequence":30,"compactShell":true,"ids":["p","/fixture/p"],
+                "projects":[{"id":0,"title":"Project","workspaceRoot":1,"createdAt":"2026-10-01T00:00:00.000Z"}],
+                "threads":[{"id":"b","projectId":0,"title":"b","createdAt":"2026-10-01T00:00:00.000Z"}],
+                "projectIdentities":"v1:identities"}"""
+            val resumed = f.connect()
+            assertEquals(10L, resumed.afterSequence)
+            assertEquals(JsonPrimitive(true), resumed.third["httpSnapshotFallback"])
+            resumed.first.send("""{"_tag":"Chunk","requestId":"${resumed.second}","values":[{"kind":"snapshot-required"}]}""")
+            assertEquals(resumed.second, withTimeout(30_000) { f.interrupts.receive() })
+            val request = withTimeout(30_000) { f.shellHttpRequests.receive() }
+            assertEquals("GET", request.method)
+            assertEquals("2", request.getHeader("x-t3-orchestration-protocol"))
+            assertEquals("Bearer fixture-token", request.getHeader("Authorization"))
+            assertEquals("1", request.requestUrl!!.queryParameter("compactIds"))
+            val next = f.nextShell()
+            assertEquals("The new stream resumes from the HTTP snapshot", 30L, next.afterSequence)
+            assertEquals(JsonPrimitive("v1:identities"), next.third["knownProjectIdentities"])
+            assertFalse("No second fallback, so a refusal cannot loop", "httpSnapshotFallback" in next.third)
+            assertFalse(f.client.state.value.canWrite)
+            f.chunk(next, """{"kind":"synchronized"}""")
+            assertEquals(listOf("b"), f.client.state.value.threads.map { it.id })
+            assertTrue(f.client.state.value.canWrite)
+            // A snapshot-required on the stream that already took the HTTP path goes to the socket snapshot.
+            next.first.send("""{"_tag":"Chunk","requestId":"${next.second}","values":[{"kind":"snapshot-required"}]}""")
+            assertNull(f.nextShell().afterSequence)
+        }
+    }
+
+    @Test fun failedHttpShellLoadFallsBackToTheSocketSnapshot() = runBlocking {
+        Fixture().use { f ->
+            f.chunk(f.connect(), """${Fixture.shell(10, Fixture.project, Fixture.thread("a"))}, {"kind":"synchronized"}""")
+            f.client.disconnect()
+            f.shellHttpBody = """{"resumable":true}"""
+            val resumed = f.connect()
+            resumed.first.send("""{"_tag":"Chunk","requestId":"${resumed.second}","values":[{"kind":"snapshot-required"}]}""")
+            withTimeout(30_000) { f.shellHttpRequests.receive() }
+            val fresh = f.nextShell()
+            assertNull(fresh.afterSequence)
+            f.chunk(fresh, """${Fixture.shell(40, Fixture.project, Fixture.thread("c"))}, {"kind":"synchronized"}""")
+            assertEquals(listOf("c"), f.client.state.value.threads.map { it.id })
+            assertTrue(f.client.state.value.canWrite)
+            // The rest of this connection resumes without asking for the fallback that just failed.
+            val resync = async { f.client.resyncThreads() }
+            val resumedAgain = f.nextShell()
+            assertEquals(40L, resumedAgain.afterSequence)
+            assertFalse("httpSnapshotFallback" in resumedAgain.third)
+            f.chunk(resumedAgain, """{"kind":"synchronized"}""")
+            resync.await()
+            // A new connection tries it again.
+            f.client.disconnect()
+            assertEquals(JsonPrimitive(true), f.connect().third["httpSnapshotFallback"])
+        }
+    }
+
+    @Test fun pullToRefreshSupersedesAHungHttpShellLoad() = runBlocking {
+        Fixture().use { f ->
+            val hold = java.util.concurrent.CountDownLatch(1)
+            try {
+                f.chunk(f.connect(), """${Fixture.shell(10, Fixture.project, Fixture.thread("a"))}, {"kind":"synchronized"}""")
+                f.client.disconnect()
+                f.shellHttpBody = """{"schemaVersion":2,"snapshotSequence":30,"projects":[],"threads":[]}"""
+                f.shellHttpHold = hold
+                val resumed = f.connect()
+                resumed.first.send("""{"_tag":"Chunk","requestId":"${resumed.second}","values":[{"kind":"snapshot-required"}]}""")
+                withTimeout(30_000) { f.shellHttpRequests.receive() }
+                // The pull does not wait on the held `/api` read: it asks the socket for a snapshot at once.
+                val pull = async { f.client.refreshThreads() }
+                val fresh = f.nextShell()
+                assertNull(fresh.afterSequence)
+                f.chunk(fresh, """${Fixture.shell(40, Fixture.project, Fixture.thread("c"))}, {"kind":"synchronized"}""")
+                withTimeout(30_000) { pull.await() }
+                assertEquals(listOf("c"), f.client.state.value.threads.map { it.id })
+                // The superseded HTTP answer arrives late and changes nothing.
+                hold.countDown()
+                f.chunk(fresh, """{"kind":"thread.updated","sequence":41,"location":"active","thread":${Fixture.thread("d")}}""")
+                assertEquals(listOf("c", "d"), f.client.state.value.threads.map { it.id }.sorted())
+                assertTrue(f.shells.isEmpty)
+                assertTrue(f.client.state.value.canWrite)
+            } finally { hold.countDown() }
+        }
+    }
+
+    @Test fun unreadableCompactConfigFallsBackToGetConfig() = runBlocking {
+        Fixture().use { f ->
+            f.malformedCompactConfig = true
+            val started = System.nanoTime()
+            f.connect()
+            assertEquals(ConnectionStatus.Connected, f.client.state.value.connection)
+            assertTrue("server.getConfig" in f.log)
+            assertTrue("No wait for the first-config timeout", System.nanoTime() - started < 10_000_000_000L)
         }
     }
 
@@ -704,14 +811,14 @@ class ShellResumeTest {
             assertTrue(rename.exceptionOrNull() is IllegalStateException)
             f.answerConfigs = false
             val connecting = async { f.client.connect(f.environment()) }
-            val held = withTimeout(5000) { f.heldConfigs.receive() }
+            val held = withTimeout(30_000) { f.heldConfigs.receive() }
             assertNotLive(f.client.state.value)
             assertFalse(f.client.state.value.canRead)
             assertEquals(2, f.client.state.value.threads.size)
             assertTrue(runCatching { f.client.threadAction(ThreadTarget("env", "a"), ThreadAction.Rename, "x") }.isFailure)
             f.answerConfig(held)
             val resumed = f.nextShell()
-            withTimeout(5000) { connecting.await() }
+            withTimeout(30_000) { connecting.await() }
             assertEquals(12L, resumed.afterSequence)
             assertNotLive(f.client.state.value)
             assertTrue(runCatching { f.client.threadAction(ThreadTarget("env", "a"), ThreadAction.Settle) }.isFailure)
@@ -767,7 +874,7 @@ class ShellResumeTest {
             f.chunk(resumed, """{"kind":"thread.removed","sequence":13,"location":"active","threadId":"b"}""")
             assertEquals("The delta shows", 1, f.client.state.value.threads.size)
             resumed.first.close(1011, null)
-            withTimeout(5000) { while (f.client.state.value.connection != ConnectionStatus.Error) yield() }
+            withTimeout(30_000) { while (f.client.state.value.connection != ConnectionStatus.Error) yield() }
             assertEquals("Rows applied before the marker are not what the cache stores", checkpoint, f.client.shellCacheEntry("env", nowMillis = 1))
             assertTrue("No checkpoint without a marker", events.tryReceive().isFailure)
 
@@ -777,7 +884,7 @@ class ShellResumeTest {
             val unchanged = f.client.state.value.threads
             f.chunk(again, """{"kind":"synchronized"}""")
             assertSame(unchanged, f.client.state.value.threads)
-            assertEquals("The marker checkpoints even with unchanged rows", "env", withTimeout(5000) { events.receive() })
+            assertEquals("The marker checkpoints even with unchanged rows", "env", withTimeout(30_000) { events.receive() })
             assertEquals(13L, f.client.shellCacheEntry("env")?.cursor?.sequence)
             assertEquals(listOf("a"), f.client.shellCacheEntry("env")?.threads?.map { it.id })
 
@@ -786,7 +893,7 @@ class ShellResumeTest {
             f.chunk(full, Fixture.shell(20, Fixture.project, Fixture.thread("z")))
             assertEquals(listOf("z"), f.client.state.value.threads.map { it.id })
             full.first.close(1011, null)
-            withTimeout(5000) { refresh.await() }
+            withTimeout(30_000) { refresh.await() }
             assertEquals("A full refresh that never synchronized replaces nothing", listOf("a"), f.client.shellCacheEntry("env")?.threads?.map { it.id })
             assertEquals(13L, f.client.shellCacheEntry("env")?.cursor?.sequence)
         }
@@ -798,12 +905,12 @@ class ShellResumeTest {
             f.restartFrom(f.client.shellCacheEntry("env"))
             f.answerConfigs = false
             val connecting = async { f.client.connect(f.environment()) }
-            val held = withTimeout(5000) { f.heldConfigs.receive() }
+            val held = withTimeout(30_000) { f.heldConfigs.receive() }
             f.client.selectThread("b")
             assertEquals("A cached row opens while connecting", "b", f.client.state.value.selectedThreadId)
             f.answerConfig(held)
             val resumed = f.nextShell()
-            withTimeout(5000) { connecting.await() }
+            withTimeout(30_000) { connecting.await() }
             assertEquals(ConnectionStatus.Connected, f.client.state.value.connection)
             assertFalse("Nothing subscribed before the marker", "orchestration.subscribeThread" in f.log)
             f.chunk(resumed, """{"kind":"thread.removed","sequence":13,"location":"active","threadId":"b"},{"kind":"synchronized"}""")
@@ -820,7 +927,7 @@ class ShellResumeTest {
             delay(100)
             assertFalse("Still waiting for the marker", "orchestration.subscribeThread" in f.log)
             f.chunk(again, """{"kind":"synchronized"}""")
-            withTimeout(5000) { while ("orchestration.subscribeThread" !in f.log) delay(5) }
+            withTimeout(30_000) { while ("orchestration.subscribeThread" !in f.log) delay(5) }
             assertEquals("a", f.client.state.value.selectedThreadId)
             assertEquals(ConnectionStatus.Connected, f.client.state.value.connection)
         }
@@ -835,19 +942,188 @@ class ShellResumeTest {
             f.log.clear()
             f.ticketHold = java.util.concurrent.CountDownLatch(1)
             val connecting = async { f.client.connect(f.environment()) }
-            withTimeout(5000) { while (f.log.none { it.startsWith("/api/auth/websocket-ticket") }) delay(5) }
+            withTimeout(30_000) { while (f.log.none { it == "/ws" }) delay(5) }
             assertEquals(ConnectionStatus.Connecting, f.client.state.value.connection)
             assertTrue("The connect did not wait for the read, and still takes its rows", f.client.restoreShell(cached))
             assertEquals(2, f.client.state.value.threads.size)
             assertNotLive(f.client.state.value)
             f.ticketHold!!.countDown()
             val resumed = f.nextShell()
-            withTimeout(5000) { connecting.await() }
+            withTimeout(30_000) { connecting.await() }
             assertEquals(12L, resumed.afterSequence)
             assertFalse("A read finishing after the shell was planned is dropped", f.client.restoreShell(cached.copy(threads = emptyList(), cursor = null)))
             assertEquals(2, f.client.state.value.threads.size)
             f.chunk(resumed, """{"kind":"synchronized"}""")
             assertTrue(f.client.state.value.shellLive)
+        }
+    }
+
+    @Test fun throughSequenceAdvancesResumedCursorOnlyBeforeAuthoritativeSnapshot() {
+        val resume = ShellResume { 1_000 }
+        // Resumed without authoritative snapshot: throughSequence advances the cursor.
+        resume.begin("env", origin, rows, setOf("env"))
+        resume.record(snapshot(10))
+        resume.begin("env", origin, rows, setOf("env"))
+        resume.record(item("""{"kind":"synchronized","throughSequence":15}"""))
+        assertEquals(15L, resume.cursor("env")?.sequence)
+        // A second synchronized or lower throughSequence never moves it again.
+        resume.record(item("""{"kind":"synchronized","throughSequence":25}"""))
+        assertEquals(15L, resume.cursor("env")?.sequence)
+
+        // Authoritative snapshot on a resumed attempt blocks throughSequence from overwriting it.
+        resume.begin("env", origin, rows, setOf("env"))
+        resume.record(snapshot(20))
+        resume.record(item("""{"kind":"synchronized","throughSequence":99}"""))
+        assertEquals(20L, resume.cursor("env")?.sequence)
+
+        // Fresh (non-resumed) connect blocks throughSequence from advancing past snapshotSequence.
+        resume.beginBeforeOrigin("env", setOf("env"))
+        resume.originKnown(origin)
+        resume.record(snapshot(30))
+        resume.record(item("""{"kind":"synchronized","throughSequence":99}"""))
+        assertEquals(30L, resume.cursor("env")?.sequence)
+    }
+
+    @Test fun compactSnapshotWithIdsCursorHeartbeatsAndThreadPatchedAdvanceCursor() = runBlocking {
+        Fixture().use { f ->
+            val first = f.connect()
+            f.chunk(
+                first,
+                """{
+                    "kind":"snapshot",
+                    "compactShell":true,
+                    "ids":["p","/fixture/p","codex-1","gpt-5.4"],
+                    "snapshot":{
+                        "schemaVersion":2,
+                        "snapshotSequence":10,
+                        "projects":[{"id":0,"title":"Project","workspaceRoot":1,"createdAt":"2026-10-01T00:00:00Z"}],
+                        "threads":[
+                            {"id":"a","projectId":0,"title":"Alpha","modelSelection":{"instanceId":2,"model":3},"branch":"main","createdAt":"2026-10-01T00:00:00Z"},
+                            {"id":"b","projectId":0,"title":"Beta","modelSelection":{"instanceId":2,"model":3},"createdAt":"2026-10-01T00:00:00Z"}
+                        ]
+                    }
+                },{"kind":"synchronized"}""",
+            )
+            assertTrue(f.client.state.value.canWrite)
+            val beforeCursorThreads = f.client.state.value.threads
+            assertEquals("codex-1", beforeCursorThreads.first { it.id == "a" }.providerInstanceId)
+            assertNull(beforeCursorThreads.first { it.id == "a" }.latestRunCompletedAt)
+
+            // Cursor heartbeat advances cursor sequence without replacing the thread list.
+            f.chunk(first, """{"kind":"cursor","sequence":11}""")
+            assertSame(beforeCursorThreads, f.client.state.value.threads)
+            assertEquals(11L, f.client.shellCacheEntry("env")?.cursor?.sequence)
+
+            // Sparse thread.patched updates only the patched fields and preserves untouched ones.
+            f.chunk(first, """{"kind":"thread.patched","sequence":12,"location":"active","threadId":"a","patch":{"title":"Alpha patched","status":"running","activityRunStatus":"running"}}""")
+            val patchedA = f.client.state.value.threads.first { it.id == "a" }
+            assertEquals("Alpha patched", patchedA.title)
+            assertEquals("running", patchedA.status)
+            assertEquals("running", patchedA.activityRunStatus)
+            assertEquals("main", patchedA.branch)
+            assertEquals("codex-1", patchedA.providerInstanceId)
+            assertEquals("Beta", f.client.state.value.threads.first { it.id == "b" }.title)
+            assertEquals(12L, f.client.shellCacheEntry("env")?.cursor?.sequence)
+
+            // Compact thread.updated and project.updated also expand cleanly.
+            f.chunk(first, """{"kind":"project.updated","sequence":13,"compactShell":true,"project":{"id":"p","title":"Renamed Project","workspaceRoot":"/fixture/p","createdAt":"2026-10-01T00:00:00Z"}}""")
+            assertEquals("Renamed Project", f.client.state.value.projects.single().title)
+            f.chunk(first, """{"kind":"thread.updated","sequence":14,"location":"active","compactShell":true,"thread":{"id":"c","projectId":"p","title":"Gamma","modelSelection":{"instanceId":"codex-1","model":"gpt-5.4"},"createdAt":"2026-10-01T00:00:00Z"}}""")
+            assertEquals("codex-1", f.client.state.value.threads.first { it.id == "c" }.providerInstanceId)
+
+            f.client.disconnect()
+            assertEquals(14L, f.connect().afterSequence)
+        }
+    }
+
+    @Test fun staleMissingPatchIsIgnoredWhileLiveMissingPatchTriggersFullReload() = runBlocking {
+        Fixture().use { f ->
+            val first = f.connect()
+            f.chunk(first, """${Fixture.shell(10, Fixture.project, Fixture.thread("a"))}, {"kind":"synchronized"}""")
+
+            // Stale patch (seq <= 10) for an absent thread must not reload; valid live patch (seq = 11) applies.
+            f.chunk(first, """{"kind":"thread.patched","sequence":10,"location":"active","threadId":"missing","patch":{"title":"Stale"}},{"kind":"thread.patched","sequence":11,"location":"active","threadId":"a","patch":{"title":"A1"}}""")
+            assertEquals("A1", f.client.state.value.threads.single().title)
+            assertTrue(f.client.state.value.canWrite)
+            assertTrue("No reload on stale patch", f.shells.tryReceive().isFailure)
+
+            // Live patch for an absent active thread stops cursor advancement and reloads a full snapshot.
+            first.first.send("""{"_tag":"Chunk","requestId":"${first.second}","values":[{"kind":"thread.patched","sequence":12,"location":"active","threadId":"missing","patch":{"title":"Gone"}},{"kind":"cursor","sequence":13}]}""")
+            assertEquals(first.second, withTimeout(30_000) { f.interrupts.receive() })
+            val reloaded = f.nextShell()
+            assertNull("Reload after missing patch target drops cursor", reloaded.afterSequence)
+            assertFalse("Writes disabled while full snapshot reloads", f.client.state.value.canWrite)
+            assertEquals("Existing rows stay visible until reload completes", listOf("a"), f.client.state.value.threads.map { it.id })
+
+            f.chunk(reloaded, """${Fixture.shell(20, Fixture.project, Fixture.thread("b", "Recovered"))}, {"kind":"synchronized"}""")
+            assertTrue(f.client.state.value.canWrite)
+            assertEquals(listOf("b"), f.client.state.value.threads.map { it.id })
+            f.client.disconnect()
+            assertEquals(20L, f.connect().afterSequence)
+        }
+    }
+
+    @Test fun sameChunkMissingPatchDiscardsBatchBeforeSynchronizedThroughSequence() = runBlocking {
+        Fixture().use { f ->
+            val first = f.connect()
+            f.chunk(first, """${Fixture.shell(10, Fixture.project, Fixture.thread("a", "Original"))}, {"kind":"synchronized"}""")
+            f.client.disconnect()
+
+            val resumed = f.connect()
+            assertEquals(10L, resumed.afterSequence)
+            // [validDelta, missingPatch, synchronized(throughSequence)] in one chunk must reject the batch before synchronized.
+            resumed.first.send("""{"_tag":"Chunk","requestId":"${resumed.second}","values":[
+                {"kind":"thread.updated","sequence":11,"location":"active","thread":${Fixture.thread("a", "ShouldNotCommit")}},
+                {"kind":"thread.patched","sequence":12,"location":"active","threadId":"missing","patch":{"title":"Missing"}},
+                {"kind":"synchronized","throughSequence":19}
+            ]}""")
+            assertEquals(resumed.second, withTimeout(30_000) { f.interrupts.receive() })
+            val reloaded = f.nextShell()
+            assertNull(reloaded.afterSequence)
+            assertFalse(f.client.state.value.canWrite)
+            assertEquals("Original", f.client.state.value.threads.single().title)
+
+            // Late trailing items on the invalidated stream are ignored.
+            resumed.first.send("""{"_tag":"Chunk","requestId":"${resumed.second}","values":[{"kind":"synchronized","throughSequence":25}]}""")
+            delay(50)
+            assertFalse(f.client.state.value.canWrite)
+
+            f.chunk(reloaded, """${Fixture.shell(30, Fixture.project, Fixture.thread("a", "Reloaded"))}, {"kind":"synchronized"}""")
+            assertTrue(f.client.state.value.canWrite)
+            assertEquals("Reloaded", f.client.state.value.threads.single().title)
+            f.client.disconnect()
+            assertEquals(30L, f.connect().afterSequence)
+        }
+    }
+
+    @Test fun unsupportedCompactShellVersionFailsSessionCleanly() = runBlocking {
+        Fixture().use { f ->
+            val first = f.connect()
+            first.first.send("""{"_tag":"Chunk","requestId":"${first.second}","values":[{"kind":"snapshot","compactShell":2,"snapshot":{"snapshotSequence":1,"projects":[],"threads":[]}}]}""")
+            withTimeout(30_000) { while (f.client.state.value.connection != ConnectionStatus.Error) yield() }
+            assertFalse(f.client.state.value.canWrite)
+        }
+    }
+
+    @Test fun resumedPatchedChunkWithSynchronizedThroughSequenceAdvancesCachedCursorAndNextReconnect() = runBlocking {
+        Fixture().use { f ->
+            val first = f.connect()
+            f.chunk(first, """${Fixture.shell(10, Fixture.project, Fixture.thread("a", "Original"))}, {"kind":"synchronized"}""")
+            assertTrue(f.client.state.value.canWrite)
+            f.client.disconnect()
+
+            val resumed = f.connect()
+            assertEquals(10L, resumed.afterSequence)
+            f.chunk(
+                resumed,
+                """{"kind":"thread.patched","sequence":11,"location":"active","threadId":"a","patch":{"title":"Patched title"}},{"kind":"synchronized","throughSequence":15}""",
+            )
+            assertTrue(f.client.state.value.canWrite)
+            assertEquals("Patched title", f.client.state.value.threads.single().title)
+            assertEquals(15L, f.client.shellCacheEntry("env")?.cursor?.sequence)
+
+            f.client.disconnect()
+            assertEquals(15L, f.connect().afterSequence)
         }
     }
 }

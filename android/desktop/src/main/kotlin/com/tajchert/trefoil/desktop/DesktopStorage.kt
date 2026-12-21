@@ -196,7 +196,8 @@ class DesktopEnvironmentVault(
 ) : EnvironmentStore {
     private val file = File(dataDir, "environments.v1")
     private val hostKeysFile = File(dataDir, "ssh-host-keys.v1")
-    private val json = Json { ignoreUnknownKeys = true }
+    // SavedEnvironment.pinned defaults to false when reading older JSON payloads without the field (or with null).
+    private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
     private val serializer = ListSerializer(SavedEnvironment.serializer())
     private val hostKeysSerializer = ListSerializer(SshHostKey.serializer())
 

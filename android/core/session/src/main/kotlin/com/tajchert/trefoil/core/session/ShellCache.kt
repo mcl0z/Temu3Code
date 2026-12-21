@@ -104,7 +104,7 @@ object ShellCacheCodec {
      * added, removed or renamed: a v1 file read by a later build would give a new field its default while keeping the
      * cursor, so the resumed rows would never be corrected. ShellCacheTest's golden field list guards this.
      */
-    const val VERSION = 9
+    const val VERSION = 12
     /** Larger snapshots are not cached (about 4 MB of JSON is thousands of threads). */
     const val MAX_ENCODED_BYTES = 4 * 1024 * 1024
 
@@ -129,7 +129,11 @@ object ShellCacheCodec {
 
     /** Never throws: anything unreadable is null, and no part of the content goes into an exception or log. */
     fun decode(bytes: ByteArray, environmentId: String): CachedShell? = try {
-        val file = json.decodeFromString(ShellCacheFile.serializer(), bytes.decodeToString())
+        val raw = bytes.decodeToString()
+        val element = json.parseToJsonElement(raw) as? kotlinx.serialization.json.JsonObject ?: return null
+        val version = (element["version"] as? kotlinx.serialization.json.JsonPrimitive)?.takeUnless { it.isString }?.content?.toIntOrNull()
+        if (version != VERSION) return null
+        val file = json.decodeFromString(ShellCacheFile.serializer(), raw)
         if (file.version != VERSION || file.environmentId != environmentId) null
         else CachedShell(
             environmentId,

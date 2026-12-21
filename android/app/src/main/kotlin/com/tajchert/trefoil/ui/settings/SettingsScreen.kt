@@ -102,23 +102,33 @@ import com.tajchert.trefoil.core.model.RuntimeMode
 import com.tajchert.trefoil.core.model.SavedEnvironment
 import com.tajchert.trefoil.core.model.ThreadTarget
 import com.tajchert.trefoil.ui.BackgroundLivePreviewCard
+import com.tajchert.trefoil.ui.CurrentMachineUpdateDialog
+import com.tajchert.trefoil.ui.LocalMcpSettings
+import com.tajchert.trefoil.ui.LocalProviderUpdate
+import com.tajchert.trefoil.ui.LocalServerUpdate
 import com.tajchert.trefoil.ui.ProviderMark
 import com.tajchert.trefoil.ui.PromptTemplatesSettingsContent
 import com.tajchert.trefoil.ui.RollingNumberText
 import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.SectionLabel
 import com.tajchert.trefoil.ui.StatusDot
+import com.tajchert.trefoil.ui.SwipeActions
+import com.tajchert.trefoil.ui.SwipeActionsDialog
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.TrefoilMark
 import com.tajchert.trefoil.ui.TrefoilType
+import com.tajchert.trefoil.ui.UpdateDot
 import com.tajchert.trefoil.ui.WorkingSpinner
 import com.tajchert.trefoil.ui.adjustFontWeight
 import com.tajchert.trefoil.ui.appBackgroundToneLabel
 import com.tajchert.trefoil.ui.appColorPaletteLabel
+import com.tajchert.trefoil.ui.appliesTo
+import com.tajchert.trefoil.ui.currentMachineUpdateCount
 import com.tajchert.trefoil.ui.formatColorHex
 import com.tajchert.trefoil.ui.resolveBackgroundBaseColor
 import com.tajchert.trefoil.ui.resolveTrefoilColors
+import com.tajchert.trefoil.ui.rowsFor
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.handPointer
@@ -278,6 +288,7 @@ private fun SettingsSection.matches(query: String, state: ClientState): Boolean 
             "timestamp", "时间格式", "24h", "12h",
             "keep alive", "保活", "notification", "通知",
             "test files", "测试文件", "diff", "reset", "恢复默认",
+            "swipe", "滑动", "手势", "gesture",
         )
         SettingsSection.Appearance -> listOf(
             title(), subtitle(),
@@ -313,6 +324,7 @@ private fun SettingsSection.matches(query: String, state: ClientState): Boolean 
             "prompt suggestion", "提示词建议", "provider update", "自动检查",
             "continue sessions", "继续会话", "usage limit", "限额",
             "preview tunnel", "预览隧道",
+            "mcp", "工具服务", "update", "更新", "version", "版本",
         )
         SettingsSection.Archived -> listOf(
             title(), subtitle(),
@@ -337,6 +349,8 @@ internal fun SettingsScreen(
     showBack: Boolean = true,
     openSectionRequest: Pair<Int, SettingsSection>? = null,
     modifier: Modifier = Modifier,
+    swipeActions: SwipeActions? = null,
+    onSwipeActionsChange: ((SwipeActions) -> Unit)? = null,
 ) {
     val c = Tf.colors
     var selectedSection by rememberSaveable { mutableStateOf(SettingsSection.General) }
@@ -390,6 +404,8 @@ internal fun SettingsScreen(
                     actions = actions,
                     searchQuery = searchQuery,
                     onRequestReset = { showResetDialog = true },
+                    swipeActions = swipeActions,
+                    onSwipeActionsChange = onSwipeActionsChange,
                     modifier = Modifier.weight(1f).fillMaxHeight(),
                 )
             }
@@ -427,6 +443,8 @@ internal fun SettingsScreen(
                             searchQuery = searchQuery,
                             showHeader = false,
                             onRequestReset = { showResetDialog = true },
+                            swipeActions = swipeActions,
+                            onSwipeActionsChange = onSwipeActionsChange,
                             modifier = Modifier.weight(1f).fillMaxWidth(),
                         )
                     }
@@ -838,6 +856,8 @@ private fun SettingsDetailPane(
     searchQuery: String,
     showHeader: Boolean = true,
     onRequestReset: () -> Unit,
+    swipeActions: SwipeActions? = null,
+    onSwipeActionsChange: ((SwipeActions) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val c = Tf.colors
@@ -878,7 +898,13 @@ private fun SettingsDetailPane(
                     SettingsNoticeBanner(actions.settingsNotice)
                 }
                 when (section) {
-                    SettingsSection.General -> GeneralSettingsSection(appearance, actions, onRequestReset)
+                    SettingsSection.General -> GeneralSettingsSection(
+                        appearance = appearance,
+                        actions = actions,
+                        onRequestReset = onRequestReset,
+                        swipeActions = swipeActions,
+                        onSwipeActionsChange = onSwipeActionsChange,
+                    )
                     SettingsSection.Appearance -> ThemeBackdropSettingsSection(appearance, actions)
                     SettingsSection.Display -> DisplayTypographySettingsSection(appearance, actions)
                     SettingsSection.Templates -> PromptTemplatesSettingsContent()
@@ -1028,8 +1054,11 @@ private fun GeneralSettingsSection(
     appearance: ClientAppearanceSettings,
     actions: SettingsActions,
     onRequestReset: () -> Unit,
+    swipeActions: SwipeActions? = null,
+    onSwipeActionsChange: ((SwipeActions) -> Unit)? = null,
 ) {
     val c = Tf.colors
+    var showSwipeDialog by remember { mutableStateOf(false) }
     SectionLabel(tr("Language & regional", "语言与时间"))
     SettingsCard {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1121,6 +1150,18 @@ private fun GeneralSettingsSection(
 
     SectionLabel(tr("Workspace & defaults", "工作区与默认项"))
     SettingsCard {
+        if (swipeActions != null && onSwipeActionsChange != null) {
+            SettingsLinkRow(
+                icon = Icons.Default.Tune,
+                title = tr("Swipe actions", "滑动手势操作"),
+                subtitle = tr(
+                    "Right: ${swipeActions.right.label} · Left: ${swipeActions.left.label}",
+                    "右滑：${swipeActions.right.label} · 左滑：${swipeActions.left.label}",
+                ),
+                onClick = { showSwipeDialog = true },
+            )
+            HorizontalDivider(color = c.line)
+        }
         SettingsSwitchRow(
             title = tr("Hide test files in diffs", "在变更中隐藏测试文件"),
             subtitle = tr("Collapse test files by default in turn diff views.", "默认在轮次变更列表中过滤测试文件。"),
@@ -1150,6 +1191,88 @@ private fun GeneralSettingsSection(
                 Text(tr("Restore defaults", "恢复默认设置"))
             }
         }
+    }
+    if (showSwipeDialog && swipeActions != null && onSwipeActionsChange != null) {
+        SwipeActionsDialog(
+            actions = swipeActions,
+            onChange = onSwipeActionsChange,
+            onDismiss = { showSwipeDialog = false },
+        )
+    }
+}
+
+@Composable
+private fun SettingsLinkRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    enabled: Boolean = true,
+    showUpdateDot: Boolean = false,
+    badgeCount: Int = 0,
+    onClick: () -> Unit,
+) {
+    val c = Tf.colors
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .focusRing(RoundedCornerShape(10.dp))
+            .handPointer(enabled)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(Modifier.size(34.dp)) {
+            Box(
+                Modifier
+                    .matchParentSize()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (enabled) c.accentSoft else c.s2),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(icon, null, Modifier.size(18.dp), tint = if (enabled) c.accent else c.muted)
+            }
+            if (showUpdateDot) {
+                UpdateDot(ring = c.s1, modifier = Modifier.align(Alignment.TopEnd), size = 7.dp)
+            }
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                title,
+                style = TrefoilType.rowTitle.copy(fontSize = 15.sp),
+                color = if (enabled) c.text else c.muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                subtitle,
+                style = TrefoilType.meta,
+                color = c.muted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (badgeCount > 0) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = c.blueSoft,
+            ) {
+                RollingNumberText(
+                    value = badgeCount,
+                    style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+                    color = c.blue,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    contentDescription = tr("$badgeCount updates available", "$badgeCount 项可用更新"),
+                )
+            }
+        }
+        Icon(
+            TfIcons.ChevronRight,
+            null,
+            Modifier.size(17.dp),
+            tint = if (enabled) c.muted.copy(alpha = 0.8f) else c.muted.copy(alpha = 0.35f),
+        )
     }
 }
 
@@ -2931,6 +3054,15 @@ private fun ServerSettingsSection(
     val canWriteSettings = connected && state.canWriteSettings
     val canWriteAccess = connected && state.canWriteAccess
     val serverSettings = state.serverSettings
+    val openMcp = LocalMcpSettings.current
+    val serverUpdate = LocalServerUpdate.current
+    val providerUpdate = LocalProviderUpdate.current
+    val env = state.environment
+    val envServer = env?.let { e -> serverUpdate?.takeIf { it.appliesTo(e.id) } }
+    val envAgentRows = if (env != null && connected) providerUpdate?.rowsFor(env.id, state.providers).orEmpty() else emptyList()
+    val updateCount = currentMachineUpdateCount(state)
+    val showUpdatesEntry = connected && env != null && (envServer != null || envAgentRows.isNotEmpty())
+    var showUpdatesDialog by remember { mutableStateOf(false) }
 
     if (!connected) {
         SettingsNoticeBanner(
@@ -2939,6 +3071,47 @@ private fun ServerSettingsSection(
                 "当前未连接，连接环境后可修改服务端对话与运行策略。",
             ),
         )
+    }
+
+    if (showUpdatesEntry || openMcp != null) {
+        SectionLabel(tr("Tools & updates", "工具与更新"))
+        SettingsCard {
+            if (showUpdatesEntry) {
+                SettingsLinkRow(
+                    icon = TfIcons.Refresh,
+                    title = tr("Server & agent updates", "服务端与 Agent 更新"),
+                    subtitle = if (updateCount > 0) {
+                        tr("$updateCount update(s) available on ${env!!.name}.", "${env!!.name} 有 $updateCount 项可用更新，点击查看详情。")
+                    } else {
+                        tr("Check T3 Code server and installed agent versions.", "查看 T3 Code 服务端与已安装 Agent 版本并检查更新。")
+                    },
+                    enabled = true,
+                    showUpdateDot = updateCount > 0,
+                    badgeCount = updateCount,
+                    onClick = { showUpdatesDialog = true },
+                )
+            }
+            if (showUpdatesEntry && openMcp != null) {
+                HorizontalDivider(color = c.line)
+            }
+            if (openMcp != null) {
+                val mcpEnabled = connected && env != null && state.shellLive
+                SettingsLinkRow(
+                    icon = TfIcons.Wrench,
+                    title = tr("MCP servers", "MCP 服务"),
+                    subtitle = if (mcpEnabled) {
+                        tr("Enable or disable T3 Code and agent-configured tool servers.", "开启或关闭 T3 Code 与 Agent 自带的 MCP 工具服务。")
+                    } else {
+                        tr("Requires a live connection to manage MCP servers.", "需要保持实时连接后才能查看与切换 MCP 服务。")
+                    },
+                    enabled = mcpEnabled,
+                    onClick = openMcp,
+                )
+            }
+        }
+    }
+    if (showUpdatesDialog) {
+        CurrentMachineUpdateDialog(state) { showUpdatesDialog = false }
     }
 
     SectionLabel(tr("Default runtime permission", "默认运行权限"))

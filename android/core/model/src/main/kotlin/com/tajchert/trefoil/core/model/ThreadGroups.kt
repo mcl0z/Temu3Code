@@ -52,6 +52,20 @@ data class ThreadGroup(
     val icon: ThreadGroupIcon? = null,
 )
 
+/** T3 `threadGroupName`: control characters become spaces, trimmed, at most 80 characters; null when nothing is left. */
+fun threadGroupName(raw: String): String? =
+    raw.map { if (it.isISOControl()) ' ' else it }.joinToString("").trim().take(80).trim().ifEmpty { null }
+
+/**
+ * The groups a thread can join (T3 `listedThreadGroups`): those with an unarchived, unsettled member, one entry per id
+ * (preferring a member that has the icon), sorted by name.
+ */
+fun listedThreadGroups(threads: List<ThreadSummary>): List<ThreadGroup> =
+    threadGroups(threads.filter { !it.archived && it.archivedAt == null && it.deletedAt == null }) { it.group }.values
+        .filter { members -> members.any { it.settledOverride != "settled" } }
+        .map { members -> members.firstNotNullOfOrNull { member -> member.group?.takeIf { it.icon != null } } ?: members[0].group!! }
+        .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+
 /** Outline metadata attached to grouped rows in a thread list section. */
 data class ThreadGroupRow(
     val groupId: String,

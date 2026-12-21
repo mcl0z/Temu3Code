@@ -38,9 +38,14 @@ sourceSets {
             exclude("com/tajchert/trefoil/security/ComposerDraftFileStore.kt")
             exclude("com/tajchert/trefoil/security/DeviceDpopKey.kt")
             exclude("com/tajchert/trefoil/security/EncryptedShellCacheStore.kt")
+            exclude("com/tajchert/trefoil/security/EncryptedThreadDiskStore.kt")
             exclude("com/tajchert/trefoil/security/EncryptedThreadSnapshotStore.kt")
             exclude("com/tajchert/trefoil/security/EnvironmentVault.kt")
+            exclude("com/tajchert/trefoil/security/RecentSearchStore.kt")
             exclude("com/tajchert/trefoil/security/SecretEnvelope.kt")
+            // Android-only read aloud & incoming share platform adapters
+            exclude("com/tajchert/trefoil/readaloud/ReadAloud.kt")
+            exclude("com/tajchert/trefoil/share/IncomingShare.kt")
             // Android-only download adapters (FileDownloadCoordinator, HtmlRenderLoader, InlineImageLoader are shared)
             exclude("com/tajchert/trefoil/downloads/DownloadFileActions.kt")
             exclude("com/tajchert/trefoil/downloads/DownloadFiles.kt")
@@ -89,7 +94,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Exe, TargetFormat.Deb)
             packageName = "Temu3Code"
-            packageVersion = "1.9.51"
+            packageVersion = "1.10.0"
             description = "Temu3Code Desktop Client for T3 Code"
             vendor = "Temu3Code"
             modules("java.desktop", "java.instrument", "java.logging", "java.naming", "java.net.http", "java.prefs", "java.sql", "java.xml", "jdk.crypto.ec", "jdk.unsupported")

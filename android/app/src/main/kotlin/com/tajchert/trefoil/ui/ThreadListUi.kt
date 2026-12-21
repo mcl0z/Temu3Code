@@ -54,9 +54,15 @@ import com.tajchert.trefoil.ui.inbox.LocalInboxUi
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.core.session.ComposerDraft
 import com.tajchert.trefoil.core.session.ComposerDraftKey
+import com.tajchert.trefoil.core.session.ThreadWrite
 import com.tajchert.trefoil.core.session.canSnoozeThread
 import com.tajchert.trefoil.core.session.hasContent
 import com.tajchert.trefoil.core.session.isIndefiniteSnooze
+import com.tajchert.trefoil.core.session.joinThreadGroupWrites
+import com.tajchert.trefoil.core.session.leaveThreadGroupWrites
+import com.tajchert.trefoil.core.session.renameThreadGroupWrites
+import com.tajchert.trefoil.core.session.threadGroupMembers
+import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import java.time.Instant
 import java.util.Locale
 import kotlinx.coroutines.delay
@@ -703,6 +709,8 @@ internal data class ThreadListStateSlice(
     val sidebarThreadGroupTint: Boolean,
     val hostPressure: HostPressure?,
     val rowProviders: List<ProviderInstance> = stableProvidersForChrome(providers),
+    val updatesAvailable: Int = 0,
+    val threadGroupsEnabled: Boolean = false,
 ) {
     fun hasShellRows(): Boolean = shellLoaded || threads.isNotEmpty()
 
@@ -737,6 +745,7 @@ internal data class ThreadListStateSlice(
             sidebarThreadGroupTint = state.serverSettings.sidebarThreadGroupTint,
             hostPressure = state.hostPressure,
             rowProviders = stableProvidersForChrome(state.providers),
+            threadGroupsEnabled = state.threadGroupsEnabled,
         )
     }
 }
@@ -893,9 +902,17 @@ internal fun ThreadList(
     chrome: ThreadListChrome = ThreadListChrome(),
     onLoadOlder: (String?) -> Unit = {},
     onLoadArchived: (force: Boolean, includePooled: Boolean) -> Unit = { _, _ -> },
+    swipes: SwipeActions = SwipeActions(),
+    /** Bulk and group changes from the selection bar and the group headings; when null, falls back to [onAction] for action writes. */
+    onWrite: ((List<ThreadWrite>) -> Unit)? = null,
+    /** Optional persisted recent searches state; falls back to an in-memory per-machine history when null. */
+    recentSearches: RecentSearchesUi? = null,
+    /** Threads selected when first composed, useful for tests and screenshots. */
+    initialSelection: List<String> = emptyList(),
 ) {
     val hasModels = state.models.isNotEmpty()
     val sidebarThreadGroupTint = state.serverSettings.sidebarThreadGroupTint
+    val updatesAvailable = currentMachineUpdateCount(state)
     val slice = remember(
         state.environment,
         state.connection,
@@ -914,8 +931,10 @@ internal fun ThreadList(
         state.threadActionsConfigured,
         sidebarThreadGroupTint,
         state.hostPressure,
+        state.threadGroupsEnabled,
+        updatesAvailable,
     ) {
-        ThreadListStateSlice.from(state)
+        ThreadListStateSlice.from(state).copy(updatesAvailable = updatesAvailable)
     }
     val latestMenuState by rememberUpdatedState(state)
     val readMenuState = remember { { latestMenuState } }
@@ -936,8 +955,19 @@ internal fun ThreadList(
         chrome = chrome,
         onLoadOlder = onLoadOlder,
         onLoadArchived = onLoadArchived,
+        swipes = swipes,
+        onWrite = onWrite,
+        recentSearches = recentSearches,
+        initialSelection = initialSelection,
     )
 }
+
+private fun threadActionWrites(
+    environmentId: String,
+    threads: List<ThreadSummary>,
+    action: ThreadAction,
+    value: String? = null,
+): List<ThreadWrite> = threads.map { ThreadWrite.Action(ThreadTarget(environmentId, it.id), action, value) }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -958,7 +988,12 @@ internal fun ThreadList(
     chrome: ThreadListChrome = ThreadListChrome(),
     onLoadOlder: (String?) -> Unit = {},
     onLoadArchived: (force: Boolean, includePooled: Boolean) -> Unit = { _, _ -> },
+    swipes: SwipeActions = SwipeActions(),
+    onWrite: ((List<ThreadWrite>) -> Unit)? = null,
+    recentSearches: RecentSearchesUi? = null,
+    initialSelection: List<String> = emptyList(),
 ) {
+    LocalRecompositionProbe.current?.invoke("ThreadList")
     val envId = slice.environment?.id
     val inboxUi = LocalInboxUi.current
     val effectiveScopeIds = remember(inboxUi.savedEnvironments, envId, inboxUi.scopedMachineIds) {
@@ -969,6 +1004,19 @@ internal fun ThreadList(
     var scopedProjectKey by rememberSaveable { mutableStateOf<String?>(null) }
     var query by rememberSaveable(envId) { mutableStateOf("") }
     var searching by rememberSaveable(envId) { mutableStateOf(false) }
+    val fallbackRecents = rememberRecentSearches(envId)
+    LaunchedEffect(searching, fallbackRecents, recentSearches == null) {
+        if (searching && recentSearches == null) fallbackRecents.load()
+    }
+    val activeRecentQueries = recentSearches?.queries ?: fallbackRecents.queries
+    val rememberSearch: (String) -> Unit = { text ->
+        if (text.isNotBlank()) {
+            if (recentSearches != null) recentSearches.onRemember?.invoke(text)
+            else fallbackRecents.remember(text)
+        }
+    }
+    val removeRecentSearch: ((String) -> Unit)? = if (recentSearches != null) recentSearches.onRemove else fallbackRecents::remove
+    val clearRecentSearches: () -> Unit = recentSearches?.onClear ?: fallbackRecents::clear
     // Ctrl+K / Ctrl+F: the Search button's state change, then the query field takes focus (an open field is just focused, not closed).
     val searchFocus = remember { FocusRequester() }
     val isDesktopOrWideChrome = chrome != ThreadListChrome()
@@ -1147,21 +1195,41 @@ internal fun ThreadList(
         slice.canWriteThreads &&
         slice.environment != null &&
         selectableIdSet.isNotEmpty()
-    var bulkSelection by remember(envId) { mutableStateOf(BulkSelectionState()) }
+    var bulkSelection by remember(envId) {
+        mutableStateOf(
+            if (initialSelection.isEmpty()) BulkSelectionState()
+            else BulkSelectionState(active = true, selectedIds = initialSelection.toSet()),
+        )
+    }
     LaunchedEffect(selectableIdSet, canBulkSelect) {
         val reconciled = bulkSelection.reconcile(selectableIdSet, canBulkSelect)
         if (reconciled != bulkSelection) bulkSelection = reconciled
     }
+    PlatformBackHandler(enabled = bulkSelection.active) { bulkSelection = bulkSelection.exit() }
     val selectedThreads = remember(visibleThreads, bulkSelection.selectedIds) {
         if (bulkSelection.selectedIds.isEmpty()) emptyList()
         else visibleThreads.filter { it.id in bulkSelection.selectedIds }
     }
     val allSelected = selectableIdSet.isNotEmpty() && selectableIdSet.all { it in bulkSelection.selectedIds }
-    fun executeBulkAction(targets: List<ThreadSummary>, action: ThreadAction, value: String? = null) {
-        val currentEnvId = envId ?: return
-        if (targets.isEmpty()) return
-        targets.forEach { thread -> onAction(ThreadTarget(currentEnvId, thread.id), action, value) }
+    val bulk = remember(selectedThreads) { com.tajchert.trefoil.ui.bulkSelection(selectedThreads) }
+    val writable = slice.canWriteThreads && slice.connection == ConnectionStatus.Connected && !slice.busy
+    val groupsWritable = writable && slice.threadGroupsEnabled
+    var bulkSnoozing by rememberSaveable(envId) { mutableStateOf(false) }
+    var addingToGroup by rememberSaveable(envId) { mutableStateOf(false) }
+    var renamingGroup by rememberSaveable(envId) { mutableStateOf<String?>(null) }
+    var ungrouping by rememberSaveable(envId) { mutableStateOf<String?>(null) }
+    val latestOnWrite = rememberUpdatedState(onWrite)
+    fun dispatchWrites(writes: List<ThreadWrite>) {
         bulkSelection = bulkSelection.exit()
+        if (writes.isEmpty()) return
+        val writer = latestOnWrite.value
+        if (writer != null) {
+            writer(writes)
+        } else {
+            writes.forEach { w ->
+                if (w is ThreadWrite.Action) onAction(w.target, w.action, w.value)
+            }
+        }
     }
     // Creating a thread depends on the shell; users can choose any working directory even before any project exists.
     val canCreate = slice.canLaunchThreads && slice.hasModels
@@ -1494,6 +1562,8 @@ internal fun ThreadList(
     val latestBulkSelection = rememberUpdatedState(bulkSelection)
     val latestSelectableIdSet = rememberUpdatedState(selectableIdSet)
     val latestSelect = rememberUpdatedState(select)
+    val latestQuery = rememberUpdatedState(query)
+    val latestRememberSearch = rememberUpdatedState(rememberSearch)
     val latestReadUi = rememberUpdatedState(readUi)
     val latestEnvId = rememberUpdatedState(envId)
     val latestRecentUnreadIds = rememberUpdatedState(recentUnreadIds)
@@ -1538,6 +1608,7 @@ internal fun ThreadList(
                         latestReadUi.value.onMarkRead(currentEnvId, thread.id, threadReadMarkTimestamp(thread))
                     }
                 }
+                latestRememberSearch.value(latestQuery.value)
                 latestSelect.value(thread.id)
             }
         }
@@ -1564,7 +1635,8 @@ internal fun ThreadList(
                     latestReadUi.value.onMarkRead(targetEnvId, thread.id, threadReadMarkTimestamp(thread))
                 }
                 if (targetEnvId == latestEnvId.value) {
-                    latestSelect.value(thread.id)
+                    latestRememberSearch.value(latestQuery.value)
+                latestSelect.value(thread.id)
                 } else {
                     latestInboxUi.value.onOpenEntry(targetEnvId, thread.id)
                 }
@@ -1587,7 +1659,8 @@ internal fun ThreadList(
         { targetEnvId: String?, thread: ThreadSummary ->
             if (targetEnvId != null) {
                 if (targetEnvId == latestEnvId.value) {
-                    latestSelect.value(thread.id)
+                    latestRememberSearch.value(latestQuery.value)
+                latestSelect.value(thread.id)
                 } else {
                     latestInboxUi.value.onOpenEntry(targetEnvId, thread.id)
                 }
@@ -1620,15 +1693,6 @@ internal fun ThreadList(
             visibilityThreshold = IntOffset.VisibilityThreshold,
         )
     }
-    // Preserve last non-empty bulk bar presentation during exit animation so action buttons do not flicker.
-    var lastBulkPinAction by remember { mutableStateOf(ThreadAction.Pin) }
-    var lastBulkCanSnooze by remember { mutableStateOf(false) }
-    val currentPinAction = remember(selectedThreads) { bulkPinAction(selectedThreads) }
-    val snoozeableThreads = remember(selectedThreads) { selectedThreads.filter(::canSnoozeThread) }
-    if (selectedThreads.isNotEmpty()) {
-        lastBulkPinAction = currentPinAction
-        lastBulkCanSnooze = snoozeableThreads.isNotEmpty()
-    }
     // A rail beside the list already has the New action, so the list shows neither a FAB nor a button.
     val railBeside = chrome.railPresent
     val isTabletChrome = chrome != ThreadListChrome()
@@ -1652,13 +1716,25 @@ internal fun ThreadList(
             label = "threadListHeader",
         ) { selectionActive ->
             if (selectionActive) {
-                ThreadBulkSelectionHeader(
-                    selectedCount = selectedThreads.size,
+                ThreadSelectionHeader(
+                    count = selectedThreads.size,
                     allSelected = allSelected,
-                    onClose = { bulkSelection = bulkSelection.exit() },
-                    onToggleSelectAll = { bulkSelection = bulkSelection.toggleSelectAll(selectableIdSet) },
                     compactHeight = compactHeight,
-                )
+                    onClose = { bulkSelection = bulkSelection.exit() },
+                    onToggleAll = { bulkSelection = bulkSelection.toggleSelectAll(selectableIdSet) },
+                ) {
+                    SelectionMore(
+                        state = readMenuState(),
+                        chosen = selectedThreads,
+                        groupsWritable = groupsWritable,
+                        onAction = { target, action, value ->
+                            bulkSelection = bulkSelection.exit()
+                            onAction(target, action, value)
+                        },
+                        onAddToGroup = { addingToGroup = true },
+                        onRemoveFromGroup = { dispatchWrites(leaveThreadGroupWrites(envId.orEmpty(), selectedThreads)) },
+                    )
+                }
             } else if (isTabletChrome) {
                 DesktopThreadListChrome(
                     slice = slice,
@@ -1692,7 +1768,7 @@ internal fun ThreadList(
                 ThreadListHeader(
                     slice,
                     shell,
-                    onSearch = { if (searching || query.isNotEmpty()) { searching = false; query = "" } else searching = true },
+                    onSearch = { if (searching || query.isNotEmpty()) { rememberSearch(query); searching = false; query = "" } else searching = true },
                     chrome = chrome,
                     compactHeight = compactHeight,
                     onStartSelection = if (canBulkSelect) ({ bulkSelection = bulkSelection.enter() }) else null,
@@ -1719,20 +1795,56 @@ internal fun ThreadList(
                 ) + fadeOut(tween(120)),
             ) {
                 Box(Modifier.focusRequester(searchFocus).focusGroup()) {
-                    ThreadSearchField(query, { query = it }) { query = ""; searching = false }
+                    ThreadSearchField(query, { query = it }, onSubmit = { rememberSearch(query) }) {
+                        rememberSearch(query)
+                        query = ""
+                        searching = false
+                    }
                 }
             }
-            ThreadFilterChips(
-                filter = filter,
-                counts = displayCounts,
-                projects = slice.projects,
-                project = projects[projectId],
-                onFilter = { filter = it },
-                onProject = { projectId = it },
-                tabletChrome = false,
-                scopedProjects = multiModel?.projects,
-                selectedScopedProjectKey = scopedProjectKey,
-                onScopedProject = if (multiModel != null) ({ scopedProjectKey = it }) else null,
+            if (bulkSelection.active) {
+                ThreadSelectionActions(
+                    selection = bulk,
+                    writable = writable,
+                    configured = writable && slice.threadActionsConfigured,
+                    onSettle = {
+                        val currentEnvId = envId.orEmpty()
+                        if (bulk.unsettles) dispatchWrites(threadActionWrites(currentEnvId, bulk.unsettle, ThreadAction.Unsettle))
+                        else dispatchWrites(threadActionWrites(currentEnvId, bulk.settle, ThreadAction.Settle))
+                    },
+                    onSnooze = {
+                        if (bulk.wakes) dispatchWrites(threadActionWrites(envId.orEmpty(), bulk.wake, ThreadAction.Wake))
+                        else bulkSnoozing = true
+                    },
+                )
+            } else {
+                ThreadFilterChips(
+                    filter = filter,
+                    counts = displayCounts,
+                    projects = slice.projects,
+                    project = projects[projectId],
+                    onFilter = { filter = it },
+                    onProject = { projectId = it },
+                    tabletChrome = false,
+                    scopedProjects = multiModel?.projects,
+                    selectedScopedProjectKey = scopedProjectKey,
+                    onScopedProject = if (multiModel != null) ({ scopedProjectKey = it }) else null,
+                )
+            }
+        } else if (bulkSelection.active) {
+            ThreadSelectionActions(
+                selection = bulk,
+                writable = writable,
+                configured = writable && slice.threadActionsConfigured,
+                onSettle = {
+                    val currentEnvId = envId.orEmpty()
+                    if (bulk.unsettles) dispatchWrites(threadActionWrites(currentEnvId, bulk.unsettle, ThreadAction.Unsettle))
+                    else dispatchWrites(threadActionWrites(currentEnvId, bulk.settle, ThreadAction.Settle))
+                },
+                onSnooze = {
+                    if (bulk.wakes) dispatchWrites(threadActionWrites(envId.orEmpty(), bulk.wake, ThreadAction.Wake))
+                    else bulkSnoozing = true
+                },
             )
         }
         if (multiModel != null) {
@@ -1802,14 +1914,25 @@ internal fun ThreadList(
             },
         ) {
             val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-            val showBulkBar = bulkSelection.active && selectedThreads.isNotEmpty()
             val targetListBottomPadding = when {
-                showBulkBar -> bottomInset + 88.dp
                 bulkSelection.active -> bottomInset + 16.dp
                 else -> bottomInset + if (railBeside) 24.dp else 96.dp
             }
             val canEditGroups = onUpdateGroup != null
             LazyColumn(Modifier.fillMaxSize()) {
+                if (searching && query.isBlank() && activeRecentQueries.isNotEmpty() && !bulkSelection.active) {
+                    item(key = "recent-searches", contentType = "recents") {
+                        RecentSearchList(
+                            queries = activeRecentQueries,
+                            pick = { picked ->
+                                query = picked
+                                recentSearches?.onPick?.invoke(picked)
+                            },
+                            clear = clearRecentSearches,
+                            onRemove = removeRecentSearch,
+                        )
+                    }
+                }
                 if (multiModel != null) {
                     if (multiModel.sections.isEmpty()) {
                         if (multiModel.anyRefreshing && multiModel.totalListedCount == 0) {
@@ -2081,6 +2204,8 @@ internal fun ThreadList(
                             val rowSelectable = thread.id in selectableIdSet
                             val rowUnread = isUnreadSection || (isRecentSection && thread.id in recentUnreadIds)
                             val isJustMoved = !animationsOff && envId != null && movedFromUnreadKey == threadReadKey(envId, thread.id)
+                            val outline = outlines[thread]
+                            val heading = outline?.heading
                             ThreadRowItem(
                                 env = rowEnv,
                                 thread = thread,
@@ -2091,7 +2216,7 @@ internal fun ThreadList(
                                 readMenuState = readMenuState,
                                 replyDraft = replyDraftsByThreadId[thread.id],
                                 tabletChrome = isTabletChrome,
-                                outline = outlines[thread],
+                                outline = outline,
                                 selectionMode = bulkSelection.active,
                                 checked = thread.id in bulkSelection.selectedIds,
                                 selectable = rowSelectable,
@@ -2102,6 +2227,19 @@ internal fun ThreadList(
                                 onMarkRead = onRowMarkRead,
                                 canEditGroup = canEditGroups,
                                 onEditGroup = onRowEditGroup,
+                                swipes = swipes,
+                                groupMenu = if (outline == null || heading == null || bulkSelection.active || !slice.threadGroupsEnabled) null else ({
+                                    ThreadGroupMenu(
+                                        heading = thread.group?.name.orEmpty(),
+                                        enabled = groupsWritable,
+                                        onRename = { renamingGroup = outline.groupId },
+                                        onUngroup = { ungrouping = outline.groupId },
+                                        onEdit = if (canEditGroups) ({ onRowEditGroup(outline) }) else null,
+                                    )
+                                }),
+                                onLongPressSelect = if (canBulkSelect && rowSelectable && !bulkSelection.active) ({
+                                    bulkSelection = bulkSelection.enter().toggle(thread.id, selectableIdSet)
+                                }) else null,
                                 modifier = Modifier
                                     .zIndex(if (isJustMoved) 1f else 0f)
                                     .animateItem(
@@ -2236,25 +2374,6 @@ internal fun ThreadList(
                     NewThreadFab(canCreate, create)
                 }
             }
-            androidx.compose.animation.AnimatedVisibility(
-                visible = showBulkBar,
-                modifier = Modifier.align(Alignment.BottomCenter),
-                enter = if (animationsOff) EnterTransition.None
-                else slideInVertically(tween(200, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(160)),
-                exit = if (animationsOff) ExitTransition.None
-                else slideOutVertically(tween(160, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(120)),
-            ) {
-                ThreadBulkActionBar(
-                    pinAction = if (selectedThreads.isNotEmpty()) currentPinAction else lastBulkPinAction,
-                    actionsConfigured = slice.threadActionsConfigured,
-                    canSnooze = if (selectedThreads.isNotEmpty()) snoozeableThreads.isNotEmpty() else lastBulkCanSnooze,
-                    busy = slice.busy,
-                    onPinToggle = { executeBulkAction(selectedThreads, currentPinAction) },
-                    onSnooze = { preset -> executeBulkAction(snoozeableThreads, ThreadAction.Snooze, snoozePresetUntil(preset)) },
-                    onSettle = { executeBulkAction(selectedThreads, ThreadAction.Settle) },
-                    onArchive = { executeBulkAction(selectedThreads, ThreadAction.Archive) },
-                )
-            }
         }
     }
     val groupToEdit = editingGroup
@@ -2268,6 +2387,57 @@ internal fun ThreadList(
             onDismiss = { editingGroup = null },
             onSave = { groupId, name, icon -> onUpdateGroup(groupId, name, icon) },
         )
+    }
+    val dialogEnv = envId
+    if (dialogEnv != null) {
+        if (bulkSnoozing) {
+            val picked = bulk.snooze.mapTo(HashSet()) { it.id }
+            SnoozeDialog(
+                heading = if (bulk.snooze.size == 1) tr("Snooze 1 thread", "延后 1 个对话") else tr("Snooze ${bulk.snooze.size} threads", "延后 ${bulk.snooze.size} 个对话"),
+                enabled = writable && slice.threadActionsConfigured && bulk.snooze.isNotEmpty(),
+                onDismiss = { bulkSnoozing = false },
+            ) { until ->
+                // The date and time pickers call this long after the dialog closed: resolve the picked ids against the live state now.
+                val nowState = readMenuState()
+                if (nowState.environment?.id == dialogEnv) {
+                    dispatchWrites(threadActionWrites(dialogEnv, nowState.threads.filter { it.id in picked }, ThreadAction.Snooze, until))
+                }
+            }
+        }
+        if (addingToGroup) {
+            AddToGroupDialog(
+                groups = listedThreadGroups(slice.threads),
+                enabled = groupsWritable && selectedThreads.isNotEmpty(),
+                onDismiss = { addingToGroup = false },
+                onPick = { group ->
+                    addingToGroup = false
+                    dispatchWrites(joinThreadGroupWrites(dialogEnv, selectedThreads, group))
+                },
+            )
+        }
+        val renamed = renamingGroup?.let { groupId -> threadGroupMembers(slice.threads, groupId).firstOrNull()?.group }
+        if (renamed != null) {
+            RenameGroupDialog(
+                current = renamed.name,
+                enabled = groupsWritable,
+                onDismiss = { renamingGroup = null },
+            ) { name ->
+                renamingGroup = null
+                dispatchWrites(renameThreadGroupWrites(dialogEnv, slice.threads, renamed.id, name))
+            }
+        }
+        val ungrouped = ungrouping?.let { groupId -> threadGroupMembers(slice.threads, groupId) }.orEmpty()
+        ungrouped.firstOrNull()?.group?.let { group ->
+            UngroupDialog(
+                name = group.name,
+                count = ungrouped.size,
+                enabled = groupsWritable,
+                onDismiss = { ungrouping = null },
+            ) {
+                ungrouping = null
+                dispatchWrites(leaveThreadGroupWrites(dialogEnv, ungrouped))
+            }
+        }
     }
     }
 }
@@ -2316,6 +2486,9 @@ private fun ThreadRowItem(
     machineBadgeIsSsh: Boolean = false,
     machineSwitching: Boolean = false,
     actionsMenuEnabled: Boolean = true,
+    swipes: SwipeActions = SwipeActions(),
+    groupMenu: (@Composable () -> Unit)? = null,
+    onLongPressSelect: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     onSelect: (ThreadSummary) -> Unit,
     onSelectInEnv: ((environmentId: String?, thread: ThreadSummary) -> Unit)? = null,
@@ -2346,6 +2519,9 @@ private fun ThreadRowItem(
         machineBadgeIsSsh = machineBadgeIsSsh,
         machineSwitching = machineSwitching,
         actionsMenuEnabled = actionsMenuEnabled,
+        swipes = swipes,
+        groupMenu = groupMenu,
+        onLongPressSelect = onLongPressSelect,
         modifier = modifier,
         onSelect = onSelect,
         onSelectInEnv = onSelectInEnv,

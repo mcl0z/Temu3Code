@@ -31,12 +31,23 @@ import kotlinx.serialization.json.put
  * provider changes as `providerStatusDeltas` (which preserve `slashCommands` and `skills` across deltas),
  * `omitKeybindings` (Trefoil has no keybinding UI), and `hostPressure`. All are `Schema.optional`; older
  * servers drop unknown keys and send the full shape.
+ *
+ * Compact encodings (53262fd9d93, see protocol/CONFIG_SHELL_OPT_INS.md), all rebuilt by [ConfigStreamNormalizer]:
+ * `modelCapabilityProfiles` (repeated option descriptors once per stream event), `sparseSettings` with
+ * `settingsDefaultsDigest` (settings without their defaults, patched with `settingsPatched`; the server sends them only
+ * when the digest equals its own, so other defaults keep full settings), `checkStampDeltas` (check-time-only provider
+ * refreshes as `checkStampsUpdated`) and `discoveryDeltas` (late discovery as `discoveryUpdated`, not a full snapshot).
  */
 internal val SERVER_CONFIG_SUBSCRIPTION_INPUT: JsonObject = buildJsonObject {
     put("workspaceSnapshotsOnDemand", true)
     put("providerStatusDeltas", true)
     put("omitKeybindings", true)
     put("hostPressure", true)
+    put("modelCapabilityProfiles", true)
+    put("sparseSettings", true)
+    put("settingsDefaultsDigest", SERVER_SETTINGS_DEFAULTS_DIGEST)
+    put("checkStampDeltas", true)
+    put("discoveryDeltas", true)
 }
 
 /**
@@ -85,6 +96,18 @@ internal fun applyProviderDeltas(previous: List<JsonObject>, deltas: List<JsonOb
     }
 }
 
+/**
+ * Client-side config event made by [ConfigStreamNormalizer] from `checkStampsUpdated`: `payload.providers` are full
+ * providers whose check times moved, replacing the held ones with the same `instanceId`. Never sent by a server.
+ */
+internal const val PROVIDER_CHECK_STAMPS_EVENT = "trefoil.providerCheckStamps"
+
+/** [previous] with each provider of [replacements] swapped in by `instanceId`; others (and the order) stay. */
+internal fun replaceProviders(previous: List<JsonObject>, replacements: List<JsonObject>): List<JsonObject> {
+    val byInstance = replacements.associateBy { it.string("instanceId") }
+    return previous.map { byInstance[it.string("instanceId")] ?: it }
+}
+
 /** The providers of a config stream event, or null when it carries none: a snapshot's, or a provider status event's. */
 internal fun streamProviders(event: JsonObject, previous: List<JsonObject>): List<JsonObject>? {
     fun list(value: JsonElement?) = (value as? JsonArray)?.mapNotNull { it as? JsonObject }
@@ -92,8 +115,19 @@ internal fun streamProviders(event: JsonObject, previous: List<JsonObject>): Lis
         "snapshot" -> list((event["config"] as? JsonObject)?.get("providers"))
         "providerStatuses" -> list((event["payload"] as? JsonObject)?.get("providers"))
         "providerStatusDeltas" -> list((event["payload"] as? JsonObject)?.get("providers"))?.let { applyProviderDeltas(previous, it) }
+        PROVIDER_CHECK_STAMPS_EVENT -> list((event["payload"] as? JsonObject)?.get("providers"))?.let { replaceProviders(previous, it) }
         else -> null
     }
+}
+
+/**
+ * [providers] without the check times a status refresh moves on its own (T3 `serverProviderCheckStamps`: the provider's,
+ * its usage limits' and its version advisory's `checkedAt`), for telling a refresh apart from a catalog change.
+ */
+internal fun withoutCheckTimes(providers: List<JsonObject>): List<JsonObject> = providers.map { provider ->
+    fun JsonObject.stripped() = JsonObject(this - "checkedAt")
+    val nested = listOf("usageLimits", "versionAdvisory").mapNotNull { key -> (provider[key] as? JsonObject)?.let { key to it.stripped() } }
+    JsonObject(provider - "checkedAt" + nested)
 }
 
 /** The model catalog of [providers]: models of each provider not explicitly disabled, with its runtime modes. */

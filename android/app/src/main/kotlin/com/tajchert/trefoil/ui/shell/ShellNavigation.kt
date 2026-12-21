@@ -39,10 +39,14 @@ import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.MachineProbe
 import com.tajchert.trefoil.core.model.SavedEnvironment
+import com.tajchert.trefoil.core.model.pinnedFirst
+import com.tajchert.trefoil.ui.CurrentMachineUpdateDialog
 import com.tajchert.trefoil.ui.EmphasizedDecelerate
 import com.tajchert.trefoil.ui.LimitArc
 import com.tajchert.trefoil.ui.LimitRings
 import com.tajchert.trefoil.ui.MachineStatusIndicator
+import com.tajchert.trefoil.ui.McpSettingsMenuItem
+import com.tajchert.trefoil.ui.PinnedMark
 import com.tajchert.trefoil.ui.RollingNumberText
 import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.ShellActions
@@ -52,11 +56,13 @@ import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.TfMotion
 import com.tajchert.trefoil.ui.TrefoilMark
 import com.tajchert.trefoil.ui.TrefoilType
+import com.tajchert.trefoil.ui.UpdateDot
 import com.tajchert.trefoil.ui.adaptive.AdaptiveSpec
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.TfTooltip
 import com.tajchert.trefoil.ui.backDescription
 import com.tajchert.trefoil.ui.color
+import com.tajchert.trefoil.ui.currentMachineUpdateCount
 import com.tajchert.trefoil.ui.limitArcsDescription
 import com.tajchert.trefoil.ui.machineStatus
 import com.tajchert.trefoil.ui.rememberAnimationsOff
@@ -348,6 +354,8 @@ private fun MachineSwitcher(model: ShellNavModel) {
     val active = model.destination == ShellDestination.Machines
     val fontScale = LocalDensity.current.fontScale
     var open by remember { mutableStateOf(false) }
+    var showUpdates by remember { mutableStateOf(false) }
+    val updates = currentMachineUpdateCount(model.state)
     val targetBg = if (active) c.accentSoft else c.s2
     val targetBorder = if (active) c.accent else Color.Transparent
     val avatarBg = if (animationsOff) targetBg else animateColorAsState(targetBg, tween(160, easing = EmphasizedDecelerate), label = "machineSwitcherBg").value
@@ -355,10 +363,11 @@ private fun MachineSwitcher(model: ShellNavModel) {
     // Ctrl+Shift+M opens this menu (the rail is the only place it lives); not again while it is open.
     RegisterShortcut(ShortcutId.MachineSwitcher, enabled = !open) { open = true }
     Box {
+        val statusDesc = if (updates > 0) tr("${status.label}, updates available", "${status.label}，有可用更新") else status.label
         TfTooltip(tooltipWithShortcut("${environment.name} · ${status.label}", ShortcutId.MachineSwitcher)) {
             Column(Modifier.width(72.dp).heightIn(min = 56.dp).tactileSpringPress(pressedScale = 0.94f).clip(RailTileShape)
                 .focusRing().handPointer().clickable(role = Role.Button, onClickLabel = tr("Switch machine", "切换设备")) { open = true }
-                .semantics(mergeDescendants = true) { contentDescription = environment.name; stateDescription = status.label }
+                .semantics(mergeDescendants = true) { contentDescription = environment.name; stateDescription = statusDesc }
                 .padding(vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Box(Modifier.size(44.dp)) {
                     Box(Modifier.align(Alignment.Center).size(40.dp).clip(RailTileShape).background(avatarBg)
@@ -368,36 +377,72 @@ private fun MachineSwitcher(model: ShellNavModel) {
                     Box(Modifier.align(Alignment.BottomEnd).size(14.dp).background(c.rail, CircleShape), contentAlignment = Alignment.Center) {
                         MachineStatusIndicator(status, size = 8.dp)
                     }
+                    if (updates > 0) UpdateDot(c.rail, Modifier.align(Alignment.TopEnd).clearAndSetSemantics {})
                 }
                 if (fontScale < 2f) Text(environment.name.trim(), Modifier.padding(top = 2.dp, start = 4.dp, end = 4.dp), fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.SemiBold,
                     fontSize = 11.sp, lineHeight = 13.sp, color = c.text, textAlign = TextAlign.Center, maxLines = if (fontScale >= 1.5f) 1 else 2, overflow = TextOverflow.Ellipsis)
             }
         }
         DropdownMenu(open, { open = false }, Modifier.width(280.dp), offset = DpOffset(76.dp, 0.dp)) {
-            MachineMenuItems(model) { open = false }
+            MachineMenuItems(model, onUpdates = { showUpdates = true }) { open = false }
         }
+        if (showUpdates) CurrentMachineUpdateDialog(model.state) { showUpdates = false }
     }
 }
 
 /** Saved machines (status, name, check on the current one), then Manage machines and Connect machine. Shared by the rail menu and the drawer. */
 @Composable
-internal fun ColumnScope.MachineMenuItems(model: ShellNavModel, close: () -> Unit) {
+internal fun ColumnScope.MachineMenuItems(model: ShellNavModel, onUpdates: () -> Unit = {}, close: () -> Unit) {
     val state = model.state
     val c = Tf.colors
+    val updates = currentMachineUpdateCount(state)
+    if (updates > 0) {
+        DropdownMenuItem(
+            text = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(tr("Updates available…", "有可用更新…"), color = c.blue, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Surface(shape = RoundedCornerShape(999.dp), color = c.blueSoft) {
+                        RollingNumberText(
+                            value = updates,
+                            style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                            color = c.blue,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                        )
+                    }
+                }
+            },
+            leadingIcon = { Icon(TfIcons.Refresh, null, Modifier.size(20.dp), tint = c.blue) },
+            onClick = { close(); onUpdates() },
+        )
+        HorizontalDivider(Modifier.padding(vertical = 4.dp))
+    }
     val active = state.environment
     val machines = remember(active, model.saved) {
-        if (active != null && model.saved.none { it.id == active.id }) listOf(active) + model.saved else model.saved
+        val all = if (active != null && model.saved.none { it.id == active.id }) listOf(active) + model.saved else model.saved
+        all.pinnedFirst()
     }
     machines.forEach { environment ->
         val current = environment.id == active?.id
         val status = if (current) machineStatus(state) else machineStatus(environment, state, model.probes)
         val currentMachineDesc = tr("${status.label}, current machine", "${status.label}，当前设备")
+        val pinnedSuffix = if (environment.pinned) tr(", pinned", "，已置顶") else ""
         DropdownMenuItem(
-            text = { Text(environment.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(environment.name, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    PinnedMark(environment.pinned)
+                }
+            },
             leadingIcon = { Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) { MachineStatusIndicator(status) } },
             trailingIcon = if (current) ({ Icon(TfIcons.Check, null, Modifier.size(18.dp), tint = c.accent) }) else null,
             enabled = !state.busy || current,
-            modifier = Modifier.semantics { stateDescription = if (current) currentMachineDesc else status.label },
+            modifier = Modifier.semantics { stateDescription = (if (current) currentMachineDesc else status.label) + pinnedSuffix },
             onClick = { close(); if (!current) model.onSelectMachine(environment) },
         )
     }
@@ -428,6 +473,7 @@ private fun AppMenuButton(model: ShellNavModel) {
 internal fun ShellDrawerSheet(model: ShellNavModel, drawerState: DrawerState, close: () -> Unit) {
     val c = Tf.colors
     val entries = model.entries
+    var showUpdates by remember { mutableStateOf(false) }
     val navTitle = tr("Navigation", "导航")
     ModalDrawerSheet(drawerState, Modifier.width(300.dp).semantics { paneTitle = navTitle }, drawerContainerColor = c.sheet, drawerContentColor = c.text) {
         Column(Modifier.fillMaxHeight().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 12.dp)) {
@@ -452,17 +498,23 @@ internal fun ShellDrawerSheet(model: ShellNavModel, drawerState: DrawerState, cl
             if (entries.screens) DrawerItem(tr("Screens", "屏幕"), TfIcons.Screens, model.selected(ShellDestination.Screens), entries.screensEnabled, colors, go(model.actions.onScreens))
             if (entries.servers) DrawerItem(tr("Servers", "服务"), TfIcons.Globe, model.selected(ShellDestination.Servers), entries.serversEnabled, colors, go(model.actions.onDevServers),
                 badge = model.forwards.takeIf { it > 0 }?.let { n -> { DrawerCount(n, c.accent) } }, state = forwardsState)
-            if (entries.issues) DrawerItem(tr("Issues", "议题"), TfIcons.Issues, model.selected(ShellDestination.Issues), entries.issuesEnabled, colors, go(model.actions.onIssues))
+            val actions = model.actions
+            if (entries.issues) DrawerItem(tr("Issues", "议题"), TfIcons.Issues, model.selected(ShellDestination.Issues), entries.issuesEnabled, colors, go(actions.onIssues))
+            if (actions.onPullRequests != null) DrawerItem(tr("Pull requests", "拉取请求"), TfIcons.Branch, false, !model.state.busy, colors, go(actions.onPullRequests))
             if (entries.usage) {
-                val arcs = rememberLimitArcs(model.state.providers, model.actions.limitOrder)
-                DrawerItem(tr("Usage", "用量"), TfIcons.Gauge, model.selected(ShellDestination.Usage), true, colors, go(model.actions.onUsage),
+                val arcs = rememberLimitArcs(model.state.providers, actions.limitOrder)
+                DrawerItem(tr("Usage", "用量"), TfIcons.Gauge, model.selected(ShellDestination.Usage), true, colors, go(actions.onUsage),
                     badge = tightestLimitArc(arcs)?.let { arc -> { RollingNumberText(arc.remainingPercent, style = TrefoilType.meta, color = arc.pace.color(c), suffix = "%") } }, state = limitArcsDescription(arcs))
             }
-            if (model.actions.onSettings != null) DrawerItem(tr("Settings", "设置"), TfIcons.Settings, model.selected(ShellDestination.Settings), true, colors, go(model.actions.onSettings))
+            if (actions.onSettings != null) DrawerItem(tr("Settings", "设置"), TfIcons.Settings, model.selected(ShellDestination.Settings), true, colors, go(actions.onSettings))
             HorizontalDivider(Modifier.padding(vertical = 8.dp), color = c.line)
             Text(tr("Machines", "设备"), style = TrefoilType.meta, color = c.muted, modifier = Modifier.padding(start = 16.dp, top = 4.dp, bottom = 4.dp).semantics { heading() })
-            MachineMenuItems(model, close)
-            val actions = model.actions
+            MachineMenuItems(model, onUpdates = { showUpdates = true }, close = close)
+            if (showUpdates) CurrentMachineUpdateDialog(model.state) { showUpdates = false }
+            McpSettingsMenuItem(model.state, close)
+            if (actions.onSwipeActions != null) DropdownMenuItem(text = { Text(tr("Swipe actions…", "滑动操作…")) },
+                leadingIcon = { Icon(TfIcons.Settings, null, Modifier.size(20.dp)) },
+                onClick = { close(); actions.onSwipeActions.invoke() })
             val showKeepConnected = !actions.isDesktop && actions.onKeepConnectedChange != null
             val showAgentNotifications = !actions.isDesktop && actions.onAgentNotificationsChange != null
             if (showKeepConnected || showAgentNotifications || actions.onDisconnect != null) HorizontalDivider(Modifier.padding(vertical = 4.dp), color = c.line)

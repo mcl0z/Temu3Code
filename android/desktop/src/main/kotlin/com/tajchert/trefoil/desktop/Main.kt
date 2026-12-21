@@ -46,6 +46,7 @@ import com.tajchert.trefoil.mcpSignInUi
 import com.tajchert.trefoil.threadAdoption
 import com.tajchert.trefoil.ui.*
 import com.tajchert.trefoil.ui.adaptive.ProvideWindowFold
+import com.tajchert.trefoil.ui.addproject.ProjectAddUi
 import com.tajchert.trefoil.ui.diff.ChangesUi
 import com.tajchert.trefoil.ui.issues.IssuesUi
 import com.tajchert.trefoil.ui.platform.DesktopBackDispatcher
@@ -371,17 +372,17 @@ private fun ProvideDynamicDesktopLocals(
     }
     val hostResources by model.hostResources.collectAsState()
     val pinnedEnvironmentIds by model.pinnedEnvironmentIds.collectAsState()
-    val serverUpdateState by model.serverUpdate.collectAsState()
+    val serverUpdateLegacyState by model.serverUpdateLegacy.collectAsState()
     val providerActionBusy by model.providerActionBusy.collectAsState()
     val settingsNotice by model.settingsNotice.collectAsState()
-    val machineExtrasUi = remember(hostResources, pinnedEnvironmentIds, serverUpdateState, providerActionBusy, settingsNotice, model) {
+    val machineExtrasUi = remember(hostResources, pinnedEnvironmentIds, serverUpdateLegacyState, providerActionBusy, settingsNotice, model) {
         MachineExtrasUi(
             onRename = model::renameEnvironment,
             hostResources = hostResources,
             onRefreshHostResources = model::refreshHostResources,
             pinnedEnvironmentIds = pinnedEnvironmentIds,
             onTogglePin = model::togglePinEnvironment,
-            serverUpdate = serverUpdateState,
+            serverUpdate = serverUpdateLegacyState,
             providerActionBusy = providerActionBusy,
             providerNotice = settingsNotice,
             onCheckServerUpdate = model::checkServerUpdate,
@@ -391,6 +392,32 @@ private fun ProvideDynamicDesktopLocals(
             onUpdateAllProviders = model::updateAllProviders,
         )
     }
+    val serverUpdateView by model.serverUpdate.state.collectAsState()
+    val serverMaintenance by model.serverMaintenance.collectAsState()
+    val serverUpdateUi = remember(serverUpdateView, serverMaintenance, model) {
+        ServerUpdateUi(
+            view = serverUpdateView,
+            maintenance = serverMaintenance,
+            actions = ServerUpdateActions(
+                onCheck = model.serverUpdate::check,
+                onUpdate = model.serverUpdate::update,
+                onDismiss = model.serverUpdate::dismiss,
+                onReconnect = model::reconnectForServerUpdate,
+            ),
+        )
+    }
+    val providerUpdateView by model.providerUpdate.state.collectAsState()
+    val providerUpdateUi = remember(providerUpdateView, model) {
+        ProviderUpdateUi(
+            view = providerUpdateView,
+            actions = ProviderUpdateActions(
+                onUpdate = model.providerUpdate::update,
+                onUpdateAll = model.providerUpdate::updateAll,
+                onDismiss = model.providerUpdate::dismiss,
+            ),
+        )
+    }
+    val openMcpSettings: () -> Unit = remember(model) { { model.mcpSettings.open() } }
     val pinnedBrowserHeaderThreads by model.pinnedBrowserHeaderThreads.collectAsState()
     val hiddenBrowserHeaderThreads by model.hiddenBrowserHeaderThreads.collectAsState()
     val threadBrowserUi = remember(pinnedBrowserHeaderThreads, hiddenBrowserHeaderThreads, model) {
@@ -421,6 +448,9 @@ private fun ProvideDynamicDesktopLocals(
     CompositionLocalProvider(
         com.tajchert.trefoil.ui.inbox.LocalInboxUi provides inboxUi,
         LocalMachineExtras provides machineExtrasUi,
+        LocalMcpSettings provides openMcpSettings,
+        LocalServerUpdate provides serverUpdateUi,
+        LocalProviderUpdate provides providerUpdateUi,
         LocalPendingAnswerUi provides pendingAnswerUi,
         com.tajchert.trefoil.ui.screens.LocalThreadBrowserUi provides threadBrowserUi,
         com.tajchert.trefoil.ui.LocalThreadReadUi provides threadReadUi,
@@ -473,6 +503,10 @@ private fun DesktopAppContent(
     val workspaceMissing by model.workspaceRecovery.state.collectAsState()
     val workspaceMoves by model.workspaceMoves.state.collectAsState()
     val mcpSignInState by model.mcpSignIn.state.collectAsState()
+    val mcpSettingsState by model.mcpSettings.state.collectAsState()
+    val swipeActions by model.swipeActions.collectAsState()
+    val threadWriteReport by model.threadWriteReport.collectAsState()
+    val addProjectState by model.addProject.state.collectAsState()
     var threadVisibleOnScreen by remember { mutableStateOf(false) }
     val activeThread = remember(state.selectedThreadId, state.threads) {
         val tid = state.selectedThreadId
@@ -559,6 +593,17 @@ private fun DesktopAppContent(
             model.pullRequestBusy, model.pullRequestErrors, model::dismissPullRequestError,
             loadFilesViewed = model::loadPullRequestFilesViewed, setFileViewed = model::setPullRequestFileViewed,
             hideViewed = model.hideViewedFiles, onHideViewedChange = model::setHideViewedFiles,
+            loadArtifacts = model::loadPullRequestArtifacts,
+            loadHtmlArtifact = model::loadPullRequestHtmlArtifact,
+        )
+    }
+    val projectAddUi = remember(addProjectState, model) {
+        ProjectAddUi(state = addProjectState, actions = model.addProject)
+    }
+    val machineEdits = remember(model) {
+        MachineEdits(
+            rename = model::renameEnvironment,
+            setPinned = model::setEnvironmentPinned,
         )
     }
     val composerDraftUi = remember(newThreadDrafts, replyPreviews, draftsLoaded, model) {
@@ -759,7 +804,35 @@ private fun DesktopAppContent(
                 pullRequests = pullRequestUi,
                 appearance = appearance,
                 settingsActions = settingsActions,
+                swipeActions = swipeActions,
+                onSwipeActionsChange = model::setSwipeActions,
+                onThreadWrites = model::writeThreads,
+                threadWriteReport = threadWriteReport,
+                onDismissThreadWriteReport = model::dismissThreadWriteReport,
+                workspaceFiles = model.workspaceFiles,
+                pullRequestList = model.pullRequestList,
+                projectAdd = projectAddUi,
+                machineEdits = machineEdits,
             )
+            if (mcpSettingsState.environmentId != null) {
+                val mcpMachine = state.environment?.name
+                    ?: environments.firstOrNull { it.id == mcpSettingsState.environmentId }?.name
+                    ?: ""
+                val mcpActions = remember(model) {
+                    McpSettingsActions(
+                        onRefresh = model.mcpSettings::refresh,
+                        onServer = model.mcpSettings::setServer,
+                        onAgentServer = model.mcpSettings::setAgentServer,
+                        onClose = model.mcpSettings::close,
+                    )
+                }
+                McpSettingsSheet(
+                    view = mcpSettingsState,
+                    machine = mcpMachine,
+                    access = mcpSettingsAccess(state),
+                    actions = mcpActions,
+                )
+            }
         }
     }
 }

@@ -1,28 +1,50 @@
 package com.tajchert.trefoil.widget
 
+import android.app.Activity
+import android.app.ActivityManager
+import android.app.Application
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Bundle
 import androidx.glance.appwidget.GlanceAppWidgetManager
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.watch.isWatchHardware
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.ZoneId
+import java.util.Collections
+import java.util.WeakHashMap
 
 internal const val WIDGET_FETCH_INTERVAL_MS = 10 * 60_000L
+/** How long the foreground loop waits before looking for a newly placed widget. */
+private const val WIDGET_UNPLACED_CHECK_MS = 5 * 60_000L
+private const val WIDGET_MIN_WAIT_MS = 30_000L
+/** Provider check times alone move the "limits updated" stamp at most this often. */
+internal const val WIDGET_CHECK_BUMP_MS = 5 * 60_000L
+/** A fetch the worker runs through the app's own connection must not outlive WorkManager's patience. */
+internal const val WIDGET_LIVE_FETCH_TIMEOUT_MS = 60_000L
 
+/**
+ * The widget's view of the providers. `checkedAt` moves on every server status check without any limit changing and no widget
+ * shows it, so it is blanked: a check-time-only change leaves the projection equal and writes nothing. Freshness advances
+ * through [UsageWidgetSync]'s throttled fetch instead.
+ */
 internal fun widgetProviders(providers: List<ProviderInstance>) = providers.filter { it.enabled }.map {
     UsageWidgetProvider(it.instanceId, it.driver, it.displayName ?: it.driver,
-        it.usageLimits?.copy(unavailableMessage = null))
+        it.usageLimits?.copy(unavailableMessage = null, checkedAt = ""))
 }
 
+/** [checkMoved]: a provider check time moved (not shown, see [widgetProviders]); that alone advances the stamp, at most every [WIDGET_CHECK_BUMP_MS]. */
 internal fun mergeWidgetSnapshot(old: UsageWidgetSnapshot?, environment: SavedEnvironment,
-    providers: List<UsageWidgetProvider>, now: Long, background: Boolean): UsageWidgetSnapshot {
+    providers: List<UsageWidgetProvider>, now: Long, background: Boolean, checkMoved: Boolean = false): UsageWidgetSnapshot {
     val base = old?.takeIf { it.environmentId == environment.id }
         ?: UsageWidgetSnapshot(environment.id, environment.name, now)
     val changed = base.providers != providers
+    val checked = checkMoved && base.limitsUpdatedAtMillis.let { last -> last == null || now - last !in 0 until WIDGET_CHECK_BUMP_MS }
     val next = base.copy(machineName = environment.name, providers = providers, backgroundRefresh = background,
-        limitsUpdatedAtMillis = if (changed) now else base.limitsUpdatedAtMillis)
+        limitsUpdatedAtMillis = if (changed || checked) now else base.limitsUpdatedAtMillis)
     return if (next != base) next.copy(updatedAtMillis = now) else next
 }
 
@@ -38,17 +60,90 @@ internal fun mergeWidgetReport(old: UsageWidgetSnapshot?, report: UsageReport, n
 
 internal class WidgetFetchThrottle {
     private val attempts = mutableMapOf<String, Long>()
-    fun acquire(id: String, now: Long): Boolean {
+    /** [force] (a user's refresh) ignores the interval but still records the attempt. */
+    fun acquire(id: String, now: Long, force: Boolean = false): Boolean {
         val previous = attempts[id]
-        if (previous != null && now - previous in 0 until WIDGET_FETCH_INTERVAL_MS) return false
+        if (!force && previous != null && now - previous in 0 until WIDGET_FETCH_INTERVAL_MS) return false
         attempts[id] = now
         return true
     }
+    /** A fetch that never finished (cancelled) must not hold the interval; the next one may start at once. */
+    fun release(id: String) { attempts.remove(id) }
+    /** Milliseconds until [acquire] would succeed for [id]; 0 when it would now. */
+    fun waitMillis(id: String, now: Long): Long {
+        val previous = attempts[id] ?: return 0
+        return (WIDGET_FETCH_INTERVAL_MS - (now - previous)).coerceIn(0, WIDGET_FETCH_INTERVAL_MS)
+    }
+}
+
+/**
+ * Tracks whether the app currently has a started activity without adding `androidx.lifecycle:lifecycle-process`.
+ * Uses `ActivityLifecycleCallbacks` with an initial `ActivityManager.getMyMemoryState` seed so it is also right
+ * when [UsageWidgetSync] is created after the first activity started.
+ */
+internal object UsageWidgetForeground {
+    private val lock = Any()
+    private var registered = false
+    private val startedActivities: MutableSet<Activity> = Collections.newSetFromMap(WeakHashMap())
+    private val mutable = MutableStateFlow(false)
+
+    fun observe(context: Context): Flow<Boolean> {
+        ensureRegistered(context.applicationContext)
+        return mutable.asStateFlow()
+    }
+
+    private fun ensureRegistered(appContext: Context) {
+        synchronized(lock) {
+            if (registered) return
+            val info = ActivityManager.RunningAppProcessInfo()
+            val initiallyForeground = runCatching {
+                ActivityManager.getMyMemoryState(info)
+                info.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+            }.getOrDefault(false)
+            mutable.value = initiallyForeground
+            val app = appContext as? Application ?: return
+            registered = true
+            app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+                override fun onActivityStarted(activity: Activity) {
+                    synchronized(lock) {
+                        startedActivities.add(activity)
+                        mutable.value = true
+                    }
+                }
+                override fun onActivityStopped(activity: Activity) {
+                    synchronized(lock) {
+                        if (!activity.isChangingConfigurations) {
+                            startedActivities.remove(activity)
+                            if (startedActivities.isEmpty()) mutable.value = false
+                        }
+                    }
+                }
+                override fun onActivityDestroyed(activity: Activity) {
+                    synchronized(lock) {
+                        startedActivities.remove(activity)
+                    }
+                }
+                override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
+                override fun onActivityResumed(activity: Activity) {}
+                override fun onActivityPaused(activity: Activity) {}
+                override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
+            })
+        }
+    }
+}
+
+/** Placement is checked once per foreground visit, so the periodic job is also enqueued once there, not every minute. */
+internal suspend fun refreshWidgetPlacement(context: Context): Boolean {
+    if (!usageWidgetsPlaced(context)) return false
+    UsageWidgetRefresh.schedulePeriodic(context)
+    return true
 }
 
 /** Queries the socket directly so worker skip decisions never depend on a delayed flow collector. */
 internal object UsageWidgetLiveConnection {
     @Volatile var state: (() -> ClientState)? = null
+    /** Reads usage through the app's own connection ([force]: a user's refresh, not the periodic one); null when none is open. */
+    @Volatile var refresh: (suspend (force: Boolean) -> Unit)? = null
     fun environmentId(): String? = state?.invoke()?.let {
         it.environment?.id?.takeIf { _ -> it.connection == ConnectionStatus.Connected }
     }
@@ -59,16 +154,27 @@ internal suspend fun usageWidgetsPlaced(context: Context): Boolean {
     return UsageWidgets.all.any { manager.getGlanceIds(it.javaClass).isNotEmpty() }
 }
 
+/** What the widget needs from the client state; equal projections write nothing. [checks] are the provider check times. */
+private data class WidgetProjection(
+    val environment: SavedEnvironment,
+    val providers: List<UsageWidgetProvider>,
+    val canReadUsage: Boolean,
+    val checks: List<String?>,
+)
+
 /** Owns only widget reads; errors never enter the app's error state or disconnect its client. */
 class UsageWidgetSync(private val context: Context, private val scope: CoroutineScope,
     private val client: TrefoilClient, environments: StateFlow<List<SavedEnvironment>>) {
     private val store = UsageWidgetStore.get(context)
     private val throttle = WidgetFetchThrottle()
+    private val fetching = Mutex()
     private val liveState = { client.state.value }
+    private val liveRefresh: suspend (Boolean) -> Unit = { force -> fetch(force) }
     init {
         UsageWidgetLiveConnection.state = liveState
+        UsageWidgetLiveConnection.refresh = liveRefresh
         // Wear OS and devices without launcher app-widget support never host Glance widgets;
-        // skipping background collectors avoids per-token provider filtering and 60s IPC polling.
+        // skipping background collectors avoids per-token provider filtering and periodic IPC polling.
         val widgetsSupported = !isWatchHardware(context) &&
             context.packageManager.hasSystemFeature(PackageManager.FEATURE_APP_WIDGETS)
         if (widgetsSupported) {
@@ -80,23 +186,36 @@ class UsageWidgetSync(private val context: Context, private val scope: Coroutine
                             old.providers === new.providers &&
                             old.canReadUsage == new.canReadUsage
                     }
-                    .map {
-                        Triple(
-                            it.environment?.takeIf { _ -> it.connection == ConnectionStatus.Connected },
-                            widgetProviders(it.providers),
-                            it.canReadUsage,
-                        )
+                    .map { state ->
+                        val environment = state.environment?.takeIf { _ -> state.connection == ConnectionStatus.Connected }
+                        environment?.let {
+                            WidgetProjection(
+                                it,
+                                widgetProviders(state.providers),
+                                state.canReadUsage,
+                                state.providers.filter { p -> p.enabled }.map { p -> p.usageLimits?.checkedAt },
+                            )
+                        }
                     }
                     .distinctUntilChanged()
                 combine(widgetInputs, environments) { projection, saved ->
-                    projection.first?.let { environment -> Triple(saved.firstOrNull { it.id == environment.id } ?: environment.forStorage(),
-                        projection.second, projection.third) }
+                    projection?.copy(
+                        environment = saved.firstOrNull { it.id == projection.environment.id } ?: projection.environment.forStorage(),
+                    )
                 }.distinctUntilChanged().collect { projection ->
                     if (projection != null) {
                         try {
-                            store.update { mergeWidgetSnapshot(it, projection.first, projection.second,
-                                System.currentTimeMillis(), widgetRefreshEligible(projection.first, emptyList())) }
-                            if (projection.third) scope.launch {
+                            store.update {
+                                mergeWidgetSnapshot(
+                                    it,
+                                    projection.environment,
+                                    projection.providers,
+                                    System.currentTimeMillis(),
+                                    widgetRefreshEligible(projection.environment, emptyList()),
+                                    checkMoved = true,
+                                )
+                            }
+                            if (projection.canReadUsage) scope.launch {
                                 try { if (usageWidgetsPlaced(context)) fetch() }
                                 catch (e: CancellationException) { throw e }
                                 catch (_: Exception) { /* Widget failures are isolated from the app connection. */ }
@@ -107,43 +226,73 @@ class UsageWidgetSync(private val context: Context, private val scope: Coroutine
                 }
             }
             scope.launch {
-                while (isActive) {
-                    try {
-                        if (usageWidgetsPlaced(context)) {
-                            UsageWidgetRefresh.schedulePeriodic(context)
-                            fetch()
-                        }
-                    } catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { /* Launcher/work scheduling failures must not affect the app. */ }
-                    delay(60_000)
+                // Only while the app is on screen. In the background the periodic WorkManager job keeps the widget current: it reads
+                // through this client while the connection is open (UsageWidgetLiveConnection.refresh), or opens its own otherwise,
+                // so no timer wakes the process here. Each visit checks placement once.
+                UsageWidgetForeground.observe(context).collectLatest { foreground ->
+                    if (!foreground) return@collectLatest
+                    while (true) {
+                        // Suspend until a readable connection exists instead of polling for one.
+                        client.state.map { it.connection == ConnectionStatus.Connected && it.canReadUsage }.first { it }
+                        var wait = WIDGET_UNPLACED_CHECK_MS
+                        try {
+                            if (refreshWidgetPlacement(context)) {
+                                fetch()
+                                val id = client.state.value.environment?.id
+                                wait = if (id == null) WIDGET_FETCH_INTERVAL_MS
+                                else throttle.waitMillis(id, System.currentTimeMillis()).coerceAtLeast(WIDGET_MIN_WAIT_MS)
+                            }
+                        } catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { /* Launcher/work scheduling failures must not affect the app. */ }
+                        delay(wait)
+                    }
                 }
             }
         }
     }
     suspend fun report(report: UsageReport) { store.update { mergeWidgetReport(it, report, System.currentTimeMillis()) } }
     suspend fun forget(id: String) { store.update { it?.takeUnless { snapshot -> snapshot.environmentId == id } } }
-    fun close() { if (UsageWidgetLiveConnection.state === liveState) UsageWidgetLiveConnection.state = null }
+    fun close() {
+        if (UsageWidgetLiveConnection.state === liveState) UsageWidgetLiveConnection.state = null
+        if (UsageWidgetLiveConnection.refresh === liveRefresh) UsageWidgetLiveConnection.refresh = null
+    }
 
-    private suspend fun fetch() {
+    private suspend fun fetch(force: Boolean = false) {
         val state = client.state.value
         val environment = state.environment ?: return
         if (state.connection != ConnectionStatus.Connected || !state.canReadUsage ||
-            !throttle.acquire(environment.id, System.currentTimeMillis())) return
+            !throttle.acquire(environment.id, System.currentTimeMillis(), force)) return
+        try {
+            fetching.withLock { read(environment, state) }
+        } catch (e: CancellationException) {
+            // An interrupted read (scope or worker cancelled, timeout) must not hold the interval against the next one.
+            throttle.release(environment.id)
+            throw e
+        }
+    }
+
+    private suspend fun read(environment: SavedEnvironment, state: ClientState) {
         // Ensure the first reports have a snapshot even if the mapping collector is still starting.
         store.update { mergeWidgetSnapshot(it, environment.forStorage(), widgetProviders(state.providers),
             System.currentTimeMillis(), widgetRefreshEligible(environment, emptyList())) }
-        var failed = false
-        suspend fun read(block: suspend () -> Unit) {
-            try { block() } catch (e: CancellationException) { throw e } catch (_: Exception) { failed = true }
+        var limitsFailed = false
+        var reportsFailed = false
+        try { client.refreshUsageLimits(automatic = true) } catch (e: CancellationException) { throw e } catch (_: Exception) { limitsFailed = true }
+        for (range in UsageRange.entries) {
+            try {
+                val provisional = client.usageReport(range, ZoneId.systemDefault().id, false)
+                report(provisional)
+                if (provisional.refreshing) report(client.usageReport(range, ZoneId.systemDefault().id, true))
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { reportsFailed = true }
         }
-        read { client.refreshUsageLimits(automatic = true) }
-        for (range in UsageRange.entries) read {
-            val provisional = client.usageReport(range, ZoneId.systemDefault().id, false)
-            report(provisional)
-            if (provisional.refreshing) report(client.usageReport(range, ZoneId.systemDefault().id, true))
-        }
+        // A completed read is the freshness signal: provider check times no longer reach the store (see widgetProviders). The
+        // limits stamp depends on the limits read alone, so one failing report range cannot freeze it.
+        val failed = limitsFailed || reportsFailed
+        val now = System.currentTimeMillis()
         store.update { old -> if (old?.environmentId != environment.id) old else old.copy(
             lastError = if (failed) "Could not refresh usage." else null,
-            lastErrorAtMillis = if (failed) System.currentTimeMillis() else null) }
+            lastErrorAtMillis = if (failed) now else null,
+            updatedAtMillis = if (failed) old.updatedAtMillis else now,
+            limitsUpdatedAtMillis = if (limitsFailed) old.limitsUpdatedAtMillis else now) }
     }
 }

@@ -259,6 +259,11 @@ internal fun Conversation(
     /** A thread reference waiting to be put into this conversation's composer ("Add to chat"); [onThreadReferenceInserted] once it was handled. */
     threadReferenceInsert: ThreadReferenceInsert? = null,
     onThreadReferenceInserted: () -> Unit = {},
+    /** Opens the workspace Files browser for the selected thread; null hides the header entry button. */
+    onOpenFiles: (() -> Unit)? = null,
+    /** A file mention waiting to be put into this conversation's composer (Files browser "Add to draft"); [onConsumeFileMention] once handled. */
+    pendingFileMention: com.tajchert.trefoil.ui.files.FileMentionInsert? = null,
+    onConsumeFileMention: (() -> Unit)? = null,
     /** Opens a tapped timeline link as an issue when it names a known one and returns true; false leaves it to the platform handler. */
     onOpenIssueLink: ((String) -> Boolean)? = null,
     /** Thread moves: the selected thread's move bar, `handoff_request` cards and their actions; see [HandoffUi]. */
@@ -478,6 +483,14 @@ internal fun Conversation(
             val next = addThreadReference(current, insert.reference, ComposerDraftStore.MAX_TEXT)
             if (next == null) sideNotice = noRoomForReference else if (next != current) editText(next)
             onThreadReferenceInserted()
+        }
+        LaunchedEffect(pendingFileMention, composerDrafts.loaded, draft != null) {
+            val insert = pendingFileMention ?: return@LaunchedEffect
+            if (draft != null || readOnly || !composerDrafts.loaded || insert.environmentId != environmentId || insert.threadId != state.selectedThreadId) return@LaunchedEffect
+            val current = if (!edited && textHolder.text.isBlank()) editorKey?.let { composerDrafts.get(it)?.text }.orEmpty() else textHolder.text
+            val next = com.tajchert.trefoil.ui.files.addFileMention(current, insert.mention, ComposerDraftStore.MAX_TEXT)
+            if (next == null) sideNotice = noRoomForReference else if (next != current) editText(next)
+            onConsumeFileMention?.invoke()
         }
         // Survives recomposition and configuration change so the seed is never submitted twice.
         var seedHandled by rememberSaveable(seedPrompt) { mutableStateOf(false) }
@@ -870,8 +883,9 @@ internal fun Conversation(
         // keep the (still first) "Load earlier turns" row in place and push the reader's entry down.
         list.requestScrollToItem(prependedAnchorIndex(anchor.index, window, next), -anchor.offset)
     }
-    // One stable callback, so the row does not recompose on every streaming delta.
-    val latestLoadEarlier by rememberUpdatedState(::loadEarlier)
+    // One stable callback, so the row does not recompose on every streaming delta. A lambda, not `::loadEarlier`: the compiler
+    // memoizes a local function reference, which would keep the first composition's entries and window.
+    val latestLoadEarlier by rememberUpdatedState<() -> Unit>({ loadEarlier() })
     val onLoadEarlier = remember { { latestLoadEarlier() } }
     // Server history row: above the loaded rows once the client window shows all of them. Never in a new-thread draft.
     val historyRow = if (draft == null) historyRowState(window, history, state.selectedThreadId) else null
@@ -1123,6 +1137,17 @@ internal fun Conversation(
                         syncLabel = conversationSyncLabelNow,
                         onBack = onBack,
                         actions = {
+                            if (onOpenFiles != null && draft == null) {
+                                TfIconButton(
+                                    TfIcons.Folder,
+                                    tr("Files", "文件"),
+                                    onOpenFiles,
+                                    Modifier.testTag("conversation-files-button"),
+                                    iconSize = 20.dp,
+                                    tint = c.muted,
+                                    tooltip = tr("Files", "文件"),
+                                )
+                            }
                             ThreadArtifactsAction(draft == null, state.environment?.id, activeThreadId, state.messages)
                             if (draft == null && state.messages.isNotEmpty()) {
                                 TfIconButton(
@@ -2068,7 +2093,13 @@ internal fun ConversationComposer(
     onSendDirect: (String) -> Unit = { direct -> onFullText(direct); onSend(null) },
     onReplaceAttachment: ((localId: String, newPath: String) -> Unit)? = null,
     onSendAndMoveOn: ((FollowUpMode?) -> Unit)? = null,
+    /**
+     * The full, latest state, read only when needed (for example, dictation hints read the transcript). [state] may be a
+     * narrow view (see [composerView]) that leaves the transcript out, so streaming deltas do not recompose the composer.
+     */
+    latestState: () -> ClientState = { state },
 ) {
+    LocalRecompositionProbe.current?.invoke("ConversationComposer")
     val c = Tf.colors
     val compactHeight = LocalCompactHeight.current
     val layout = LocalConversationLayout.current
@@ -3211,6 +3242,7 @@ private fun ComposerPickers(
     registerModelPickerShortcut: Boolean = true,
     onPopupOpenChange: (Boolean) -> Unit = {},
 ) {
+    LocalRecompositionProbe.current?.invoke("ComposerPickers")
     val c = Tf.colors
     val mode = if (draft != null) draft.runtimeMode else state.selectedRuntimeMode
     val model = if (draft != null) draft.model else state.selectedModel
@@ -4136,6 +4168,7 @@ private fun ConversationBottomDock(
     sendMoveOn: SendMoveOnUi,
 ) {
     Column(Modifier.windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))) {
+        ReadAloudFloatingBar(rememberReadAloud())
         if (ConversationHandoffAndWorkspaceBars(state, readOnly, readOnlyNotice, draft, mcpSignIn, handoff, selectedHandoff, workspace, rawState.canWriteThreads, onOpenThread)) return@Column
         val isArchivedThread = !readOnly && draft == null && thread != null && (thread.archived || thread.archivedAt != null)
         if (isArchivedThread) {
@@ -4213,11 +4246,47 @@ private fun ConversationBottomDock(
                         ReadingDock(phoneHorizontal = 12.dp, top = 4.dp) { SideChatsRow(shownChats, onOpenThread, onDelete = deleteSideChat) }
                     }
                 }
+                // Narrow state view and stable callbacks: streaming text deltas change the transcript, not the composer's
+                // view (keeping contextWindow for the composer ring), so the composer skips recomposition during streaming.
+                val composerState = remember(state) {
+                    val narrow = state.composerView()
+                    if (narrow.contextWindow == state.contextWindow) narrow else narrow.copy(contextWindow = state.contextWindow)
+                }
+                val latestState by rememberUpdatedState(state)
+                val latestStateProvider = remember { { latestState } }
+                val latestEditText by rememberUpdatedState(editText)
+                val onComposerText = remember { { value: String -> latestEditText(value) } }
+                val latestInterrupt by rememberUpdatedState(interrupt)
+                val onComposerStop = remember { { latestInterrupt() } }
+                val latestComposerSend by rememberUpdatedState<(FollowUpMode?) -> Unit>({ mode -> submit(textHolder.text, mode, false) })
+                val onComposerSend = remember { { mode: FollowUpMode? -> latestComposerSend(mode) } }
+                val latestSendDirect by rememberUpdatedState<(String) -> Unit>({ direct -> submit(direct, null, false) })
+                val onComposerSendDirect = remember { { direct: String -> latestSendDirect(direct) } }
+                val latestStartSideChat by rememberUpdatedState(onStartSideChat)
+                val onComposerSideChat = remember { { question: String -> latestStartSideChat(question) } }
+                val latestAddAttachmentUris by rememberUpdatedState<(List<String>) -> Unit>({ uris -> composerAttachments.onAddUris(attachmentKey, uris) })
+                val onComposerAddAttachmentUris = remember { { uris: List<String> -> latestAddAttachmentUris(uris) } }
+                val latestRemoveAttachment by rememberUpdatedState<(String) -> Unit>({ id -> composerAttachments.onRemove(attachmentKey, id) })
+                val onComposerRemoveAttachment = remember { { id: String -> latestRemoveAttachment(id) } }
+                val latestArmFreshSession by rememberUpdatedState({ commandUi.freshSessionArmed = true })
+                val onComposerArmFreshSession = remember { { latestArmFreshSession() } }
+                val latestCancelFreshSession by rememberUpdatedState({ commandUi.freshSessionArmed = false })
+                val onComposerCancelFreshSession = remember { { latestCancelFreshSession() } }
+                val latestUntuckTodo by rememberUpdatedState({ setTodoTucked(false) })
+                val onComposerUntuckTodo = remember { { latestUntuckTodo() } }
+                val onComposerReplaceAttachment = remember(composerAttachments.onReplace, attachmentKey) {
+                    bindAttachmentReplacer(composerAttachments.onReplace, attachmentKey)
+                }
+                val canMoveOn = draft == null && sendMoveOn.hasNext && sendMoveOn.onMoveNext != null
+                val latestSendAndMoveOn by rememberUpdatedState<(FollowUpMode?) -> Unit>({ mode -> submit(textHolder.text, mode, true) })
+                val onComposerSendAndMoveOn = remember(canMoveOn) {
+                    bindMoveOnSender(canMoveOn) { mode -> latestSendAndMoveOn(mode) }
+                }
                 if (providerSubagent) ReadOnlySubagentBar(thread!!, onOpenParent)
                 else if (answerRequest != null) {
                     Box(Modifier.zIndex(1f)) {
                         AnswerModeComposerSlot(
-                            state = state,
+                            state = composerState,
                             rawCanWrite = rawState.canWrite,
                             request = answerRequest,
                             controller = answerController,
@@ -4229,7 +4298,7 @@ private fun ConversationBottomDock(
                             onSetModel = onSetModel,
                             onSetModelOption = onSetModelOption,
                             onSetModelFavorite = onSetModelFavorite,
-                            interrupt = interrupt,
+                            interrupt = onComposerStop,
                             onCancelQueued = onCancelQueued,
                             onSteerQueued = onSteerQueued,
                             onReorderQueued = onReorderQueued,
@@ -4240,31 +4309,30 @@ private fun ConversationBottomDock(
                     ComposerTextSlot(textHolder = textHolder) { currentText ->
                         Box(Modifier.zIndex(1f)) {
                             ConversationComposer(
-                                state, draft, currentText, editText, waiting, stopPending, onSetRuntimeMode, onSetModel, onSetModelOption, onSetModelFavorite,
-                                stop = interrupt, onSend = { mode -> submit(textHolder.text, mode, false) }, canWriteNow = rawState.canWrite,
+                                composerState, draft, currentText, onComposerText, waiting, stopPending, onSetRuntimeMode, onSetModel, onSetModelOption, onSetModelFavorite,
+                                stop = onComposerStop, onSend = onComposerSend, canWriteNow = rawState.canWrite,
                                 queueBusy = stopKey(state.environment?.id, state.selectedThreadId) in queueOperationKeys,
                                 onCancelQueued = onCancelQueued, onSteerQueued = onSteerQueued, onReorderQueued = onReorderQueued, onResumeQueue = onResumeQueue,
                                 promptSuggestions = promptSuggestions, sideInFlight = sideChat.inFlight, sideNotice = sideNotice,
-                                onStartSideChat = onStartSideChat, sendHeldNotice = WORKSPACE_MISSING_SEND_NOTICE.takeIf { workspaceHold },
+                                onStartSideChat = onComposerSideChat, sendHeldNotice = WORKSPACE_MISSING_SEND_NOTICE.takeIf { workspaceHold },
                                 commandNotice = commandUi.commandNotice, compacting = compacting,
                                 freshSessionArmed = commandUi.freshSessionArmed,
-                                onArmFreshSession = { commandUi.freshSessionArmed = true },
-                                onCancelFreshSession = { commandUi.freshSessionArmed = false },
+                                onArmFreshSession = onComposerArmFreshSession,
+                                onCancelFreshSession = onComposerCancelFreshSession,
                                 pendingAttachments = pendingAttachments, uploadProgress = composerAttachments.uploadProgress,
                                 attachmentError = composerAttachments.error,
-                                onAddAttachmentUris = { uris -> composerAttachments.onAddUris(attachmentKey, uris) },
-                                onRemoveAttachment = { id -> composerAttachments.onRemove(attachmentKey, id) },
+                                onAddAttachmentUris = onComposerAddAttachmentUris,
+                                onRemoveAttachment = onComposerRemoveAttachment,
                                 requestFocusOnExpand = pendingComposerFocus, onFocusRequestConsumed = onFocusRequestConsumed,
                                 activeWorkStartedAt = if (todoBarShown) null else activeWorkStartedAt,
                                 agentsPill = if (todoBarShown || draft != null || onOpenAgents == null) null else composerAgentsPill,
                                 agentsRunning = composerAgentsRunning, onOpenAgents = onOpenAgents,
                                 tuckedTodo = if (draft == null && todoTucked) dockedTodoList else null,
-                                onUntuckTodo = { setTodoTucked(false) },
-                                onSendDirect = { direct -> submit(direct, null, false) },
-                                onReplaceAttachment = bindAttachmentReplacer(composerAttachments.onReplace, attachmentKey),
-                                onSendAndMoveOn = bindMoveOnSender(draft == null && sendMoveOn.hasNext && sendMoveOn.onMoveNext != null) { mode ->
-                                    submit(textHolder.text, mode, true)
-                                },
+                                onUntuckTodo = onComposerUntuckTodo,
+                                onSendDirect = onComposerSendDirect,
+                                onReplaceAttachment = onComposerReplaceAttachment,
+                                onSendAndMoveOn = onComposerSendAndMoveOn,
+                                latestState = latestStateProvider,
                             )
                         }
                     }
