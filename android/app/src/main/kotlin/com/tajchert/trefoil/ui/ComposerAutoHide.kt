@@ -2,10 +2,10 @@ package com.tajchert.trefoil.ui
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
@@ -185,11 +185,10 @@ internal fun newlySentUserMessageKeys(
     .filterValues { it == MessageEntranceStyle.UserSend }
     .keys
 
-private val USER_SEND_OFFSET_Y_DP = 26.dp
-private val USER_SEND_OFFSET_X_DP = 10.dp
-private const val USER_SEND_START_SCALE = 0.86f
-private const val USER_SEND_FADE_MS = 150
-private val USER_SEND_SPRING = spring<Float>(dampingRatio = 0.78f, stiffness = 450f)
+private val USER_SEND_OFFSET_Y_DP = 24.dp
+private val USER_SEND_OFFSET_X_DP = 8.dp
+private const val USER_SEND_START_SCALE = 0.90f
+private const val USER_SEND_FADE_MS = 130
 private val ASSISTANT_REPLY_OFFSET_Y_DP = 10.dp
 private const val ASSISTANT_REPLY_DURATION_MS = 180
 
@@ -197,98 +196,73 @@ private const val ASSISTANT_REPLY_DURATION_MS = 180
  * GPU-layer entrance for freshly appended timeline messages:
  * - [MessageEntranceStyle.UserSend]: lively spring toss from the bottom-right composer corner.
  * - [MessageEntranceStyle.AssistantReply]: calm lift and fade-in as the assistant begins replying.
- *
- * Always keeps a single stable outer [Box] slot so transitioning from animating to settled
- * (style -> null) never unmounts/remounts [content] and causes a visible flicker.
  */
 @Composable
 internal fun SentMessageReveal(
     style: MessageEntranceStyle?,
     reducedMotion: Boolean,
     onRevealed: (() -> Unit)? = null,
-    initialProgress: Float = 0f,
-    initialAlpha: Float = 0f,
-    initialVelocity: Float = 0f,
-    onProgressUpdate: ((progress: Float, alpha: Float, velocity: Float) -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
-    val activeStyle = if (reducedMotion) null else style
-    val startProgress = initialProgress.coerceIn(0f, 1f)
-    val startAlpha = initialAlpha.coerceIn(0f, 1f)
-    var settled by remember { mutableStateOf(activeStyle == null || (startProgress >= 0.995f && startAlpha >= 0.995f)) }
-    val latestOnRevealed by rememberUpdatedState(onRevealed)
-    val latestOnProgressUpdate by rememberUpdatedState(onProgressUpdate)
-
-    if (style != null && (reducedMotion || settled) && onRevealed != null) {
-        SideEffect { latestOnRevealed?.invoke() }
-    }
-
-    val animateNow = activeStyle != null && !settled
-    val progress = remember { Animatable(if (animateNow) startProgress else 1f) }
-    val alpha = remember { Animatable(if (animateNow) startAlpha else 1f) }
-
-    LaunchedEffect(activeStyle) {
-        if (activeStyle == null || settled) return@LaunchedEffect
-        val fadeRemainingMs = when (activeStyle) {
-            MessageEntranceStyle.UserSend -> ((1f - alpha.value.coerceIn(0f, 1f)) * USER_SEND_FADE_MS).toInt().coerceAtLeast(32)
-            MessageEntranceStyle.AssistantReply -> ((1f - alpha.value.coerceIn(0f, 1f)) * ASSISTANT_REPLY_DURATION_MS).toInt().coerceAtLeast(32)
+    if (style == null || reducedMotion) {
+        if (style != null && onRevealed != null) {
+            SideEffect { onRevealed() }
         }
-        val handoffVelocity = initialVelocity.coerceIn(-4f, 16f)
-        coroutineScope {
-            when (activeStyle) {
-                MessageEntranceStyle.UserSend -> {
-                    launch {
-                        progress.animateTo(
-                            targetValue = 1f,
-                            animationSpec = USER_SEND_SPRING,
-                            initialVelocity = handoffVelocity,
-                        ) {
-                            latestOnProgressUpdate?.invoke(value, alpha.value, velocity)
+        content()
+        return
+    }
+    val latestOnRevealed by rememberUpdatedState(onRevealed)
+    val density = LocalDensity.current
+    val userOffsetY = with(density) { USER_SEND_OFFSET_Y_DP.toPx() }
+    val userOffsetX = with(density) { USER_SEND_OFFSET_X_DP.toPx() }
+    val replyOffsetY = with(density) { ASSISTANT_REPLY_OFFSET_Y_DP.toPx() }
+    val progress = remember { Animatable(0f) }
+    val alpha = remember { Animatable(0f) }
+    DisposableEffect(Unit) {
+        onDispose { latestOnRevealed?.invoke() }
+    }
+    LaunchedEffect(Unit) {
+        try {
+            coroutineScope {
+                when (style) {
+                    MessageEntranceStyle.UserSend -> {
+                        launch {
+                            progress.animateTo(
+                                targetValue = 1f,
+                                animationSpec = TfMotion.TelegramMessageRevealSpring,
+                            )
+                        }
+                        launch {
+                            alpha.animateTo(
+                                targetValue = 1f,
+                                animationSpec = tween(USER_SEND_FADE_MS, easing = ComposerEmphasizedDecelerate),
+                            )
                         }
                     }
-                    launch {
-                        alpha.animateTo(
-                            targetValue = 1f,
-                            animationSpec = tween(fadeRemainingMs, easing = ComposerEmphasizedDecelerate),
-                        ) {
-                            latestOnProgressUpdate?.invoke(progress.value, value, progress.velocity)
+                    MessageEntranceStyle.AssistantReply -> {
+                        launch {
+                            progress.animateTo(
+                                targetValue = 1f,
+                                animationSpec = TfMotion.RevealSpring,
+                            )
                         }
-                    }
-                }
-                MessageEntranceStyle.AssistantReply -> {
-                    launch {
-                        progress.animateTo(
-                            targetValue = 1f,
-                            animationSpec = TfMotion.RevealSpring,
-                        ) {
-                            latestOnProgressUpdate?.invoke(value, alpha.value, velocity)
-                        }
-                    }
-                    launch {
-                        alpha.animateTo(
-                            targetValue = 1f,
-                            animationSpec = tween(fadeRemainingMs, easing = ComposerEmphasizedDecelerate),
-                        ) {
-                            latestOnProgressUpdate?.invoke(progress.value, value, progress.velocity)
+                        launch {
+                            alpha.animateTo(
+                                targetValue = 1f,
+                                animationSpec = tween(ASSISTANT_REPLY_DURATION_MS, easing = ComposerEmphasizedDecelerate),
+                            )
                         }
                     }
                 }
             }
+        } finally {
+            latestOnRevealed?.invoke()
         }
-        latestOnProgressUpdate?.invoke(1f, 1f, 0f)
-        settled = true
-        latestOnRevealed?.invoke()
     }
-
-    val density = LocalDensity.current
-    val revealModifier = if (animateNow) {
-        val userOffsetY = with(density) { USER_SEND_OFFSET_Y_DP.toPx() }
-        val userOffsetX = with(density) { USER_SEND_OFFSET_X_DP.toPx() }
-        val replyOffsetY = with(density) { ASSISTANT_REPLY_OFFSET_Y_DP.toPx() }
+    Box(
         Modifier.graphicsLayer {
             val p = progress.value
-            val a = alpha.value
-            when (activeStyle) {
+            when (style) {
                 MessageEntranceStyle.UserSend -> {
                     translationY = (1f - p) * userOffsetY
                     translationX = (1f - p) * userOffsetX
@@ -305,13 +279,9 @@ internal fun SentMessageReveal(
                     transformOrigin = TransformOrigin(0.12f, 0f)
                 }
             }
-            this.alpha = a
+            this.alpha = alpha.value
         }
-    } else {
-        Modifier
-    }
-
-    Box(revealModifier) {
+    ) {
         content()
     }
 }

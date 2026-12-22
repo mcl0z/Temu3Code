@@ -6,7 +6,6 @@ import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
-import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -125,16 +124,15 @@ class ComposerAutoHideTest {
         }
 
         // Scroll up to collapse, tap the pill once (which focuses input), then collapse again.
-        val timelineList = hasScrollToIndexAction() and !hasTestTag("prompt-template-chips-row")
-        compose.onNode(timelineList).performTouchInput { swipeDown(startY = centerY, endY = centerY + 180f) }
+        compose.onNode(hasScrollToIndexAction()).performTouchInput { swipeDown(startY = centerY, endY = centerY + 180f) }
         compose.onNodeWithTag("expand-composer-pill").performClick()
         compose.onNode(hasSetTextAction()).assertIsFocused()
 
-        compose.onNode(timelineList).performTouchInput { swipeDown(startY = centerY, endY = centerY + 180f) }
+        compose.onNode(hasScrollToIndexAction()).performTouchInput { swipeDown(startY = centerY, endY = centerY + 180f) }
         compose.onNodeWithTag("expand-composer-pill").assertExists()
 
         // Swipe up (scroll down toward newer messages) to auto-expand: input must stay unfocused (no keyboard popup).
-        compose.onNode(timelineList).performTouchInput { swipeUp(startY = centerY, endY = centerY - 180f) }
+        compose.onNode(hasScrollToIndexAction()).performTouchInput { swipeUp(startY = centerY, endY = centerY - 180f) }
         compose.onNodeWithTag("expand-composer-pill").assertDoesNotExist()
         compose.onNode(hasSetTextAction()).assertIsNotFocused()
     }
