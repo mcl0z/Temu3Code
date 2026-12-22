@@ -22,6 +22,7 @@ import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
@@ -74,6 +75,7 @@ import java.io.FileOutputStream
 import java.util.Calendar
 import java.util.Locale
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -86,6 +88,28 @@ internal fun platformElapsedRealtime(): Long = SystemClock.elapsedRealtime()
 @Composable
 internal fun PlatformBackHandler(enabled: Boolean = true, onBack: () -> Unit) {
     BackHandler(enabled = enabled, onBack = onBack)
+}
+
+@Composable
+internal fun PlatformPredictiveBackHandler(
+    enabled: Boolean = true,
+    onProgress: (progress: Float) -> Unit,
+    onCancel: () -> Unit,
+    onCommit: () -> Unit,
+) {
+    val currentOnProgress by rememberUpdatedState(onProgress)
+    val currentOnCancel by rememberUpdatedState(onCancel)
+    val currentOnCommit by rememberUpdatedState(onCommit)
+    PredictiveBackHandler(enabled = enabled) { progressFlow ->
+        try {
+            progressFlow.collect { event ->
+                currentOnProgress(event.progress.coerceIn(0f, 1f))
+            }
+            currentOnCommit()
+        } catch (_: CancellationException) {
+            currentOnCancel()
+        }
+    }
 }
 
 @Composable

@@ -1,6 +1,7 @@
 package com.tajchert.trefoil.ui
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -50,17 +51,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
-import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.ConnectionStatus
@@ -77,7 +79,6 @@ import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZonedDateTime
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 /** What swiping a thread row does: one of the row menu's actions, or nothing. */
 enum class SwipeAction(val key: String, val labelEn: String, val labelZh: String) {
@@ -301,8 +302,10 @@ internal fun SwipeableRow(
 ) {
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
+    val haptic = LocalHapticFeedback.current
     var offset by remember { mutableFloatStateOf(0f) }
     var armed by remember { mutableStateOf(false) }
+    val iconPulse = remember { Animatable(1f) }
     val currentRight by rememberUpdatedState(right)
     val currentLeft by rememberUpdatedState(left)
     val scope = rememberCoroutineScope()
@@ -312,6 +315,7 @@ internal fun SwipeableRow(
             .fillMaxWidth()
             .pointerInput(animationsOff) {
                 var slideBack: Job? = null
+                var iconPulseJob: Job? = null
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     var start = 0f
@@ -327,7 +331,22 @@ internal fun SwipeableRow(
                             if (currentLeft == null) 0f else -size.width.toFloat(),
                             if (currentRight == null) 0f else size.width.toFloat(),
                         )
-                        armed = abs(offset) >= threshold
+                        val wasArmed = armed
+                        val nowArmed = abs(offset) >= threshold
+                        armed = nowArmed
+                        if (nowArmed && !wasArmed) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (!animationsOff) {
+                                iconPulseJob?.cancel()
+                                iconPulseJob = scope.launch {
+                                    iconPulse.animateTo(1.18f, tween(durationMillis = 70))
+                                    iconPulse.animateTo(
+                                        targetValue = 1f,
+                                        animationSpec = spring(dampingRatio = 0.55f, stiffness = 750f),
+                                    )
+                                }
+                            }
+                        }
                     }
                     slideBack?.cancel()
                     move(start)
@@ -382,7 +401,18 @@ internal fun SwipeableRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         if (revealed > 0 && swipe.icon != null) {
-                            Icon(swipe.icon, null, Modifier.size(16.dp), tint = fg)
+                            Icon(
+                                swipe.icon,
+                                null,
+                                Modifier
+                                    .size(16.dp)
+                                    .graphicsLayer {
+                                        val s = iconPulse.value
+                                        scaleX = s
+                                        scaleY = s
+                                    },
+                                tint = fg,
+                            )
                         }
                         Text(
                             swipe.label,
@@ -390,7 +420,18 @@ internal fun SwipeableRow(
                             color = fg,
                         )
                         if (revealed < 0 && swipe.icon != null) {
-                            Icon(swipe.icon, null, Modifier.size(16.dp), tint = fg)
+                            Icon(
+                                swipe.icon,
+                                null,
+                                Modifier
+                                    .size(16.dp)
+                                    .graphicsLayer {
+                                        val s = iconPulse.value
+                                        scaleX = s
+                                        scaleY = s
+                                    },
+                                tint = fg,
+                            )
                         }
                     }
                 }
@@ -399,12 +440,7 @@ internal fun SwipeableRow(
         // Solid background only while sliding, keeping group connector lines visible at rest.
         Box(
             Modifier
-                .layout { measurable, constraints ->
-                    val placeable = measurable.measure(constraints)
-                    layout(placeable.width, placeable.height) {
-                        placeable.place(IntOffset(offset.roundToInt(), 0))
-                    }
-                }
+                .graphicsLayer { translationX = offset }
                 .then(if (revealed != 0) Modifier.background(c.bg) else Modifier),
         ) {
             content()

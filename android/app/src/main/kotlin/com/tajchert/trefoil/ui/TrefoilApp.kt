@@ -1,8 +1,13 @@
 package com.tajchert.trefoil.ui
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.ExperimentalAnimationApi
+import androidx.compose.animation.core.SeekableTransitionState
+import androidx.compose.animation.core.rememberTransition
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -12,6 +17,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusTarget
@@ -25,6 +31,9 @@ import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
@@ -174,7 +183,9 @@ import com.tajchert.trefoil.ui.shell.updateRecentSwitcher
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.platform.PlatformBackHandler
+import com.tajchert.trefoil.ui.platform.PlatformPredictiveBackHandler
 import com.tajchert.trefoil.ui.platform.rememberPlatformBackAction
+import kotlin.math.abs
 import com.tajchert.trefoil.ui.settings.ClientAppearanceSettings
 import com.tajchert.trefoil.ui.settings.SettingsActions
 import com.tajchert.trefoil.ui.settings.SettingsScreen
@@ -245,9 +256,18 @@ data class ShellStart(
     val showIssues: Boolean = false,
 )
 
+/** Serialized gesture lifecycle for interactive predictive-back / edge-swipe route transitions. */
+private sealed interface BackGesturePhase {
+    data object Idle : BackGesturePhase
+    data class Seeking(val target: ShellRoute) : BackGesturePhase
+    data class Cancelling(val returnTo: ShellRoute) : BackGesturePhase
+    data class Committing(val target: ShellRoute) : BackGesturePhase
+}
+
 /** How long a notification tap's selected thread may take to reach this composition before it is shown. */
 private const val OPENED_THREAD_WAIT_MS = 2_000L
 
+@OptIn(ExperimentalAnimationApi::class)
 @Composable
 fun TrefoilApp(
     state: ClientState, savedEnvironments: List<SavedEnvironment>,
@@ -990,15 +1010,73 @@ fun TrefoilApp(
                 // The docked Issue tab's issue survives the window narrowing: the tab then maps onto the Issues destination and shows its detail.
                 val issueFromPanel = panelTab == SidePanelTab.Issue && presentation.destination == ShellDestination.Issues
                 val issueOpen = (issueDetailOpen || issuesTwoPane || issueFromPanel) && issues.detail.ref != null && issues.detail.environmentId == environmentId
+                val animationsOff = rememberAnimationsOff()
+                val fullscreenViewer = isFullscreenScreenViewer(showScreens, screenFullscreen, showInbox, showUsage, machines, browserHosted, showPorts, portsAvailable)
+                val secondaryRoute = resolveSecondaryRoute(
+                    showUsage = showUsage,
+                    machines = machines,
+                    showDevServers = browserHosted || (showPorts && portsAvailable),
+                    showIssues = showIssues,
+                    showScreens = showScreens,
+                    showSettings = destination == ShellDestination.Settings,
+                    showInbox = showInbox,
+                )
+                val shellRoute = resolveShellRoute(
+                    issuesTwoPane = issuesTwoPane,
+                    secondaryRoute = secondaryRoute,
+                    split = split,
+                    fullscreenViewer = fullscreenViewer,
+                    changesRoute = presentation.changesRoute && panelTab == SidePanelTab.Changes,
+                    twoPane = twoPane,
+                    showConversation = showThread && (state.selectedThreadId != null || draft != null),
+                )
+                val routeTransitionState = remember { SeekableTransitionState(shellRoute) }
+                val initialRouteZOffset = remember { shellRouteDepth(shellRoute) }
+                var backGesturePhase by remember { mutableStateOf<BackGesturePhase>(BackGesturePhase.Idle) }
+                val backSeekChannel = remember { Channel<Pair<ShellRoute, Float>>(Channel.CONFLATED) }
+
                 val back = shellBack(destination, connected, browserHosted, twoPane, showThread, backParent != null, panelDocked = docked, besideRail = besideRail, inspectorOpen = inspectorShown,
                     issueDetailOpen = showIssues && issueOpen && !issuesTwoPane, listHidden = listHidden)
-                PlatformBackHandler(back != null) {
+                val changesBackActive = presentation.changesRoute && connected
+                val threadsBackTarget: ShellRoute = if (twoPane) {
+                    ShellRoute.TwoPane
+                } else if (showThread && (state.selectedThreadId != null || draft != null)) {
+                    ShellRoute.Conversation
+                } else {
+                    ShellRoute.ThreadList
+                }
+                val changesPredictiveTarget: ShellRoute? = if (
+                    !split && !animationsOff && changesBackActive && shellRoute == ShellRoute.Changes
+                ) {
+                    threadsBackTarget.takeIf { target ->
+                        !sharesMovableSurface(shellRoute, target) &&
+                            shellTransitionMotion(shellRoute, target, besideRail) == TransitionMotion.Pop
+                    }
+                } else {
+                    null
+                }
+                val shellPredictiveTarget: ShellRoute? = if (!split && !animationsOff && !changesBackActive) {
+                    val candidate = when {
+                        back == ShellBack.ToList && shellRoute == ShellRoute.Conversation -> ShellRoute.ThreadList
+                        back == ShellBack.ToThreads && shellRoute is ShellRoute.Secondary && !besideRail -> threadsBackTarget
+                        else -> null
+                    }
+                    candidate?.takeIf { target ->
+                        !sharesMovableSurface(shellRoute, target) &&
+                            shellTransitionMotion(shellRoute, target, besideRail) == TransitionMotion.Pop
+                    }
+                } else {
+                    null
+                }
+                val predictivePopTarget: ShellRoute? = changesPredictiveTarget ?: shellPredictiveTarget
+
+                val performShellBack: () -> Unit = {
                     when (back) {
                         ShellBack.ToThreads -> navigate(ShellDestination.Threads)
                         ShellBack.CloseInspector -> leaveInspector()
                         ShellBack.ClosePanel -> closePanelToToggle()
                         ShellBack.ToParent -> backParent?.let { select(it.id) }
-                        ShellBack.ToList -> { cancelDraft(); showThread = false }
+                        ShellBack.ToList -> { cancelDraft(); openingThreadId = null; showThread = false }
                         ShellBack.ShowList -> {
                             // On a hinge a collapsed flag is full screen behind the panel: one press brings the list back, not full screen.
                             if (docked && (panelMode == SidePanelMode.ReplacesList || !listState.collapsed)) { closePanelToToggle(); if (split) listState.collapsed = false } else listState.collapsed = false
@@ -1007,8 +1085,124 @@ fun TrefoilApp(
                         null -> Unit
                     }
                 }
+
+                val onBackGestureProgress: (Float, ShellRoute) -> Unit = { rawProgress, target ->
+                    val clamped = rawProgress.coerceIn(0f, 0.999f)
+                    if (backGesturePhase != BackGesturePhase.Seeking(target)) {
+                        backGesturePhase = BackGesturePhase.Seeking(target)
+                    }
+                    backSeekChannel.trySend(target to clamped)
+                }
+                val onBackGestureCancel: () -> Unit = {
+                    while (backSeekChannel.tryReceive().isSuccess) { /* drop stale seek samples */ }
+                    if (backGesturePhase is BackGesturePhase.Seeking) {
+                        backGesturePhase = BackGesturePhase.Cancelling(shellRoute)
+                    }
+                }
+                val onBackGestureCommit: (ShellRoute, () -> Unit) -> Unit = { target, commitAction ->
+                    while (backSeekChannel.tryReceive().isSuccess) { /* drop stale seek samples */ }
+                    val wasSeekingTarget = backGesturePhase is BackGesturePhase.Seeking &&
+                        routeTransitionState.targetState == target &&
+                        routeTransitionState.fraction > 0f
+                    if (wasSeekingTarget) {
+                        backGesturePhase = BackGesturePhase.Committing(target)
+                    } else if (backGesturePhase != BackGesturePhase.Idle) {
+                        backGesturePhase = BackGesturePhase.Idle
+                    }
+                    commitAction()
+                }
+
+                // Drive interactive seekTo / cancel rebound / commit settle on a single serialized coroutine per phase.
+                LaunchedEffect(backGesturePhase) {
+                    when (val phase = backGesturePhase) {
+                        BackGesturePhase.Idle -> Unit
+                        is BackGesturePhase.Seeking -> {
+                            for ((target, fraction) in backSeekChannel) {
+                                if (target == phase.target) {
+                                    routeTransitionState.seekTo(fraction = fraction, targetState = target)
+                                }
+                            }
+                        }
+                        is BackGesturePhase.Cancelling -> {
+                            try {
+                                routeTransitionState.animateTo(
+                                    targetState = phase.returnTo,
+                                    animationSpec = TelegramSettleSpring,
+                                )
+                            } finally {
+                                if (backGesturePhase == phase) backGesturePhase = BackGesturePhase.Idle
+                            }
+                        }
+                        is BackGesturePhase.Committing -> {
+                            try {
+                                routeTransitionState.animateTo(
+                                    targetState = phase.target,
+                                    animationSpec = TelegramSettleSpring,
+                                )
+                            } finally {
+                                if (backGesturePhase == phase) backGesturePhase = BackGesturePhase.Idle
+                            }
+                        }
+                    }
+                }
+
+                // Safety guard: if predictive back becomes ineligible mid-drag without a route change, rebound cleanly.
+                LaunchedEffect(predictivePopTarget) {
+                    val phase = backGesturePhase
+                    if (phase is BackGesturePhase.Seeking && predictivePopTarget != phase.target) {
+                        while (backSeekChannel.tryReceive().isSuccess) { /* drop stale seek samples */ }
+                        backGesturePhase = BackGesturePhase.Cancelling(shellRoute)
+                    }
+                }
+
+                // Normal programmatic route transitions (clicks, deep links, system back button without drag).
+                LaunchedEffect(shellRoute, split, animationsOff) {
+                    if (split) {
+                        if (backGesturePhase != BackGesturePhase.Idle) backGesturePhase = BackGesturePhase.Idle
+                        routeTransitionState.snapTo(shellRoute)
+                        return@LaunchedEffect
+                    }
+                    val phase = backGesturePhase
+                    if (phase is BackGesturePhase.Committing && phase.target == shellRoute) {
+                        return@LaunchedEffect
+                    }
+                    if (phase != BackGesturePhase.Idle) {
+                        while (backSeekChannel.tryReceive().isSuccess) { /* drop stale seek samples */ }
+                        backGesturePhase = BackGesturePhase.Idle
+                    }
+                    val current = routeTransitionState.currentState
+                    if (current == shellRoute && routeTransitionState.targetState == shellRoute) {
+                        return@LaunchedEffect
+                    }
+                    val motion = shellTransitionMotion(current, shellRoute, besideRail)
+                    if (animationsOff || sharesMovableSurface(current, shellRoute) || motion == TransitionMotion.None) {
+                        routeTransitionState.snapTo(shellRoute)
+                    } else {
+                        routeTransitionState.animateTo(shellRoute)
+                    }
+                }
+
+                PlatformBackHandler(back != null && shellPredictiveTarget == null) { performShellBack() }
+                PlatformPredictiveBackHandler(
+                    enabled = shellPredictiveTarget != null,
+                    onProgress = { progress -> shellPredictiveTarget?.let { onBackGestureProgress(progress, it) } },
+                    onCancel = onBackGestureCancel,
+                    onCommit = {
+                        val target = shellPredictiveTarget
+                        if (target != null) onBackGestureCommit(target, performShellBack) else performShellBack()
+                    },
+                )
                 // The full-screen Changes route (narrow windows) is left by Back before anything else; registered later, so it wins.
-                PlatformBackHandler(presentation.changesRoute && connected) { closePanel() }
+                PlatformBackHandler(changesBackActive && changesPredictiveTarget == null) { closePanel() }
+                PlatformPredictiveBackHandler(
+                    enabled = changesPredictiveTarget != null,
+                    onProgress = { progress -> changesPredictiveTarget?.let { onBackGestureProgress(progress, it) } },
+                    onCancel = onBackGestureCancel,
+                    onCommit = {
+                        val target = changesPredictiveTarget
+                        if (target != null) onBackGestureCommit(target, closePanel) else closePanel()
+                    },
+                )
                 val latestOnConnect by rememberUpdatedState(onConnect)
                 val onNavThreads = remember { { latestNavigate(ShellDestination.Threads); latestOnClosePortBrowser() } }
                 val onNavNewThread = remember { { creatingProject = null; creating = true } }
@@ -1031,11 +1225,51 @@ fun TrefoilApp(
                     if (docked && (panelMode == SidePanelMode.ReplacesList || !listState.collapsed)) { closePanelToToggle(); if (split) listState.collapsed = false } else listState.collapsed = false
                 }
                 // Compact height with the keyboard open: the pane holding focus takes the full width, only while the keyboard is up.
+                // Gate IME inset reads behind twoPane && !split && compactHeight and derivedStateOf so portrait phones and
+                // tall tablets suffer 0 root-tree recompositions during every 250ms keyboard animation frame.
                 var paneFocus by remember { mutableStateOf(PaneFocus.None) }
                 val density = LocalDensity.current
-                val imeDp = LocalImeHeightOverride.current ?: (WindowInsets.ime.getBottom(density) / density.density)
-                val transient = transientList(twoPane, split, policy.compactHeight, imeDp > 0f, maxHeight.value - imeDp, paneFocus,
-                    panelReplacesList = docked && panelMode == SidePanelMode.ReplacesList)
+                val panelReplacesList = docked && panelMode == SidePanelMode.ReplacesList
+                val needsImeTransient = twoPane && !split && policy.compactHeight && !panelReplacesList
+                val imeHeightOverride = LocalImeHeightOverride.current
+                val imeInsets = if (needsImeTransient && imeHeightOverride == null) WindowInsets.ime else null
+                val windowHeightDp = maxHeight.value
+                val transient by remember(
+                    twoPane,
+                    split,
+                    policy.compactHeight,
+                    panelReplacesList,
+                    needsImeTransient,
+                    imeHeightOverride,
+                    imeInsets,
+                    density,
+                    windowHeightDp,
+                ) {
+                    derivedStateOf {
+                        if (!needsImeTransient) {
+                            transientList(
+                                twoPane = twoPane,
+                                split = split,
+                                compactHeight = policy.compactHeight,
+                                imeVisible = false,
+                                roomAboveImeDp = windowHeightDp,
+                                focus = PaneFocus.None,
+                                panelReplacesList = panelReplacesList,
+                            )
+                        } else {
+                            val imeDp = imeHeightOverride ?: ((imeInsets?.getBottom(density) ?: 0) / density.density)
+                            transientList(
+                                twoPane = twoPane,
+                                split = split,
+                                compactHeight = policy.compactHeight,
+                                imeVisible = imeDp > 0f,
+                                roomAboveImeDp = windowHeightDp - imeDp,
+                                focus = paneFocus,
+                                panelReplacesList = false,
+                            )
+                        }
+                    }
+                }
                 // Header budget (spec 3.2): which chips stay beside the title, from the conversation pane's own width.
                 val threadPorts = remember(threadServers) { chipPorts(threadServers) }
                 val dockable = canDock && panelTabs.isNotEmpty()
@@ -1125,7 +1359,6 @@ fun TrefoilApp(
                     Modifier.onFocusChanged { if (it.hasFocus) paneFocus = pane else if (paneFocus == pane) paneFocus = PaneFocus.None }
                 }
                 val detailTitle = if (draft != null) tr("New thread", "新建对话") else selectedThread?.title
-                val fullscreenViewer = isFullscreenScreenViewer(showScreens, screenFullscreen, showInbox, showUsage, machines, browserHosted, showPorts, portsAvailable)
                 // Keyboard shortcuts (ui/shell/Shortcuts.kt): each calls the function its button calls, under the button's enabled rule; a shortcut whose
                 // target is absent or disabled has no binding and does nothing. Allow and Deny of an approval are deliberately not reachable from here.
                 val live = state.connection == ConnectionStatus.Connected
@@ -1389,7 +1622,6 @@ fun TrefoilApp(
                         }
                     }
                 }
-                val animationsOff = rememberAnimationsOff()
                 val currentThreads by rememberUpdatedState(state.threads)
                 val detail: @Composable (Modifier) -> Unit = { modifier ->
                     Column(modifier.statusBarsPadding().windowInsetsPadding(BottomBarsAndIme)
@@ -1473,24 +1705,21 @@ fun TrefoilApp(
                                     targetState = routeKey,
                                     modifier = Modifier.fillMaxSize(),
                                     transitionSpec = {
-                                        val motion = if (c.hasBackdrop) {
-                                            TransitionMotion.Lateral
-                                        } else {
-                                            threadTransitionMotion(
-                                                from = initialState,
-                                                to = targetState,
-                                                parentOf = { tid ->
-                                                    currentThreads.firstOrNull { it.id == tid }
-                                                        ?.takeIf { it.relationshipToParent == "subagent" || it.sideChat }
-                                                        ?.parentThreadId
-                                                },
-                                                pushedChild = pushedChildPair,
-                                            )
-                                        }
+                                        val motion = threadTransitionMotion(
+                                            from = initialState,
+                                            to = targetState,
+                                            parentOf = { tid ->
+                                                currentThreads.firstOrNull { it.id == tid }
+                                                    ?.takeIf { it.relationshipToParent == "subagent" || it.sideChat }
+                                                    ?.parentThreadId
+                                            },
+                                            pushedChild = pushedChildPair,
+                                        )
                                         threadTransitionTransform(motion, animationsOff)
                                     },
                                     label = "conversationThreadTransition",
                                 ) { target ->
+                                    val threadItemTransition = transition
                                     val isCurrent = target == routeKey
                                     val targetState = if (isCurrent) detailState else snapshotCache[target] ?: detailState
                                     val targetDraft = if (isCurrent) draft else null
@@ -1546,7 +1775,16 @@ fun TrefoilApp(
                                         com.tajchert.trefoil.ui.files.threadWorkspaceCwd(targetState, targetThread) != null
                                     ) ({ showFiles = true }) else null
                                     val slotKey = "${target.environmentId}:${target.draftKey ?: target.threadId}"
-                                    Box(Modifier.fillMaxSize().background(c.screenBg)) {
+                                    val threadBackdropMod = if (c.hasBackdrop) {
+                                        Modifier.drawBehind {
+                                            if (threadItemTransition.currentState != threadItemTransition.targetState) {
+                                                drawRect(c.bg.copy(alpha = 0.96f))
+                                            }
+                                        }
+                                    } else {
+                                        Modifier
+                                    }
+                                    Box(Modifier.fillMaxSize().background(c.screenBg).then(threadBackdropMod)) {
                                         conversationState.SaveableStateProvider(slotKey) {
                                             if (twoPane && target.draftKey == null && target.threadId == null) EmptyDetail(
                                                 needsYou = if (targetState.connection == ConnectionStatus.Connected) needsYouThreads else emptyList(),
@@ -2067,24 +2305,6 @@ fun TrefoilApp(
                     if (issueOpen) IssueDetailContent(issues.detail, issueDetailActions { if (issuesTwoPane) navigate(ShellDestination.Threads) else { issueDetailOpen = false; if (issueFromPanel) closePanel() } }, m, issueLinkExtras)
                     else Box(m, contentAlignment = Alignment.Center) { Text(tr("Select an issue", "选择一个议题"), style = TrefoilType.preview, color = Tf.colors.muted) }
                 }
-                val secondaryRoute = resolveSecondaryRoute(
-                    showUsage = showUsage,
-                    machines = machines,
-                    showDevServers = browserHosted || (showPorts && portsAvailable),
-                    showIssues = showIssues,
-                    showScreens = showScreens,
-                    showSettings = destination == ShellDestination.Settings,
-                    showInbox = showInbox,
-                )
-                val shellRoute = resolveShellRoute(
-                    issuesTwoPane = issuesTwoPane,
-                    secondaryRoute = secondaryRoute,
-                    split = split,
-                    fullscreenViewer = fullscreenViewer,
-                    changesRoute = presentation.changesRoute && panelTab == SidePanelTab.Changes,
-                    twoPane = twoPane,
-                    showConversation = showThread && (state.selectedThreadId != null || draft != null),
-                )
                 // Every destination but the thread list and the conversation; each fills the modifier it is given.
                 val secondary: @Composable (Modifier, SecondaryRoute) -> Unit = { m, route ->
                     TrefoilSecondaryRoute(
@@ -2209,22 +2429,171 @@ fun TrefoilApp(
                         ShellRoute.ThreadList -> list(Modifier.fillMaxSize())
                     }
                 }
+                val edgeSwipeEnabled = predictivePopTarget != null &&
+                    nav != NavChrome.Drawer &&
+                    !split &&
+                    !animationsOff &&
+                    when (shellRoute) {
+                        ShellRoute.Conversation, ShellRoute.Changes -> true
+                        is ShellRoute.Secondary -> shellRoute.route != SecondaryRoute.Screens && shellRoute.route != SecondaryRoute.DevServers
+                        else -> false
+                    }
+                val latestEdgeTarget by rememberUpdatedState(predictivePopTarget)
+                val latestEdgeCommitAction by rememberUpdatedState(
+                    if (changesPredictiveTarget != null) closePanel else performShellBack,
+                )
+                val latestOnBackGestureProgress by rememberUpdatedState(onBackGestureProgress)
+                val latestOnBackGestureCancel by rememberUpdatedState(onBackGestureCancel)
+                val latestOnBackGestureCommit by rememberUpdatedState(onBackGestureCommit)
+                val edgeBackModifier = if (edgeSwipeEnabled) {
+                    Modifier.pointerInput(shellRoute, density) {
+                        val edgeZonePx = 28.dp.toPx()
+                        val minFlingVelocityPx = 560.dp.toPx()
+                        val touchSlop = viewConfiguration.touchSlop
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            if (down.position.x > edgeZonePx) return@awaitEachGesture
+                            val target = latestEdgeTarget ?: return@awaitEachGesture
+                            val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                            var totalDx = 0f
+                            var totalDy = 0f
+                            var locked = false
+                            var settled = false
+                            var lastProgress = 0f
+                            val velocityTracker = VelocityTracker()
+                            velocityTracker.addPosition(down.uptimeMillis, down.position)
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!change.pressed) {
+                                        if (locked) {
+                                            settled = true
+                                            val vx = velocityTracker.calculateVelocity().x
+                                            if (lastProgress >= 0.30f || (vx >= minFlingVelocityPx && lastProgress >= 0.08f)) {
+                                                latestOnBackGestureCommit(target, latestEdgeCommitAction)
+                                            } else {
+                                                latestOnBackGestureCancel()
+                                            }
+                                        }
+                                        break
+                                    }
+                                    val delta = change.positionChange()
+                                    if (delta.x == 0f && delta.y == 0f) continue
+                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                    totalDx += delta.x
+                                    totalDy += delta.y
+                                    if (!locked) {
+                                        if (change.isConsumed) break
+                                        val absDx = abs(totalDx)
+                                        val absDy = abs(totalDy)
+                                        if (absDx > touchSlop || absDy > touchSlop) {
+                                            if (totalDx > 0f && absDx > absDy * 1.6f) {
+                                                locked = true
+                                                change.consume()
+                                                lastProgress = (totalDx / widthPx).coerceIn(0f, 0.999f)
+                                                latestOnBackGestureProgress(lastProgress, target)
+                                            } else {
+                                                break
+                                            }
+                                        }
+                                    } else {
+                                        change.consume()
+                                        lastProgress = (totalDx / widthPx).coerceIn(0f, 0.999f)
+                                        latestOnBackGestureProgress(lastProgress, target)
+                                    }
+                                }
+                            } finally {
+                                if (locked && !settled) {
+                                    latestOnBackGestureCancel()
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Modifier
+                }
+                val routeTransition = rememberTransition(routeTransitionState, label = "shellRouteTransition")
                 val content: @Composable (Modifier) -> Unit = { modifier -> Box(modifier) { shellContentState.SaveableStateProvider("shell-content") {
                     // A separating hinge splits the window into two regions; avoid wrapping both sides in an outer AnimatedContent whose bounds span the hinge.
                     if (split) {
                         renderRoute(shellRoute)
                     } else {
-                        AnimatedContent(
-                            targetState = shellRoute,
-                            modifier = Modifier.fillMaxSize(),
+                        routeTransition.AnimatedContent(
+                            modifier = Modifier.fillMaxSize().then(edgeBackModifier),
                             transitionSpec = {
-                                val motion = if (c.hasBackdrop) TransitionMotion.Lateral else shellTransitionMotion(initialState, targetState, besideRail)
-                                contentTransformFor(motion, animationsOff)
+                                val motion = shellTransitionMotion(initialState, targetState, besideRail)
+                                val zOverride = if (motion == TransitionMotion.Push || motion == TransitionMotion.Pop) {
+                                    shellRouteDepth(targetState) - initialRouteZOffset
+                                } else {
+                                    null
+                                }
+                                contentTransformFor(
+                                    motion = motion,
+                                    animationsOff = animationsOff,
+                                    interactive = backGesturePhase != BackGesturePhase.Idle,
+                                    targetZIndexOverride = zOverride,
+                                )
                             },
-                            label = "shellRouteTransition",
                         ) { target ->
                             val bgMod = if (target == ShellRoute.Conversation) Modifier else Modifier.background(c.screenBg)
-                            Box(Modifier.fillMaxSize().then(bgMod)) { renderRoute(target) }
+                            val backdropCoverMod = if (c.hasBackdrop) {
+                                Modifier.drawBehind {
+                                    val from = routeTransition.currentState
+                                    val to = routeTransition.targetState
+                                    if (from == to) return@drawBehind
+                                    val motion = shellTransitionMotion(from, to, besideRail)
+                                    val isTopPage = (motion == TransitionMotion.Push && target == to) ||
+                                        (motion == TransitionMotion.Pop && target == from)
+                                    if (!isTopPage) return@drawBehind
+                                    val raw = routeTransitionState.fraction.coerceIn(0f, 1f)
+                                    val progress = if (backGesturePhase != BackGesturePhase.Idle) raw else TelegramDecelerate.transform(raw)
+                                    val cover = if (motion == TransitionMotion.Push) {
+                                        ((1f - progress) / 0.18f).coerceIn(0f, 1f)
+                                    } else {
+                                        (progress / 0.12f).coerceIn(0f, 1f)
+                                    }
+                                    if (cover > 0.001f) {
+                                        drawRect(c.bg.copy(alpha = 0.96f * cover))
+                                    }
+                                }
+                            } else {
+                                Modifier
+                            }
+                            val edgeShadowMod = Modifier.telegramLeadingEdgeShadow {
+                                val from = routeTransition.currentState
+                                val to = routeTransition.targetState
+                                if (from == to) return@telegramLeadingEdgeShadow 0f
+                                val motion = shellTransitionMotion(from, to, besideRail)
+                                val isTopPage = (motion == TransitionMotion.Push && target == to) ||
+                                    (motion == TransitionMotion.Pop && target == from)
+                                if (!isTopPage) return@telegramLeadingEdgeShadow 0f
+                                val raw = routeTransitionState.fraction.coerceIn(0f, 1f)
+                                val progress = if (backGesturePhase != BackGesturePhase.Idle) raw else TelegramDecelerate.transform(raw)
+                                (1f - progress).coerceIn(0f, 1f)
+                            }
+                            val parallaxScrimMod = Modifier.telegramParallaxScrim {
+                                val from = routeTransition.currentState
+                                val to = routeTransition.targetState
+                                if (from == to) return@telegramParallaxScrim 0f
+                                val motion = shellTransitionMotion(from, to, besideRail)
+                                val isBottomPage = (motion == TransitionMotion.Push && target == from) ||
+                                    (motion == TransitionMotion.Pop && target == to)
+                                if (!isBottomPage) return@telegramParallaxScrim 0f
+                                val raw = routeTransitionState.fraction.coerceIn(0f, 1f)
+                                val progress = if (backGesturePhase != BackGesturePhase.Idle) raw else TelegramDecelerate.transform(raw)
+                                if (motion == TransitionMotion.Push) progress else (1f - progress).coerceIn(0f, 1f)
+                            }
+                            Box(
+                                Modifier
+                                    .fillMaxSize()
+                                    .then(bgMod)
+                                    .then(backdropCoverMod)
+                                    .then(edgeShadowMod)
+                                    .then(parallaxScrimMod),
+                            ) {
+                                renderRoute(target)
+                            }
                         }
                     }
                 } } }
@@ -2593,12 +2962,22 @@ private fun TrefoilSecondaryRoute(
                 targetState = issueOpen,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 transitionSpec = {
-                    val motion = if (c.hasBackdrop) TransitionMotion.Lateral else if (targetState) TransitionMotion.Push else TransitionMotion.Pop
+                    val motion = if (targetState) TransitionMotion.Push else TransitionMotion.Pop
                     contentTransformFor(motion, animationsOff)
                 },
                 label = "issueDetailTransition",
             ) { open ->
-                Box(Modifier.fillMaxSize().background(c.screenBg)) {
+                val issueItemTransition = transition
+                val issueBackdropMod = if (c.hasBackdrop) {
+                    Modifier.drawBehind {
+                        if (issueItemTransition.currentState != issueItemTransition.targetState) {
+                            drawRect(c.bg.copy(alpha = 0.96f))
+                        }
+                    }
+                } else {
+                    Modifier
+                }
+                Box(Modifier.fillMaxSize().background(c.screenBg).then(issueBackdropMod)) {
                     if (open) issueDetail(Modifier.fillMaxSize()) else issueList(Modifier.fillMaxSize())
                 }
             }

@@ -7,11 +7,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.VisibilityThreshold
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -1681,17 +1677,13 @@ internal fun ThreadList(
         }
     }
     val itemFadeInSpec = remember(animationsOff) {
-        if (animationsOff) null else tween<Float>(durationMillis = 180, easing = FastOutSlowInEasing)
+        if (animationsOff) null else tween<Float>(durationMillis = 150, easing = ComposerEmphasizedDecelerate)
     }
     val itemFadeOutSpec = remember(animationsOff) {
-        if (animationsOff) null else tween<Float>(durationMillis = 140, easing = FastOutSlowInEasing)
+        if (animationsOff) null else tween<Float>(durationMillis = 110, easing = ComposerEmphasizedAccelerate)
     }
     val itemPlacementSpec = remember(animationsOff) {
-        if (animationsOff) null else spring<IntOffset>(
-            dampingRatio = 0.86f,
-            stiffness = 260f,
-            visibilityThreshold = IntOffset.VisibilityThreshold,
-        )
+        if (animationsOff) null else TfMotion.TelegramListPlacementSpring
     }
     // A rail beside the list already has the New action, so the list shows neither a FAB nor a button.
     val railBeside = chrome.railPresent
@@ -1709,8 +1701,8 @@ internal fun ThreadList(
                 if (animationsOff) {
                     EnterTransition.None togetherWith ExitTransition.None
                 } else {
-                    fadeIn(tween(160, easing = FastOutSlowInEasing)) togetherWith
-                        fadeOut(tween(120, easing = FastOutSlowInEasing))
+                    fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) togetherWith
+                        fadeOut(tween(110, easing = ComposerEmphasizedAccelerate))
                 }
             },
             label = "threadListHeader",
@@ -1790,9 +1782,9 @@ internal fun ThreadList(
                 ) + fadeIn(tween(160)),
                 exit = if (animationsOff) ExitTransition.None
                 else shrinkVertically(
-                    animationSpec = tween(160, easing = FastOutSlowInEasing),
+                    animationSpec = tween(140, easing = ComposerEmphasizedAccelerate),
                     shrinkTowards = Alignment.Top,
-                ) + fadeOut(tween(120)),
+                ) + fadeOut(tween(110, easing = ComposerEmphasizedAccelerate)),
             ) {
                 Box(Modifier.focusRequester(searchFocus).focusGroup()) {
                     ThreadSearchField(query, { query = it }, onSubmit = { rememberSearch(query) }) {
@@ -2352,9 +2344,9 @@ internal fun ThreadList(
                     .padding(start = 16.dp, end = if (railBeside) 16.dp else 88.dp, bottom = 16.dp)
                     .avoidSnackbar(),
                 enter = if (animationsOff) EnterTransition.None
-                else slideInVertically(tween(200, easing = FastOutSlowInEasing)) { it / 2 } + fadeIn(tween(180)),
+                else slideInVertically(TfMotion.SpatialIntOffsetSpring) { it / 2 } + fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)),
                 exit = if (animationsOff) ExitTransition.None
-                else slideOutVertically(tween(150, easing = FastOutSlowInEasing)) { it / 2 } + fadeOut(tween(130)),
+                else slideOutVertically(tween(130, easing = ComposerEmphasizedAccelerate)) { it / 2 } + fadeOut(tween(110, easing = ComposerEmphasizedAccelerate)),
             ) {
                 HostPressureHostItem(slice, readMenuState, sharedMinuteClock, select)
             }
@@ -2367,9 +2359,9 @@ internal fun ThreadList(
                         .padding(end = 16.dp, bottom = 16.dp)
                         .avoidSnackbar(),
                     enter = if (animationsOff) EnterTransition.None
-                    else fadeIn(tween(180)) + scaleIn(tween(180, easing = FastOutSlowInEasing), initialScale = 0.85f),
+                    else fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) + scaleIn(TfMotion.SpatialSpring, initialScale = 0.85f),
                     exit = if (animationsOff) ExitTransition.None
-                    else fadeOut(tween(140)) + scaleOut(tween(140, easing = FastOutSlowInEasing), targetScale = 0.85f),
+                    else fadeOut(tween(110, easing = ComposerEmphasizedAccelerate)) + scaleOut(tween(120, easing = ComposerEmphasizedAccelerate), targetScale = 0.85f),
                 ) {
                     NewThreadFab(canCreate, create)
                 }
@@ -2452,7 +2444,7 @@ private fun ThreadListBottomSpacer(
     } else {
         animateDpAsState(
             targetValue = targetHeight,
-            animationSpec = tween(200, easing = FastOutSlowInEasing),
+            animationSpec = tween(180, easing = ComposerEmphasizedDecelerate),
             label = "listBottomPadding",
         ).value
     }

@@ -126,6 +126,16 @@ internal fun PlatformBackHandler(enabled: Boolean = true, onBack: () -> Unit) {
 }
 
 @Composable
+internal fun PlatformPredictiveBackHandler(
+    enabled: Boolean = true,
+    onProgress: (progress: Float) -> Unit,
+    onCancel: () -> Unit,
+    onCommit: () -> Unit,
+) {
+    PlatformBackHandler(enabled = enabled, onBack = onCommit)
+}
+
+@Composable
 internal fun rememberPlatformBackAction(): (() -> Unit)? {
     val dispatcher = LocalDesktopBackDispatcher.current ?: return null
     return remember(dispatcher) { { dispatcher.dispatch() } }

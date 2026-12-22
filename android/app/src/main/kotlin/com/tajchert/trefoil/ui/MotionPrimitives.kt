@@ -2,11 +2,14 @@ package com.tajchert.trefoil.ui
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationVector1D
+import androidx.compose.animation.core.AnimationVector4D
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.SpringSpec
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.VisibilityThreshold
 import androidx.compose.animation.core.spring
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -62,32 +65,51 @@ internal object TfMotion {
 
     /** Smooth spatial spring for sliding pill indicators, tabs, and position shifts. */
     val SpatialSpring: SpringSpec<Float> = spring(
-        dampingRatio = 0.78f,
-        stiffness = 460f,
+        dampingRatio = 0.82f,
+        stiffness = 540f,
     )
 
     /** Vertical disclosure and container expansion spring. */
     val SpatialIntSizeSpring: SpringSpec<IntSize> = spring(
-        dampingRatio = 0.84f,
-        stiffness = 440f,
+        dampingRatio = 0.88f,
+        stiffness = 520f,
     )
 
     /** Navigation & panel slide spring (damped, no dizzying overshoot). */
     val SpatialIntOffsetSpring: SpringSpec<IntOffset> = spring(
-        dampingRatio = 0.88f,
-        stiffness = 430f,
+        dampingRatio = 0.92f,
+        stiffness = 580f,
     )
 
     /** Gentle lift-and-settle spring for incoming messages and live pills. */
     val RevealSpring: SpringSpec<Float> = spring(
-        dampingRatio = 0.80f,
-        stiffness = 430f,
+        dampingRatio = 0.82f,
+        stiffness = 560f,
     )
 
     /** Subtle scale spring for depth transitions. */
     val DepthScaleSpring: SpringSpec<Float> = spring(
         dampingRatio = Spring.DampingRatioNoBouncy,
-        stiffness = 420f,
+        stiffness = 560f,
+    )
+
+    /** Brisk Telegram-style modal sheet / side drawer spring. */
+    val TelegramSheetSpring: SpringSpec<Float> = spring(
+        dampingRatio = 0.90f,
+        stiffness = 560f,
+    )
+
+    /** Crisp Telegram-style list reordering placement spring. */
+    val TelegramListPlacementSpring: SpringSpec<IntOffset> = spring(
+        dampingRatio = 0.88f,
+        stiffness = 500f,
+        visibilityThreshold = IntOffset.VisibilityThreshold,
+    )
+
+    /** Tight Telegram-style outgoing message reveal spring. */
+    val TelegramMessageRevealSpring: SpringSpec<Float> = spring(
+        dampingRatio = 0.80f,
+        stiffness = 560f,
     )
 
     /** Official Material 3 Expressive Fast Spatial spring (`damping = 0.6`, `stiffness = 800`). */
@@ -295,9 +317,15 @@ internal fun <K : Any> Modifier.slidingPillItem(
     state.record(key, coords.boundsInParent())
 }
 
+private val SlidingPillRectSpring: SpringSpec<Rect> = spring(
+    dampingRatio = TfMotion.SpatialSpring.dampingRatio,
+    stiffness = TfMotion.SpatialSpring.stiffness,
+)
+
 /**
  * Draws the shared spring-animated pill background behind the currently selected item in [state].
- * Snaps on first layout (no fly-in from x=0) and glides smoothly across subsequent tab changes.
+ * Uses a single [Rect] [Animatable] plus one alpha [Animatable] read exclusively inside
+ * [drawBehind] so frames glide on the draw phase without recomposing the parent strip.
  */
 internal fun <K : Any> Modifier.slidingPillIndicator(
     state: SlidingPillIndicatorState<K>,
@@ -307,56 +335,49 @@ internal fun <K : Any> Modifier.slidingPillIndicator(
 ): Modifier = composed {
     val animationsOff = rememberAnimationsOff()
     val target = state.boundsFor(selectedKey)
-    val hasTarget = target != null
-    val rawLeft = target?.left ?: 0f
-    val rawTop = target?.top ?: 0f
-    val rawWidth = target?.width ?: 0f
-    val rawHeight = target?.height ?: 0f
-
+    val rectAnim = remember { Animatable<Rect, AnimationVector4D>(Rect.Zero, Rect.VectorConverter) }
+    val alphaAnim = remember { Animatable(0f) }
     val initialized = remember { booleanArrayOf(false) }
-    val snap = animationsOff || !initialized[0]
-    if (hasTarget && !initialized[0]) {
-        initialized[0] = true
+
+    LaunchedEffect(target, animationsOff) {
+        if (target == null) {
+            if (animationsOff) {
+                alphaAnim.snapTo(0f)
+            } else {
+                alphaAnim.animateTo(0f, TfMotion.RevealSpring)
+            }
+            return@LaunchedEffect
+        }
+        if (animationsOff || !initialized[0]) {
+            initialized[0] = true
+            rectAnim.snapTo(target)
+        } else {
+            rectAnim.animateTo(target, SlidingPillRectSpring)
+        }
     }
 
-    val leftState = animateFloatAsState(
-        targetValue = rawLeft,
-        animationSpec = if (snap) spring(stiffness = Spring.StiffnessHigh) else TfMotion.SpatialSpring,
-        label = "slidingPillLeft",
-    )
-    val topState = animateFloatAsState(
-        targetValue = rawTop,
-        animationSpec = if (snap) spring(stiffness = Spring.StiffnessHigh) else TfMotion.SpatialSpring,
-        label = "slidingPillTop",
-    )
-    val widthState = animateFloatAsState(
-        targetValue = rawWidth,
-        animationSpec = if (snap) spring(stiffness = Spring.StiffnessHigh) else TfMotion.SpatialSpring,
-        label = "slidingPillWidth",
-    )
-    val heightState = animateFloatAsState(
-        targetValue = rawHeight,
-        animationSpec = if (snap) spring(stiffness = Spring.StiffnessHigh) else TfMotion.SpatialSpring,
-        label = "slidingPillHeight",
-    )
-    val alphaState = animateFloatAsState(
-        targetValue = if (hasTarget) 1f else 0f,
-        animationSpec = if (animationsOff) spring(stiffness = Spring.StiffnessHigh) else TfMotion.RevealSpring,
-        label = "slidingPillAlpha",
-    )
+    LaunchedEffect(target != null, animationsOff) {
+        val targetAlpha = if (target != null) 1f else 0f
+        if (animationsOff) {
+            alphaAnim.snapTo(targetAlpha)
+        } else {
+            alphaAnim.animateTo(targetAlpha, TfMotion.RevealSpring)
+        }
+    }
 
     this.drawBehind {
-        val width = widthState.value
-        val measuredHeight = heightState.value
-        val alpha = alphaState.value
+        val rect = rectAnim.value
+        val width = rect.width
+        val measuredHeight = rect.height
+        val alpha = alphaAnim.value
         if (width <= 0.5f || measuredHeight <= 0.5f || alpha <= 0.01f) return@drawBehind
         // Material3 interactive Surfaces inflate touch targets to 48dp; centre the visible pill to its true height.
         val visibleHeight = minOf(measuredHeight, pillHeight.toPx())
-        val topOffset = topState.value + (measuredHeight - visibleHeight) * 0.5f
+        val topOffset = rect.top + (measuredHeight - visibleHeight) * 0.5f
         val corner = visibleHeight / 2f
         drawRoundRect(
             color = color.copy(alpha = color.alpha * alpha),
-            topLeft = Offset(leftState.value, topOffset),
+            topLeft = Offset(rect.left, topOffset),
             size = Size(width, visibleHeight),
             cornerRadius = CornerRadius(corner, corner),
         )

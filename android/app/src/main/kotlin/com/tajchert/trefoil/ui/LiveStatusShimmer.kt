@@ -130,6 +130,29 @@ internal fun shimmerSweepCenterX(widthPx: Float, bandWidthPx: Float, progress: F
     return -halfBand + (widthPx + bandWidthPx) * clamped
 }
 
+/**
+ * 计算流光带当前中心 X；返回 `Float.NaN` 表示处于静默歇息期、尺寸无效或光带完全位于内容边界外。
+ * 同时供 [graphicsLayer] 与 [drawWithCache] 在绘制阶段读取，保证动态切换 Offscreen 与 SrcAtop 严格同步。
+ */
+private fun resolveShimmerOverlayCenterX(
+    widthPx: Float,
+    bandWidthPx: Float,
+    hasPrevious: Boolean,
+    wipeProgress: Float,
+    ambientProgress: Float,
+): Float {
+    if (widthPx <= 0f || bandWidthPx <= 1f) return Float.NaN
+    val progress = if (hasPrevious) {
+        wipeProgress
+    } else {
+        if (ambientProgress >= SHIMMER_ACTIVE_FRACTION) return Float.NaN
+        (ambientProgress / SHIMMER_ACTIVE_FRACTION).coerceIn(0f, 1f)
+    }
+    val halfBand = bandWidthPx * 0.5f
+    val centerX = shimmerSweepCenterX(widthPx, bandWidthPx, progress)
+    return if (centerX + halfBand <= 0f || centerX - halfBand >= widthPx) Float.NaN else centerX
+}
+
 internal fun defaultLiveShimmerHighlight(baseColor: Color, colors: TrefoilColors): Color =
     if (baseColor == colors.muted) (if (colors.isDark) Color.White else colors.text)
     else lerp(baseColor, Color.White, if (colors.isDark) 0.85f else 0.72f)
@@ -363,7 +386,21 @@ internal fun LiveStatusShimmerRow(
             }
         },
         modifier = modifier
-            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+            .graphicsLayer {
+                val band = shimmerBandWidthPx(size.width, 72.dp.toPx())
+                val centerX = resolveShimmerOverlayCenterX(
+                    widthPx = size.width,
+                    bandWidthPx = band,
+                    hasPrevious = hasPrevious,
+                    wipeProgress = if (hasPrevious) readWipeProgress() else 0f,
+                    ambientProgress = if (hasPrevious) 0f else ambientProgressState.value,
+                )
+                compositingStrategy = if (!centerX.isNaN()) {
+                    CompositingStrategy.Offscreen
+                } else {
+                    CompositingStrategy.Auto
+                }
+            }
             .drawWithCache {
                 val w = size.width
                 val h = size.height
@@ -371,17 +408,14 @@ internal fun LiveStatusShimmerRow(
                 val band = shimmerBandWidthPx(w, minBandWidthPx)
                 onDrawWithContent {
                     drawContent()
-                    if (w <= 0f || band <= 1f) return@onDrawWithContent
-                    val progress = if (hasPrevious) {
-                        readWipeProgress()
-                    } else {
-                        val ambient = ambientProgressState.value
-                        if (ambient >= SHIMMER_ACTIVE_FRACTION) return@onDrawWithContent
-                        (ambient / SHIMMER_ACTIVE_FRACTION).coerceIn(0f, 1f)
-                    }
-                    val halfBand = band * 0.5f
-                    val centerX = shimmerSweepCenterX(w, band, progress)
-                    if (centerX + halfBand <= 0f || centerX - halfBand >= w) return@onDrawWithContent
+                    val centerX = resolveShimmerOverlayCenterX(
+                        widthPx = w,
+                        bandWidthPx = band,
+                        hasPrevious = hasPrevious,
+                        wipeProgress = if (hasPrevious) readWipeProgress() else 0f,
+                        ambientProgress = if (hasPrevious) 0f else ambientProgressState.value,
+                    )
+                    if (centerX.isNaN()) return@onDrawWithContent
                     val brush = brushCache.getOrCreate(band, h)
                     if (brush != null) {
                         translate(left = centerX) {

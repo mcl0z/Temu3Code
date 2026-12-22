@@ -320,7 +320,8 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(useWatchUi) { model.setWatchMode(useWatchUi) }
             LaunchedEffect(activityResumed, useWatchUi, watchHighRefreshRate, watchHighRefreshSpec) {
                 val mode = when {
-                    !activityResumed || !useWatchUi || !watchHighRefreshSpec.supported -> com.tajchert.trefoil.watch.WatchRefreshMode.SystemDefault
+                    !activityResumed || !watchHighRefreshSpec.supported -> com.tajchert.trefoil.watch.WatchRefreshMode.SystemDefault
+                    !useWatchUi -> com.tajchert.trefoil.watch.WatchRefreshMode.HighRefresh
                     watchHighRefreshRate -> com.tajchert.trefoil.watch.WatchRefreshMode.HighRefresh
                     else -> com.tajchert.trefoil.watch.WatchRefreshMode.StandardSaver
                 }

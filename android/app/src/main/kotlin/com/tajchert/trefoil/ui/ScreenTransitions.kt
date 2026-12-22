@@ -4,20 +4,29 @@ import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.FastOutLinearInEasing
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.SpringSpec
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 
 /** Destinations hosted outside the thread list and conversation. */
@@ -41,20 +50,23 @@ internal enum class TransitionMotion { None, Push, Pop, Lateral }
 internal val EmphasizedDecelerate = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1.0f)
 internal val EmphasizedAccelerate = CubicBezierEasing(0.3f, 0.0f, 0.8f, 0.15f)
 
-private const val PUSH_DURATION_MS = 260
-private const val POP_DURATION_MS = 240
+// Telegram-grade single-clock deceleration curve, critically damped slide spring, and parallax tuning.
+internal val TelegramDecelerate = CubicBezierEasing(0.199194729f, 0.010644531f, 0.27920937f, 0.9102539f)
+internal val TelegramSlideSpring: SpringSpec<IntOffset> = spring(dampingRatio = 0.94f, stiffness = 620f)
+internal val TelegramSettleSpring: SpringSpec<Float> = spring(dampingRatio = 0.94f, stiffness = 620f)
+internal val TelegramParallaxFraction = 0.28f
+internal const val TELEGRAM_TRANSITION_MS = 235
+
 private const val LATERAL_FADE_IN_MS = 150
-private const val LATERAL_FADE_IN_DELAY_MS = 60
-private const val LATERAL_SCALE_IN_MS = 230
+private const val LATERAL_FADE_IN_DELAY_MS = 50
 private const val LATERAL_FADE_OUT_MS = 80
 private const val TAB_FADE_IN_MS = 170
 private const val TAB_FADE_OUT_MS = 95
-private const val THREAD_SLIDE_DURATION_MS = 230
-private const val THREAD_SLIDE_PARALLAX_FRACTION = 0.22f
 private const val SIDE_PANEL_EXPAND_MS = 220
 private const val SIDE_PANEL_SHRINK_MS = 190
-private const val BACKGROUND_SLIDE_FRACTION = 0.20f
-private const val BACKGROUND_DIM_ALPHA = 0.78f
+private const val TELEGRAM_SHADOW_MAX_ALPHA = 0.18f
+private const val TELEGRAM_SCRIM_MAX_ALPHA = 0.16f
+private val TelegramLeadingShadowWidth = 12.dp
 
 /** Stable identity of the conversation pane so streaming content updates never retrigger thread transitions. */
 internal data class ConversationRouteKey(
@@ -184,34 +196,59 @@ internal fun shellTransitionMotion(from: ShellRoute, to: ShellRoute, besideRail:
     return TransitionMotion.Lateral
 }
 
+/** Hierarchical depth of a shell route so pushed pages always paint above their parent during transitions. */
+internal fun shellRouteDepth(route: ShellRoute): Float = when (route) {
+    ShellRoute.ThreadList, ShellRoute.TwoPane, ShellRoute.IssuesTwoPane -> 0f
+    ShellRoute.Conversation -> 1f
+    is ShellRoute.Secondary, is ShellRoute.SecondarySplit -> 2f
+    ShellRoute.Changes -> 3f
+}
+
+private fun telegramSlideSpec(interactive: Boolean): FiniteAnimationSpec<IntOffset> =
+    if (interactive) {
+        tween(durationMillis = TELEGRAM_TRANSITION_MS, easing = LinearEasing)
+    } else {
+        tween(durationMillis = TELEGRAM_TRANSITION_MS, easing = TelegramDecelerate)
+    }
+
 /** Builds the Compose [ContentTransform] for [motion], collapsing to an instant swap when [animationsOff] is true. */
-internal fun contentTransformFor(motion: TransitionMotion, animationsOff: Boolean): ContentTransform {
+internal fun contentTransformFor(motion: TransitionMotion, animationsOff: Boolean): ContentTransform =
+    contentTransformFor(motion = motion, animationsOff = animationsOff, interactive = false, targetZIndexOverride = null)
+
+/**
+ * Single-clock Telegram parallax [ContentTransform].
+ * When [interactive] is true (gesture-driven `SeekableTransitionState.seekTo`), uses a linear track so the
+ * top page and `-28%` parallax background track the finger 1:1, while release animations apply Telegram damping.
+ */
+internal fun contentTransformFor(
+    motion: TransitionMotion,
+    animationsOff: Boolean,
+    interactive: Boolean,
+    targetZIndexOverride: Float? = null,
+): ContentTransform {
     if (animationsOff || motion == TransitionMotion.None) {
         return ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
     }
+    val slideSpec = telegramSlideSpec(interactive)
     return when (motion) {
         TransitionMotion.None -> ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
         TransitionMotion.Push -> ContentTransform(
-            targetContentEnter = slideInHorizontally(TfMotion.SpatialIntOffsetSpring) { it },
-            initialContentExit = slideOutHorizontally(TfMotion.SpatialIntOffsetSpring) { -(it * BACKGROUND_SLIDE_FRACTION).roundToInt() } +
-                scaleOut(TfMotion.DepthScaleSpring, targetScale = 0.97f) +
-                fadeOut(tween(PUSH_DURATION_MS, easing = EmphasizedDecelerate), targetAlpha = BACKGROUND_DIM_ALPHA),
-            targetContentZIndex = 1f,
+            targetContentEnter = slideInHorizontally(slideSpec) { it },
+            initialContentExit = slideOutHorizontally(slideSpec) { -(it * TelegramParallaxFraction).roundToInt() },
+            targetContentZIndex = targetZIndexOverride ?: 1f,
             sizeTransform = null,
         )
         TransitionMotion.Pop -> ContentTransform(
-            targetContentEnter = slideInHorizontally(TfMotion.SpatialIntOffsetSpring) { -(it * BACKGROUND_SLIDE_FRACTION).roundToInt() } +
-                scaleIn(TfMotion.DepthScaleSpring, initialScale = 0.97f) +
-                fadeIn(tween(POP_DURATION_MS, easing = EmphasizedDecelerate), initialAlpha = BACKGROUND_DIM_ALPHA),
-            initialContentExit = slideOutHorizontally(TfMotion.SpatialIntOffsetSpring) { it },
-            targetContentZIndex = -1f,
+            targetContentEnter = slideInHorizontally(slideSpec) { -(it * TelegramParallaxFraction).roundToInt() },
+            initialContentExit = slideOutHorizontally(slideSpec) { it },
+            targetContentZIndex = targetZIndexOverride ?: 0f,
             sizeTransform = null,
         )
         TransitionMotion.Lateral -> ContentTransform(
-            targetContentEnter = fadeIn(tween(LATERAL_FADE_IN_MS, delayMillis = LATERAL_FADE_IN_DELAY_MS, easing = EmphasizedDecelerate)) +
+            targetContentEnter = fadeIn(tween(LATERAL_FADE_IN_MS, delayMillis = LATERAL_FADE_IN_DELAY_MS, easing = TelegramDecelerate)) +
                 scaleIn(TfMotion.RevealSpring, initialScale = 0.975f),
             initialContentExit = fadeOut(tween(LATERAL_FADE_OUT_MS, easing = EmphasizedAccelerate)),
-            targetContentZIndex = 0f,
+            targetContentZIndex = targetZIndexOverride ?: 0f,
             sizeTransform = null,
         )
     }
@@ -221,7 +258,7 @@ internal fun contentTransformFor(motion: TransitionMotion, animationsOff: Boolea
 internal fun sidePanelTabTransform(animationsOff: Boolean): ContentTransform {
     if (animationsOff) return EnterTransition.None togetherWith ExitTransition.None
     return ContentTransform(
-        targetContentEnter = fadeIn(tween(TAB_FADE_IN_MS, easing = EmphasizedDecelerate)) +
+        targetContentEnter = fadeIn(tween(TAB_FADE_IN_MS, easing = TelegramDecelerate)) +
             scaleIn(TfMotion.RevealSpring, initialScale = 0.985f) +
             slideInVertically(TfMotion.SpatialIntOffsetSpring) { (it / 48).coerceIn(0, 10) },
         initialContentExit = fadeOut(tween(TAB_FADE_OUT_MS, easing = EmphasizedAccelerate)),
@@ -229,31 +266,28 @@ internal fun sidePanelTabTransform(animationsOff: Boolean): ContentTransform {
     )
 }
 
-/** 220ms horizontal push/pop transition for entering a subagent/side thread and returning to its parent. */
+/** Single-clock horizontal push/pop transition for entering a subagent/side thread and returning to its parent. */
 internal fun threadTransitionTransform(motion: TransitionMotion, animationsOff: Boolean): ContentTransform {
     if (animationsOff || motion == TransitionMotion.None) {
         return ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
     }
+    val slideSpec = telegramSlideSpec(interactive = false)
     return when (motion) {
         TransitionMotion.None -> ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
         TransitionMotion.Push -> ContentTransform(
-            targetContentEnter = slideInHorizontally(TfMotion.SpatialIntOffsetSpring) { it },
-            initialContentExit = slideOutHorizontally(TfMotion.SpatialIntOffsetSpring) { -(it * THREAD_SLIDE_PARALLAX_FRACTION).roundToInt() } +
-                scaleOut(TfMotion.DepthScaleSpring, targetScale = 0.975f) +
-                fadeOut(tween(THREAD_SLIDE_DURATION_MS, easing = EmphasizedDecelerate), targetAlpha = BACKGROUND_DIM_ALPHA),
+            targetContentEnter = slideInHorizontally(slideSpec) { it },
+            initialContentExit = slideOutHorizontally(slideSpec) { -(it * TelegramParallaxFraction).roundToInt() },
             targetContentZIndex = 1f,
             sizeTransform = null,
         )
         TransitionMotion.Pop -> ContentTransform(
-            targetContentEnter = slideInHorizontally(TfMotion.SpatialIntOffsetSpring) { -(it * THREAD_SLIDE_PARALLAX_FRACTION).roundToInt() } +
-                scaleIn(TfMotion.DepthScaleSpring, initialScale = 0.975f) +
-                fadeIn(tween(THREAD_SLIDE_DURATION_MS, easing = EmphasizedDecelerate), initialAlpha = BACKGROUND_DIM_ALPHA),
-            initialContentExit = slideOutHorizontally(TfMotion.SpatialIntOffsetSpring) { it },
-            targetContentZIndex = -1f,
+            targetContentEnter = slideInHorizontally(slideSpec) { -(it * TelegramParallaxFraction).roundToInt() },
+            initialContentExit = slideOutHorizontally(slideSpec) { it },
+            targetContentZIndex = 0f,
             sizeTransform = null,
         )
         TransitionMotion.Lateral -> ContentTransform(
-            targetContentEnter = fadeIn(tween(TAB_FADE_IN_MS, easing = EmphasizedDecelerate)),
+            targetContentEnter = fadeIn(tween(TAB_FADE_IN_MS, easing = TelegramDecelerate)),
             initialContentExit = fadeOut(tween(TAB_FADE_OUT_MS, easing = EmphasizedAccelerate)),
             targetContentZIndex = 0f,
             sizeTransform = null,
@@ -265,10 +299,62 @@ internal fun threadTransitionTransform(motion: TransitionMotion, animationsOff: 
 internal fun sidePanelExpandEnter(animationsOff: Boolean): EnterTransition =
     if (animationsOff) EnterTransition.None
     else expandHorizontally(TfMotion.SpatialIntSizeSpring, expandFrom = Alignment.Start) +
-        fadeIn(tween(SIDE_PANEL_EXPAND_MS, easing = FastOutSlowInEasing))
+        fadeIn(tween(SIDE_PANEL_EXPAND_MS, easing = TelegramDecelerate))
 
 /** Horizontal collapse when closing the right-hand side panel. */
 internal fun sidePanelShrinkExit(animationsOff: Boolean): ExitTransition =
     if (animationsOff) ExitTransition.None
-    else shrinkHorizontally(tween(SIDE_PANEL_SHRINK_MS, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Start) +
-        fadeOut(tween(160, easing = FastOutSlowInEasing))
+    else shrinkHorizontally(tween(SIDE_PANEL_SHRINK_MS, easing = EmphasizedAccelerate), shrinkTowards = Alignment.Start) +
+        fadeOut(tween(160, easing = EmphasizedAccelerate))
+
+/**
+ * Pure draw-phase soft left-edge drop shadow cast by the sliding top page onto the parallax page underneath.
+ * Zero extra layout nodes and skips drawing completely when [alpha] is effectively 0.
+ */
+internal fun Modifier.telegramLeadingEdgeShadow(alpha: Float): Modifier {
+    val clamped = alpha.coerceIn(0f, 1f)
+    if (clamped <= 0.001f) return this
+    return telegramLeadingEdgeShadow { clamped }
+}
+
+/** Draw-phase variant reading dynamic transition progress without triggering composition. */
+internal fun Modifier.telegramLeadingEdgeShadow(alphaProvider: () -> Float): Modifier =
+    this.drawWithContent {
+        drawContent()
+        val clamped = alphaProvider().coerceIn(0f, 1f)
+        if (clamped > 0.001f) {
+            val shadowWidth = TelegramLeadingShadowWidth.toPx()
+            drawRect(
+                brush = Brush.horizontalGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        Color.Black.copy(alpha = TELEGRAM_SHADOW_MAX_ALPHA * clamped),
+                    ),
+                    startX = -shadowWidth,
+                    endX = 0f,
+                ),
+                topLeft = Offset(-shadowWidth, 0f),
+                size = Size(shadowWidth, size.height),
+            )
+        }
+    }
+
+/**
+ * Pure draw-phase dimming scrim painted over the parallax background page (opaque page stays alpha = 1f,
+ * avoiding double-overdraw bleed-through). Skips drawing completely when [alpha] is effectively 0.
+ */
+internal fun Modifier.telegramParallaxScrim(alpha: Float): Modifier {
+    val clamped = alpha.coerceIn(0f, 1f)
+    if (clamped <= 0.001f) return this
+    return telegramParallaxScrim { clamped }
+}
+
+/** Draw-phase variant reading dynamic transition progress without triggering composition. */
+internal fun Modifier.telegramParallaxScrim(alphaProvider: () -> Float): Modifier =
+    this.drawWithContent {
+        drawContent()
+        val clamped = alphaProvider().coerceIn(0f, 1f)
+        if (clamped > 0.001f) {
+            drawRect(color = Color.Black.copy(alpha = TELEGRAM_SCRIM_MAX_ALPHA * clamped))
+        }
+    }

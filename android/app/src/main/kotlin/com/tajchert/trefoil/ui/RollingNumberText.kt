@@ -2,8 +2,6 @@ package com.tajchert.trefoil.ui
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.ExperimentalAnimationApi
-import androidx.compose.animation.SizeTransform
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.MutableTransitionState
@@ -125,9 +123,6 @@ internal fun RollingNumberText(
     val latestIncreasing = rememberUpdatedState(increasing)
     Row(
         modifier = modifier
-            .animateContentSize(
-                animationSpec = spring(dampingRatio = 0.84f, stiffness = 300f),
-            )
             .clipToBounds()
             .clearAndSetSemantics {
                 this.text = AnnotatedString(fullAccessible)
@@ -352,9 +347,6 @@ internal fun RollingNumericText(
     val lastTokenIndex = tokens.lastIndex
     Row(
         modifier = modifier
-            .animateContentSize(
-                animationSpec = spring(dampingRatio = 0.84f, stiffness = 300f),
-            )
             .clipToBounds()
             .clearAndSetSemantics {
                 this.text = AnnotatedString(text)
@@ -500,7 +492,7 @@ private fun RollingDigitSlot(
                             fadeOut(exitFade) +
                             scaleOut(scaleSpec, targetScale = 0.76f))
                 }
-                transform using SizeTransform(clip = true)
+                transform using null
             },
         ) { ch ->
             Text(

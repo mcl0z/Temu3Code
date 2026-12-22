@@ -241,22 +241,29 @@ internal fun ModelPickerSheet(
     val usePopover = usesDialog(window.width.value)
     val animationsOff = rememberAnimationsOff()
     val scope = rememberCoroutineScope()
-    var visible by remember { mutableStateOf(animationsOff) }
-    var closing by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { visible = true }
+    val latestDismiss by rememberUpdatedState(dismiss)
+    val progress = remember { Animatable(if (animationsOff) 1f else 0f) }
+    var dismissing by remember { mutableStateOf(false) }
+    val exitSpring = remember { spring<Float>(dampingRatio = 0.94f, stiffness = 620f) }
+    LaunchedEffect(animationsOff) {
+        if (dismissing) return@LaunchedEffect
+        if (animationsOff) {
+            progress.snapTo(1f)
+        } else {
+            progress.animateTo(1f, TfMotion.TelegramSheetSpring)
+        }
+    }
 
     fun dismissAnimated() {
-        if (closing) return
+        if (dismissing) return
+        dismissing = true
         if (animationsOff) {
-            closing = true
-            dismiss()
+            latestDismiss()
             return
         }
-        closing = true
-        visible = false
         scope.launch {
-            delay(135L)
-            dismiss()
+            progress.animateTo(0f, exitSpring)
+            latestDismiss()
         }
     }
 
@@ -282,24 +289,7 @@ internal fun ModelPickerSheet(
         val maxW = minOf(desiredWidth, (window.width - 24.dp).coerceAtLeast(300.dp))
         val maxH = minOf(472.dp, (window.height * 0.74f).coerceAtLeast(300.dp))
         val shape = RoundedCornerShape(16.dp)
-        val spatialSpec = remember { TfMotion.md3eFastSpatial<Float>() }
-        val effectsSpec = remember { TfMotion.md3eFastEffects<Float>() }
-        val scaleState = animateFloatAsState(
-            targetValue = if (visible) 1f else 0.92f,
-            animationSpec = if (animationsOff) tween(0) else spatialSpec,
-            label = "popoverScale",
-        )
-        val alphaState = animateFloatAsState(
-            targetValue = if (visible) 1f else 0f,
-            animationSpec = if (animationsOff) tween(0) else effectsSpec,
-            label = "popoverAlpha",
-        )
         val shiftPx = with(density) { 10.dp.toPx() }
-        val offsetYState = animateFloatAsState(
-            targetValue = if (visible) 0f else if (opensAbove) shiftPx else -shiftPx,
-            animationSpec = if (animationsOff) tween(0) else spatialSpec,
-            label = "popoverOffsetY",
-        )
         Popup(
             popupPositionProvider = positionProvider,
             onDismissRequest = ::dismissAnimated,
@@ -310,11 +300,13 @@ internal fun ModelPickerSheet(
                     .width(maxW)
                     .heightIn(max = maxH)
                     .graphicsLayer {
-                        val s = scaleState.value
-                        this.alpha = alphaState.value
+                        val p = progress.value
+                        val clamped = p.coerceIn(0f, 1f)
+                        val s = 0.92f + 0.08f * p
+                        this.alpha = clamped
                         this.scaleX = s
                         this.scaleY = s
-                        this.translationY = offsetYState.value
+                        this.translationY = (1f - p) * if (opensAbove) shiftPx else -shiftPx
                         this.transformOrigin = TransformOrigin(0.18f, if (opensAbove) 1f else 0f)
                     }
                     .onPreviewKeyEvent {
@@ -343,56 +335,52 @@ internal fun ModelPickerSheet(
     }
 
     val density = LocalDensity.current
-    val spatialSpec = remember { TfMotion.md3eDefaultSpatial<Float>() }
-    val effectsSpec = remember { TfMotion.md3eFastEffects<Float>() }
-    val enterShiftPx = with(density) { 28.dp.toPx() }
-    val sheetAlphaState = animateFloatAsState(
-        targetValue = if (visible) 1f else 0f,
-        animationSpec = if (animationsOff) tween(0) else effectsSpec,
-        label = "phonePickerAlpha",
-    )
-    val sheetScaleState = animateFloatAsState(
-        targetValue = if (visible) 1f else 0.965f,
-        animationSpec = if (animationsOff) tween(0) else spatialSpec,
-        label = "phonePickerScale",
-    )
-    val sheetOffsetYState = animateFloatAsState(
-        targetValue = if (visible) 0f else enterShiftPx,
-        animationSpec = if (animationsOff) tween(0) else spatialSpec,
-        label = "phonePickerOffsetY",
-    )
+    val enterShiftPx = with(density) { 36.dp.toPx() }
 
     Dialog(
         onDismissRequest = ::dismissAnimated,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        Surface(
-            modifier = Modifier
+        Box(
+            Modifier
                 .fillMaxSize()
-                .graphicsLayer {
-                    val s = sheetScaleState.value
-                    this.alpha = sheetAlphaState.value
-                    this.scaleX = s
-                    this.scaleY = s
-                    this.translationY = sheetOffsetYState.value
-                }
-                .onPreviewKeyEvent {
-                    if (it.key == Key.Escape && it.type == KeyEventType.KeyUp) {
-                        dismissAnimated()
-                        true
-                    } else {
-                        false
+                .drawBehind {
+                    val scrimAlpha = progress.value.coerceIn(0f, 1f)
+                    if (scrimAlpha > 0.001f) {
+                        drawRect(c.scrim.copy(alpha = c.scrim.alpha * scrimAlpha))
                     }
                 },
-            color = if (c.hasBackdrop) c.sheet else c.bg,
-            contentColor = c.text,
-            tonalElevation = 0.dp,
         ) {
-            ModelPickerContent(
-                models, providers, current, explicit, enabled, ::dismissAnimated, onSetModel, onSetModelOption,
-                Modifier.fillMaxSize(), threadSelection, preferences, canWriteSettings, onToggleFavorite, showFast,
-                loading = loading, runtimeMode = runtimeMode, onSetRuntimeMode = onSetRuntimeMode, popoverMode = false,
-            )
+            Surface(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val p = progress.value
+                        val clamped = p.coerceIn(0f, 1f)
+                        val s = 0.965f + 0.035f * p
+                        this.alpha = clamped
+                        this.scaleX = s
+                        this.scaleY = s
+                        this.translationY = (1f - p) * enterShiftPx
+                    }
+                    .onPreviewKeyEvent {
+                        if (it.key == Key.Escape && it.type == KeyEventType.KeyUp) {
+                            dismissAnimated()
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                color = if (c.hasBackdrop) c.sheet else c.bg,
+                contentColor = c.text,
+                tonalElevation = 0.dp,
+            ) {
+                ModelPickerContent(
+                    models, providers, current, explicit, enabled, ::dismissAnimated, onSetModel, onSetModelOption,
+                    Modifier.fillMaxSize(), threadSelection, preferences, canWriteSettings, onToggleFavorite, showFast,
+                    loading = loading, runtimeMode = runtimeMode, onSetRuntimeMode = onSetRuntimeMode, popoverMode = false,
+                )
+            }
         }
     }
 }

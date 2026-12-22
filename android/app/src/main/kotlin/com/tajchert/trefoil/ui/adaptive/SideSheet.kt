@@ -1,55 +1,59 @@
 package com.tajchert.trefoil.ui.adaptive
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.core.MutableTransitionState
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.foundation.background
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.tajchert.trefoil.ui.LocalUnscaledDensity
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfIcons
+import com.tajchert.trefoil.ui.TfMotion
+import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import com.tajchert.trefoil.ui.platform.platformFullScreenDialogProperties
 import com.tajchert.trefoil.ui.rememberAnimationsOff
+import kotlinx.coroutines.launch
 
 /** Width of a modal side sheet on a flat window. */
 internal const val SideSheetWidthDp = 360f
@@ -85,36 +89,74 @@ internal fun TfModalSideSheet(onDismiss: () -> Unit, title: String, modifier: Mo
         if (zoomScale == 1f) fold else fold.copy(start = fold.start * zoomScale, end = fold.end * zoomScale)
     }
     val width = sideSheetWidth(window.width.value * zoomScale, scaledFold, rtl).dp
-    val animate = !rememberAnimationsOff()
-    val visible = remember { MutableTransitionState(!animate).apply { targetState = true } }
+    val panelWidthPx = with(currentDensity) { width.toPx() }
+    val animationsOff = rememberAnimationsOff()
+    val scope = rememberCoroutineScope()
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
+    val progress = remember { Animatable(if (animationsOff) 1f else 0f) }
+    var dismissing by remember { mutableStateOf(false) }
+    val exitSpring = remember { spring<Float>(dampingRatio = 0.94f, stiffness = 620f) }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
-    Dialog(onDismissRequest = onDismiss, properties = platformFullScreenDialogProperties()) {
+    LaunchedEffect(animationsOff) {
+        if (dismissing) return@LaunchedEffect
+        if (animationsOff) {
+            progress.snapTo(1f)
+        } else {
+            progress.animateTo(1f, TfMotion.TelegramSheetSpring)
+        }
+    }
+    fun dismissAnimated() {
+        if (dismissing) return
+        dismissing = true
+        if (animationsOff) {
+            latestOnDismiss()
+            return
+        }
+        scope.launch {
+            progress.animateTo(0f, exitSpring)
+            latestOnDismiss()
+        }
+    }
+    Dialog(onDismissRequest = ::dismissAnimated, properties = platformFullScreenDialogProperties()) {
+        PlatformBackHandler(enabled = !dismissing, onBack = ::dismissAnimated)
         Box(
-            Modifier.fillMaxSize().background(c.scrim)
+            Modifier.fillMaxSize()
+                .drawBehind {
+                    val alpha = progress.value.coerceIn(0f, 1f)
+                    if (alpha > 0.001f) {
+                        drawRect(c.scrim.copy(alpha = c.scrim.alpha * alpha))
+                    }
+                }
                 // pointerInput, not clickable: a clickable merges the whole sheet into one accessibility node. Only taps outside
                 // the sheet's own span dismiss; taps on the sheet are left to its content.
-                .pointerInput(onDismiss, rtl, width) {
+                .pointerInput(rtl, width) {
                     val sheetPx = width.toPx()
-                    detectTapGestures { tap -> if (if (rtl) tap.x > sheetPx else tap.x < size.width - sheetPx) onDismiss() }
+                    detectTapGestures { tap -> if (if (rtl) tap.x > sheetPx else tap.x < size.width - sheetPx) dismissAnimated() }
                 }
-                .onPreviewKeyEvent { if (it.key == Key.Escape && it.type == KeyEventType.KeyUp) { onDismiss(); true } else false },
+                .onPreviewKeyEvent { if (it.key == Key.Escape && it.type == KeyEventType.KeyUp) { dismissAnimated(); true } else false },
         ) {
-            AnimatedVisibility(
-                visibleState = visible, modifier = Modifier.align(Alignment.CenterEnd),
-                enter = if (animate) slideInHorizontally { full -> if (rtl) -full else full } else EnterTransition.None,
+            Surface(
+                modifier
+                    .align(Alignment.CenterEnd)
+                    .width(width)
+                    .fillMaxHeight()
+                    .graphicsLayer {
+                        val slideWidth = if (size.width > 0f) size.width else panelWidthPx
+                        val sign = if (rtl) -1f else 1f
+                        translationX = sign * (1f - progress.value) * slideWidth
+                    }
+                    .semantics { paneTitle = title; isTraversalGroup = true },
+                shape = RoundedCornerShape(topStart = 28.dp, bottomStart = 28.dp),
+                color = c.sheet,
+                contentColor = c.text,
+                tonalElevation = 0.dp,
             ) {
-                Surface(
-                    modifier.width(width).fillMaxHeight()
-                        .semantics { paneTitle = title; isTraversalGroup = true },
-                    shape = RoundedCornerShape(topStart = 28.dp, bottomStart = 28.dp), color = c.sheet, contentColor = c.text, tonalElevation = 0.dp,
-                ) {
-                    Box(Modifier.windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Vertical + WindowInsetsSides.End))) {
-                        content()
-                        // TfIconButton hands its modifier to the button inside its tooltip box, so the alignment goes on a wrapper.
-                        Box(Modifier.align(Alignment.TopEnd).padding(top = 4.dp, end = 4.dp)) {
-                            TfIconButton(icon = TfIcons.Close, label = "Close", onClick = onDismiss, modifier = Modifier.size(48.dp).focusRequester(focus))
-                        }
+                Box(Modifier.windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Vertical + WindowInsetsSides.End))) {
+                    content()
+                    // TfIconButton hands its modifier to the button inside its tooltip box, so the alignment goes on a wrapper.
+                    Box(Modifier.align(Alignment.TopEnd).padding(top = 4.dp, end = 4.dp)) {
+                        TfIconButton(icon = TfIcons.Close, label = "Close", onClick = ::dismissAnimated, modifier = Modifier.size(48.dp).focusRequester(focus))
                     }
                 }
             }

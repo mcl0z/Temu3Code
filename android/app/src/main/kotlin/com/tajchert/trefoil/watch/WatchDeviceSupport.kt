@@ -185,9 +185,9 @@ internal fun applyWatchWindowRefreshRate(
             window.attributes = lp
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            val highActive = spec.supported && mode == WatchRefreshMode.HighRefresh
-            window.setFrameRateBoostOnTouchEnabled(highActive)
-            window.setFrameRatePowerSavingsBalanced(true)
+            val standardSaver = mode == WatchRefreshMode.StandardSaver
+            window.setFrameRateBoostOnTouchEnabled(!standardSaver)
+            window.setFrameRatePowerSavingsBalanced(standardSaver)
         }
     }
 }

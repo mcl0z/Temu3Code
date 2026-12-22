@@ -2,8 +2,6 @@ package com.tajchert.trefoil.ui
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
@@ -187,12 +185,12 @@ internal fun newlySentUserMessageKeys(
     .filterValues { it == MessageEntranceStyle.UserSend }
     .keys
 
-private val USER_SEND_OFFSET_Y_DP = 36.dp
-private val USER_SEND_OFFSET_X_DP = 12.dp
-private const val USER_SEND_START_SCALE = 0.86f
-private const val USER_SEND_FADE_MS = 160
-private val ASSISTANT_REPLY_OFFSET_Y_DP = 12.dp
-private const val ASSISTANT_REPLY_DURATION_MS = 220
+private val USER_SEND_OFFSET_Y_DP = 24.dp
+private val USER_SEND_OFFSET_X_DP = 8.dp
+private const val USER_SEND_START_SCALE = 0.90f
+private const val USER_SEND_FADE_MS = 130
+private val ASSISTANT_REPLY_OFFSET_Y_DP = 10.dp
+private const val ASSISTANT_REPLY_DURATION_MS = 180
 
 /**
  * GPU-layer entrance for freshly appended timeline messages:
@@ -231,7 +229,7 @@ internal fun SentMessageReveal(
                         launch {
                             progress.animateTo(
                                 targetValue = 1f,
-                                animationSpec = spring(dampingRatio = 0.74f, stiffness = 420f),
+                                animationSpec = TfMotion.TelegramMessageRevealSpring,
                             )
                         }
                         launch {

@@ -22,10 +22,15 @@ import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
@@ -39,6 +44,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -97,6 +103,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -117,6 +125,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.offset
@@ -879,17 +888,27 @@ internal fun Conversation(
         var lastHeight = -1
         var wasAtEnd = true
         snapshotFlow { list.layoutInfo.viewportSize.height to !list.canScrollForward }.collect { (height, atEnd) ->
-            if (height < lastHeight && lastHeight > 0 && wasAtEnd && followingState.value && !showJumpToLatest && !list.isScrollInProgress) {
-                val count = list.layoutInfo.totalItemsCount
-                if (!atEnd && count > 0) {
-                    programmaticScroll[0] = true
-                    try {
-                        list.scrollToItem(count - 1, Int.MAX_VALUE / 2)
-                    } finally {
-                        programmaticScroll[0] = false
+            val shrinking = height < lastHeight && lastHeight > 0
+            if (shrinking && wasAtEnd && followingState.value && !showJumpToLatest && !list.isScrollInProgress) {
+                val info = list.layoutInfo
+                val total = info.totalItemsCount
+                if (total > 0) {
+                    val last = info.visibleItemsInfo.lastOrNull()
+                    if (last != null && last.index == total - 1) {
+                        val overflow = (last.offset + last.size + info.afterContentPadding) - info.viewportEndOffset
+                        if (overflow > 0) {
+                            list.dispatchRawDelta(overflow.toFloat())
+                        }
+                    } else if (!atEnd) {
+                        programmaticScroll[0] = true
+                        try {
+                            list.scrollToItem(total - 1, Int.MAX_VALUE / 2)
+                        } finally {
+                            programmaticScroll[0] = false
+                        }
                     }
                 }
-            } else {
+            } else if (!shrinking) {
                 wasAtEnd = atEnd
             }
             lastHeight = height
@@ -973,10 +992,13 @@ internal fun Conversation(
         )
     val isComposerCollapsed: () -> Boolean
     val autoHideConnection: ComposerAutoHideConnection?
+    val keyboardDismissConnection: NestedScrollConnection?
     if (!isWatchMode) {
         val focusManager = LocalFocusManager.current
         val conversationKeyboard = LocalSoftwareKeyboardController.current
         val density = LocalDensity.current
+        val imeInsets = WindowInsets.ime
+        val dismissKeyboardThresholdPx = with(density) { 36.dp.toPx() }
         val controller = autoHideController!!
         val canAutoHide = canAutoHideComposer(
             isDraft = draft != null,
@@ -1010,9 +1032,38 @@ internal fun Conversation(
                 controller = controller,
             )
         }
+        keyboardDismissConnection = remember(density, imeInsets, focusManager, conversationKeyboard, dismissKeyboardThresholdPx) {
+            object : NestedScrollConnection {
+                private var accumulatedDownPx = 0f
+
+                override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                    if (source != NestedScrollSource.UserInput) return Offset.Zero
+                    val dy = consumed.y + available.y
+                    if (dy > 0f) {
+                        accumulatedDownPx += dy
+                        if (accumulatedDownPx >= dismissKeyboardThresholdPx) {
+                            accumulatedDownPx = 0f
+                            if (imeInsets.getBottom(density) > 0) {
+                                conversationKeyboard?.hide()
+                                focusManager.clearFocus()
+                            }
+                        }
+                    } else if (dy < 0f) {
+                        accumulatedDownPx = 0f
+                    }
+                    return Offset.Zero
+                }
+
+                override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                    accumulatedDownPx = 0f
+                    return Velocity.Zero
+                }
+            }
+        }
     } else {
         isComposerCollapsed = AlwaysFalse
         autoHideConnection = null
+        keyboardDismissConnection = null
     }
     val extras = LocalConversationExtras.current
     var findOpen by rememberSaveable(currentEnvId, composerKey) { mutableStateOf(false) }
@@ -1231,8 +1282,8 @@ internal fun Conversation(
                         }
                         AnimatedVisibility(
                             visible = conversationSyncingNow && entries.isNotEmpty(),
-                            enter = if (reducedMotion) EnterTransition.None else expandVertically(spring(dampingRatio = 0.82f, stiffness = 420f)) + fadeIn(tween(150)),
-                            exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(140)) + fadeOut(tween(120)),
+                            enter = if (reducedMotion) EnterTransition.None else expandVertically(TfMotion.SpatialIntSizeSpring) + fadeIn(tween(140, easing = ComposerEmphasizedDecelerate)),
+                            exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(120, easing = ComposerEmphasizedAccelerate)) + fadeOut(tween(100, easing = ComposerEmphasizedAccelerate)),
                         ) {
                             Md3WavyLinearProgressIndicator(
                                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp).testTag("conversation-syncing-bar"),
@@ -1281,8 +1332,10 @@ internal fun Conversation(
                     val listModifier = if (isWatchMode) {
                         Modifier.fillMaxSize().nestedScroll(userScrollFollowConnection).then(watchEnv.rotaryScroll(list))
                     } else {
-                        val base = Modifier.fillMaxSize().nestedScroll(userScrollFollowConnection)
-                        autoHideConnection?.let { base.nestedScroll(it) } ?: base
+                        val withKeyboardDismiss = keyboardDismissConnection?.let {
+                            Modifier.fillMaxSize().nestedScroll(userScrollFollowConnection).nestedScroll(it)
+                        } ?: Modifier.fillMaxSize().nestedScroll(userScrollFollowConnection)
+                        autoHideConnection?.let { withKeyboardDismiss.nestedScroll(it) } ?: withKeyboardDismiss
                     }
                     val listTopPad = if (isWatchMode) (if (watchEnv.isRound) 34.dp else 26.dp) else (if (compactHeight) 60.dp else 72.dp)
                     val listBottomPad = if (isWatchMode) (if (watchEnv.isRound) 50.dp else 42.dp) else 8.dp
@@ -1646,12 +1699,12 @@ internal fun Conversation(
                         }
                         item(key = "bottom", contentType = "bottom") { Spacer(Modifier.height(14.dp)) }
                     }
-                    val pillEnter = if (reducedMotion) EnterTransition.None else fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)) +
-                        scaleIn(spring(dampingRatio = 0.78f, stiffness = 460f), initialScale = 0.88f) +
-                        slideInVertically(tween(200, easing = ComposerEmphasizedDecelerate)) { it / 2 }
-                    val pillExit = if (reducedMotion) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) +
-                        scaleOut(tween(130, easing = ComposerEmphasizedAccelerate), targetScale = 0.9f) +
-                        slideOutVertically(tween(140, easing = ComposerEmphasizedAccelerate)) { it / 2 }
+                    val pillEnter = if (reducedMotion) EnterTransition.None else fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) +
+                        scaleIn(TfMotion.SpatialSpring, initialScale = 0.88f) +
+                        slideInVertically(TfMotion.SpatialIntOffsetSpring) { it / 2 }
+                    val pillExit = if (reducedMotion) ExitTransition.None else fadeOut(tween(110, easing = ComposerEmphasizedAccelerate)) +
+                        scaleOut(tween(120, easing = ComposerEmphasizedAccelerate), targetScale = 0.9f) +
+                        slideOutVertically(tween(130, easing = ComposerEmphasizedAccelerate)) { it / 2 }
                     val floatingBottomPad = if (watchChrome != null) (if (watchEnv.isRound) 46.dp else 40.dp) else 12.dp
                     val floatingPillHeight = if (watchChrome != null) 28.dp else 32.dp
                     Row(
@@ -1999,6 +2052,7 @@ private fun ConversationHeader(
     onClickIcon: (() -> Unit)? = null,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val leading = onBack != null || navigationIcon != null
     val wide = LocalConversationLayout.current.wide
     val pillHeight = if (compact) 36.dp else 40.dp
@@ -2204,14 +2258,15 @@ private fun ConversationHeader(
                 }
             },
             title = {
-                Box(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(start = if (leading) 10.dp else 4.dp, end = 10.dp),
-                    contentAlignment = Alignment.CenterStart,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         title,
+                        modifier = Modifier.weight(1f, fill = false),
                         style = TrefoilType.rowTitle.copy(
                             fontSize = if (compact) 15.5.sp else 17.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -2220,6 +2275,28 @@ private fun ConversationHeader(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    AnimatedVisibility(
+                        visible = working || syncing,
+                        enter = if (animationsOff) EnterTransition.None else fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) +
+                            scaleIn(TfMotion.RevealSpring, initialScale = 0.72f) +
+                            expandHorizontally(TfMotion.SpatialIntSizeSpring, expandFrom = Alignment.Start),
+                        exit = if (animationsOff) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) +
+                            scaleOut(tween(120, easing = ComposerEmphasizedAccelerate), targetScale = 0.72f) +
+                            shrinkHorizontally(tween(140, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Start),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .padding(start = 8.dp)
+                                .testTag("conversation-header-working-spinner"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            HeaderCircularLoadingRing(
+                                size = if (compact) 14.dp else 16.dp,
+                                color = c.accent,
+                                animated = !animationsOff,
+                            )
+                        }
+                    }
                 }
             },
             actions = {
@@ -3364,12 +3441,12 @@ private fun ComposerBorderPillsOverlay(
     ) {
         androidx.compose.animation.AnimatedVisibility(
             visible = showWorkTimerPill,
-            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)) +
-                scaleIn(spring(dampingRatio = 0.78f, stiffness = 480f), initialScale = 0.86f) +
-                expandHorizontally(tween(180, easing = ComposerEmphasizedDecelerate), expandFrom = Alignment.Start),
-            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) +
-                scaleOut(tween(130, easing = ComposerEmphasizedAccelerate), targetScale = 0.88f) +
-                shrinkHorizontally(tween(140, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Start),
+            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) +
+                scaleIn(TfMotion.SpatialSpring, initialScale = 0.86f) +
+                expandHorizontally(TfMotion.SpatialIntSizeSpring, expandFrom = Alignment.Start),
+            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(110, easing = ComposerEmphasizedAccelerate)) +
+                scaleOut(tween(120, easing = ComposerEmphasizedAccelerate), targetScale = 0.88f) +
+                shrinkHorizontally(tween(130, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Start),
         ) {
             lastWorkStartedAt?.let { startedAt ->
                 Box(Modifier.padding(end = if (showAgentsPill || showTodoPill) 6.dp else 0.dp)) {
@@ -3379,12 +3456,12 @@ private fun ComposerBorderPillsOverlay(
         }
         androidx.compose.animation.AnimatedVisibility(
             visible = showAgentsPill,
-            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)) +
-                scaleIn(spring(dampingRatio = 0.78f, stiffness = 480f), initialScale = 0.86f) +
-                expandHorizontally(tween(180, easing = ComposerEmphasizedDecelerate), expandFrom = Alignment.Start),
-            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) +
-                scaleOut(tween(130, easing = ComposerEmphasizedAccelerate), targetScale = 0.88f) +
-                shrinkHorizontally(tween(140, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Start),
+            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) +
+                scaleIn(TfMotion.SpatialSpring, initialScale = 0.86f) +
+                expandHorizontally(TfMotion.SpatialIntSizeSpring, expandFrom = Alignment.Start),
+            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(110, easing = ComposerEmphasizedAccelerate)) +
+                scaleOut(tween(120, easing = ComposerEmphasizedAccelerate), targetScale = 0.88f) +
+                shrinkHorizontally(tween(130, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Start),
         ) {
             if (lastAgentsPill != null && onOpenAgents != null) {
                 Box(Modifier.padding(end = if (showTodoPill) 6.dp else 0.dp)) {
@@ -3398,12 +3475,12 @@ private fun ComposerBorderPillsOverlay(
         }
         androidx.compose.animation.AnimatedVisibility(
             visible = showTodoPill,
-            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)) +
-                scaleIn(spring(dampingRatio = 0.78f, stiffness = 480f), initialScale = 0.86f) +
-                expandHorizontally(tween(180, easing = ComposerEmphasizedDecelerate), expandFrom = Alignment.Start),
-            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) +
-                scaleOut(tween(130, easing = ComposerEmphasizedAccelerate), targetScale = 0.88f) +
-                shrinkHorizontally(tween(140, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Start),
+            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) +
+                scaleIn(TfMotion.SpatialSpring, initialScale = 0.86f) +
+                expandHorizontally(TfMotion.SpatialIntSizeSpring, expandFrom = Alignment.Start),
+            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(110, easing = ComposerEmphasizedAccelerate)) +
+                scaleOut(tween(120, easing = ComposerEmphasizedAccelerate), targetScale = 0.88f) +
+                shrinkHorizontally(tween(130, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Start),
         ) {
             if (lastTuckedTodo != null && onUntuckTodo != null) {
                 ComposerTodoPill(
@@ -3584,10 +3661,10 @@ private fun PrimaryComposerButton(
                     transitionSpec = {
                         if (reducedMotion) ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
                         else ContentTransform(
-                            targetContentEnter = fadeIn(tween(160, easing = ComposerEmphasizedDecelerate)) +
-                                scaleIn(spring(dampingRatio = 0.72f, stiffness = 500f), initialScale = 0.72f),
-                            initialContentExit = fadeOut(tween(100, easing = ComposerEmphasizedAccelerate)) +
-                                scaleOut(tween(100, easing = ComposerEmphasizedAccelerate), targetScale = 0.72f),
+                            targetContentEnter = fadeIn(tween(140, easing = ComposerEmphasizedDecelerate)) +
+                                scaleIn(TfMotion.RevealSpring, initialScale = 0.72f),
+                            initialContentExit = fadeOut(tween(90, easing = ComposerEmphasizedAccelerate)) +
+                                scaleOut(tween(90, easing = ComposerEmphasizedAccelerate), targetScale = 0.72f),
                             sizeTransform = null,
                         )
                     },
@@ -4190,6 +4267,93 @@ internal fun conversationSyncLabel(state: ClientState): String = when (state.con
     else -> l10n("Loading…", "正在加载…")
 }
 
+/**
+ * Telegram-style lightweight circular ring spinner drawn directly on a Canvas so the header
+ * shows live working/syncing feedback without triggering recomposition on animation frames.
+ */
+@Composable
+private fun HeaderCircularLoadingRing(
+    size: Dp,
+    color: Color,
+    animated: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val strokeWidth = if (size <= 14.dp) 1.8.dp else 2.dp
+    val trackColor = color.copy(alpha = 0.18f)
+    if (!animated) {
+        Canvas(modifier = modifier.size(size).clearAndSetSemantics {}) {
+            val strokePx = strokeWidth.toPx()
+            val inset = strokePx / 2f
+            val arcSize = Size(this.size.width - strokePx, this.size.height - strokePx)
+            val stroke = Stroke(width = strokePx, cap = StrokeCap.Round)
+            drawArc(
+                color = trackColor,
+                startAngle = 0f,
+                sweepAngle = 360f,
+                useCenter = false,
+                topLeft = Offset(inset, inset),
+                size = arcSize,
+                style = stroke,
+            )
+            drawArc(
+                color = color,
+                startAngle = -90f,
+                sweepAngle = 240f,
+                useCenter = false,
+                topLeft = Offset(inset, inset),
+                size = arcSize,
+                style = stroke,
+            )
+        }
+        return
+    }
+    val transition = rememberInfiniteTransition(label = "headerWorkingRing")
+    val rotation = transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 860, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "headerWorkingRingRotation",
+    )
+    val sweep = transition.animateFloat(
+        initialValue = 68f,
+        targetValue = 256f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 720, easing = ComposerEmphasizedDecelerate),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "headerWorkingRingSweep",
+    )
+    Canvas(modifier = modifier.size(size).clearAndSetSemantics {}) {
+        val strokePx = strokeWidth.toPx()
+        val inset = strokePx / 2f
+        val arcSize = Size(this.size.width - strokePx, this.size.height - strokePx)
+        val stroke = Stroke(width = strokePx, cap = StrokeCap.Round)
+        val currentSweep = sweep.value
+        val startAngle = rotation.value - currentSweep * 0.25f - 90f
+        drawArc(
+            color = trackColor,
+            startAngle = 0f,
+            sweepAngle = 360f,
+            useCenter = false,
+            topLeft = Offset(inset, inset),
+            size = arcSize,
+            style = stroke,
+        )
+        drawArc(
+            color = color,
+            startAngle = startAngle,
+            sweepAngle = currentSweep,
+            useCenter = false,
+            topLeft = Offset(inset, inset),
+            size = arcSize,
+            style = stroke,
+        )
+    }
+}
+
 @Composable
 private fun HeaderWorkingStatusSlot(
     working: Boolean,
@@ -4202,8 +4366,8 @@ private fun HeaderWorkingStatusSlot(
     val animationsOff = rememberAnimationsOff()
     AnimatedVisibility(
         visible = working || syncing,
-        enter = if (animationsOff) EnterTransition.None else fadeIn(tween(180, easing = ComposerEmphasizedDecelerate)) + expandHorizontally(spring(dampingRatio = 0.80f, stiffness = 420f)),
-        exit = if (animationsOff) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) + shrinkHorizontally(tween(150, easing = ComposerEmphasizedAccelerate)),
+        enter = if (animationsOff) EnterTransition.None else fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) + expandHorizontally(TfMotion.SpatialIntSizeSpring),
+        exit = if (animationsOff) ExitTransition.None else fadeOut(tween(110, easing = ComposerEmphasizedAccelerate)) + shrinkHorizontally(tween(130, easing = ComposerEmphasizedAccelerate)),
     ) {
         if (working) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
