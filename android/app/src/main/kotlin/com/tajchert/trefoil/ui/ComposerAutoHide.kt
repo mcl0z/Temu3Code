@@ -185,10 +185,10 @@ internal fun newlySentUserMessageKeys(
     .filterValues { it == MessageEntranceStyle.UserSend }
     .keys
 
-private val USER_SEND_OFFSET_Y_DP = 28.dp
-private val USER_SEND_OFFSET_X_DP = 10.dp
-private const val USER_SEND_START_SCALE = 0.86f
-private const val USER_SEND_FADE_MS = 145
+private val USER_SEND_OFFSET_Y_DP = 24.dp
+private val USER_SEND_OFFSET_X_DP = 8.dp
+private const val USER_SEND_START_SCALE = 0.90f
+private const val USER_SEND_FADE_MS = 130
 private val ASSISTANT_REPLY_OFFSET_Y_DP = 10.dp
 private const val ASSISTANT_REPLY_DURATION_MS = 180
 
@@ -219,42 +219,44 @@ internal fun SentMessageReveal(
     val progress = remember { Animatable(0f) }
     val alpha = remember { Animatable(0f) }
     DisposableEffect(Unit) {
-        // Mark revealed only when this item leaves composition (scroll off / thread switch) so finishing
-        // the animation never flips `style -> null` mid-screen and tears down the outer Box slot.
         onDispose { latestOnRevealed?.invoke() }
     }
     LaunchedEffect(Unit) {
-        coroutineScope {
-            when (style) {
-                MessageEntranceStyle.UserSend -> {
-                    launch {
-                        progress.animateTo(
-                            targetValue = 1f,
-                            animationSpec = TfMotion.TelegramMessageRevealSpring,
-                        )
+        try {
+            coroutineScope {
+                when (style) {
+                    MessageEntranceStyle.UserSend -> {
+                        launch {
+                            progress.animateTo(
+                                targetValue = 1f,
+                                animationSpec = TfMotion.TelegramMessageRevealSpring,
+                            )
+                        }
+                        launch {
+                            alpha.animateTo(
+                                targetValue = 1f,
+                                animationSpec = tween(USER_SEND_FADE_MS, easing = ComposerEmphasizedDecelerate),
+                            )
+                        }
                     }
-                    launch {
-                        alpha.animateTo(
-                            targetValue = 1f,
-                            animationSpec = tween(USER_SEND_FADE_MS, easing = ComposerEmphasizedDecelerate),
-                        )
-                    }
-                }
-                MessageEntranceStyle.AssistantReply -> {
-                    launch {
-                        progress.animateTo(
-                            targetValue = 1f,
-                            animationSpec = TfMotion.RevealSpring,
-                        )
-                    }
-                    launch {
-                        alpha.animateTo(
-                            targetValue = 1f,
-                            animationSpec = tween(ASSISTANT_REPLY_DURATION_MS, easing = ComposerEmphasizedDecelerate),
-                        )
+                    MessageEntranceStyle.AssistantReply -> {
+                        launch {
+                            progress.animateTo(
+                                targetValue = 1f,
+                                animationSpec = TfMotion.RevealSpring,
+                            )
+                        }
+                        launch {
+                            alpha.animateTo(
+                                targetValue = 1f,
+                                animationSpec = tween(ASSISTANT_REPLY_DURATION_MS, easing = ComposerEmphasizedDecelerate),
+                            )
+                        }
                     }
                 }
             }
+        } finally {
+            latestOnRevealed?.invoke()
         }
     }
     Box(
