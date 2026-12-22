@@ -215,33 +215,33 @@ internal fun ConversationChromeScaffold(
         if (trailingSidebar != null) {
             lastSidebar.content = trailingSidebar
         }
-        Column(Modifier.fillMaxSize()) {
-            phoneHeader()
-            Row(Modifier.weight(1f).fillMaxWidth()) {
-                Column(Modifier.weight(1f).fillMaxHeight()) {
-                    Box(Modifier.weight(1f)) {
-                        timeline(Modifier.fillMaxSize())
+        Row(Modifier.fillMaxSize()) {
+            Column(Modifier.weight(1f).fillMaxHeight()) {
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    timeline(Modifier.fillMaxSize())
+                    Box(Modifier.align(Alignment.TopCenter).fillMaxWidth()) {
+                        phoneHeader()
                     }
-                    bottomDock(true) {}
                 }
-                if (animationsOff) {
-                    if (trailingSidebar != null) {
-                        Box(Modifier.width(com.tajchert.trefoil.ui.shell.ThreadContextSidebarWidth).fillMaxHeight()) {
-                            trailingSidebar()
-                        }
+                bottomDock(true) {}
+            }
+            if (animationsOff) {
+                if (trailingSidebar != null) {
+                    Box(Modifier.width(com.tajchert.trefoil.ui.shell.ThreadContextSidebarWidth).fillMaxHeight()) {
+                        trailingSidebar()
                     }
-                } else {
-                    AnimatedVisibility(
-                        visible = trailingSidebar != null,
-                        enter = sidePanelExpandEnter(animationsOff),
-                        exit = sidePanelShrinkExit(animationsOff),
-                        label = "conversationTrailingSidebar",
-                    ) {
-                        val content = trailingSidebar ?: lastSidebar.content
-                        if (content != null) {
-                            Box(Modifier.width(com.tajchert.trefoil.ui.shell.ThreadContextSidebarWidth).fillMaxHeight()) {
-                                content()
-                            }
+                }
+            } else {
+                AnimatedVisibility(
+                    visible = trailingSidebar != null,
+                    enter = sidePanelExpandEnter(animationsOff),
+                    exit = sidePanelShrinkExit(animationsOff),
+                    label = "conversationTrailingSidebar",
+                ) {
+                    val content = trailingSidebar ?: lastSidebar.content
+                    if (content != null) {
+                        Box(Modifier.width(com.tajchert.trefoil.ui.shell.ThreadContextSidebarWidth).fillMaxHeight()) {
+                            content()
                         }
                     }
                 }

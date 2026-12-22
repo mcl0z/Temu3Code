@@ -61,7 +61,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -254,6 +257,7 @@ internal fun DockedTodoProgressBar(
     hasBorderPills: Boolean = false,
     borderPills: (@Composable RowScope.() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    fusedWithComposer: Boolean = false,
 ) {
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
@@ -270,7 +274,11 @@ internal fun DockedTodoProgressBar(
     )
     var expanded by rememberSaveable(todoList.planId) { mutableStateOf(false) }
     val chevronRotationState = animateFloatAsState(
-        targetValue = if (expanded) 0f else 180f,
+        targetValue = if (fusedWithComposer) {
+            if (expanded) 180f else 0f
+        } else {
+            if (expanded) 0f else 180f
+        },
         animationSpec = tween(durationMillis = if (animationsOff) 0 else 180),
         label = "docked-todo-chevron",
     )
@@ -285,6 +293,14 @@ internal fun DockedTodoProgressBar(
         label = "docked-todo-header-top",
     )
     val summary = remember(steps, isChineseLocale()) { todoList.focusSummary() }
+    val fusedTitle = remember(steps, allDone, completedCount, totalCount, isChineseLocale()) {
+        val running = steps.firstOrNull { it.isRunningStatus() }
+        when {
+            allDone -> l10n("$completedCount/$totalCount steps", "$completedCount/$totalCount 步")
+            running != null -> running.text
+            else -> l10n("$completedCount/$totalCount steps", "$completedCount/$totalCount 步")
+        }
+    }
     val toggleLabel = if (expanded) tr("Collapse task progress", "收起任务进度") else tr("Expand task progress", "展开任务进度")
     val tuckLabel = tr("Hide behind composer", "折叠到输入框后面")
     val stateDesc = if (expanded) tr("Expanded", "已展开") else tr("Collapsed", "已收起")
@@ -309,6 +325,148 @@ internal fun DockedTodoProgressBar(
                 }
             },
         )
+    }
+
+    if (fusedWithComposer) {
+        val ringTrackColor = c.muted.copy(alpha = 0.25f)
+        val ringFillColor = if (allDone) c.text.copy(alpha = 0.85f) else c.accent
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .testTag("docked-todo-bar:${todoList.planId}"),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 42.dp)
+                    .then(swipeModifier)
+                    .focusRing(RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp))
+                    .handPointer()
+                    .clickable(role = Role.Button, onClickLabel = toggleLabel) { expanded = !expanded }
+                    .semantics { stateDescription = stateDesc }
+                    .padding(start = 15.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Canvas(modifier = Modifier.size(16.dp)) {
+                    val strokePx = 1.8.dp.toPx()
+                    val inset = strokePx / 2f
+                    val arcSize = Size(size.width - strokePx, size.height - strokePx)
+                    drawArc(
+                        color = ringTrackColor,
+                        startAngle = 0f,
+                        sweepAngle = 360f,
+                        useCenter = false,
+                        topLeft = Offset(inset, inset),
+                        size = arcSize,
+                        style = Stroke(width = strokePx),
+                    )
+                    val sweep = animatedProgressState.value.coerceIn(0f, 1f) * 360f
+                    if (sweep > 0f) {
+                        drawArc(
+                            color = ringFillColor,
+                            startAngle = -90f,
+                            sweepAngle = sweep,
+                            useCenter = false,
+                            topLeft = Offset(inset, inset),
+                            size = arcSize,
+                            style = Stroke(width = strokePx, cap = StrokeCap.Round),
+                        )
+                    }
+                }
+                Text(
+                    text = fusedTitle,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        lineHeight = 18.sp,
+                    ),
+                    color = c.text.copy(alpha = 0.9f),
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (hasBorderPills && borderPills != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        content = borderPills,
+                    )
+                }
+                RollingNumericText(
+                    text = "$completedCount/$totalCount",
+                    style = TrefoilType.meta.copy(fontSize = 12.sp),
+                    color = c.muted,
+                )
+                if (onTuck != null && expanded) {
+                    Box(
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .clickable(role = Role.Button, onClickLabel = tuckLabel) { onTuck() }
+                            .handPointer()
+                            .testTag("docked-todo-tuck:${todoList.planId}"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = TfIcons.ChevronDown,
+                            contentDescription = tuckLabel,
+                            modifier = Modifier.size(13.dp),
+                            tint = c.muted.copy(alpha = 0.62f),
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .clickable(role = Role.Button, onClickLabel = toggleLabel) { expanded = !expanded }
+                        .handPointer(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = TfIcons.ChevronUp,
+                        contentDescription = toggleLabel,
+                        modifier = Modifier
+                            .size(15.dp)
+                            .graphicsLayer { rotationZ = chevronRotationState.value },
+                        tint = c.muted,
+                    )
+                }
+            }
+
+            AnimatedVisibility(
+                visible = expanded,
+                enter = if (animationsOff) fadeIn(tween(0)) else expandVertically(tween(200), expandFrom = Alignment.Top) + fadeIn(tween(150)),
+                exit = if (animationsOff) fadeOut(tween(0)) else shrinkVertically(tween(160), shrinkTowards = Alignment.Top) + fadeOut(tween(110)),
+            ) {
+                val scrollState = rememberScrollState()
+                Column(Modifier.fillMaxWidth()) {
+                    HorizontalDivider(thickness = 0.5.dp, color = c.line.copy(alpha = 0.45f))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp)
+                            .verticalScroll(scrollState)
+                            .padding(horizontal = 15.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(9.dp),
+                    ) {
+                        if (explanation != null) {
+                            Text(
+                                text = explanation,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = c.muted,
+                            )
+                        }
+                        steps.forEach { step ->
+                            TodoStepRow(step = step, animationsOff = animationsOff, emphasizedStyle = false)
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(thickness = 0.5.dp, color = c.line.copy(alpha = 0.65f))
+        }
+        return
     }
 
     Box(modifier = modifier.fillMaxWidth()) {

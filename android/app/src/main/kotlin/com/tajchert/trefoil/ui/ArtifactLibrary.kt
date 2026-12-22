@@ -18,9 +18,14 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -179,6 +184,20 @@ internal fun ArtifactFilter.accepts(reference: RemoteFileReference): Boolean {
     }
 }
 
+/** Collects finished assistant deliverable groups for a thread, cached per message. */
+@Composable
+internal fun rememberThreadArtifactGroups(
+    enabled: Boolean,
+    environmentId: String?,
+    threadId: String?,
+    messages: List<ConversationMessage>,
+): List<ThreadArtifactGroup> {
+    if (!enabled) return emptyList()
+    val drawsInline = LocalFileDownloadUi.current.imageLoader != null
+    val index = remember(environmentId, threadId) { ThreadArtifactIndex() }
+    return remember(index, messages, drawsInline) { index.collect(messages, drawsInline) }
+}
+
 /** Self-contained header action and modal sheet host for a thread's deliverables. */
 @Composable
 internal fun ThreadArtifactsAction(
@@ -188,9 +207,7 @@ internal fun ThreadArtifactsAction(
     messages: List<ConversationMessage>,
 ) {
     if (!enabled) return
-    val drawsInline = LocalFileDownloadUi.current.imageLoader != null
-    val index = remember(environmentId, threadId) { ThreadArtifactIndex() }
-    val groups = remember(index, messages, drawsInline) { index.collect(messages, drawsInline) }
+    val groups = rememberThreadArtifactGroups(enabled, environmentId, threadId, messages)
     val count = remember(groups) { groups.sumOf { it.files.size } }
     if (count == 0) return
     var open by rememberSaveable(environmentId, threadId) { mutableStateOf(false) }
@@ -235,11 +252,124 @@ private fun FilterPill(text: String, selected: Boolean, onClick: () -> Unit) {
     )
 }
 
+/** Shared segmented switcher between a thread's deliverables and workspace files. */
+@Composable
+internal fun ArtifactsFilesSegmentedBar(
+    filesSelected: Boolean,
+    artifactCount: Int,
+    onSelectArtifacts: () -> Unit,
+    onSelectFiles: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    val trackShape = RoundedCornerShape(14.dp)
+    val trackBg = if (c.hasBackdrop) c.s2.copy(alpha = 0.85f) else c.s2
+    val selectedBg = if (c.hasBackdrop) c.s1.copy(alpha = 0.96f) else c.s1
+    Surface(
+        modifier = modifier.fillMaxWidth().testTag("artifacts-files-switcher"),
+        shape = trackShape,
+        color = trackBg,
+        border = BorderStroke(1.dp, c.line.copy(alpha = if (c.hasBackdrop) 0.5f else 0.65f)),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ArtifactsFilesSegmentedTab(
+                selected = !filesSelected,
+                icon = TfIcons.Layers,
+                label = tr("Deliverables", "本轮产物"),
+                count = artifactCount,
+                selectedBg = selectedBg,
+                onClick = onSelectArtifacts,
+                modifier = Modifier.weight(1f).testTag("switcher-tab-artifacts"),
+            )
+            ArtifactsFilesSegmentedTab(
+                selected = filesSelected,
+                icon = TfIcons.Folder,
+                label = tr("Files", "工作区文件"),
+                count = null,
+                selectedBg = selectedBg,
+                onClick = onSelectFiles,
+                modifier = Modifier.weight(1f).testTag("switcher-tab-files"),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ArtifactsFilesSegmentedTab(
+    selected: Boolean,
+    icon: ImageVector,
+    label: String,
+    count: Int?,
+    selectedBg: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    val tabShape = RoundedCornerShape(11.dp)
+    val contentColor = if (selected) c.text else c.muted
+    val iconColor = if (selected) c.accent else c.muted
+    Surface(
+        modifier = modifier
+            .heightIn(min = 36.dp)
+            .clip(tabShape)
+            .then(if (!selected) Modifier.clickable(role = Role.Tab, onClick = onClick).handPointer() else Modifier)
+            .semantics {
+                this.selected = selected
+                role = Role.Tab
+            },
+        shape = tabShape,
+        color = if (selected) selectedBg else Color.Transparent,
+        contentColor = contentColor,
+        border = if (selected) BorderStroke(0.5.dp, c.line.copy(alpha = 0.65f)) else null,
+        shadowElevation = if (selected && !c.hasBackdrop) 1.dp else 0.dp,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        ) {
+            Icon(icon, null, Modifier.size(15.dp), tint = iconColor)
+            Text(
+                text = label,
+                style = TrefoilType.meta.copy(
+                    fontSize = 13.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                ),
+                color = contentColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (count != null) {
+                Box(
+                    modifier = Modifier
+                        .background(if (selected) c.accentSoft else c.s3.copy(alpha = 0.7f), CircleShape)
+                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    RollingNumberText(
+                        value = count,
+                        style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                        color = if (selected) c.accent else c.muted,
+                    )
+                }
+            }
+        }
+    }
+}
+
 private val ArtifactSheetDialogWidth = 560.dp
 
 /** Every file the thread produced: filter by kind, newest turn first, older rebuilds marked as superseded. */
 @Composable
-internal fun ThreadArtifactsSheet(groups: List<ThreadArtifactGroup>, onDismiss: () -> Unit) {
+internal fun ThreadArtifactsSheet(
+    groups: List<ThreadArtifactGroup>,
+    onDismiss: () -> Unit,
+    onSwitchToFiles: (() -> Unit)? = null,
+) {
     val ui = LocalFileDownloadUi.current
     val c = Tf.colors
     var filter by rememberSaveable { mutableStateOf(ArtifactFilter.All) }
@@ -255,6 +385,18 @@ internal fun ThreadArtifactsSheet(groups: List<ThreadArtifactGroup>, onDismiss: 
 
     TfAdaptiveSheet(onDismiss = onDismiss, dialogMaxWidth = ArtifactSheetDialogWidth) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 16.dp).testTag("thread-artifacts-sheet")) {
+            if (onSwitchToFiles != null) {
+                ArtifactsFilesSegmentedBar(
+                    filesSelected = false,
+                    artifactCount = allFiles.size,
+                    onSelectArtifacts = {},
+                    onSelectFiles = {
+                        onDismiss()
+                        onSwitchToFiles()
+                    },
+                    modifier = Modifier.padding(bottom = 14.dp),
+                )
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(tr("Thread deliverables", "本对话产物"), style = TrefoilType.meta.copy(fontSize = 17.sp, fontWeight = FontWeight.SemiBold), color = c.text)

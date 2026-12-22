@@ -2,13 +2,16 @@ package com.tajchert.trefoil.ui
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusTarget
@@ -23,9 +26,11 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -35,7 +40,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.core.session.ComposerDraftKey
+import com.tajchert.trefoil.core.session.ThreadInteractionMode
 import com.tajchert.trefoil.core.session.ThreadWrite
+import com.tajchert.trefoil.core.session.canSnoozeThread
+import com.tajchert.trefoil.core.session.parseInteractionMode
+import java.time.Instant
 import com.tajchert.trefoil.ui.addproject.AddProjectSheet
 import com.tajchert.trefoil.ui.addproject.ProjectAddUi
 import kotlinx.coroutines.async
@@ -571,6 +580,14 @@ fun TrefoilApp(
         // Keyed by thread: another thread starts with the issue sheet closed.
         var showIssueLinks by rememberSaveable(state.selectedThreadId) { mutableStateOf(false) }
         var showFiles by rememberSaveable(state.selectedThreadId) { mutableStateOf(false) }
+        var openArtifactsSignal by rememberSaveable(state.selectedThreadId) { mutableIntStateOf(0) }
+        var menuRenameTarget by remember(state.environment?.id, state.selectedThreadId) { mutableStateOf<ThreadSummary?>(null) }
+        var menuRenameTitle by remember(state.environment?.id, state.selectedThreadId) { mutableStateOf("") }
+        var menuSnoozeTarget by remember(state.environment?.id, state.selectedThreadId) { mutableStateOf<ThreadSummary?>(null) }
+        var menuRuntimeTarget by remember(state.environment?.id, state.selectedThreadId) { mutableStateOf<ThreadSummary?>(null) }
+        var menuIconTarget by remember(state.environment?.id, state.selectedThreadId) { mutableStateOf<ThreadSummary?>(null) }
+        var menuDeleteTarget by remember(state.environment?.id, state.selectedThreadId) { mutableStateOf<ThreadSummary?>(null) }
+        var menuForking by remember(state.selectedThreadId) { mutableStateOf(false) }
         // Keyed by machine: a switch closes the list instead of reopening it against the new machine.
         var showPullRequestList by rememberSaveable(state.environment?.id) { mutableStateOf(false) }
         val selectedThread = remember(state.threads, state.archived.threads, state.selectedThreadId) {
@@ -1548,63 +1565,282 @@ fun TrefoilApp(
                                                 onOpenThread = stableOpenSideThread,
                                                 otherNeedsYou = otherNeedsYou,
                                                 subtitle = targetSubtitle,
-                                                actions = {
-                                                    // A draft has no thread menu to take a demoted action: it keeps the icon at every pane width.
-                                                    if (isCurrent && draft != null && (budget.fullScreen || budget.menuFullScreen)) FullScreenButton(goFullScreen)
-                                                    if (isCurrent && selectedThreadActionsVisible(twoPane, showThread, draft, state.selectedThreadId)) {
-                                                        ThreadBrowserHeaderAction(
-                                                            state = state,
-                                                            threadId = state.selectedThreadId,
-                                                            onOpenBrowser = { browser -> onOpenScreen(browser); openScreens() },
-                                                            onOpenCatalog = openScreens,
-                                                        )
-                                                        val showServersChipInHeader = portsAvailable && budget.serversChip && !compactPhoneHeader
-                                                        val showIssuesChipInHeader = budget.issuesChip && !compactPhoneHeader
-                                                        if (twoPane && pill != null && budget.agentsChip) AgentsChip(pill, openAgents)
-                                                        if (showServersChipInHeader) ThreadPortsChip(threadServers, onClick = openServers)
-                                                        if (prChipInHeader) PullRequestChip(state.threadPullRequests, live, pullRequests, openPullRequest)
-                                                        if (showIssuesChipInHeader) ThreadIssueChip(issueLinks, onClick = { showIssueLinks = true })
-                                                        if (budget.fullScreen) FullScreenButton(goFullScreen)
-                                                        if (canShowContextSidebar && !docked) {
-                                                            ThreadContextSidebarToggle(
-                                                                open = contextSidebarOpen,
-                                                                onClick = { contextSidebarOpen = !contextSidebarOpen },
+                                                openArtifactsSignal = if (isCurrent) openArtifactsSignal else 0,
+                                                moreMenuItems = if (!isCurrent) null else ({ close ->
+                                                    val isDraftNow = draft != null
+                                                    if (isDraftNow) {
+                                                        if (budget.fullScreen || budget.menuFullScreen) {
+                                                            DropdownMenuItem(
+                                                                text = { Text(tr(FullScreenLabel, "全屏")) },
+                                                                leadingIcon = { Icon(TfIcons.Expand, null, Modifier.size(18.dp)) },
+                                                                onClick = { close(); goFullScreen() },
                                                             )
                                                         }
-                                                        if (budget.toggle) SidePanelToggle(docked, toggleOpen, toggleFocus)
-                                                        // Chips that do not fit lead the thread menu and do exactly what the chip would do.
-                                                        val prInMenu = hasPullRequests && !prChipInHeader
-                                                        val serversInMenu = budget.menuServers || (portsAvailable && budget.serversChip && compactPhoneHeader)
-                                                        val issuesInMenu = budget.menuIssues || (budget.issuesChip && compactPhoneHeader)
-                                                        val demoted: (@Composable ColumnScope.(() -> Unit) -> Unit) = { close ->
-                                                            if (budget.menuFullScreen) DropdownMenuItem(text = { Text(tr(FullScreenLabel, "全屏")) },
-                                                                leadingIcon = { Icon(TfIcons.Expand, null, Modifier.size(18.dp)) }, onClick = { close(); goFullScreen() })
-                                                            ThreadBrowserHeaderMenuItem(state, state.selectedThreadId, close)
-                                                            if (prInMenu) {
-                                                                val firstPr = state.threadPullRequests.first().key.number
-                                                                val extraPrs = state.threadPullRequests.size - 1
-                                                                val prSuffix = if (extraPrs > 0) " +$extraPrs" else ""
-                                                                DropdownMenuItem(text = { Text(tr("Pull request #$firstPr$prSuffix", "拉取请求 #$firstPr$prSuffix")) },
-                                                                    leadingIcon = { Icon(TfIcons.Branch, null, Modifier.size(18.dp)) }, onClick = { close(); openPullRequest() })
-                                                            }
-                                                            if (budget.menuAgents && pill != null) DropdownMenuItem(text = { Text(tr("Agents (${pill.label})", "代理 (${pill.label})")) },
-                                                                leadingIcon = { Icon(TfIcons.Agents, null, Modifier.size(18.dp)) }, onClick = { close(); openAgents() })
-                                                            if (serversInMenu) DropdownMenuItem(text = { Text(serversMenuLabel(threadPorts)) },
-                                                                leadingIcon = { Icon(TfIcons.Globe, null, Modifier.size(18.dp)) }, onClick = { close(); openServers() })
-                                                            if (issuesInMenu) DropdownMenuItem(text = { Text(issuesMenuLabel(issueLinks.size)) },
-                                                                leadingIcon = { Icon(TfIcons.Link, null, Modifier.size(18.dp)) }, onClick = { close(); showIssueLinks = true })
+                                                    } else if (selectedThreadActionsVisible(twoPane, showThread, draft, state.selectedThreadId)) {
+                                                        val envId = state.environment?.id
+                                                        val menuThread = state.findThread(state.selectedThreadId)
+                                                        val clipboard = LocalClipboardManager.current
+                                                        val extras = LocalConversationExtras.current
+                                                        val threadBrowsers = remember(state.screens, state.selectedThreadId) {
+                                                            state.screens.browsersFor(state.selectedThreadId)
                                                         }
-                                                        state.findThread(state.selectedThreadId)?.let { ThreadActionsMenu(state, it, leadingItems = demoted,
-                                                            onOpenAgents = if (roster != null && !budget.menuAgents) openAgents else null,
-                                                            onOpenChanges = if (hasCheckpoints) ({ openChanges(null) }) else null,
-                                                            onOpenFiles = if (workspaceFiles != null && draft == null && state.canReadFiles && com.tajchert.trefoil.ui.files.threadWorkspaceCwd(state, it) != null) ({ showFiles = true }) else null,
-                                                            onContinueElsewhere = if (canStartThreadHandoff(state)) handoff.onContinueElsewhere else null,
-                                                            onChangeProject = if (workspace.canMove) ({ workspace.onOpenSheet(WorkspaceMoveMode.Project) }) else null, onAction = { target, operation, value ->
-                                                            onThreadAction(target, operation, value)
-                                                            if (settleLeavesConversation(operation, twoPane)) showThread = false
-                                                        }) }
+                                                        val hasContextToggle = canShowContextSidebar && !docked
+                                                        val hasWorkspaceOrPanelItems = threadBrowsers.isNotEmpty() ||
+                                                            state.selectedThreadId != null ||
+                                                            roster != null ||
+                                                            portsAvailable ||
+                                                            hasPullRequests ||
+                                                            issueLinks.isNotEmpty() ||
+                                                            hasCheckpoints ||
+                                                            budget.fullScreen ||
+                                                            budget.menuFullScreen ||
+                                                            hasContextToggle ||
+                                                            budget.toggle
+                                                        if (threadBrowsers.isNotEmpty()) {
+                                                            DropdownMenuItem(
+                                                                text = {
+                                                                    Text(
+                                                                        if (threadBrowsers.size == 1) tr("Open remote browser", "打开远程浏览器")
+                                                                        else tr("Open remote browsers (${threadBrowsers.size})", "打开远程浏览器 (${threadBrowsers.size})"),
+                                                                    )
+                                                                },
+                                                                leadingIcon = { Icon(TfIcons.Globe, null, Modifier.size(18.dp)) },
+                                                                onClick = {
+                                                                    close()
+                                                                    if (threadBrowsers.size == 1) {
+                                                                        onOpenScreen(threadBrowsers.first())
+                                                                    }
+                                                                    openScreens()
+                                                                },
+                                                            )
+                                                        }
+                                                        ThreadBrowserHeaderMenuItem(state, state.selectedThreadId, close)
+                                                        if (roster != null) {
+                                                            DropdownMenuItem(
+                                                                text = {
+                                                                    Text(
+                                                                        if (pill != null) tr("Agents (${pill.label})", "代理 (${pill.label})")
+                                                                        else tr("Agents", "代理"),
+                                                                    )
+                                                                },
+                                                                leadingIcon = { Icon(TfIcons.Agents, null, Modifier.size(18.dp)) },
+                                                                onClick = { close(); openAgents() },
+                                                            )
+                                                        }
+                                                        if (portsAvailable) {
+                                                            DropdownMenuItem(
+                                                                text = { Text(serversMenuLabel(threadPorts)) },
+                                                                leadingIcon = { Icon(TfIcons.Globe, null, Modifier.size(18.dp)) },
+                                                                onClick = { close(); openServers() },
+                                                            )
+                                                        }
+                                                        if (hasPullRequests) {
+                                                            val firstPr = state.threadPullRequests.first().key.number
+                                                            val extraPrs = state.threadPullRequests.size - 1
+                                                            val prSuffix = if (extraPrs > 0) " +$extraPrs" else ""
+                                                            DropdownMenuItem(
+                                                                text = { Text(tr("Pull request #$firstPr$prSuffix", "拉取请求 #$firstPr$prSuffix")) },
+                                                                leadingIcon = { Icon(TfIcons.Branch, null, Modifier.size(18.dp)) },
+                                                                onClick = { close(); openPullRequest() },
+                                                            )
+                                                        }
+                                                        if (issueLinks.isNotEmpty()) {
+                                                            DropdownMenuItem(
+                                                                text = { Text(issuesMenuLabel(issueLinks.size)) },
+                                                                leadingIcon = { Icon(TfIcons.Link, null, Modifier.size(18.dp)) },
+                                                                onClick = { close(); showIssueLinks = true },
+                                                            )
+                                                        }
+                                                        if (hasCheckpoints) {
+                                                            DropdownMenuItem(
+                                                                text = { Text(tr("Changes", "变更")) },
+                                                                leadingIcon = { Icon(TfIcons.Changes, null, Modifier.size(18.dp)) },
+                                                                onClick = { close(); openChanges(null) },
+                                                            )
+                                                        }
+                                                        if (budget.fullScreen || budget.menuFullScreen) {
+                                                            DropdownMenuItem(
+                                                                text = { Text(tr(FullScreenLabel, "全屏")) },
+                                                                leadingIcon = { Icon(TfIcons.Expand, null, Modifier.size(18.dp)) },
+                                                                onClick = { close(); goFullScreen() },
+                                                            )
+                                                        }
+                                                        if (hasContextToggle) {
+                                                            DropdownMenuItem(
+                                                                text = {
+                                                                    Text(
+                                                                        if (contextSidebarOpen) tr("Hide context sidebar", "隐藏上下文侧栏")
+                                                                        else tr("Show context sidebar", "显示上下文侧栏"),
+                                                                    )
+                                                                },
+                                                                leadingIcon = { Icon(TfIcons.PanelRight, null, Modifier.size(18.dp)) },
+                                                                onClick = { close(); contextSidebarOpen = !contextSidebarOpen },
+                                                            )
+                                                        }
+                                                        if (budget.toggle) {
+                                                            DropdownMenuItem(
+                                                                text = {
+                                                                    Text(
+                                                                        if (docked) tr("Close side panel", "关闭侧面板")
+                                                                        else tr("Open side panel", "打开侧面板"),
+                                                                    )
+                                                                },
+                                                                leadingIcon = { Icon(TfIcons.PanelRight, null, Modifier.size(18.dp)) },
+                                                                onClick = { close(); toggleOpen() },
+                                                            )
+                                                        }
+                                                        if (envId != null && menuThread != null) {
+                                                            if (hasWorkspaceOrPanelItems) {
+                                                                HorizontalDivider(thickness = 0.5.dp, color = c.line)
+                                                            }
+                                                            val actionTarget = ThreadTarget(envId, menuThread.id)
+                                                            val isArchived = menuThread.archived || menuThread.archivedAt != null
+                                                            val canManageDeleted = threadsWritable(state) && menuThread.deletedAt == null
+                                                            val writable = threadRowWritable(state, menuThread)
+                                                            val configured = writable && state.threadActionsConfigured
+                                                            fun act(operation: ThreadAction, value: String? = null) {
+                                                                close()
+                                                                onThreadAction(actionTarget, operation, value)
+                                                                if (settleLeavesConversation(operation, twoPane)) showThread = false
+                                                            }
+                                                            if (canStartThreadHandoff(state)) {
+                                                                DropdownMenuItem(
+                                                                    text = { Text(tr("Continue on another machine…", "在其他设备上继续…")) },
+                                                                    leadingIcon = { Icon(TfIcons.Laptop, null, Modifier.size(18.dp)) },
+                                                                    onClick = { close(); handoff.onContinueElsewhere?.invoke() },
+                                                                )
+                                                            }
+                                                            if (workspace.canMove) {
+                                                                DropdownMenuItem(
+                                                                    text = { Text(tr("Change project…", "更换项目…")) },
+                                                                    leadingIcon = { Icon(TfIcons.File, null, Modifier.size(18.dp)) },
+                                                                    onClick = { close(); workspace.onOpenSheet(WorkspaceMoveMode.Project) },
+                                                                )
+                                                            }
+                                                            val onForkThread = extras.onForkThread
+                                                            val hasForkableHistory = menuThread.latestUserMessageAt != null || menuThread.latestRunId != null || state.messages.any { it.role == "user" || it.role == "assistant" }
+                                                            if (onForkThread != null && writable && state.canWrite && hasForkableHistory) {
+                                                                DropdownMenuItem(
+                                                                    text = { Text(if (menuForking) tr("Forking…", "正在分叉…") else tr("Fork conversation", "分叉当前对话")) },
+                                                                    leadingIcon = { Icon(TfIcons.Fork, null, Modifier.size(18.dp), tint = c.muted) },
+                                                                    enabled = !menuForking,
+                                                                    onClick = {
+                                                                        if (menuForking) return@DropdownMenuItem
+                                                                        close()
+                                                                        menuForking = true
+                                                                        uiScope.launch {
+                                                                            try { onForkThread.invoke(null) } finally { menuForking = false }
+                                                                        }
+                                                                    },
+                                                                )
+                                                            }
+                                                            if (extras.onSetRuntimeMode != null) {
+                                                                val currentRuntimeMode = state.selectedRuntimeMode
+                                                                DropdownMenuItem(
+                                                                    text = {
+                                                                        Column {
+                                                                            Text(tr("Permissions", "运行权限"))
+                                                                            Text(
+                                                                                currentRuntimeMode?.label ?: tr("Not set", "未设置"),
+                                                                                style = MaterialTheme.typography.labelSmall,
+                                                                                color = c.muted,
+                                                                            )
+                                                                        }
+                                                                    },
+                                                                    leadingIcon = { Icon(currentRuntimeMode?.icon ?: TfIcons.Shield, null, Modifier.size(18.dp), tint = c.muted) },
+                                                                    enabled = writable && state.canWrite,
+                                                                    onClick = { close(); menuRuntimeTarget = menuThread },
+                                                                )
+                                                            }
+                                                            val onSetInteractionMode = extras.onSetInteractionMode
+                                                            if (onSetInteractionMode != null) {
+                                                                val isPlan = parseInteractionMode(menuThread.interactionMode) == ThreadInteractionMode.Plan
+                                                                val nextMode = if (isPlan) ThreadInteractionMode.Default else ThreadInteractionMode.Plan
+                                                                DropdownMenuItem(
+                                                                    text = {
+                                                                        Column {
+                                                                            Text(tr("Plan mode", "计划模式"))
+                                                                            Text(
+                                                                                if (isPlan) tr("Active · tap to switch to default", "已开启 · 点击切回默认")
+                                                                                else tr("Default · tap to plan before editing", "默认模式 · 点击开启先规划再执行"),
+                                                                                style = MaterialTheme.typography.labelSmall,
+                                                                                color = c.muted,
+                                                                            )
+                                                                        }
+                                                                    },
+                                                                    leadingIcon = { Icon(TfIcons.Reasoning, null, Modifier.size(18.dp), tint = if (isPlan) c.accent else c.muted) },
+                                                                    trailingIcon = if (isPlan) ({ Icon(TfIcons.Check, tr("Enabled", "已开启"), Modifier.size(18.dp), tint = c.accent) }) else null,
+                                                                    enabled = writable && state.canWrite,
+                                                                    onClick = { close(); onSetInteractionMode.invoke(nextMode.wire) },
+                                                                )
+                                                            }
+                                                            DropdownMenuItem(
+                                                                text = { Text(tr("Custom icon", "自定义图标")) },
+                                                                leadingIcon = { Icon(TfIcons.Sparkle, null, Modifier.size(18.dp), tint = c.muted) },
+                                                                onClick = { close(); menuIconTarget = menuThread },
+                                                            )
+                                                            HorizontalDivider(thickness = 0.5.dp, color = c.line)
+                                                            DropdownMenuItem(
+                                                                text = { Text(if (menuThread.settledOverride == "settled") tr("Un-settle", "恢复对话") else tr("Settle", "结束对话")) },
+                                                                enabled = writable,
+                                                                onClick = { act(if (menuThread.settledOverride == "settled") ThreadAction.Unsettle else ThreadAction.Settle) },
+                                                            )
+                                                            DropdownMenuItem(
+                                                                text = { Text(if (menuThread.pinnedAt != null) tr("Unpin", "取消置顶") else tr("Pin", "置顶")) },
+                                                                enabled = configured,
+                                                                onClick = { act(if (menuThread.pinnedAt != null) ThreadAction.Unpin else ThreadAction.Pin) },
+                                                            )
+                                                            DropdownMenuItem(
+                                                                text = { Text(tr("Rename", "重命名")) },
+                                                                enabled = writable,
+                                                                onClick = {
+                                                                    close()
+                                                                    menuRenameTitle = menuThread.title
+                                                                    menuRenameTarget = menuThread
+                                                                },
+                                                            )
+                                                            DropdownMenuItem(
+                                                                text = { Text(tr("Regenerate title", "AI 重新生成标题")) },
+                                                                enabled = writable,
+                                                                onClick = { act(ThreadAction.RegenerateTitle) },
+                                                            )
+                                                            val sleeping = runCatching { Instant.parse(menuThread.snoozedUntil).isAfter(Instant.now()) }.getOrDefault(false)
+                                                            DropdownMenuItem(
+                                                                text = { Text(if (sleeping) tr("Wake", "唤醒") else tr("Snooze…", "延后…")) },
+                                                                enabled = configured && (sleeping || canSnoozeThread(menuThread)),
+                                                                onClick = { if (sleeping) act(ThreadAction.Wake) else { close(); menuSnoozeTarget = menuThread } },
+                                                            )
+                                                            if (menuThread.canMarkUnread()) {
+                                                                DropdownMenuItem(
+                                                                    text = { Text(tr("Mark unread", "标为未读")) },
+                                                                    leadingIcon = { Icon(TfIcons.EyeOff, null, Modifier.size(18.dp), tint = c.muted) },
+                                                                    enabled = writable,
+                                                                    onClick = { act(ThreadAction.MarkUnread) },
+                                                                )
+                                                            }
+                                                            DropdownMenuItem(
+                                                                text = { Text(if (isArchived) tr("Unarchive", "取消归档") else tr("Archive", "归档")) },
+                                                                enabled = canManageDeleted,
+                                                                onClick = { act(if (isArchived) ThreadAction.Unarchive else ThreadAction.Archive) },
+                                                            )
+                                                            HorizontalDivider(thickness = 0.5.dp, color = c.line)
+                                                            DropdownMenuItem(
+                                                                text = { Text(tr("Copy thread", "复制对话")) },
+                                                                onClick = { clipboard.setText(AnnotatedString(threadCopyReference(actionTarget))); close() },
+                                                            )
+                                                            DropdownMenuItem(
+                                                                text = { Text(tr("Copy thread ID", "复制对话 ID")) },
+                                                                onClick = { clipboard.setText(AnnotatedString(actionTarget.threadId)); close() },
+                                                            )
+                                                            HorizontalDivider(thickness = 0.5.dp, color = c.line)
+                                                            DropdownMenuItem(
+                                                                text = { Text(tr("Delete thread…", "删除对话…"), color = c.red) },
+                                                                enabled = canManageDeleted,
+                                                                onClick = { close(); menuDeleteTarget = menuThread },
+                                                            )
+                                                        }
                                                     }
-                                                },
+                                                }),
                                                 seedPrompt = seedPrompt.takeIf { targetDraft != null }, onSeedConsumed = consumeSeedPrompt,
                                                 trailingSidebar = if (isCurrent && showContextSidebar) ({
                                                     val sidebarProject = remember(state.projects, selectedThread?.projectId) {
@@ -1884,13 +2120,123 @@ fun TrefoilApp(
                 val filesEnvironment = state.environment?.id
                 if (filesThread != null && filesCwd != null && filesEnvironment != null && workspaceFiles != null) {
                     val controller = remember(workspaceFiles, filesEnvironment, filesThread.id, filesCwd) { workspaceFiles.open(filesEnvironment, filesThread.id, filesCwd) }
+                    val filesArtifactGroups = rememberThreadArtifactGroups(
+                        enabled = true,
+                        environmentId = filesEnvironment,
+                        threadId = filesThread.id,
+                        messages = state.messages,
+                    )
+                    val filesArtifactCount = remember(filesArtifactGroups) { filesArtifactGroups.sumOf { it.files.size } }
                     com.tajchert.trefoil.ui.files.WorkspaceFilesHost(
                         controller = controller,
                         connected = controller.isLive(state),
                         workspaceName = filesCwd.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifEmpty { filesCwd },
+                        artifactCount = filesArtifactCount,
+                        onSwitchToArtifacts = if (filesArtifactCount > 0) ({
+                            showFiles = false
+                            openArtifactsSignal++
+                        }) else null,
                         onAddToDraft = { mention -> fileInsert = com.tajchert.trefoil.ui.files.FileMentionInsert(filesEnvironment, filesThread.id, mention); showFiles = false },
                         onClose = { showFiles = false },
                     )
+                }
+                val menuEnvId = state.environment?.id
+                menuRuntimeTarget?.let { menuThread ->
+                    val setRuntime = LocalConversationExtras.current.onSetRuntimeMode
+                    if (setRuntime != null) {
+                        val currentMode = state.selectedRuntimeMode
+                        val writable = threadRowWritable(state, menuThread)
+                        AlertDialog(
+                            onDismissRequest = { menuRuntimeTarget = null },
+                            title = { Text(tr("Permissions", "运行权限")) },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    allowedRuntimeModes(state.selectedModel).forEach { option ->
+                                        val selected = option == currentMode
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .clickable(enabled = writable && state.canWrite) {
+                                                    menuRuntimeTarget = null
+                                                    setRuntime.invoke(option)
+                                                }
+                                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        ) {
+                                            Icon(option.icon, null, Modifier.size(18.dp), tint = if (selected) c.accent else c.muted)
+                                            Column(Modifier.weight(1f)) {
+                                                Text(option.label, style = MaterialTheme.typography.bodyMedium, color = c.text)
+                                                Text(option.description, style = MaterialTheme.typography.labelSmall, color = c.muted)
+                                            }
+                                            if (selected) Icon(TfIcons.Check, tr("Selected", "已选择"), Modifier.size(18.dp), tint = c.accent)
+                                        }
+                                    }
+                                }
+                            },
+                            confirmButton = {},
+                            dismissButton = { TextButton(onClick = { menuRuntimeTarget = null }) { Text(tr("Cancel", "取消")) } },
+                        )
+                    } else {
+                        menuRuntimeTarget = null
+                    }
+                }
+                menuIconTarget?.let { menuThread ->
+                    if (menuEnvId != null) {
+                        val fallbackProjectTitle = state.projects.firstOrNull { it.id == menuThread.projectId }?.title ?: "?"
+                        ThreadIconEditorDialog(
+                            environmentId = menuEnvId,
+                            threadId = menuThread.id,
+                            threadTitle = menuThread.title,
+                            fallbackProjectTitle = fallbackProjectTitle,
+                            onDismiss = { menuIconTarget = null },
+                        )
+                    }
+                }
+                menuDeleteTarget?.let { menuThread ->
+                    if (menuEnvId != null) {
+                        val deleteTarget = ThreadTarget(menuEnvId, menuThread.id)
+                        DeleteThreadConfirmDialog(
+                            threadTitle = menuThread.title.ifBlank { tr("Untitled conversation", "无标题对话") },
+                            busy = state.busy,
+                            onDismiss = { menuDeleteTarget = null },
+                            onConfirm = {
+                                menuDeleteTarget = null
+                                onThreadAction(deleteTarget, ThreadAction.Delete, null)
+                                if (settleLeavesConversation(ThreadAction.Delete, twoPane)) showThread = false
+                            },
+                        )
+                    }
+                }
+                menuRenameTarget?.let { menuThread ->
+                    if (menuEnvId != null) {
+                        val renameTarget = ThreadTarget(menuEnvId, menuThread.id)
+                        val writable = threadRowWritable(state, menuThread)
+                        RenameThreadDialog(
+                            title = menuRenameTitle,
+                            onTitleChange = { menuRenameTitle = it },
+                            enabled = writable,
+                            onDismiss = { menuRenameTarget = null },
+                        ) {
+                            val nextTitle = menuRenameTitle
+                            menuRenameTarget = null
+                            onThreadAction(renameTarget, ThreadAction.Rename, nextTitle)
+                        }
+                    }
+                }
+                menuSnoozeTarget?.let { menuThread ->
+                    if (menuEnvId != null) {
+                        val snoozeTarget = ThreadTarget(menuEnvId, menuThread.id)
+                        val configured = threadRowWritable(state, menuThread) && state.threadActionsConfigured
+                        SnoozeDialog(
+                            heading = tr("Snooze thread", "延后对话"),
+                            enabled = configured,
+                            onDismiss = { menuSnoozeTarget = null },
+                        ) { until ->
+                            onThreadAction(snoozeTarget, ThreadAction.Snooze, until)
+                        }
+                    }
                 }
                 val listEnvironment = state.environment?.id
                 if (showPullRequestList && pullRequestList != null && listEnvironment != null && state.pullRequestsSupported) {

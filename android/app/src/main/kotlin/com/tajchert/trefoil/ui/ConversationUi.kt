@@ -112,6 +112,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
@@ -276,6 +277,13 @@ internal fun Conversation(
     sendWithAttachments: (String, List<PendingComposerAttachment>, String?) -> Unit = { value, _, _ -> send(value) },
     /** Optional desktop/wide-screen floating right-hand thread overview card rendered below the header with no divider line. */
     trailingSidebar: (@Composable () -> Unit)? = null,
+    /**
+     * Unified overflow menu items rendered inside the right-hand Split Pill `⋮` dropdown below the thread info card
+     * and built-in tools (find, files, deliverables). When non-null, replaces inline [actions] inside the header pill.
+     */
+    moreMenuItems: (@Composable ColumnScope.(close: () -> Unit) -> Unit)? = null,
+    /** Monotonic trigger from the Files browser's "Deliverables" tab to reopen the thread artifacts sheet. */
+    openArtifactsSignal: Int = 0,
 ) {
     val c = Tf.colors
     val currentEnvId = rawState.environment?.id
@@ -989,6 +997,18 @@ internal fun Conversation(
     var findOpen by rememberSaveable(currentEnvId, composerKey) { mutableStateOf(false) }
     val activeThreadId = if (draft == null) state.selectedThreadId else null
     var headerIconEditorOpen by rememberSaveable(currentEnvId, activeThreadId) { mutableStateOf(false) }
+    val artifactGroups = rememberThreadArtifactGroups(draft == null, state.environment?.id, activeThreadId, state.messages)
+    val artifactCount = remember(artifactGroups) { artifactGroups.sumOf { it.files.size } }
+    var artifactsSheetOpen by rememberSaveable(currentEnvId, activeThreadId) { mutableStateOf(false) }
+    var lastHandledArtifactsSignal by rememberSaveable(currentEnvId, activeThreadId) { mutableIntStateOf(openArtifactsSignal) }
+    LaunchedEffect(openArtifactsSignal) {
+        if (openArtifactsSignal > lastHandledArtifactsSignal) {
+            lastHandledArtifactsSignal = openArtifactsSignal
+            if (draft == null && artifactCount > 0) {
+                artifactsSheetOpen = true
+            }
+        }
+    }
     var rewindMessage by remember(currentEnvId, composerKey) { mutableStateOf<ConversationMessage?>(null) }
     var rewindTarget by remember(currentEnvId, composerKey) { mutableStateOf<RollbackTarget?>(null) }
     val canRewind = !readOnly && draft == null && canSend && state.activeRunId == null && extras.onRollbackCheckpoint != null
@@ -1118,6 +1138,16 @@ internal fun Conversation(
                     onDismiss = { headerIconEditorOpen = false },
                 )
             }
+            if (artifactsSheetOpen && draft == null && artifactCount > 0) {
+                ThreadArtifactsSheet(
+                    groups = artifactGroups,
+                    onDismiss = { artifactsSheetOpen = false },
+                    onSwitchToFiles = if (onOpenFiles != null) ({
+                        artifactsSheetOpen = false
+                        onOpenFiles()
+                    }) else null,
+                )
+            }
             val conversationSyncingNow = conversationSyncing(state, isDraft = draft != null)
             val conversationSyncLabelNow = conversationSyncLabel(state)
             ConversationChromeScaffold(
@@ -1128,72 +1158,81 @@ internal fun Conversation(
                 forceShowBottomDock = entries.isEmpty() && !conversationSyncingNow,
                 trailingSidebar = if (isWatchMode) null else trailingSidebar,
                 phoneHeader = if (isWatchMode) EmptyPhoneHeader else ({
-                    ConversationHeader(
-                        title = conversationTitle,
-                        projectTitle = project?.title, branch = thread?.branch?.takeIf { it.isNotBlank() },
-                        working = conversationWorking, workStartedAt = workStartedAt,
-                        startingLabel = conversationStartingLabel,
-                        syncing = conversationSyncingNow,
-                        syncLabel = conversationSyncLabelNow,
-                        onBack = onBack,
-                        actions = {
-                            if (onOpenFiles != null && draft == null) {
-                                TfIconButton(
-                                    TfIcons.Folder,
-                                    tr("Files", "文件"),
-                                    onOpenFiles,
-                                    Modifier.testTag("conversation-files-button"),
-                                    iconSize = 20.dp,
-                                    tint = c.muted,
-                                    tooltip = tr("Files", "文件"),
-                                )
-                            }
-                            ThreadArtifactsAction(draft == null, state.environment?.id, activeThreadId, state.messages)
-                            if (draft == null && state.messages.isNotEmpty()) {
-                                TfIconButton(
-                                    TfIcons.Search,
-                                    tr("Find in thread", "在对话中查找"),
-                                    { findOpen = !findOpen },
-                                    Modifier.testTag("conversation-find-button"),
-                                    iconSize = 20.dp,
-                                    tint = if (findOpen) c.accent else c.muted,
-                                    tooltip = tr("Find in thread", "在对话中查找"),
-                                )
-                            }
-                            actions()
-                        },
-                        subtitle = subtitle, otherNeedsYou = otherNeedsYou, navigationIcon = navigationIcon, compact = compactHeight,
-                        environmentId = state.environment?.id,
-                        threadId = activeThreadId,
-                        onClickIcon = if (activeThreadId != null && !readOnly) ({ headerIconEditorOpen = true }) else null)
-                    if (trailingSidebar == null) {
-                        HorizontalDivider(color = c.line)
+                    val headerScrim = remember(c.bg, c.hasBackdrop) {
+                        if (c.hasBackdrop) {
+                            Brush.verticalGradient(
+                                0f to c.bg.copy(alpha = 0.72f),
+                                0.72f to c.bg.copy(alpha = 0.36f),
+                                1f to Color.Transparent,
+                            )
+                        } else {
+                            Brush.verticalGradient(
+                                0f to c.bg,
+                                0.72f to c.bg.copy(alpha = 0.86f),
+                                1f to Color.Transparent,
+                            )
+                        }
                     }
-                    AnimatedVisibility(
-                        visible = conversationSyncingNow && entries.isNotEmpty(),
-                        enter = if (reducedMotion) EnterTransition.None else expandVertically(spring(dampingRatio = 0.82f, stiffness = 420f)) + fadeIn(tween(150)),
-                        exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(140)) + fadeOut(tween(120)),
-                    ) {
-                        Md3WavyLinearProgressIndicator(
-                            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp).testTag("conversation-syncing-bar"),
-                            color = c.accent,
-                            trackColor = c.s2,
-                            height = 5.dp,
+                    Column(Modifier.fillMaxWidth()) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .background(headerScrim)
+                                .padding(bottom = 12.dp),
+                        ) {
+                            ConversationHeader(
+                                title = conversationTitle,
+                                projectTitle = project?.title,
+                                branch = thread?.branch?.takeIf { it.isNotBlank() },
+                                working = conversationWorking,
+                                workStartedAt = workStartedAt,
+                                startingLabel = conversationStartingLabel,
+                                syncing = conversationSyncingNow,
+                                syncLabel = conversationSyncLabelNow,
+                                onBack = onBack,
+                                actions = actions,
+                                moreMenuItems = moreMenuItems,
+                                isDraft = draft != null,
+                                artifactCount = artifactCount,
+                                onOpenArtifacts = if (draft == null && artifactCount > 0) ({ artifactsSheetOpen = true }) else null,
+                                onOpenFiles = if (draft == null) onOpenFiles else null,
+                                onToggleFind = if (draft == null && state.messages.isNotEmpty()) ({ findOpen = !findOpen }) else null,
+                                findOpen = findOpen,
+                                subtitle = subtitle,
+                                otherNeedsYou = otherNeedsYou,
+                                navigationIcon = navigationIcon,
+                                compact = compactHeight,
+                                environmentId = state.environment?.id,
+                                threadId = activeThreadId,
+                                onClickIcon = if (activeThreadId != null && !readOnly) ({ headerIconEditorOpen = true }) else null,
+                            )
+                        }
+                        AnimatedVisibility(
+                            visible = conversationSyncingNow && entries.isNotEmpty(),
+                            enter = if (reducedMotion) EnterTransition.None else expandVertically(spring(dampingRatio = 0.82f, stiffness = 420f)) + fadeIn(tween(150)),
+                            exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(140)) + fadeOut(tween(120)),
+                        ) {
+                            Md3WavyLinearProgressIndicator(
+                                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp).testTag("conversation-syncing-bar"),
+                                color = c.accent,
+                                trackColor = c.s2,
+                                height = 5.dp,
+                            )
+                        }
+                        ConversationFindBarHost(
+                            open = findOpen,
+                            threadId = state.selectedThreadId,
+                            messages = state.messages,
+                            onScrollToMessage = { messageId ->
+                                val headerAt = liveTurn.headerIndex?.minus(window.hiddenCount)?.coerceIn(0, shown.size)
+                                citationScrollIndex(shown, messageId, if (window.hasEarlier) 1 else 0, headerAt)?.let { idx ->
+                                    followingState.value = false
+                                    scope.launch { list.animateScrollToItem(idx) }
+                                }
+                            },
+                            onClose = { findOpen = false },
                         )
                     }
-                    ConversationFindBarHost(
-                        open = findOpen,
-                        threadId = state.selectedThreadId,
-                        messages = state.messages,
-                        onScrollToMessage = { messageId ->
-                            val headerAt = liveTurn.headerIndex?.minus(window.hiddenCount)?.coerceIn(0, shown.size)
-                            citationScrollIndex(shown, messageId, if (window.hasEarlier) 1 else 0, headerAt)?.let { idx ->
-                                followingState.value = false
-                                scope.launch { list.animateScrollToItem(idx) }
-                            }
-                        },
-                        onClose = { findOpen = false },
-                    )
                 }),
                 timeline = { frameModifier ->
                 val parentRotaryDelta = LocalWatchRotaryDelta.current
@@ -1223,7 +1262,7 @@ internal fun Conversation(
                         val base = Modifier.fillMaxSize().nestedScroll(userScrollFollowConnection)
                         autoHideConnection?.let { base.nestedScroll(it) } ?: base
                     }
-                    val listTopPad = if (isWatchMode) (if (watchEnv.isRound) 34.dp else 26.dp) else (if (compactHeight) 8.dp else 16.dp)
+                    val listTopPad = if (isWatchMode) (if (watchEnv.isRound) 34.dp else 26.dp) else (if (compactHeight) 60.dp else 72.dp)
                     val listBottomPad = if (isWatchMode) (if (watchEnv.isRound) 50.dp else 42.dp) else 8.dp
                     val unifiedLiveStatus = remember(
                         compactionUi.isCompacting,
@@ -1921,6 +1960,13 @@ private fun ConversationHeader(
     syncLabel: String = "",
     onBack: (() -> Unit)?,
     actions: @Composable RowScope.() -> Unit,
+    moreMenuItems: (@Composable ColumnScope.(close: () -> Unit) -> Unit)? = null,
+    isDraft: Boolean = false,
+    artifactCount: Int = 0,
+    onOpenArtifacts: (() -> Unit)? = null,
+    onOpenFiles: (() -> Unit)? = null,
+    onToggleFind: (() -> Unit)? = null,
+    findOpen: Boolean = false,
     subtitle: String? = null,
     otherNeedsYou: Int = 0,
     navigationIcon: (@Composable () -> Unit)? = null,
@@ -1931,102 +1977,381 @@ private fun ConversationHeader(
 ) {
     val c = Tf.colors
     val leading = onBack != null || navigationIcon != null
-    // Wide pane: a 64dp header like the thread list's, and a 48dp Back target (its start inset shrinks so the glyph and the title stay put).
     val wide = LocalConversationLayout.current.wide
-    val backSize = if (wide) 48.dp else 44.dp
+    val pillHeight = if (compact) 36.dp else 40.dp
+    val outerRadius = pillHeight / 2f
+    val pillBg = if (c.hasBackdrop) c.s2.copy(alpha = 0.78f) else c.s2
+    val pillBorder = BorderStroke(0.5.dp, c.line.copy(alpha = 0.55f))
+    val showLeftHalf = !isDraft && (artifactCount > 0 || onOpenFiles != null)
+    val leftPillShape = RoundedCornerShape(
+        topStart = outerRadius,
+        bottomStart = outerRadius,
+        topEnd = 6.dp,
+        bottomEnd = 6.dp,
+    )
+    val rightPillShape = if (showLeftHalf) {
+        RoundedCornerShape(
+            topStart = 6.dp,
+            bottomStart = 6.dp,
+            topEnd = outerRadius,
+            bottomEnd = outerRadius,
+        )
+    } else {
+        CircleShape
+    }
+    var moreMenuOpen by remember(environmentId, threadId, isDraft) { mutableStateOf(false) }
+
     HeaderLayout(
-        Modifier.fillMaxWidth().heightIn(min = if (compact) 48.dp else if (wide) 64.dp else 68.dp)
-            .padding(start = if (leading) (if (wide && navigationIcon == null) 2.dp else 4.dp) else 16.dp, end = 4.dp, top = if (compact) 0.dp else if (wide) 4.dp else 6.dp, bottom = if (compact) 0.dp else if (wide) 4.dp else 6.dp),
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = pillHeight + if (compact) 8.dp else 14.dp)
+            .padding(
+                start = if (wide) 14.dp else 12.dp,
+                end = if (wide) 14.dp else 12.dp,
+                top = if (compact) 6.dp else 10.dp,
+                bottom = if (compact) 2.dp else 4.dp,
+            ),
         titleMinWidth = if (wide) HeaderTitleMinWidth else PhoneHeaderTitleMinWidth,
         navigation = {
-            if (navigationIcon != null) navigationIcon()
-            else if (onBack != null) TfTooltip(backDescription(otherNeedsYou)) {
-                IconButton(onClick = onBack, modifier = Modifier.size(backSize).focusRing().handPointer()) {
-                    BadgedBox(badge = {
-                        if (otherNeedsYou > 0) Badge(Modifier.clearAndSetSemantics {}, containerColor = c.amber, contentColor = c.onAccent) { RollingNumericText(if (otherNeedsYou > 9) "9+" else otherNeedsYou.toString()) }
-                    }) { Icon(TfIcons.Back, backDescription(otherNeedsYou), Modifier.size(22.dp)) }
+            if (navigationIcon != null) {
+                Surface(
+                    shape = CircleShape,
+                    color = pillBg,
+                    border = pillBorder,
+                    modifier = Modifier.height(pillHeight),
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 2.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        navigationIcon()
+                    }
+                }
+            } else if (onBack != null) {
+                TfTooltip(backDescription(otherNeedsYou)) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Surface(
+                            modifier = Modifier
+                                .size(pillHeight)
+                                .tactileSpringPress(pressedScale = 0.92f)
+                                .focusRing(CircleShape)
+                                .handPointer()
+                                .clip(CircleShape)
+                                .clickable(role = Role.Button, onClick = onBack),
+                            shape = CircleShape,
+                            color = pillBg,
+                            border = pillBorder,
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    TfIcons.ChevronLeft,
+                                    backDescription(otherNeedsYou),
+                                    Modifier.size(20.dp),
+                                    tint = c.text,
+                                )
+                            }
+                        }
+                        if (otherNeedsYou > 0) {
+                            Badge(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .offset(x = 4.dp, y = (-4).dp)
+                                    .clearAndSetSemantics {},
+                                containerColor = c.amber,
+                                contentColor = c.onAccent,
+                            ) {
+                                RollingNumericText(if (otherNeedsYou > 9) "9+" else otherNeedsYou.toString())
+                            }
+                        }
+                    }
                 }
             }
         },
         title = {
-            Column(Modifier.fillMaxWidth().padding(start = if (leading) 2.dp else 0.dp, end = 6.dp), verticalArrangement = Arrangement.Center) {
-                if (compact) {
-                    // One line: the title, then the (capped) project name and work status; the title takes whatever they leave.
-                    val customizeIconLabel = tr("Customize icon", "自定义图标")
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (threadId != null) {
-                            val avatarFallback = projectTitle ?: title
-                            ThreadAvatarTile(
-                                environmentId = environmentId,
-                                threadId = threadId,
-                                fallbackTitle = avatarFallback,
-                                size = 20.dp,
-                                key = avatarFallback,
-                                modifier = if (onClickIcon != null) {
-                                    Modifier
-                                        .semantics { contentDescription = customizeIconLabel }
-                                        .clickable(role = Role.Button, onClick = onClickIcon)
-                                        .handPointer()
-                                } else Modifier,
-                            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = if (leading) 10.dp else 4.dp, end = 10.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Text(
+                    title,
+                    style = TrefoilType.rowTitle.copy(
+                        fontSize = if (compact) 15.5.sp else 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = c.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        },
+        actions = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (showLeftHalf) {
+                    val hasArtifacts = artifactCount > 0 && onOpenArtifacts != null
+                    val leftLabel = if (hasArtifacts) {
+                        tr("Deliverables ($artifactCount)", "本轮产物（$artifactCount）")
+                    } else {
+                        tr("Files", "工作区文件")
+                    }
+                    val leftTag = if (hasArtifacts) "conversation-artifacts-button" else "conversation-files-button"
+                    val onLeftClick: () -> Unit = {
+                        if (hasArtifacts) onOpenArtifacts?.invoke() else onOpenFiles?.invoke()
+                    }
+                    TfTooltip(leftLabel) {
+                        Surface(
+                            modifier = Modifier
+                                .height(pillHeight)
+                                .testTag(leftTag)
+                                .semantics { contentDescription = leftLabel }
+                                .tactileSpringPress(pressedScale = 0.94f)
+                                .focusRing(leftPillShape)
+                                .handPointer()
+                                .clip(leftPillShape)
+                                .clickable(role = Role.Button, onClick = onLeftClick),
+                            shape = leftPillShape,
+                            color = pillBg,
+                            border = pillBorder,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    TfIcons.Layers,
+                                    null,
+                                    Modifier.size(17.dp),
+                                    tint = c.text,
+                                )
+                                if (artifactCount > 0) {
+                                    Spacer(Modifier.width(6.dp))
+                                    RollingNumberText(
+                                        value = artifactCount,
+                                        style = TrefoilType.meta.copy(
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                        color = c.text,
+                                    )
+                                }
+                            }
                         }
-                        Text(title, Modifier.weight(1f, fill = false), style = TrefoilType.rowTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (projectTitle != null) Text(projectTitle, Modifier.widthIn(max = 120.dp), style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        HeaderWorkingStatusSlot(
-                            working = working,
-                            workStartedAt = workStartedAt,
-                            startingLabel = startingLabel,
-                            syncing = syncing,
-                            syncLabel = syncLabel,
-                        )
+                    }
+                    Spacer(Modifier.width(2.5.dp))
+                }
+                if (moreMenuItems != null) {
+                    Box {
+                        val moreLabel = tr("More options", "更多选项")
+                        TfTooltip(moreLabel) {
+                            Surface(
+                                modifier = Modifier
+                                    .size(pillHeight)
+                                    .testTag("conversation-more-button")
+                                    .semantics { contentDescription = moreLabel }
+                                    .tactileSpringPress(pressedScale = 0.92f)
+                                    .focusRing(rightPillShape)
+                                    .handPointer()
+                                    .clip(rightPillShape)
+                                    .clickable(role = Role.Button) { moreMenuOpen = true },
+                                shape = rightPillShape,
+                                color = pillBg,
+                                border = pillBorder,
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        TfIcons.More,
+                                        moreLabel,
+                                        Modifier.size(19.dp),
+                                        tint = c.text,
+                                    )
+                                }
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = moreMenuOpen,
+                            onDismissRequest = { moreMenuOpen = false },
+                        ) {
+                            val showInfoCard = !isDraft && (projectTitle != null || threadId != null || working || syncing || subtitle != null)
+                            if (showInfoCard) {
+                                val customizeIconLabel = tr("Customize icon", "自定义图标")
+                                val avatarFallback = projectTitle ?: title
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .widthIn(min = 220.dp, max = 300.dp)
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    if (threadId != null) {
+                                        Box(
+                                            modifier = if (onClickIcon != null) {
+                                                Modifier
+                                                    .semantics { contentDescription = customizeIconLabel }
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .clickable(role = Role.Button) {
+                                                        moreMenuOpen = false
+                                                        onClickIcon()
+                                                    }
+                                                    .handPointer()
+                                            } else Modifier,
+                                        ) {
+                                            ThreadAvatarTile(
+                                                environmentId = environmentId,
+                                                threadId = threadId,
+                                                fallbackTitle = avatarFallback,
+                                                size = 28.dp,
+                                                key = avatarFallback,
+                                            )
+                                            if (onClickIcon != null) {
+                                                Surface(
+                                                    modifier = Modifier
+                                                        .align(Alignment.BottomEnd)
+                                                        .offset(x = 3.dp, y = 3.dp)
+                                                        .size(13.dp),
+                                                    shape = CircleShape,
+                                                    color = c.s2,
+                                                    border = BorderStroke(0.5.dp, c.line),
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        Icon(
+                                                            Icons.Default.Edit,
+                                                            null,
+                                                            Modifier.size(8.dp),
+                                                            tint = c.muted,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if (projectTitle != null) {
+                                        ProjectTile(projectTitle, size = 28.dp)
+                                    }
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        if (projectTitle != null) {
+                                            Text(
+                                                projectTitle,
+                                                style = TrefoilType.meta.copy(
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                ),
+                                                color = c.text,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        if (subtitle != null) {
+                                            Text(
+                                                subtitle,
+                                                style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                                                color = c.muted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        if (branch != null) {
+                                            BranchLabel(branch)
+                                        }
+                                        if (working || syncing) {
+                                            Box(Modifier.padding(top = 2.dp)) {
+                                                HeaderWorkingStatusSlot(
+                                                    working = working,
+                                                    workStartedAt = workStartedAt,
+                                                    startingLabel = startingLabel,
+                                                    syncing = syncing,
+                                                    syncLabel = syncLabel,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                HorizontalDivider(thickness = 0.5.dp, color = c.line)
+                            }
+                            val hasBuiltInTools = !isDraft && (onToggleFind != null || onOpenFiles != null || onOpenArtifacts != null)
+                            if (!isDraft && onToggleFind != null) {
+                                DropdownMenuItem(
+                                    text = { Text(tr("Find in thread", "在对话中查找")) },
+                                    leadingIcon = {
+                                        Icon(
+                                            TfIcons.Search,
+                                            null,
+                                            Modifier.size(18.dp),
+                                            tint = if (findOpen) c.accent else c.muted,
+                                        )
+                                    },
+                                    onClick = {
+                                        moreMenuOpen = false
+                                        onToggleFind()
+                                    },
+                                )
+                            }
+                            if (!isDraft && onOpenFiles != null) {
+                                DropdownMenuItem(
+                                    text = { Text(tr("Files", "工作区文件")) },
+                                    leadingIcon = { Icon(TfIcons.Folder, null, Modifier.size(18.dp), tint = c.muted) },
+                                    onClick = {
+                                        moreMenuOpen = false
+                                        onOpenFiles()
+                                    },
+                                )
+                            }
+                            if (!isDraft && artifactCount > 0 && onOpenArtifacts != null) {
+                                DropdownMenuItem(
+                                    text = { Text(tr("Deliverables ($artifactCount)", "本轮产物 ($artifactCount)")) },
+                                    leadingIcon = { Icon(TfIcons.Layers, null, Modifier.size(18.dp), tint = c.muted) },
+                                    onClick = {
+                                        moreMenuOpen = false
+                                        onOpenArtifacts()
+                                    },
+                                )
+                            }
+                            if (hasBuiltInTools) {
+                                HorizontalDivider(thickness = 0.5.dp, color = c.line)
+                            }
+                            moreMenuItems { moreMenuOpen = false }
+                        }
                     }
                 } else {
-                    Text(title, style = TrefoilType.rowTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (subtitle != null) Text(subtitle, style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (projectTitle != null || threadId != null || working || syncing) Row(Modifier.padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (threadId != null) {
-                            val avatarFallback = projectTitle ?: title
-                            val customizeIconLabel = tr("Customize icon", "自定义图标")
-                            ThreadAvatarTile(
-                                environmentId = environmentId,
-                                threadId = threadId,
-                                fallbackTitle = avatarFallback,
-                                size = 22.dp,
-                                key = avatarFallback,
-                                modifier = if (onClickIcon != null) {
-                                    Modifier
-                                        .semantics { contentDescription = customizeIconLabel }
-                                        .clickable(role = Role.Button, onClick = onClickIcon)
-                                        .handPointer()
-                                } else Modifier,
-                            )
-                        } else if (projectTitle != null) {
-                            ProjectTile(projectTitle, size = 20.dp)
+                    // Backward compatibility for callers/tests passing legacy inline `actions` without `moreMenuItems`.
+                    Surface(
+                        modifier = Modifier.height(pillHeight),
+                        shape = rightPillShape,
+                        color = pillBg,
+                        border = pillBorder,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (!isDraft && onToggleFind != null) {
+                                TfIconButton(
+                                    TfIcons.Search,
+                                    tr("Find in thread", "在对话中查找"),
+                                    onToggleFind,
+                                    Modifier.testTag("conversation-find-button"),
+                                    iconSize = 19.dp,
+                                    tint = if (findOpen) c.accent else c.muted,
+                                    tooltip = tr("Find in thread", "在对话中查找"),
+                                )
+                            }
+                            actions()
                         }
-                        if (projectTitle != null) {
-                            Text(projectTitle, style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                            if (branch != null) BranchLabel(branch, Modifier.weight(1f, fill = false))
-                        }
-                        HeaderWorkingStatusSlot(
-                            working = working,
-                            workStartedAt = workStartedAt,
-                            startingLabel = startingLabel,
-                            syncing = syncing,
-                            syncLabel = syncLabel,
-                        )
                     }
                 }
             }
         },
-        actions = { Row(verticalAlignment = Alignment.CenterVertically) { actions() } },
     )
 }
 
 /** Narrowest the header title may be squeezed to by trailing actions before the actions give way instead. */
-private val HeaderTitleMinWidth = 160.dp
+private val HeaderTitleMinWidth = 120.dp
 
-/** Slightly slimmer title reserve on narrow phones so artifacts + search + overflow menu never clip even on 360dp screens. */
-private val PhoneHeaderTitleMinWidth = 136.dp
+/** Slightly slimmer title reserve on narrow phones so split pill never clips even on 360dp screens. */
+private val PhoneHeaderTitleMinWidth = 108.dp
 
 /**
  * Navigation icon, title, trailing actions. The title fills what the others leave, but the actions can never take more than the
@@ -2093,6 +2418,8 @@ internal fun ConversationComposer(
     onSendDirect: (String) -> Unit = { direct -> onFullText(direct); onSend(null) },
     onReplaceAttachment: ((localId: String, newPath: String) -> Unit)? = null,
     onSendAndMoveOn: ((FollowUpMode?) -> Unit)? = null,
+    /** Optional fused top header (e.g. docked todo progress bar) rendered flush inside the composer's main rounded card. */
+    fusedTopHeader: (@Composable () -> Unit)? = null,
     /**
      * The full, latest state, read only when needed (for example, dictation hints read the transcript). [state] may be a
      * narrow view (see [composerView]) that leaves the transcript out, so streaming deltas do not recompose the composer.
@@ -2487,14 +2814,15 @@ internal fun ConversationComposer(
             animationSpec = tween(stageDurationMs, easing = stageEasing),
             label = "composer-stage-progress",
         )
-        val composerShape = remember(stageProgressState) {
+        val interpolatedComposerShape = remember(stageProgressState) {
             InterpolatedRoundedRectShape(stageProgressState, 28.dp, 24.dp)
         }
+        val composerShape = if (fusedTopHeader != null) RoundedCornerShape(24.dp) else interpolatedComposerShape
         val hasTopChips = split.citations.isNotEmpty() || split.references.isNotEmpty() || pendingAttachments.isNotEmpty()
         val expandedContextUsage = if (draft == null) state.contextWindow else null
         val targetFieldTop = when {
-            compactHeight -> if (showAnyBorderPill && !hasTopChips) 12.dp else 10.dp
-            else -> if (showAnyBorderPill && !hasTopChips) 16.dp else 14.dp
+            compactHeight -> if (showAnyBorderPill && !hasTopChips && fusedTopHeader == null) 12.dp else 10.dp
+            else -> if (showAnyBorderPill && !hasTopChips && fusedTopHeader == null) 16.dp else 14.dp
         }
         Box(Modifier.fillMaxWidth()) {
             Surface(
@@ -2502,9 +2830,15 @@ internal fun ConversationComposer(
                 shape = composerShape,
                 color = c.s1,
                 contentColor = c.text,
-                border = BorderStroke(1.dp, c.line),
+                border = BorderStroke(
+                    width = if (fusedTopHeader != null) 0.5.dp else 1.dp,
+                    color = if (fusedTopHeader != null) c.line.copy(alpha = 0.85f) else c.line,
+                ),
             ) {
                 Column {
+                    if (fusedTopHeader != null) {
+                        fusedTopHeader()
+                    }
                     val chipStripEnter = remember(reducedMotion) {
                         if (reducedMotion) EnterTransition.None
                         else expandVertically(tween(180, easing = stageEasing), expandFrom = Alignment.Bottom) + fadeIn(tween(140, easing = stageEasing))
@@ -4207,9 +4541,10 @@ private fun ConversationBottomDock(
                 val composerAgentsPill = remember(composerRoster) { subagentPill(composerRoster) }
                 val composerAgentsRunning = (composerRoster?.liveCount ?: 0) > 0
                 val todoBarShown = draft == null && dockedTodoList != null && (!todoTucked || providerSubagent)
+                val fuseTodoWithComposer = !providerSubagent && answerRequest == null && todoBarShown
                 val showTodoWorkTimer = !providerSubagent && activeWorkStartedAt != null
                 val showTodoAgents = !providerSubagent && composerAgentsPill != null && onOpenAgents != null
-                if (draft == null && dockedTodoList != null) {
+                if (draft == null && dockedTodoList != null && !fuseTodoWithComposer) {
                     ConversationDockedTodoBar(
                         dockedTodoList = dockedTodoList,
                         visible = !todoTucked || providerSubagent,
@@ -4323,14 +4658,26 @@ private fun ConversationBottomDock(
                                 onAddAttachmentUris = onComposerAddAttachmentUris,
                                 onRemoveAttachment = onComposerRemoveAttachment,
                                 requestFocusOnExpand = pendingComposerFocus, onFocusRequestConsumed = onFocusRequestConsumed,
-                                activeWorkStartedAt = if (todoBarShown) null else activeWorkStartedAt,
-                                agentsPill = if (todoBarShown || draft != null || onOpenAgents == null) null else composerAgentsPill,
+                                activeWorkStartedAt = if (todoBarShown && !fuseTodoWithComposer) null else activeWorkStartedAt,
+                                agentsPill = if ((todoBarShown && !fuseTodoWithComposer) || draft != null || onOpenAgents == null) null else composerAgentsPill,
                                 agentsRunning = composerAgentsRunning, onOpenAgents = onOpenAgents,
                                 tuckedTodo = if (draft == null && todoTucked) dockedTodoList else null,
                                 onUntuckTodo = onComposerUntuckTodo,
                                 onSendDirect = onComposerSendDirect,
                                 onReplaceAttachment = onComposerReplaceAttachment,
                                 onSendAndMoveOn = onComposerSendAndMoveOn,
+                                fusedTopHeader = if (fuseTodoWithComposer && dockedTodoList != null) ({
+                                    Column(Modifier.fillMaxWidth()) {
+                                        if (showTodoWorkTimer || showTodoAgents) {
+                                            Spacer(Modifier.height(8.dp))
+                                        }
+                                        DockedTodoProgressBar(
+                                            todoList = dockedTodoList,
+                                            onTuck = { setTodoTucked(true) },
+                                            fusedWithComposer = true,
+                                        )
+                                    }
+                                }) else null,
                                 latestState = latestStateProvider,
                             )
                         }

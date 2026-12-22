@@ -67,6 +67,7 @@ import com.tajchert.trefoil.core.model.WorkspaceFilesFailure
 import com.tajchert.trefoil.core.model.flattenWorkspaceTree
 import com.tajchert.trefoil.core.model.workspaceFileKind
 import com.tajchert.trefoil.core.model.workspaceFileMention
+import com.tajchert.trefoil.ui.ArtifactsFilesSegmentedBar
 import com.tajchert.trefoil.ui.MarkdownContent
 import com.tajchert.trefoil.ui.Md3ContainedLoadingIndicator
 import com.tajchert.trefoil.ui.Md3MorphingLoadingIndicator
@@ -93,6 +94,8 @@ internal fun WorkspaceFilesHost(
     workspaceName: String,
     onAddToDraft: (mention: String) -> Unit,
     onClose: () -> Unit,
+    artifactCount: Int = 0,
+    onSwitchToArtifacts: (() -> Unit)? = null,
 ) {
     DisposableEffect(controller) {
         controller.start()
@@ -123,6 +126,8 @@ internal fun WorkspaceFilesHost(
                         onToggle = controller::toggle,
                         onRetry = controller::retry,
                         onOpenFile = controller::openFile,
+                        artifactCount = artifactCount,
+                        onSwitchToArtifacts = onSwitchToArtifacts,
                     )
                 } else {
                     FilePreviewScreen(
@@ -151,6 +156,8 @@ internal fun ColumnScope.FilesTreeScreen(
     onToggle: (String) -> Unit,
     onRetry: (String) -> Unit,
     onOpenFile: (String) -> Unit,
+    artifactCount: Int = 0,
+    onSwitchToArtifacts: (() -> Unit)? = null,
 ) {
     val c = Tf.colors
     val barBg = if (c.hasBackdrop) c.s1.copy(alpha = 0.88f) else c.s1
@@ -172,6 +179,15 @@ internal fun ColumnScope.FilesTreeScreen(
         TfIconButton(TfIcons.Refresh, tr("Refresh files", "刷新文件"), onRefresh, enabled = connected, tint = if (connected) c.text else c.muted)
     }
     HorizontalDivider(color = c.line.copy(alpha = 0.65f))
+    if (artifactCount > 0 && onSwitchToArtifacts != null) {
+        ArtifactsFilesSegmentedBar(
+            filesSelected = true,
+            artifactCount = artifactCount,
+            onSelectArtifacts = onSwitchToArtifacts,
+            onSelectFiles = {},
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 2.dp),
+        )
+    }
     if (!connected) NoticeBanner(tr("Offline. Reconnect to browse files.", "当前已离线，重新连接后可浏览文件。"))
     FilesSearchField(tree.query, onQuery)
     val trimmed = tree.query.trim()
