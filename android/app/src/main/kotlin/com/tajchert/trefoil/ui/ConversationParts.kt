@@ -419,7 +419,10 @@ internal fun MessageRow(
                 leading = { WorkingSpinner(size = 14.dp, animated = !animationsOff) },
             )
         } else if (!message.streaming && (showMetadata || (user && deliveryStatus != null))) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = if (user) Modifier.padding(top = 2.dp).heightIn(min = 28.dp) else Modifier,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 if (user && showMetadata) {
                     val onRewind = LocalMessageRewind.current
                     val rollbackResolver = LocalConversationExtras.current.resolveRollbackTarget
@@ -431,7 +434,7 @@ internal fun MessageRow(
                             Icons.Default.History,
                             tr("Rewind and edit", "回滚并编辑"),
                             { onRewind?.invoke(message) },
-                            Modifier.size(32.dp).testTag("rewind-message-${message.id}"),
+                            Modifier.size(28.dp).testTag("rewind-message-${message.id}"),
                             iconSize = 15.dp,
                             tint = c.muted,
                             tooltip = tr("Rewind and edit", "回滚并编辑"),
@@ -442,11 +445,11 @@ internal fun MessageRow(
                 val time = remember(message.updatedAt, message.createdAt, timestampFormat, showMetadata) {
                     if (showMetadata) messageTime(message.updatedAt ?: message.createdAt, timestampFormat) else null
                 }
-                time?.let { Text((if (!user) "T3 · " else "") + it, Modifier.padding(top = 6.dp, end = if (user) 4.dp else 0.dp), style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.muted) }
+                time?.let { Text((if (!user) "T3 · " else "") + it, Modifier.padding(top = if (user) 0.dp else 6.dp, end = if (user) 4.dp else 0.dp), style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.muted) }
                 if (user && deliveryStatus != null) {
                     TelegramDeliveryTicks(
                         status = deliveryStatus,
-                        modifier = Modifier.padding(top = 6.dp, end = 4.dp),
+                        modifier = Modifier.padding(end = 4.dp),
                     )
                 }
                 // Wide column: with no timestamp in front, pull the 48dp button left so its glyph lines up with the prose edge (the hit area keeps its size).

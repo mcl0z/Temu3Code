@@ -405,8 +405,11 @@ internal fun Conversation(
         submissionId?.let(onConsumeSendOutcome)
         submissionId = null
     }
+    // Bridges the brief gap between server ACK clearing `submitted` and `activeRunId` arriving so the trailing status row never flickers off and back on.
+    var recentSendBridging by remember(state.environment?.id, composerKey) { mutableStateOf(false) }
     /** The send failed (or its outcome was lost): the composer frees up, and its text comes back unless it was edited since. */
     fun failSubmission() {
+        recentSendBridging = false
         moveOnState.submissionId = null
         val restore = textHolder.editRevision == revisionAtSend && textHolder.text.isEmpty() && sentText.isNotEmpty()
         settle(clear = false)
@@ -414,8 +417,8 @@ internal fun Conversation(
     }
     // Tracks whether this composer just submitted a message so its bubble plays the send entrance animation.
     val expectingSentBubble = remember(state.environment?.id, composerKey) { booleanArrayOf(false) }
-    // Tracks the last optimistic bubble text shown so server confirmation swaps in place instead of replaying UserSend.
-    val optimisticShownText = remember(state.environment?.id, composerKey) { arrayOf<String?>(null) }
+    // Bridges optimistic bubble animation progress into the server-confirmed message so fast ACKs finish the toss smoothly instead of cutting it off or replaying.
+    val optimisticMotionBridge = remember(state.environment?.id, composerKey) { OptimisticSendMotionBridge() }
     val autoHideController = if (isWatchMode) null else remember(state.environment?.id, composerKey) { ComposerAutoHideController() }
     fun resetAutoHide() {
         autoHideController?.reset()
@@ -450,6 +453,8 @@ internal fun Conversation(
         composerAttachments.onClearError()
         edited = true // the accepted send clears the stored draft; a late-loading one must not refill the composer
         expectingSentBubble[0] = true
+        optimisticMotionBridge.resetForNewSend(value.trim())
+        if (state.activeRunId == null) recentSendBridging = true
         resetAutoHide()
         idsAtSend = ArrayList(state.messages.map { it.id } + state.queuedMessages.map { it.messageId })
         submitted = value
@@ -623,7 +628,7 @@ internal fun Conversation(
             .filterKeys { it !in playedEntranceKeys }
     }
     val newlyAppendedStyles = remember(rawNewlyAppendedStyles, entries) {
-        val prevOptimistic = optimisticShownText[0]
+        val prevOptimistic = optimisticMotionBridge.text
         if (prevOptimistic == null || rawNewlyAppendedStyles.isEmpty()) {
             rawNewlyAppendedStyles
         } else {
@@ -635,17 +640,28 @@ internal fun Conversation(
                 entry is ConversationEntry.Message &&
                     rawNewlyAppendedStyles[entry.key] == MessageEntranceStyle.UserSend
             }?.key
-            if (matchedKey != null) rawNewlyAppendedStyles - matchedKey else rawNewlyAppendedStyles
+            if (matchedKey != null) {
+                if (optimisticMotionBridge.progress >= 0.96f && optimisticMotionBridge.alpha >= 0.96f) {
+                    // Optimistic bubble already finished its toss: swap in cleanly without replaying.
+                    rawNewlyAppendedStyles - matchedKey
+                } else {
+                    // Server ACK arrived mid-toss: hand off the live progress so the confirmed bubble finishes smoothly.
+                    optimisticMotionBridge.armHandoff(matchedKey)
+                    rawNewlyAppendedStyles
+                }
+            } else {
+                rawNewlyAppendedStyles
+            }
         }
     }
     val lastTrackedEntries = remember(state.environment?.id, composerKey) { arrayOf<List<ConversationEntry>?>(null) }
     SideEffect {
-        val prevOptimistic = optimisticShownText[0]
-        if (prevOptimistic != null && rawNewlyAppendedStyles.size != newlyAppendedStyles.size) {
+        val prevOptimistic = optimisticMotionBridge.text
+        if (prevOptimistic != null && (rawNewlyAppendedStyles.size != newlyAppendedStyles.size || optimisticMotionBridge.handoffKey != null)) {
             rawNewlyAppendedStyles.keys.forEach { key ->
                 if (key !in newlyAppendedStyles) playedEntranceKeys.add(key)
             }
-            optimisticShownText[0] = null
+            optimisticMotionBridge.clearOptimistic()
             expectingSentBubble[0] = false
         }
         if (newlyAppendedStyles.isNotEmpty()) {
@@ -773,8 +789,18 @@ internal fun Conversation(
     val turnStartedAt = remember(workStartedAt, activeRun) {
         workStartedAt ?: validThreadInstant(activeRun?.workStartedAt ?: activeRun?.startedAt)
     }
+    val lastMessageRole = state.messages.lastOrNull()?.role
+    LaunchedEffect(recentSendBridging, state.activeRunId, state.requests.size, lastMessageRole, state.error) {
+        if (!recentSendBridging) return@LaunchedEffect
+        if (state.activeRunId != null || state.requests.isNotEmpty() || lastMessageRole == "assistant" || state.error != null) {
+            recentSendBridging = false
+        } else {
+            delay(1_500L)
+            recentSendBridging = false
+        }
+    }
     val fallbackInstanceId = draft?.model?.instanceId ?: state.selectedModel?.instanceId ?: thread?.providerInstanceId ?: thread?.modelInstanceId
-    val sendStarting = submitted != null && state.activeRunId == null && state.requests.isEmpty()
+    val sendStarting = (submitted != null || recentSendBridging) && state.activeRunId == null && state.requests.isEmpty()
     val providerStartingUi = remember(activeRun, sendStarting, fallbackInstanceId, state.providers) {
         resolveProviderStartingUi(activeRun, sendStarting, fallbackInstanceId, state.providers)
     }
@@ -793,7 +819,7 @@ internal fun Conversation(
         }
     }
     SideEffect {
-        if (optimisticMessage != null) optimisticShownText[0] = optimisticMessage.text.trim()
+        if (optimisticMessage != null) optimisticMotionBridge.markOptimisticShown(optimisticMessage.text.trim())
     }
     val activeRunStartOrdinalMemo = remember(currentEnvId, composerKey) { ActiveRunStartOrdinalMemo() }
     val activeRunStartOrdinal = remember(activeRunStartOrdinalMemo, state.activeRunId, state.runs, state.messages, state.activities) {
@@ -845,13 +871,20 @@ internal fun Conversation(
             // Let LazyColumn measure new rows or growing prose before scrolling to the trailing anchor.
             withFrameNanos { }
             if (!followingState.value || showJumpToLatest || list.isScrollInProgress) continue
-            val count = list.layoutInfo.totalItemsCount
+            val info = list.layoutInfo
+            val count = info.totalItemsCount
             if (count > 0 && list.canScrollForward) {
-                programmaticScroll[0] = true
-                try {
-                    list.scrollToItem(count - 1, Int.MAX_VALUE / 2)
-                } finally {
-                    programmaticScroll[0] = false
+                val last = info.visibleItemsInfo.lastOrNull()
+                if (last != null && last.index == count - 1) {
+                    val overflow = (last.offset + last.size + info.afterContentPadding) - info.viewportEndOffset
+                    if (overflow > 0) list.dispatchRawDelta(overflow.toFloat())
+                } else {
+                    programmaticScroll[0] = true
+                    try {
+                        list.scrollToItem(count - 1, Int.MAX_VALUE / 2)
+                    } finally {
+                        programmaticScroll[0] = false
+                    }
                 }
             }
         }
@@ -1348,7 +1381,7 @@ internal fun Conversation(
                         autoHideConnection?.let { withKeyboardDismiss.nestedScroll(it) } ?: withKeyboardDismiss
                     }
                     val listTopPad = if (isWatchMode) (if (watchEnv.isRound) 34.dp else 26.dp) else (if (compactHeight) 60.dp else 72.dp)
-                    val listBottomPad = if (isWatchMode) (if (watchEnv.isRound) 50.dp else 42.dp) else 8.dp
+                    val listBottomPad = if (isWatchMode) (if (watchEnv.isRound) 50.dp else 42.dp) else 12.dp
                     val unifiedLiveStatus = remember(
                         compactionUi.isCompacting,
                         turnEnded,
@@ -1522,12 +1555,19 @@ internal fun Conversation(
                                     entry.message.linkedSenderEnvironmentId?.let(handoff.machineNames::get)
                                 } else null
                                 val entryEntranceStyle = if (entry.key in playedEntranceKeys) null else (newlyAppendedStyles[entry.key] ?: animatedMessageStyles[entry.key])
+                                val handoffMatch = entryEntranceStyle == MessageEntranceStyle.UserSend && optimisticMotionBridge.handoffKey == entry.key
                                 TimelineMessageEntryItem(
                                     message = entry.message,
                                     stacked = entry.stacked,
                                     topSpacing = beforeSpacings[index],
                                     entranceStyle = entryEntranceStyle,
-                                    onEntranceRevealed = if (entryEntranceStyle != null) ({ markEntrancePlayed(entry.key) }) else null,
+                                    onEntranceRevealed = if (entryEntranceStyle != null) ({
+                                        optimisticMotionBridge.clearHandoffIf(entry.key)
+                                        markEntrancePlayed(entry.key)
+                                    }) else null,
+                                    entranceInitialProgress = if (handoffMatch) optimisticMotionBridge.handoffProgress else 0f,
+                                    entranceInitialAlpha = if (handoffMatch) optimisticMotionBridge.handoffAlpha else 0f,
+                                    entranceInitialVelocity = if (handoffMatch) optimisticMotionBridge.handoffVelocity else 0f,
                                     reducedMotion = reducedMotion,
                                     showMetadata = entryShowsMetadata(entry, metadataIds),
                                     showStreamingIndicator = showStreamingIndicator && entry.message.streaming,
@@ -1584,12 +1624,19 @@ internal fun Conversation(
                                         entry.message.linkedSenderEnvironmentId?.let(handoff.machineNames::get)
                                     } else null
                                     val entryEntranceStyle = if (entry.key in playedEntranceKeys) null else (newlyAppendedStyles[entry.key] ?: animatedMessageStyles[entry.key])
+                                    val handoffMatch = entryEntranceStyle == MessageEntranceStyle.UserSend && optimisticMotionBridge.handoffKey == entry.key
                                     TimelineMessageEntryItem(
                                         message = entry.message,
                                         stacked = entry.stacked,
                                         topSpacing = afterSpacings[index],
                                         entranceStyle = entryEntranceStyle,
-                                        onEntranceRevealed = if (entryEntranceStyle != null) ({ markEntrancePlayed(entry.key) }) else null,
+                                        onEntranceRevealed = if (entryEntranceStyle != null) ({
+                                            optimisticMotionBridge.clearHandoffIf(entry.key)
+                                            markEntrancePlayed(entry.key)
+                                        }) else null,
+                                        entranceInitialProgress = if (handoffMatch) optimisticMotionBridge.handoffProgress else 0f,
+                                        entranceInitialAlpha = if (handoffMatch) optimisticMotionBridge.handoffAlpha else 0f,
+                                        entranceInitialVelocity = if (handoffMatch) optimisticMotionBridge.handoffVelocity else 0f,
                                         reducedMotion = reducedMotion,
                                         showMetadata = entryShowsMetadata(entry, metadataIds),
                                         showStreamingIndicator = showStreamingIndicator && entry.message.streaming,
@@ -1629,7 +1676,17 @@ internal fun Conversation(
                                     SentMessageReveal(
                                         style = pendingEntrance,
                                         reducedMotion = reducedMotion,
-                                        onRevealed = if (pendingEntrance != null) ({ markEntrancePlayed(pendingMsg.id) }) else null,
+                                        onRevealed = if (pendingEntrance != null) ({
+                                            optimisticMotionBridge.progress = 1f
+                                            optimisticMotionBridge.alpha = 1f
+                                            optimisticMotionBridge.velocity = 0f
+                                            markEntrancePlayed(pendingMsg.id)
+                                        }) else null,
+                                        onProgressUpdate = { p, a, v ->
+                                            optimisticMotionBridge.progress = p
+                                            optimisticMotionBridge.alpha = a
+                                            optimisticMotionBridge.velocity = v
+                                        },
                                     ) {
                                         MessageRow(
                                             message = pendingMsg,
@@ -4172,6 +4229,60 @@ private fun computeTimelineTopSpacings(entries: List<ConversationEntry>): List<D
     }
 }
 
+private class OptimisticSendMotionBridge {
+    var text: String? = null
+    var progress: Float = 0f
+    var alpha: Float = 0f
+    var velocity: Float = 0f
+    var handoffKey: String? = null
+    var handoffProgress: Float = 0f
+    var handoffAlpha: Float = 0f
+    var handoffVelocity: Float = 0f
+
+    fun resetForNewSend(trimmedText: String) {
+        text = trimmedText
+        progress = 0f
+        alpha = 0f
+        velocity = 0f
+        handoffKey = null
+        handoffProgress = 0f
+        handoffAlpha = 0f
+        handoffVelocity = 0f
+    }
+
+    fun markOptimisticShown(trimmedText: String) {
+        if (text != trimmedText) {
+            text = trimmedText
+            progress = 0f
+            alpha = 0f
+            velocity = 0f
+        }
+    }
+
+    fun armHandoff(confirmedKey: String) {
+        handoffKey = confirmedKey
+        handoffProgress = progress.coerceIn(0f, 0.99f)
+        handoffAlpha = alpha.coerceIn(0f, 0.99f)
+        handoffVelocity = velocity
+    }
+
+    fun clearOptimistic() {
+        text = null
+        progress = 0f
+        alpha = 0f
+        velocity = 0f
+    }
+
+    fun clearHandoffIf(confirmedKey: String) {
+        if (handoffKey == confirmedKey) {
+            handoffKey = null
+            handoffProgress = 0f
+            handoffAlpha = 0f
+            handoffVelocity = 0f
+        }
+    }
+}
+
 /** Narrow-parameter leaf for timeline message rows so streaming/run churn skips all settled history rows. */
 @Composable
 private fun TimelineMessageEntryItem(
@@ -4180,6 +4291,9 @@ private fun TimelineMessageEntryItem(
     topSpacing: Dp,
     entranceStyle: MessageEntranceStyle?,
     onEntranceRevealed: (() -> Unit)? = null,
+    entranceInitialProgress: Float = 0f,
+    entranceInitialAlpha: Float = 0f,
+    entranceInitialVelocity: Float = 0f,
     reducedMotion: Boolean,
     showMetadata: Boolean,
     showStreamingIndicator: Boolean,
@@ -4195,7 +4309,14 @@ private fun TimelineMessageEntryItem(
         if (isMovedDivider) {
             ProseBlock { ThreadMovedDivider(movedMachineName) }
         } else {
-            SentMessageReveal(entranceStyle, reducedMotion, onRevealed = onEntranceRevealed) {
+            SentMessageReveal(
+                style = entranceStyle,
+                reducedMotion = reducedMotion,
+                onRevealed = onEntranceRevealed,
+                initialProgress = entranceInitialProgress,
+                initialAlpha = entranceInitialAlpha,
+                initialVelocity = entranceInitialVelocity,
+            ) {
                 MessageRow(
                     message = message,
                     stacked = stacked,
