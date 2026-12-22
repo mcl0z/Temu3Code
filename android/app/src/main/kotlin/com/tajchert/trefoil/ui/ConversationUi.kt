@@ -2300,8 +2300,9 @@ private fun ConversationHeader(
                                 .testTag("conversation-header-working-spinner"),
                             contentAlignment = Alignment.Center,
                         ) {
-                            HeaderCircularLoadingRing(
-                                size = if (compact) 14.dp else 16.dp,
+                            Md3MorphingLoadingIndicator(
+                                modifier = Modifier.clearAndSetSemantics {},
+                                size = if (compact) 16.dp else 18.dp,
                                 color = c.accent,
                                 animated = !animationsOff,
                             )
@@ -4275,93 +4276,6 @@ internal fun conversationSyncLabel(state: ClientState): String = when (state.con
     ConnectionStatus.Connecting -> l10n("Connecting…", "正在连接…")
     ConnectionStatus.Reconnecting -> l10n("Reconnecting…", "正在重连同步…")
     else -> l10n("Loading…", "正在加载…")
-}
-
-/**
- * Telegram-style lightweight circular ring spinner drawn directly on a Canvas so the header
- * shows live working/syncing feedback without triggering recomposition on animation frames.
- */
-@Composable
-private fun HeaderCircularLoadingRing(
-    size: Dp,
-    color: Color,
-    animated: Boolean,
-    modifier: Modifier = Modifier,
-) {
-    val strokeWidth = if (size <= 14.dp) 1.8.dp else 2.dp
-    val trackColor = color.copy(alpha = 0.18f)
-    if (!animated) {
-        Canvas(modifier = modifier.size(size).clearAndSetSemantics {}) {
-            val strokePx = strokeWidth.toPx()
-            val inset = strokePx / 2f
-            val arcSize = Size(this.size.width - strokePx, this.size.height - strokePx)
-            val stroke = Stroke(width = strokePx, cap = StrokeCap.Round)
-            drawArc(
-                color = trackColor,
-                startAngle = 0f,
-                sweepAngle = 360f,
-                useCenter = false,
-                topLeft = Offset(inset, inset),
-                size = arcSize,
-                style = stroke,
-            )
-            drawArc(
-                color = color,
-                startAngle = -90f,
-                sweepAngle = 240f,
-                useCenter = false,
-                topLeft = Offset(inset, inset),
-                size = arcSize,
-                style = stroke,
-            )
-        }
-        return
-    }
-    val transition = rememberInfiniteTransition(label = "headerWorkingRing")
-    val rotation = transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 860, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "headerWorkingRingRotation",
-    )
-    val sweep = transition.animateFloat(
-        initialValue = 68f,
-        targetValue = 256f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 720, easing = ComposerEmphasizedDecelerate),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "headerWorkingRingSweep",
-    )
-    Canvas(modifier = modifier.size(size).clearAndSetSemantics {}) {
-        val strokePx = strokeWidth.toPx()
-        val inset = strokePx / 2f
-        val arcSize = Size(this.size.width - strokePx, this.size.height - strokePx)
-        val stroke = Stroke(width = strokePx, cap = StrokeCap.Round)
-        val currentSweep = sweep.value
-        val startAngle = rotation.value - currentSweep * 0.25f - 90f
-        drawArc(
-            color = trackColor,
-            startAngle = 0f,
-            sweepAngle = 360f,
-            useCenter = false,
-            topLeft = Offset(inset, inset),
-            size = arcSize,
-            style = stroke,
-        )
-        drawArc(
-            color = color,
-            startAngle = startAngle,
-            sweepAngle = currentSweep,
-            useCenter = false,
-            topLeft = Offset(inset, inset),
-            size = arcSize,
-            style = stroke,
-        )
-    }
 }
 
 @Composable
