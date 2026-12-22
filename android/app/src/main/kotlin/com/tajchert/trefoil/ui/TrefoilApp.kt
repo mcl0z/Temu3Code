@@ -1566,10 +1566,152 @@ fun TrefoilApp(
                                                 otherNeedsYou = otherNeedsYou,
                                                 subtitle = targetSubtitle,
                                                 openArtifactsSignal = if (isCurrent) openArtifactsSignal else 0,
-                                                moreMenuItems = if (!isCurrent) null else ({ close ->
+                                                headerQuickActions = if (!isCurrent) emptyList() else buildList {
                                                     val isDraftNow = draft != null
                                                     if (isDraftNow) {
                                                         if (budget.fullScreen || budget.menuFullScreen) {
+                                                            add(
+                                                                HeaderQuickAction(
+                                                                    id = "fullscreen",
+                                                                    icon = TfIcons.Expand,
+                                                                    label = tr(FullScreenLabel, "全屏"),
+                                                                    priority = 20,
+                                                                    displayOrder = 90,
+                                                                    onClick = goFullScreen,
+                                                                ),
+                                                            )
+                                                        }
+                                                    } else if (selectedThreadActionsVisible(twoPane, showThread, draft, state.selectedThreadId)) {
+                                                        val threadBrowsers = state.screens.browsersFor(state.selectedThreadId)
+                                                        val hasContextToggle = canShowContextSidebar && !docked
+                                                        if (hasContextToggle) {
+                                                            add(
+                                                                HeaderQuickAction(
+                                                                    id = "context_sidebar",
+                                                                    icon = TfIcons.PanelRight,
+                                                                    label = if (contextSidebarOpen) tr("Hide context sidebar", "隐藏上下文侧栏") else tr("Show context sidebar", "显示上下文侧栏"),
+                                                                    priority = 20,
+                                                                    displayOrder = 85,
+                                                                    active = contextSidebarOpen,
+                                                                    testTag = "conversation-context-sidebar-button",
+                                                                    onClick = { contextSidebarOpen = !contextSidebarOpen },
+                                                                ),
+                                                            )
+                                                        } else if (budget.toggle) {
+                                                            add(
+                                                                HeaderQuickAction(
+                                                                    id = "side_panel",
+                                                                    icon = TfIcons.PanelRight,
+                                                                    label = if (docked) tr("Close side panel", "关闭侧面板") else tr("Open side panel", "打开侧面板"),
+                                                                    priority = 24,
+                                                                    displayOrder = 85,
+                                                                    active = docked,
+                                                                    onClick = toggleOpen,
+                                                                ),
+                                                            )
+                                                        }
+                                                        if (hasCheckpoints) {
+                                                            add(
+                                                                HeaderQuickAction(
+                                                                    id = "changes",
+                                                                    icon = TfIcons.Changes,
+                                                                    label = tr("Changes", "变更"),
+                                                                    priority = 32,
+                                                                    displayOrder = 45,
+                                                                    onClick = { openChanges(null) },
+                                                                ),
+                                                            )
+                                                        }
+                                                        if (roster != null) {
+                                                            add(
+                                                                HeaderQuickAction(
+                                                                    id = "agents",
+                                                                    icon = TfIcons.Agents,
+                                                                    label = if (pill != null) tr("Agents (${pill.label})", "代理 (${pill.label})") else tr("Agents", "代理"),
+                                                                    priority = 34,
+                                                                    displayOrder = 35,
+                                                                    badgeText = pill?.label,
+                                                                    accentDot = if (roster.liveCount > 0) c.blue else null,
+                                                                    onClick = openAgents,
+                                                                ),
+                                                            )
+                                                        }
+                                                        if (hasPullRequests) {
+                                                            val firstPr = state.threadPullRequests.first().key.number
+                                                            val extraPrs = state.threadPullRequests.size - 1
+                                                            val prSuffix = if (extraPrs > 0) " +$extraPrs" else ""
+                                                            add(
+                                                                HeaderQuickAction(
+                                                                    id = "pr",
+                                                                    icon = TfIcons.Branch,
+                                                                    label = tr("Pull request #$firstPr$prSuffix", "拉取请求 #$firstPr$prSuffix"),
+                                                                    priority = 36,
+                                                                    displayOrder = 30,
+                                                                    badgeText = "#$firstPr",
+                                                                    onClick = openPullRequest,
+                                                                ),
+                                                            )
+                                                        }
+                                                        if (portsAvailable) {
+                                                            add(
+                                                                HeaderQuickAction(
+                                                                    id = "servers",
+                                                                    icon = TfIcons.Globe,
+                                                                    label = serversMenuLabel(threadPorts),
+                                                                    priority = 38,
+                                                                    displayOrder = 25,
+                                                                    badgeText = threadPorts.singleOrNull()?.let { ":$it" } ?: "${threadPorts.size}",
+                                                                    onClick = openServers,
+                                                                ),
+                                                            )
+                                                        }
+                                                        if (threadBrowsers.isNotEmpty()) {
+                                                            add(
+                                                                HeaderQuickAction(
+                                                                    id = "browser",
+                                                                    icon = TfIcons.Screens,
+                                                                    label = if (threadBrowsers.size == 1) tr("Open remote browser", "打开远程浏览器") else tr("Open remote browsers (${threadBrowsers.size})", "打开远程浏览器 (${threadBrowsers.size})"),
+                                                                    priority = 40,
+                                                                    displayOrder = 20,
+                                                                    accentDot = c.blue,
+                                                                    onClick = {
+                                                                        if (threadBrowsers.size == 1) onOpenScreen(threadBrowsers.first())
+                                                                        openScreens()
+                                                                    },
+                                                                ),
+                                                            )
+                                                        }
+                                                        if (issueLinks.isNotEmpty()) {
+                                                            add(
+                                                                HeaderQuickAction(
+                                                                    id = "issues",
+                                                                    icon = TfIcons.Link,
+                                                                    label = issuesMenuLabel(issueLinks.size),
+                                                                    priority = 42,
+                                                                    displayOrder = 40,
+                                                                    badgeCount = issueLinks.size,
+                                                                    onClick = { showIssueLinks = true },
+                                                                ),
+                                                            )
+                                                        }
+                                                        if (budget.fullScreen || budget.menuFullScreen) {
+                                                            add(
+                                                                HeaderQuickAction(
+                                                                    id = "fullscreen",
+                                                                    icon = TfIcons.Expand,
+                                                                    label = tr(FullScreenLabel, "全屏"),
+                                                                    priority = 48,
+                                                                    displayOrder = 90,
+                                                                    onClick = goFullScreen,
+                                                                ),
+                                                            )
+                                                        }
+                                                    }
+                                                },
+                                                moreMenuItems = if (!isCurrent) null else ({ visibleActionIds, close ->
+                                                    val isDraftNow = draft != null
+                                                    if (isDraftNow) {
+                                                        if ((budget.fullScreen || budget.menuFullScreen) && "fullscreen" !in visibleActionIds) {
                                                             DropdownMenuItem(
                                                                 text = { Text(tr(FullScreenLabel, "全屏")) },
                                                                 leadingIcon = { Icon(TfIcons.Expand, null, Modifier.size(18.dp)) },
@@ -1585,18 +1727,26 @@ fun TrefoilApp(
                                                             state.screens.browsersFor(state.selectedThreadId)
                                                         }
                                                         val hasContextToggle = canShowContextSidebar && !docked
-                                                        val hasWorkspaceOrPanelItems = threadBrowsers.isNotEmpty() ||
+                                                        val showBrowserMenu = threadBrowsers.isNotEmpty() && "browser" !in visibleActionIds
+                                                        val showAgentsMenu = roster != null && "agents" !in visibleActionIds
+                                                        val showServersMenu = portsAvailable && "servers" !in visibleActionIds
+                                                        val showPrMenu = hasPullRequests && "pr" !in visibleActionIds
+                                                        val showIssuesMenu = issueLinks.isNotEmpty() && "issues" !in visibleActionIds
+                                                        val showChangesMenu = hasCheckpoints && "changes" !in visibleActionIds
+                                                        val showFullScreenMenu = (budget.fullScreen || budget.menuFullScreen) && "fullscreen" !in visibleActionIds
+                                                        val showContextToggleMenu = hasContextToggle && "context_sidebar" !in visibleActionIds
+                                                        val showSidePanelMenu = budget.toggle && "side_panel" !in visibleActionIds
+                                                        val hasWorkspaceOrPanelItems = showBrowserMenu ||
                                                             state.selectedThreadId != null ||
-                                                            roster != null ||
-                                                            portsAvailable ||
-                                                            hasPullRequests ||
-                                                            issueLinks.isNotEmpty() ||
-                                                            hasCheckpoints ||
-                                                            budget.fullScreen ||
-                                                            budget.menuFullScreen ||
-                                                            hasContextToggle ||
-                                                            budget.toggle
-                                                        if (threadBrowsers.isNotEmpty()) {
+                                                            showAgentsMenu ||
+                                                            showServersMenu ||
+                                                            showPrMenu ||
+                                                            showIssuesMenu ||
+                                                            showChangesMenu ||
+                                                            showFullScreenMenu ||
+                                                            showContextToggleMenu ||
+                                                            showSidePanelMenu
+                                                        if (showBrowserMenu) {
                                                             DropdownMenuItem(
                                                                 text = {
                                                                     Text(
@@ -1615,7 +1765,7 @@ fun TrefoilApp(
                                                             )
                                                         }
                                                         ThreadBrowserHeaderMenuItem(state, state.selectedThreadId, close)
-                                                        if (roster != null) {
+                                                        if (showAgentsMenu) {
                                                             DropdownMenuItem(
                                                                 text = {
                                                                     Text(
@@ -1627,14 +1777,14 @@ fun TrefoilApp(
                                                                 onClick = { close(); openAgents() },
                                                             )
                                                         }
-                                                        if (portsAvailable) {
+                                                        if (showServersMenu) {
                                                             DropdownMenuItem(
                                                                 text = { Text(serversMenuLabel(threadPorts)) },
                                                                 leadingIcon = { Icon(TfIcons.Globe, null, Modifier.size(18.dp)) },
                                                                 onClick = { close(); openServers() },
                                                             )
                                                         }
-                                                        if (hasPullRequests) {
+                                                        if (showPrMenu) {
                                                             val firstPr = state.threadPullRequests.first().key.number
                                                             val extraPrs = state.threadPullRequests.size - 1
                                                             val prSuffix = if (extraPrs > 0) " +$extraPrs" else ""
@@ -1644,28 +1794,28 @@ fun TrefoilApp(
                                                                 onClick = { close(); openPullRequest() },
                                                             )
                                                         }
-                                                        if (issueLinks.isNotEmpty()) {
+                                                        if (showIssuesMenu) {
                                                             DropdownMenuItem(
                                                                 text = { Text(issuesMenuLabel(issueLinks.size)) },
                                                                 leadingIcon = { Icon(TfIcons.Link, null, Modifier.size(18.dp)) },
                                                                 onClick = { close(); showIssueLinks = true },
                                                             )
                                                         }
-                                                        if (hasCheckpoints) {
+                                                        if (showChangesMenu) {
                                                             DropdownMenuItem(
                                                                 text = { Text(tr("Changes", "变更")) },
                                                                 leadingIcon = { Icon(TfIcons.Changes, null, Modifier.size(18.dp)) },
                                                                 onClick = { close(); openChanges(null) },
                                                             )
                                                         }
-                                                        if (budget.fullScreen || budget.menuFullScreen) {
+                                                        if (showFullScreenMenu) {
                                                             DropdownMenuItem(
                                                                 text = { Text(tr(FullScreenLabel, "全屏")) },
                                                                 leadingIcon = { Icon(TfIcons.Expand, null, Modifier.size(18.dp)) },
                                                                 onClick = { close(); goFullScreen() },
                                                             )
                                                         }
-                                                        if (hasContextToggle) {
+                                                        if (showContextToggleMenu) {
                                                             DropdownMenuItem(
                                                                 text = {
                                                                     Text(
@@ -1677,7 +1827,7 @@ fun TrefoilApp(
                                                                 onClick = { close(); contextSidebarOpen = !contextSidebarOpen },
                                                             )
                                                         }
-                                                        if (budget.toggle) {
+                                                        if (showSidePanelMenu) {
                                                             DropdownMenuItem(
                                                                 text = {
                                                                     Text(

@@ -205,6 +205,21 @@ private fun ConversationViewportContainer(
     }
 }
 
+@Immutable
+internal data class HeaderQuickAction(
+    val id: String,
+    val icon: ImageVector,
+    val label: String,
+    val priority: Int = 50,
+    val displayOrder: Int = 50,
+    val badgeText: String? = null,
+    val badgeCount: Int? = null,
+    val active: Boolean = false,
+    val accentDot: Color? = null,
+    val testTag: String? = null,
+    val onClick: () -> Unit,
+)
+
 @Composable
 internal fun Conversation(
     rawState: ClientState, send: (String) -> Unit, interrupt: () -> Unit, respond: (String, String, Map<String, List<String>>) -> Unit,
@@ -278,10 +293,16 @@ internal fun Conversation(
     /** Optional desktop/wide-screen floating right-hand thread overview card rendered below the header with no divider line. */
     trailingSidebar: (@Composable () -> Unit)? = null,
     /**
-     * Unified overflow menu items rendered inside the right-hand Split Pill `⋮` dropdown below the thread info card
-     * and built-in tools (find, files, deliverables). When non-null, replaces inline [actions] inside the header pill.
+     * Optional quick actions that expand into the right-hand segmented header pill whenever the header has enough width
+     * (e.g. desktop / tablet landscape). Actions that do not fit stay inside [moreMenuItems] without duplication.
      */
-    moreMenuItems: (@Composable ColumnScope.(close: () -> Unit) -> Unit)? = null,
+    headerQuickActions: List<HeaderQuickAction> = emptyList(),
+    /**
+     * Unified overflow menu items rendered inside the right-hand Split Pill `⋮` dropdown below the thread info card
+     * and built-in tools (find, files, deliverables). Receives [visibleActionIds] so items already shown in the
+     * segmented header pill are not duplicated in the overflow menu.
+     */
+    moreMenuItems: (@Composable ColumnScope.(visibleActionIds: Set<String>, close: () -> Unit) -> Unit)? = null,
     /** Monotonic trigger from the Files browser's "Deliverables" tab to reopen the thread artifacts sheet. */
     openArtifactsSignal: Int = 0,
 ) {
@@ -1191,6 +1212,7 @@ internal fun Conversation(
                                 syncLabel = conversationSyncLabelNow,
                                 onBack = onBack,
                                 actions = actions,
+                                headerQuickActions = if (draft == null) headerQuickActions else headerQuickActions.filter { it.id == "fullscreen" },
                                 moreMenuItems = moreMenuItems,
                                 isDraft = draft != null,
                                 artifactCount = artifactCount,
@@ -1960,7 +1982,8 @@ private fun ConversationHeader(
     syncLabel: String = "",
     onBack: (() -> Unit)?,
     actions: @Composable RowScope.() -> Unit,
-    moreMenuItems: (@Composable ColumnScope.(close: () -> Unit) -> Unit)? = null,
+    headerQuickActions: List<HeaderQuickAction> = emptyList(),
+    moreMenuItems: (@Composable ColumnScope.(visibleActionIds: Set<String>, close: () -> Unit) -> Unit)? = null,
     isDraft: Boolean = false,
     artifactCount: Int = 0,
     onOpenArtifacts: (() -> Unit)? = null,
@@ -1980,371 +2003,520 @@ private fun ConversationHeader(
     val wide = LocalConversationLayout.current.wide
     val pillHeight = if (compact) 36.dp else 40.dp
     val outerRadius = pillHeight / 2f
+    val innerRadius = 4.dp
     val pillBg = if (c.hasBackdrop) c.s2.copy(alpha = 0.78f) else c.s2
+    val activePillBg = c.accentSoft.copy(alpha = if (c.hasBackdrop) 0.84f else 0.94f)
     val pillBorder = BorderStroke(0.5.dp, c.line.copy(alpha = 0.55f))
-    val showLeftHalf = !isDraft && (artifactCount > 0 || onOpenFiles != null)
-    val leftPillShape = RoundedCornerShape(
-        topStart = outerRadius,
-        bottomStart = outerRadius,
-        topEnd = 6.dp,
-        bottomEnd = 6.dp,
-    )
-    val rightPillShape = if (showLeftHalf) {
-        RoundedCornerShape(
-            topStart = 6.dp,
-            bottomStart = 6.dp,
+    val activePillBorder = BorderStroke(0.5.dp, c.accent.copy(alpha = 0.45f))
+    var moreMenuOpen by remember(environmentId, threadId, isDraft) { mutableStateOf(false) }
+
+    val artifactsLabel = tr("Deliverables ($artifactCount)", "本轮产物（$artifactCount）")
+    val filesLabel = tr("Files", "工作区文件")
+    val findLabel = tr("Find in thread", "在对话中查找")
+    val hasArtifactsAction = !isDraft && artifactCount > 0 && onOpenArtifacts != null
+    val hasFilesAction = !isDraft && onOpenFiles != null
+    val hasFindAction = !isDraft && onToggleFind != null
+
+    // Candidate quick actions ordered by priority (lower number = shown first as header grows wider).
+    // On narrow phones (2 total buttons), slot 1 is always Artifacts (if any) else Files, plus the trailing `⋮`.
+    val allCandidates = buildList {
+        if (hasArtifactsAction) {
+            add(
+                HeaderQuickAction(
+                    id = "artifacts",
+                    icon = TfIcons.Layers,
+                    label = artifactsLabel,
+                    priority = 10,
+                    displayOrder = 70,
+                    badgeCount = artifactCount,
+                    testTag = "conversation-artifacts-button",
+                    onClick = { onOpenArtifacts?.invoke() },
+                ),
+            )
+            if (hasFilesAction) {
+                add(
+                    HeaderQuickAction(
+                        id = "files",
+                        icon = TfIcons.Folder,
+                        label = filesLabel,
+                        priority = 30,
+                        displayOrder = 60,
+                        testTag = "conversation-files-button",
+                        onClick = { onOpenFiles?.invoke() },
+                    ),
+                )
+            }
+        } else if (hasFilesAction) {
+            add(
+                HeaderQuickAction(
+                    id = "files",
+                    icon = TfIcons.Layers,
+                    label = filesLabel,
+                    priority = 10,
+                    displayOrder = 60,
+                    testTag = "conversation-files-button",
+                    onClick = { onOpenFiles?.invoke() },
+                ),
+            )
+        }
+        if (hasFindAction) {
+            add(
+                HeaderQuickAction(
+                    id = "find",
+                    icon = TfIcons.Search,
+                    label = findLabel,
+                    priority = 22,
+                    displayOrder = 50,
+                    active = findOpen,
+                    testTag = "conversation-find-button",
+                    onClick = { onToggleFind?.invoke() },
+                ),
+            )
+        }
+        addAll(headerQuickActions)
+    }
+
+    fun segmentShape(index: Int, total: Int): Shape = when {
+        total <= 1 -> CircleShape
+        index == 0 -> RoundedCornerShape(
+            topStart = outerRadius,
+            bottomStart = outerRadius,
+            topEnd = innerRadius,
+            bottomEnd = innerRadius,
+        )
+        index == total - 1 -> RoundedCornerShape(
+            topStart = innerRadius,
+            bottomStart = innerRadius,
             topEnd = outerRadius,
             bottomEnd = outerRadius,
         )
-    } else {
-        CircleShape
+        else -> RoundedCornerShape(innerRadius)
     }
-    var moreMenuOpen by remember(environmentId, threadId, isDraft) { mutableStateOf(false) }
 
-    HeaderLayout(
-        Modifier
-            .fillMaxWidth()
-            .heightIn(min = pillHeight + if (compact) 8.dp else 14.dp)
-            .padding(
-                start = if (wide) 14.dp else 12.dp,
-                end = if (wide) 14.dp else 12.dp,
-                top = if (compact) 6.dp else 10.dp,
-                bottom = if (compact) 2.dp else 4.dp,
-            ),
-        titleMinWidth = if (wide) HeaderTitleMinWidth else PhoneHeaderTitleMinWidth,
-        navigation = {
-            if (navigationIcon != null) {
-                Surface(
-                    shape = CircleShape,
-                    color = pillBg,
-                    border = pillBorder,
-                    modifier = Modifier.height(pillHeight),
-                ) {
-                    Box(
-                        modifier = Modifier.padding(horizontal = 2.dp),
-                        contentAlignment = Alignment.Center,
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val headerWidth = maxWidth
+        // Adaptive button budget (including trailing `⋮`): 2 on phones, scaling up to 6 on wide desktop windows.
+        val maxTotalButtons = when {
+            headerWidth < 460.dp -> 2
+            headerWidth < 580.dp -> 3
+            headerWidth < 720.dp -> 4
+            headerWidth < 880.dp -> 5
+            else -> 6
+        }
+        val maxQuickActions = if (moreMenuItems != null) (maxTotalButtons - 1).coerceAtLeast(0) else 1
+        val titleFloor = when {
+            headerWidth >= 720.dp -> 240.dp
+            headerWidth >= 560.dp -> 180.dp
+            wide -> HeaderTitleMinWidth
+            else -> PhoneHeaderTitleMinWidth
+        }
+        val navReserve = if (leading) 54.dp else 4.dp
+        val horizontalPad = if (wide) 28.dp else 24.dp
+        val trailingReserve = if (moreMenuItems != null) pillHeight + 2.dp else 44.dp
+        var remainingWidth = (headerWidth - horizontalPad - navReserve - titleFloor - trailingReserve).coerceAtLeast(0.dp)
+
+        val visibleQuickActions = if (moreMenuItems != null) {
+            val picked = ArrayList<HeaderQuickAction>(maxQuickActions)
+            for (candidate in allCandidates.sortedBy { it.priority }) {
+                if (picked.size >= maxQuickActions) break
+                val hasBadge = candidate.badgeCount != null || !candidate.badgeText.isNullOrEmpty()
+                val estWidth = if (hasBadge) pillHeight + 26.dp + 2.dp else pillHeight + 2.dp
+                // Always keep the highest-priority primary pill (Artifacts/Files) even on very narrow phones.
+                if (picked.isEmpty() && candidate.priority <= 10) {
+                    picked += candidate
+                    remainingWidth = (remainingWidth - estWidth).coerceAtLeast(0.dp)
+                } else if (remainingWidth >= estWidth) {
+                    picked += candidate
+                    remainingWidth -= estWidth
+                }
+            }
+            picked.sortedBy { it.displayOrder }
+        } else {
+            // Legacy compatibility: keep at most the primary Artifacts/Files left pill when callers use inline `actions`.
+            allCandidates.filter { it.priority <= 10 }.take(1)
+        }
+        val visibleActionIds = visibleQuickActions.mapTo(HashSet()) { it.id }
+
+        HeaderLayout(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = pillHeight + if (compact) 8.dp else 14.dp)
+                .padding(
+                    start = if (wide) 14.dp else 12.dp,
+                    end = if (wide) 14.dp else 12.dp,
+                    top = if (compact) 6.dp else 10.dp,
+                    bottom = if (compact) 2.dp else 4.dp,
+                ),
+            titleMinWidth = if (wide) HeaderTitleMinWidth else PhoneHeaderTitleMinWidth,
+            navigation = {
+                if (navigationIcon != null) {
+                    Surface(
+                        shape = CircleShape,
+                        color = pillBg,
+                        border = pillBorder,
+                        modifier = Modifier.height(pillHeight),
                     ) {
-                        navigationIcon()
-                    }
-                }
-            } else if (onBack != null) {
-                TfTooltip(backDescription(otherNeedsYou)) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Surface(
-                            modifier = Modifier
-                                .size(pillHeight)
-                                .tactileSpringPress(pressedScale = 0.92f)
-                                .focusRing(CircleShape)
-                                .handPointer()
-                                .clip(CircleShape)
-                                .clickable(role = Role.Button, onClick = onBack),
-                            shape = CircleShape,
-                            color = pillBg,
-                            border = pillBorder,
+                        Box(
+                            modifier = Modifier.padding(horizontal = 2.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    TfIcons.ChevronLeft,
-                                    backDescription(otherNeedsYou),
-                                    Modifier.size(20.dp),
-                                    tint = c.text,
-                                )
-                            }
-                        }
-                        if (otherNeedsYou > 0) {
-                            Badge(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .offset(x = 4.dp, y = (-4).dp)
-                                    .clearAndSetSemantics {},
-                                containerColor = c.amber,
-                                contentColor = c.onAccent,
-                            ) {
-                                RollingNumericText(if (otherNeedsYou > 9) "9+" else otherNeedsYou.toString())
-                            }
+                            navigationIcon()
                         }
                     }
-                }
-            }
-        },
-        title = {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = if (leading) 10.dp else 4.dp, end = 10.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                Text(
-                    title,
-                    style = TrefoilType.rowTitle.copy(
-                        fontSize = if (compact) 15.5.sp else 17.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    ),
-                    color = c.text,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        },
-        actions = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (showLeftHalf) {
-                    val hasArtifacts = artifactCount > 0 && onOpenArtifacts != null
-                    val leftLabel = if (hasArtifacts) {
-                        tr("Deliverables ($artifactCount)", "本轮产物（$artifactCount）")
-                    } else {
-                        tr("Files", "工作区文件")
-                    }
-                    val leftTag = if (hasArtifacts) "conversation-artifacts-button" else "conversation-files-button"
-                    val onLeftClick: () -> Unit = {
-                        if (hasArtifacts) onOpenArtifacts?.invoke() else onOpenFiles?.invoke()
-                    }
-                    TfTooltip(leftLabel) {
-                        Surface(
-                            modifier = Modifier
-                                .height(pillHeight)
-                                .testTag(leftTag)
-                                .semantics { contentDescription = leftLabel }
-                                .tactileSpringPress(pressedScale = 0.94f)
-                                .focusRing(leftPillShape)
-                                .handPointer()
-                                .clip(leftPillShape)
-                                .clickable(role = Role.Button, onClick = onLeftClick),
-                            shape = leftPillShape,
-                            color = pillBg,
-                            border = pillBorder,
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(
-                                    TfIcons.Layers,
-                                    null,
-                                    Modifier.size(17.dp),
-                                    tint = c.text,
-                                )
-                                if (artifactCount > 0) {
-                                    Spacer(Modifier.width(6.dp))
-                                    RollingNumberText(
-                                        value = artifactCount,
-                                        style = TrefoilType.meta.copy(
-                                            fontSize = 14.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                        ),
-                                        color = c.text,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    Spacer(Modifier.width(2.5.dp))
-                }
-                if (moreMenuItems != null) {
-                    Box {
-                        val moreLabel = tr("More options", "更多选项")
-                        TfTooltip(moreLabel) {
+                } else if (onBack != null) {
+                    TfTooltip(backDescription(otherNeedsYou)) {
+                        Box(contentAlignment = Alignment.Center) {
                             Surface(
                                 modifier = Modifier
                                     .size(pillHeight)
-                                    .testTag("conversation-more-button")
-                                    .semantics { contentDescription = moreLabel }
                                     .tactileSpringPress(pressedScale = 0.92f)
-                                    .focusRing(rightPillShape)
+                                    .focusRing(CircleShape)
                                     .handPointer()
-                                    .clip(rightPillShape)
-                                    .clickable(role = Role.Button) { moreMenuOpen = true },
-                                shape = rightPillShape,
+                                    .clip(CircleShape)
+                                    .clickable(role = Role.Button, onClick = onBack),
+                                shape = CircleShape,
                                 color = pillBg,
                                 border = pillBorder,
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
-                                        TfIcons.More,
-                                        moreLabel,
-                                        Modifier.size(19.dp),
+                                        TfIcons.ChevronLeft,
+                                        backDescription(otherNeedsYou),
+                                        Modifier.size(20.dp),
                                         tint = c.text,
                                     )
                                 }
                             }
-                        }
-                        DropdownMenu(
-                            expanded = moreMenuOpen,
-                            onDismissRequest = { moreMenuOpen = false },
-                        ) {
-                            val showInfoCard = !isDraft && (projectTitle != null || threadId != null || working || syncing || subtitle != null)
-                            if (showInfoCard) {
-                                val customizeIconLabel = tr("Customize icon", "自定义图标")
-                                val avatarFallback = projectTitle ?: title
-                                Row(
+                            if (otherNeedsYou > 0) {
+                                Badge(
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .widthIn(min = 220.dp, max = 300.dp)
-                                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        .align(Alignment.TopEnd)
+                                        .offset(x = 4.dp, y = (-4).dp)
+                                        .clearAndSetSemantics {},
+                                    containerColor = c.amber,
+                                    contentColor = c.onAccent,
                                 ) {
-                                    if (threadId != null) {
-                                        Box(
-                                            modifier = if (onClickIcon != null) {
-                                                Modifier
-                                                    .semantics { contentDescription = customizeIconLabel }
-                                                    .clip(RoundedCornerShape(8.dp))
-                                                    .clickable(role = Role.Button) {
-                                                        moreMenuOpen = false
-                                                        onClickIcon()
-                                                    }
-                                                    .handPointer()
-                                            } else Modifier,
-                                        ) {
-                                            ThreadAvatarTile(
-                                                environmentId = environmentId,
-                                                threadId = threadId,
-                                                fallbackTitle = avatarFallback,
-                                                size = 28.dp,
-                                                key = avatarFallback,
-                                            )
-                                            if (onClickIcon != null) {
-                                                Surface(
-                                                    modifier = Modifier
-                                                        .align(Alignment.BottomEnd)
-                                                        .offset(x = 3.dp, y = 3.dp)
-                                                        .size(13.dp),
-                                                    shape = CircleShape,
-                                                    color = c.s2,
-                                                    border = BorderStroke(0.5.dp, c.line),
-                                                ) {
-                                                    Box(contentAlignment = Alignment.Center) {
-                                                        Icon(
-                                                            Icons.Default.Edit,
-                                                            null,
-                                                            Modifier.size(8.dp),
-                                                            tint = c.muted,
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    } else if (projectTitle != null) {
-                                        ProjectTile(projectTitle, size = 28.dp)
-                                    }
-                                    Column(
-                                        modifier = Modifier.weight(1f),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                                    ) {
-                                        if (projectTitle != null) {
-                                            Text(
-                                                projectTitle,
-                                                style = TrefoilType.meta.copy(
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                ),
-                                                color = c.text,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                        if (subtitle != null) {
-                                            Text(
-                                                subtitle,
-                                                style = TrefoilType.meta.copy(fontSize = 11.5.sp),
-                                                color = c.muted,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                        if (branch != null) {
-                                            BranchLabel(branch)
-                                        }
-                                        if (working || syncing) {
-                                            Box(Modifier.padding(top = 2.dp)) {
-                                                HeaderWorkingStatusSlot(
-                                                    working = working,
-                                                    workStartedAt = workStartedAt,
-                                                    startingLabel = startingLabel,
-                                                    syncing = syncing,
-                                                    syncLabel = syncLabel,
-                                                )
-                                            }
-                                        }
-                                    }
+                                    RollingNumericText(if (otherNeedsYou > 9) "9+" else otherNeedsYou.toString())
                                 }
-                                HorizontalDivider(thickness = 0.5.dp, color = c.line)
                             }
-                            val hasBuiltInTools = !isDraft && (onToggleFind != null || onOpenFiles != null || onOpenArtifacts != null)
-                            if (!isDraft && onToggleFind != null) {
-                                DropdownMenuItem(
-                                    text = { Text(tr("Find in thread", "在对话中查找")) },
-                                    leadingIcon = {
-                                        Icon(
-                                            TfIcons.Search,
-                                            null,
-                                            Modifier.size(18.dp),
-                                            tint = if (findOpen) c.accent else c.muted,
-                                        )
-                                    },
-                                    onClick = {
-                                        moreMenuOpen = false
-                                        onToggleFind()
-                                    },
-                                )
-                            }
-                            if (!isDraft && onOpenFiles != null) {
-                                DropdownMenuItem(
-                                    text = { Text(tr("Files", "工作区文件")) },
-                                    leadingIcon = { Icon(TfIcons.Folder, null, Modifier.size(18.dp), tint = c.muted) },
-                                    onClick = {
-                                        moreMenuOpen = false
-                                        onOpenFiles()
-                                    },
-                                )
-                            }
-                            if (!isDraft && artifactCount > 0 && onOpenArtifacts != null) {
-                                DropdownMenuItem(
-                                    text = { Text(tr("Deliverables ($artifactCount)", "本轮产物 ($artifactCount)")) },
-                                    leadingIcon = { Icon(TfIcons.Layers, null, Modifier.size(18.dp), tint = c.muted) },
-                                    onClick = {
-                                        moreMenuOpen = false
-                                        onOpenArtifacts()
-                                    },
-                                )
-                            }
-                            if (hasBuiltInTools) {
-                                HorizontalDivider(thickness = 0.5.dp, color = c.line)
-                            }
-                            moreMenuItems { moreMenuOpen = false }
-                        }
-                    }
-                } else {
-                    // Backward compatibility for callers/tests passing legacy inline `actions` without `moreMenuItems`.
-                    Surface(
-                        modifier = Modifier.height(pillHeight),
-                        shape = rightPillShape,
-                        color = pillBg,
-                        border = pillBorder,
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (!isDraft && onToggleFind != null) {
-                                TfIconButton(
-                                    TfIcons.Search,
-                                    tr("Find in thread", "在对话中查找"),
-                                    onToggleFind,
-                                    Modifier.testTag("conversation-find-button"),
-                                    iconSize = 19.dp,
-                                    tint = if (findOpen) c.accent else c.muted,
-                                    tooltip = tr("Find in thread", "在对话中查找"),
-                                )
-                            }
-                            actions()
                         }
                     }
                 }
-            }
-        },
-    )
+            },
+            title = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = if (leading) 10.dp else 4.dp, end = 10.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        title,
+                        style = TrefoilType.rowTitle.copy(
+                            fontSize = if (compact) 15.5.sp else 17.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = c.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            },
+            actions = {
+                val totalSegments = visibleQuickActions.size + 1
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    visibleQuickActions.forEachIndexed { idx, action ->
+                        val shape = segmentShape(idx, totalSegments)
+                        val hasCount = action.badgeCount != null
+                        val hasText = !action.badgeText.isNullOrEmpty()
+                        val hasBadge = hasCount || hasText
+                        val tint = if (action.active) c.accent else c.text
+                        val bg = if (action.active) activePillBg else pillBg
+                        val border = if (action.active) activePillBorder else pillBorder
+                        TfTooltip(action.label) {
+                            Surface(
+                                modifier = Modifier
+                                    .height(pillHeight)
+                                    .then(if (hasBadge) Modifier.widthIn(min = pillHeight) else Modifier.width(pillHeight))
+                                    .then(action.testTag?.let { Modifier.testTag(it) } ?: Modifier)
+                                    .semantics { contentDescription = action.label }
+                                    .tactileSpringPress(pressedScale = 0.94f)
+                                    .focusRing(shape)
+                                    .handPointer()
+                                    .clip(shape)
+                                    .clickable(role = Role.Button, onClick = action.onClick),
+                                shape = shape,
+                                color = bg,
+                                border = border,
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = if (hasBadge) 11.dp else 0.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center,
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                action.icon,
+                                                null,
+                                                Modifier.size(17.dp),
+                                                tint = tint,
+                                            )
+                                            if (action.accentDot != null && !hasBadge) {
+                                                Box(
+                                                    Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .offset(x = 3.dp, y = (-2).dp)
+                                                        .size(6.dp)
+                                                        .background(action.accentDot, CircleShape),
+                                                )
+                                            }
+                                        }
+                                        if (hasCount) {
+                                            Spacer(Modifier.width(5.dp))
+                                            RollingNumberText(
+                                                value = action.badgeCount!!,
+                                                style = TrefoilType.meta.copy(
+                                                    fontSize = 13.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                ),
+                                                color = tint,
+                                            )
+                                        } else if (hasText) {
+                                            Spacer(Modifier.width(5.dp))
+                                            if (action.accentDot != null) {
+                                                Box(
+                                                    Modifier
+                                                        .size(6.dp)
+                                                        .background(action.accentDot, CircleShape),
+                                                )
+                                                Spacer(Modifier.width(4.dp))
+                                            }
+                                            RollingNumericText(
+                                                text = action.badgeText!!,
+                                                style = TrefoilType.meta.copy(
+                                                    fontSize = 12.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                ),
+                                                color = tint,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.width(2.dp))
+                    }
+                    val rightPillShape = segmentShape(totalSegments - 1, totalSegments)
+                    if (moreMenuItems != null) {
+                        Box {
+                            val moreLabel = tr("More options", "更多选项")
+                            TfTooltip(moreLabel) {
+                                Surface(
+                                    modifier = Modifier
+                                        .size(pillHeight)
+                                        .testTag("conversation-more-button")
+                                        .semantics { contentDescription = moreLabel }
+                                        .tactileSpringPress(pressedScale = 0.92f)
+                                        .focusRing(rightPillShape)
+                                        .handPointer()
+                                        .clip(rightPillShape)
+                                        .clickable(role = Role.Button) { moreMenuOpen = true },
+                                    shape = rightPillShape,
+                                    color = pillBg,
+                                    border = pillBorder,
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            TfIcons.More,
+                                            moreLabel,
+                                            Modifier.size(19.dp),
+                                            tint = c.text,
+                                        )
+                                    }
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = moreMenuOpen,
+                                onDismissRequest = { moreMenuOpen = false },
+                            ) {
+                                val showInfoCard = !isDraft && (projectTitle != null || threadId != null || working || syncing || subtitle != null)
+                                if (showInfoCard) {
+                                    val customizeIconLabel = tr("Customize icon", "自定义图标")
+                                    val avatarFallback = projectTitle ?: title
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .widthIn(min = 220.dp, max = 300.dp)
+                                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        if (threadId != null) {
+                                            Box(
+                                                modifier = if (onClickIcon != null) {
+                                                    Modifier
+                                                        .semantics { contentDescription = customizeIconLabel }
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .clickable(role = Role.Button) {
+                                                            moreMenuOpen = false
+                                                            onClickIcon()
+                                                        }
+                                                        .handPointer()
+                                                } else Modifier,
+                                            ) {
+                                                ThreadAvatarTile(
+                                                    environmentId = environmentId,
+                                                    threadId = threadId,
+                                                    fallbackTitle = avatarFallback,
+                                                    size = 28.dp,
+                                                    key = avatarFallback,
+                                                )
+                                                if (onClickIcon != null) {
+                                                    Surface(
+                                                        modifier = Modifier
+                                                            .align(Alignment.BottomEnd)
+                                                            .offset(x = 3.dp, y = 3.dp)
+                                                            .size(13.dp),
+                                                        shape = CircleShape,
+                                                        color = c.s2,
+                                                        border = BorderStroke(0.5.dp, c.line),
+                                                    ) {
+                                                        Box(contentAlignment = Alignment.Center) {
+                                                            Icon(
+                                                                Icons.Default.Edit,
+                                                                null,
+                                                                Modifier.size(8.dp),
+                                                                tint = c.muted,
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else if (projectTitle != null) {
+                                            ProjectTile(projectTitle, size = 28.dp)
+                                        }
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            if (projectTitle != null) {
+                                                Text(
+                                                    projectTitle,
+                                                    style = TrefoilType.meta.copy(
+                                                        fontSize = 13.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                    ),
+                                                    color = c.text,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            if (subtitle != null) {
+                                                Text(
+                                                    subtitle,
+                                                    style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                                                    color = c.muted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            if (branch != null) {
+                                                BranchLabel(branch)
+                                            }
+                                            if (working || syncing) {
+                                                Box(Modifier.padding(top = 2.dp)) {
+                                                    HeaderWorkingStatusSlot(
+                                                        working = working,
+                                                        workStartedAt = workStartedAt,
+                                                        startingLabel = startingLabel,
+                                                        syncing = syncing,
+                                                        syncLabel = syncLabel,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    HorizontalDivider(thickness = 0.5.dp, color = c.line)
+                                }
+                                val showFindInMenu = hasFindAction && "find" !in visibleActionIds
+                                val showFilesInMenu = hasFilesAction && "files" !in visibleActionIds
+                                val showArtifactsInMenu = hasArtifactsAction && "artifacts" !in visibleActionIds
+                                val hasBuiltInTools = showFindInMenu || showFilesInMenu || showArtifactsInMenu
+                                if (showFindInMenu) {
+                                    DropdownMenuItem(
+                                        text = { Text(findLabel) },
+                                        leadingIcon = {
+                                            Icon(
+                                                TfIcons.Search,
+                                                null,
+                                                Modifier.size(18.dp),
+                                                tint = if (findOpen) c.accent else c.muted,
+                                            )
+                                        },
+                                        onClick = {
+                                            moreMenuOpen = false
+                                            onToggleFind?.invoke()
+                                        },
+                                    )
+                                }
+                                if (showFilesInMenu) {
+                                    DropdownMenuItem(
+                                        text = { Text(filesLabel) },
+                                        leadingIcon = { Icon(TfIcons.Folder, null, Modifier.size(18.dp), tint = c.muted) },
+                                        onClick = {
+                                            moreMenuOpen = false
+                                            onOpenFiles?.invoke()
+                                        },
+                                    )
+                                }
+                                if (showArtifactsInMenu) {
+                                    DropdownMenuItem(
+                                        text = { Text(artifactsLabel) },
+                                        leadingIcon = { Icon(TfIcons.Layers, null, Modifier.size(18.dp), tint = c.muted) },
+                                        onClick = {
+                                            moreMenuOpen = false
+                                            onOpenArtifacts?.invoke()
+                                        },
+                                    )
+                                }
+                                if (hasBuiltInTools) {
+                                    HorizontalDivider(thickness = 0.5.dp, color = c.line)
+                                }
+                                moreMenuItems(visibleActionIds) { moreMenuOpen = false }
+                            }
+                        }
+                    } else {
+                        // Backward compatibility for callers/tests passing legacy inline `actions` without `moreMenuItems`.
+                        Surface(
+                            modifier = Modifier.height(pillHeight),
+                            shape = rightPillShape,
+                            color = pillBg,
+                            border = pillBorder,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (!isDraft && onToggleFind != null) {
+                                    TfIconButton(
+                                        TfIcons.Search,
+                                        findLabel,
+                                        onToggleFind,
+                                        Modifier.testTag("conversation-find-button"),
+                                        iconSize = 19.dp,
+                                        tint = if (findOpen) c.accent else c.muted,
+                                        tooltip = findLabel,
+                                    )
+                                }
+                                actions()
+                            }
+                        }
+                    }
+                }
+            },
+        )
+    }
 }
 
 /** Narrowest the header title may be squeezed to by trailing actions before the actions give way instead. */
