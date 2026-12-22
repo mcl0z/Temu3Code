@@ -414,8 +414,8 @@ internal fun Conversation(
     }
     // Tracks whether this composer just submitted a message so its bubble plays the send entrance animation.
     val expectingSentBubble = remember(state.environment?.id, composerKey) { booleanArrayOf(false) }
-    // Tracks the last optimistic bubble text shown so server confirmation swaps in place instead of replaying UserSend.
-    val optimisticShownText = remember(state.environment?.id, composerKey) { arrayOf<String?>(null) }
+    // Tracks the last optimistic bubble text (index 0) and first-show timestamp (index 1) so slow ACKs skip replay while fast ACKs (<160ms) let the confirmed bubble play its toss.
+    val optimisticShown = remember(state.environment?.id, composerKey) { arrayOfNulls<Any>(2) }
     val autoHideController = if (isWatchMode) null else remember(state.environment?.id, composerKey) { ComposerAutoHideController() }
     fun resetAutoHide() {
         autoHideController?.reset()
@@ -450,6 +450,8 @@ internal fun Conversation(
         composerAttachments.onClearError()
         edited = true // the accepted send clears the stored draft; a late-loading one must not refill the composer
         expectingSentBubble[0] = true
+        optimisticShown[0] = null
+        optimisticShown[1] = 0L
         resetAutoHide()
         idsAtSend = ArrayList(state.messages.map { it.id } + state.queuedMessages.map { it.messageId })
         submitted = value
@@ -623,7 +625,7 @@ internal fun Conversation(
             .filterKeys { it !in playedEntranceKeys }
     }
     val newlyAppendedStyles = remember(rawNewlyAppendedStyles, entries) {
-        val prevOptimistic = optimisticShownText[0]
+        val prevOptimistic = optimisticShown[0] as? String
         if (prevOptimistic == null || rawNewlyAppendedStyles.isEmpty()) {
             rawNewlyAppendedStyles
         } else {
@@ -635,17 +637,24 @@ internal fun Conversation(
                 entry is ConversationEntry.Message &&
                     rawNewlyAppendedStyles[entry.key] == MessageEntranceStyle.UserSend
             }?.key
-            if (matchedKey != null) rawNewlyAppendedStyles - matchedKey else rawNewlyAppendedStyles
+            val shownAt = (optimisticShown[1] as? Long) ?: 0L
+            val optimisticElapsedMs = System.currentTimeMillis() - shownAt
+            if (matchedKey != null && shownAt > 0L && optimisticElapsedMs >= 160L) {
+                rawNewlyAppendedStyles - matchedKey
+            } else {
+                rawNewlyAppendedStyles
+            }
         }
     }
     val lastTrackedEntries = remember(state.environment?.id, composerKey) { arrayOf<List<ConversationEntry>?>(null) }
     SideEffect {
-        val prevOptimistic = optimisticShownText[0]
-        if (prevOptimistic != null && rawNewlyAppendedStyles.size != newlyAppendedStyles.size) {
+        val prevOptimistic = optimisticShown[0] as? String
+        if (prevOptimistic != null && (rawNewlyAppendedStyles.size != newlyAppendedStyles.size || MessageEntranceStyle.UserSend in newlyAppendedStyles.values)) {
             rawNewlyAppendedStyles.keys.forEach { key ->
                 if (key !in newlyAppendedStyles) playedEntranceKeys.add(key)
             }
-            optimisticShownText[0] = null
+            optimisticShown[0] = null
+            optimisticShown[1] = 0L
             expectingSentBubble[0] = false
         }
         if (newlyAppendedStyles.isNotEmpty()) {
@@ -774,7 +783,7 @@ internal fun Conversation(
         workStartedAt ?: validThreadInstant(activeRun?.workStartedAt ?: activeRun?.startedAt)
     }
     val fallbackInstanceId = draft?.model?.instanceId ?: state.selectedModel?.instanceId ?: thread?.providerInstanceId ?: thread?.modelInstanceId
-    val sendStarting = submitted != null && state.activeRunId == null && state.requests.isEmpty()
+    val sendStarting = rememberSendStartingBridge(state, composerKey, submitted != null)
     val providerStartingUi = remember(activeRun, sendStarting, fallbackInstanceId, state.providers) {
         resolveProviderStartingUi(activeRun, sendStarting, fallbackInstanceId, state.providers)
     }
@@ -793,7 +802,13 @@ internal fun Conversation(
         }
     }
     SideEffect {
-        if (optimisticMessage != null) optimisticShownText[0] = optimisticMessage.text.trim()
+        if (optimisticMessage != null) {
+            val trimmed = optimisticMessage.text.trim()
+            if (optimisticShown[0] != trimmed) {
+                optimisticShown[0] = trimmed
+                optimisticShown[1] = System.currentTimeMillis()
+            }
+        }
     }
     val activeRunStartOrdinalMemo = remember(currentEnvId, composerKey) { ActiveRunStartOrdinalMemo() }
     val activeRunStartOrdinal = remember(activeRunStartOrdinalMemo, state.activeRunId, state.runs, state.messages, state.activities) {
@@ -845,13 +860,20 @@ internal fun Conversation(
             // Let LazyColumn measure new rows or growing prose before scrolling to the trailing anchor.
             withFrameNanos { }
             if (!followingState.value || showJumpToLatest || list.isScrollInProgress) continue
-            val count = list.layoutInfo.totalItemsCount
+            val info = list.layoutInfo
+            val count = info.totalItemsCount
             if (count > 0 && list.canScrollForward) {
-                programmaticScroll[0] = true
-                try {
-                    list.scrollToItem(count - 1, Int.MAX_VALUE / 2)
-                } finally {
-                    programmaticScroll[0] = false
+                val last = info.visibleItemsInfo.lastOrNull()
+                if (last != null && last.index == count - 1) {
+                    val overflow = (last.offset + last.size + info.afterContentPadding) - info.viewportEndOffset
+                    if (overflow > 0) list.dispatchRawDelta(overflow.toFloat())
+                } else {
+                    programmaticScroll[0] = true
+                    try {
+                        list.scrollToItem(count - 1, Int.MAX_VALUE / 2)
+                    } finally {
+                        programmaticScroll[0] = false
+                    }
                 }
             }
         }
@@ -1348,7 +1370,7 @@ internal fun Conversation(
                         autoHideConnection?.let { withKeyboardDismiss.nestedScroll(it) } ?: withKeyboardDismiss
                     }
                     val listTopPad = if (isWatchMode) (if (watchEnv.isRound) 34.dp else 26.dp) else (if (compactHeight) 60.dp else 72.dp)
-                    val listBottomPad = if (isWatchMode) (if (watchEnv.isRound) 50.dp else 42.dp) else 8.dp
+                    val listBottomPad = if (isWatchMode) (if (watchEnv.isRound) 50.dp else 42.dp) else 14.dp
                     val unifiedLiveStatus = remember(
                         compactionUi.isCompacting,
                         turnEnded,
@@ -4170,6 +4192,35 @@ private fun computeTimelineTopSpacings(entries: List<ConversationEntry>): List<D
         if (!entry.isInvisibleEmptyWorkGroup()) lastVisible = entry
         spacing
     }
+}
+
+/**
+ * Bridges the brief gap between server ACK clearing `submitted` and `activeRunId` arriving so the
+ * trailing starting status row stays mounted instead of flickering off and back on.
+ */
+@Composable
+private fun rememberSendStartingBridge(
+    state: ClientState,
+    composerKey: Any?,
+    hasSubmitted: Boolean,
+): Boolean {
+    val hasActiveRun = state.activeRunId != null
+    val hasRequests = state.requests.isNotEmpty()
+    val lastMessageIsAssistant = state.messages.lastOrNull()?.role == "assistant"
+    val hasError = state.error != null
+    var bridging by remember(state.environment?.id, composerKey) { mutableStateOf(false) }
+    LaunchedEffect(hasSubmitted, hasActiveRun, hasRequests, lastMessageIsAssistant, hasError) {
+        when {
+            hasActiveRun || hasRequests || hasError -> bridging = false
+            hasSubmitted -> bridging = true
+            bridging && lastMessageIsAssistant -> bridging = false
+            bridging -> {
+                delay(1_200L)
+                bridging = false
+            }
+        }
+    }
+    return (hasSubmitted || bridging) && !hasActiveRun && !hasRequests
 }
 
 /** Narrow-parameter leaf for timeline message rows so streaming/run churn skips all settled history rows. */
