@@ -368,7 +368,6 @@ internal fun MessageRow(
     shareTitle: String? = null,
     deferArtifacts: Boolean = false,
     overrideArtifactFiles: List<RemoteFileReference>? = null,
-    readAloud: ReadAloudUi? = rememberReadAloud(),
 ) {
     val c = Tf.colors
     val user = message.role == "user"
@@ -459,7 +458,6 @@ internal fun MessageRow(
                         message = message,
                         suggestedTitle = resolvedShareTitle,
                         offsetForWide = layout.wide && time == null,
-                        readAloud = readAloud,
                     )
                 }
             }
@@ -478,7 +476,6 @@ private fun AssistantMessageActionBar(
     message: ConversationMessage,
     suggestedTitle: String?,
     offsetForWide: Boolean,
-    readAloud: ReadAloudUi? = null,
 ) {
     val c = Tf.colors
     val clipboard = LocalClipboardManager.current
@@ -585,9 +582,6 @@ private fun AssistantMessageActionBar(
                         }
                     }
                 }
-            }
-            if (message.text.isNotBlank()) {
-                ReadAloudButton(message.id, message.text, readAloud, c.muted)
             }
             val onCite = LocalAssistantCiting.current.onCite
             if (onCite != null && message.text.isNotBlank()) {

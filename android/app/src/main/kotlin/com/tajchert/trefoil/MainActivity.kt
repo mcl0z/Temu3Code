@@ -51,7 +51,6 @@ import com.tajchert.trefoil.ui.IncomingShareUi
 import com.tajchert.trefoil.ui.MachineEdits
 import com.tajchert.trefoil.ui.PendingShareData
 import com.tajchert.trefoil.ui.PromptSuggestionUi
-import com.tajchert.trefoil.ui.ReadAloudUi
 import com.tajchert.trefoil.ui.RecentSearchStoreContract
 import com.tajchert.trefoil.ui.SideChatUi
 import com.tajchert.trefoil.ui.ThreadWorkspaceUi
@@ -65,7 +64,6 @@ import com.tajchert.trefoil.ui.LocalMcpSettings
 import com.tajchert.trefoil.ui.LocalMcpSignIn
 import com.tajchert.trefoil.ui.LocalPromptTemplates
 import com.tajchert.trefoil.ui.LocalProviderUpdate
-import com.tajchert.trefoil.ui.LocalReadAloudUi
 import com.tajchert.trefoil.ui.LocalServerUpdate
 import com.tajchert.trefoil.ui.LocalThreadIcons
 import com.tajchert.trefoil.ui.McpSettingsActions
@@ -77,7 +75,6 @@ import com.tajchert.trefoil.ui.ServerUpdateActions
 import com.tajchert.trefoil.ui.ServerUpdateUi
 import com.tajchert.trefoil.ui.ThreadIconStoreUi
 import com.tajchert.trefoil.ui.mcpSettingsAccess
-import com.tajchert.trefoil.readaloud.ReadAloud
 import com.tajchert.trefoil.security.RecentSearchStore
 import com.tajchert.trefoil.share.offerFrom
 import kotlinx.coroutines.flow.StateFlow
@@ -1179,22 +1176,11 @@ private fun ProvideStandardLocals(
     val providerUpdateUi = remember(providerUpdateView, providerUpdateActions) {
         ProviderUpdateUi(providerUpdateView, providerUpdateActions)
     }
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val readAloudController = remember(context) { ReadAloud.get(context) }
-    val readAloudState by readAloudController.state.collectAsStateWithLifecycle()
-    val readAloudUi = remember(readAloudState.speakingId, readAloudController) {
-        ReadAloudUi(
-            speakingId = readAloudState.speakingId,
-            onToggle = readAloudController::toggle,
-            onStop = readAloudController::stop,
-        )
-    }
     CompositionLocalProvider(
         LocalMcpSignIn provides mcpSignInUi,
         LocalMcpSettings provides openMcpSettings,
         LocalServerUpdate provides serverUpdateUi,
         LocalProviderUpdate provides providerUpdateUi,
-        LocalReadAloudUi provides readAloudUi,
         LocalConversationExtras provides conversationExtrasUi,
         LocalThreadIcons provides threadIconStore,
         LocalPromptTemplates provides promptTemplatesUi,

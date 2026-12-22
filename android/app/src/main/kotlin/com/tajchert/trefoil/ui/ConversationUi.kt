@@ -4168,7 +4168,6 @@ private fun ConversationBottomDock(
     sendMoveOn: SendMoveOnUi,
 ) {
     Column(Modifier.windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))) {
-        ReadAloudFloatingBar(rememberReadAloud())
         if (ConversationHandoffAndWorkspaceBars(state, readOnly, readOnlyNotice, draft, mcpSignIn, handoff, selectedHandoff, workspace, rawState.canWriteThreads, onOpenThread)) return@Column
         val isArchivedThread = !readOnly && draft == null && thread != null && (thread.archived || thread.archivedAt != null)
         if (isArchivedThread) {
