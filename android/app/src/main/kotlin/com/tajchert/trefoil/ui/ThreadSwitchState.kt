@@ -97,13 +97,14 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
             prevLast.ordinal != nextLast.ordinal ||
             prevLast.createdAt != nextLast.createdAt
         ) return null
+        if (prev.folded.isEmpty()) return null
         val prevFoldedLast = prev.folded.lastOrNull() as? ConversationEntry.Message ?: return null
         if (prevFoldedLast.message.id != nextLast.id) return null
         for (i in 0 until lastIdx) {
             if (prev.messages[i] !== messages[i]) return null
         }
         return ArrayList(prev.folded).apply {
-            this[lastIndex] = prevFoldedLast.copy(message = nextLast)
+            this[this.lastIndex] = prevFoldedLast.copy(message = nextLast)
         }
     }
 

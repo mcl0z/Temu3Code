@@ -259,8 +259,16 @@ internal fun PullRequestPanel(
     }
     val fixedClock = LocalFixedClock.current
     val nowMillis = remember(panel.lastUpdatedMillis, live) { fixedClock ?: System.currentTimeMillis() }
+    val actionsModel = remember(
+        panel,
+        key.number,
+        state.connection,
+        state.pullRequestsSupported,
+        state.canWrite,
+        state.canWriteSourceControl,
+    ) { prActionsModel(panel, state, key.number) }
     val env = PrPanelEnv(
-        live = live, nowMillis = nowMillis, actions = prActionsModel(panel, state, key.number), files = loader.state, viewed = viewedLoader.state, hideViewed = hideViewed, canMarkViewed = canMarkViewedFiles(state),
+        live = live, nowMillis = nowMillis, actions = actionsModel, files = loader.state, viewed = viewedLoader.state, hideViewed = hideViewed, canMarkViewed = canMarkViewedFiles(state),
         artifacts = artifactsLoader.state, checksSupported = state.pullRequestChecksSupported, localError = errors[key], busy = key in busyKeys,
     )
     PullRequestPanelContent(
@@ -283,8 +291,25 @@ private fun EmptyPanel(modifier: Modifier) {
 /** Phone and narrow windows: the panel as an adaptive sheet (bottom sheet, or a dialog from 600dp). */
 @Composable
 internal fun PullRequestSheet(state: ClientState, ui: PullRequestUi, dismiss: () -> Unit) {
+    val paneClient = remember(
+        state.environment,
+        state.connection,
+        state.canWrite,
+        state.pullRequestsSupported,
+        state.pullRequestChecksSupported,
+        state.canWriteSourceControl,
+    ) { pullRequestPaneClient(state) }
+    val links = state.threadPullRequests
+    val saveKey = state.selectedThreadId
     TfAdaptiveSheet(onDismiss = dismiss, dialogMaxWidth = PR_SHEET_DIALOG_WIDTH, dialogMaxHeight = PR_SHEET_DIALOG_HEIGHT, insetContent = false) {
-        PullRequestPanel(state, ui, onClose = dismiss, modifier = Modifier.fillMaxHeight(PR_SHEET_FRACTION))
+        PullRequestPanel(
+            paneClient,
+            ui,
+            onClose = dismiss,
+            modifier = Modifier.fillMaxHeight(PR_SHEET_FRACTION),
+            links = links,
+            saveKey = saveKey,
+        )
     }
 }
 

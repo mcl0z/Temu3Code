@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -27,6 +28,7 @@ import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -110,31 +112,56 @@ internal fun AppBackgroundBackdrop(
         Brush.verticalGradient(colors = listOf(sheenTop, Color.Transparent))
     }
 
-    Box(modifier.fillMaxSize().background(c.bg).clipToBounds()) {
-        if (showImage) {
-            val renderBitmap = rememberPlatformBlurredBackgroundImage(
-                base = rawBitmap,
-                blurDp = blurDp,
-                revision = appearance.customBackgroundImageRevision,
-            )
-            // Keep GPU blur for platforms that return the unblurred base (Desktop); Android pre-blurs off-thread.
-            val blurModifier = if (platformSupportsNativeBlur() && blurDp > 0.25f) {
-                Modifier.blur(radius = blurDp.dp, edgeTreatment = BlurredEdgeTreatment.Unbounded)
-            } else {
-                Modifier
+    val renderBitmap = if (showImage) {
+        rememberPlatformBlurredBackgroundImage(
+            base = rawBitmap,
+            blurDp = blurDp,
+            revision = appearance.customBackgroundImageRevision,
+        )
+    } else {
+        null
+    }
+    val overlayModifier = if (showImage) {
+        Modifier.drawWithContent {
+            drawContent()
+            // Primary frosted-glass veil carrying user-selected gray factor & opacity.
+            if (frostColor.alpha > 0.001f) {
+                drawRect(color = frostColor)
             }
+            // Subtle top-down glass sheen so frosted images feel dimensional rather than flat tint.
+            drawRect(brush = sheenBrush)
+        }
+    } else {
+        Modifier
+    }
+    // Keep GPU blur for platforms that return the unblurred base (Desktop); Android pre-blurs off-thread.
+    val useNativeBlur = platformSupportsNativeBlur() && blurDp > 0.25f
+
+    if (renderBitmap != null && !useNativeBlur) {
+        Image(
+            bitmap = renderBitmap,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = modifier.fillMaxSize().clipToBounds().then(overlayModifier),
+        )
+    } else {
+        Box(
+            modifier
+                .fillMaxSize()
+                .then(if (renderBitmap == null) Modifier.background(c.bg) else Modifier)
+                .clipToBounds()
+                .then(overlayModifier),
+        ) {
             if (renderBitmap != null) {
                 Image(
                     bitmap = renderBitmap,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize().then(blurModifier),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .blur(radius = blurDp.dp, edgeTreatment = BlurredEdgeTreatment.Unbounded),
                 )
             }
-            // Primary frosted-glass veil carrying user-selected gray factor & opacity.
-            Box(Modifier.fillMaxSize().background(frostColor))
-            // Subtle top-down glass sheen so frosted images feel dimensional rather than flat tint.
-            Box(Modifier.fillMaxSize().background(sheenBrush))
         }
     }
 }
@@ -162,10 +189,12 @@ internal fun BackgroundLivePreviewCard(
             .clip(shape)
             .border(BorderStroke(1.dp, c.line), shape),
     ) {
-        AppBackgroundBackdrop(
-            appearance = appearance,
-            modifier = Modifier.fillMaxSize(),
-        )
+        CompositionLocalProvider(LocalTrefoilColors provides previewColors) {
+            AppBackgroundBackdrop(
+                appearance = appearance,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
         Column(
             Modifier.fillMaxSize().padding(12.dp),
             verticalArrangement = Arrangement.SpaceBetween,

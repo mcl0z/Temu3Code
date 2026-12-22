@@ -35,6 +35,7 @@ import com.tajchert.trefoil.ui.adaptive.handPointer
 import kotlinx.coroutines.delay
 
 /** App-level destinations reachable from the list header / rail settings menu. Null hides an entry. */
+@Immutable
 internal data class ShellActions(
     val onMachines: () -> Unit,
     val onConnectMachine: () -> Unit,

@@ -3,6 +3,7 @@
  */
 package com.tajchert.trefoil.ui.pr
 
+import androidx.compose.runtime.Immutable
 import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.ConnectionStatus
 import com.tajchert.trefoil.core.model.PrBrowseFailure
@@ -40,6 +41,7 @@ internal const val PR_LIST_DEBOUNCE_MILLIS = 300L
 internal const val PR_LIST_MAX_SEARCH = 200
 
 /** What the PR list shows. Rows held across a failed refresh stay visible beside [failureMessage]. */
+@Immutable
 internal data class PrListUiState(
     val query: PrListQuery = PrListQuery(),
     val entries: List<PrListEntry> = emptyList(),

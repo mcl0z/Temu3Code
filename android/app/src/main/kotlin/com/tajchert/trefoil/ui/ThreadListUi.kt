@@ -1025,7 +1025,17 @@ internal fun ThreadList(
     LaunchedEffect(projects, projectId) { if (projectId != null && projectId !in projects) projectId = null }
     val listed = remember(slice.threads, envId) { threadListRows(slice.threads, envId) }
     val inProject = remember(listed, projectId) { listed.filter { projectId == null || it.projectId == projectId } }
-    val trimmedQuery = query.trim()
+    var effectiveQuery by remember(envId) { mutableStateOf(query.trim()) }
+    LaunchedEffect(query) {
+        val next = query.trim()
+        if (next.isEmpty()) {
+            effectiveQuery = ""
+        } else {
+            delay(120L)
+            effectiveQuery = next
+        }
+    }
+    val trimmedQuery = effectiveQuery
     val filtered = remember(trimmedQuery, inProject, projects) {
         if (trimmedQuery.isEmpty()) inProject
         else inProject.filter { thread ->
@@ -1261,12 +1271,14 @@ internal fun ThreadList(
         val secs = multiModel?.sections ?: return@remember emptyList<ScopedThreadSection>()
         splitUnreadFromScopedSections(secs, multiRecentUnreadKeys, readUi.recentPromotions)
     }
+    val archivedShelfOpen = "Archived" in expanded
     val archivedProjectsMap = remember(projects, slice.archived.projects) {
         if (slice.archived.projects.isEmpty()) projects
         else projects + slice.archived.projects.associateBy { it.id }
     }
-    val singleArchivedThreads = remember(slice.archived.threads, projectId, trimmedQuery, archivedProjectsMap) {
-        slice.archived.threads.filter { thread ->
+    val singleArchivedThreads = remember(archivedShelfOpen, slice.archived.threads, projectId, trimmedQuery, archivedProjectsMap) {
+        if (!archivedShelfOpen) emptyList()
+        else slice.archived.threads.filter { thread ->
             thread.deletedAt == null &&
                 !(thread.parentThreadId != null && (thread.relationshipToParent == "subagent" || thread.sideChat)) &&
                 (projectId == null || thread.projectId == projectId) &&
@@ -1277,14 +1289,33 @@ internal fun ThreadList(
                     thread.branch?.contains(trimmedQuery, ignoreCase = true) == true)
         }.distinctBy { it.id }
     }
+    val singleArchivedCount = remember(archivedShelfOpen, singleArchivedThreads, slice.archived.threads, projectId, trimmedQuery, archivedProjectsMap) {
+        if (archivedShelfOpen) singleArchivedThreads.size
+        else if (slice.archived.threads.isEmpty()) 0
+        else {
+            val seen = HashSet<String>(slice.archived.threads.size)
+            var count = 0
+            for (thread in slice.archived.threads) {
+                if (thread.deletedAt != null) continue
+                if (thread.parentThreadId != null && (thread.relationshipToParent == "subagent" || thread.sideChat)) continue
+                if (projectId != null && thread.projectId != projectId) continue
+                if (trimmedQuery.isNotEmpty() &&
+                    !thread.title.contains(trimmedQuery, ignoreCase = true) &&
+                    !thread.latestMessage.contains(trimmedQuery, ignoreCase = true) &&
+                    archivedProjectsMap[thread.projectId]?.title?.contains(trimmedQuery, ignoreCase = true) != true &&
+                    thread.branch?.contains(trimmedQuery, ignoreCase = true) != true
+                ) continue
+                if (seen.add(thread.id)) count++
+            }
+            count
+        }
+    }
     val showSingleOnDemandArchived = !multiMachineMode &&
         filter == ThreadFilter.All &&
         slice.environment != null &&
         slice.connection == ConnectionStatus.Connected &&
         slice.shellLoaded &&
         displaySections.none { it.title == "Archived" }
-
-    val archivedShelfOpen = "Archived" in expanded
     val multiArchivedEntries = remember(
         multiMachineMode,
         archivedShelfOpen,
@@ -2272,7 +2303,7 @@ internal fun ThreadList(
                     item(key = "shelf:Archived-ondemand", contentType = "shelf") {
                         FoldedShelfRow(
                             title = "Archived",
-                            count = if (archivedLoaded || singleArchivedThreads.isNotEmpty()) singleArchivedThreads.size else null,
+                            count = if (archivedLoaded || singleArchivedCount > 0) singleArchivedCount else null,
                             open = archivedOpen,
                             loading = archivedLoading && !archivedOpen,
                             toggle = toggleArchived,

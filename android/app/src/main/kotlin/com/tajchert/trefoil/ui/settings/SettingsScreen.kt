@@ -141,6 +141,8 @@ import com.tajchert.trefoil.ui.platform.rememberPlatformClearCustomBackground
 import com.tajchert.trefoil.ui.platform.rememberPlatformClearCustomFont
 import com.tajchert.trefoil.ui.platform.rememberPlatformCustomBackgroundPicker
 import com.tajchert.trefoil.ui.platform.rememberPlatformCustomFontPicker
+import com.tajchert.trefoil.ui.platform.rememberPlatformEnsureCustomBackgroundLoaded
+import com.tajchert.trefoil.ui.platform.rememberPlatformEnsureCustomFontLoaded
 import com.tajchert.trefoil.ui.providerDisplayName
 import com.tajchert.trefoil.ui.resolveCodeFontFamily
 import com.tajchert.trefoil.ui.resolveUiFontFamily
@@ -1370,7 +1372,9 @@ private fun ThemeBackdropSettingsSection(
 
     SectionLabel(tr("Background & frosted glass", "自定义背景与磨砂玻璃"))
     SettingsCard {
-        BackgroundLivePreviewCard(appearance = appearance)
+        rememberPlatformEnsureCustomBackgroundLoaded()
+        var previewAppearance by remember(appearance) { mutableStateOf(appearance) }
+        BackgroundLivePreviewCard(appearance = previewAppearance)
         HorizontalDivider(color = c.line)
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
@@ -1394,7 +1398,7 @@ private fun ThemeBackdropSettingsSection(
                             val isSelected = appearance.backgroundTone == tone
                             val swatch = resolveBackgroundBaseColor(
                                 tone = tone,
-                                grayLevel = appearance.backgroundGrayLevel,
+                                grayLevel = previewAppearance.backgroundGrayLevel,
                                 isDark = c.isDark,
                                 themeBg = themeBaseBg,
                             )
@@ -1434,7 +1438,7 @@ private fun ThemeBackdropSettingsSection(
                 }
             }
             AnimatedVisibility(visible = appearance.backgroundTone == AppBackgroundTone.CustomGray) {
-                val grayLevel = appearance.backgroundGrayLevel.coerceIn(MIN_BG_GRAY_LEVEL, MAX_BG_GRAY_LEVEL)
+                val grayLevel = previewAppearance.backgroundGrayLevel.coerceIn(MIN_BG_GRAY_LEVEL, MAX_BG_GRAY_LEVEL)
                 val grayPct = ((grayLevel - MIN_BG_GRAY_LEVEL) / (MAX_BG_GRAY_LEVEL - MIN_BG_GRAY_LEVEL) * 100f)
                     .roundToInt()
                     .coerceIn(0, 100)
@@ -1468,7 +1472,12 @@ private fun ThemeBackdropSettingsSection(
                         value = grayLevel,
                         onValueChange = { raw ->
                             val snapped = ((raw * 100f).roundToInt() / 100f).coerceIn(MIN_BG_GRAY_LEVEL, MAX_BG_GRAY_LEVEL)
-                            actions.onUpdateAppearance(appearance.copy(backgroundGrayLevel = snapped))
+                            previewAppearance = previewAppearance.copy(backgroundGrayLevel = snapped)
+                        },
+                        onValueChangeFinished = {
+                            if (previewAppearance.backgroundGrayLevel != appearance.backgroundGrayLevel) {
+                                actions.onUpdateAppearance(appearance.copy(backgroundGrayLevel = previewAppearance.backgroundGrayLevel))
+                            }
                         },
                         valueRange = MIN_BG_GRAY_LEVEL..MAX_BG_GRAY_LEVEL,
                         colors = SliderDefaults.colors(
@@ -1643,9 +1652,9 @@ private fun ThemeBackdropSettingsSection(
             }
 
             AnimatedVisibility(visible = imageActive) {
-                val blurDp = appearance.backgroundBlurDp.coerceIn(MIN_BG_BLUR_DP, MAX_BG_BLUR_DP)
-                val frostGray = appearance.backgroundFrostGray.coerceIn(MIN_BG_FROST_GRAY, MAX_BG_FROST_GRAY)
-                val frostOpacity = appearance.backgroundFrostOpacity.coerceIn(MIN_BG_FROST_OPACITY, MAX_BG_FROST_OPACITY)
+                val blurDp = previewAppearance.backgroundBlurDp.coerceIn(MIN_BG_BLUR_DP, MAX_BG_BLUR_DP)
+                val frostGray = previewAppearance.backgroundFrostGray.coerceIn(MIN_BG_FROST_GRAY, MAX_BG_FROST_GRAY)
+                val frostOpacity = previewAppearance.backgroundFrostOpacity.coerceIn(MIN_BG_FROST_OPACITY, MAX_BG_FROST_OPACITY)
                 Column(
                     Modifier.padding(top = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1680,7 +1689,12 @@ private fun ThemeBackdropSettingsSection(
                             value = blurDp,
                             onValueChange = { raw ->
                                 val stepped = (raw.roundToInt().toFloat()).coerceIn(MIN_BG_BLUR_DP, MAX_BG_BLUR_DP)
-                                actions.onUpdateAppearance(appearance.copy(backgroundBlurDp = stepped))
+                                previewAppearance = previewAppearance.copy(backgroundBlurDp = stepped)
+                            },
+                            onValueChangeFinished = {
+                                if (previewAppearance.backgroundBlurDp != appearance.backgroundBlurDp) {
+                                    actions.onUpdateAppearance(appearance.copy(backgroundBlurDp = previewAppearance.backgroundBlurDp))
+                                }
                             },
                             valueRange = MIN_BG_BLUR_DP..MAX_BG_BLUR_DP,
                             colors = SliderDefaults.colors(
@@ -1721,7 +1735,12 @@ private fun ThemeBackdropSettingsSection(
                             value = frostGray,
                             onValueChange = { raw ->
                                 val stepped = ((raw * 20f).roundToInt() / 20f).coerceIn(MIN_BG_FROST_GRAY, MAX_BG_FROST_GRAY)
-                                actions.onUpdateAppearance(appearance.copy(backgroundFrostGray = stepped))
+                                previewAppearance = previewAppearance.copy(backgroundFrostGray = stepped)
+                            },
+                            onValueChangeFinished = {
+                                if (previewAppearance.backgroundFrostGray != appearance.backgroundFrostGray) {
+                                    actions.onUpdateAppearance(appearance.copy(backgroundFrostGray = previewAppearance.backgroundFrostGray))
+                                }
                             },
                             valueRange = MIN_BG_FROST_GRAY..MAX_BG_FROST_GRAY,
                             colors = SliderDefaults.colors(
@@ -1762,7 +1781,12 @@ private fun ThemeBackdropSettingsSection(
                             value = frostOpacity,
                             onValueChange = { raw ->
                                 val stepped = ((raw * 50f).roundToInt() / 50f).coerceIn(MIN_BG_FROST_OPACITY, MAX_BG_FROST_OPACITY)
-                                actions.onUpdateAppearance(appearance.copy(backgroundFrostOpacity = stepped))
+                                previewAppearance = previewAppearance.copy(backgroundFrostOpacity = stepped)
+                            },
+                            onValueChangeFinished = {
+                                if (previewAppearance.backgroundFrostOpacity != appearance.backgroundFrostOpacity) {
+                                    actions.onUpdateAppearance(appearance.copy(backgroundFrostOpacity = previewAppearance.backgroundFrostOpacity))
+                                }
                             },
                             valueRange = MIN_BG_FROST_OPACITY..MAX_BG_FROST_OPACITY,
                             colors = SliderDefaults.colors(
@@ -1776,13 +1800,13 @@ private fun ThemeBackdropSettingsSection(
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         TextButton(
                             onClick = {
-                                actions.onUpdateAppearance(
-                                    appearance.copy(
-                                        backgroundBlurDp = DEFAULT_BG_BLUR_DP,
-                                        backgroundFrostGray = DEFAULT_BG_FROST_GRAY,
-                                        backgroundFrostOpacity = DEFAULT_BG_FROST_OPACITY,
-                                    ),
+                                val reset = appearance.copy(
+                                    backgroundBlurDp = DEFAULT_BG_BLUR_DP,
+                                    backgroundFrostGray = DEFAULT_BG_FROST_GRAY,
+                                    backgroundFrostOpacity = DEFAULT_BG_FROST_OPACITY,
                                 )
+                                previewAppearance = reset
+                                actions.onUpdateAppearance(reset)
                             },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         ) {
@@ -2018,6 +2042,7 @@ private fun DisplayTypographySettingsSection(
                 }
             }
             var customFontError by remember { mutableStateOf<String?>(null) }
+            rememberPlatformEnsureCustomFontLoaded()
             val loadedCustomFont = platformCustomUiFontFamily()
             val hasCustomFont = loadedCustomFont != null
             val isCustomSelected = appearance.uiFont == AppUiFont.Custom && hasCustomFont

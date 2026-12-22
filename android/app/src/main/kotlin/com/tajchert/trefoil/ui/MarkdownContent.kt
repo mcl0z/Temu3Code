@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -35,6 +36,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -1320,6 +1322,8 @@ private fun MarkdownSegmentItem(
 }
 
 private const val TABLE_SKIP_MIN_INTRINSIC_CELLS = 60
+private const val TABLE_COLLAPSE_THRESHOLD = 14
+private const val TABLE_COLLAPSED_ROWS = 12
 private val TableOuterShape = RoundedCornerShape(10.dp)
 
 private class TableMeasureCache {
@@ -1398,8 +1402,15 @@ private fun MdTable(
     if (cols == 0) return
     val shape = TableOuterShape
     val cellStyle = TrefoilType.message.copy(fontSize = 13.5.sp, lineHeight = 19.sp)
-    val rowCount = table.rows.size + 1
+    val shouldCollapse = table.rows.size > TABLE_COLLAPSE_THRESHOLD
+    val tableKey = remember(table.header, cols) { "${table.header.joinToString("\u0000")}:$cols" }
+    var expanded by rememberSaveable(tableKey) { mutableStateOf(false) }
+    val isCollapsed = shouldCollapse && !expanded
+    val visibleDataRowCount = if (isCollapsed) TABLE_COLLAPSED_ROWS else table.rows.size
+    val hiddenRowCount = (table.rows.size - visibleDataRowCount).coerceAtLeast(0)
+    val rowCount = visibleDataRowCount + 1
     val wide = LocalConversationLayout.current.wide
+    val animationsOff = rememberAnimationsOff()
     var copiedKind by remember(table) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(copiedKind) {
@@ -1474,21 +1485,23 @@ private fun MdTable(
             Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
             Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
                 Layout(content = {
-                    for (r in 0 until rowCount) for (col in 0 until cols) {
-                        val header = r == 0
-                        val raw = if (header) table.header[col] else table.rows[r - 1][col]
-                        val align = table.align.getOrElse(col) { MdAlign.Start }
-                        MdTableCell(
-                            raw = raw,
-                            header = header,
-                            stripedRow = !header && r % 2 == 0,
-                            align = align,
-                            lastCol = col == cols - 1,
-                            lastRow = r == rowCount - 1,
-                            cellStyle = cellStyle,
-                            resolvedCellColor = resolvedCellColor,
-                            mutedTone = mutedTone,
-                        )
+                    for (r in 0 until rowCount) key(r) {
+                        for (col in 0 until cols) {
+                            val header = r == 0
+                            val raw = if (header) table.header[col] else table.rows[r - 1][col]
+                            val align = table.align.getOrElse(col) { MdAlign.Start }
+                            MdTableCell(
+                                raw = raw,
+                                header = header,
+                                stripedRow = !header && r % 2 == 0,
+                                align = align,
+                                lastCol = col == cols - 1,
+                                lastRow = r == rowCount - 1,
+                                cellStyle = cellStyle,
+                                resolvedCellColor = resolvedCellColor,
+                                mutedTone = mutedTone,
+                            )
+                        }
                     }
                 }) { measurables, _ ->
                     val prevNatural = measureCache.naturalWidths
@@ -1510,14 +1523,14 @@ private fun MdTable(
                     val heights: IntArray
                     if (canIncremental) {
                         var dirtyStartRow = prevRowCount
-                        val checkCount = minOf(prevRows.size, table.rows.size)
+                        val checkCount = minOf(prevRows.size, visibleDataRowCount)
                         for (i in 0 until checkCount) {
                             if (prevRows[i] !== table.rows[i] && prevRows[i] != table.rows[i]) {
                                 dirtyStartRow = i + 1
                                 break
                             }
                         }
-                        if (dirtyStartRow >= rowCount) {
+                        if (dirtyStartRow >= rowCount && prevRowCount == rowCount) {
                             widths = prevWidths!!
                             heights = prevHeights!!
                         } else {
@@ -1551,16 +1564,21 @@ private fun MdTable(
                                     if (r < dirtyStartRow) prevHeights[r]
                                     else (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(fitted[col]) }
                                 }
-                            } else {
+                            } else if (widthsChanged) {
                                 IntArray(rowCount) { r ->
                                     (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(fitted[col]) }
+                                }
+                            } else {
+                                IntArray(rowCount) { r ->
+                                    if (r < prevHeights!!.size) prevHeights[r]
+                                    else (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(fitted[col]) }
                                 }
                             }
                             measureCache.naturalWidths = updatedNatural
                             measureCache.widths = fitted
                             measureCache.heights = updatedHeights
                             measureCache.rowCount = rowCount
-                            measureCache.lastRows = table.rows
+                            measureCache.lastRows = if (isCollapsed) table.rows.take(visibleDataRowCount) else table.rows
                             measureCache.measuredStreaming = true
                             widths = fitted
                             heights = updatedHeights
@@ -1594,7 +1612,7 @@ private fun MdTable(
                         measureCache.widths = fitted
                         measureCache.heights = measuredHeights
                         measureCache.rowCount = rowCount
-                        measureCache.lastRows = table.rows
+                        measureCache.lastRows = if (isCollapsed) table.rows.take(visibleDataRowCount) else table.rows
                         measureCache.measuredStreaming = streaming
                         widths = fitted
                         heights = measuredHeights
@@ -1608,6 +1626,39 @@ private fun MdTable(
                             y += heights[r]
                         }
                     }
+                }
+            }
+            if (shouldCollapse) {
+                Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
+                val chevronRotation = animateFloatAsState(
+                    targetValue = if (expanded) 180f else 0f,
+                    animationSpec = tween(durationMillis = if (animationsOff) 0 else 180, easing = ComposerEmphasizedDecelerate),
+                    label = "table-collapse-chevron",
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 36.dp)
+                        .background(c.s2.copy(alpha = 0.4f))
+                        .handPointer()
+                        .clickable(role = Role.Button) { expanded = !expanded }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val toggleText = if (expanded) {
+                        tr("Collapse table", "收起表格")
+                    } else {
+                        tr("Show $hiddenRowCount more rows", "展开剩余 $hiddenRowCount 行")
+                    }
+                    Text(toggleText, style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.accent)
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        imageVector = TfIcons.ChevronDown,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp).graphicsLayer { rotationZ = chevronRotation.value },
+                        tint = c.accent,
+                    )
                 }
             }
         }

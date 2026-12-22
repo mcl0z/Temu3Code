@@ -422,7 +422,9 @@ internal fun Conversation(
     }
     var pendingComposerFocus by remember(state.environment?.id, composerKey) { mutableStateOf(false) }
     // Whether the active run has already ended, needed before the compaction state is resolved.
-    val turnEnded = state.runs.firstOrNull { it.id == state.activeRunId }?.turnEnded == true
+    val turnEnded = remember(state.runs, state.activeRunId) {
+        state.runs.firstOrNull { it.id == state.activeRunId }?.turnEnded == true
+    }
     val compactionUi = remember(draft, state.activities, state.messages, state.activeRunId, submitted, turnEnded) {
         resolveCompactionUiState(draft, state.activities, state.messages, state.activeRunId, submitted, turnEnded)
     }
@@ -661,7 +663,9 @@ internal fun Conversation(
         }
     }
     val roster = remember(state.runs, effectiveAgents, draft) { if (draft == null) subagentRoster(state.runs, effectiveAgents) else null }
-    val streaming = remember(state.messages) { state.messages.any { it.streaming } }
+    val streaming = remember(state.messages) {
+        state.messages.lastOrNull()?.streaming == true || state.messages.any { it.streaming }
+    }
     val liveTurn = remember(entries, state.activeRunId, roster, effectiveAgents, streaming, state.requests.isNotEmpty(), turnEnded) {
         liveTurnLayout(entries, state.activeRunId, roster, effectiveAgents, streaming, state.requests.isNotEmpty(), turnEnded)
     }
@@ -674,8 +678,14 @@ internal fun Conversation(
     var turnWindow by remember(currentEnvId, composerKey) { mutableStateOf(TurnWindowState()) }
     val turnCountMemo = remember(currentEnvId, composerKey) { TurnCountMemo() }
     val turnCount = remember(turnCountMemo, entries) { turnCountMemo.resolve(entries) }
-    val liveIndex = remember(entries, state.activeRunId, liveTurn.headerIndex) { liveTimelineIndex(entries, state.activeRunId, liveTurn.headerIndex) }
-    val window = remember(entries, turnWindow, turnCount, liveIndex) { windowConversationTimeline(entries, turnWindow.visibleTurns(turnCount), liveIndex) }
+    val liveIndexMemo = remember(currentEnvId, composerKey) { LiveTimelineIndexMemo() }
+    val liveIndex = remember(liveIndexMemo, entries, state.activeRunId, liveTurn.headerIndex) {
+        liveIndexMemo.resolve(entries, state.activeRunId, liveTurn.headerIndex)
+    }
+    val timelineWindowMemo = remember(currentEnvId, composerKey) { TimelineWindowMemo() }
+    val window = remember(timelineWindowMemo, entries, turnWindow, turnCount, liveIndex) {
+        timelineWindowMemo.resolve(entries, turnWindow.visibleTurns(turnCount), liveIndex)
+    }
     // Record what is on screen: the first load, rewinds, and live work that widened the window (so it stays put after).
     SideEffect { turnWindow.settled(turnCount, window).let { if (it != turnWindow) turnWindow = it } }
     val shown = window.visible
@@ -5329,6 +5339,110 @@ private class TurnCountMemo {
         lastEntries = entries
         lastCount = count
         return count
+    }
+}
+
+/**
+ * Memoizes [liveTimelineIndex] across streaming tail updates when only the trailing entry instance
+ * changed without altering its run ownership or streaming flag.
+ */
+private class LiveTimelineIndexMemo {
+    private var lastEntries: List<ConversationEntry> = emptyList()
+    private var lastActiveRunId: String? = null
+    private var lastHeaderIndex: Int? = null
+    private var lastResult: Int? = null
+
+    fun resolve(
+        entries: List<ConversationEntry>,
+        activeRunId: String?,
+        headerIndex: Int?,
+    ): Int? {
+        val prev = lastEntries
+        if (prev === entries && lastActiveRunId == activeRunId && lastHeaderIndex == headerIndex) {
+            return lastResult
+        }
+        val size = entries.size
+        if (size > 0 &&
+            prev.size == size &&
+            lastActiveRunId == activeRunId &&
+            lastHeaderIndex == headerIndex
+        ) {
+            val lastIdx = size - 1
+            val prevLast = prev[lastIdx]
+            val nextLast = entries[lastIdx]
+            val sameStreaming = (prevLast as? ConversationEntry.Message)?.message?.streaming ==
+                (nextLast as? ConversationEntry.Message)?.message?.streaming
+            val sameRun = activeRunId == null ||
+                prevLast.belongsToRunId(activeRunId) == nextLast.belongsToRunId(activeRunId)
+            if (sameStreaming && sameRun && samePrefixRefsFromEnd(prev, entries, lastIdx)) {
+                lastEntries = entries
+                return lastResult
+            }
+        }
+        val result = liveTimelineIndex(entries, activeRunId, headerIndex)
+        lastEntries = entries
+        lastActiveRunId = activeRunId
+        lastHeaderIndex = headerIndex
+        lastResult = result
+        return result
+    }
+}
+
+private fun ConversationEntry.belongsToRunId(runId: String): Boolean = when (this) {
+    is ConversationEntry.Message -> message.runId == runId
+    is ConversationEntry.Activities -> activities.any { it.runId == runId }
+    is ConversationEntry.HtmlRender -> activity.runId == runId
+    is ConversationEntry.Work -> this.runId == runId
+}
+
+/**
+ * Reuses the computed [TimelineWindow] metadata across streaming tail updates when only the
+ * trailing entry instance changed and `entries.size`, `liveIndex`, and visible turn bounds are
+ * unchanged, avoiding per-frame `entries.indices.filter` allocations.
+ */
+private class TimelineWindowMemo {
+    private var lastEntries: List<ConversationEntry> = emptyList()
+    private var lastVisibleTurns: Int = -1
+    private var lastKeepFrom: Int? = null
+    private var lastWindow: TimelineWindow = TimelineWindow(emptyList(), 0, 0)
+
+    fun resolve(
+        entries: List<ConversationEntry>,
+        visibleTurns: Int,
+        keepFrom: Int?,
+    ): TimelineWindow {
+        val prev = lastEntries
+        if (prev === entries && lastVisibleTurns == visibleTurns && lastKeepFrom == keepFrom) {
+            return lastWindow
+        }
+        val size = entries.size
+        if (size > 0 &&
+            prev.size == size &&
+            lastVisibleTurns == visibleTurns &&
+            lastKeepFrom == keepFrom
+        ) {
+            val lastIdx = size - 1
+            if (prev[lastIdx].startsUserTurn == entries[lastIdx].startsUserTurn &&
+                samePrefixRefsFromEnd(prev, entries, lastIdx)
+            ) {
+                val hidden = lastWindow.hiddenCount
+                val visible = if (hidden == 0) entries else entries.subList(hidden, size)
+                val patched = if (lastWindow.visible === visible) {
+                    lastWindow
+                } else {
+                    TimelineWindow(visible, hidden, lastWindow.hiddenTurns)
+                }
+                lastEntries = entries
+                lastWindow = patched
+                return patched
+            }
+        }
+        val fresh = windowConversationTimeline(entries, visibleTurns, keepFrom)
+        lastEntries = entries
+        lastVisibleTurns = visibleTurns
+        lastKeepFrom = keepFrom
+        lastWindow = fresh
+        return fresh
     }
 }
 

@@ -32,7 +32,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import android.net.Uri
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -90,6 +92,7 @@ import com.tajchert.trefoil.downloads.DownloadFileActions
 import android.widget.Toast
 
 class MainActivity : ComponentActivity() {
+    private var crashLaunchTriggered = false
     private var usageRequest by mutableStateOf<Pair<Long, UsageWidgetTab>?>(null)
     private fun handleUsageIntent(intent: Intent?) {
         parseUsageWidgetIntent(intent)?.let { usageRequest = ((usageRequest?.first ?: 0) + 1) to it }
@@ -255,6 +258,7 @@ class MainActivity : ComponentActivity() {
         super.onTrimMemory(level)
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             com.tajchert.trefoil.ui.platform.clearPlatformImageCaches()
+            model.fileDownloads.images.clearCache()
         }
     }
     override fun onDestroy() {
@@ -266,10 +270,18 @@ class MainActivity : ComponentActivity() {
         CrashReportStore.install(applicationContext)
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) {
-            val pendingCrash = CrashReportStore.peekPendingCrash(this)
-            if (pendingCrash != null && CrashReportStore.launchCrashActivity(this, pendingCrash)) {
-                finish()
-                return
+            lifecycleScope.launch(Dispatchers.IO) {
+                val pendingCrash = CrashReportStore.peekPendingCrash(applicationContext) ?: return@launch
+                withContext(Dispatchers.Main) {
+                    if (!crashLaunchTriggered && !isFinishing && !isDestroyed) {
+                        crashLaunchTriggered = true
+                        if (CrashReportStore.launchCrashActivity(this@MainActivity, pendingCrash)) {
+                            finish()
+                        } else {
+                            crashLaunchTriggered = false
+                        }
+                    }
+                }
             }
         }
         // Synchronize watch mode before onStart()/model.resume() runs so cold-start skips phone-only probes/caches.
@@ -1020,14 +1032,6 @@ private fun ProvideStandardLocals(
     hostAnimationsPaused: Boolean,
     content: @Composable () -> Unit,
 ) {
-    val mcpSignInState by model.mcpSignIn.state.collectAsStateWithLifecycle()
-    val mcpSignInUi = remember(mcpSignInState, environmentId, connection, canManageProviders, model) {
-        val snapshot = model.state.value.let { cur ->
-            if (cur.environment?.id == environmentId && cur.connection == connection && cur.canManageProviders == canManageProviders) cur
-            else cur.copy(connection = connection, canManageProviders = canManageProviders)
-        }
-        mcpSignInUi(mcpSignInState, snapshot, model.mcpSignIn)
-    }
     val conversationExtrasUi = remember(model) {
         ConversationExtrasUi(
             onSetRuntimeMode = model::setRuntimeMode,
@@ -1054,6 +1058,62 @@ private fun ProvideStandardLocals(
             onUnarchiveThread = { target -> model.threadAction(target, com.tajchert.trefoil.core.model.ThreadAction.Unarchive, null) },
         )
     }
+    val threadEnvModeUi = remember(model) {
+        com.tajchert.trefoil.ui.ThreadEnvModeUi(onSetEnvMode = model::setEnvMode)
+    }
+    val openMcpSettings = remember(model) { model.mcpSettings::open }
+    CompositionLocalProvider(
+        LocalMcpSettings provides openMcpSettings,
+        LocalConversationExtras provides conversationExtrasUi,
+        com.tajchert.trefoil.ui.LocalThreadEnvModeUi provides threadEnvModeUi,
+        com.tajchert.trefoil.ui.LocalHostAnimationsPaused provides hostAnimationsPaused,
+    ) {
+        ProvideMcpSignInLocal(model, environmentId, connection, canManageProviders) {
+            ProvideServerUpdateLocal(model) {
+                ProvideProviderUpdateLocal(model) {
+                    ProvideThreadIconsLocal(model) {
+                        ProvidePromptTemplatesLocal(model) {
+                            ProvideInboxLocal(model) {
+                                ProvideMachineExtrasLocal(model) {
+                                    ProvidePendingAnswerLocal(model) {
+                                        ProvideThreadBrowserLocal(model) {
+                                            ProvideThreadReadLocal(model, content)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProvideMcpSignInLocal(
+    model: TrefoilViewModel,
+    environmentId: String?,
+    connection: com.tajchert.trefoil.core.model.ConnectionStatus,
+    canManageProviders: Boolean,
+    content: @Composable () -> Unit,
+) {
+    val mcpSignInState by model.mcpSignIn.state.collectAsStateWithLifecycle()
+    val mcpSignInUi = remember(mcpSignInState, environmentId, connection, canManageProviders, model) {
+        val snapshot = model.state.value.let { cur ->
+            if (cur.environment?.id == environmentId && cur.connection == connection && cur.canManageProviders == canManageProviders) cur
+            else cur.copy(connection = connection, canManageProviders = canManageProviders)
+        }
+        mcpSignInUi(mcpSignInState, snapshot, model.mcpSignIn)
+    }
+    CompositionLocalProvider(LocalMcpSignIn provides mcpSignInUi, content = content)
+}
+
+@Composable
+private fun ProvidePromptTemplatesLocal(
+    model: TrefoilViewModel,
+    content: @Composable () -> Unit,
+) {
     val promptTemplates by model.promptTemplates.collectAsStateWithLifecycle()
     val promptTemplateChipsVisible by model.promptTemplateChipsVisible.collectAsStateWithLifecycle()
     val promptTemplatesUi = remember(promptTemplates, promptTemplateChipsVisible, model) {
@@ -1067,6 +1127,14 @@ private fun ProvideStandardLocals(
             onResetDefaults = model::resetPromptTemplates,
         )
     }
+    CompositionLocalProvider(LocalPromptTemplates provides promptTemplatesUi, content = content)
+}
+
+@Composable
+private fun ProvideInboxLocal(
+    model: TrefoilViewModel,
+    content: @Composable () -> Unit,
+) {
     val inboxAggregation by model.inbox.collectAsStateWithLifecycle()
     val inboxRefreshing by model.inboxRefreshing.collectAsStateWithLifecycle()
     val inboxOpening by model.inboxOpening.collectAsStateWithLifecycle()
@@ -1100,6 +1168,14 @@ private fun ProvideStandardLocals(
             onConnectMachine = model::selectMachine,
         )
     }
+    CompositionLocalProvider(LocalInboxUi provides inboxUi, content = content)
+}
+
+@Composable
+private fun ProvideMachineExtrasLocal(
+    model: TrefoilViewModel,
+    content: @Composable () -> Unit,
+) {
     val hostResources by model.hostResources.collectAsStateWithLifecycle()
     val pinnedEnvironmentIds by model.pinnedEnvironmentIds.collectAsStateWithLifecycle()
     val providerActionBusy by model.providerActionBusy.collectAsStateWithLifecycle()
@@ -1122,6 +1198,14 @@ private fun ProvideStandardLocals(
             onUpdateAllProviders = model::updateAllProviders,
         )
     }
+    CompositionLocalProvider(com.tajchert.trefoil.ui.LocalMachineExtras provides machineExtrasUi, content = content)
+}
+
+@Composable
+private fun ProvideThreadBrowserLocal(
+    model: TrefoilViewModel,
+    content: @Composable () -> Unit,
+) {
     val pinnedBrowserHeaderThreads by model.pinnedBrowserHeaderThreads.collectAsStateWithLifecycle()
     val hiddenBrowserHeaderThreads by model.hiddenBrowserHeaderThreads.collectAsStateWithLifecycle()
     val threadBrowserUi = remember(pinnedBrowserHeaderThreads, hiddenBrowserHeaderThreads, model) {
@@ -1132,6 +1216,14 @@ private fun ProvideStandardLocals(
             onJumpToThread = model::selectThread,
         )
     }
+    CompositionLocalProvider(com.tajchert.trefoil.ui.screens.LocalThreadBrowserUi provides threadBrowserUi, content = content)
+}
+
+@Composable
+private fun ProvideThreadReadLocal(
+    model: TrefoilViewModel,
+    content: @Composable () -> Unit,
+) {
     val threadReadWatermarks by model.threadReadWatermarks.collectAsStateWithLifecycle()
     val recentUnreadPromotions by model.recentUnreadPromotions.collectAsStateWithLifecycle()
     val threadReadUi = remember(threadReadWatermarks, recentUnreadPromotions, model) {
@@ -1142,6 +1234,14 @@ private fun ProvideStandardLocals(
             onPromoteUnreadToRecent = model::promoteUnreadToRecent,
         )
     }
+    CompositionLocalProvider(com.tajchert.trefoil.ui.LocalThreadReadUi provides threadReadUi, content = content)
+}
+
+@Composable
+private fun ProvidePendingAnswerLocal(
+    model: TrefoilViewModel,
+    content: @Composable () -> Unit,
+) {
     val answersPending by model.answersPending.collectAsStateWithLifecycle()
     val pendingAnswerUi = remember(answersPending, model) {
         com.tajchert.trefoil.ui.PendingAnswerUi(
@@ -1149,9 +1249,14 @@ private fun ProvideStandardLocals(
             pendingIds = answersPending,
         )
     }
-    val threadEnvModeUi = remember(model) {
-        com.tajchert.trefoil.ui.ThreadEnvModeUi(onSetEnvMode = model::setEnvMode)
-    }
+    CompositionLocalProvider(com.tajchert.trefoil.ui.LocalPendingAnswerUi provides pendingAnswerUi, content = content)
+}
+
+@Composable
+private fun ProvideThreadIconsLocal(
+    model: TrefoilViewModel,
+    content: @Composable () -> Unit,
+) {
     val threadIcons by model.threadIcons.collectAsStateWithLifecycle()
     val threadIconStore = remember(threadIcons, model) {
         ThreadIconStoreUi(
@@ -1161,7 +1266,14 @@ private fun ProvideStandardLocals(
             onImportImage = model::importThreadIconImage,
         )
     }
-    val openMcpSettings = remember(model) { model.mcpSettings::open }
+    CompositionLocalProvider(LocalThreadIcons provides threadIconStore, content = content)
+}
+
+@Composable
+private fun ProvideServerUpdateLocal(
+    model: TrefoilViewModel,
+    content: @Composable () -> Unit,
+) {
     val serverUpdateView by model.serverUpdate.state.collectAsStateWithLifecycle()
     val serverMaintenance by model.serverUpdate.maintenance.collectAsStateWithLifecycle()
     val serverUpdateActions = remember(model) {
@@ -1170,6 +1282,14 @@ private fun ProvideStandardLocals(
     val serverUpdateUi = remember(serverUpdateView, serverMaintenance, serverUpdateActions) {
         ServerUpdateUi(serverUpdateView, serverMaintenance, serverUpdateActions)
     }
+    CompositionLocalProvider(LocalServerUpdate provides serverUpdateUi, content = content)
+}
+
+@Composable
+private fun ProvideProviderUpdateLocal(
+    model: TrefoilViewModel,
+    content: @Composable () -> Unit,
+) {
     val providerUpdateView by model.providerUpdate.state.collectAsStateWithLifecycle()
     val providerUpdateActions = remember(model) {
         ProviderUpdateActions(model.providerUpdate::update, model.providerUpdate::updateAll, model.providerUpdate::dismiss)
@@ -1177,23 +1297,7 @@ private fun ProvideStandardLocals(
     val providerUpdateUi = remember(providerUpdateView, providerUpdateActions) {
         ProviderUpdateUi(providerUpdateView, providerUpdateActions)
     }
-    CompositionLocalProvider(
-        LocalMcpSignIn provides mcpSignInUi,
-        LocalMcpSettings provides openMcpSettings,
-        LocalServerUpdate provides serverUpdateUi,
-        LocalProviderUpdate provides providerUpdateUi,
-        LocalConversationExtras provides conversationExtrasUi,
-        LocalThreadIcons provides threadIconStore,
-        LocalPromptTemplates provides promptTemplatesUi,
-        LocalInboxUi provides inboxUi,
-        com.tajchert.trefoil.ui.LocalMachineExtras provides machineExtrasUi,
-        com.tajchert.trefoil.ui.LocalPendingAnswerUi provides pendingAnswerUi,
-        com.tajchert.trefoil.ui.LocalThreadEnvModeUi provides threadEnvModeUi,
-        com.tajchert.trefoil.ui.screens.LocalThreadBrowserUi provides threadBrowserUi,
-        com.tajchert.trefoil.ui.LocalThreadReadUi provides threadReadUi,
-        com.tajchert.trefoil.ui.LocalHostAnimationsPaused provides hostAnimationsPaused,
-        content = content,
-    )
+    CompositionLocalProvider(LocalProviderUpdate provides providerUpdateUi, content = content)
 }
 
 @Composable

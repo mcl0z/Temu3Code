@@ -39,6 +39,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -46,7 +47,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,7 +64,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.ConnectionStatus
 import com.tajchert.trefoil.core.model.ThreadAction
 import com.tajchert.trefoil.core.model.ThreadSummary
@@ -98,6 +97,7 @@ enum class SwipeAction(val key: String, val labelEn: String, val labelZh: String
 }
 
 /** This device's row swipe gestures. Both default to [SwipeAction.None]. */
+@Immutable
 data class SwipeActions(
     val right: SwipeAction = SwipeAction.None,
     val left: SwipeAction = SwipeAction.None,
@@ -110,11 +110,11 @@ internal class RowSwipe(
     val run: () -> Unit,
 )
 
-private fun isThreadRowWritable(state: ClientState, thread: ThreadSummary): Boolean {
+private fun isThreadRowWritable(env: ThreadRowEnv, thread: ThreadSummary): Boolean {
     val isArchived = thread.archived || thread.archivedAt != null
-    return state.canWriteThreads &&
-        state.connection == ConnectionStatus.Connected &&
-        !state.busy &&
+    return env.canWriteThreads &&
+        env.connection == ConnectionStatus.Connected &&
+        !env.busy &&
         thread.deletedAt == null &&
         !isArchived
 }
@@ -125,25 +125,28 @@ private fun isThreadRowWritable(state: ClientState, thread: ThreadSummary): Bool
  */
 @Composable
 internal fun ThreadSwipeRow(
-    state: ClientState,
+    env: ThreadRowEnv,
     thread: ThreadSummary,
     swipes: SwipeActions,
     onAction: (ThreadTarget, ThreadAction, String?) -> Unit,
     content: @Composable () -> Unit,
 ) {
-    val environmentId = state.environment?.id
+    val environmentId = env.environmentId
     if (environmentId == null || swipes == SwipeActions()) {
         content()
         return
     }
     val target = ThreadTarget(environmentId, thread.id)
-    var rename by rememberSaveable { mutableStateOf(false) }
-    var title by rememberSaveable(thread.title) { mutableStateOf(thread.title) }
-    var snooze by rememberSaveable { mutableStateOf(false) }
-    var customSnooze by rememberSaveable { mutableStateOf(false) }
+    var rename by remember { mutableStateOf(false) }
+    var title by remember(thread.title) { mutableStateOf(thread.title) }
+    var snooze by remember { mutableStateOf(false) }
+    var customSnooze by remember { mutableStateOf(false) }
+    val snoozedUntilInstant = remember(thread.snoozedUntil) {
+        thread.snoozedUntil?.let { runCatching { Instant.parse(it) }.getOrNull() }
+    }
     val clipboard = LocalClipboardManager.current
-    val writable = isThreadRowWritable(state, thread)
-    val configured = writable && state.threadActionsConfigured
+    val writable = isThreadRowWritable(env, thread)
+    val configured = writable && env.threadActionsConfigured
 
     fun rowSwipe(action: SwipeAction): RowSwipe? = when (action) {
         SwipeAction.None -> null
@@ -163,7 +166,7 @@ internal fun ThreadSwipeRow(
                 onAction(target, if (pinned) ThreadAction.Unpin else ThreadAction.Pin, null)
             }.takeIf { configured }
         }
-        SwipeAction.Snooze -> if (runCatching { Instant.parse(thread.snoozedUntil).isAfter(Instant.now()) }.getOrDefault(false)) {
+        SwipeAction.Snooze -> if (snoozedUntilInstant?.isAfter(Instant.now()) == true) {
             RowSwipe(label = l10n("Wake", "唤醒"), icon = TfIcons.Clock) {
                 onAction(target, ThreadAction.Wake, null)
             }.takeIf { configured }

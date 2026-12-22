@@ -10,6 +10,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,14 +19,16 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -78,6 +81,7 @@ internal sealed interface PrHtmlSource {
 }
 
 /** One page of artifacts of one pull request, the expanded rows and the HTML sources read so far. [page] is the one shown. */
+@Immutable
 internal data class PrArtifactsState(
     val supported: Boolean = false,
     val page: Int = 1,
@@ -196,92 +200,103 @@ internal fun PullRequestArtifacts(
     modifier: Modifier = Modifier,
 ) {
     val c = Tf.colors
-    Column(
-        modifier
+    LazyColumn(
+        modifier = modifier
             .fillMaxSize()
-            .background(c.screenBg)
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .background(c.screenBg),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         when {
-            state.error != null && !state.loaded -> Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                color = c.s1,
-                border = BorderStroke(0.5.dp, c.red.copy(alpha = 0.4f)),
-            ) {
-                Column(
-                    Modifier.fillMaxWidth().padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+            state.error != null && !state.loaded -> item(key = "error-initial", contentType = "error") {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = c.s1,
+                    border = BorderStroke(0.5.dp, c.red.copy(alpha = 0.4f)),
                 ) {
-                    Text(state.error, style = TrefoilType.preview, color = c.red)
-                    if (live) {
-                        TextButton(onClick = onRetry) {
-                            Text(tr("Retry", "重试"), color = c.accent)
+                    Column(
+                        Modifier.fillMaxWidth().padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(state.error, style = TrefoilType.preview, color = c.red)
+                        if (live) {
+                            TextButton(onClick = onRetry) {
+                                Text(tr("Retry", "重试"), color = c.accent)
+                            }
                         }
                     }
                 }
             }
-            !state.loaded -> Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                color = c.s1,
-                border = BorderStroke(0.5.dp, c.line.copy(alpha = 0.6f)),
-            ) {
-                if (live) {
-                    Column(
-                        Modifier.fillMaxWidth().padding(vertical = 24.dp, horizontal = 16.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Md3ContainedLoadingIndicator()
+            !state.loaded -> item(key = "loading", contentType = "loading") {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = c.s1,
+                    border = BorderStroke(0.5.dp, c.line.copy(alpha = 0.6f)),
+                ) {
+                    if (live) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(vertical = 24.dp, horizontal = 16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Md3ContainedLoadingIndicator()
+                            Text(
+                                tr("Loading artifacts…", "正在加载产物…"),
+                                style = TrefoilType.meta,
+                                color = c.muted,
+                            )
+                        }
+                    } else {
                         Text(
-                            tr("Loading artifacts…", "正在加载产物…"),
+                            tr("Offline. Reconnect to load artifacts.", "当前离线，重新连接后可加载产物。"),
+                            modifier = Modifier.padding(16.dp),
                             style = TrefoilType.meta,
                             color = c.muted,
+                            textAlign = TextAlign.Center,
                         )
                     }
-                } else {
+                }
+            }
+            state.items.isEmpty() -> item(key = "empty", contentType = "empty") {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = c.s1,
+                    border = BorderStroke(0.5.dp, c.line.copy(alpha = 0.6f)),
+                ) {
                     Text(
-                        tr("Offline. Reconnect to load artifacts.", "当前离线，重新连接后可加载产物。"),
-                        modifier = Modifier.padding(16.dp),
+                        tr("No artifacts on this page.", "当前页暂无产物。"),
+                        modifier = Modifier.padding(20.dp),
                         style = TrefoilType.meta,
                         color = c.muted,
                         textAlign = TextAlign.Center,
                     )
                 }
             }
-            state.items.isEmpty() -> Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                color = c.s1,
-                border = BorderStroke(0.5.dp, c.line.copy(alpha = 0.6f)),
-            ) {
-                Text(
-                    tr("No artifacts on this page.", "当前页暂无产物。"),
-                    modifier = Modifier.padding(20.dp),
-                    style = TrefoilType.meta,
-                    color = c.muted,
-                    textAlign = TextAlign.Center,
-                )
-            }
             else -> {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    RollingNumericText(
-                        text = if (state.items.size == 1) tr("1 artifact", "1 个产物") else tr("${state.items.size} artifacts", "${state.items.size} 个产物"),
-                        style = TrefoilType.meta,
-                        color = c.muted,
-                    )
-                    if (state.loading) {
-                        WorkingSpinner(size = 14.dp, color = c.accent)
+                item(key = "count-header", contentType = "header") {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        RollingNumericText(
+                            text = if (state.items.size == 1) tr("1 artifact", "1 个产物") else tr("${state.items.size} artifacts", "${state.items.size} 个产物"),
+                            style = TrefoilType.meta,
+                            color = c.muted,
+                        )
+                        if (state.loading) {
+                            WorkingSpinner(size = 14.dp, color = c.accent)
+                        }
                     }
                 }
-                state.items.forEach { item ->
+                items(
+                    items = state.items,
+                    key = { it.number },
+                    contentType = { "artifact" },
+                ) { item ->
                     ArtifactCard(
                         item = item,
                         expanded = item.number in state.expanded,
@@ -295,65 +310,71 @@ internal fun PullRequestArtifacts(
             }
         }
         if (state.loaded && (state.page > 1 || state.hasNextPage)) {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                color = c.s1,
-                border = BorderStroke(0.5.dp, c.line.copy(alpha = 0.6f)),
-            ) {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+            item(key = "pager", contentType = "pager") {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = c.s1,
+                    border = BorderStroke(0.5.dp, c.line.copy(alpha = 0.6f)),
                 ) {
-                    TextButton(
-                        onClick = { onPage(state.page - 1) },
-                        enabled = live && state.page > 1 && !state.loading,
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            tr("Previous", "上一页"),
-                            color = if (live && state.page > 1) c.accent else c.muted,
-                        )
-                    }
-                    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                        RollingNumericText(
-                            text = tr("Page ${state.page}", "第 ${state.page} 页"),
-                            style = TrefoilType.meta,
-                            color = c.muted,
-                        )
-                    }
-                    TextButton(
-                        onClick = { onPage(state.page + 1) },
-                        enabled = live && state.hasNextPage && !state.loading,
-                    ) {
-                        Text(
-                            tr("Next", "下一页"),
-                            color = if (live && state.hasNextPage) c.accent else c.muted,
-                        )
-                    }
-                }
-            }
-        }
-        if (state.loaded && state.error != null) {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                color = c.s2,
-                border = BorderStroke(0.5.dp, c.red.copy(alpha = 0.35f)),
-            ) {
-                Row(
-                    Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(state.error, Modifier.weight(1f), style = TrefoilType.meta, color = c.red)
-                    if (live) {
-                        TextButton(onClick = onRetry) {
-                            Text(tr("Retry", "重试"), color = c.accent)
+                        TextButton(
+                            onClick = { onPage(state.page - 1) },
+                            enabled = live && state.page > 1 && !state.loading,
+                        ) {
+                            Text(
+                                tr("Previous", "上一页"),
+                                color = if (live && state.page > 1) c.accent else c.muted,
+                            )
+                        }
+                        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                            RollingNumericText(
+                                text = tr("Page ${state.page}", "第 ${state.page} 页"),
+                                style = TrefoilType.meta,
+                                color = c.muted,
+                            )
+                        }
+                        TextButton(
+                            onClick = { onPage(state.page + 1) },
+                            enabled = live && state.hasNextPage && !state.loading,
+                        ) {
+                            Text(
+                                tr("Next", "下一页"),
+                                color = if (live && state.hasNextPage) c.accent else c.muted,
+                            )
                         }
                     }
                 }
             }
         }
-        Spacer(Modifier.height(6.dp))
+        if (state.loaded && state.error != null) {
+            item(key = "error-loaded", contentType = "error") {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = c.s2,
+                    border = BorderStroke(0.5.dp, c.red.copy(alpha = 0.35f)),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(state.error, Modifier.weight(1f), style = TrefoilType.meta, color = c.red)
+                        if (live) {
+                            TextButton(onClick = onRetry) {
+                                Text(tr("Retry", "重试"), color = c.accent)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        item(key = "bottom-spacer", contentType = "spacer") {
+            Spacer(Modifier.height(6.dp))
+        }
     }
 }
 

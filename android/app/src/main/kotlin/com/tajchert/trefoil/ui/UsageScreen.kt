@@ -77,6 +77,24 @@ import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
 import com.tajchert.trefoil.ui.platform.platformBestDateTimePattern
 
+@Immutable
+private data class UsageScreenSlice(
+    val environmentName: String?,
+    val connection: ConnectionStatus,
+    val providers: List<ProviderInstance>,
+    val canReadUsage: Boolean,
+    val canManageProviders: Boolean,
+    val usageAccessAnswers: Map<String, String>?,
+) {
+    fun toClientState(): ClientState = ClientState(
+        connection = connection,
+        providers = providers,
+        canReadUsage = canReadUsage,
+        canManageProviders = canManageProviders,
+        usageAccessAnswers = usageAccessAnswers,
+    )
+}
+
 /**
  * Full-pane "Limits & usage" page: Limits | Cost | Tokens for the connected environment.
  * Limits come from [ClientState.providers]; cost/tokens from [usage]. While disconnected or without usage access
@@ -99,18 +117,66 @@ internal fun UsageScreen(
     limitOrder: List<String> = emptyList(),
     onLimitOrderChange: ((List<String>) -> Unit)? = null,
 ) {
+    val environmentName = state.environment?.name
+    val slice = remember(
+        environmentName,
+        state.connection,
+        state.providers,
+        state.canReadUsage,
+        state.canManageProviders,
+        state.usageAccessAnswers,
+    ) {
+        UsageScreenSlice(
+            environmentName = environmentName,
+            connection = state.connection,
+            providers = state.providers,
+            canReadUsage = state.canReadUsage,
+            canManageProviders = state.canManageProviders,
+            usageAccessAnswers = state.usageAccessAnswers,
+        )
+    }
+    UsageScreenContent(
+        slice = slice,
+        usage = usage,
+        onBack = onBack,
+        onRefresh = onRefresh,
+        onSelectRange = onSelectRange,
+        onRetry = onRetry,
+        modifier = modifier,
+        initialTab = initialTab,
+        onAnswerAccess = onAnswerAccess,
+        limitOrder = limitOrder,
+        onLimitOrderChange = onLimitOrderChange,
+    )
+}
+
+@Composable
+private fun UsageScreenContent(
+    slice: UsageScreenSlice,
+    usage: UsageUiState,
+    onBack: (() -> Unit)?,
+    onRefresh: () -> Unit,
+    onSelectRange: (UsageRange) -> Unit,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+    initialTab: Int = 0,
+    onAnswerAccess: (List<UsageAccessAnswer>) -> Unit = {},
+    limitOrder: List<String> = emptyList(),
+    onLimitOrderChange: ((List<String>) -> Unit)? = null,
+) {
     var tab by rememberSaveable(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
     var ringPickerInitialIndex by remember { mutableStateOf<Int?>(null) }
     val c = Tf.colors
-    val headerArcs = rememberLimitArcs(state.providers, limitOrder)
-    val canConfigureRings = onLimitOrderChange != null && state.providers.any { it.enabled && it.usageLimits?.windows?.any { w -> w.usedPercent.isFinite() } == true }
-    val offlineNotice = usageOfflineNotice(state.connection, state.canReadUsage)
+    val headerArcs = rememberLimitArcs(slice.providers, limitOrder)
+    val canConfigureRings = onLimitOrderChange != null && slice.providers.any { it.enabled && it.usageLimits?.windows?.any { w -> w.usedPercent.isFinite() } == true }
+    val offlineNotice = usageOfflineNotice(slice.connection, slice.canReadUsage)
     val offline = offlineNotice != null
     // Offline the range chips only switch which cached report is shown; the ViewModel range (and its fetch) is untouched.
     var offlineRange by rememberSaveable(offline) { mutableStateOf<UsageRange?>(null) }
     val range = if (offline) offlineRange ?: usage.range else usage.range
-    val prompts = if (offline) emptyList() else usageAccessPrompts(state, usage)
-    val accessNote = if (offline) null else usageAccessBlockedNote(state, usage)
+    val accessState = remember(slice) { slice.toClientState() }
+    val prompts = if (offline) emptyList() else usageAccessPrompts(accessState, usage)
+    val accessNote = if (offline) null else usageAccessBlockedNote(accessState, usage)
     val accessHeader: (@Composable () -> Unit)? = if (prompts.isEmpty() && accessNote == null) null else ({
         if (prompts.isNotEmpty()) UsageAccessCard(prompts, usage.accessSaving, usage.accessError, onAnswerAccess)
         else accessNote?.let { UsageNote(it) }
@@ -134,7 +200,7 @@ internal fun UsageScreen(
                 Column(Modifier.weight(1f).padding(start = if (onBack != null) 4.dp else 12.dp)) {
                     if (paneTitle) Text(tr("Limits & usage", "额度与用量"), Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     else Text(tr("Limits & usage", "额度与用量"), style = TrefoilType.rowTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    state.environment?.name?.let { Text(it, style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    slice.environmentName?.let { Text(it, style = TrefoilType.meta, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 }
                 if (canConfigureRings) {
                     LimitRingsHeaderButton(
@@ -157,16 +223,16 @@ internal fun UsageScreen(
                     .padding(horizontal = if (wide) 24.dp else 16.dp, vertical = 10.dp), style = TrefoilType.meta, color = c.muted)
             }
             when (mode) {
-                UsageLayoutMode.TwoColumn -> UsageTwoColumn(state, usage, range, offline, cost = tab != 2, onCost = { tab = if (it) 1 else 2 }, setRange, onRetry, Modifier.weight(1f), accessHeader,
+                UsageLayoutMode.TwoColumn -> UsageTwoColumn(slice, usage, range, offline, cost = tab != 2, onCost = { tab = if (it) 1 else 2 }, setRange, onRetry, Modifier.weight(1f), accessHeader,
                     limitOrder, onLimitOrderChange, onConfigureRings = if (canConfigureRings) ({ ringPickerInitialIndex = it }) else null)
                 UsageLayoutMode.TabsWide ->
-                    if (tab == 0) UsageLimits(state.providers, if (offline) null else usage.limitsError, offline, columns = usageLimitColumns(containerWidth, sidePaddingDp = UsageLayoutSpec.TabsWideSidePadding),
+                    if (tab == 0) UsageLimits(slice.providers, if (offline) null else usage.limitsError, offline, columns = usageLimitColumns(containerWidth, sidePaddingDp = UsageLayoutSpec.TabsWideSidePadding),
                         contentPadding = PaddingValues(UsageLayoutSpec.TabsWideSidePadding.dp), header = accessHeader, order = limitOrder, onOrderChange = onLimitOrderChange,
                         onConfigureRings = if (canConfigureRings) ({ ringPickerInitialIndex = it }) else null)
                     else UsageHistory(usage, range, offline, tab == 1, setRange, onRetry, Modifier.fillMaxHeight().maxContentWidth(UsageLayoutSpec.HistoryColumnMax.dp),
                         wideCards = true, sidePadding = usageHistorySidePadding(containerWidth).dp, header = accessHeader)
                 UsageLayoutMode.Tabs ->
-                    if (tab == 0) UsageLimits(state.providers, if (offline) null else usage.limitsError, offline, header = accessHeader, order = limitOrder, onOrderChange = onLimitOrderChange,
+                    if (tab == 0) UsageLimits(slice.providers, if (offline) null else usage.limitsError, offline, header = accessHeader, order = limitOrder, onOrderChange = onLimitOrderChange,
                         onConfigureRings = if (canConfigureRings) ({ ringPickerInitialIndex = it }) else null)
                     else UsageHistory(usage, range, offline, tab == 1, setRange, onRetry, header = accessHeader)
             }
@@ -174,7 +240,7 @@ internal fun UsageScreen(
         val initialRing = ringPickerInitialIndex
         if (initialRing != null && onLimitOrderChange != null) {
             LimitRingsPickerDialog(
-                providers = state.providers,
+                providers = slice.providers,
                 limitOrder = limitOrder,
                 onLimitOrderChange = onLimitOrderChange,
                 onDismiss = { ringPickerInitialIndex = null },
@@ -187,7 +253,7 @@ internal fun UsageScreen(
 /** Wide container: provider limits in their own column beside Cost | Tokens; the two columns scroll independently. */
 @Composable
 private fun UsageTwoColumn(
-    state: ClientState, usage: UsageUiState, range: UsageRange, offline: Boolean, cost: Boolean, onCost: (Boolean) -> Unit,
+    slice: UsageScreenSlice, usage: UsageUiState, range: UsageRange, offline: Boolean, cost: Boolean, onCost: (Boolean) -> Unit,
     onSelectRange: (UsageRange) -> Unit, onRetry: () -> Unit, modifier: Modifier = Modifier, accessHeader: (@Composable () -> Unit)? = null,
     limitOrder: List<String> = emptyList(), onLimitOrderChange: ((List<String>) -> Unit)? = null,
     onConfigureRings: ((Int) -> Unit)? = null,
@@ -196,13 +262,17 @@ private fun UsageTwoColumn(
     Row(modifier.maxContentWidth(UsageLayoutSpec.TwoColumnMaxWidth.dp).padding(horizontal = UsageLayoutSpec.ColumnGap.dp), horizontalArrangement = Arrangement.spacedBy(UsageLayoutSpec.ColumnGap.dp)) {
         // The column heading and the toolbar share one height and the same top and bottom space, so the first card of each column starts on one line.
         val toolbar = UsageLayoutSpec.ToolbarHeight.dp
-        UsageLimits(state.providers, if (offline) null else usage.limitsError, offline, Modifier.width(UsageLayoutSpec.LimitsColumnWidth.dp).fillMaxHeight(),
+        UsageLimits(slice.providers, if (offline) null else usage.limitsError, offline, Modifier.width(UsageLayoutSpec.LimitsColumnWidth.dp).fillMaxHeight(),
             contentPadding = PaddingValues(top = 20.dp, bottom = 20.dp), title = tr("Provider limits", "服务商额度"), titleHeight = toolbar, header = accessHeader, order = limitOrder, onOrderChange = onLimitOrderChange,
             onConfigureRings = onConfigureRings)
         BoxWithConstraints(Modifier.weight(1f).fillMaxHeight()) {
             val split = usageSplitsBreakdown(maxWidth.value)
             Column(Modifier.fillMaxSize()) {
-                Row(Modifier.fillMaxWidth().padding(top = 20.dp, bottom = 12.dp).height(toolbar), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 20.dp, bottom = 12.dp).height(toolbar),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
                     SingleChoiceSegmentedButtonRow {
                         listOf(tr("Cost", "费用") to true, tr("Tokens", "Token") to false).forEachIndexed { index, (label, isCost) ->
                             SegmentedButton(
@@ -216,9 +286,9 @@ private fun UsageTwoColumn(
                         }
                     }
                     Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+                        Modifier.weight(1f, fill = false).padding(start = 12.dp).horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         UsageRange.entries.forEach { option -> TfChip(usageRangeTr(option), { onSelectRange(option) }, Modifier.minimumInteractiveComponentSize(), selected = range == option) }
                     }
                 }
@@ -322,11 +392,14 @@ private fun UsageLimits(
     val entryKey: (LimitEntry) -> Any = remember {
         { when (it) { is LimitEntry.Note -> "note:${it.text}"; is LimitEntry.Cards -> "cards:${it.row}" } }
     }
+    val entryContentType: (LimitEntry) -> Any = remember {
+        { when (it) { is LimitEntry.Note -> "note"; is LimitEntry.Cards -> "cards" } }
+    }
     LazyColumn(container, listState, contentPadding = contentPadding, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        title?.let { item { SectionLabel(it, titleModifier) } }
-        header?.let { item(key = "usage-access") { it() } }
+        title?.let { item(key = "limits-title", contentType = "section-label") { SectionLabel(it, titleModifier) } }
+        header?.let { item(key = "usage-access", contentType = "access-header") { it() } }
         if (showRingsOverviewTop) {
-            item(key = "usage-rings-overview") {
+            item(key = "usage-rings-overview", contentType = "rings-overview") {
                 LimitRingsOverviewCard(
                     arcs = ringArcs,
                     custom = customRings,
@@ -334,7 +407,7 @@ private fun UsageLimits(
                 )
             }
         }
-        items(entries, key = entryKey) { entry ->
+        items(entries, key = entryKey, contentType = entryContentType) { entry ->
             when (entry) {
                 is LimitEntry.Note -> UsageNote(entry.text)
                 // The row of the held card draws over the rows below it.
@@ -357,7 +430,7 @@ private fun UsageLimits(
             }
         }
         if (showRingsOverviewBottom) {
-            item(key = "usage-rings-overview-bottom") {
+            item(key = "usage-rings-overview-bottom", contentType = "rings-overview") {
                 LimitRingsOverviewCard(
                     arcs = ringArcs,
                     custom = customRings,
@@ -666,8 +739,8 @@ private fun UsageHistory(
     val cards = if (wideCards) HistoryCards(split = true, dense = true, chartHeight = UsageLayoutSpec.ChartHeightTabsWide.dp) else null
     LazyColumn(modifier, contentPadding = if (wideCards) PaddingValues(horizontal = sidePadding, vertical = 16.dp) else PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(if (wideCards) 12.dp else 14.dp)) {
-        header?.let { item(key = "usage-access") { it() } }
-        item {
+        header?.let { item(key = "usage-access", contentType = "access-header") { it() } }
+        item(key = "range-chips", contentType = "range-chips") {
             Row(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -696,33 +769,36 @@ private fun LazyListScope.historyItems(usage: UsageUiState, range: UsageRange, o
     val report = usage.reports[range]
     if (report == null) {
         when {
-            offline -> item { UsageNote(tr("Not available offline", "离线时不可用")) }
-            usage.loading -> item {
+            offline -> item(key = "offline-note", contentType = "note") { UsageNote(tr("Not available offline", "离线时不可用")) }
+            usage.loading -> item(key = "loading", contentType = "loading") {
                 val loadingDesc = tr("Loading usage", "正在加载用量")
                 Md3ContainedLoadingIndicator(Modifier.semantics { contentDescription = loadingDesc })
             }
-            usage.failure != null -> item { UsageFailureNote(usage, onRetry) }
-            else -> item { UsageNote(tr("No usage reported yet.", "暂无用量数据。")) }
+            usage.failure != null -> item(key = "failure", contentType = "failure") { UsageFailureNote(usage, onRetry) }
+            else -> item(key = "empty-note", contentType = "note") { UsageNote(tr("No usage reported yet.", "暂无用量数据。")) }
         }
         return
     }
-    if (usage.failure != null && !offline) item { UsageFailureNote(usage, onRetry) }
+    if (usage.failure != null && !offline) item(key = "failure-stale", contentType = "failure") { UsageFailureNote(usage, onRetry) }
     val updating = !offline && (report.refreshing || usage.refreshing)
     if (cards != null) {
-        item { UsageHistoryCard(report, cost, range, updating, cards) }
-        if (report.providers.isNotEmpty() || report.models.isNotEmpty()) item { UsageBreakdownCards(report, cost, cards) }
+        item(key = "hero-card", contentType = "hero-card") { UsageHistoryCard(report, cost, range, updating, cards) }
+        if (report.providers.isNotEmpty() || report.models.isNotEmpty()) {
+            item(key = "breakdown-cards", contentType = "breakdown-cards") { UsageBreakdownCards(report, cost, cards) }
+        }
     } else {
-        item { UsageHero(report, cost) }
-        if (updating) item { UsageNote(tr("Updating…", "正在更新…")) }
-        if (range.days > 1) item { UsageDailyChart(report.days, cost, range) }
-        if (report.providers.isNotEmpty()) item { SectionLabel(tr("Providers", "服务商")) }
-        items(report.providers) { UsageBreakdownRow(it, report, cost) }
-        if (report.models.isNotEmpty()) item { SectionLabel(tr("Models", "模型")) }
-        items(report.models) { UsageBreakdownRow(it, report, cost) }
+        item(key = "hero", contentType = "hero") { UsageHero(report, cost) }
+        if (updating) item(key = "updating", contentType = "note") { UsageNote(tr("Updating…", "正在更新…")) }
+        if (range.days > 1) item(key = "daily-chart", contentType = "chart") { UsageDailyChart(report.days, cost, range) }
+        if (report.providers.isNotEmpty()) item(key = "providers-heading", contentType = "section-label") { SectionLabel(tr("Providers", "服务商")) }
+        items(report.providers, key = { "provider:${it.provider}" }, contentType = { "breakdown-row" }) { UsageBreakdownRow(it, report, cost) }
+        if (report.models.isNotEmpty()) item(key = "models-heading", contentType = "section-label") { SectionLabel(tr("Models", "模型")) }
+        items(report.models, key = { "model:${it.provider}:${it.model.orEmpty()}" }, contentType = { "breakdown-row" }) { UsageBreakdownRow(it, report, cost) }
     }
-    if (report.unpricedRecords > 0) item { UsageNote(tr("${report.unpricedRecords} unpriced records; estimated cost may be incomplete.", "${report.unpricedRecords} 条记录暂无定价，预估费用可能不完整。")) }
-    if (report.pricingStatus == "unavailable") item { UsageNote(tr("Model pricing is unavailable.", "模型定价暂不可用。")) }
-    items(report.sources.filter { it.status in setOf("missing", "partial", "failed") }) {
+    if (report.unpricedRecords > 0) item(key = "unpriced-note", contentType = "note") { UsageNote(tr("${report.unpricedRecords} unpriced records; estimated cost may be incomplete.", "${report.unpricedRecords} 条记录暂无定价，预估费用可能不完整。")) }
+    if (report.pricingStatus == "unavailable") item(key = "pricing-unavailable", contentType = "note") { UsageNote(tr("Model pricing is unavailable.", "模型定价暂不可用。")) }
+    val sourceIssues = report.sources.filter { it.status in setOf("missing", "partial", "failed") }
+    items(sourceIssues, key = { "source:${it.provider}:${it.status}" }, contentType = { "note" }) {
         val statusText = when (it.status) {
             "missing" -> tr("missing", "缺失")
             "partial" -> tr("partial", "部分可用")

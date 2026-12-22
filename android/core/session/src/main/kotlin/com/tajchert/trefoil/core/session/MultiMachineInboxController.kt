@@ -217,6 +217,7 @@ class MultiMachineInboxController(
     private var recomputeThrottleJob: Job? = null
     private val throttledRecomputeChannel = Channel<Unit>(Channel.CONFLATED)
     private var lastRecomputeAtMillis: Long = 0L
+    private var pendingForegroundStream: Boolean = false
     private var snapshotSeq = 0L
     private var publishedSeq = 0L
 
@@ -260,7 +261,7 @@ class MultiMachineInboxController(
             reconcileLivePool()
         }
         if (changed) {
-            recomputeOrThrottle(streamDeltaOnly && !envIdChanged)
+            recomputeOrThrottle(streamDeltaOnly && !envIdChanged, isBackgroundMachine = false)
         }
     }
 
@@ -804,7 +805,7 @@ class MultiMachineInboxController(
                     }
                 }
                 if (shouldRecompute) {
-                    recomputeOrThrottle(streamDeltaOnly)
+                    recomputeOrThrottle(streamDeltaOnly, isBackgroundMachine = true)
                     if (st.connection == ConnectionStatus.Connected && (st.shellLive || st.shellLoaded)) {
                         persistPooledShell(session, force = false)
                     }
@@ -1339,23 +1340,82 @@ class MultiMachineInboxController(
 
     private fun isStreamingDeltaOnly(prev: LiveInboxProjection?, next: LiveInboxProjection): Boolean {
         if (prev == null) return false
-        return prev.environmentId == next.environmentId &&
-            prev.environmentName == next.environmentName &&
-            prev.connection == next.connection &&
-            prev.shellLive == next.shellLive &&
-            prev.shellLoaded == next.shellLoaded &&
-            prev.busy == next.busy &&
-            prev.error == next.error &&
-            prev.projects == next.projects &&
-            prev.providerVisualKeys == next.providerVisualKeys &&
-            prev.archived == next.archived &&
-            prev.threads.size == next.threads.size
+        if (prev.environmentId != next.environmentId ||
+            prev.environmentName != next.environmentName ||
+            prev.connection != next.connection ||
+            prev.shellLive != next.shellLive ||
+            prev.shellLoaded != next.shellLoaded ||
+            prev.busy != next.busy ||
+            prev.error != next.error ||
+            prev.projects != next.projects ||
+            prev.providerVisualKeys != next.providerVisualKeys ||
+            prev.archived != next.archived ||
+            prev.threads.size != next.threads.size
+        ) return false
+        return !hasUrgentThreadTransition(prev.threads, next.threads)
     }
 
-    private fun recomputeOrThrottle(streamDeltaOnly: Boolean) {
+    private fun hasUrgentThreadTransition(
+        prev: List<com.tajchert.trefoil.core.model.ThreadSummary>,
+        next: List<com.tajchert.trefoil.core.model.ThreadSummary>,
+    ): Boolean {
+        if (prev.size != next.size) return true
+        var orderChanged = false
+        for (i in prev.indices) {
+            val a = prev[i]
+            val b = next[i]
+            if (a === b) continue
+            if (a.id != b.id) {
+                orderChanged = true
+                break
+            }
+            if (hasUrgentThreadStateChange(a, b)) return true
+        }
+        if (!orderChanged) return false
+        val byId = HashMap<String, com.tajchert.trefoil.core.model.ThreadSummary>(prev.size * 2)
+        for (item in prev) byId[item.id] = item
+        for (b in next) {
+            val a = byId[b.id] ?: return true
+            if (a === b) continue
+            if (hasUrgentThreadStateChange(a, b)) return true
+        }
+        return false
+    }
+
+    private fun hasUrgentThreadStateChange(
+        a: com.tajchert.trefoil.core.model.ThreadSummary,
+        b: com.tajchert.trefoil.core.model.ThreadSummary,
+    ): Boolean = a.status != b.status ||
+        a.pendingRequestKind != b.pendingRequestKind ||
+        a.pendingRequestId != b.pendingRequestId ||
+        a.pendingRequestBlocking != b.pendingRequestBlocking ||
+        a.pendingRequestUserOnly != b.pendingRequestUserOnly ||
+        a.hasActionableProposedPlan != b.hasActionableProposedPlan ||
+        a.backgroundWorkNeedsUserAction != b.backgroundWorkNeedsUserAction ||
+        a.backgroundWorkUserWaitId != b.backgroundWorkUserWaitId ||
+        a.lastError != b.lastError ||
+        a.latestRunCompletedAt != b.latestRunCompletedAt ||
+        a.latestRunStopRequested != b.latestRunStopRequested ||
+        a.latestRunId != b.latestRunId ||
+        a.activeRunId != b.activeRunId ||
+        a.activityRunStatus != b.activityRunStatus ||
+        a.archived != b.archived ||
+        a.archivedAt != b.archivedAt ||
+        a.deletedAt != b.deletedAt ||
+        a.settledAt != b.settledAt ||
+        a.snoozedUntil != b.snoozedUntil
+
+    private fun recomputeOrThrottle(streamDeltaOnly: Boolean, isBackgroundMachine: Boolean) {
         val shouldThrottle = streamDeltaOnly && synchronized(lock) {
+            val throttleMs = if (!visible && isBackgroundMachine && !pendingForegroundStream) {
+                HIDDEN_STREAM_RECOMPUTE_THROTTLE_MS
+            } else {
+                STREAM_RECOMPUTE_THROTTLE_MS
+            }
             val elapsed = clockMillis() - lastRecomputeAtMillis
-            lastRecomputeAtMillis > 0L && elapsed in 0L until STREAM_RECOMPUTE_THROTTLE_MS
+            val throttle = lastRecomputeAtMillis > 0L && elapsed in 0L until throttleMs
+            if (throttle && !isBackgroundMachine) pendingForegroundStream = true
+            throttle
         }
         if (!shouldThrottle) {
             recompute()
@@ -1367,8 +1427,13 @@ class MultiMachineInboxController(
             recomputeThrottleJob = scope.launch(Dispatchers.Default) {
                 for (ignored in throttledRecomputeChannel) {
                     val remaining = synchronized(lock) {
+                        val throttleMs = if (!visible && !pendingForegroundStream) {
+                            HIDDEN_STREAM_RECOMPUTE_THROTTLE_MS
+                        } else {
+                            STREAM_RECOMPUTE_THROTTLE_MS
+                        }
                         val elapsed = clockMillis() - lastRecomputeAtMillis
-                        if (elapsed < 0L) 0L else (STREAM_RECOMPUTE_THROTTLE_MS - elapsed).coerceAtLeast(0L)
+                        if (elapsed < 0L) 0L else (throttleMs - elapsed).coerceAtLeast(0L)
                     }
                     if (remaining > 0L) delay(remaining)
                     // Drain any signal already queued before we start recompute(); signals arriving after stay queued.
@@ -1393,6 +1458,7 @@ class MultiMachineInboxController(
         val liveSyncedAt: Long?
         synchronized(lock) {
             lastRecomputeAtMillis = now
+            pendingForegroundStream = false
             seq = ++snapshotSeq
             state = liveState
             val currentEnv = state.environment
@@ -1576,6 +1642,7 @@ class MultiMachineInboxController(
         private const val REFRESH_TIMEOUT_MS = 12_000L
         private const val POOLED_CACHE_PERSIST_INTERVAL_MS = 15_000L
         private const val STREAM_RECOMPUTE_THROTTLE_MS = 180L
+        private const val HIDDEN_STREAM_RECOMPUTE_THROTTLE_MS = 1_000L
         private const val LIVE_TIMESTAMP_GRANULARITY_MS = 60_000L
 
         private val cleanupExecutor by lazy {

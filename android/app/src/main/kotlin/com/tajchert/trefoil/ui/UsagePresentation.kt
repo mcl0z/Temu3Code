@@ -1,5 +1,6 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.runtime.Immutable
 import com.tajchert.trefoil.core.model.*
 import java.time.Instant
 import java.time.LocalDate
@@ -65,6 +66,7 @@ internal fun formatUsageReset(window: UsageLimitWindow, now: Long): String? {
 }
 
 /** Usage page state owned by the ViewModel. [reports] keeps the last answer per range so switching back is instant. */
+@Immutable
 data class UsageUiState(
     val range: UsageRange = UsageRange.Week,
     val reports: Map<UsageRange, UsageReport> = emptyMap(),

@@ -777,8 +777,10 @@ fun TrefoilTheme(
     allowCustomBackdrop: Boolean = true,
     content: @Composable () -> Unit,
 ) {
-    rememberPlatformEnsureCustomFontLoaded()
-    if (allowCustomBackdrop) {
+    if (appearance.uiFont == AppUiFont.Custom) {
+        rememberPlatformEnsureCustomFontLoaded()
+    }
+    if (allowCustomBackdrop && appearance.customBackgroundImageEnabled) {
         rememberPlatformEnsureCustomBackgroundLoaded()
     }
     if (appLanguageOverride != appearance.language) {

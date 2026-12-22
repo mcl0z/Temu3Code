@@ -585,8 +585,20 @@ private fun DiffFileHeader(file: DiffFile, collapsed: Boolean, onToggle: () -> U
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ChangeBadge(file.change)
                     if (file.change != DiffChange.Binary) {
-                        RollingNumberText(value = file.additions, prefix = "+", style = TrefoilType.mono, color = c.green)
-                        RollingNumberText(value = file.deletions, prefix = "−", style = TrefoilType.mono, color = c.red)
+                        Text(
+                            "+${file.additions}",
+                            style = TrefoilType.mono.copy(fontFeatureSettings = "tnum"),
+                            color = c.green,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                        Text(
+                            "−${file.deletions}",
+                            style = TrefoilType.mono.copy(fontFeatureSettings = "tnum"),
+                            color = c.red,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
             }

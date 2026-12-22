@@ -3,6 +3,7 @@
  */
 package com.tajchert.trefoil.ui.files
 
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.ImageBitmap
 import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.ConnectionStatus
@@ -20,6 +21,7 @@ import com.tajchert.trefoil.ui.l10n
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -78,7 +80,11 @@ internal fun WorkspaceFilesFailure.userMessage(): String = when (this) {
 /** 目录列表并发读取上限，避免刷新大量展开目录时打爆 RPC 待处理队列。 */
 internal const val FILES_MAX_CONCURRENT_LISTS = 4
 
+/** 文件搜索防抖毫秒数，与 PR 列表保持一致量级，减少键入期间的 RPC 抖动。 */
+internal const val FILES_SEARCH_DEBOUNCE_MILLIS = 250L
+
 /** 文件树状态：按层懒加载，[directories] 仅保存已打开的目录。 */
+@Immutable
 internal data class FilesTreeState(
     val directories: Map<String, List<WorkspaceEntry>> = emptyMap(),
     val expanded: Set<String> = emptySet(),
@@ -275,7 +281,7 @@ internal class WorkspaceFilesController(
         }
     }
 
-    /** 实时搜索工作区条目（`projects.searchEntries`，上限 [FILES_SEARCH_LIMIT]）；空白查询回到目录树。 */
+    /** 实时搜索工作区条目（`projects.searchEntries`，上限 [FILES_SEARCH_LIMIT]）；空白查询立即回到目录树，非空防抖后发 RPC。 */
     fun search(query: String) {
         searchJob?.cancel()
         val trimmed = query.trim()
@@ -290,6 +296,8 @@ internal class WorkspaceFilesController(
         }
         if (trimmed.isEmpty()) return
         searchJob = scope.launch {
+            delay(FILES_SEARCH_DEBOUNCE_MILLIS)
+            if (closed || _tree.value.query.trim() != trimmed) return@launch
             val result = runCatching { client.searchWorkspaceEntries(environmentId, cwd, trimmed, FILES_SEARCH_LIMIT) }
             if (closed || _tree.value.query.trim() != trimmed) return@launch
             if (!isLive()) {

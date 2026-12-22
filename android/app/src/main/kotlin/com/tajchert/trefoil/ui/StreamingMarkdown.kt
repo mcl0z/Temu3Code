@@ -112,6 +112,23 @@ internal fun StreamingBlockReveal(
 }
 
 /**
+ * Fast prefix check for streaming append paths:
+ * - For prefixes up to 256 chars, performs an exact `startsWith`.
+ * - For longer prefixes, validates length and compares anchored head (64), middle (32), and tail (64)
+ *   regions in O(1) to avoid O(N^2) scanning on every streaming delta while still catching edits/switches.
+ */
+internal fun fastStartsWithPrefix(text: String, prefix: String): Boolean {
+    val prefixLen = prefix.length
+    if (text.length < prefixLen) return false
+    if (prefixLen <= 256) return text.startsWith(prefix)
+    val midStart = (prefixLen - 32) / 2
+    val tailStart = prefixLen - 64
+    return text.regionMatches(0, prefix, 0, 64) &&
+        text.regionMatches(midStart, prefix, midStart, 32) &&
+        text.regionMatches(tailStart, prefix, tailStart, 64)
+}
+
+/**
  * 针对流式 Markdown 的前缀记忆化增量解析器：
  * 仅重解析尾部尚未闭合的活跃段落，已稳定前缀段落直接复用缓存的 [MdNode] 列表，
  * 避免每收到几个增量字符就从头扫描与构建全文 AST。
@@ -132,7 +149,7 @@ private class IncrementalMarkdownParser {
 
         val canUseIncremental = stablePrefixLength > 0 &&
             text.length >= stablePrefixLength &&
-            text.startsWith(stablePrefixText)
+            fastStartsWithPrefix(text, stablePrefixText)
 
         if (!canUseIncremental) {
             val slices = markdownBlocksWithOffsets(text)
@@ -141,7 +158,7 @@ private class IncrementalMarkdownParser {
                 val newStableEnd = slices[stableCount - 1].nextOffset
                 val accStable = ArrayList<MdNode>(stableCount * 2)
                 for (i in 0 until stableCount) {
-                    accStable.addAll(slices[i].block.toMdNodes())
+                    accStable.addAll(MarkdownParseCache.nodes(slices[i].block, last = false))
                 }
                 val tailNodes = slices.last().block.toMdNodes()
                 stablePrefixLength = newStableEnd
@@ -154,7 +171,10 @@ private class IncrementalMarkdownParser {
                 }
                 return lastNodes
             }
-            val parsed = slices.flatMap { it.block.toMdNodes() }
+            val parsed = slices.flatMapIndexed { index, slice ->
+                if (index < slices.lastIndex) MarkdownParseCache.nodes(slice.block, last = false)
+                else slice.block.toMdNodes()
+            }
             stablePrefixLength = 0
             stablePrefixText = ""
             stableNodes = emptyList()
@@ -171,7 +191,7 @@ private class IncrementalMarkdownParser {
             val updatedStable = ArrayList<MdNode>(stableNodes.size + newStableCount * 2).apply {
                 addAll(stableNodes)
                 for (i in 0 until newStableCount) {
-                    addAll(tailSlices[i].block.toMdNodes())
+                    addAll(MarkdownParseCache.nodes(tailSlices[i].block, last = false))
                 }
             }
             val tailNodes = tailSlices.last().block.toMdNodes()
@@ -226,7 +246,7 @@ private object SettledMarkdownCache {
     }
 }
 
-private const val STREAMING_MARKDOWN_CACHE_LIMIT = 16
+private const val STREAMING_MARKDOWN_CACHE_LIMIT = 2
 
 private object StreamingMarkdownCache {
     private val lock = Any()

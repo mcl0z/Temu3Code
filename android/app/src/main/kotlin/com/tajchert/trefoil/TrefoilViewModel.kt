@@ -426,15 +426,18 @@ class TrefoilViewModel internal constructor(
     private val _threadWriteReport = MutableStateFlow<String?>(null)
     /** Which threads of the last bulk or group change did not go through; null when nothing to report. */
     val threadWriteReport: StateFlow<String?> = _threadWriteReport.asStateFlow()
+    private val prefsHydrationLock = Any()
+    private var threadIconsHydrated = false
+    private val touchedThreadIconKeys = mutableSetOf<String>()
+    private var promptTemplatesTouched = false
+    @Volatile private var threadReadPrefsLoaded = false
     private val _appearance: MutableStateFlow<ClientAppearanceSettings>
-    private val _threadIcons: MutableStateFlow<Map<String, ThreadIconSpec>>
+    private val _threadIcons = MutableStateFlow<Map<String, ThreadIconSpec>>(emptyMap())
     init {
-        val initialPrefs = prefs.all
-        _appearance = MutableStateFlow(loadAppearanceSettings(initialPrefs))
-        _threadIcons = MutableStateFlow(loadThreadIcons(initialPrefs))
+        _appearance = MutableStateFlow(loadAppearanceSettings(prefs.all))
     }
     val appearance: StateFlow<ClientAppearanceSettings> = _appearance.asStateFlow()
-    private val _promptTemplates = MutableStateFlow(loadPromptTemplates())
+    private val _promptTemplates = MutableStateFlow(defaultPromptTemplates(chinese = isChineseLocale()))
     val promptTemplates: StateFlow<List<PromptTemplate>> = _promptTemplates.asStateFlow()
     private val _promptTemplateChipsVisible = MutableStateFlow(prefs.getBoolean(PROMPT_TEMPLATE_CHIPS_VISIBLE_KEY, true))
     val promptTemplateChipsVisible: StateFlow<Boolean> = _promptTemplateChipsVisible.asStateFlow()
@@ -446,10 +449,49 @@ class TrefoilViewModel internal constructor(
     val pinnedBrowserHeaderThreads: StateFlow<Set<String>> = _pinnedBrowserHeaderThreads.asStateFlow()
     private val _hiddenBrowserHeaderThreads = MutableStateFlow(loadStringSetPref(HIDDEN_BROWSER_HEADER_THREADS_KEY))
     val hiddenBrowserHeaderThreads: StateFlow<Set<String>> = _hiddenBrowserHeaderThreads.asStateFlow()
-    private val _threadReadWatermarks = MutableStateFlow(loadThreadReadWatermarks())
+    private val _threadReadWatermarks = MutableStateFlow<Map<String, Long>>(emptyMap())
     val threadReadWatermarks: StateFlow<Map<String, Long>> = _threadReadWatermarks.asStateFlow()
-    private val _recentUnreadPromotions = MutableStateFlow(loadTimestampMapPref(THREAD_RECENT_PROMOTIONS_KEY))
+    private val _recentUnreadPromotions = MutableStateFlow<Map<String, Long>>(emptyMap())
     val recentUnreadPromotions: StateFlow<Map<String, Long>> = _recentUnreadPromotions.asStateFlow()
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            val loadedIcons = loadThreadIcons(prefs.all)
+            synchronized(prefsHydrationLock) {
+                val touched = touchedThreadIconKeys.toSet()
+                threadIconsHydrated = true
+                touchedThreadIconKeys.clear()
+                if (loadedIcons.isNotEmpty()) {
+                    _threadIcons.update { current ->
+                        buildMap(loadedIcons.size + current.size) {
+                            putAll(loadedIcons)
+                            for (key in touched) {
+                                val updated = current[key]
+                                if (updated != null) put(key, updated) else remove(key)
+                            }
+                            putAll(current)
+                        }
+                    }
+                }
+            }
+            val loadedTemplates = PromptTemplateCodec.decode(prefs.getString(PROMPT_TEMPLATES_KEY, null))
+            if (loadedTemplates != null) {
+                synchronized(prefsHydrationLock) {
+                    if (!promptTemplatesTouched) {
+                        _promptTemplates.value = loadedTemplates
+                    }
+                }
+            }
+            val loadedWatermarks = loadThreadReadWatermarks()
+            if (loadedWatermarks.isNotEmpty()) {
+                _threadReadWatermarks.update { current -> mergeTimestampMaps(loadedWatermarks, current, maxEntries = 500) }
+            }
+            val loadedPromos = loadTimestampMapPref(THREAD_RECENT_PROMOTIONS_KEY)
+            if (loadedPromos.isNotEmpty()) {
+                _recentUnreadPromotions.update { current -> mergeTimestampMaps(loadedPromos, current, maxEntries = 200) }
+            }
+            threadReadPrefsLoaded = true
+        }
+    }
     private val answerSubmissions = AnswerSubmissions().also { guard ->
         viewModelScope.launch {
             state
@@ -582,6 +624,7 @@ class TrefoilViewModel internal constructor(
             ?: defaultPromptTemplates(chinese = isChineseLocale())
 
     private fun persistPromptTemplates(next: List<PromptTemplate>) {
+        synchronized(prefsHydrationLock) { promptTemplatesTouched = true }
         _promptTemplates.value = next
         prefs.edit().putString(PROMPT_TEMPLATES_KEY, PromptTemplateCodec.encode(next)).apply()
     }
@@ -662,6 +705,23 @@ class TrefoilViewModel internal constructor(
         return result
     }
 
+    private fun mergeTimestampMaps(
+        disk: Map<String, Long>,
+        current: Map<String, Long>,
+        maxEntries: Int,
+    ): Map<String, Long> {
+        if (disk.isEmpty()) return current
+        val merged = LinkedHashMap<String, Long>(disk.size + current.size)
+        merged.putAll(disk)
+        for ((k, v) in current) {
+            val prev = merged[k]
+            if (prev == null || v > prev) merged[k] = v
+        }
+        return if (merged.size > maxEntries) {
+            merged.entries.sortedByDescending { it.value }.take(maxEntries).associate { it.key to it.value }
+        } else merged
+    }
+
     private fun loadThreadReadWatermarks(): Map<String, Long> =
         loadTimestampMapPref(THREAD_READ_WATERMARKS_KEY)
 
@@ -704,6 +764,7 @@ class TrefoilViewModel internal constructor(
     private fun flushThreadReadWatermarksNow() {
         watermarkPersistJob?.cancel()
         watermarkPersistJob = null
+        if (!threadReadPrefsLoaded) return
         val watermarksSerialized = _threadReadWatermarks.value.entries.joinToString("\n") { "${it.key}=${it.value}" }
         val promosSerialized = _recentUnreadPromotions.value.entries.joinToString("\n") { "${it.key}=${it.value}" }
         prefs.edit()
@@ -716,6 +777,7 @@ class TrefoilViewModel internal constructor(
         watermarkPersistJob?.cancel()
         watermarkPersistJob = viewModelScope.launch(Dispatchers.IO) {
             delay(1_500L)
+            if (!threadReadPrefsLoaded) return@launch
             val watermarksSerialized = _threadReadWatermarks.value.entries.joinToString("\n") { "${it.key}=${it.value}" }
             val promosSerialized = _recentUnreadPromotions.value.entries.joinToString("\n") { "${it.key}=${it.value}" }
             prefs.edit()
@@ -873,7 +935,10 @@ class TrefoilViewModel internal constructor(
         val key = threadIconKey(environmentId, threadId)
         val old = _threadIcons.value[key]
         prefs.edit().putString("$THREAD_ICON_PREFIX$key", encodeThreadIconSpec(spec)).apply()
-        _threadIcons.update { it + (key to spec) }
+        synchronized(prefsHydrationLock) {
+            if (!threadIconsHydrated) touchedThreadIconKeys += key
+            _threadIcons.update { it + (key to spec) }
+        }
         if (old != spec) cleanupUnusedThreadIconFile(old)
     }
 
@@ -881,7 +946,10 @@ class TrefoilViewModel internal constructor(
         val key = threadIconKey(environmentId, threadId)
         val old = _threadIcons.value[key]
         prefs.edit().remove("$THREAD_ICON_PREFIX$key").apply()
-        _threadIcons.update { it - key }
+        synchronized(prefsHydrationLock) {
+            if (!threadIconsHydrated) touchedThreadIconKeys += key
+            _threadIcons.update { it - key }
+        }
         cleanupUnusedThreadIconFile(old)
     }
 
@@ -3613,6 +3681,7 @@ class TrefoilViewModel internal constructor(
 
     override fun onCleared() {
         flushComposerDrafts() // on the store's own scope; viewModelScope is already cancelled
+        flushThreadReadWatermarksNow()
         // Nothing observes the connection after this, so no alert could be cleared any more.
         agentAlerts.cancelAll()
         if (keepAlive) { _keepAliveActive.value = false; try { keepAliveControl.stop(getApplication()) } catch (_: Exception) {} }

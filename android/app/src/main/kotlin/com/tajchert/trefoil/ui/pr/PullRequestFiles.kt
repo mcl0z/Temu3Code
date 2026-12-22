@@ -14,6 +14,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -33,9 +34,12 @@ import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.diff.DiffViewer
 import com.tajchert.trefoil.ui.tr
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /*
  * Files section of the pull request panel: the PR diff, paged by the server's cursor and rendered by DiffViewer. A failed page keeps the
@@ -45,6 +49,7 @@ import kotlinx.coroutines.launch
 internal const val PR_FILES_FALLBACK_ERROR = "The pull request diff could not be loaded."
 
 /** What the Files section knows: the pages joined into [document], the cursor for the next page, and the read in flight. */
+@Immutable
 internal data class PrFilesState(
     val document: DiffDocument? = null,
     /** Cursor of the next page; null once the last page is in (or before the first read). */
@@ -60,9 +65,12 @@ internal data class PrFilesState(
     val canLoadMore: Boolean get() = started && nextCursor != null && !loading && !rowCapHit
 }
 
+private const val PR_FILES_ASYNC_JOIN_ROW_THRESHOLD = 256
+
 /** Loads the pages of one pull request's diff. Created per pull request head; the screen cancels it when it leaves. */
 internal class PrFilesLoader(
     private val scope: CoroutineScope,
+    private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val load: suspend (cursor: String?) -> PrDiffPage,
 ) {
     var state by mutableStateOf(PrFilesState())
@@ -121,10 +129,16 @@ internal class PrFilesLoader(
     }
 
     /** Joins [page] onto the loaded pages ([cursor] non-null) or replaces them with it (first page, also a restart). */
-    private fun apply(cursor: String?, page: PrDiffPage) {
+    private suspend fun apply(cursor: String?, page: PrDiffPage) {
         if (cursor == null) { pages.clear(); stale = false }
         pages += page
-        val joined = appendDiffPage(state.document.takeIf { cursor != null }, page.document)
+        val base = state.document.takeIf { cursor != null }
+        val totalRows = (base?.rows?.size ?: 0) + page.document.rows.size
+        val joined = if (base != null && totalRows >= PR_FILES_ASYNC_JOIN_ROW_THRESHOLD) {
+            withContext(computeDispatcher) { appendDiffPage(base, page.document) }
+        } else {
+            appendDiffPage(base, page.document)
+        }
         val capped = joined.rows.size >= DIFF_MAX_ROWS
         state = PrFilesState(
             document = joined.copy(rowCapHit = joined.rowCapHit || capped, truncated = joined.truncated || page.truncated),

@@ -228,6 +228,21 @@ internal data class ThreadContextSidebarActions(
     val onClose: () -> Unit = {},
 )
 
+@Immutable
+private data class ThreadContextSidebarSlice(
+    val environmentName: String?,
+    val environmentIsSsh: Boolean,
+    val connection: ConnectionStatus,
+    val providers: List<ProviderInstance>,
+    val childThreads: List<ThreadSummary>,
+    val subagents: List<Subagent>,
+    val threadPullRequests: List<ThreadPullRequest>,
+    val checkpointCount: Int,
+    val handoff: ThreadHandoff?,
+    val contextWindow: ContextWindowUsage?,
+    val canCompactContext: Boolean,
+)
+
 /**
  * Official T3 Code desktop-inspired right-hand thread overview rail for desktop & wide/long screens:
  * 1. Environment & workspace path + quick actions / live dev servers
@@ -238,6 +253,88 @@ internal data class ThreadContextSidebarActions(
 @Composable
 internal fun ThreadContextSidebar(
     state: ClientState,
+    thread: ThreadSummary?,
+    project: Project?,
+    backParent: ThreadSummary?,
+    threadServers: List<DiscoveredLocalServer>,
+    actions: ThreadContextSidebarActions,
+    modifier: Modifier = Modifier,
+) {
+    val currentId = thread?.id
+    val childThreads = remember(state.threads, currentId) {
+        if (currentId == null) emptyList()
+        else state.threads.filter {
+            it.deletedAt == null &&
+                !it.workflowStep &&
+                it.parentThreadId == currentId &&
+                (it.sideChat || it.relationshipToParent == "subagent")
+        }
+    }
+    val subagents = remember(state.subagents, currentId) {
+        if (currentId == null) emptyList()
+        else state.subagents.filter { it.threadId == currentId || it.threadId.isBlank() }
+    }
+    val hasMessages = state.messages.isNotEmpty()
+    val canCompact = remember(
+        actions.onCompactContext != null,
+        state.connection,
+        state.canWrite,
+        state.busy,
+        state.activeRunId,
+        hasMessages,
+    ) {
+        actions.onCompactContext != null && contextWindowCompactAvailable(
+            state = state,
+            draft = null,
+            waiting = false,
+            compacting = false,
+        )
+    }
+    val envName = state.environment?.name
+    val envIsSsh = state.environment?.ssh != null
+    val checkpointCount = state.checkpoints.size
+    val handoff = state.selectedHandoff
+    val slice = remember(
+        envName,
+        envIsSsh,
+        state.connection,
+        state.providers,
+        childThreads,
+        subagents,
+        state.threadPullRequests,
+        checkpointCount,
+        handoff,
+        state.contextWindow,
+        canCompact,
+    ) {
+        ThreadContextSidebarSlice(
+            environmentName = envName,
+            environmentIsSsh = envIsSsh,
+            connection = state.connection,
+            providers = state.providers,
+            childThreads = childThreads,
+            subagents = subagents,
+            threadPullRequests = state.threadPullRequests,
+            checkpointCount = checkpointCount,
+            handoff = handoff,
+            contextWindow = state.contextWindow,
+            canCompactContext = canCompact,
+        )
+    }
+    ThreadContextSidebarContent(
+        slice = slice,
+        thread = thread,
+        project = project,
+        backParent = backParent,
+        threadServers = threadServers,
+        actions = actions,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun ThreadContextSidebarContent(
+    slice: ThreadContextSidebarSlice,
     thread: ThreadSummary?,
     project: Project?,
     backParent: ThreadSummary?,
@@ -266,21 +363,10 @@ internal fun ThreadContextSidebar(
         thread?.worktreePath?.takeIf { it.isNotBlank() }
             ?: project?.path?.takeIf { it.isNotBlank() }
     }
-    val childThreads = remember(state.threads, thread?.id) {
-        val currentId = thread?.id ?: return@remember emptyList<ThreadSummary>()
-        state.threads.filter {
-            it.deletedAt == null &&
-                !it.workflowStep &&
-                it.parentThreadId == currentId &&
-                (it.sideChat || it.relationshipToParent == "subagent")
-        }
-    }
-    val subagents = remember(state.subagents, thread?.id) {
-        val currentId = thread?.id ?: return@remember emptyList<Subagent>()
-        state.subagents.filter { it.threadId == currentId || it.threadId.isBlank() }
-    }
-    val providersById = remember(state.providers) {
-        state.providers.associateBy { it.instanceId }
+    val childThreads = slice.childThreads
+    val subagents = slice.subagents
+    val providersById = remember(slice.providers) {
+        slice.providers.associateBy { it.instanceId }
     }
     val defaultSubagentTitle = tr("Subagent", "子代理")
     val defaultSideChatTitle = tr("Side chat", "旁支对话")
@@ -376,8 +462,7 @@ internal fun ThreadContextSidebar(
             }
         }
     }
-    val handoff: ThreadHandoff? = state.selectedHandoff
-    val env = state.environment
+    val handoff: ThreadHandoff? = slice.handoff
     val cardBg = if (c.hasBackdrop) c.s1.copy(alpha = 0.84f) else c.s1
 
     Column(
@@ -407,13 +492,13 @@ internal fun ThreadContextSidebar(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Icon(
-                            if (env?.ssh != null) TfIcons.Terminal else TfIcons.Desktop,
+                            if (slice.environmentIsSsh) TfIcons.Terminal else TfIcons.Desktop,
                             contentDescription = null,
                             modifier = Modifier.size(15.dp),
                             tint = c.muted,
                         )
                         Text(
-                            env?.name ?: tr("Machine", "设备"),
+                            slice.environmentName ?: tr("Machine", "设备"),
                             style = TrefoilType.rowTitle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Medium),
                             color = c.text,
                             maxLines = 1,
@@ -506,9 +591,9 @@ internal fun ThreadContextSidebar(
                 SidebarSectionDivider()
 
                 // Section 2: Pull requests, Git branch & checkpoints
-                val prs = state.threadPullRequests
+                val prs = slice.threadPullRequests
                 val branch = thread?.branch?.takeIf { it.isNotBlank() }
-                val checkpointCount = state.checkpoints.size
+                val checkpointCount = slice.checkpointCount
                 Column(
                     Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(7.dp),
@@ -675,8 +760,8 @@ internal fun ThreadContextSidebar(
                     }
 
                     if (thread != null) {
-                        val currentStatus = remember(thread, state.connection) {
-                            sidebarRelationStatusFromThread(thread, state.connection)
+                        val currentStatus = remember(thread, slice.connection) {
+                            sidebarRelationStatusFromThread(thread, slice.connection)
                         }
                         val currentStatusText = when (currentStatus) {
                             SidebarRelationStatus.Working -> tr("Working", "进行中")
@@ -717,7 +802,7 @@ internal fun ThreadContextSidebar(
                             indented = true,
                             driver = rel.driver,
                             provider = provider,
-                            providersCatalog = state.providers,
+                            providersCatalog = slice.providers,
                             badgeBorderColor = cardBg,
                             startedAtMs = rel.startedAtMs,
                             completedAtMs = rel.completedAtMs,
@@ -844,7 +929,7 @@ internal fun ThreadContextSidebar(
                 SidebarSectionDivider()
 
                 // Section 4: Context window meter (`上下文 ━━━━━━ 313k / 1m`)
-                val usage = state.contextWindow
+                val usage = slice.contextWindow
                 val ratioText = remember(usage) { formatContextSidebarRatio(usage) }
                 val targetFraction = remember(usage) { contextSidebarFraction(usage) }
                 val animationsOff = rememberAnimationsOff()
@@ -891,17 +976,11 @@ internal fun ThreadContextSidebar(
         }
     }
 
-    val dialogUsage = state.contextWindow
+    val dialogUsage = slice.contextWindow
     if (showContextDialog && dialogUsage != null) {
-        val canCompact = actions.onCompactContext != null && contextWindowCompactAvailable(
-            state = state,
-            draft = null,
-            waiting = false,
-            compacting = false,
-        )
         ContextWindowDetailDialog(
             usage = dialogUsage,
-            canCompact = canCompact,
+            canCompact = slice.canCompactContext,
             compacting = false,
             onCompact = {
                 showContextDialog = false

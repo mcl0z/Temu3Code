@@ -36,6 +36,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -260,7 +261,7 @@ private fun RowsList(
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (failure != null) item("failure") {
+        if (failure != null) item(key = "failure", contentType = "failure") {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
@@ -285,15 +286,15 @@ private fun RowsList(
                 }
             }
         }
-        if (list.loading) item("loading") { LoadingRow() }
+        if (list.loading) item(key = "loading", contentType = "loading") { LoadingRow() }
         // One project failing never hides the others' rows.
-        items(list.errors, key = { "error-" + it.projectId }) { error ->
+        items(list.errors, key = { "error-" + it.projectId }, contentType = { "error" }) { error ->
             Notice("${error.projectTitle}: ${error.message.take(160)}")
         }
-        items(list.entries, key = { it.key.toString() }) { entry ->
+        items(list.entries, key = { it.key.toString() }, contentType = { "pr-entry" }) { entry ->
             EntryRow(entry, now, onClick = { onOpen(entry) })
         }
-        if (list.truncated) item("truncated") {
+        if (list.truncated) item(key = "truncated", contentType = "notice") {
             Notice(
                 tr(
                     "Only the most recent pull requests are listed. Search to narrow them.",
@@ -301,9 +302,9 @@ private fun RowsList(
                 ),
             )
         }
-        if (list.loadingMore) item("loading-more") { LoadingRow() }
+        if (list.loadingMore) item(key = "loading-more", contentType = "loading") { LoadingRow() }
         list.moreFailure?.let { message ->
-            item("more-failure") {
+            item(key = "more-failure", contentType = "failure") {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
@@ -322,7 +323,7 @@ private fun RowsList(
                 }
             }
         }
-        if (list.canLoadMore) item("load-more") {
+        if (list.canLoadMore) item(key = "load-more", contentType = "load-more") {
             TextButton(
                 onClick = onLoadMore,
                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
@@ -367,11 +368,12 @@ private fun EntryRow(entry: PrListEntry, nowMillis: Long, onClick: () -> Unit) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 StatePill(display)
-                RollingNumberText(
-                    value = entry.key.number,
-                    prefix = "#",
-                    style = TrefoilType.mono,
+                Text(
+                    "#${entry.key.number}",
+                    style = TrefoilType.mono.copy(fontFeatureSettings = "tnum"),
                     color = c.muted,
+                    maxLines = 1,
+                    softWrap = false,
                 )
                 Text(
                     entry.key.repository,
@@ -388,9 +390,10 @@ private fun EntryRow(entry: PrListEntry, nowMillis: Long, onClick: () -> Unit) {
             ) {
                 val tone = checksTone(entry.checksState, null)
                 if (tone != PrChecksTone.None) ChecksDot(tone)
+                val age = remember(entry.updatedAt, nowMillis) { listAgeLabel(entry.updatedAt, nowMillis) }
                 val meta = listOfNotNull(
                     entry.author?.login,
-                    listAgeLabel(entry.updatedAt, nowMillis),
+                    age,
                     entry.reviewDecision?.let { reviewDecisionLabel(it) },
                     tr("Review requested", "请求审查").takeIf { entry.viewerReviewRequested },
                 ).joinToString(" · ")

@@ -6,7 +6,9 @@ package com.tajchert.trefoil.ui.files
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.rememberScrollableState
+import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -41,15 +44,19 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.text.AnnotatedString
@@ -81,7 +88,15 @@ import com.tajchert.trefoil.ui.htmlrender.HtmlRenderNetworkAccess
 import com.tajchert.trefoil.ui.htmlrender.HtmlRenderWebView
 import com.tajchert.trefoil.ui.htmlrender.htmlRenderTheme
 import com.tajchert.trefoil.ui.tr
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+
+/** 源码行数切片超过该字符阈值时切换至后台线程切分，避免首帧主线程卡顿。 */
+private const val FILES_CODE_ASYNC_THRESHOLD_CHARS = 40_000
+
+/** Markdown 超过该字符数时默认以源码展示（用户仍可手动切换预览），防止超大文档全量组合掉帧。 */
+private const val FILES_MARKDOWN_DEFAULT_SOURCE_CHARS = 80_000
 
 /**
  * 单个对话的工作区文件浏览器全屏弹窗：包含目录树/搜索页与文件预览页。
@@ -255,17 +270,17 @@ private fun TreeList(
         contentPadding = PaddingValues(bottom = 24.dp),
     ) {
         tree.errors[""]?.let { failure ->
-            item("root-error") { RetryRow(failure, depth = 0) { onRetry("") } }
+            item(key = "root-error", contentType = "error") { RetryRow(failure, depth = 0) { onRetry("") } }
         }
         if (tree.errors[""] == null && !tree.rootLoaded) {
-            item("root-loading") {
+            item(key = "root-loading", contentType = "loading") {
                 CenteredState(message = tr("Loading workspace files…", "正在加载工作区文件…")) {
                     Md3ContainedLoadingIndicator()
                 }
             }
         }
         if (tree.rootLoaded && rows.isEmpty()) {
-            item("empty") {
+            item(key = "empty", contentType = "empty") {
                 CenteredState(
                     message = tr("This workspace has no files yet.", "当前工作区暂无文件。"),
                 ) {
@@ -279,7 +294,7 @@ private fun TreeList(
             }
         }
         if (tree.rootLoaded && rows.isNotEmpty()) {
-            item("tree-count") {
+            item(key = "tree-count", contentType = "count") {
                 CountHeader(
                     count = rows.size,
                     label = tr("items", "项"),
@@ -287,7 +302,7 @@ private fun TreeList(
                 )
             }
         }
-        items(rows, key = { it.entry.path }) { row ->
+        items(rows, key = { it.entry.path }, contentType = { if (it.entry.isDirectory) "dir" else "file" }) { row ->
             EntryRow(
                 entry = row.entry,
                 depth = row.depth,
@@ -303,7 +318,7 @@ private fun TreeList(
             }
         }
         if ("" in tree.truncated) {
-            item("truncated") {
+            item(key = "truncated", contentType = "notice") {
                 NoticeBanner(tr("Only part of this folder is listed. Search to find a file.", "仅展示该文件夹的部分内容，可通过搜索查找具体文件。"))
             }
         }
@@ -323,15 +338,15 @@ private fun SearchResults(
         contentPadding = PaddingValues(bottom = 24.dp),
     ) {
         when {
-            tree.searchError != null -> item("error") {
+            tree.searchError != null -> item(key = "error", contentType = "error") {
                 NoticeBanner(tree.searchError.userMessage(), isError = true)
             }
-            results == null -> item("searching") {
+            results == null -> item(key = "searching", contentType = "loading") {
                 CenteredState(message = tr("Searching workspace…", "正在搜索工作区…")) {
                     Md3ContainedLoadingIndicator()
                 }
             }
-            results.isEmpty() -> item("none") {
+            results.isEmpty() -> item(key = "none", contentType = "empty") {
                 CenteredState(message = tr("No files match your search.", "未找到匹配的文件。")) {
                     Box(
                         Modifier.size(48.dp).clip(RoundedCornerShape(16.dp)).background(c.s2),
@@ -342,7 +357,7 @@ private fun SearchResults(
                 }
             }
             else -> {
-                item("search-count") {
+                item(key = "search-count", contentType = "count") {
                     CountHeader(
                         count = results.size,
                         label = tr("matches", "个匹配"),
@@ -350,7 +365,7 @@ private fun SearchResults(
                         searching = tree.searching,
                     )
                 }
-                items(results, key = { it.path }) { entry ->
+                items(results, key = { it.path }, contentType = { if (it.isDirectory) "dir" else "file" }) { entry ->
                     // 点击搜索结果中的目录可收窄范围到该目录；点击文件则打开预览。
                     EntryRow(
                         entry = entry,
@@ -362,7 +377,7 @@ private fun SearchResults(
                     )
                 }
                 if (tree.resultsTruncated) {
-                    item("more") {
+                    item(key = "more", contentType = "notice") {
                         NoticeBanner(
                             tr(
                                 "Showing the first $FILES_SEARCH_LIMIT matches. Refine the search.",
@@ -551,7 +566,13 @@ internal fun ColumnScope.FilePreviewScreen(
 ) {
     val c = Tf.colors
     val clipboard = LocalClipboardManager.current
-    var source by remember(preview.path) { mutableStateOf(false) }
+    val text = preview as? FilePreviewState.Text
+    val tooBigToRender = text != null && forcedSource(text.kind, text.content.contents)
+    val defaultSourceForLargeMarkdown = text != null &&
+        !tooBigToRender &&
+        text.kind == WorkspaceFileKind.Markdown &&
+        text.content.contents.length > FILES_MARKDOWN_DEFAULT_SOURCE_CHARS
+    var source by remember(preview.path, defaultSourceForLargeMarkdown) { mutableStateOf(defaultSourceForLargeMarkdown) }
     var renderFailed by remember(preview.path) { mutableStateOf(false) }
     var copiedLabel by remember(preview.path) { mutableStateOf<String?>(null) }
     LaunchedEffect(copiedLabel) {
@@ -560,8 +581,6 @@ internal fun ColumnScope.FilePreviewScreen(
             copiedLabel = null
         }
     }
-    val text = preview as? FilePreviewState.Text
-    val tooBigToRender = text != null && forcedSource(text.kind, text.content.contents)
     val canToggleSource = text != null && !tooBigToRender && (text.kind == WorkspaceFileKind.Markdown || text.kind == WorkspaceFileKind.Html)
     val barBg = if (c.hasBackdrop) c.s1.copy(alpha = 0.88f) else c.s1
     val fileName = preview.path.substringAfterLast('/')
@@ -602,6 +621,8 @@ internal fun ColumnScope.FilePreviewScreen(
     }
     if (tooBigToRender) {
         NoticeBanner(tr("This file is too large to render, so it is shown as source.", "文件体积较大，已切换为源码模式展示。"))
+    } else if (defaultSourceForLargeMarkdown && source) {
+        NoticeBanner(tr("Large Markdown file defaults to source view for smooth scrolling. Tap Preview to render.", "Markdown 文件较大，默认以源码展示以保持流畅；点击右上角“预览”可渲染。"))
     }
     if (renderFailed) {
         NoticeBanner(tr("This page could not be rendered, so it is shown as source.", "该页面无法渲染，已切换为源码模式展示。"))
@@ -752,32 +773,83 @@ private fun TextPreview(preview: FilePreviewState.Text, source: Boolean, onRende
     }
 }
 
-/** 带行号栏的等宽源码视图：超长行横向滚动，单行超长时由 [codeRows] 切片。 */
+/** 带行号栏的等宽源码视图：共享单水平滚动偏移并通过 GPU translationX 平移正文，避免横向滚动包 LazyColumn。 */
 @Composable
 private fun CodeLines(contents: String) {
     val c = Tf.colors
-    val rows = remember(contents) { codeRows(contents) }
+    val isLarge = contents.length > FILES_CODE_ASYNC_THRESHOLD_CHARS
+    var asyncRows by remember(contents) { mutableStateOf<List<CodeRow>?>(null) }
+    val syncRows = remember(contents, isLarge) { if (isLarge) null else codeRows(contents) }
+    LaunchedEffect(contents, isLarge) {
+        if (isLarge) {
+            asyncRows = withContext(Dispatchers.Default) { codeRows(contents) }
+        }
+    }
+    val rows = syncRows ?: asyncRows
+    if (rows == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Md3ContainedLoadingIndicator()
+        }
+        return
+    }
     val gutter = remember(rows) { (rows.lastOrNull { it.number != null }?.number ?: 1).toString().length }
     val gutterWidth = (gutter * 8 + 14).dp
+    var hOffset by remember(contents) { mutableFloatStateOf(0f) }
+    var maxLineWidthPx by remember(contents) { mutableFloatStateOf(0f) }
+    var viewportWidthPx by remember { mutableFloatStateOf(0f) }
+    val maxScrollPx = (maxLineWidthPx - viewportWidthPx).coerceAtLeast(0f)
+    val hScrollState = rememberScrollableState { delta ->
+        val next = (hOffset - delta).coerceIn(0f, maxScrollPx)
+        val consumed = hOffset - next
+        hOffset = next
+        consumed
+    }
     LazyColumn(
-        Modifier.fillMaxSize().horizontalScroll(rememberScrollState()).padding(vertical = 10.dp),
+        Modifier
+            .fillMaxSize()
+            .scrollable(state = hScrollState, orientation = Orientation.Horizontal)
+            .padding(vertical = 10.dp),
     ) {
-        items(rows.size) { index ->
+        items(
+            count = rows.size,
+            key = { it },
+            contentType = { "code-line" },
+        ) { index ->
             val row = rows[index]
-            Row(Modifier.padding(horizontal = 12.dp)) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
                 Text(
                     text = (row.number?.toString() ?: "").padStart(gutter),
                     modifier = Modifier.width(gutterWidth),
                     style = TrefoilType.code,
                     color = c.muted.copy(alpha = 0.7f),
                     softWrap = false,
+                    maxLines = 1,
                 )
-                Text(
-                    text = row.text.ifEmpty { " " },
-                    style = TrefoilType.code,
-                    color = c.text,
-                    softWrap = false,
-                )
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .clipToBounds()
+                        .onSizeChanged { size ->
+                            val w = size.width.toFloat()
+                            if (w > viewportWidthPx) viewportWidthPx = w
+                        },
+                ) {
+                    Text(
+                        text = row.text.ifEmpty { " " },
+                        style = TrefoilType.code,
+                        color = c.text,
+                        softWrap = false,
+                        maxLines = 1,
+                        overflow = TextOverflow.Clip,
+                        modifier = Modifier
+                            .wrapContentWidth(Alignment.Start, unbounded = true)
+                            .onSizeChanged { size ->
+                                val w = size.width.toFloat()
+                                if (w > maxLineWidthPx) maxLineWidthPx = w
+                            }
+                            .graphicsLayer { translationX = -hOffset },
+                    )
+                }
             }
         }
     }

@@ -64,8 +64,18 @@ class EncryptedThreadDiskStore internal constructor(
             ).also { shared = it }
         }
 
-        internal fun hash(value: String): String =
-            MessageDigest.getInstance("SHA-256").digest(value.encodeToByteArray()).joinToString("") { "%02x".format(it) }
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
+        internal fun hash(value: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(value.encodeToByteArray())
+            val chars = CharArray(digest.size * 2)
+            for (i in digest.indices) {
+                val v = digest[i].toInt() and 0xFF
+                chars[i * 2] = HEX_CHARS[v ushr 4]
+                chars[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+            }
+            return String(chars)
+        }
 
         private fun aad(environmentId: String, threadId: String) =
             "trefoil.thread-cache.v1:$environmentId\u0000$threadId".encodeToByteArray()
@@ -120,11 +130,24 @@ class EncryptedThreadDiskStore internal constructor(
         window
     }
 
-    override suspend fun write(window: CachedThreadWindow, ticket: ThreadDiskTicket): Boolean = withContext(Dispatchers.IO) {
+    override suspend fun write(window: CachedThreadWindow, ticket: ThreadDiskTicket): Boolean =
+        writePrepared(window, ticket, preparedGzip = null, rawJsonBytes = -1)
+
+    override suspend fun writePrepared(
+        window: CachedThreadWindow,
+        ticket: ThreadDiskTicket,
+        preparedGzip: ByteArray?,
+        rawJsonBytes: Int,
+    ): Boolean = withContext(Dispatchers.IO) {
         val env = window.environmentId
         val thread = window.threadId
         if (!sequencer.mayCommit(env, thread, ticket)) return@withContext false
-        val encoded = ThreadDiskCodec.encode(window, maxJsonBytes)
+        val encoded = when {
+            rawJsonBytes > maxJsonBytes -> null
+            preparedGzip != null -> preparedGzip
+            rawJsonBytes >= 0 && maxJsonBytes <= ThreadDiskCodec.MAX_JSON_BYTES -> null
+            else -> ThreadDiskCodec.encode(window, maxJsonBytes)
+        }
         val sealed = encoded?.let { cipher.seal(it, aad(env, thread)) }
         synchronized(LOCK) {
             if (!sequencer.mayCommit(env, thread, ticket)) return@synchronized false
@@ -135,7 +158,7 @@ class EncryptedThreadDiskStore internal constructor(
             target.parentFile?.mkdirs()
             val stream = file.startWrite()
             try { stream.write(sealed); file.finishWrite(stream) } catch (e: Exception) { file.failWrite(stream); throw e }
-            val committed = try { target.readBytes().contentEquals(sealed) } catch (_: Exception) { false }
+            val committed = target.exists() && target.length() == sealed.size.toLong()
             if (!committed) return@synchronized false
             sequencer.committed(env, thread, ticket)
             touch(target)

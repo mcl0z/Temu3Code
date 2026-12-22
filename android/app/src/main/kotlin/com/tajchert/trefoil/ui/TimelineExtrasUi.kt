@@ -98,8 +98,10 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Active conversation thread id for leaf composables (e.g. live command output streaming). */
 internal val LocalActiveThreadId = staticCompositionLocalOf<String?> { null }
@@ -1484,6 +1486,9 @@ internal fun ThreadJumpCardRow(
 
 /* ---------- 6. Live command output streaming & ANSI stripping ---------- */
 
+private const val LIVE_CMD_ASYNC_THRESHOLD = 4_000
+private const val LIVE_CMD_TAIL_WINDOW_CHARS = 24_000
+
 private val ansiOscRegex = Regex("""\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)""")
 private val ansiCsiRegex = Regex("""\u001B\[[0-9;?]*[ -/]*[@-~]""")
 private val ansiEscRegex = Regex("""\u001B(?:\([0-9A-Za-z]|[@-Z\\-_])""")
@@ -1491,6 +1496,7 @@ private val ansiEscRegex = Regex("""\u001B(?:\([0-9A-Za-z]|[@-Z\\-_])""")
 /** Strips ANSI CSI/OSC escape sequences and applies carriage-return line overwrites. */
 internal fun stripAnsiEscapes(text: String): String {
     if (text.isEmpty()) return ""
+    if (text.indexOf('\u001B') < 0 && text.indexOf('\r') < 0) return text
     val withoutEscapes = text
         .replace(ansiOscRegex, "")
         .replace(ansiCsiRegex, "")
@@ -1503,6 +1509,17 @@ internal fun stripAnsiEscapes(text: String): String {
             if ('\r' !in line) line
             else line.split('\r').lastOrNull { it.isNotEmpty() }.orEmpty()
         }
+}
+
+private fun tailWindowForLiveOutput(rawText: String, maxChars: Int = LIVE_CMD_TAIL_WINDOW_CHARS): String {
+    if (rawText.length <= maxChars) return rawText
+    val cut = rawText.length - maxChars
+    val nextNewline = rawText.indexOf('\n', cut)
+    return if (nextNewline >= 0 && nextNewline + 1 < rawText.length) {
+        rawText.substring(nextNewline + 1)
+    } else {
+        rawText.substring(cut)
+    }
 }
 
 @Composable
@@ -1524,9 +1541,25 @@ internal fun LiveCommandOutputBox(
     }
 
     val rawText = liveState?.text?.takeIf { it.isNotEmpty() } ?: fallbackOutput.orEmpty()
-    val cleanedText = remember(rawText) { stripAnsiEscapes(rawText) }
+    val windowTruncated = rawText.length > LIVE_CMD_TAIL_WINDOW_CHARS
+    val hasEscapeOrCr = rawText.indexOf('\u001B') >= 0 || rawText.indexOf('\r') >= 0
+    val needsAsyncClean = rawText.length > LIVE_CMD_ASYNC_THRESHOLD || hasEscapeOrCr
+    var asyncCleanedText by remember(threadId, itemId) {
+        mutableStateOf(if (!needsAsyncClean) rawText else "")
+    }
+    LaunchedEffect(rawText) {
+        if (!needsAsyncClean) {
+            asyncCleanedText = rawText
+            return@LaunchedEffect
+        }
+        val cleaned = withContext(Dispatchers.Default) {
+            stripAnsiEscapes(tailWindowForLiveOutput(rawText))
+        }
+        asyncCleanedText = cleaned
+    }
+    val cleanedText = if (!needsAsyncClean) rawText else asyncCleanedText
     val isRunning = liveState?.running ?: true
-    val truncated = liveState?.truncated == true
+    val truncated = liveState?.truncated == true || windowTruncated
     val vScrollState = rememberScrollState()
     val hScrollState = rememberScrollState()
     var followBottom by remember(threadId, itemId) { mutableStateOf(true) }

@@ -1,15 +1,10 @@
 package com.tajchert.trefoil.security
 
 import android.content.Context
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import com.tajchert.trefoil.core.model.rememberSearchQuery
 import java.io.File
-import java.security.KeyStore
 import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -97,32 +92,20 @@ class RecentSearchStore internal constructor(
 }
 
 private class KeystoreSearchCipher : SearchCipher {
-    private val alias = "trefoil.recent-searches.v1"
-
     override fun seal(plain: ByteArray): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key())
+        KEY.use { cipher.init(Cipher.ENCRYPT_MODE, it) }
         return SecretEnvelope.encode(cipher.iv, cipher.doFinal(plain))
     }
 
     override fun open(sealed: ByteArray): ByteArray {
         val (nonce, encrypted) = SecretEnvelope.decode(sealed)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, nonce))
+        KEY.use { cipher.init(Cipher.DECRYPT_MODE, it, GCMParameterSpec(128, nonce)) }
         return cipher.doFinal(encrypted)
     }
 
-    private fun key(): SecretKey {
-        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (store.getKey(alias, null) as? SecretKey)?.let { return it }
-        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
-            init(
-                KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .setKeySize(256)
-                    .build(),
-            )
-        }.generateKey()
+    private companion object {
+        val KEY = ProcessKeyCache { keystoreKey("trefoil.recent-searches.v1") }
     }
 }

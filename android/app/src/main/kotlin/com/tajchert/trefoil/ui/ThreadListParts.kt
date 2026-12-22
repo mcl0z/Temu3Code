@@ -1688,11 +1688,11 @@ internal fun ThreadRow(
     val title = thread.title.ifBlank { tr("Untitled conversation", "未命名对话") }
     val compact = LocalCompactHeight.current
     var menu by remember { mutableStateOf(false) }
-    var menuMounted by rememberSaveable(env.environmentId, thread.id) { mutableStateOf(false) }
+    var menuMounted by remember(env.environmentId, thread.id) { mutableStateOf(false) }
     var menuOffset by remember { mutableStateOf(RowMenuOffset) }
     val hasMenu = actionsMenuEnabled && env.environmentId != null && !selectionMode
     val hover = remember { MutableInteractionSource() }
-    val hovered by hover.collectIsHoveredAsState()
+    val hovered = if (tabletChrome) hover.collectIsHoveredAsState().value else false
     val density = LocalDensity.current
     fun openMenu(offset: DpOffset = RowMenuOffset) {
         menuOffset = offset
@@ -1898,8 +1898,8 @@ internal fun ThreadRow(
                         onLongPressSelect?.let { selectFn -> CustomAccessibilityAction(selectActionLabel) { selectFn(); true } },
                     )
                 }
-                .hoverable(hover)
-                .then(if (hasMenu) Modifier.pointerInput(density) { openMenuOnSecondaryPress(density) { offset -> openMenu(offset) } } else Modifier)
+                .then(if (tabletChrome) Modifier.hoverable(hover) else Modifier)
+                .then(if (tabletChrome && hasMenu) Modifier.pointerInput(density) { openMenuOnSecondaryPress(density) { offset -> openMenu(offset) } } else Modifier)
                 .focusRing().handPointer(rowEnabled).combinedClickable(
                     enabled = rowEnabled,
                     interactionSource = hover,
@@ -2283,28 +2283,33 @@ internal fun ThreadRow(
                         )
                     }
                 } else {
-                    val barProgressState = animateFloatAsState(
-                        targetValue = if (showSelectedBar) 1f else 0f,
-                        animationSpec = tween(160, easing = FastOutSlowInEasing),
-                        label = "selectedBar",
-                    )
-                    Box(
-                        Modifier
-                            .align(Alignment.TopStart)
-                            .padding(start = startInset, top = bar.top)
-                            .size(width = 3.dp, height = bar.height)
-                            .graphicsLayer {
-                                val p = barProgressState.value
-                                alpha = p
-                                scaleY = 0.35f + 0.65f * p
-                            }
-                            .background(c.accent, SelectedBarShape),
-                    )
+                    var barMounted by remember { mutableStateOf(showSelectedBar) }
+                    if (showSelectedBar) barMounted = true
+                    if (barMounted) {
+                        val barProgressState = animateFloatAsState(
+                            targetValue = if (showSelectedBar) 1f else 0f,
+                            animationSpec = tween(160, easing = FastOutSlowInEasing),
+                            label = "selectedBar",
+                            finishedListener = { final -> if (final == 0f && !showSelectedBar) barMounted = false },
+                        )
+                        Box(
+                            Modifier
+                                .align(Alignment.TopStart)
+                                .padding(start = startInset, top = bar.top)
+                                .size(width = 3.dp, height = bar.height)
+                                .graphicsLayer {
+                                    val p = barProgressState.value
+                                    alpha = p
+                                    scaleY = 0.35f + 0.65f * p
+                                }
+                                .background(c.accent, SelectedBarShape),
+                        )
+                    }
                 }
             }
             }
             if (!selectionMode && env.environmentId != null && swipes != SwipeActions()) {
-                ThreadSwipeRow(readMenuState(), thread, swipes, onAction, rowContent)
+                ThreadSwipeRow(env, thread, swipes, onAction, rowContent)
             } else {
                 rowContent()
             }
@@ -2546,7 +2551,19 @@ private fun RowTime(
                 RowMark.None -> {}
             }
         }
-        if (time.isNotEmpty()) RollingNumericText(time, style = TrefoilType.meta, color = if (mark == RowMark.Working) c.blue else c.muted)
+        if (time.isNotEmpty()) {
+            if (mark == RowMark.Working) {
+                RollingNumericText(time, style = TrefoilType.meta, color = c.blue)
+            } else {
+                Text(
+                    time,
+                    style = TrefoilType.meta.copy(fontFeatureSettings = "tnum"),
+                    color = c.muted,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
     }
 }
 

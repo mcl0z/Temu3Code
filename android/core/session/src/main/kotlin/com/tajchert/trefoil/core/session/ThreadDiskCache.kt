@@ -13,13 +13,12 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
-import kotlinx.serialization.json.put
 
 /**
  * How long selecting a thread waits for its on-disk window before showing the selection without it. A cached 400-turn
@@ -123,6 +122,17 @@ interface ThreadDiskStore {
      * whether it was written. One the codec rejects as too large deletes the older entry, which would paint stale.
      */
     suspend fun write(window: CachedThreadWindow, ticket: ThreadDiskTicket): Boolean
+    /**
+     * Same contract as [write], optionally reusing [preparedGzip] encoded from [rawJsonBytes] uncompressed JSON bytes
+     * so callers that already serialized the projection for hashing do not serialize it a second time.
+     * Implementations with a custom JSON size limit still enforce it against [rawJsonBytes].
+     */
+    suspend fun writePrepared(
+        window: CachedThreadWindow,
+        ticket: ThreadDiskTicket,
+        preparedGzip: ByteArray?,
+        rawJsonBytes: Int,
+    ): Boolean = write(window, ticket)
     /** Deletes [threadId]'s entry (the thread was deleted); writes captured before it never commit. */
     suspend fun delete(environmentId: String, threadId: String)
     /** Deletes the entries of [environmentId] for threads outside [threadIds] (an authoritative list of its threads). */
@@ -145,18 +155,60 @@ object ThreadDiskCodec {
     const val MAX_JSON_BYTES = 4 * 1024 * 1024
 
     private val json = Json { ignoreUnknownKeys = true }
+    private val hexChars = "0123456789abcdef".toCharArray()
+    private val prefixBytes = "{\"version\":$VERSION,\"environmentId\":".encodeToByteArray()
+    private val threadFieldBytes = ",\"threadId\":".encodeToByteArray()
+    private val savedAtFieldBytes = ",\"savedAtMillis\":".encodeToByteArray()
+    private val projectionFieldBytes = ",\"projection\":".encodeToByteArray()
+
+    /** Encodes [projection] to UTF-8 JSON bytes once so hashing and gzip share the same buffer. */
+    internal fun encodeProjection(projection: JsonObject): ByteArray =
+        json.encodeToString(JsonObject.serializer(), projection).encodeToByteArray()
+
+    /** Lowercase hex SHA-256 without `String.format` overhead. */
+    internal fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val chars = CharArray(digest.size * 2)
+        for (i in digest.indices) {
+            val v = digest[i].toInt() and 0xFF
+            chars[i * 2] = hexChars[v ushr 4]
+            chars[i * 2 + 1] = hexChars[v and 0x0F]
+        }
+        return String(chars)
+    }
+
+    /** Wraps already-encoded [projectionBytes] in the versioned envelope and gzips it in one pass. */
+    internal fun gzipWithProjection(
+        window: CachedThreadWindow,
+        projectionBytes: ByteArray,
+        maxJsonBytes: Int = MAX_JSON_BYTES,
+    ): Pair<ByteArray?, Int> {
+        val envBytes = json.encodeToString(String.serializer(), window.environmentId).encodeToByteArray()
+        val threadBytes = json.encodeToString(String.serializer(), window.threadId).encodeToByteArray()
+        val savedAtBytes = window.savedAtMillis.toString().encodeToByteArray()
+        val totalJsonBytes = prefixBytes.size + envBytes.size +
+            threadFieldBytes.size + threadBytes.size +
+            savedAtFieldBytes.size + savedAtBytes.size +
+            projectionFieldBytes.size + projectionBytes.size + 1
+        if (totalJsonBytes > maxJsonBytes) return null to totalJsonBytes
+        val out = ByteArrayOutputStream(totalJsonBytes / 4 + 64)
+        GZIPOutputStream(out).use { gzip ->
+            gzip.write(prefixBytes)
+            gzip.write(envBytes)
+            gzip.write(threadFieldBytes)
+            gzip.write(threadBytes)
+            gzip.write(savedAtFieldBytes)
+            gzip.write(savedAtBytes)
+            gzip.write(projectionFieldBytes)
+            gzip.write(projectionBytes)
+            gzip.write('}'.code)
+        }
+        return out.toByteArray() to totalJsonBytes
+    }
 
     /** The gzipped entry, or null when its JSON exceeds [maxJsonBytes]. */
-    fun encode(window: CachedThreadWindow, maxJsonBytes: Int = MAX_JSON_BYTES): ByteArray? {
-        val text = json.encodeToString(JsonObject.serializer(), buildJsonObject {
-            put("version", VERSION); put("environmentId", window.environmentId); put("threadId", window.threadId)
-            put("savedAtMillis", window.savedAtMillis); put("projection", window.projection)
-        }).encodeToByteArray()
-        if (text.size > maxJsonBytes) return null
-        val out = ByteArrayOutputStream(text.size / 4 + 64)
-        GZIPOutputStream(out).use { it.write(text) }
-        return out.toByteArray()
-    }
+    fun encode(window: CachedThreadWindow, maxJsonBytes: Int = MAX_JSON_BYTES): ByteArray? =
+        gzipWithProjection(window, encodeProjection(window.projection), maxJsonBytes).first
 
     /** Never throws: anything unreadable is null, and no part of the content goes into an exception or log. */
     fun decode(bytes: ByteArray, environmentId: String, threadId: String, maxJsonBytes: Int = MAX_JSON_BYTES): CachedThreadWindow? = try {
@@ -257,10 +309,13 @@ class ThreadDiskCache(
         return scope.launch { jobs.joinAll() }
     }
 
-    /** Flushes everything pending, then takes no more changes: the owner is going away. */
+    /** Flushes everything pending, closes the retain queue so the worker exits cleanly, and takes no more changes. */
     fun close(): Job {
         val job = flushAll()
-        synchronized(lock) { closed = true }
+        synchronized(lock) {
+            closed = true
+            retains.close()
+        }
         return job
     }
 
@@ -306,8 +361,13 @@ class ThreadDiskCache(
      */
     fun queueRetainThreads(environmentId: String, threadIds: Set<String>): Job {
         val done = Job()
-        retainWorker.start()
-        if (retains.trySend(Retain(environmentId, threadIds.toSet(), done)).isFailure) done.complete()
+        val sent = synchronized(lock) {
+            if (closed) false else {
+                retainWorker.start()
+                retains.trySend(Retain(environmentId, threadIds.toSet(), done)).isSuccess
+            }
+        }
+        if (!sent) done.complete()
         return done
     }
 
@@ -345,12 +405,14 @@ class ThreadDiskCache(
     private suspend fun persist(window: CachedThreadWindow, ticket: ThreadDiskTicket) {
         val env = window.environmentId; val thread = window.threadId
         val key = env to thread
-        val hash = contentHash(window.projection)
+        val projectionBytes = ThreadDiskCodec.encodeProjection(window.projection)
+        val hash = ThreadDiskCodec.sha256Hex(projectionBytes)
         val last = synchronized(lock) { written[key] }
         var present = false
         if (last == hash && attempt { present = store.contains(env, thread) } && present) return
+        val (preparedGzip, rawJsonBytes) = ThreadDiskCodec.gzipWithProjection(window, projectionBytes)
         var stored = false
-        if (attempt { stored = store.write(window, ticket) } && stored) synchronized(lock) {
+        if (attempt { stored = store.writePrepared(window, ticket, preparedGzip, rawJsonBytes) } && stored) synchronized(lock) {
             if (store.valid(env, thread, ticket)) written[key] = hash
         }
     }
@@ -361,7 +423,7 @@ class ThreadDiskCache(
 
         /** SHA-256 of [projection]'s JSON: equal windows hash equal, and no content is kept. */
         fun contentHash(projection: JsonObject): String =
-            MessageDigest.getInstance("SHA-256").digest(projection.toString().encodeToByteArray()).joinToString("") { "%02x".format(it) }
+            ThreadDiskCodec.sha256Hex(ThreadDiskCodec.encodeProjection(projection))
     }
 
     private suspend fun attempt(block: suspend () -> Unit): Boolean = try { block(); true }

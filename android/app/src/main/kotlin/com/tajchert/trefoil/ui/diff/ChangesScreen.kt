@@ -214,7 +214,7 @@ private fun TurnPicker(turns: List<ThreadCheckpoint>, selectedTurn: Int?, onSele
         Modifier.fillMaxWidth().background(Tf.colors.screenBg), state = state,
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        items(turns, key = { it.turnCount }) { turn -> TurnCard(turn, turn.turnCount == selectedTurn) { onSelect(turn.turnCount) } }
+        items(turns, key = { it.turnCount }, contentType = { "turn-card" }) { turn -> TurnCard(turn, turn.turnCount == selectedTurn) { onSelect(turn.turnCount) } }
     }
 }
 
@@ -313,7 +313,7 @@ private fun FilesStrip(files: List<DiffFile>, totalFiles: Int, hideTests: Boolea
         }
         if (open && files.isNotEmpty()) {
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 260.dp)) {
-                items(files, key = { it.index }) { file -> FileRow(file) { open = false; onJump(file.index) } }
+                items(files, key = { it.index }, contentType = { "file" }) { file -> FileRow(file) { open = false; onJump(file.index) } }
             }
         }
     }
@@ -374,8 +374,20 @@ private fun FileRow(file: DiffFile, onClick: () -> Unit) {
             if (directory.isNotEmpty()) Text(directory, style = TrefoilType.mono.copy(fontSize = 11.sp), color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (file.change != DiffChange.Binary) {
-            RollingNumberText(value = file.additions, prefix = "+", style = TrefoilType.mono, color = c.green)
-            RollingNumberText(value = file.deletions, prefix = "−", style = TrefoilType.mono, color = c.red)
+            Text(
+                "+${file.additions}",
+                style = TrefoilType.mono.copy(fontFeatureSettings = "tnum"),
+                color = c.green,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Text(
+                "−${file.deletions}",
+                style = TrefoilType.mono.copy(fontFeatureSettings = "tnum"),
+                color = c.red,
+                maxLines = 1,
+                softWrap = false,
+            )
         }
     }
 }

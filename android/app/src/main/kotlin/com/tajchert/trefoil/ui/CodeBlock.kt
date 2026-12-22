@@ -279,7 +279,7 @@ private fun computeCodeCollapsePlanWithHolder(
         prevPlan != null &&
         holder.lastCode.isNotEmpty() &&
         code.length >= holder.lastLength &&
-        code.startsWith(holder.lastCode)
+        fastStartsWithPrefix(code, holder.lastCode)
 
     if (canIncremental && code.length == holder.lastLength) {
         return prevPlan!!
@@ -654,7 +654,7 @@ internal fun CodeBlockBody(
         highlighted
     }
 
-    val bodyContainerModifier = if (!animationsOff && animateExpand) {
+    val bodyContainerModifier = if (!animationsOff && animateExpand && plan.totalLines <= 30) {
         Modifier.fillMaxWidth().animateContentSize(tween(180, easing = ComposerEmphasizedDecelerate))
     } else {
         Modifier.fillMaxWidth()

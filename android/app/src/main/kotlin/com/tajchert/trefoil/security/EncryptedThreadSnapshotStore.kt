@@ -60,8 +60,18 @@ class EncryptedThreadSnapshotStore internal constructor(
             ).also { shared = it }
         }
 
-        private fun sha256Hex(value: String): String =
-            MessageDigest.getInstance("SHA-256").digest(value.encodeToByteArray()).joinToString("") { "%02x".format(it) }
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
+        private fun sha256Hex(value: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(value.encodeToByteArray())
+            val chars = CharArray(digest.size * 2)
+            for (i in digest.indices) {
+                val v = digest[i].toInt() and 0xFF
+                chars[i * 2] = HEX_CHARS[v ushr 4]
+                chars[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+            }
+            return String(chars)
+        }
 
         internal fun envPrefix(environmentId: String): String = sha256Hex(environmentId) + "_"
 
@@ -142,11 +152,11 @@ class EncryptedThreadSnapshotStore internal constructor(
         }
     }
 
+    /** Callers must pass an exclusively owned [payload] array that will not be mutated afterwards. */
     fun writeAsync(environmentId: String, threadId: String, payload: ByteArray) {
         if (environmentId.isBlank() || threadId.isBlank()) return
         if (payload.isEmpty() || payload.size > maxBytes) return
-        val copy = payload.copyOf()
-        writerExecutor.execute { write(environmentId, threadId, copy) }
+        writerExecutor.execute { write(environmentId, threadId, payload) }
     }
 
     fun clear(environmentId: String) {

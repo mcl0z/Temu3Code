@@ -967,7 +967,6 @@ private fun ColoredDiffBox(
     ultraNarrow: Boolean,
 ) {
     val c = Tf.colors
-    val animationsOff = rememberAnimationsOff()
     val allLines = remember(diff) { diff.lines() }
     var expanded by remember(stateKey) { mutableStateOf(false) }
     val truncated = !expanded && allLines.size > maxCollapsedLines
@@ -991,8 +990,9 @@ private fun ColoredDiffBox(
         }
     }
     val codeStyle = TrefoilType.code.copy(fontSize = 11.5.sp, lineHeight = 16.sp)
-    val verticalConstraintModifier = if (!ultraNarrow && !expanded) {
-        Modifier.fillMaxWidth().heightIn(max = 260.dp).verticalScroll(rememberScrollState())
+    val verticalConstraintModifier = if (!ultraNarrow) {
+        val maxHeight = if (expanded) 520.dp else 260.dp
+        Modifier.fillMaxWidth().heightIn(max = maxHeight).verticalScroll(rememberScrollState())
     } else {
         Modifier.fillMaxWidth()
     }
@@ -1002,7 +1002,6 @@ private fun ColoredDiffBox(
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
             .background(c.s2)
-            .then(if (animationsOff) Modifier else Modifier.animateContentSize(tween(180, easing = ComposerEmphasizedDecelerate)))
             .padding(vertical = 4.dp),
     ) {
         SelectionContainer {
@@ -1192,7 +1191,6 @@ private fun SearchDetailSection(
     ultraNarrow: Boolean,
 ) {
     val c = Tf.colors
-    val animationsOff = rememberAnimationsOff()
     val query = remember(inputObj, activity.input) {
         inputObj?.firstString("query", "pattern", "q", "search", "glob")
             ?: activity.input?.takeIf { !it.trim().startsWith("{") }?.trim()
@@ -1252,7 +1250,6 @@ private fun SearchDetailSection(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(8.dp))
                     .background(c.s2)
-                    .then(if (animationsOff) Modifier else Modifier.animateContentSize(tween(180, easing = ComposerEmphasizedDecelerate)))
                     .padding(8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
@@ -1325,8 +1322,9 @@ private fun SearchDetailSection(
                 ultraNarrow = ultraNarrow,
             )
         } else if (!activity.output.isNullOrBlank()) {
+            val formattedOut = remember(activity.output) { prettyPrintJsonIfPossible(activity.output.orEmpty()) }
             CollapsibleMonoBox(
-                text = prettyPrintJsonIfPossible(activity.output.orEmpty()),
+                text = formattedOut,
                 stateKey = "${activity.id}:search-out-raw",
                 maxCollapsedLines = if (watchMode) 6 else 12,
                 ultraNarrow = ultraNarrow,
@@ -1394,8 +1392,11 @@ private fun GenericToolDetailSection(
             trailingAction = inlineCopyButton,
         )
     } else if (!activity.input.isNullOrBlank()) {
+        val formattedInput = remember(activity.input, inputObj != null) {
+            if (inputObj != null) prettyPrintJsonIfPossible(activity.input.orEmpty()) else activity.input.orEmpty()
+        }
         CollapsibleMonoBox(
-            text = if (inputObj != null) prettyPrintJsonIfPossible(activity.input.orEmpty()) else activity.input.orEmpty(),
+            text = formattedInput,
             stateKey = "${activity.id}:generic-in",
             maxCollapsedLines = if (watchMode) 6 else 10,
             ultraNarrow = ultraNarrow,
@@ -1412,8 +1413,11 @@ private fun GenericToolDetailSection(
             trailingAction = if (!hasInputBlock) inlineCopyButton else null,
         )
     } else if (!activity.output.isNullOrBlank()) {
+        val formattedOutput = remember(activity.output, outputObj != null) {
+            if (outputObj != null) prettyPrintJsonIfPossible(activity.output.orEmpty()) else activity.output.orEmpty()
+        }
         CollapsibleMonoBox(
-            text = if (outputObj != null) prettyPrintJsonIfPossible(activity.output.orEmpty()) else activity.output.orEmpty(),
+            text = formattedOutput,
             stateKey = "${activity.id}:generic-out",
             maxCollapsedLines = if (watchMode) 8 else 14,
             ultraNarrow = ultraNarrow,
@@ -1560,15 +1564,15 @@ private fun CollapsibleMonoBox(
     trailingAction: (@Composable () -> Unit)? = null,
 ) {
     val c = Tf.colors
-    val animationsOff = rememberAnimationsOff()
     val lines = remember(text) { text.lines() }
     var expanded by remember(stateKey) { mutableStateOf(false) }
     val truncated = !expanded && lines.size > maxCollapsedLines
     val shownText = remember(text, expanded, maxCollapsedLines) {
         if (truncated) lines.take(maxCollapsedLines).joinToString("\n") else text
     }
-    val scrollBoxModifier = if (!ultraNarrow && !expanded) {
-        Modifier.fillMaxWidth().heightIn(max = 260.dp).verticalScroll(rememberScrollState())
+    val scrollBoxModifier = if (!ultraNarrow) {
+        val maxHeight = if (expanded) 520.dp else 260.dp
+        Modifier.fillMaxWidth().heightIn(max = maxHeight).verticalScroll(rememberScrollState())
     } else {
         Modifier.fillMaxWidth()
     }
@@ -1576,7 +1580,6 @@ private fun CollapsibleMonoBox(
         Modifier
             .fillMaxWidth()
             .then(if (containerColor != Color.Transparent) Modifier.clip(RoundedCornerShape(8.dp)).background(containerColor) else Modifier)
-            .then(if (animationsOff) Modifier else Modifier.animateContentSize(tween(180, easing = ComposerEmphasizedDecelerate)))
             .padding(padding),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {

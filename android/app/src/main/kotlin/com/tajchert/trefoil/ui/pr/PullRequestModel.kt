@@ -1,5 +1,6 @@
 package com.tajchert.trefoil.ui.pr
 
+import androidx.compose.runtime.Immutable
 import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.ConnectionStatus
 import com.tajchert.trefoil.core.model.DiffDocument
@@ -252,6 +253,7 @@ internal const val PR_COMMENT_MAX_CHARS = 65_536
 internal fun isValidComment(body: String): Boolean = body.isNotBlank() && body.length <= PR_COMMENT_MAX_CHARS
 
 /** The buttons of the Actions section, each enabled only by the session's own rule ([PrPanelState.canRun] / [PrPanelState.canComment]). */
+@Immutable
 internal data class PrActionsModel(
     val merge: Boolean = false,
     val updateBranch: Boolean = false,
@@ -333,7 +335,7 @@ internal fun appendDiffPage(base: DiffDocument?, page: DiffDocument): DiffDocume
     if (base == null || (base.files.isEmpty() && base.rows.isEmpty())) return page.copy(truncated = page.truncated || base?.truncated == true)
     val fileShift = base.files.size
     val rowShift = base.rows.size
-    val idShift = (base.rows.maxOfOrNull { it.id } ?: -1L) + 1L
+    val idShift = (base.rows.lastOrNull()?.id ?: -1L) + 1L
     val rows = page.rows.map { row ->
         val file = if (row.fileIndex >= 0) row.fileIndex + fileShift else row.fileIndex
         when (row) {

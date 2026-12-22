@@ -759,13 +759,20 @@ internal fun rememberPlatformClearCustomFont(): () -> Unit {
 private var androidCustomBgImage by mutableStateOf<ImageBitmap?>(null)
 @Volatile private var androidCustomBgRawBitmap: Bitmap? = null
 @Volatile private var androidCustomBgLoaded = false
+@Volatile private var androidCustomBgBlurActive = false
 
 private fun androidCustomBackgroundFile(context: Context): File =
     File(File(context.applicationContext.filesDir, "custom_backgrounds"), "app_background.jpg")
 
-private fun loadAndroidCustomBackgroundBitmap(file: File): Bitmap? {
+private fun androidCustomBgMaxEdgePx(context: Context): Int {
+    val dm = context.resources.displayMetrics
+    return maxOf(dm.widthPixels, dm.heightPixels).coerceIn(720, CUSTOM_BG_IMAGE_MAX_EDGE_PX)
+}
+
+private fun loadAndroidCustomBackgroundBitmap(context: Context, file: File): Bitmap? {
     if (!file.isFile || file.length() <= 16L || file.length() > CUSTOM_BG_IMAGE_MAX_BYTES) return null
-    return runCatching { decodeScaledAndroidBitmap(null, file.absolutePath, CUSTOM_BG_IMAGE_MAX_EDGE_PX) }.getOrNull()
+    val maxEdgePx = androidCustomBgMaxEdgePx(context)
+    return runCatching { decodeScaledAndroidBitmap(null, file.absolutePath, maxEdgePx) }.getOrNull()
 }
 
 private fun boxBlurBitmapFast(source: Bitmap, blurDp: Float): Bitmap {
@@ -840,10 +847,11 @@ internal fun rememberPlatformEnsureCustomBackgroundLoaded() {
     LaunchedEffect(context) {
         if (androidCustomBgLoaded) return@LaunchedEffect
         androidCustomBgLoaded = true
+        val gen = currentBlurredBgCacheGeneration()
         val loaded = withContext(Dispatchers.IO) {
-            loadAndroidCustomBackgroundBitmap(androidCustomBackgroundFile(context))
+            loadAndroidCustomBackgroundBitmap(context, androidCustomBackgroundFile(context))
         }
-        if (loaded != null && androidCustomBgImage == null) {
+        if (loaded != null && gen == currentBlurredBgCacheGeneration() && (androidCustomBgImage == null || androidCustomBgRawBitmap == null)) {
             androidCustomBgRawBitmap = loaded
             androidCustomBgImage = loaded.asImageBitmap()
         }
@@ -885,7 +893,30 @@ private fun clearBlurredBgCache() = synchronized(androidBlurredBgCacheLock) {
 
 internal fun clearPlatformImageCaches() {
     androidThumbnailCache.evictAll()
-    clearBlurredBgCache()
+    // When blur rendering is active with a small cached blurred fallback, keep only that MRU
+    // blurred bitmap on screen and drop references to the large raw wallpaper so GC can reclaim
+    // it safely without crashing an in-flight draw or turning an unblurred wallpaper black.
+    val retainedBlurred = synchronized(androidBlurredBgCacheLock) {
+        androidBlurredBgCacheGeneration++
+        if (androidCustomBgBlurActive) {
+            val mru = androidBlurredBgCache.entries.lastOrNull()?.let { it.key to it.value }
+            androidBlurredBgCache.clear()
+            if (mru != null) {
+                androidBlurredBgCache[mru.first] = mru.second
+                mru.second
+            } else {
+                null
+            }
+        } else {
+            androidBlurredBgCache.clear()
+            null
+        }
+    }
+    if (retainedBlurred != null) {
+        androidCustomBgRawBitmap = null
+        androidCustomBgLoaded = false
+        androidCustomBgImage = retainedBlurred
+    }
 }
 
 @Composable
@@ -894,26 +925,59 @@ internal fun rememberPlatformBlurredBackgroundImage(
     blurDp: Float,
     revision: Long,
 ): ImageBitmap? {
-    if (base == null || blurDp <= 0.5f) return base
+    val context = LocalContext.current
+    if (base == null) return null
+    if (blurDp <= 0.5f) {
+        androidCustomBgBlurActive = false
+        LaunchedEffect(context, revision) {
+            if (androidCustomBgRawBitmap == null && !androidCustomBgLoaded) {
+                androidCustomBgLoaded = true
+                val gen = currentBlurredBgCacheGeneration()
+                val reloaded = withContext(Dispatchers.IO) {
+                    loadAndroidCustomBackgroundBitmap(context, androidCustomBackgroundFile(context))
+                }
+                if (reloaded != null && gen == currentBlurredBgCacheGeneration()) {
+                    androidCustomBgRawBitmap = reloaded
+                    androidCustomBgImage = reloaded.asImageBitmap()
+                }
+            }
+        }
+        return base
+    }
     val quantizedStep = (blurDp * 2f).toInt().coerceIn(1, 64)
     val cacheKey = revision to quantizedStep
     val cached = remember(cacheKey) { getCachedBlurredBg(cacheKey) }
     var blurred by remember(base, revision) { mutableStateOf<ImageBitmap?>(cached ?: base) }
     if (cached != null) {
+        androidCustomBgBlurActive = true
         return cached
     }
-    LaunchedEffect(base, cacheKey) {
+    LaunchedEffect(cacheKey) {
         getCachedBlurredBg(cacheKey)?.let {
+            androidCustomBgBlurActive = true
             blurred = it
             return@LaunchedEffect
         }
         delay(BLURRED_BG_DEBOUNCE_MS)
         getCachedBlurredBg(cacheKey)?.let {
+            androidCustomBgBlurActive = true
             blurred = it
             return@LaunchedEffect
         }
         val gen = currentBlurredBgCacheGeneration()
-        val raw = androidCustomBgRawBitmap
+        var raw = androidCustomBgRawBitmap
+        var reloadedBitmap: Bitmap? = null
+        if ((raw == null || raw.isRecycled) && !androidCustomBgLoaded) {
+            androidCustomBgLoaded = true
+            val reloaded = withContext(Dispatchers.IO) {
+                loadAndroidCustomBackgroundBitmap(context, androidCustomBackgroundFile(context))
+            }
+            if (reloaded != null && gen == currentBlurredBgCacheGeneration()) {
+                androidCustomBgRawBitmap = reloaded
+                reloadedBitmap = reloaded
+                raw = reloaded
+            }
+        }
         if (raw == null || raw.isRecycled) {
             blurred = base
             return@LaunchedEffect
@@ -923,9 +987,13 @@ internal fun rememberPlatformBlurredBackgroundImage(
         }
         if (computed != null) {
             putCachedBlurredBg(cacheKey, computed, gen)
+            androidCustomBgBlurActive = true
             blurred = computed
         } else {
             blurred = base
+        }
+        if (reloadedBitmap != null && gen == currentBlurredBgCacheGeneration()) {
+            androidCustomBgImage = reloadedBitmap.asImageBitmap()
         }
     }
     return blurred ?: base
@@ -956,7 +1024,7 @@ internal fun rememberPlatformCustomBackgroundPicker(onResult: (Result<String>) -
                             cursor.getString(0)
                         } else null
                     } ?: uri.lastPathSegment
-                    val decoded = decodeScaledAndroidBitmap(context, uri.toString(), CUSTOM_BG_IMAGE_MAX_EDGE_PX)
+                    val decoded = decodeScaledAndroidBitmap(context, uri.toString(), androidCustomBgMaxEdgePx(context))
                         ?: throw IllegalArgumentException(l10n("Unable to decode selected image.", "无法解析所选图片文件。"))
                     val dir = File(context.applicationContext.filesDir, "custom_backgrounds").apply { mkdirs() }
                     val tmp = File(dir, "app_background.tmp")
@@ -1000,6 +1068,7 @@ internal fun rememberPlatformClearCustomBackground(): () -> Unit {
     val scope = rememberCoroutineScope()
     return {
         clearBlurredBgCache()
+        androidCustomBgBlurActive = false
         androidCustomBgLoaded = true
         androidCustomBgRawBitmap = null
         androidCustomBgImage = null
