@@ -29,6 +29,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.currentCompositeKeyHashCode
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.saveable.SaveableStateRegistry
@@ -107,7 +109,10 @@ internal fun TfAdaptiveSheet(
     val zoomScale = if (currentDensity.density > 0f) unscaledDensity.density / currentDensity.density else 1f
     val scaledWindowWidth = window.width.value * zoomScale
     val scaledWindowHeight = window.height.value * zoomScale
-    val imeVisible = WindowInsets.ime.getBottom(currentDensity) > 0
+    val imeInsets = WindowInsets.ime
+    val imeVisible by remember(imeInsets, currentDensity) {
+        derivedStateOf { imeInsets.getBottom(currentDensity) > 0 }
+    }
     val region = dialogRegion(window.width.value, window.height.value, LocalFold.current, rtl, imeVisible)?.let {
         DialogRegion(it.left * zoomScale, it.top * zoomScale, it.width * zoomScale, it.height * zoomScale)
     }

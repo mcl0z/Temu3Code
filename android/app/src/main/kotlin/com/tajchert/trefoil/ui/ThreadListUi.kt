@@ -1255,6 +1255,20 @@ internal fun ThreadList(
             }
         }
     }
+    val sectionGroupMembersById = remember(displaySections) {
+        buildMap<String, Map<String, List<ThreadSummary>>>(displaySections.size) {
+            for (section in displaySections) {
+                if (section.threads.isEmpty()) continue
+                var grouped: HashMap<String, ArrayList<ThreadSummary>>? = null
+                for (thread in section.threads) {
+                    val gid = thread.group?.id ?: continue
+                    val map = grouped ?: HashMap<String, ArrayList<ThreadSummary>>().also { grouped = it }
+                    map.getOrPut(gid) { ArrayList() }.add(thread)
+                }
+                grouped?.let { put(section.title, it) }
+            }
+        }
+    }
     val multiRecentUnreadKeys = remember(multiModel?.sections, readUi.readWatermarks, fixedClock) {
         val recent = multiModel?.sections?.firstOrNull { it.title == "Recent" } ?: return@remember emptySet<String>()
         val now = fixedClock ?: System.currentTimeMillis()
@@ -1607,6 +1621,22 @@ internal fun ThreadList(
     val latestMultiRecentUnreadKeys = rememberUpdatedState(multiRecentUnreadKeys)
     val latestMultiRecentFloor = rememberUpdatedState(multiRecentFloorMillis)
     val latestInboxUi = rememberUpdatedState(inboxUi)
+    val latestSliceThreads = rememberUpdatedState(slice.threads)
+    val stableDispatchWrites: (List<ThreadWrite>) -> Unit = remember {
+        { writes ->
+            bulkSelection = latestBulkSelection.value.exit()
+            if (writes.isNotEmpty()) {
+                val writer = latestOnWrite.value
+                if (writer != null) {
+                    writer(writes)
+                } else {
+                    writes.forEach { w ->
+                        if (w is ThreadWrite.Action) latestOnAction.value(w.target, w.action, w.value)
+                    }
+                }
+            }
+        }
+    }
     var movedFromUnreadKey by remember { mutableStateOf<String?>(null) }
     var movedFromUnreadNonce by remember { mutableIntStateOf(0) }
     LaunchedEffect(movedFromUnreadKey, movedFromUnreadNonce) {
@@ -1717,8 +1747,17 @@ internal fun ThreadList(
     val itemFadeOutSpec = remember(animationsOff) {
         if (animationsOff) null else tween<Float>(durationMillis = 110, easing = ComposerEmphasizedAccelerate)
     }
-    val itemPlacementSpec = remember(animationsOff) {
-        if (animationsOff) null else TfMotion.TelegramListPlacementSpring
+    val filterEpochKey = remember(envId, filter, projectId, scopedProjectKey, effectiveScopeIds) { Any() }
+    var settledFilterEpochKey by remember { mutableStateOf(filterEpochKey) }
+    LaunchedEffect(filterEpochKey) {
+        if (settledFilterEpochKey !== filterEpochKey) {
+            delay(220L)
+            settledFilterEpochKey = filterEpochKey
+        }
+    }
+    val suppressPlacementSpring = settledFilterEpochKey !== filterEpochKey
+    val itemPlacementSpec = remember(animationsOff, suppressPlacementSpring) {
+        if (animationsOff || suppressPlacementSpring) null else TfMotion.TelegramListPlacementSpring
     }
     // A rail beside the list already has the New action, so the list shows neither a FAB nor a button.
     val railBeside = chrome.railPresent
@@ -1972,11 +2011,11 @@ internal fun ThreadList(
                     }
                     multiDisplaySections.forEach { section ->
                         val open = forceExpanded || section.title in expanded
-                        val toggle = { onToggleSection(section.title) }
                         val isUnreadSection = section.title == "Unread"
                         val isRecentSection = section.title == "Recent"
                         val sectionUnreadCount = if (isUnreadSection) section.entries.size else 0
                         item(key = "multi-shelf:${section.title}", contentType = "shelf") {
+                            val toggle = remember(section.title, onToggleSection) { { onToggleSection(section.title) } }
                             val shelfModifier = Modifier.animateItem(
                                 fadeInSpec = itemFadeInSpec,
                                 placementSpec = itemPlacementSpec,
@@ -2189,11 +2228,11 @@ internal fun ThreadList(
                 }
                 displaySections.forEach { section ->
                     val open = forceExpanded || section.title in expanded
-                    val toggle = { onToggleSection(section.title) }
                     val isUnreadSection = section.title == "Unread"
                     val isRecentSection = section.title == "Recent"
                     val sectionUnreadCount = if (isUnreadSection) recentUnreadCount else 0
                     item(key = "shelf:${section.title}", contentType = "shelf") {
+                        val toggle = remember(section.title, onToggleSection) { { onToggleSection(section.title) } }
                         val shelfModifier = Modifier.animateItem(
                             fadeInSpec = itemFadeInSpec,
                             placementSpec = itemPlacementSpec,
@@ -2227,12 +2266,64 @@ internal fun ThreadList(
                     }
                     if (open) {
                         val outlines = sectionOutlines[section.title].orEmpty()
+                        val groupMembersById = sectionGroupMembersById[section.title]
                         items(section.threads, key = { "thread:${it.id}" }, contentType = { "thread" }) { thread ->
                             val rowSelectable = thread.id in selectableIdSet
                             val rowUnread = isUnreadSection || (isRecentSection && thread.id in recentUnreadIds)
                             val isJustMoved = !animationsOff && envId != null && movedFromUnreadKey == threadReadKey(envId, thread.id)
                             val outline = outlines[thread]
                             val heading = outline?.heading
+                            val groupMenu: (@Composable () -> Unit)? =
+                                if (outline == null || heading == null || bulkSelection.active || !slice.threadGroupsEnabled) {
+                                    null
+                                } else {
+                                    val groupMembers = groupMembersById?.get(outline.groupId).orEmpty()
+                                    val sectionTitle = section.title
+                                    val headingName = thread.group?.name.orEmpty()
+                                    val actionsConfigured = slice.threadActionsConfigured
+                                    remember(
+                                        sectionTitle,
+                                        outline,
+                                        headingName,
+                                        groupMembers,
+                                        envId,
+                                        groupsWritable,
+                                        canEditGroups,
+                                        actionsConfigured,
+                                    ) {
+                                        @Composable {
+                                            val menuEnv = envId.orEmpty()
+                                            ThreadGroupMenu(
+                                                heading = headingName,
+                                                enabled = groupsWritable,
+                                                onRename = { renamingGroup = outline.groupId },
+                                                onUngroup = { ungrouping = outline.groupId },
+                                                onEdit = if (canEditGroups) ({ onRowEditGroup(outline) }) else null,
+                                                actions = groupHeadingMenu(sectionTitle, groupMembers),
+                                                configured = groupsWritable && actionsConfigured,
+                                                onPin = { stableDispatchWrites(groupPinWrites(menuEnv, sectionTitle, outline.groupId, groupMembers, latestSliceThreads.value)) },
+                                                onSettle = { stableDispatchWrites(groupSettleWrites(menuEnv, sectionTitle, groupMembers)) },
+                                                onSnooze = {
+                                                    if (sectionTitle == "Snoozed") {
+                                                        stableDispatchWrites(threadActionWrites(menuEnv, groupMembers, ThreadAction.Wake))
+                                                    } else {
+                                                        snoozingGroupId = outline.groupId
+                                                        snoozingGroup = groupMembers.map { it.id }
+                                                    }
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            val onLongPressSelect: (() -> Unit)? = if (canBulkSelect && rowSelectable && !bulkSelection.active) {
+                                remember(thread.id) {
+                                    {
+                                        bulkSelection = latestBulkSelection.value.enter().toggle(thread.id, latestSelectableIdSet.value)
+                                    }
+                                }
+                            } else {
+                                null
+                            }
                             ThreadRowItem(
                                 env = rowEnv,
                                 thread = thread,
@@ -2255,32 +2346,8 @@ internal fun ThreadList(
                                 canEditGroup = canEditGroups,
                                 onEditGroup = onRowEditGroup,
                                 swipes = swipes,
-                                groupMenu = if (outline == null || heading == null || bulkSelection.active || !slice.threadGroupsEnabled) null else ({
-                                    val menuEnv = envId.orEmpty()
-                                    val members = section.threads.filter { it.group?.id == outline.groupId }
-                                    ThreadGroupMenu(
-                                        heading = thread.group?.name.orEmpty(),
-                                        enabled = groupsWritable,
-                                        onRename = { renamingGroup = outline.groupId },
-                                        onUngroup = { ungrouping = outline.groupId },
-                                        onEdit = if (canEditGroups) ({ onRowEditGroup(outline) }) else null,
-                                        actions = groupHeadingMenu(section.title, members),
-                                        configured = groupsWritable && slice.threadActionsConfigured,
-                                        onPin = { dispatchWrites(groupPinWrites(menuEnv, section.title, outline.groupId, members, slice.threads)) },
-                                        onSettle = { dispatchWrites(groupSettleWrites(menuEnv, section.title, members)) },
-                                        onSnooze = {
-                                            if (section.title == "Snoozed") {
-                                                dispatchWrites(threadActionWrites(menuEnv, members, ThreadAction.Wake))
-                                            } else {
-                                                snoozingGroupId = outline.groupId
-                                                snoozingGroup = members.map { it.id }
-                                            }
-                                        },
-                                    )
-                                }),
-                                onLongPressSelect = if (canBulkSelect && rowSelectable && !bulkSelection.active) ({
-                                    bulkSelection = bulkSelection.enter().toggle(thread.id, selectableIdSet)
-                                }) else null,
+                                groupMenu = groupMenu,
+                                onLongPressSelect = onLongPressSelect,
                                 modifier = Modifier
                                     .zIndex(if (isJustMoved) 1f else 0f)
                                     .animateItem(

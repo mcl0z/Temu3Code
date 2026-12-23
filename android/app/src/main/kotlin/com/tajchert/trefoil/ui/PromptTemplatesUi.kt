@@ -1,5 +1,12 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -39,6 +46,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -144,94 +152,115 @@ internal fun PromptTemplateChipsSlot(
     if (!templatesUi.chipsVisible) return
     if (fullText.isNotEmpty() || hasAttachments || !state.canWrite || waiting || slashMenuVisible || activeMentionTrigger != null) return
 
+    val imeOverride = LocalImeHeightOverride.current
     val density = LocalDensity.current
-    val imeDp = LocalImeHeightOverride.current ?: (WindowInsets.ime.getBottom(density) / density.density)
-    if (imeDp > 0f) return
-
-    val chipTemplates = remember(templatesUi.templates) {
-        templatesUi.templates.filter { it.showInChips }
+    val imeInsets = WindowInsets.ime
+    val imeVisible by remember(imeOverride, imeInsets, density) {
+        derivedStateOf {
+            if (imeOverride != null) imeOverride > 0f else imeInsets.getBottom(density) > 0
+        }
+    }
+    val reducedMotion = rememberAnimationsOff()
+    val enterTransition = remember(reducedMotion) {
+        if (reducedMotion) EnterTransition.None
+        else fadeIn(TfMotion.EffectsFastSpring) + expandVertically(TfMotion.ComposerStageSizeSpring)
+    }
+    val exitTransition = remember(reducedMotion) {
+        if (reducedMotion) ExitTransition.None
+        else fadeOut(TfMotion.EffectsFastSpring) + shrinkVertically(TfMotion.ComposerStageSizeSpring)
     }
 
-    val c = Tf.colors
-    LazyRow(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(bottom = 8.dp)
-            .testTag("prompt-template-chips-row"),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        contentPadding = PaddingValues(horizontal = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    AnimatedVisibility(
+        visible = !imeVisible,
+        enter = enterTransition,
+        exit = exitTransition,
+        label = "prompt-template-chips",
     ) {
-        item(key = "prompt-template-add") {
-            val addLabel = tr("New prompt template", "新建快捷模板")
-            Surface(
-                onClick = {
-                    editorTarget = null
-                    editorOpen = true
-                },
-                shape = CircleShape,
-                color = c.s2,
-                contentColor = c.text,
-                border = BorderStroke(1.dp, c.line),
-                modifier = Modifier
-                    .size(34.dp)
-                    .focusRing(CircleShape)
-                    .handPointer()
-                    .semantics { contentDescription = addLabel }
-                    .testTag("prompt-template-add-chip"),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(TfIcons.Plus, null, Modifier.size(16.dp), tint = c.muted)
+        val chipTemplates = remember(templatesUi.templates) {
+            templatesUi.templates.filter { it.showInChips }
+        }
+
+        val c = Tf.colors
+        LazyRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 8.dp)
+                .testTag("prompt-template-chips-row"),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(horizontal = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            item(key = "prompt-template-add") {
+                val addLabel = tr("New prompt template", "新建快捷模板")
+                Surface(
+                    onClick = {
+                        editorTarget = null
+                        editorOpen = true
+                    },
+                    shape = CircleShape,
+                    color = c.s2,
+                    contentColor = c.text,
+                    border = BorderStroke(1.dp, c.line),
+                    modifier = Modifier
+                        .size(34.dp)
+                        .focusRing(CircleShape)
+                        .handPointer()
+                        .semantics { contentDescription = addLabel }
+                        .testTag("prompt-template-add-chip"),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(TfIcons.Plus, null, Modifier.size(16.dp), tint = c.muted)
+                    }
                 }
             }
-        }
 
-        items(chipTemplates, key = { it.id }) { template ->
-            PromptTemplateChip(
-                template = template,
-                onClick = {
-                    val (project, branch) = resolveTemplateContext(state, draft)
-                    val rendered = renderPromptTemplate(template.body, project, branch)
-                    if (template.sendImmediately && rendered.isNotBlank()) {
-                        onSendImmediately(rendered)
-                    } else {
-                        onInsertText(rendered)
-                    }
-                },
-                onLongClick = {
-                    editorTarget = template
-                    editorOpen = true
-                },
-            )
-        }
+            items(chipTemplates, key = { it.id }) { template ->
+                PromptTemplateChip(
+                    template = template,
+                    onClick = {
+                        val (project, branch) = resolveTemplateContext(state, draft)
+                        val rendered = renderPromptTemplate(template.body, project, branch)
+                        if (template.sendImmediately && rendered.isNotBlank()) {
+                            onSendImmediately(rendered)
+                        } else {
+                            onInsertText(rendered)
+                        }
+                    },
+                    onLongClick = {
+                        editorTarget = template
+                        editorOpen = true
+                    },
+                )
+            }
 
-        item(key = "prompt-template-hide") {
-            val hideLabel = tr("Hide quick commands", "隐藏快捷命令")
-            Surface(
-                onClick = { templatesUi.onSetChipsVisible(false) },
-                shape = RoundedCornerShape(17.dp),
-                color = Color.Transparent,
-                contentColor = c.muted,
-                border = BorderStroke(1.dp, c.line),
-                modifier = Modifier
-                    .height(34.dp)
-                    .focusRing(RoundedCornerShape(17.dp))
-                    .handPointer()
-                    .semantics { contentDescription = hideLabel }
-                    .testTag("prompt-template-hide-chip"),
-            ) {
-                Row(
-                    Modifier.padding(horizontal = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+            item(key = "prompt-template-hide") {
+                val hideLabel = tr("Hide quick commands", "隐藏快捷命令")
+                Surface(
+                    onClick = { templatesUi.onSetChipsVisible(false) },
+                    shape = RoundedCornerShape(17.dp),
+                    color = Color.Transparent,
+                    contentColor = c.muted,
+                    border = BorderStroke(1.dp, c.line),
+                    modifier = Modifier
+                        .height(34.dp)
+                        .focusRing(RoundedCornerShape(17.dp))
+                        .handPointer()
+                        .semantics { contentDescription = hideLabel }
+                        .testTag("prompt-template-hide-chip"),
                 ) {
-                    Icon(TfIcons.EyeOff, null, Modifier.size(14.dp), tint = c.muted)
-                    Text(
-                        tr("Hide", "隐藏"),
-                        style = TrefoilType.meta.copy(fontSize = 12.sp),
-                        color = c.muted,
-                        maxLines = 1,
-                    )
+                    Row(
+                        Modifier.padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(TfIcons.EyeOff, null, Modifier.size(14.dp), tint = c.muted)
+                        Text(
+                            tr("Hide", "隐藏"),
+                            style = TrefoilType.meta.copy(fontSize = 12.sp),
+                            color = c.muted,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }

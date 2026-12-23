@@ -191,7 +191,11 @@ private fun SshWideDialog(
     val window = windowSizeDp()
     // On a separating or half-open fold the dialog sits centred in one half, as TfAdaptiveSheet's does (see dialogRegion); a flat window changes nothing.
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val density = LocalDensity.current
+    val imeInsets = WindowInsets.ime
+    val imeVisible by remember(imeInsets, density) {
+        derivedStateOf { imeInsets.getBottom(density) > 0 }
+    }
     val region = dialogRegion(window.width.value, window.height.value, LocalFold.current, rtl, imeVisible)
     val flatMaxHeight = minOf(SSH_DIALOG_MAX_HEIGHT_DP.toFloat(), window.height.value - SSH_DIALOG_WINDOW_MARGIN_DP)
     val maxHeight = (if (region == null) flatMaxHeight else minOf(flatMaxHeight, (region.height - 2 * DialogMarginDp).coerceAtLeast(0f))).dp

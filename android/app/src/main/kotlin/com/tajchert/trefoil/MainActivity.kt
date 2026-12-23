@@ -44,6 +44,7 @@ import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import com.tajchert.trefoil.ui.diff.ChangesUi
 import com.tajchert.trefoil.ui.pr.PullRequestUi
 import com.tajchert.trefoil.ui.ComposerAttachmentUi
@@ -66,7 +67,6 @@ import com.tajchert.trefoil.ui.LocalMcpSettings
 import com.tajchert.trefoil.ui.LocalMcpSignIn
 import com.tajchert.trefoil.ui.LocalPastedKeys
 import com.tajchert.trefoil.ui.LocalPromptTemplates
-import com.tajchert.trefoil.ui.pastedKeysUi
 import com.tajchert.trefoil.ui.LocalProviderUpdate
 import com.tajchert.trefoil.ui.LocalServerUpdate
 import com.tajchert.trefoil.ui.LocalThreadIcons
@@ -587,16 +587,63 @@ class MainActivity : ComponentActivity() {
         val queueOperations by model.queueOperationPending.collectAsStateWithLifecycle()
         val resumePending by model.resumePending.collectAsStateWithLifecycle()
         val pastedKeysState by model.pastedKeys.state.collectAsStateWithLifecycle()
+        val pastedKeysEnvId = state.environment?.id
+        val pastedKeysThreadId = state.selectedThreadId
+        val hasPastedKeysTarget = pastedKeysEnvId != null && pastedKeysThreadId != null
+        val pastedKeysBlocked = pastedKeysBlockedReason(state)
+        val pastedKeysOffer = if (hasPastedKeysTarget) {
+            pastedKeysState.offers[pastedKeysEnvId]?.get(pastedKeysThreadId)
+        } else null
+        // Only pin Target when an offer is actually open so switching between idle threads keeps PastedKeysUi stable.
+        val pastedKeysBoundTarget = if (pastedKeysOffer != null && pastedKeysEnvId != null && pastedKeysThreadId != null) {
+            com.tajchert.trefoil.core.model.ThreadTarget(pastedKeysEnvId, pastedKeysThreadId)
+        } else null
+        val latestPastedKeysEnvId by rememberUpdatedState(pastedKeysEnvId)
+        val latestPastedKeysThreadId by rememberUpdatedState(pastedKeysThreadId)
         val pastedKeys = remember(
-            pastedKeysState,
-            state.environment?.id,
-            state.selectedThreadId,
-            state.connection,
-            state.shellLive,
-            state.canWriteThreads,
-            state.pastedSecretFilesSupported,
+            pastedKeysBlocked,
+            pastedKeysOffer,
+            pastedKeysBoundTarget,
+            hasPastedKeysTarget,
+            model.pastedKeys,
         ) {
-            pastedKeysUi(pastedKeysState, state, model.pastedKeys)
+            if (!hasPastedKeysTarget) {
+                com.tajchert.trefoil.ui.PastedKeysUi(blockedReason = pastedKeysBlocked)
+            } else if (pastedKeysBoundTarget != null) {
+                val envId = pastedKeysBoundTarget.environmentId
+                val tid = pastedKeysBoundTarget.threadId
+                com.tajchert.trefoil.ui.PastedKeysUi(
+                    canStore = pastedKeysBlocked == null,
+                    blockedReason = pastedKeysBlocked,
+                    offer = pastedKeysOffer,
+                    target = pastedKeysBoundTarget,
+                    onOffer = { model.pastedKeys.offer(envId, tid, it) },
+                    onSave = { model.pastedKeys.save(envId, tid) },
+                    onTake = { model.pastedKeys.take(envId, tid, it) },
+                )
+            } else {
+                com.tajchert.trefoil.ui.PastedKeysUi(
+                    canStore = pastedKeysBlocked == null,
+                    blockedReason = pastedKeysBlocked,
+                    offer = null,
+                    target = null,
+                    onOffer = { offer ->
+                        val envId = latestPastedKeysEnvId ?: return@PastedKeysUi
+                        val tid = latestPastedKeysThreadId ?: return@PastedKeysUi
+                        model.pastedKeys.offer(envId, tid, offer)
+                    },
+                    onSave = {
+                        val envId = latestPastedKeysEnvId ?: return@PastedKeysUi
+                        val tid = latestPastedKeysThreadId ?: return@PastedKeysUi
+                        model.pastedKeys.save(envId, tid)
+                    },
+                    onTake = { offer ->
+                        val envId = latestPastedKeysEnvId ?: return@PastedKeysUi false
+                        val tid = latestPastedKeysThreadId ?: return@PastedKeysUi false
+                        model.pastedKeys.take(envId, tid, offer)
+                    },
+                )
+            }
         }
         val onResumeThread = remember(model) {
             { target: com.tajchert.trefoil.core.model.ThreadTarget, runId: String ->
@@ -1195,10 +1242,13 @@ private fun ProvideInboxLocal(
     val inboxOpenError by model.inboxOpenError.collectAsStateWithLifecycle()
     val savedEnvironments by model.environments.collectAsStateWithLifecycle()
     val scopedMachineIds by model.scopedMachineIds.collectAsStateWithLifecycle()
+    val openingEnvironmentId = inboxOpening?.environmentId
+    val openingThreadId = inboxOpening?.threadId
     val inboxUi = remember(
         inboxAggregation,
         inboxRefreshing,
-        inboxOpening,
+        openingEnvironmentId,
+        openingThreadId,
         inboxOpenError,
         savedEnvironments,
         scopedMachineIds,
@@ -1211,8 +1261,8 @@ private fun ProvideInboxLocal(
             onRefreshAll = model.inboxController::refreshAll,
             onRefreshMachine = model.inboxController::refreshMachine,
             onOpenEntry = model::openInboxThread,
-            openingEnvironmentId = inboxOpening?.environmentId,
-            openingThreadId = inboxOpening?.threadId,
+            openingEnvironmentId = openingEnvironmentId,
+            openingThreadId = openingThreadId,
             openError = inboxOpenError,
             onDismissOpenError = model::dismissInboxOpenError,
             savedEnvironments = savedEnvironments,
@@ -1278,12 +1328,11 @@ private fun ProvideThreadReadLocal(
     model: TrefoilViewModel,
     content: @Composable () -> Unit,
 ) {
-    val threadReadWatermarks by model.threadReadWatermarks.collectAsStateWithLifecycle()
-    val recentUnreadPromotions by model.recentUnreadPromotions.collectAsStateWithLifecycle()
-    val threadReadUi = remember(threadReadWatermarks, recentUnreadPromotions, model) {
+    val threadReadState by model.threadReadState.collectAsStateWithLifecycle()
+    val threadReadUi = remember(threadReadState, model) {
         com.tajchert.trefoil.ui.ThreadReadUi(
-            readWatermarks = threadReadWatermarks,
-            recentPromotions = recentUnreadPromotions,
+            readWatermarks = threadReadState.watermarks,
+            recentPromotions = threadReadState.recentPromotions,
             onMarkRead = model::markThreadRead,
             onPromoteUnreadToRecent = model::promoteUnreadToRecent,
         )
@@ -1424,12 +1473,11 @@ private fun ProvideWatchLocals(
             onUpdateAllProviders = model::updateAllProviders,
         )
     }
-    val threadReadWatermarks by model.threadReadWatermarks.collectAsStateWithLifecycle()
-    val recentUnreadPromotions by model.recentUnreadPromotions.collectAsStateWithLifecycle()
-    val threadReadUi = remember(threadReadWatermarks, recentUnreadPromotions, model) {
+    val threadReadState by model.threadReadState.collectAsStateWithLifecycle()
+    val threadReadUi = remember(threadReadState, model) {
         com.tajchert.trefoil.ui.ThreadReadUi(
-            readWatermarks = threadReadWatermarks,
-            recentPromotions = recentUnreadPromotions,
+            readWatermarks = threadReadState.watermarks,
+            recentPromotions = threadReadState.recentPromotions,
             onMarkRead = model::markThreadRead,
             onPromoteUnreadToRecent = model::promoteUnreadToRecent,
         )

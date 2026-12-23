@@ -11,6 +11,8 @@ import kotlin.math.abs
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.ScrollableState
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -26,6 +28,8 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.rotary.onRotaryScrollEvent
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -212,6 +216,16 @@ internal fun Modifier.androidWatchRotaryScroll(scrollableState: ScrollableState)
     val windowFocused = LocalWindowInfo.current.isWindowFocused
     val currentWindowFocused by rememberUpdatedState(windowFocused)
     val lifecycleOwner = LocalLifecycleOwner.current
+    val density = LocalDensity.current
+    val imeInsets = WindowInsets.ime
+    val hostView = LocalView.current
+    val isEditingOrImeOpen: () -> Boolean = remember(density, imeInsets, hostView) {
+        {
+            imeInsets.getBottom(density) > 0 || runCatching {
+                hostView.onCheckIsTextEditor() || hostView.findFocus()?.onCheckIsTextEditor() == true
+            }.getOrDefault(false)
+        }
+    }
     // Plain mutable ref & buffered signal avoid recomposing the host list on focus or resume events.
     val focusHolder = remember { BooleanArray(1) }
     val resumeSignals = remember {
@@ -230,13 +244,13 @@ internal fun Modifier.androidWatchRotaryScroll(scrollableState: ScrollableState)
 
     LaunchedEffect(focusRequester) {
         resumeSignals.collect {
-            if (!focusHolder[0] && currentWindowFocused && !currentRotaryPaused) {
+            if (!focusHolder[0] && currentWindowFocused && !currentRotaryPaused && !isEditingOrImeOpen()) {
                 withFrameNanos { }
-                if (!focusHolder[0] && currentWindowFocused && !currentRotaryPaused) {
+                if (!focusHolder[0] && currentWindowFocused && !currentRotaryPaused && !isEditingOrImeOpen()) {
                     runCatching { focusRequester.requestFocus() }
                 }
                 delay(240L)
-                if (!focusHolder[0] && currentWindowFocused && !currentRotaryPaused) {
+                if (!focusHolder[0] && currentWindowFocused && !currentRotaryPaused && !isEditingOrImeOpen()) {
                     runCatching { focusRequester.requestFocus() }
                 }
             }
@@ -244,13 +258,13 @@ internal fun Modifier.androidWatchRotaryScroll(scrollableState: ScrollableState)
     }
 
     LaunchedEffect(windowFocused, focusEpoch, rotaryPaused) {
-        if (!focusHolder[0] && windowFocused && !rotaryPaused) {
+        if (!focusHolder[0] && windowFocused && !rotaryPaused && !isEditingOrImeOpen()) {
             withFrameNanos { }
-            if (!focusHolder[0] && windowFocused && !rotaryPaused) {
+            if (!focusHolder[0] && windowFocused && !rotaryPaused && !isEditingOrImeOpen()) {
                 runCatching { focusRequester.requestFocus() }
             }
             delay(240L)
-            if (!focusHolder[0] && windowFocused && !rotaryPaused) {
+            if (!focusHolder[0] && windowFocused && !rotaryPaused && !isEditingOrImeOpen()) {
                 runCatching { focusRequester.requestFocus() }
             }
         }
@@ -262,7 +276,7 @@ internal fun Modifier.androidWatchRotaryScroll(scrollableState: ScrollableState)
             awaitPointerEventScope {
                 while (true) {
                     val event = awaitPointerEvent(PointerEventPass.Final)
-                    if (!currentRotaryPaused && !focusHolder[0] && event.changes.any { it.pressed && !it.isConsumed }) {
+                    if (!currentRotaryPaused && !focusHolder[0] && !isEditingOrImeOpen() && event.changes.any { it.pressed && !it.isConsumed }) {
                         runCatching { focusRequester.requestFocus() }
                     }
                 }

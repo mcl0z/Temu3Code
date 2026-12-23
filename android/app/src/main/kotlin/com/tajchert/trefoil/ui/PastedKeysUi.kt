@@ -32,7 +32,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -81,7 +81,7 @@ class PastedKeysUi(
     }
 }
 
-val LocalPastedKeys = staticCompositionLocalOf { PastedKeysUi() }
+val LocalPastedKeys = compositionLocalOf { PastedKeysUi() }
 
 /** Adapts Wave 1's [PastedKeysController] and [PastedKeysState] into a [PastedKeysUi] bound to [client]'s selected thread. */
 internal fun pastedKeysUi(

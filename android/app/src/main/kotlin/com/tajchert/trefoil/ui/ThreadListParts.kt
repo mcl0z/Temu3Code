@@ -1200,23 +1200,44 @@ internal fun ThreadFilterChips(
     var projectsOpen by remember { mutableStateOf(false) }
     val scroll = rememberScrollState()
     val pillState = rememberSlidingPillIndicatorState<ThreadFilter>()
+    val latestFilter = rememberUpdatedState(filter)
+    val latestOnFilter = rememberUpdatedState(onFilter)
+    val onSelectAll = remember { { latestOnFilter.value(ThreadFilter.All) } }
+    val onToggleNeedsYou = remember {
+        {
+            latestOnFilter.value(
+                if (latestFilter.value == ThreadFilter.NeedsYou) ThreadFilter.All else ThreadFilter.NeedsYou,
+            )
+        }
+    }
+    val onToggleWorking = remember {
+        {
+            latestOnFilter.value(
+                if (latestFilter.value == ThreadFilter.Working) ThreadFilter.All else ThreadFilter.Working,
+            )
+        }
+    }
+    val onOpenProjects = remember { { projectsOpen = true } }
+    val allPillModifier = remember(pillState) { Modifier.slidingPillItem(pillState, ThreadFilter.All) }
+    val needsYouPillModifier = remember(pillState) { Modifier.slidingPillItem(pillState, ThreadFilter.NeedsYou) }
+    val workingPillModifier = remember(pillState) { Modifier.slidingPillItem(pillState, ThreadFilter.Working) }
     Row(Modifier.fillMaxWidth()
         .then(if (tabletChrome && !c.hasBackdrop) Modifier.scrollEdgeFades(scroll, c.bg, ChipFadeWidth) else Modifier)
         .horizontalScroll(scroll)
         .padding(start = if (tabletChrome) 8.dp else 12.dp, end = if (tabletChrome) 8.dp else 12.dp, top = 2.dp, bottom = 6.dp)
         .slidingPillIndicator(pillState, filter, c.text),
         horizontalArrangement = Arrangement.spacedBy(if (tabletChrome) 5.dp else 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        TfChip(tr("All", "全部"), { onFilter(ThreadFilter.All) }, Modifier.slidingPillItem(pillState, ThreadFilter.All), selected = filter == ThreadFilter.All, count = counts[ThreadFilter.All], dense = true, drawSelectedContainer = false)
-        TfChip(tr("Needs you", "需要处理"), { onFilter(if (filter == ThreadFilter.NeedsYou) ThreadFilter.All else ThreadFilter.NeedsYou) }, Modifier.slidingPillItem(pillState, ThreadFilter.NeedsYou), selected = filter == ThreadFilter.NeedsYou,
+        TfChip(tr("All", "全部"), onSelectAll, allPillModifier, selected = filter == ThreadFilter.All, count = counts[ThreadFilter.All], dense = true, drawSelectedContainer = false)
+        TfChip(tr("Needs you", "需要处理"), onToggleNeedsYou, needsYouPillModifier, selected = filter == ThreadFilter.NeedsYou,
             count = counts[ThreadFilter.NeedsYou], leading = { StatusDot(c.amber) }, dense = true, drawSelectedContainer = false)
-        TfChip(tr("Working", "处理中"), { onFilter(if (filter == ThreadFilter.Working) ThreadFilter.All else ThreadFilter.Working) }, Modifier.slidingPillItem(pillState, ThreadFilter.Working), selected = filter == ThreadFilter.Working,
+        TfChip(tr("Working", "处理中"), onToggleWorking, workingPillModifier, selected = filter == ThreadFilter.Working,
             count = counts[ThreadFilter.Working], leading = { StatusDot(c.blue) }, dense = true, drawSelectedContainer = false)
         if (scopedProjects != null && onScopedProject != null) {
             if (scopedProjects.isNotEmpty()) Box {
                 val activeScoped = scopedProjects.firstOrNull { it.key == selectedScopedProjectKey }
                 TfChip(
                     activeScoped?.displayLabel ?: tr("Project", "项目"),
-                    { projectsOpen = true },
+                    onOpenProjects,
                     selected = activeScoped != null,
                     trailing = { Icon(TfIcons.ChevronDown, null, Modifier.size(14.dp)) },
                     dense = true,
@@ -1233,7 +1254,7 @@ internal fun ThreadFilterChips(
                 }
             }
         } else if (projects.isNotEmpty()) Box {
-            TfChip(project?.title ?: tr("Project", "项目"), { projectsOpen = true }, selected = project != null,
+            TfChip(project?.title ?: tr("Project", "项目"), onOpenProjects, selected = project != null,
                 trailing = { Icon(TfIcons.ChevronDown, null, Modifier.size(14.dp)) }, dense = true)
             DropdownMenu(projectsOpen, { projectsOpen = false }) {
                 DropdownMenuItem(text = { Text(tr("All projects", "全部项目")) }, onClick = { onProject(null); projectsOpen = false })

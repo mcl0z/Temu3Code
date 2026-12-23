@@ -20,7 +20,6 @@ import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -437,11 +436,13 @@ internal fun Conversation(
     val canSend = state.canWrite && !state.busy
     // The thread's folder is gone: messages (and side chats) wait until it is back or the thread moves; answers to requests do not.
     val workspaceHold = !readOnly && draft == null && workspaceBlocksSending(workspace, state.environment?.id, state.selectedThreadId)
+    val deferSlideTimeline = LocalDeferConversationTimeline.current
     val waveBridge = rememberConversationWaveBridge(
         state = state,
         draft = draft,
         readOnly = readOnly,
         selectedHandoff = selectedHandoff,
+        deferSlideTimeline = deferSlideTimeline,
         resumeOperationKeys = resumeOperationKeys,
         onResumeThread = onResumeThread,
         onResumeQueue = onResumeQueue,
@@ -928,74 +929,14 @@ internal fun Conversation(
             }
         }
     }
-    // Keep the viewport anchored to the bottom frame-by-frame while following (i.e. "Latest" pill is absent):
-    // when streaming prose or expanding rows push content past the viewport bottom, follow immediately even if
-    // a tall streaming paragraph pushed multiple trailing items (thinking/spacer) below the viewport.
-    LaunchedEffect(list) {
-        snapshotFlow {
-            if (!followingState.value || showJumpToLatest || list.isScrollInProgress) return@snapshotFlow null
-            val info = list.layoutInfo
-            val total = info.totalItemsCount
-            if (total == 0 || !list.canScrollForward) return@snapshotFlow null
-            val last = info.visibleItemsInfo.lastOrNull() ?: return@snapshotFlow null
-            if (last.index == total - 1) {
-                val overflow = (last.offset + last.size + info.afterContentPadding) - info.viewportEndOffset
-                if (overflow > 0) Triple(total, last.index, overflow) else null
-            } else {
-                // Any trailing item pushed out of view while following (not only total - 2) must snap back to the end.
-                Triple(total, last.index, -1)
-            }
-        }.collect { sample ->
-            if (sample == null || !followingState.value || showJumpToLatest || list.isScrollInProgress) return@collect
-            val overflow = sample.third
-            if (overflow > 0) {
-                list.dispatchRawDelta(overflow.toFloat())
-            } else {
-                val count = list.layoutInfo.totalItemsCount
-                if (count > 0 && list.canScrollForward) {
-                    programmaticScroll[0] = true
-                    try {
-                        list.scrollToItem(count - 1, Int.MAX_VALUE / 2)
-                    } finally {
-                        programmaticScroll[0] = false
-                    }
-                }
-            }
-        }
-    }
-    // The keyboard opening (or the composer growing) shrinks the viewport, and LazyColumn keeps its top
-    // anchored, which would push the latest messages under the keyboard. Stay pinned to the bottom only when
-    // the viewport actually shrank while the reader was following at the end and not actively scrolling.
-    LaunchedEffect(list) {
-        var lastHeight = -1
-        var wasAtEnd = true
-        snapshotFlow { list.layoutInfo.viewportSize.height to !list.canScrollForward }.collect { (height, atEnd) ->
-            val shrinking = height < lastHeight && lastHeight > 0
-            if (shrinking && wasAtEnd && followingState.value && !showJumpToLatest && !list.isScrollInProgress) {
-                val info = list.layoutInfo
-                val total = info.totalItemsCount
-                if (total > 0) {
-                    val last = info.visibleItemsInfo.lastOrNull()
-                    if (last != null && last.index == total - 1) {
-                        val overflow = (last.offset + last.size + info.afterContentPadding) - info.viewportEndOffset
-                        if (overflow > 0) {
-                            list.dispatchRawDelta(overflow.toFloat())
-                        }
-                    } else if (!atEnd) {
-                        programmaticScroll[0] = true
-                        try {
-                            list.scrollToItem(total - 1, Int.MAX_VALUE / 2)
-                        } finally {
-                            programmaticScroll[0] = false
-                        }
-                    }
-                }
-            } else if (!shrinking) {
-                wasAtEnd = atEnd
-            }
-            lastHeight = height
-        }
-    }
+    // Single unified bottom-follow effect covering both content growth (streaming/new rows) and viewport
+    // shrinking (IME opening / composer growing), so both never race on the same frame.
+    ConversationBottomFollowEffect(
+        list = list,
+        followingState = followingState,
+        showJumpToLatest = showJumpToLatest,
+        programmaticScroll = programmaticScroll,
+    )
     // Once per timeline change instead of a scan of every row for each composed message row.
     val metadataIdsMemo = remember(currentEnvId, composerKey) { StableSetMemo<String>() }
     val metadataIds = remember(metadataIdsMemo, entries, state.messages, state.activeRunId) {
@@ -1152,7 +1093,7 @@ internal fun Conversation(
     var findOpen by rememberSaveable(currentEnvId, composerKey) { mutableStateOf(false) }
     val activeThreadId = if (draft == null) state.selectedThreadId else null
     var headerIconEditorOpen by rememberSaveable(currentEnvId, activeThreadId) { mutableStateOf(false) }
-    val artifactGroups = rememberThreadArtifactGroups(draft == null, state.environment?.id, activeThreadId, state.messages)
+    val artifactGroups = rememberThreadArtifactGroups(draft == null && !deferSlideTimeline, state.environment?.id, activeThreadId, state.messages)
     val artifactCount = remember(artifactGroups) { artifactGroups.sumOf { it.files.size } }
     var artifactsSheetOpen by rememberSaveable(currentEnvId, activeThreadId) { mutableStateOf(false) }
     var lastHandledArtifactsSignal by rememberSaveable(currentEnvId, activeThreadId) { mutableIntStateOf(openArtifactsSignal) }
@@ -1219,19 +1160,24 @@ internal fun Conversation(
     val assistantArtifactMemo = remember(currentEnvId, composerKey) { AssistantTurnArtifactMemo() }
     val assistantTurnArtifacts = remember(
         assistantArtifactMemo,
+        deferSlideTimeline,
         state.messages,
         trailingTurnWorking,
         state.activeRunId,
         state.runs,
         drawsInlineArtifacts,
     ) {
-        assistantArtifactMemo.resolve(
-            messages = state.messages,
-            trailingTurnWorking = trailingTurnWorking,
-            activeRunId = state.activeRunId,
-            runs = state.runs,
-            drawsInline = drawsInlineArtifacts,
-        )
+        if (deferSlideTimeline) {
+            emptyMap()
+        } else {
+            assistantArtifactMemo.resolve(
+                messages = state.messages,
+                trailingTurnWorking = trailingTurnWorking,
+                activeRunId = state.activeRunId,
+                runs = state.runs,
+                drawsInline = drawsInlineArtifacts,
+            )
+        }
     }
     val conversationStartingLabel = resolveStartingLabelText(compactionUi.isCompacting, providerStartingUi)
     val hasActiveSpinners = hasActiveConversationSpinners(isWatchMode, conversationWorking, streaming, historyRow, roster, backgroundWork != null) || forkingRunId != null
@@ -1492,7 +1438,6 @@ internal fun Conversation(
                     val canInteractRequests = !readOnly && rawState.canWriteThreads
                     val connectedNow = state.connection == ConnectionStatus.Connected
                     val offlineEmptyNow = conversationOfflineEmpty(state, isDraft = draft != null)
-                    val deferSlideTimeline = LocalDeferConversationTimeline.current
                     val holdLazyForSyncEmpty = entries.isEmpty() && conversationSyncingNow && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null
                     val deferLazyMount = deferSlideTimeline || holdLazyForSyncEmpty
                     if (deferLazyMount) {
@@ -3054,8 +2999,11 @@ internal fun ConversationComposer(
     LaunchedEffect(requestFocusOnExpand) {
         if (requestFocusOnExpand) {
             latestConsumeFocus()
-            withFrameNanos { }
-            runCatching { focus.requestFocus() }
+            val focused = runCatching { focus.requestFocus() }.getOrDefault(false)
+            if (!focused) {
+                withFrameNanos { }
+                runCatching { focus.requestFocus() }
+            }
             keyboard?.show()
         }
     }
@@ -3305,7 +3253,19 @@ internal fun ConversationComposer(
         var sawImeInSession by remember(envId, composerKey) { mutableStateOf(false) }
         var prevImeVisible by remember(envId, composerKey) { mutableStateOf(imeVisible) }
         var manualExpand by remember(envId, composerKey) { mutableStateOf(false) }
-        val focusExpanded = (fieldFocused || toolbarHasFocus) && !sawImeInSession
+        val wantsFocusExpanded = (fieldFocused || toolbarHasFocus) && !sawImeInSession
+        var focusExpanded by remember(envId, composerKey) { mutableStateOf(false) }
+        LaunchedEffect(wantsFocusExpanded) {
+            if (!wantsFocusExpanded) {
+                focusExpanded = false
+            } else if (imeVisible || manualExpand || fullText.isNotEmpty() || hasAttachments || toolbarHasFocus) {
+                focusExpanded = true
+            } else {
+                // Let the tap frame finish InputConnection setup and showSoftInput IPC before composing the toolbar.
+                withFrameNanos { }
+                focusExpanded = true
+            }
+        }
         LaunchedEffect(toolbarPointerDown, toolbarTapHold) {
             if (!toolbarPointerDown && toolbarTapHold) {
                 // Keep stage 2 alive briefly after releasing a tap on the expanded toolbar
@@ -3316,6 +3276,7 @@ internal fun ConversationComposer(
         }
         LaunchedEffect(
             imeVisible,
+            wantsFocusExpanded,
             focusExpanded,
             toolbarPointerDown,
             toolbarTapHold,
@@ -3326,7 +3287,7 @@ internal fun ConversationComposer(
         ) {
             if (imeVisible) sawImeInSession = true
             val toolbarInteracting = toolbarPointerDown || toolbarTapHold || modelOpen || pickerPopupOpen || contextDialogOpen
-            if ((!focusExpanded && !toolbarInteracting && !imeVisible && fullText.isEmpty()) ||
+            if ((!wantsFocusExpanded && !focusExpanded && !toolbarInteracting && !imeVisible && fullText.isEmpty()) ||
                 (prevImeVisible && !imeVisible && !toolbarInteracting && fullText.isEmpty())
             ) {
                 manualExpand = false
@@ -3471,13 +3432,13 @@ internal fun ConversationComposer(
                             value = value,
                             maxLines = if (compactHeight) 2 else 6,
                             textStyle = MaterialTheme.typography.bodyLarge,
-                            verticalPadding = if (composerExpanded) targetFieldTop + 2.dp else 20.dp,
+                            verticalPadding = targetFieldTop + 2.dp,
                         )
                         ComposerBasicTextField(
                             value = value,
                             onValueChange = ::typed,
                             readOnly = keyOffer != null,
-                            maxLines = if (!composerExpanded) 1 else Int.MAX_VALUE,
+                            maxLines = Int.MAX_VALUE,
                             baseTextStyle = MaterialTheme.typography.bodyLarge,
                             solidifyState = solidifyState,
                             ghostColor = c.muted,
@@ -3486,27 +3447,22 @@ internal fun ConversationComposer(
                             onTextLayout = fieldScroll.onTextLayout,
                             modifier = pasteAttachmentKeys.then(slashKeys).then(suggestionKeys).then(enterKeys).then(suggestionSwipe)
                                 .weight(1f)
-                                .then(fieldScroll.modifier(enabled = composerExpanded))
+                                .then(fieldScroll.modifier(enabled = true))
                                 .focusRequester(focus)
                                 .onFocusChanged { fieldFocused = it.hasFocus },
                             decorationBox = { inner ->
                                 Box(
-                                    Modifier
-                                        .interpolatedPadding(
-                                            progress = stageProgressState,
-                                            startStart = 4.dp,
-                                            endStart = 16.dp,
-                                            startTop = 10.dp,
-                                            endTop = targetFieldTop,
-                                            startEnd = 4.dp,
-                                            endEnd = if (expandedContextUsage != null) 8.dp else 16.dp,
-                                            startBottom = 10.dp,
-                                            endBottom = 2.dp,
-                                        )
-                                        .then(
-                                            if (reducedMotion) Modifier
-                                            else Modifier.animateContentSize(animationSpec = TfMotion.ComposerStageSizeSpring),
-                                        ),
+                                    Modifier.interpolatedPadding(
+                                        progress = stageProgressState,
+                                        startStart = 4.dp,
+                                        endStart = 16.dp,
+                                        startTop = 10.dp,
+                                        endTop = targetFieldTop,
+                                        startEnd = 4.dp,
+                                        endEnd = if (expandedContextUsage != null) 8.dp else 16.dp,
+                                        startBottom = 10.dp,
+                                        endBottom = 2.dp,
+                                    ),
                                 ) {
                                     if (text.isEmpty()) Text(
                                         composerPlaceholder(state, draft != null, compacting = compacting),
@@ -6023,6 +5979,7 @@ private fun rememberConversationWaveBridge(
     draft: ThreadDraft?,
     readOnly: Boolean,
     selectedHandoff: ThreadHandoff?,
+    deferSlideTimeline: Boolean,
     resumeOperationKeys: Set<String>,
     onResumeThread: ((ThreadTarget, String) -> Unit)?,
     onResumeQueue: () -> Unit,
@@ -6037,27 +5994,31 @@ private fun rememberConversationWaveBridge(
     val thread = remember(isDraft, state.threads, state.archived.threads, threadId) {
         if (isDraft) null else state.findThread(threadId)
     }
-    val project = remember(state.projects, state.archived.projects, draft?.projectId, thread?.projectId) {
-        state.findProject(draft?.projectId ?: thread?.projectId)
+    val parentFileLinks = LocalFileLinks.current
+    val needLocalFileLinks = parentFileLinks == null && !deferSlideTimeline && !readOnly && !isDraft &&
+        (onOpenFileDiff != null || onOpenWorkspaceFile != null)
+    val project = remember(needLocalFileLinks, state.projects, state.archived.projects, draft?.projectId, thread?.projectId) {
+        if (needLocalFileLinks) state.findProject(draft?.projectId ?: thread?.projectId) else null
     }
-    val cwd = remember(thread, project, state.projects, state.threads, threadId, draft) {
-        thread?.workspaceCwd(project)?.takeIf { it.isNotBlank() }
+    val cwd = remember(needLocalFileLinks, thread, project, state.projects, state.threads, threadId, draft) {
+        if (!needLocalFileLinks) null
+        else thread?.workspaceCwd(project)?.takeIf { it.isNotBlank() }
             ?: activeWorkspaceCwd(state, draft).takeIf { it.isNotBlank() }
     }
-    val parentFileLinks = LocalFileLinks.current
-    val hasLocalFileHandlers = !readOnly && !isDraft && (onOpenFileDiff != null || onOpenWorkspaceFile != null)
     val latestOpenFileDiff by rememberUpdatedState(onOpenFileDiff)
     val latestOpenWorkspaceFile by rememberUpdatedState(onOpenWorkspaceFile)
-    val localFileLinks = rememberFileLinks(
-        cwd = if (hasLocalFileHandlers) cwd else null,
-        checkpoints = state.checkpoints,
-        openDiff = { file ->
-            val diffOpener = latestOpenFileDiff
-            if (diffOpener != null) diffOpener(file) else latestOpenWorkspaceFile?.invoke(file.path)
-        },
-        openViewer = if (hasLocalFileHandlers) onOpenWorkspaceFile else null,
-    )
-    val resolvedFileLinks = localFileLinks ?: parentFileLinks
+    val localFileLinks = if (needLocalFileLinks) {
+        rememberFileLinks(
+            cwd = cwd,
+            checkpoints = state.checkpoints,
+            openDiff = { file ->
+                val diffOpener = latestOpenFileDiff
+                if (diffOpener != null) diffOpener(file) else latestOpenWorkspaceFile?.invoke(file.path)
+            },
+            openViewer = onOpenWorkspaceFile,
+        )
+    } else null
+    val resolvedFileLinks = parentFileLinks ?: localFileLinks
 
     val resumePending = !readOnly && !isDraft && stopKey(envId, threadId) in resumeOperationKeys
     val latestResumeThread by rememberUpdatedState(onResumeThread)
@@ -6240,5 +6201,83 @@ private class ActiveRunStartOrdinalMemo {
         lastTailMessageRunId = tailMsg?.runId
         cached = minOrd
         return minOrd
+    }
+}
+
+private data class BottomFollowSample(
+    val height: Int,
+    val total: Int,
+    val atEnd: Boolean,
+    val lastVisibleIndex: Int,
+    val overflow: Int,
+    val canFollow: Boolean,
+)
+
+/**
+ * Unified bottom-anchor follower for the conversation timeline.
+ * Handles both streaming/content growth and viewport shrinking (IME / composer expansion) in one
+ * `snapshotFlow` so they never race or issue duplicate scroll deltas on the same frame.
+ */
+@Composable
+private fun ConversationBottomFollowEffect(
+    list: LazyListState,
+    followingState: MutableState<Boolean>,
+    showJumpToLatest: Boolean,
+    programmaticScroll: BooleanArray,
+) {
+    val latestShowJumpToLatest by rememberUpdatedState(showJumpToLatest)
+    LaunchedEffect(list) {
+        var lastHeight = -1
+        var wasAtEnd = true
+        snapshotFlow {
+            val info = list.layoutInfo
+            val height = info.viewportSize.height
+            val total = info.totalItemsCount
+            val atEnd = !list.canScrollForward
+            val canFollow = followingState.value && !latestShowJumpToLatest && !list.isScrollInProgress
+            val last = if (canFollow) info.visibleItemsInfo.lastOrNull() else null
+            val lastIndex = last?.index ?: -1
+            val overflow = when {
+                !canFollow || total == 0 || atEnd || last == null -> 0
+                last.index == total - 1 -> ((last.offset + last.size + info.afterContentPadding) - info.viewportEndOffset).coerceAtLeast(0)
+                else -> -1
+            }
+            BottomFollowSample(
+                height = height,
+                total = total,
+                atEnd = atEnd,
+                lastVisibleIndex = lastIndex,
+                overflow = overflow,
+                canFollow = canFollow,
+            )
+        }.collect { sample ->
+            val shrinking = sample.height < lastHeight && lastHeight > 0
+            val shouldFollow = sample.canFollow &&
+                !sample.atEnd &&
+                sample.total > 0 &&
+                sample.overflow != 0 &&
+                (!shrinking || wasAtEnd)
+            if (shouldFollow) {
+                if (sample.overflow > 0) {
+                    list.dispatchRawDelta(sample.overflow.toFloat())
+                } else {
+                    val count = list.layoutInfo.totalItemsCount
+                    if (count > 0 && list.canScrollForward) {
+                        programmaticScroll[0] = true
+                        try {
+                            list.scrollToItem(count - 1, Int.MAX_VALUE / 2)
+                        } finally {
+                            programmaticScroll[0] = false
+                        }
+                    }
+                }
+                if (!shrinking) {
+                    wasAtEnd = !list.canScrollForward
+                }
+            } else if (!shrinking) {
+                wasAtEnd = sample.atEnd
+            }
+            lastHeight = sample.height
+        }
     }
 }

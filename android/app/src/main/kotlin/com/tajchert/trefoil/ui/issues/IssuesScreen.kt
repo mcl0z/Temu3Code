@@ -51,6 +51,7 @@ import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.maxContentWidth
+import com.tajchert.trefoil.ui.isChineseLocale
 import com.tajchert.trefoil.ui.l10n
 import com.tajchert.trefoil.ui.tr
 import java.time.Instant
@@ -75,6 +76,10 @@ private const val LOAD_MORE_AHEAD = 6
 /** Short age such as "now", "5m", "3h", "2d", "4w"; older than a year (or unparseable) shows the date, or nothing. */
 internal fun issueAge(iso: String, nowMillis: Long): String {
     val then = runCatching { Instant.parse(iso).toEpochMilli() }.getOrNull() ?: return ""
+    return formatIssueAgeFromMillis(then, nowMillis)
+}
+
+private fun formatIssueAgeFromMillis(then: Long, nowMillis: Long): String {
     val seconds = ((nowMillis - then) / 1000).coerceAtLeast(0)
     return when {
         seconds < 60 -> l10n("now", "刚刚")
@@ -330,11 +335,16 @@ private fun Rows(state: IssueListUiState, selected: IssueRef?, actions: IssueLis
         if (canLoadMore && (listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1) >= count - LOAD_MORE_AHEAD) onLoadMore()
     }
     LazyColumn(Modifier.fillMaxSize(), listState) {
-        items(state.entries, key = { IssuesController.rowKey(it.ref) }) { issue ->
-            IssueRow(issue, selectedKey != null && selectedKey == IssuesController.rowKey(issue.ref)) { actions.onOpen(issue) }
+        items(
+            items = state.entries,
+            key = { IssuesController.rowKey(it.ref) },
+            contentType = { "issue" },
+        ) { issue ->
+            val onOpen = remember(actions, issue) { { actions.onOpen(issue) } }
+            IssueRow(issue, selectedKey != null && selectedKey == IssuesController.rowKey(issue.ref), onOpen)
             HorizontalDivider(color = c.line)
         }
-        item("footer") {
+        item(key = "footer", contentType = "footer") {
             Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 when {
                     state.loadingMore -> Md3MorphingLoadingIndicator(size = 22.dp)
@@ -359,8 +369,15 @@ private fun Rows(state: IssueListUiState, selected: IssueRef?, actions: IssueLis
 @Composable
 private fun IssueRow(issue: IssueSummary, selected: Boolean, onClick: () -> Unit) {
     val c = Tf.colors
+    val updatedAtMillis = remember(issue.updatedAt) {
+        runCatching { Instant.parse(issue.updatedAt).toEpochMilli() }.getOrNull()
+    }
     val now = LocalIssueClock.current()
-    val age = issueAge(issue.updatedAt, now)
+    val ageBucket = if (updatedAtMillis == null) -1L else (now - updatedAtMillis).coerceAtLeast(0L) / 60_000L
+    val isZh = isChineseLocale()
+    val age = remember(updatedAtMillis, ageBucket, isZh) {
+        if (updatedAtMillis == null) "" else formatIssueAgeFromMillis(updatedAtMillis, now)
+    }
     val stateText = if (issue.state.open) tr("Open", "进行中") else tr("Closed", "已关闭")
     val commentText = if (issue.commentCount == 1) tr("1 comment", "1 条评论") else tr("${issue.commentCount} comments", "${issue.commentCount} 条评论")
     val updatedText = tr("updated $age", "更新于 $age")

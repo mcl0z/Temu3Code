@@ -37,6 +37,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -108,16 +109,28 @@ internal fun InboxRouteHost(
 ) {
     val activeEnvId = state.environment?.id
     val isLive = state.connection == com.tajchert.trefoil.core.model.ConnectionStatus.Connected
+    val latestActiveEnvId = rememberUpdatedState(activeEnvId)
+    val latestIsLive = rememberUpdatedState(isLive)
+    val latestThreads = rememberUpdatedState(state.threads)
+    val latestOnOpenLocalThread = rememberUpdatedState(onOpenLocalThread)
+    val latestInbox = rememberUpdatedState(inbox)
+    val wrappedOnOpenEntry = remember(inbox) {
+        { targetEnvId: String, targetThreadId: String ->
+            if (targetEnvId == latestActiveEnvId.value &&
+                latestIsLive.value &&
+                latestThreads.value.any { it.id == targetThreadId }
+            ) {
+                latestOnOpenLocalThread.value(targetThreadId)
+            } else {
+                latestInbox.value.onOpenEntry(targetEnvId, targetThreadId)
+            }
+        }
+    }
+    val effectiveInbox = remember(inbox, wrappedOnOpenEntry) {
+        inbox.copy(onOpenEntry = wrappedOnOpenEntry)
+    }
     InboxScreen(
-        inbox = inbox.copy(
-            onOpenEntry = { targetEnvId, targetThreadId ->
-                if (targetEnvId == activeEnvId && isLive && state.threads.any { it.id == targetThreadId }) {
-                    onOpenLocalThread(targetThreadId)
-                } else {
-                    inbox.onOpenEntry(targetEnvId, targetThreadId)
-                }
-            },
-        ),
+        inbox = effectiveInbox,
         onBack = if (besideRail) null else onLeave,
         modifier = modifier,
     )

@@ -14,19 +14,17 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
-import androidx.compose.ui.composed
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -36,9 +34,11 @@ import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.layout.boundsInParent
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
+import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.LayoutModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.PointerInputModifierNode
+import androidx.compose.ui.node.invalidateDraw
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Constraints
@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.ui.platform.platformIsReducedMotion
+import kotlin.math.abs
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -325,21 +326,69 @@ private class TactileSpringPressNode(
     }
 }
 
+private fun rectApproximatelyEqual(a: Rect?, b: Rect?): Boolean {
+    if (a === b) return true
+    if (a == null || b == null) return false
+    return abs(a.left - b.left) <= 0.5f &&
+        abs(a.top - b.top) <= 0.5f &&
+        abs(a.right - b.right) <= 0.5f &&
+        abs(a.bottom - b.bottom) <= 0.5f
+}
+
 /**
  * Holds relative bounds of pill items inside a horizontal strip so a single shared pill
  * background can glide smoothly with spring physics whenever the selected key changes.
+ *
+ * Uses a plain [HashMap] rather than Compose snapshot state so item positioning never
+ * triggers a second composition pass on the parent strip; only meaningful changes to the
+ * currently tracked key notify the attached [DrawModifierNode].
  */
 @Stable
 internal class SlidingPillIndicatorState<K : Any> {
-    private val boundsByKey = mutableStateMapOf<K, Rect>()
+    private val boundsByKey = HashMap<K, Rect>()
+    private var trackedKey: K? = null
+    private var listener: ((Rect?) -> Unit)? = null
+    private var lastNotified: Rect? = null
+    private var hasNotified: Boolean = false
 
     fun record(key: K, rect: Rect) {
-        if (boundsByKey[key] != rect) {
-            boundsByKey[key] = rect
+        val prev = boundsByKey.put(key, rect)
+        if (key == trackedKey && !rectApproximatelyEqual(prev, rect)) {
+            notifyIfChanged(rect)
         }
     }
 
     fun boundsFor(key: K?): Rect? = if (key == null) null else boundsByKey[key]
+
+    internal fun attach(selectedKey: K?, onTargetChanged: (Rect?) -> Unit) {
+        trackedKey = selectedKey
+        listener = onTargetChanged
+        hasNotified = false
+        lastNotified = null
+        notifyIfChanged(boundsFor(selectedKey))
+    }
+
+    internal fun updateSelectedKey(selectedKey: K?) {
+        if (trackedKey == selectedKey) return
+        trackedKey = selectedKey
+        notifyIfChanged(boundsFor(selectedKey))
+    }
+
+    internal fun detach(onTargetChanged: (Rect?) -> Unit) {
+        if (listener === onTargetChanged) {
+            listener = null
+            trackedKey = null
+            lastNotified = null
+            hasNotified = false
+        }
+    }
+
+    private fun notifyIfChanged(rect: Rect?) {
+        if (hasNotified && rectApproximatelyEqual(lastNotified, rect)) return
+        hasNotified = true
+        lastNotified = rect
+        listener?.invoke(rect)
+    }
 }
 
 @Composable
@@ -361,63 +410,165 @@ private val SlidingPillRectSpring: SpringSpec<Rect> = spring(
 
 /**
  * Draws the shared spring-animated pill background behind the currently selected item in [state].
- * Uses a single [Rect] [Animatable] plus one alpha [Animatable] read exclusively inside
- * [drawBehind] so frames glide on the draw phase without recomposing the parent strip.
+ * Implemented as a [Modifier.Node] with a single [Rect] [Animatable] plus one alpha [Animatable]
+ * read exclusively inside [ContentDrawScope.draw] so layout updates drive the draw phase directly
+ * with zero extra composition pass or `LaunchedEffect` restarts.
  */
 internal fun <K : Any> Modifier.slidingPillIndicator(
     state: SlidingPillIndicatorState<K>,
     selectedKey: K?,
     color: Color,
     pillHeight: Dp = 36.dp,
-): Modifier = composed {
-    val animationsOff = rememberAnimationsOff()
-    val target = state.boundsFor(selectedKey)
-    val rectAnim = remember { Animatable<Rect, AnimationVector4D>(Rect.Zero, Rect.VectorConverter) }
-    val alphaAnim = remember { Animatable(0f) }
-    val initialized = remember { booleanArrayOf(false) }
+): Modifier = this.then(
+    SlidingPillIndicatorElement(
+        state = state,
+        selectedKey = selectedKey,
+        color = color,
+        pillHeight = pillHeight,
+    ),
+)
 
-    LaunchedEffect(target, animationsOff) {
-        if (target == null) {
-            if (animationsOff) {
-                alphaAnim.snapTo(0f)
-            } else {
-                alphaAnim.animateTo(0f, TfMotion.RevealSpring)
+private data class SlidingPillIndicatorElement<K : Any>(
+    val state: SlidingPillIndicatorState<K>,
+    val selectedKey: K?,
+    val color: Color,
+    val pillHeight: Dp,
+) : ModifierNodeElement<SlidingPillIndicatorNode<K>>() {
+    override fun create(): SlidingPillIndicatorNode<K> =
+        SlidingPillIndicatorNode(
+            state = state,
+            selectedKey = selectedKey,
+            color = color,
+            pillHeight = pillHeight,
+        )
+
+    override fun update(node: SlidingPillIndicatorNode<K>) {
+        node.update(
+            state = state,
+            selectedKey = selectedKey,
+            color = color,
+            pillHeight = pillHeight,
+        )
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "slidingPillIndicator"
+        properties["selectedKey"] = selectedKey
+        properties["color"] = color
+        properties["pillHeight"] = pillHeight
+    }
+}
+
+private class SlidingPillIndicatorNode<K : Any>(
+    private var state: SlidingPillIndicatorState<K>,
+    private var selectedKey: K?,
+    private var color: Color,
+    private var pillHeight: Dp,
+) : Modifier.Node(),
+    DrawModifierNode,
+    CompositionLocalConsumerModifierNode {
+
+    private val rectAnim = Animatable<Rect, AnimationVector4D>(Rect.Zero, Rect.VectorConverter)
+    private val alphaAnim = Animatable(0f)
+    private var initialized: Boolean = false
+    private var targetVisible: Boolean? = null
+    private var rectJob: Job? = null
+    private var alphaJob: Job? = null
+    private val targetListener: (Rect?) -> Unit = { handleTargetChanged(it) }
+
+    override fun onAttach() {
+        targetVisible = null
+        state.attach(selectedKey, targetListener)
+    }
+
+    fun update(
+        state: SlidingPillIndicatorState<K>,
+        selectedKey: K?,
+        color: Color,
+        pillHeight: Dp,
+    ) {
+        if (this.state !== state) {
+            this.state.detach(targetListener)
+            this.state = state
+            this.selectedKey = selectedKey
+            if (isAttached) {
+                state.attach(selectedKey, targetListener)
             }
-            return@LaunchedEffect
+        } else if (this.selectedKey != selectedKey) {
+            this.selectedKey = selectedKey
+            if (isAttached) {
+                state.updateSelectedKey(selectedKey)
+            }
         }
-        if (animationsOff || !initialized[0]) {
-            initialized[0] = true
-            rectAnim.snapTo(target)
-        } else {
-            rectAnim.animateTo(target, SlidingPillRectSpring)
-        }
-    }
-
-    LaunchedEffect(target != null, animationsOff) {
-        val targetAlpha = if (target != null) 1f else 0f
-        if (animationsOff) {
-            alphaAnim.snapTo(targetAlpha)
-        } else {
-            alphaAnim.animateTo(targetAlpha, TfMotion.RevealSpring)
+        if (this.color != color || this.pillHeight != pillHeight) {
+            this.color = color
+            this.pillHeight = pillHeight
+            invalidateDraw()
         }
     }
 
-    this.drawBehind {
+    override fun onDetach() {
+        state.detach(targetListener)
+        rectJob?.cancel()
+        rectJob = null
+        alphaJob?.cancel()
+        alphaJob = null
+        targetVisible = null
+    }
+
+    private fun isAnimationsOff(): Boolean =
+        !isAttached ||
+            platformIsReducedMotion() ||
+            coroutineScope.coroutineContext[MotionDurationScale]?.scaleFactor == 0f
+
+    private fun handleTargetChanged(target: Rect?) {
+        if (!isAttached) return
+        val validTarget = target?.takeIf { it.width > 0.5f && it.height > 0.5f }
+        if (target != null && validTarget == null) return
+        val animationsOff = isAnimationsOff()
+        val visible = validTarget != null
+        val targetAlpha = if (visible) 1f else 0f
+        if (targetVisible != visible || (animationsOff && alphaAnim.value != targetAlpha)) {
+            targetVisible = visible
+            alphaJob?.cancel()
+            alphaJob = coroutineScope.launch {
+                if (animationsOff) {
+                    alphaAnim.snapTo(targetAlpha)
+                } else {
+                    alphaAnim.animateTo(targetAlpha, TfMotion.RevealSpring)
+                }
+            }
+        }
+        if (validTarget == null) return
+        rectJob?.cancel()
+        rectJob = coroutineScope.launch {
+            if (animationsOff || !initialized) {
+                initialized = true
+                rectAnim.snapTo(validTarget)
+            } else {
+                rectAnim.animateTo(validTarget, SlidingPillRectSpring)
+            }
+        }
+    }
+
+    override fun ContentDrawScope.draw() {
         val rect = rectAnim.value
         val width = rect.width
         val measuredHeight = rect.height
         val alpha = alphaAnim.value
-        if (width <= 0.5f || measuredHeight <= 0.5f || alpha <= 0.01f) return@drawBehind
-        // Material3 interactive Surfaces inflate touch targets to 48dp; centre the visible pill to its true height.
-        val visibleHeight = minOf(measuredHeight, pillHeight.toPx())
-        val topOffset = rect.top + (measuredHeight - visibleHeight) * 0.5f
-        val corner = visibleHeight / 2f
-        drawRoundRect(
-            color = color.copy(alpha = color.alpha * alpha),
-            topLeft = Offset(rect.left, topOffset),
-            size = Size(width, visibleHeight),
-            cornerRadius = CornerRadius(corner, corner),
-        )
+        if (width > 0.5f && measuredHeight > 0.5f && alpha > 0.01f) {
+            // Material3 interactive Surfaces inflate touch targets to 48dp; centre the visible pill to its true height.
+            val visibleHeight = minOf(measuredHeight, pillHeight.toPx())
+            val topOffset = rect.top + (measuredHeight - visibleHeight) * 0.5f
+            val corner = visibleHeight / 2f
+            drawRoundRect(
+                color = color.copy(alpha = color.alpha * alpha),
+                topLeft = Offset(rect.left, topOffset),
+                size = Size(width, visibleHeight),
+                cornerRadius = CornerRadius(corner, corner),
+            )
+        }
+        drawContent()
     }
 }
 

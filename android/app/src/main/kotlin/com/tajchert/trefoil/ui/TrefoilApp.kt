@@ -190,6 +190,8 @@ import com.tajchert.trefoil.ui.inbox.InboxRouteHost
 import com.tajchert.trefoil.ui.inbox.LocalInboxUi
 
 /** Detail-pane bottom insets: the composer rides above the navigation bar and the keyboard. */
+private class SnackbarBoundsHolder(var raw: Rect? = null)
+
 private val BottomBarsAndIme @Composable get() = WindowInsets.navigationBars.union(WindowInsets.ime).only(WindowInsetsSides.Bottom)
 
 /** True during a phone ThreadList -> Conversation push slide so heavy timeline layout waits until nearly settled. */
@@ -511,7 +513,9 @@ fun TrefoilApp(
         val currentStoppedNotice = remember(environmentId, stoppedForwards) {
             environmentId?.let { stoppedForwards[it] }?.message
         }
-        val portThreadTitles = remember(state.threads) { state.threads.associate { it.id to it.title } }
+        val portThreadTitles = remember(state.threads, portsAvailable) {
+            if (!portsAvailable) emptyMap() else state.threads.associate { it.id to it.title }
+        }
         val portsCanWrite = state.canWrite && state.connection == ConnectionStatus.Connected
         val portsUi = remember(
             state.localServers,
@@ -867,8 +871,14 @@ fun TrefoilApp(
         }
         val c = Tf.colors
         // The host wraps the snackbar unscaled; its bounds count only while a message is current, so floating actions start back down as it fades.
-        var snackbarHostBounds by remember { mutableStateOf<Rect?>(null) }
-        val snackbarBounds = remember { derivedStateOf { snackbarHostBounds?.takeIf { snackbar.currentSnackbarData != null } } }
+        // Keep raw layout bounds in a non-State holder so IME animations never trigger snapshot writes or recompositions while no snackbar is showing.
+        val snackbarRawBounds = remember { SnackbarBoundsHolder() }
+        val snackbarBounds = remember { mutableStateOf<Rect?>(null) }
+        LaunchedEffect(snackbar) {
+            snapshotFlow { snackbar.currentSnackbarData != null }.collect { showing ->
+                snackbarBounds.value = if (showing) snackbarRawBounds.raw else null
+            }
+        }
         CompositionLocalProvider(LocalSnackbarBounds provides snackbarBounds, LocalShortcutRegistry provides shortcutHost.registry) {
         // The snackbar host is drawn inside the window box below, last, so it can follow a hinge.
         Box(Modifier.fillMaxSize()) {
@@ -1492,7 +1502,7 @@ fun TrefoilApp(
                 }
                 val currentThreads by rememberUpdatedState(state.threads)
                 val detail: @Composable (Modifier) -> Unit = { modifier ->
-                    Column(modifier.statusBarsPadding().windowInsetsPadding(BottomBarsAndIme)
+                    Column(modifier.statusBarsPadding().navigationBarsPadding()
                         .then(if (twoPane) Modifier.paneGroup(detailPaneTitle(destination, detailTitle), PaneOrder.Detail).then(trackFocus(PaneFocus.Conversation)) else Modifier)) {
                         if (!twoPane || split) ConnectionBanner(shellState, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
                         Box(Modifier.weight(1f)) {
@@ -2134,7 +2144,7 @@ fun TrefoilApp(
                                                         backParent = backParent,
                                                         threadServers = threadServers,
                                                         actions = sidebarActions,
-                                                        modifier = Modifier.windowInsetsPadding(BottomBarsAndIme),
+                                                        modifier = Modifier.navigationBarsPadding(),
                                                     )
                                                 }) else null,
                                                 // A collapsed list: "Show thread list" first, then the parent arrow of a subagent child.
@@ -2230,12 +2240,12 @@ fun TrefoilApp(
                         // Issues beside the rail or drawer: the list and the opened issue side by side, with a width of their own (not the thread list's).
                         ShellRoute.IssuesTwoPane -> ShellPanes(policy.copy(listCollapsible = false), panesState.value, issuesPaneState, banner = { ConnectionBanner(shellState, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain) },
                             list = { issueList(Modifier.fillMaxSize().statusBarsPadding().paneGroup(tr("Issues", "议题"), PaneOrder.List)) },
-                            detail = { issueDetail(Modifier.fillMaxSize().statusBarsPadding().windowInsetsPadding(BottomBarsAndIme).paneGroup(detailPaneTitle(destination, null), PaneOrder.Detail)) })
+                            detail = { issueDetail(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().paneGroup(detailPaneTitle(destination, null), PaneOrder.Detail)) })
                         is ShellRoute.SecondarySplit -> ShellPanes(policy, panesState.value, listState, banner = {},
                             list = { if (connected) list(Modifier.fillMaxSize()) else BrandPanel(Modifier.fillMaxSize()) }, detail = { secondary(secondaryModifier, target.route) })
                         is ShellRoute.Secondary -> secondary(secondaryModifier, target.route)
                         // Narrow windows: Changes is a full-screen route over the conversation, with a back arrow.
-                        ShellRoute.Changes -> Column(Modifier.fillMaxSize().statusBarsPadding().windowInsetsPadding(BottomBarsAndIme)) {
+                        ShellRoute.Changes -> Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
                             ConnectionBanner(shellState, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
                             changesSurface(Modifier.weight(1f), closePanel)
                         }
@@ -2339,13 +2349,13 @@ fun TrefoilApp(
                                 )
                             }
                             if (!detailPushSettled) {
-                                val reachedReady by remember(itemTransition, itemVisibility) {
-                                    derivedStateOf {
+                                LaunchedEffect(target, animationsOff, itemTransition, itemVisibility) {
+                                    snapshotFlow {
                                         itemTransition.currentState == androidx.compose.animation.EnterExitState.Visible ||
-                                            itemVisibility.value >= 0.88f
-                                    }
+                                            itemVisibility.value >= 0.90f
+                                    }.first { it }
+                                    detailPushSettled = true
                                 }
-                                if (reachedReady) detailPushSettled = true
                             }
                             val bgMod = if (target == ShellRoute.Conversation) Modifier else Modifier.background(c.screenBg)
                             val backdropCoverMod = if (c.hasBackdrop) {
@@ -2429,7 +2439,16 @@ fun TrefoilApp(
                     }
                 }
                 Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(snackbarRegion), contentAlignment = Alignment.BottomCenter) {
-                    SnackbarHost(snackbar, Modifier.navigationBarsPadding().imePadding().onGloballyPositioned { snackbarHostBounds = it.boundsInRoot() })
+                    SnackbarHost(
+                        snackbar,
+                        Modifier.navigationBarsPadding().imePadding().onGloballyPositioned {
+                            val rect = it.boundsInRoot()
+                            snackbarRawBounds.raw = rect
+                            if (snackbar.currentSnackbarData != null) {
+                                snackbarBounds.value = rect
+                            }
+                        },
+                    )
                 }
                 // The agents sheet: opened from the header where no panel can dock, or an Agents tab shown in a window too narrow to dock it.
                 // The pull request panel where no panel can dock: an adaptive sheet over the conversation.
@@ -2756,7 +2775,7 @@ private fun TrefoilSecondaryRoute(
             MachinesScreen(state, savedEnvironments, { navigate(ShellDestination.Threads); onConnect(it) }, onForget, onStartPairing, onStartSsh,
                 onDisconnectMachine,
                 onBack = if (connected && !besideRail) ({ navigate(ShellDestination.Threads) }) else null,
-                modifier = Modifier.weight(1f).windowInsetsPadding(BottomBarsAndIme), probes = machineProbes,
+                modifier = Modifier.weight(1f).navigationBarsPadding(), probes = machineProbes,
                 onAllowLocalHttp = { environment, allowed -> onAllowLocalNetworkHttp(environment.id, allowed) }, onOpenUsage = shell.onUsage,
                 machineEdits = machineEdits)
         }
