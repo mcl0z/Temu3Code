@@ -1373,7 +1373,36 @@ internal fun Conversation(
                     val canInteractRequests = !readOnly && rawState.canWriteThreads
                     val connectedNow = state.connection == ConnectionStatus.Connected
                     val offlineEmptyNow = conversationOfflineEmpty(state, isDraft = draft != null)
-                    LazyColumn(listModifier, state = list, contentPadding = PaddingValues(start = sidePadding, end = sidePadding, top = listTopPad, bottom = listBottomPad)) {
+                    val deferSlideTimeline = LocalDeferConversationTimeline.current
+                    val holdLazyForSyncEmpty = entries.isEmpty() && conversationSyncingNow && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null
+                    val deferLazyMount = deferSlideTimeline || holdLazyForSyncEmpty
+                    if (deferLazyMount) {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .padding(start = sidePadding, end = sidePadding, top = listTopPad, bottom = listBottomPad),
+                        ) {
+                            if (!deferSlideTimeline && holdLazyForSyncEmpty) {
+                                Column(
+                                    Modifier.fillMaxWidth().padding(vertical = 56.dp).testTag("conversation-syncing-empty"),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Md3ContainedLoadingIndicator(
+                                        containerSize = 48.dp,
+                                        indicatorSize = 28.dp,
+                                        containerColor = c.accent.copy(alpha = 0.14f),
+                                        indicatorColor = c.accent,
+                                    )
+                                    Text(
+                                        conversationSyncLabelNow,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = c.text,
+                                    )
+                                }
+                            }
+                        }
+                    } else LazyColumn(listModifier, state = list, contentPadding = PaddingValues(start = sidePadding, end = sidePadding, top = listTopPad, bottom = listBottomPad)) {
                         if (conversationSyncingNow && entries.isEmpty()) item(key = "loading-bar", contentType = "loading-bar") {
                             if (isWatchMode) {
                                 LinearProgressIndicator(
@@ -1684,7 +1713,7 @@ internal fun Conversation(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        AnimatedVisibility(visible = showJumpToLatest, enter = pillEnter, exit = pillExit) {
+                        AnimatedVisibility(visible = !deferLazyMount && showJumpToLatest, enter = pillEnter, exit = pillExit) {
                             val pendingCardCount = remember(state.activities) { countActionablePendingCards(state.activities) }
                             val latestResetAutoHide by rememberUpdatedState(::resetAutoHide)
                             val jumpToLatest = remember(list, scope, followingState) {

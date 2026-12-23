@@ -192,7 +192,7 @@ import com.tajchert.trefoil.ui.inbox.LocalInboxUi
 private val BottomBarsAndIme @Composable get() = WindowInsets.navigationBars.union(WindowInsets.ime).only(WindowInsetsSides.Bottom)
 
 /** True during a phone ThreadList -> Conversation push slide so heavy timeline layout waits until nearly settled. */
-private val LocalDeferConversationTimeline = androidx.compose.runtime.compositionLocalOf { false }
+internal val LocalDeferConversationTimeline = androidx.compose.runtime.compositionLocalOf { false }
 
 private val EmptyListBanner: @Composable () -> Unit = {}
 
@@ -1461,13 +1461,11 @@ fun TrefoilApp(
                         .then(if (twoPane) Modifier.paneGroup(detailPaneTitle(destination, detailTitle), PaneOrder.Detail).then(trackFocus(PaneFocus.Conversation)) else Modifier)) {
                         if (!twoPane || split) ConnectionBanner(shellState, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
                         Box(Modifier.weight(1f)) {
-                            val deferTimeline = LocalDeferConversationTimeline.current
                             val pendingOpenId = if (draft == null && openingThreadId != null && state.selectedThreadId != openingThreadId) openingThreadId else null
-                            val detailState = remember(state, pendingOpenId, deferTimeline) {
-                                val effectiveThreadId = pendingOpenId ?: state.selectedThreadId
-                                if (pendingOpenId == null && !deferTimeline) state
+                            val detailState = remember(state, pendingOpenId) {
+                                if (pendingOpenId == null) state
                                 else state.copy(
-                                    selectedThreadId = effectiveThreadId,
+                                    selectedThreadId = pendingOpenId,
                                     messages = emptyList(),
                                     activities = emptyList(),
                                     requests = emptyList(),
@@ -1625,7 +1623,7 @@ fun TrefoilApp(
                                                 needsYou = if (targetState.connection == ConnectionStatus.Connected) needsYouThreads else emptyList(),
                                                 newThreadEnabled = navModel.entries.newThreadEnabled, onOpenThread = select, onNewThread = { creatingProject = null; creating = true },
                                                 leading = if (listHidden) ({ ShowThreadListButton(otherNeedsYou, showList, showListFocus) }) else null,
-                                            ) else Conversation(targetState, onSend, onStop, onRespond, submitMessage = onSubmitMessage, sendOutcomes = sendOutcomes, sendsInFlight = sendsInFlight, onConsumeSendOutcome = onConsumeSendOutcome, stopPendingKeys = stopPendingKeys, queueOperationKeys = queueOperationKeys, onCancelQueued = onCancelQueued, onSteerQueued = onSteerQueued, onReorderQueued = onReorderQueued, onResumeQueue = onResumeQueue, onLoadActivity = onLoadActivity, history = if (deferTimeline || pendingOpenId != null) ThreadHistoryState() else history, onLoadEarlierHistory = onLoadEarlierHistory, composerDrafts = composerDrafts, composerAttachments = composerAttachments, sendWithAttachments = onSendWithAttachments, promptSuggestions = promptSuggestions, fileDownloadUi = fileDownloadUi,
+                                            ) else Conversation(targetState, onSend, onStop, onRespond, submitMessage = onSubmitMessage, sendOutcomes = sendOutcomes, sendsInFlight = sendsInFlight, onConsumeSendOutcome = onConsumeSendOutcome, stopPendingKeys = stopPendingKeys, queueOperationKeys = queueOperationKeys, onCancelQueued = onCancelQueued, onSteerQueued = onSteerQueued, onReorderQueued = onReorderQueued, onResumeQueue = onResumeQueue, onLoadActivity = onLoadActivity, history = if (pendingOpenId != null) ThreadHistoryState() else history, onLoadEarlierHistory = onLoadEarlierHistory, composerDrafts = composerDrafts, composerAttachments = composerAttachments, sendWithAttachments = onSendWithAttachments, promptSuggestions = promptSuggestions, fileDownloadUi = fileDownloadUi,
                                                 sideChat = sideChat, handoff = conversationHandoff, workspace = workspace, threadReferenceInsert = if (isCurrent) referenceInsert else null, onThreadReferenceInserted = clearReferenceInsert,
                                                 onOpenFiles = openCurrentFiles,
                                                 pendingFileMention = if (isCurrent) fileInsert else null,
