@@ -147,11 +147,12 @@ class StreamingMarkdownTest {
                 it.start == 0 && it.end == 5 && it.item.fontWeight == FontWeight.Bold
             },
         )
-        assertNotNull(
-            "Newly appended range [5, 11) should fade with alpha < 1f",
-            midStream.spanStyles.firstOrNull {
-                it.start == 5 && it.end == 11 && it.item.color.alpha < 1f
-            },
+        val fadingSpans = midStream.spanStyles.filter {
+            it.start >= 5 && it.end <= 11 && it.item.color.alpha < 1f
+        }
+        assertTrue(
+            "Newly appended range [5, 11) should fade with feathered alpha spans < 1f",
+            fadingSpans.isNotEmpty(),
         )
 
         compose.mainClock.autoAdvance = true

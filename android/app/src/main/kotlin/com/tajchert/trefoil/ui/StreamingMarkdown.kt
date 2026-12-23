@@ -1,18 +1,16 @@
 package com.tajchert.trefoil.ui
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -20,16 +18,17 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.unit.dp
+import kotlin.math.ceil
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
-private val StreamingEaseOut = CubicBezierEasing(0f, 0f, 0.2f, 1f)
-private val STREAMING_BLOCK_OFFSET_Y_DP = 26.dp
-private const val STREAMING_BLOCK_REVEAL_MS = 280
-private const val STREAMING_TAIL_FADE_MS = 160
-private const val STREAMING_TAIL_FADE_STEPS = 4
-private const val STREAMING_MAX_TAIL_FADE_BASE_LENGTH = 600
+private val STREAMING_BLOCK_OFFSET_Y_DP = 14.dp
+private const val STREAMING_FEATHER_CHARS = 10f
+private const val STREAMING_BASE_CHARS_PER_SEC = 34f
+private const val STREAMING_CATCHUP_GAIN = 7.5f
+private const val STREAMING_MAX_CHARS_PER_SEC = 900f
+private const val STREAMING_MAX_TAIL_FADE_BASE_LENGTH = 4_000
 
 /**
  * Tracks streaming reply IDs that have already mounted, so remounting after scroll recycling
@@ -116,7 +115,7 @@ internal fun StreamingBlockReveal(
                 launch {
                     alpha.animateTo(
                         targetValue = 1f,
-                        animationSpec = tween(durationMillis = STREAMING_BLOCK_REVEAL_MS, easing = StreamingEaseOut),
+                        animationSpec = TfMotion.EffectsDefaultSpring,
                     )
                 }
             }
@@ -303,8 +302,10 @@ internal fun rememberStreamingMarkdownNodes(text: String, streaming: Boolean): L
 }
 
 /**
- * Softly fades in newly appended tail characters of the active trailing block while preserving
- * all existing inline spans and link annotations on [base].
+ * Liquid-ink streaming text reveal: decouples bursty network token chunks from display frames using a
+ * 120Hz `withFrameNanos` continuous cursor with proportional catch-up pacing and a 10-character
+ * `easeOutCubic` feathered opacity wavefront. Preserves all existing inline spans and link annotations
+ * on [base] with zero layout shift and zero per-frame allocations once settled.
  */
 @Composable
 internal fun rememberStreamingAnnotatedString(
@@ -313,81 +314,114 @@ internal fun rememberStreamingAnnotatedString(
     textColor: Color = Tf.colors.text,
 ): AnnotatedString {
     val currentText = base.text
-    var settledText by remember { mutableStateOf(currentText) }
-    var animatingText by remember { mutableStateOf(currentText) }
-    val tailAlpha = remember { Animatable(1f) }
     val latestTextState = rememberUpdatedState(currentText)
+    var revealHead by remember { mutableFloatStateOf(currentText.length.toFloat() + STREAMING_FEATHER_CHARS) }
+    val tracking = remember {
+        object {
+            var lastText: String = currentText
+        }
+    }
 
-    // 仅以 active 为 key：高频 delta 不再取消正在执行的淡入动画，而是在本批完成后自动合并下一批，
-    // 既保证 settledText 持续向前落盘，又避免尾部文字反复被打回透明。
     LaunchedEffect(active) {
         if (!active) {
             val latest = latestTextState.value
-            settledText = latest
-            animatingText = latest
-            if (tailAlpha.value != 1f) tailAlpha.snapTo(1f)
+            tracking.lastText = latest
+            revealHead = latest.length.toFloat() + STREAMING_FEATHER_CHARS
             return@LaunchedEffect
         }
         while (true) {
-            val target = latestTextState.value
-            if (target == animatingText) {
-                snapshotFlow { latestTextState.value }.first { it != animatingText }
+            val latest = latestTextState.value
+            val prev = tracking.lastText
+            if (latest != prev) {
+                if (latest.length > prev.length && fastStartsWithPrefix(latest, prev)) {
+                    // When waking from rest, anchor the wavefront at the start of the newly appended
+                    // characters so they glide in through the full feather gradient rather than snapping.
+                    if (revealHead > prev.length.toFloat()) {
+                        revealHead = prev.length.toFloat()
+                    }
+                } else {
+                    revealHead = latest.length.toFloat() + STREAMING_FEATHER_CHARS
+                }
+                tracking.lastText = latest
+            }
+            val finishHead = latest.length.toFloat() + STREAMING_FEATHER_CHARS
+            if (revealHead >= finishHead - 0.05f) {
+                if (revealHead != finishHead) revealHead = finishHead
+                snapshotFlow { latestTextState.value }.first { it != latest }
                 continue
             }
-            if (streamingAppendedRange(animatingText, target) != null) {
-                settledText = animatingText
-                animatingText = target
-                tailAlpha.snapTo(0f)
-                tailAlpha.animateTo(
-                    targetValue = 1f,
-                    animationSpec = tween(durationMillis = STREAMING_TAIL_FADE_MS, easing = StreamingEaseOut),
-                )
-                settledText = target
-            } else {
-                settledText = target
-                animatingText = target
-                if (tailAlpha.value != 1f) tailAlpha.snapTo(1f)
+            var prevFrameNanos = 0L
+            while (true) {
+                val frameNanos = withFrameNanos { it }
+                val targetNow = latestTextState.value
+                val prevTracked = tracking.lastText
+                if (targetNow != prevTracked) {
+                    if (targetNow.length > prevTracked.length && fastStartsWithPrefix(targetNow, prevTracked)) {
+                        if (revealHead > prevTracked.length.toFloat()) {
+                            revealHead = prevTracked.length.toFloat()
+                        }
+                    } else {
+                        revealHead = targetNow.length.toFloat() + STREAMING_FEATHER_CHARS
+                        tracking.lastText = targetNow
+                        break
+                    }
+                    tracking.lastText = targetNow
+                }
+                val finishNow = targetNow.length.toFloat() + STREAMING_FEATHER_CHARS
+                val remaining = finishNow - revealHead
+                if (remaining <= 0.05f) {
+                    revealHead = finishNow
+                    break
+                }
+                val dt = if (prevFrameNanos == 0L) {
+                    0.016f
+                } else {
+                    ((frameNanos - prevFrameNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+                }
+                prevFrameNanos = frameNanos
+                val textBacklog = (targetNow.length.toFloat() - revealHead).coerceAtLeast(0f)
+                val speed = (STREAMING_BASE_CHARS_PER_SEC + textBacklog * STREAMING_CATCHUP_GAIN)
+                    .coerceAtMost(STREAMING_MAX_CHARS_PER_SEC)
+                revealHead = (revealHead + speed * dt).coerceAtMost(finishNow)
             }
         }
     }
 
-    if (!active || base.length > STREAMING_MAX_TAIL_FADE_BASE_LENGTH) return base
-    if (currentText != animatingText && !currentText.startsWith(animatingText)) return base
-
-    val animatingRange = streamingAppendedRange(settledText, animatingText)
-    val pendingRange = if (currentText != animatingText) {
-        streamingAppendedRange(animatingText, currentText)
+    val len = base.length
+    if (!active || len == 0 || len > STREAMING_MAX_TAIL_FADE_BASE_LENGTH) return base
+    val prevTracked = tracking.lastText
+    val head = if (len > prevTracked.length && fastStartsWithPrefix(currentText, prevTracked)) {
+        // Clamp immediately on the first composition frame before LaunchedEffect wakes up,
+        // preventing a 1-frame opaque flash of newly appended characters.
+        minOf(revealHead, prevTracked.length.toFloat())
     } else {
-        null
+        revealHead
     }
+    if (head >= len.toFloat() + STREAMING_FEATHER_CHARS - 0.05f) return base
 
-    if (animatingRange == null && pendingRange == null) return base
+    val featherStart = (head - STREAMING_FEATHER_CHARS).toInt().coerceIn(0, len)
+    val featherEnd = ceil(head).toInt().coerceIn(featherStart, len)
+    if (featherStart >= len) return base
 
-    // 将透明度量化到有限阶梯，大幅降低 60/120Hz 动画期间 AnnotatedString 重建与 TextLayout 重排次数
-    val quantizedAlpha by remember {
-        derivedStateOf {
-            val raw = tailAlpha.value.coerceIn(0f, 1f)
-            if (raw >= 0.99f) 1f
-            else ((raw * STREAMING_TAIL_FADE_STEPS).toInt() / STREAMING_TAIL_FADE_STEPS.toFloat()).coerceIn(0f, 0.9f)
-        }
-    }
-
-    if (quantizedAlpha >= 1f && pendingRange == null) return base
-
-    return remember(base, animatingRange, pendingRange, quantizedAlpha, textColor) {
+    return remember(base, head, textColor) {
         AnnotatedString.Builder(base).apply {
-            if (animatingRange != null && animatingRange.first >= 0 && animatingRange.last < base.length && quantizedAlpha < 1f) {
-                addStyle(
-                    style = SpanStyle(color = textColor.copy(alpha = quantizedAlpha)),
-                    start = animatingRange.first,
-                    end = animatingRange.last + 1,
-                )
+            for (i in featherStart until featherEnd) {
+                val t = ((head - (i + 0.5f)) / STREAMING_FEATHER_CHARS).coerceIn(0f, 1f)
+                val inv = 1f - t
+                val eased = (1f - inv * inv * inv).coerceIn(0f, 1f)
+                if (eased < 0.995f) {
+                    addStyle(
+                        style = SpanStyle(color = textColor.copy(alpha = eased)),
+                        start = i,
+                        end = i + 1,
+                    )
+                }
             }
-            if (pendingRange != null && pendingRange.first >= 0 && pendingRange.last < base.length) {
+            if (featherEnd < len) {
                 addStyle(
                     style = SpanStyle(color = textColor.copy(alpha = 0f)),
-                    start = pendingRange.first,
-                    end = pendingRange.last + 1,
+                    start = featherEnd,
+                    end = len,
                 )
             }
         }.toAnnotatedString()

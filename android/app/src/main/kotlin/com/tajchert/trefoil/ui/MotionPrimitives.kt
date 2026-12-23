@@ -137,6 +137,18 @@ internal object TfMotion {
         visibilityThreshold = IntSize.VisibilityThreshold,
     )
 
+    /** M3 Expressive zero-overshoot Effects spring for brisk opacity and color transitions. */
+    val EffectsFastSpring: SpringSpec<Float> = spring(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = 1800f,
+    )
+
+    /** M3 Expressive zero-overshoot Effects spring for calm prose/surface fades. */
+    val EffectsDefaultSpring: SpringSpec<Float> = spring(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = 900f,
+    )
+
     /** Official Material 3 Expressive Fast Spatial spring (`damping = 0.6`, `stiffness = 800`). */
     fun <T> md3eFastSpatial(): SpringSpec<T> = spring(dampingRatio = 0.6f, stiffness = 800f)
 

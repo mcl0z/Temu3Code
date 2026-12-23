@@ -7,6 +7,7 @@ import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.SpringSpec
+import androidx.compose.animation.core.VisibilityThreshold
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
@@ -20,6 +21,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -52,8 +54,12 @@ internal val EmphasizedAccelerate = CubicBezierEasing(0.3f, 0.0f, 0.8f, 0.15f)
 
 // Telegram-grade single-clock deceleration curve, critically damped slide spring, and parallax tuning.
 internal val TelegramDecelerate = CubicBezierEasing(0.199194729f, 0.010644531f, 0.27920937f, 0.9102539f)
-internal val TelegramSlideSpring: SpringSpec<IntOffset> = spring(dampingRatio = 0.94f, stiffness = 620f)
-internal val TelegramSettleSpring: SpringSpec<Float> = spring(dampingRatio = 0.94f, stiffness = 620f)
+internal val TelegramSlideSpring: SpringSpec<IntOffset> = spring(
+    dampingRatio = 0.96f,
+    stiffness = 540f,
+    visibilityThreshold = IntOffset.VisibilityThreshold,
+)
+internal val TelegramSettleSpring: SpringSpec<Float> = spring(dampingRatio = 0.96f, stiffness = 540f)
 internal val TelegramParallaxFraction = 0.28f
 internal const val TELEGRAM_TRANSITION_MS = 235
 
@@ -208,7 +214,7 @@ private fun telegramSlideSpec(interactive: Boolean): FiniteAnimationSpec<IntOffs
     if (interactive) {
         tween(durationMillis = TELEGRAM_TRANSITION_MS, easing = LinearEasing)
     } else {
-        tween(durationMillis = TELEGRAM_TRANSITION_MS, easing = TelegramDecelerate)
+        TelegramSlideSpring
     }
 
 /** Builds the Compose [ContentTransform] for [motion], collapsing to an instant swap when [animationsOff] is true. */
@@ -317,25 +323,28 @@ internal fun Modifier.telegramLeadingEdgeShadow(alpha: Float): Modifier {
     return telegramLeadingEdgeShadow { clamped }
 }
 
-/** Draw-phase variant reading dynamic transition progress without triggering composition. */
+private val TelegramShadowColors = listOf(Color.Transparent, Color.Black)
+
+/** Draw-phase variant reading dynamic transition progress without triggering composition or per-frame allocations. */
 internal fun Modifier.telegramLeadingEdgeShadow(alphaProvider: () -> Float): Modifier =
-    this.drawWithContent {
-        drawContent()
-        val clamped = alphaProvider().coerceIn(0f, 1f)
-        if (clamped > 0.001f) {
-            val shadowWidth = TelegramLeadingShadowWidth.toPx()
-            drawRect(
-                brush = Brush.horizontalGradient(
-                    colors = listOf(
-                        Color.Transparent,
-                        Color.Black.copy(alpha = TELEGRAM_SHADOW_MAX_ALPHA * clamped),
-                    ),
-                    startX = -shadowWidth,
-                    endX = 0f,
-                ),
-                topLeft = Offset(-shadowWidth, 0f),
-                size = Size(shadowWidth, size.height),
-            )
+    this.drawWithCache {
+        val shadowWidth = TelegramLeadingShadowWidth.toPx()
+        val brush = Brush.horizontalGradient(
+            colors = TelegramShadowColors,
+            startX = -shadowWidth,
+            endX = 0f,
+        )
+        onDrawWithContent {
+            drawContent()
+            val clamped = alphaProvider().coerceIn(0f, 1f)
+            if (clamped > 0.001f) {
+                drawRect(
+                    brush = brush,
+                    topLeft = Offset(-shadowWidth, 0f),
+                    size = Size(shadowWidth, size.height),
+                    alpha = TELEGRAM_SHADOW_MAX_ALPHA * clamped,
+                )
+            }
         }
     }
 

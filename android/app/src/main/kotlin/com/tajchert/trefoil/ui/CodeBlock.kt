@@ -655,7 +655,7 @@ internal fun CodeBlockBody(
     }
 
     val bodyContainerModifier = if (!animationsOff && animateExpand && plan.totalLines <= 30) {
-        Modifier.fillMaxWidth().animateContentSize(tween(180, easing = ComposerEmphasizedDecelerate))
+        Modifier.fillMaxWidth().animateContentSize(TfMotion.ComposerStageSizeSpring)
     } else {
         Modifier.fillMaxWidth()
     }

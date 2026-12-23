@@ -191,6 +191,9 @@ import com.tajchert.trefoil.ui.inbox.LocalInboxUi
 /** Detail-pane bottom insets: the composer rides above the navigation bar and the keyboard. */
 private val BottomBarsAndIme @Composable get() = WindowInsets.navigationBars.union(WindowInsets.ime).only(WindowInsetsSides.Bottom)
 
+/** True during a phone ThreadList -> Conversation push slide so heavy timeline layout waits until nearly settled. */
+private val LocalDeferConversationTimeline = androidx.compose.runtime.compositionLocalOf { false }
+
 private val EmptyListBanner: @Composable () -> Unit = {}
 
 private class StableShortcutHandlers(
@@ -1458,11 +1461,13 @@ fun TrefoilApp(
                         .then(if (twoPane) Modifier.paneGroup(detailPaneTitle(destination, detailTitle), PaneOrder.Detail).then(trackFocus(PaneFocus.Conversation)) else Modifier)) {
                         if (!twoPane || split) ConnectionBanner(shellState, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
                         Box(Modifier.weight(1f)) {
+                            val deferTimeline = LocalDeferConversationTimeline.current
                             val pendingOpenId = if (draft == null && openingThreadId != null && state.selectedThreadId != openingThreadId) openingThreadId else null
-                            val detailState = remember(state, pendingOpenId) {
-                                if (pendingOpenId == null) state
+                            val detailState = remember(state, pendingOpenId, deferTimeline) {
+                                val effectiveThreadId = pendingOpenId ?: state.selectedThreadId
+                                if (pendingOpenId == null && !deferTimeline) state
                                 else state.copy(
-                                    selectedThreadId = pendingOpenId,
+                                    selectedThreadId = effectiveThreadId,
                                     messages = emptyList(),
                                     activities = emptyList(),
                                     requests = emptyList(),
@@ -2285,10 +2290,29 @@ fun TrefoilApp(
                         ) { target ->
                             val itemTransition = transition
                             val itemVisibility = itemTransition.animateFloat(
-                                transitionSpec = { tween(durationMillis = TELEGRAM_TRANSITION_MS, easing = TelegramDecelerate) },
+                                transitionSpec = { if (animationsOff) tween(0) else TelegramSettleSpring },
                                 label = "shellRouteVisibility",
                             ) { state ->
                                 if (state == androidx.compose.animation.EnterExitState.Visible) 1f else 0f
+                            }
+                            // Defer heavy conversation markdown/timeline composition while the page slides in from
+                            // ThreadList so the push transition stays locked at 120fps; once nearly settled (or if
+                            // already visible / popping back), keep timeline mounted with zero flicker.
+                            var detailPushSettled by remember(target) {
+                                mutableStateOf(
+                                    target != ShellRoute.Conversation ||
+                                        animationsOff ||
+                                        itemTransition.currentState == androidx.compose.animation.EnterExitState.Visible,
+                                )
+                            }
+                            if (!detailPushSettled) {
+                                val reachedReady by remember(itemTransition, itemVisibility) {
+                                    derivedStateOf {
+                                        itemTransition.currentState == androidx.compose.animation.EnterExitState.Visible ||
+                                            itemVisibility.value >= 0.88f
+                                    }
+                                }
+                                if (reachedReady) detailPushSettled = true
                             }
                             val bgMod = if (target == ShellRoute.Conversation) Modifier else Modifier.background(c.screenBg)
                             val backdropCoverMod = if (c.hasBackdrop) {
@@ -2333,7 +2357,11 @@ fun TrefoilApp(
                                     .then(edgeShadowMod)
                                     .then(parallaxScrimMod),
                             ) {
-                                renderRoute(target)
+                                CompositionLocalProvider(
+                                    LocalDeferConversationTimeline provides (target == ShellRoute.Conversation && !detailPushSettled),
+                                ) {
+                                    renderRoute(target)
+                                }
                             }
                         }
                     }

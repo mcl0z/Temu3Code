@@ -2154,7 +2154,9 @@ class TrefoilViewModel internal constructor(
             prefs.edit().putString("$LAST_THREAD_PREFIX$envId", id).apply()
             restoreThreadSnapshotInBackground(envId, id)
         }
-        action("Could not open the thread. Reconnect and try again.") { client.selectThread(id) }
+        action("Could not open the thread. Reconnect and try again.") {
+            withContext(Dispatchers.Default) { client.selectThread(id) }
+        }
     }
     /**
      * With a draft, the first message creates the thread (`launchThread`); otherwise it goes to the
