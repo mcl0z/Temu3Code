@@ -228,8 +228,8 @@ internal fun ThreadListHeader(
                         ) {
                             AnimatedVisibility(
                                 visible = pillSyncing,
-                                enter = if (animationsOff) EnterTransition.None else fadeIn(tween(150)) + scaleIn(tween(180), initialScale = 0.72f),
-                                exit = if (animationsOff) ExitTransition.None else fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.72f),
+                                enter = if (animationsOff) EnterTransition.None else fadeIn(TfMotion.ComposerStageFloatSpring) + scaleIn(TfMotion.SpatialSpring, initialScale = 0.72f),
+                                exit = if (animationsOff) ExitTransition.None else fadeOut(tween(90)) + scaleOut(TfMotion.ComposerStageFloatSpring, targetScale = 0.72f),
                                 label = "rail-single-sync-dot",
                             ) {
                                 Md3MorphingLoadingIndicator(
@@ -248,8 +248,8 @@ internal fun ThreadListHeader(
                             )
                             AnimatedVisibility(
                                 visible = pillSyncing && !singleSyncShortLabel.isNullOrBlank(),
-                                enter = if (animationsOff) EnterTransition.None else expandHorizontally(tween(180)) + fadeIn(tween(150)),
-                                exit = if (animationsOff) ExitTransition.None else shrinkHorizontally(tween(140)) + fadeOut(tween(110)),
+                                enter = if (animationsOff) EnterTransition.None else expandHorizontally(TfMotion.ComposerStageSizeSpring) + fadeIn(TfMotion.ComposerStageFloatSpring),
+                                exit = if (animationsOff) ExitTransition.None else shrinkHorizontally(TfMotion.ComposerStageSizeSpring) + fadeOut(tween(90)),
                                 label = "rail-single-sync-label",
                             ) {
                                 Text(
@@ -725,8 +725,8 @@ private fun MachinePillContent(
                     if (animationsOff) {
                         EnterTransition.None togetherWith ExitTransition.None
                     } else {
-                        (fadeIn(tween(160)) + scaleIn(tween(180), initialScale = 0.72f)) togetherWith
-                            (fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.72f))
+                        (fadeIn(TfMotion.ComposerStageFloatSpring) + scaleIn(TfMotion.SpatialSpring, initialScale = 0.72f)) togetherWith
+                            (fadeOut(tween(90)) + scaleOut(TfMotion.ComposerStageFloatSpring, targetScale = 0.72f))
                     }
                 },
                 label = "machine-pill-status-indicator",
@@ -752,8 +752,8 @@ private fun MachinePillContent(
             )
             AnimatedVisibility(
                 visible = syncing,
-                enter = if (animationsOff) EnterTransition.None else expandHorizontally(tween(180)) + fadeIn(tween(160)),
-                exit = if (animationsOff) ExitTransition.None else shrinkHorizontally(tween(140)) + fadeOut(tween(110)),
+                enter = if (animationsOff) EnterTransition.None else expandHorizontally(TfMotion.ComposerStageSizeSpring) + fadeIn(TfMotion.ComposerStageFloatSpring),
+                exit = if (animationsOff) ExitTransition.None else shrinkHorizontally(TfMotion.ComposerStageSizeSpring) + fadeOut(tween(90)),
                 label = "machine-pill-sync-label",
             ) {
                 Text(
@@ -913,8 +913,8 @@ internal fun DesktopThreadListChrome(
                             if (animationsOff) {
                                 EnterTransition.None togetherWith ExitTransition.None
                             } else {
-                                (fadeIn(tween(160)) + scaleIn(tween(180), initialScale = 0.72f)) togetherWith
-                                    (fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.72f))
+                                (fadeIn(TfMotion.ComposerStageFloatSpring) + scaleIn(TfMotion.SpatialSpring, initialScale = 0.72f)) togetherWith
+                                    (fadeOut(tween(90)) + scaleOut(TfMotion.ComposerStageFloatSpring, targetScale = 0.72f))
                             }
                         },
                         label = "desktop-machine-pill-status",
@@ -939,8 +939,8 @@ internal fun DesktopThreadListChrome(
                     )
                     AnimatedVisibility(
                         visible = pillSyncing,
-                        enter = if (animationsOff) EnterTransition.None else expandHorizontally(tween(180)) + fadeIn(tween(150)),
-                        exit = if (animationsOff) ExitTransition.None else shrinkHorizontally(tween(140)) + fadeOut(tween(110)),
+                        enter = if (animationsOff) EnterTransition.None else expandHorizontally(TfMotion.ComposerStageSizeSpring) + fadeIn(TfMotion.ComposerStageFloatSpring),
+                        exit = if (animationsOff) ExitTransition.None else shrinkHorizontally(TfMotion.ComposerStageSizeSpring) + fadeOut(tween(90)),
                         label = "desktop-machine-pill-sync-label",
                     ) {
                         Text(
@@ -1958,14 +1958,14 @@ internal fun ThreadRow(
                         visible = selectionMode,
                         enter = if (animationsOff) EnterTransition.None
                         else expandHorizontally(
-                            animationSpec = tween(180, easing = FastOutSlowInEasing),
+                            animationSpec = TfMotion.ComposerStageSizeSpring,
                             expandFrom = Alignment.Start,
-                        ) + fadeIn(tween(150)),
+                        ) + fadeIn(TfMotion.ComposerStageFloatSpring),
                         exit = if (animationsOff) ExitTransition.None
                         else shrinkHorizontally(
-                            animationSpec = tween(150, easing = FastOutSlowInEasing),
+                            animationSpec = TfMotion.ComposerStageSizeSpring,
                             shrinkTowards = Alignment.Start,
-                        ) + fadeOut(tween(110)),
+                        ) + fadeOut(tween(90)),
                     ) {
                         SelectionMark(
                             checked = checked,

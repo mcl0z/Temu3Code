@@ -849,8 +849,8 @@ private fun DisclosureAnimatedContent(
     val animationsOff = rememberAnimationsOff()
     AnimatedVisibility(
         visible = visible,
-        enter = if (animationsOff) EnterTransition.None else expandVertically(TfMotion.SpatialIntSizeSpring, expandFrom = expandFrom) + fadeIn(tween(150)),
-        exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(170, easing = ComposerEmphasizedAccelerate), shrinkTowards = expandFrom) + fadeOut(tween(110)),
+        enter = if (animationsOff) EnterTransition.None else expandVertically(TfMotion.SpatialIntSizeSpring, expandFrom = expandFrom) + fadeIn(TfMotion.ComposerStageFloatSpring),
+        exit = if (animationsOff) ExitTransition.None else shrinkVertically(TfMotion.SpatialIntSizeSpring, shrinkTowards = expandFrom) + fadeOut(tween(90)),
     ) {
         content()
     }
@@ -2180,7 +2180,7 @@ private fun UserMessageBubble(
         modifier = modifier
             .then(
                 if (animationsOff) Modifier
-                else Modifier.animateContentSize(animationSpec = tween(200, easing = ComposerEmphasizedDecelerate)),
+                else Modifier.animateContentSize(animationSpec = TfMotion.ComposerStageSizeSpring),
             )
             .testTag("user-message-bubble"),
     ) {

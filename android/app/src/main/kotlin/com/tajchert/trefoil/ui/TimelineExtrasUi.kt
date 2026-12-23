@@ -438,8 +438,8 @@ internal fun DockedTodoProgressBar(
 
             AnimatedVisibility(
                 visible = expanded,
-                enter = if (animationsOff) fadeIn(tween(0)) else expandVertically(tween(200), expandFrom = Alignment.Top) + fadeIn(tween(150)),
-                exit = if (animationsOff) fadeOut(tween(0)) else shrinkVertically(tween(160), shrinkTowards = Alignment.Top) + fadeOut(tween(110)),
+                enter = if (animationsOff) fadeIn(tween(0)) else expandVertically(TfMotion.ComposerStageSizeSpring, expandFrom = Alignment.Top) + fadeIn(TfMotion.ComposerStageFloatSpring),
+                exit = if (animationsOff) fadeOut(tween(0)) else shrinkVertically(TfMotion.ComposerStageSizeSpring, shrinkTowards = Alignment.Top) + fadeOut(tween(90)),
             ) {
                 val scrollState = rememberScrollState()
                 Column(Modifier.fillMaxWidth()) {
@@ -576,8 +576,8 @@ internal fun DockedTodoProgressBar(
 
                 AnimatedVisibility(
                     visible = expanded,
-                    enter = if (animationsOff) fadeIn(tween(0)) else expandVertically(tween(200), expandFrom = Alignment.Bottom) + fadeIn(tween(150)),
-                    exit = if (animationsOff) fadeOut(tween(0)) else shrinkVertically(tween(160), shrinkTowards = Alignment.Bottom) + fadeOut(tween(110)),
+                    enter = if (animationsOff) fadeIn(tween(0)) else expandVertically(TfMotion.ComposerStageSizeSpring, expandFrom = Alignment.Bottom) + fadeIn(TfMotion.ComposerStageFloatSpring),
+                    exit = if (animationsOff) fadeOut(tween(0)) else shrinkVertically(TfMotion.ComposerStageSizeSpring, shrinkTowards = Alignment.Bottom) + fadeOut(tween(90)),
                 ) {
                     val scrollState = rememberScrollState()
                     Column(Modifier.fillMaxWidth()) {

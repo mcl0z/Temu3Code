@@ -412,10 +412,8 @@ internal fun Conversation(
         settle(clear = false)
         if (restore) editText(sentText)
     }
-    // Tracks whether this composer just submitted a message so its bubble plays the send entrance animation.
-    val expectingSentBubble = remember(state.environment?.id, composerKey) { booleanArrayOf(false) }
-    // Tracks the last optimistic bubble text shown so server confirmation swaps in place instead of replaying UserSend.
-    val optimisticShownText = remember(state.environment?.id, composerKey) { arrayOf<String?>(null) }
+    // Tracks message entrance animation state and seamless optimistic -> server-ACK handoff.
+    val entranceTracker = remember(state.environment?.id, composerKey) { TimelineEntranceTracker() }
     val autoHideController = if (isWatchMode) null else remember(state.environment?.id, composerKey) { ComposerAutoHideController() }
     fun resetAutoHide() {
         autoHideController?.reset()
@@ -449,7 +447,7 @@ internal fun Conversation(
         val useFreshContext = commandUi.freshSessionArmed && draft == null
         composerAttachments.onClearError()
         edited = true // the accepted send clears the stored draft; a late-loading one must not refill the composer
-        expectingSentBubble[0] = true
+        entranceTracker.onSubmit()
         resetAutoHide()
         idsAtSend = ArrayList(state.messages.map { it.id } + state.queuedMessages.map { it.messageId })
         submitted = value
@@ -607,61 +605,8 @@ internal fun Conversation(
     val entries = remember(state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents, providerSubagent) {
         foldConversationWithMemo(foldMemo, state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents, groupUngroupedActivities = providerSubagent)
     }
-    val seenEntryKeys = remember(state.environment?.id, composerKey) { entries.mapTo(mutableSetOf()) { it.key } }
-    val hadInitialSnapshot = remember(state.environment?.id, composerKey) { booleanArrayOf(entries.isNotEmpty()) }
-    val animatedMessageStyles = remember(state.environment?.id, composerKey) { mutableMapOf<String, MessageEntranceStyle>() }
-    val playedEntranceKeys = remember(state.environment?.id, composerKey) { mutableSetOf<String>() }
-    val markEntrancePlayed = remember(playedEntranceKeys, animatedMessageStyles) {
-        { key: String ->
-            playedEntranceKeys.add(key)
-            animatedMessageStyles.remove(key)
-            Unit
-        }
-    }
-    val rawNewlyAppendedStyles = remember(entries) {
-        newlyAppendedMessageStyles(seenEntryKeys, entries, hadInitialSnapshot[0], expectingSentBubble[0])
-            .filterKeys { it !in playedEntranceKeys }
-    }
-    val newlyAppendedStyles = remember(rawNewlyAppendedStyles, entries) {
-        val prevOptimistic = optimisticShownText[0]
-        if (prevOptimistic == null || rawNewlyAppendedStyles.isEmpty()) {
-            rawNewlyAppendedStyles
-        } else {
-            val matchedKey = entries.asReversed().firstOrNull { entry ->
-                entry is ConversationEntry.Message &&
-                    rawNewlyAppendedStyles[entry.key] == MessageEntranceStyle.UserSend &&
-                    entry.message.text.trim() == prevOptimistic
-            }?.key ?: entries.asReversed().firstOrNull { entry ->
-                entry is ConversationEntry.Message &&
-                    rawNewlyAppendedStyles[entry.key] == MessageEntranceStyle.UserSend
-            }?.key
-            if (matchedKey != null) rawNewlyAppendedStyles - matchedKey else rawNewlyAppendedStyles
-        }
-    }
-    val lastTrackedEntries = remember(state.environment?.id, composerKey) { arrayOf<List<ConversationEntry>?>(null) }
-    SideEffect {
-        val prevOptimistic = optimisticShownText[0]
-        if (prevOptimistic != null && rawNewlyAppendedStyles.size != newlyAppendedStyles.size) {
-            rawNewlyAppendedStyles.keys.forEach { key ->
-                if (key !in newlyAppendedStyles) playedEntranceKeys.add(key)
-            }
-            optimisticShownText[0] = null
-            expectingSentBubble[0] = false
-        }
-        if (newlyAppendedStyles.isNotEmpty()) {
-            newlyAppendedStyles.forEach { (key, style) ->
-                if (key !in playedEntranceKeys) animatedMessageStyles[key] = style
-            }
-            if (MessageEntranceStyle.UserSend in newlyAppendedStyles.values) expectingSentBubble[0] = false
-        }
-        if (entries.isNotEmpty()) hadInitialSnapshot[0] = true
-        if (lastTrackedEntries[0] !== entries) {
-            lastTrackedEntries[0] = entries
-            if (seenEntryKeys.size < entries.size || newlyAppendedStyles.isNotEmpty()) {
-                entries.forEach { seenEntryKeys.add(it.key) }
-            }
-        }
-    }
+    val entranceSnapshot = remember(entranceTracker, entries) { entranceTracker.prepare(entries) }
+    SideEffect { entranceTracker.commit(entries, entranceSnapshot) }
     val roster = remember(state.runs, effectiveAgents, draft) { if (draft == null) subagentRoster(state.runs, effectiveAgents) else null }
     val streaming = remember(state.messages) {
         state.messages.lastOrNull()?.streaming == true || state.messages.any { it.streaming }
@@ -774,7 +719,14 @@ internal fun Conversation(
         workStartedAt ?: validThreadInstant(activeRun?.workStartedAt ?: activeRun?.startedAt)
     }
     val fallbackInstanceId = draft?.model?.instanceId ?: state.selectedModel?.instanceId ?: thread?.providerInstanceId ?: thread?.modelInstanceId
-    val sendStarting = submitted != null && state.activeRunId == null && state.requests.isEmpty()
+    val sendStarting = rememberSendStartingBridge(
+        submitted = submitted != null,
+        activeRunId = state.activeRunId,
+        hasRequests = state.requests.isNotEmpty(),
+        error = state.error,
+        assistantMessageCount = state.messages.count { it.role == "assistant" },
+        scopeKey = "$currentEnvId:$composerKey",
+    )
     val providerStartingUi = remember(activeRun, sendStarting, fallbackInstanceId, state.providers) {
         resolveProviderStartingUi(activeRun, sendStarting, fallbackInstanceId, state.providers)
     }
@@ -793,7 +745,7 @@ internal fun Conversation(
         }
     }
     SideEffect {
-        if (optimisticMessage != null) optimisticShownText[0] = optimisticMessage.text.trim()
+        if (optimisticMessage != null) entranceTracker.onOptimisticShown(optimisticMessage.text)
     }
     val activeRunStartOrdinalMemo = remember(currentEnvId, composerKey) { ActiveRunStartOrdinalMemo() }
     val activeRunStartOrdinal = remember(activeRunStartOrdinalMemo, state.activeRunId, state.runs, state.messages, state.activities) {
@@ -1521,13 +1473,14 @@ internal fun Conversation(
                                 val movedMachineName = if (isMoved) {
                                     entry.message.linkedSenderEnvironmentId?.let(handoff.machineNames::get)
                                 } else null
-                                val entryEntranceStyle = if (entry.key in playedEntranceKeys) null else (newlyAppendedStyles[entry.key] ?: animatedMessageStyles[entry.key])
+                                val entryEntranceStyle = entranceTracker.styleFor(entry.key, entranceSnapshot)
                                 TimelineMessageEntryItem(
                                     message = entry.message,
                                     stacked = entry.stacked,
                                     topSpacing = beforeSpacings[index],
                                     entranceStyle = entryEntranceStyle,
-                                    onEntranceRevealed = if (entryEntranceStyle != null) ({ markEntrancePlayed(entry.key) }) else null,
+                                    entranceInitialProgress = entranceTracker.initialProgressFor(entry.key, entryEntranceStyle, entranceSnapshot),
+                                    onEntranceRevealed = if (entryEntranceStyle != null) ({ entranceTracker.markPlayed(entry.key) }) else null,
                                     reducedMotion = reducedMotion,
                                     showMetadata = entryShowsMetadata(entry, metadataIds),
                                     showStreamingIndicator = showStreamingIndicator && entry.message.streaming,
@@ -1583,13 +1536,14 @@ internal fun Conversation(
                                     val movedMachineName = if (isMoved) {
                                         entry.message.linkedSenderEnvironmentId?.let(handoff.machineNames::get)
                                     } else null
-                                    val entryEntranceStyle = if (entry.key in playedEntranceKeys) null else (newlyAppendedStyles[entry.key] ?: animatedMessageStyles[entry.key])
+                                    val entryEntranceStyle = entranceTracker.styleFor(entry.key, entranceSnapshot)
                                     TimelineMessageEntryItem(
                                         message = entry.message,
                                         stacked = entry.stacked,
                                         topSpacing = afterSpacings[index],
                                         entranceStyle = entryEntranceStyle,
-                                        onEntranceRevealed = if (entryEntranceStyle != null) ({ markEntrancePlayed(entry.key) }) else null,
+                                        entranceInitialProgress = entranceTracker.initialProgressFor(entry.key, entryEntranceStyle, entranceSnapshot),
+                                        onEntranceRevealed = if (entryEntranceStyle != null) ({ entranceTracker.markPlayed(entry.key) }) else null,
                                         reducedMotion = reducedMotion,
                                         showMetadata = entryShowsMetadata(entry, metadataIds),
                                         showStreamingIndicator = showStreamingIndicator && entry.message.streaming,
@@ -1624,12 +1578,13 @@ internal fun Conversation(
                         optimisticMessage?.let { pendingMsg ->
                             item(key = pendingMsg.id, contentType = "optimistic-user") {
                                 val topPad = if (hasVisibleEntries || headerAt != null) 18.dp else 0.dp
-                                val pendingEntrance = if (pendingMsg.id in playedEntranceKeys) null else MessageEntranceStyle.UserSend
+                                val pendingEntrance = entranceTracker.optimisticStyleFor(pendingMsg.id)
                                 Box(Modifier.padding(top = topPad).testTag("optimistic-user-message")) {
                                     SentMessageReveal(
                                         style = pendingEntrance,
                                         reducedMotion = reducedMotion,
-                                        onRevealed = if (pendingEntrance != null) ({ markEntrancePlayed(pendingMsg.id) }) else null,
+                                        onRevealed = if (pendingEntrance != null) ({ entranceTracker.markPlayed(pendingMsg.id) }) else null,
+                                        onProgressChanged = if (pendingEntrance != null) entranceTracker::onOptimisticProgress else null,
                                     ) {
                                         MessageRow(
                                             message = pendingMsg,
@@ -1709,12 +1664,12 @@ internal fun Conversation(
                         }
                         item(key = "bottom", contentType = "bottom") { Spacer(Modifier.height(14.dp)) }
                     }
-                    val pillEnter = if (reducedMotion) EnterTransition.None else fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) +
+                    val pillEnter = if (reducedMotion) EnterTransition.None else fadeIn(TfMotion.ComposerStageFloatSpring) +
                         scaleIn(TfMotion.SpatialSpring, initialScale = 0.88f) +
                         slideInVertically(TfMotion.SpatialIntOffsetSpring) { it / 2 }
-                    val pillExit = if (reducedMotion) ExitTransition.None else fadeOut(tween(110, easing = ComposerEmphasizedAccelerate)) +
-                        scaleOut(tween(120, easing = ComposerEmphasizedAccelerate), targetScale = 0.9f) +
-                        slideOutVertically(tween(130, easing = ComposerEmphasizedAccelerate)) { it / 2 }
+                    val pillExit = if (reducedMotion) ExitTransition.None else fadeOut(tween(100)) +
+                        scaleOut(TfMotion.ComposerStageFloatSpring, targetScale = 0.90f) +
+                        slideOutVertically(TfMotion.SpatialIntOffsetSpring) { it / 2 }
                     val floatingBottomPad = if (watchChrome != null) (if (watchEnv.isRound) 46.dp else 40.dp) else 12.dp
                     val floatingPillHeight = if (watchChrome != null) 28.dp else 32.dp
                     Row(
@@ -2898,7 +2853,11 @@ internal fun ConversationComposer(
             dragX = total.coerceIn(-swipeThreshold * 1.5f, swipeThreshold * 1.5f)
         }
     }
-    val fieldIndent by animateDpAsState(if (ghostOn) PromptSuggestionIndent else 0.dp, tween(if (reducedMotion) 0 else 180), label = "suggestion-indent")
+    val fieldIndent by animateDpAsState(
+        targetValue = if (ghostOn) PromptSuggestionIndent else 0.dp,
+        animationSpec = if (reducedMotion) tween(0) else TfMotion.ComposerStageDpSpring,
+        label = "suggestion-indent",
+    )
     val solidifyState = remember(solidify) { solidify.asState() }
     val placeholderAlphaState = animateFloatAsState(if (ghostOn) 0f else 1f, tween(if (reducedMotion) 0 else if (ghostOn) 220 else 120), label = "placeholder-alpha")
     openCitation?.takeIf { it in split.citations }?.let { citation ->
@@ -3232,17 +3191,22 @@ internal fun ConversationComposer(
                                 .onFocusChanged { fieldFocused = it.hasFocus },
                             decorationBox = { inner ->
                                 Box(
-                                    Modifier.interpolatedPadding(
-                                        progress = stageProgressState,
-                                        startStart = 4.dp,
-                                        endStart = 16.dp,
-                                        startTop = 10.dp,
-                                        endTop = targetFieldTop,
-                                        startEnd = 4.dp,
-                                        endEnd = if (expandedContextUsage != null) 8.dp else 16.dp,
-                                        startBottom = 10.dp,
-                                        endBottom = 2.dp,
-                                    ),
+                                    Modifier
+                                        .interpolatedPadding(
+                                            progress = stageProgressState,
+                                            startStart = 4.dp,
+                                            endStart = 16.dp,
+                                            startTop = 10.dp,
+                                            endTop = targetFieldTop,
+                                            startEnd = 4.dp,
+                                            endEnd = if (expandedContextUsage != null) 8.dp else 16.dp,
+                                            startBottom = 10.dp,
+                                            endBottom = 2.dp,
+                                        )
+                                        .then(
+                                            if (reducedMotion) Modifier
+                                            else Modifier.animateContentSize(animationSpec = TfMotion.ComposerStageSizeSpring),
+                                        ),
                                 ) {
                                     if (text.isEmpty()) Text(
                                         composerPlaceholder(state, draft != null, compacting = compacting),
@@ -3633,7 +3597,7 @@ private fun PrimaryComposerButton(
     val isPressed by interaction.collectIsPressedAsState()
     val touchPressScale by animateFloatAsState(
         targetValue = if (isPressed && !reducedMotion) 0.92f else 1f,
-        animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMediumLow),
+        animationSpec = if (isPressed) TfMotion.PressDownSpring else TfMotion.TactileSpring,
         label = "composer-btn-touch-scale",
     )
     var menu by remember { mutableStateOf(false) }
@@ -3643,8 +3607,12 @@ private fun PrimaryComposerButton(
         ComposerPrimary.Queue -> c.accent to c.onAccent
         ComposerPrimary.Send -> c.accent to c.onAccent
     }
-    val animatedContainer by animateColorAsState(container, tween(if (reducedMotion) 0 else 200, easing = ComposerEmphasizedDecelerate), label = "composer-btn-bg")
-    val animatedContent by animateColorAsState(content, tween(if (reducedMotion) 0 else 200, easing = ComposerEmphasizedDecelerate), label = "composer-btn-fg")
+    val buttonColorSpec = remember(reducedMotion) {
+        if (reducedMotion) tween<Color>(0)
+        else spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 500f)
+    }
+    val animatedContainer by animateColorAsState(container, buttonColorSpec, label = "composer-btn-bg")
+    val animatedContent by animateColorAsState(content, buttonColorSpec, label = "composer-btn-fg")
     val canMoveOn = onSendAndMoveOn != null && button.enabled && button.action != ComposerPrimary.Stop
     val hasLongPressMenu = (button.offersAlternate || canMoveOn) && button.enabled
     // The menu only makes sense while at least one long-press option is available.
@@ -3705,10 +3673,10 @@ private fun PrimaryComposerButton(
                     transitionSpec = {
                         if (reducedMotion) ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
                         else ContentTransform(
-                            targetContentEnter = fadeIn(tween(140, easing = ComposerEmphasizedDecelerate)) +
-                                scaleIn(TfMotion.RevealSpring, initialScale = 0.72f),
-                            initialContentExit = fadeOut(tween(90, easing = ComposerEmphasizedAccelerate)) +
-                                scaleOut(tween(90, easing = ComposerEmphasizedAccelerate), targetScale = 0.72f),
+                            targetContentEnter = fadeIn(TfMotion.ComposerStageFloatSpring) +
+                                scaleIn(TfMotion.SpatialSpring, initialScale = 0.72f),
+                            initialContentExit = fadeOut(tween(80)) +
+                                scaleOut(TfMotion.ComposerStageFloatSpring, targetScale = 0.72f),
                             sizeTransform = null,
                         )
                     },
@@ -4206,6 +4174,156 @@ private fun computeTimelineTopSpacings(entries: List<ConversationEntry>): List<D
     }
 }
 
+private data class OptimisticHandoffResult(
+    val styles: Map<String, MessageEntranceStyle>,
+    val matchedKey: String?,
+    val alreadyFinished: Boolean,
+    val handoffProgress: Float,
+)
+
+private class TimelineEntranceTracker {
+    private var initialized = false
+    private var hadInitialSnapshot = false
+    private var expectingSentBubble = false
+    private var optimisticShownText: String? = null
+    private var optimisticAnimProgress = 0f
+    private var lastTrackedEntries: List<ConversationEntry>? = null
+    private val seenEntryKeys = mutableSetOf<String>()
+    private val animatedMessageStyles = mutableMapOf<String, MessageEntranceStyle>()
+    private val playedEntranceKeys = mutableSetOf<String>()
+    private val handoffProgressByKey = mutableMapOf<String, Float>()
+
+    fun onSubmit() {
+        expectingSentBubble = true
+        optimisticShownText = null
+        optimisticAnimProgress = 0f
+    }
+
+    fun onOptimisticShown(text: String) {
+        optimisticShownText = text.trim()
+    }
+
+    fun onOptimisticProgress(progress: Float) {
+        optimisticAnimProgress = progress
+    }
+
+    fun markPlayed(key: String) {
+        playedEntranceKeys.add(key)
+        animatedMessageStyles.remove(key)
+        handoffProgressByKey.remove(key)
+    }
+
+    fun optimisticStyleFor(id: String): MessageEntranceStyle? =
+        if (id in playedEntranceKeys) null else MessageEntranceStyle.UserSend
+
+    fun prepare(entries: List<ConversationEntry>): OptimisticHandoffResult {
+        if (!initialized) {
+            initialized = true
+            entries.forEach { seenEntryKeys.add(it.key) }
+            hadInitialSnapshot = entries.isNotEmpty()
+            return OptimisticHandoffResult(emptyMap(), null, false, 0f)
+        }
+        val rawStyles = newlyAppendedMessageStyles(seenEntryKeys, entries, hadInitialSnapshot, expectingSentBubble)
+            .filterKeys { it !in playedEntranceKeys }
+        return resolveOptimisticHandoff(rawStyles, entries, optimisticShownText, optimisticAnimProgress)
+    }
+
+    fun commit(entries: List<ConversationEntry>, snapshot: OptimisticHandoffResult) {
+        val matchedKey = snapshot.matchedKey
+        if (matchedKey != null) {
+            if (snapshot.alreadyFinished) {
+                playedEntranceKeys.add(matchedKey)
+            } else if (matchedKey !in handoffProgressByKey) {
+                handoffProgressByKey[matchedKey] = snapshot.handoffProgress
+            }
+            optimisticShownText = null
+            optimisticAnimProgress = 0f
+            expectingSentBubble = false
+        }
+        if (snapshot.styles.isNotEmpty()) {
+            snapshot.styles.forEach { (key, style) ->
+                if (key !in playedEntranceKeys) animatedMessageStyles[key] = style
+            }
+            if (MessageEntranceStyle.UserSend in snapshot.styles.values) expectingSentBubble = false
+        }
+        if (entries.isNotEmpty()) hadInitialSnapshot = true
+        if (lastTrackedEntries !== entries) {
+            lastTrackedEntries = entries
+            if (seenEntryKeys.size < entries.size || snapshot.styles.isNotEmpty()) {
+                entries.forEach { seenEntryKeys.add(it.key) }
+            }
+        }
+    }
+
+    fun styleFor(key: String, snapshot: OptimisticHandoffResult): MessageEntranceStyle? =
+        if (key in playedEntranceKeys) null else (snapshot.styles[key] ?: animatedMessageStyles[key])
+
+    fun initialProgressFor(key: String, style: MessageEntranceStyle?, snapshot: OptimisticHandoffResult): Float {
+        if (style != MessageEntranceStyle.UserSend) return 0f
+        handoffProgressByKey[key]?.let { return it }
+        return if (snapshot.matchedKey == key && !snapshot.alreadyFinished) snapshot.handoffProgress else 0f
+    }
+}
+
+private fun resolveOptimisticHandoff(
+    rawStyles: Map<String, MessageEntranceStyle>,
+    entries: List<ConversationEntry>,
+    prevOptimistic: String?,
+    optimisticProgress: Float,
+): OptimisticHandoffResult {
+    if (prevOptimistic == null || rawStyles.isEmpty()) {
+        return OptimisticHandoffResult(rawStyles, null, false, 0f)
+    }
+    val matchedKey = entries.asReversed().firstOrNull { entry ->
+        entry is ConversationEntry.Message &&
+            rawStyles[entry.key] == MessageEntranceStyle.UserSend &&
+            entry.message.text.trim() == prevOptimistic
+    }?.key ?: entries.asReversed().firstOrNull { entry ->
+        entry is ConversationEntry.Message &&
+            rawStyles[entry.key] == MessageEntranceStyle.UserSend
+    }?.key ?: return OptimisticHandoffResult(rawStyles, null, false, 0f)
+    val finished = optimisticProgress >= 0.85f
+    return OptimisticHandoffResult(
+        styles = if (finished) rawStyles - matchedKey else rawStyles,
+        matchedKey = matchedKey,
+        alreadyFinished = finished,
+        handoffProgress = if (finished) 1f else optimisticProgress.coerceIn(0.05f, 0.84f),
+    )
+}
+
+/**
+ * Bridges the short gap between server send-ACK clearing `submitted` and the new `activeRunId` arriving,
+ * preventing the trailing `ThinkingRow` from flashing out and immediately re-entering.
+ */
+@Composable
+private fun rememberSendStartingBridge(
+    submitted: Boolean,
+    activeRunId: String?,
+    hasRequests: Boolean,
+    error: String?,
+    assistantMessageCount: Int,
+    scopeKey: String,
+): Boolean {
+    var bridged by remember(scopeKey) { mutableStateOf(false) }
+    var baselineAssistantCount by remember(scopeKey) { mutableStateOf(assistantMessageCount) }
+    val rawStarting = submitted && activeRunId == null && !hasRequests
+    if (rawStarting && !bridged) {
+        bridged = true
+        baselineAssistantCount = assistantMessageCount
+    }
+    LaunchedEffect(rawStarting, activeRunId, hasRequests, error, assistantMessageCount, scopeKey) {
+        if (rawStarting) return@LaunchedEffect
+        if (!bridged) return@LaunchedEffect
+        if (activeRunId != null || hasRequests || error != null || assistantMessageCount > baselineAssistantCount) {
+            bridged = false
+        } else {
+            delay(1_200L)
+            bridged = false
+        }
+    }
+    return rawStarting || (bridged && activeRunId == null && !hasRequests && error == null)
+}
+
 /** Narrow-parameter leaf for timeline message rows so streaming/run churn skips all settled history rows. */
 @Composable
 private fun TimelineMessageEntryItem(
@@ -4213,6 +4331,7 @@ private fun TimelineMessageEntryItem(
     stacked: Boolean,
     topSpacing: Dp,
     entranceStyle: MessageEntranceStyle?,
+    entranceInitialProgress: Float = 0f,
     onEntranceRevealed: (() -> Unit)? = null,
     reducedMotion: Boolean,
     showMetadata: Boolean,
@@ -4229,7 +4348,12 @@ private fun TimelineMessageEntryItem(
         if (isMovedDivider) {
             ProseBlock { ThreadMovedDivider(movedMachineName) }
         } else {
-            SentMessageReveal(entranceStyle, reducedMotion, onRevealed = onEntranceRevealed) {
+            SentMessageReveal(
+                style = entranceStyle,
+                reducedMotion = reducedMotion,
+                onRevealed = onEntranceRevealed,
+                initialProgress = entranceInitialProgress,
+            ) {
                 MessageRow(
                     message = message,
                     stacked = stacked,

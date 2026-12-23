@@ -185,16 +185,17 @@ internal fun newlySentUserMessageKeys(
     .filterValues { it == MessageEntranceStyle.UserSend }
     .keys
 
-private val USER_SEND_OFFSET_Y_DP = 24.dp
-private val USER_SEND_OFFSET_X_DP = 8.dp
-private const val USER_SEND_START_SCALE = 0.90f
-private const val USER_SEND_FADE_MS = 130
+private val USER_SEND_OFFSET_Y_DP = 40.dp
+private val USER_SEND_OFFSET_X_DP = 14.dp
+private const val USER_SEND_START_SCALE = 0.88f
+private const val USER_SEND_FADE_MS = 110
 private val ASSISTANT_REPLY_OFFSET_Y_DP = 34.dp
 private const val ASSISTANT_REPLY_DURATION_MS = 240
 
 /**
  * GPU-layer entrance for freshly appended timeline messages:
- * - [MessageEntranceStyle.UserSend]: lively spring toss from the bottom-right composer corner.
+ * - [MessageEntranceStyle.UserSend]: lively Telegram-style spring toss from the bottom-right composer corner,
+ *   supporting seamless mid-flight handoff via [initialProgress] when an optimistic bubble is swapped by server ACK.
  * - [MessageEntranceStyle.AssistantReply]: calm lift and fade-in as the assistant begins replying.
  */
 @Composable
@@ -202,6 +203,8 @@ internal fun SentMessageReveal(
     style: MessageEntranceStyle?,
     reducedMotion: Boolean,
     onRevealed: (() -> Unit)? = null,
+    initialProgress: Float = 0f,
+    onProgressChanged: ((Float) -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
     if (style == null || reducedMotion) {
@@ -212,12 +215,15 @@ internal fun SentMessageReveal(
         return
     }
     val latestOnRevealed by rememberUpdatedState(onRevealed)
+    val latestOnProgress by rememberUpdatedState(onProgressChanged)
     val density = LocalDensity.current
     val userOffsetY = with(density) { USER_SEND_OFFSET_Y_DP.toPx() }
     val userOffsetX = with(density) { USER_SEND_OFFSET_X_DP.toPx() }
     val replyOffsetY = with(density) { ASSISTANT_REPLY_OFFSET_Y_DP.toPx() }
-    val progress = remember { Animatable(0f) }
-    val alpha = remember { Animatable(0f) }
+    val startProgress = initialProgress.coerceIn(0f, 1f)
+    val startAlpha = if (startProgress > 0f) (0.35f + 0.65f * startProgress).coerceAtMost(1f) else 0f
+    val progress = remember { Animatable(startProgress) }
+    val alpha = remember { Animatable(startAlpha) }
     DisposableEffect(Unit) {
         onDispose { latestOnRevealed?.invoke() }
     }
@@ -230,12 +236,15 @@ internal fun SentMessageReveal(
                             progress.animateTo(
                                 targetValue = 1f,
                                 animationSpec = TfMotion.TelegramMessageRevealSpring,
-                            )
+                            ) {
+                                latestOnProgress?.invoke(value)
+                            }
                         }
                         launch {
+                            val fadeMs = ((1f - startAlpha) * USER_SEND_FADE_MS).toInt().coerceAtLeast(40)
                             alpha.animateTo(
                                 targetValue = 1f,
-                                animationSpec = tween(USER_SEND_FADE_MS, easing = ComposerEmphasizedDecelerate),
+                                animationSpec = tween(fadeMs, easing = ComposerEmphasizedDecelerate),
                             )
                         }
                     }
@@ -244,18 +253,22 @@ internal fun SentMessageReveal(
                             progress.animateTo(
                                 targetValue = 1f,
                                 animationSpec = TfMotion.RevealSpring,
-                            )
+                            ) {
+                                latestOnProgress?.invoke(value)
+                            }
                         }
                         launch {
+                            val fadeMs = ((1f - startAlpha) * ASSISTANT_REPLY_DURATION_MS).toInt().coerceAtLeast(60)
                             alpha.animateTo(
                                 targetValue = 1f,
-                                animationSpec = tween(ASSISTANT_REPLY_DURATION_MS, easing = ComposerEmphasizedDecelerate),
+                                animationSpec = tween(fadeMs, easing = ComposerEmphasizedDecelerate),
                             )
                         }
                     }
                 }
             }
         } finally {
+            latestOnProgress?.invoke(1f)
             latestOnRevealed?.invoke()
         }
     }
