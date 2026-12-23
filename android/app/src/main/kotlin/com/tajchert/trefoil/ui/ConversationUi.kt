@@ -2937,8 +2937,8 @@ internal fun ConversationComposer(
         else if (sideQuestion != null) Text(if (sideInFlight) tr("Starting side chat…", "正在发起旁支对话…") else tr("Send starts a side chat with this question.", "发送后将以该问题发起一条旁支对话。"), Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("side-chat-hint"), style = noticeStyle)
         AnimatedVisibility(
             visible = draft == null && (state.queuedMessages.isNotEmpty() || state.queueHeld),
-            enter = if (reducedMotion) EnterTransition.None else expandVertically(TfMotion.ComposerStageSizeSpring) + fadeIn(TfMotion.ComposerStageFloatSpring),
-            exit = if (reducedMotion) ExitTransition.None else shrinkVertically(TfMotion.ComposerStageSizeSpring) + fadeOut(tween(100)),
+            enter = if (reducedMotion) EnterTransition.None else expandVertically(tween(200, easing = ComposerEmphasizedDecelerate)) + fadeIn(tween(150)),
+            exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(160, easing = ComposerEmphasizedAccelerate)) + fadeOut(tween(110)),
         ) {
             QueuedMessagesStrip(state, canWriteNow && !queueBusy, onCancelQueued, onSteerQueued, onResumeQueue, canSendNow = canWriteNow && !queueBusy && sendHeldNotice == null, onEdit = extras.onEditQueuedMessage, onReorder = onReorderQueued)
         }
@@ -2995,49 +2995,14 @@ internal fun ConversationComposer(
         if (pendingAttachments.isNotEmpty()) chipRowSnapshot.attachments = pendingAttachments
         val pillTopOverhang by animateDpAsState(
             targetValue = if (showAnyBorderPill) 10.dp else 0.dp,
-            animationSpec = if (reducedMotion) tween(0) else TfMotion.ComposerStageDpSpring,
+            animationSpec = tween(if (reducedMotion) 0 else 180, easing = ComposerEmphasizedDecelerate),
             label = "work-timer-overhang",
         )
         val imeDensity = LocalDensity.current
         val softwareKeyboard = LocalSoftwareKeyboardController.current
         val imeInsets = WindowInsets.ime
-        val imeTracker = remember(imeDensity) {
-            object {
-                var peakPx = 0
-                var lastBottomPx = 0
-                var closingEarly = false
-            }
-        }
-        val imeVisible by remember(imeDensity, imeInsets, imeTracker) {
-            val minKeyboardPx = with(imeDensity) { 120.dp.roundToPx() }
-            val earlyCollapseCapPx = with(imeDensity) { 110.dp.roundToPx() }
-            derivedStateOf {
-                val bottom = imeInsets.getBottom(imeDensity)
-                when {
-                    bottom <= 0 -> {
-                        imeTracker.peakPx = 0
-                        imeTracker.lastBottomPx = 0
-                        imeTracker.closingEarly = false
-                        false
-                    }
-                    bottom > imeTracker.lastBottomPx -> {
-                        if (bottom > imeTracker.peakPx) imeTracker.peakPx = bottom
-                        imeTracker.lastBottomPx = bottom
-                        imeTracker.closingEarly = false
-                        true
-                    }
-                    bottom < imeTracker.lastBottomPx -> {
-                        imeTracker.lastBottomPx = bottom
-                        if (imeTracker.peakPx >= minKeyboardPx &&
-                            bottom <= minOf((imeTracker.peakPx * 0.52f).toInt(), earlyCollapseCapPx)
-                        ) {
-                            imeTracker.closingEarly = true
-                        }
-                        !imeTracker.closingEarly
-                    }
-                    else -> !imeTracker.closingEarly
-                }
-            }
+        val imeVisible by remember(imeDensity, imeInsets) {
+            derivedStateOf { imeInsets.getBottom(imeDensity) > 0 }
         }
         var fieldFocused by remember(envId, composerKey) { mutableStateOf(false) }
         var toolbarHasFocus by remember(envId, composerKey) { mutableStateOf(false) }
@@ -3102,9 +3067,11 @@ internal fun ConversationComposer(
                 }
             }
         }
+        val stageDurationMs = if (reducedMotion) 0 else 200
+        val stageEasing = ComposerEmphasizedDecelerate
         val stageProgressState = animateFloatAsState(
             targetValue = if (composerExpanded) 1f else 0f,
-            animationSpec = if (reducedMotion) tween(0) else TfMotion.ComposerStageFloatSpring,
+            animationSpec = tween(stageDurationMs, easing = stageEasing),
             label = "composer-stage-progress",
         )
         val interpolatedComposerShape = remember(stageProgressState) {
@@ -3134,11 +3101,11 @@ internal fun ConversationComposer(
                     }
                     val chipStripEnter = remember(reducedMotion) {
                         if (reducedMotion) EnterTransition.None
-                        else expandVertically(TfMotion.ComposerStageSizeSpring, expandFrom = Alignment.Bottom) + fadeIn(TfMotion.ComposerStageFloatSpring)
+                        else expandVertically(tween(180, easing = stageEasing), expandFrom = Alignment.Bottom) + fadeIn(tween(140, easing = stageEasing))
                     }
                     val chipStripExit = remember(reducedMotion) {
                         if (reducedMotion) ExitTransition.None
-                        else shrinkVertically(TfMotion.ComposerStageSizeSpring, shrinkTowards = Alignment.Bottom) + fadeOut(tween(90))
+                        else shrinkVertically(tween(140, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Bottom) + fadeOut(tween(100))
                     }
                     androidx.compose.animation.AnimatedVisibility(
                         visible = split.citations.isNotEmpty(),
@@ -3197,8 +3164,8 @@ internal fun ConversationComposer(
                     ) {
                         AnimatedVisibility(
                             visible = !composerExpanded,
-                            enter = if (reducedMotion) EnterTransition.None else fadeIn(TfMotion.ComposerStageFloatSpring) + expandHorizontally(TfMotion.ComposerStageSizeSpring),
-                            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(80)) + shrinkHorizontally(TfMotion.ComposerStageSizeSpring),
+                            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(140, delayMillis = 50, easing = stageEasing)) + expandHorizontally(tween(stageDurationMs, easing = stageEasing)),
+                            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(80)) + shrinkHorizontally(tween(stageDurationMs, easing = stageEasing)),
                         ) {
                             Box(Modifier.padding(end = 2.dp)) {
                                 ComposerAttachButton(
@@ -3270,12 +3237,12 @@ internal fun ConversationComposer(
                         AnimatedVisibility(
                             visible = composerExpanded && expandedContextUsage != null,
                             modifier = Modifier.align(Alignment.Top),
-                            enter = if (reducedMotion) EnterTransition.None else expandHorizontally(TfMotion.ComposerStageSizeSpring, expandFrom = Alignment.End) +
-                                fadeIn(TfMotion.ComposerStageFloatSpring) +
-                                scaleIn(TfMotion.ComposerStageFloatSpring, initialScale = 0.90f),
-                            exit = if (reducedMotion) ExitTransition.None else shrinkHorizontally(TfMotion.ComposerStageSizeSpring, shrinkTowards = Alignment.End) +
+                            enter = if (reducedMotion) EnterTransition.None else expandHorizontally(tween(stageDurationMs, easing = stageEasing), expandFrom = Alignment.End) +
+                                fadeIn(tween(140, delayMillis = 40, easing = stageEasing)) +
+                                scaleIn(tween(stageDurationMs, easing = stageEasing), initialScale = 0.88f),
+                            exit = if (reducedMotion) ExitTransition.None else shrinkHorizontally(tween(stageDurationMs, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.End) +
                                 fadeOut(tween(80)) +
-                                scaleOut(TfMotion.ComposerStageFloatSpring, targetScale = 0.90f),
+                                scaleOut(tween(120, easing = ComposerEmphasizedAccelerate), targetScale = 0.88f),
                         ) {
                             expandedContextUsage?.let { usage ->
                                 ComposerContextRingButton(
@@ -3288,8 +3255,8 @@ internal fun ConversationComposer(
                         }
                         AnimatedVisibility(
                             visible = !composerExpanded,
-                            enter = if (reducedMotion) EnterTransition.None else fadeIn(TfMotion.ComposerStageFloatSpring) + expandHorizontally(TfMotion.ComposerStageSizeSpring),
-                            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(80)) + shrinkHorizontally(TfMotion.ComposerStageSizeSpring),
+                            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(140, delayMillis = 50, easing = stageEasing)) + expandHorizontally(tween(stageDurationMs, easing = stageEasing)),
+                            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(80)) + shrinkHorizontally(tween(stageDurationMs, easing = stageEasing)),
                         ) {
                             val compactModel = if (draft != null) draft.model else state.selectedModel
                             val compactShown = catalogModel(compactModel, state.models)
@@ -3336,8 +3303,8 @@ internal fun ConversationComposer(
                                 val showAuxStopCompact = showsAuxiliaryStopButton(state, draft != null, button.action)
                                 AnimatedVisibility(
                                     visible = showAuxStopCompact,
-                                    enter = if (reducedMotion) EnterTransition.None else fadeIn(TfMotion.ComposerStageFloatSpring) + scaleIn(TfMotion.SpatialSpring, initialScale = 0.86f),
-                                    exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(90)) + scaleOut(TfMotion.ComposerStageFloatSpring, targetScale = 0.86f),
+                                    enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(140)) + scaleIn(tween(140), initialScale = 0.85f),
+                                    exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.85f),
                                 ) {
                                     AuxiliaryStopButton(
                                         enabled = state.canWrite && !stopPending,
@@ -3369,8 +3336,8 @@ internal fun ConversationComposer(
                     // Wide pane: the 48dp button and pill targets are paid for out of this row's own top and bottom padding, so the composer keeps its height.
                     AnimatedVisibility(
                         visible = composerExpanded,
-                        enter = if (reducedMotion) EnterTransition.None else expandVertically(TfMotion.ComposerStageSizeSpring, expandFrom = Alignment.Top) + fadeIn(TfMotion.ComposerStageFloatSpring),
-                        exit = if (reducedMotion) ExitTransition.None else shrinkVertically(TfMotion.ComposerStageSizeSpring, shrinkTowards = Alignment.Top) + fadeOut(tween(80)),
+                        enter = if (reducedMotion) EnterTransition.None else expandVertically(tween(stageDurationMs, easing = stageEasing), expandFrom = Alignment.Top) + fadeIn(tween(140, delayMillis = 50, easing = stageEasing)),
+                        exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(stageDurationMs, easing = stageEasing), shrinkTowards = Alignment.Top) + fadeOut(tween(80)),
                     ) {
                         DisposableEffect(Unit) {
                             onDispose {
@@ -3409,8 +3376,8 @@ internal fun ConversationComposer(
                             // Wide: the two follow-up deliveries are visible next to the button instead of behind its long press.
                             androidx.compose.animation.AnimatedVisibility(
                                 visible = layout.wide && button.offersAlternate && (fullText.isNotBlank() || hasAttachments),
-                                enter = if (reducedMotion) EnterTransition.None else fadeIn(TfMotion.ComposerStageFloatSpring) + expandHorizontally(TfMotion.ComposerStageSizeSpring),
-                                exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(90)) + shrinkHorizontally(TfMotion.ComposerStageSizeSpring),
+                                enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(150, easing = stageEasing)) + expandHorizontally(tween(180, easing = stageEasing)),
+                                exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(100)) + shrinkHorizontally(tween(140, easing = ComposerEmphasizedAccelerate)),
                                 label = "composer-follow-up-choice",
                             ) {
                                 FollowUpChoice(button.action, state.canSteer && !compacting, button.enabled, send)
@@ -3418,8 +3385,8 @@ internal fun ConversationComposer(
                             val showAuxStopExpanded = showsAuxiliaryStopButton(state, draft != null, button.action)
                             AnimatedVisibility(
                                 visible = showAuxStopExpanded,
-                                enter = if (reducedMotion) EnterTransition.None else fadeIn(TfMotion.ComposerStageFloatSpring) + scaleIn(TfMotion.SpatialSpring, initialScale = 0.86f),
-                                exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(90)) + scaleOut(TfMotion.ComposerStageFloatSpring, targetScale = 0.86f),
+                                enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(140)) + scaleIn(tween(140), initialScale = 0.85f),
+                                exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.85f),
                             ) {
                                 AuxiliaryStopButton(
                                     enabled = state.canWrite && !stopPending,
@@ -4821,12 +4788,12 @@ private fun ConversationBottomDock(
         }
         AnimatedVisibility(
             visible = !isComposerCollapsed(),
-            enter = if (reducedMotion) EnterTransition.None else expandVertically(TfMotion.ComposerStageSizeSpring, expandFrom = Alignment.Top) +
-                slideInVertically(TfMotion.SpatialIntOffsetSpring) { it / 4 } +
-                fadeIn(TfMotion.ComposerStageFloatSpring),
-            exit = if (reducedMotion) ExitTransition.None else shrinkVertically(TfMotion.ComposerStageSizeSpring, shrinkTowards = Alignment.Top) +
-                slideOutVertically(TfMotion.SpatialIntOffsetSpring) { it / 4 } +
-                fadeOut(tween(100)),
+            enter = if (reducedMotion) EnterTransition.None else expandVertically(tween(260, easing = ComposerEmphasizedDecelerate), expandFrom = Alignment.Top) +
+                slideInVertically(tween(260, easing = ComposerEmphasizedDecelerate)) { it / 3 } +
+                fadeIn(tween(190, easing = ComposerEmphasizedDecelerate)),
+            exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(210, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Top) +
+                slideOutVertically(tween(210, easing = ComposerEmphasizedAccelerate)) { it / 3 } +
+                fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)),
         ) {
             Column {
                 val activeWorkStartedAt = if (state.activeRunId != null && !turnEnded && draft == null) turnStartedAt else null
@@ -4864,8 +4831,8 @@ private fun ConversationBottomDock(
                 val sideChatsVisible = !providerSubagent && onOpenThread != null && sideChats.isNotEmpty()
                 androidx.compose.animation.AnimatedVisibility(
                     visible = sideChatsVisible,
-                    enter = if (reducedMotion) EnterTransition.None else expandVertically(TfMotion.ComposerStageSizeSpring, expandFrom = Alignment.Bottom) + fadeIn(TfMotion.ComposerStageFloatSpring),
-                    exit = if (reducedMotion) ExitTransition.None else shrinkVertically(TfMotion.ComposerStageSizeSpring, shrinkTowards = Alignment.Bottom) + fadeOut(tween(90)),
+                    enter = if (reducedMotion) EnterTransition.None else expandVertically(tween(180, easing = ComposerEmphasizedDecelerate), expandFrom = Alignment.Bottom) + fadeIn(tween(140)),
+                    exit = if (reducedMotion) ExitTransition.None else shrinkVertically(tween(140, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Bottom) + fadeOut(tween(100)),
                     label = "composer-side-chats",
                 ) {
                     val shownChats = sideChats.ifEmpty { sideChatSnapshot.chats }
@@ -5458,7 +5425,7 @@ private class InterpolatedRoundedRectShape(
 ) : Shape {
     override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
         val radiusPx = with(density) {
-            androidx.compose.ui.unit.lerp(startRadius, endRadius, progress.value.coerceIn(0f, 1f)).toPx()
+            androidx.compose.ui.unit.lerp(startRadius, endRadius, progress.value).toPx()
         }
         return Outline.Rounded(
             RoundRect(
@@ -5484,7 +5451,7 @@ private fun Modifier.interpolatedPadding(
     startBottom: Dp,
     endBottom: Dp,
 ): Modifier = layout { measurable, constraints ->
-    val p = progress.value.coerceIn(0f, 1f)
+    val p = progress.value
     val startPx = androidx.compose.ui.unit.lerp(startStart, endStart, p).roundToPx()
     val endPx = androidx.compose.ui.unit.lerp(startEnd, endEnd, p).roundToPx()
     val topPx = androidx.compose.ui.unit.lerp(startTop, endTop, p).roundToPx()
