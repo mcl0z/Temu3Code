@@ -8,6 +8,7 @@ import androidx.compose.animation.core.SpringSpec
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.VisibilityThreshold
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
@@ -25,6 +26,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.layout.Measurable
@@ -37,6 +40,7 @@ import androidx.compose.ui.node.LayoutModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.PointerInputModifierNode
 import androidx.compose.ui.platform.InspectorInfo
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -44,6 +48,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.ui.platform.platformIsReducedMotion
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 /**
@@ -381,5 +386,51 @@ internal fun <K : Any> Modifier.slidingPillIndicator(
             size = Size(width, visibleHeight),
             cornerRadius = CornerRadius(corner, corner),
         )
+    }
+}
+
+/**
+ * One-shot GPU-layer entrance that lifts newly mounted live rows (thinking status, working header,
+ * live tool groups) smoothly upward from below with a gentle fade-in.
+ * Returns the receiver [Modifier] untouched with zero allocations when [enabled] is false.
+ */
+@Composable
+internal fun Modifier.riseFromBottomEntrance(
+    enabled: Boolean,
+    offsetDp: Dp = 32.dp,
+    durationMs: Int = 220,
+    startScale: Float = 0.97f,
+): Modifier {
+    val active = remember { enabled }
+    if (!active) return this
+    val progress = remember { Animatable(0f) }
+    val alpha = remember { Animatable(0f) }
+    val offsetPx = with(LocalDensity.current) { offsetDp.toPx() }
+    LaunchedEffect(Unit) {
+        coroutineScope {
+            launch {
+                progress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = TfMotion.RevealSpring,
+                )
+            }
+            launch {
+                alpha.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = durationMs, easing = ComposerEmphasizedDecelerate),
+                )
+            }
+        }
+    }
+    return this.graphicsLayer {
+        val p = progress.value
+        translationY = (1f - p) * offsetPx
+        if (startScale < 1f) {
+            val s = startScale + (1f - startScale) * p
+            scaleX = s
+            scaleY = s
+            transformOrigin = TransformOrigin(0.5f, 1f)
+        }
+        this.alpha = alpha.value
     }
 }

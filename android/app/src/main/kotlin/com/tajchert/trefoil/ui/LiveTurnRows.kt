@@ -164,7 +164,13 @@ internal fun resolveProviderStartingUi(
 @Composable
 internal fun WorkingTurnHeader(startedAt: Long?, startingLabel: String? = null, lowPower: Boolean = false) {
     val c = Tf.colors
-    Column(Modifier.fillMaxWidth().testTag("working-header")) {
+    val animateEntrance = !lowPower && LocalWatchConversationChrome.current == null && !rememberAnimationsOff()
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .riseFromBottomEntrance(enabled = animateEntrance, offsetDp = 30.dp, durationMs = 220)
+            .testTag("working-header"),
+    ) {
         Row(Modifier.fillMaxWidth().heightIn(min = 32.dp).padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             WorkingTurnHeaderLabel(startedAt = startedAt, startingLabel = startingLabel, lowPower = lowPower)
         }
@@ -213,11 +219,18 @@ internal fun ThinkingRow(
 ) {
     val c = Tf.colors
     val disableEffects = lowPower || LocalWatchConversationChrome.current != null
+    val animateEntrance = !disableEffects && !rememberAnimationsOff()
     val baseColor = if (accent) c.text.copy(alpha = 0.78f) else c.muted
     val highlightColor = if (c.isDark) androidx.compose.ui.graphics.Color.White else c.text
     val tint = if (accent) c.accent else c.muted.copy(alpha = 0.78f)
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 32.dp).testTag("thinking-row").semantics(mergeDescendants = true) {}.padding(vertical = 4.dp),
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 32.dp)
+            .riseFromBottomEntrance(enabled = animateEntrance, offsetDp = 34.dp, durationMs = 220)
+            .testTag("thinking-row")
+            .semantics(mergeDescendants = true) {}
+            .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {

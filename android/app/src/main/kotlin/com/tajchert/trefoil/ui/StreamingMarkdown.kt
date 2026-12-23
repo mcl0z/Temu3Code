@@ -16,12 +16,17 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 private val StreamingEaseOut = CubicBezierEasing(0f, 0f, 0.2f, 1f)
-private const val STREAMING_BLOCK_REVEAL_MS = 420
+private val STREAMING_BLOCK_OFFSET_Y_DP = 26.dp
+private const val STREAMING_BLOCK_REVEAL_MS = 280
 private const val STREAMING_TAIL_FADE_MS = 160
 private const val STREAMING_TAIL_FADE_STEPS = 4
 private const val STREAMING_MAX_TAIL_FADE_BASE_LENGTH = 600
@@ -79,7 +84,7 @@ internal fun streamingAppendedRange(previous: String, current: String): IntRange
     }
 
 /**
- * One-shot `opacity: 0f -> 1f` (`600ms ease-out`) block entrance reveal matching CSS `@starting-style`.
+ * One-shot bottom-up slide + fade-in block entrance reveal for freshly streamed prose/code blocks.
  * Reads animation progress only inside `graphicsLayer` to avoid recomposition or relayout.
  */
 @Composable
@@ -88,25 +93,42 @@ internal fun StreamingBlockReveal(
     content: @Composable () -> Unit,
 ) {
     val shouldAnimate = remember { animate }
-    val alpha = remember { if (shouldAnimate) Animatable(0f) else null }
+    if (!shouldAnimate) {
+        content()
+        return
+    }
+    val progress = remember { Animatable(0f) }
+    val alpha = remember { Animatable(0f) }
+    val offsetPx = with(LocalDensity.current) { STREAMING_BLOCK_OFFSET_Y_DP.toPx() }
 
     LaunchedEffect(animate) {
-        if (alpha == null) return@LaunchedEffect
         if (!animate) {
+            if (progress.value != 1f) progress.snapTo(1f)
             if (alpha.value != 1f) alpha.snapTo(1f)
-        } else if (alpha.value < 1f) {
-            alpha.animateTo(
-                targetValue = 1f,
-                animationSpec = tween(durationMillis = STREAMING_BLOCK_REVEAL_MS, easing = StreamingEaseOut),
-            )
+        } else if (progress.value < 1f || alpha.value < 1f) {
+            coroutineScope {
+                launch {
+                    progress.animateTo(
+                        targetValue = 1f,
+                        animationSpec = TfMotion.RevealSpring,
+                    )
+                }
+                launch {
+                    alpha.animateTo(
+                        targetValue = 1f,
+                        animationSpec = tween(durationMillis = STREAMING_BLOCK_REVEAL_MS, easing = StreamingEaseOut),
+                    )
+                }
+            }
         }
     }
 
-    if (alpha != null) {
-        Box(Modifier.graphicsLayer { this.alpha = alpha.value }) {
-            content()
-        }
-    } else {
+    Box(
+        Modifier.graphicsLayer {
+            translationY = (1f - progress.value) * offsetPx
+            this.alpha = alpha.value
+        },
+    ) {
         content()
     }
 }

@@ -968,7 +968,12 @@ internal fun WorkGroup(
     if (visible.isEmpty()) return
     val c = Tf.colors
     val images = remember(activities) { viewedImages(activities) }
-    Column(Modifier.fillMaxWidth()) {
+    val animateEntrance = live && !rememberAnimationsOff()
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .riseFromBottomEntrance(enabled = animateEntrance, offsetDp = 32.dp, durationMs = 220),
+    ) {
         if (visible.size == 1) WorkEntry(visible.single(), single = true, live = live, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity, initiallyExpanded = initiallyExpanded)
         else {
             val isChinese = isChineseLocale()

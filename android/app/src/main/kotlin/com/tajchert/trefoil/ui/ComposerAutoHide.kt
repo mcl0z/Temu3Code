@@ -189,8 +189,8 @@ private val USER_SEND_OFFSET_Y_DP = 24.dp
 private val USER_SEND_OFFSET_X_DP = 8.dp
 private const val USER_SEND_START_SCALE = 0.90f
 private const val USER_SEND_FADE_MS = 130
-private val ASSISTANT_REPLY_OFFSET_Y_DP = 10.dp
-private const val ASSISTANT_REPLY_DURATION_MS = 180
+private val ASSISTANT_REPLY_OFFSET_Y_DP = 34.dp
+private const val ASSISTANT_REPLY_DURATION_MS = 240
 
 /**
  * GPU-layer entrance for freshly appended timeline messages:
@@ -273,10 +273,10 @@ internal fun SentMessageReveal(
                 }
                 MessageEntranceStyle.AssistantReply -> {
                     translationY = (1f - p) * replyOffsetY
-                    val s = 0.985f + 0.015f * p
+                    val s = 0.965f + 0.035f * p
                     scaleX = s
                     scaleY = s
-                    transformOrigin = TransformOrigin(0.12f, 0f)
+                    transformOrigin = TransformOrigin(0.5f, 1f)
                 }
             }
             this.alpha = alpha.value
