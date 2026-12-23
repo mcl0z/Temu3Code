@@ -692,12 +692,6 @@ internal fun Conversation(
     // the top. Applied before that measure (a side effect runs before layout) and only into an empty list, so no reader
     // gesture is cancelled.
     val awaitingRows = remember(currentEnvId, composerKey) { booleanArrayOf(entries.isEmpty()) }
-    SideEffect {
-        if (awaitingRows[0] && entries.isNotEmpty()) {
-            awaitingRows[0] = false
-            if (followingState.value) list.requestScrollToItem(endIndex, Int.MAX_VALUE / 2)
-        }
-    }
     LaunchedEffect(list) {
         snapshotFlow { list.isScrollInProgress to nearBottom }.collect { (scrolling, bottom) ->
             if (scrolling && !programmaticScroll[0]) {
@@ -756,6 +750,15 @@ internal fun Conversation(
     val lastMessageTextLength = lastMessage?.text?.length ?: 0
     val lastMessageStreaming = lastMessage?.streaming == true
     val autoFollowSignals = remember(list) { Channel<Unit>(Channel.CONFLATED) }
+    SideEffect {
+        if (awaitingRows[0] && entries.isNotEmpty()) {
+            awaitingRows[0] = false
+            if (followingState.value) {
+                list.requestScrollToItem(endIndex, 0)
+                autoFollowSignals.trySend(Unit)
+            }
+        }
+    }
     val lastEntryKey = entries.lastOrNull()?.key
     val requestsSize = state.requests.size
     val lastRequestId = state.requests.lastOrNull()?.id
@@ -897,8 +900,9 @@ internal fun Conversation(
     // memoizes a local function reference, which would keep the first composition's entries and window.
     val latestLoadEarlier by rememberUpdatedState<() -> Unit>({ loadEarlier() })
     val onLoadEarlier = remember { { latestLoadEarlier() } }
-    // Server history row: above the loaded rows once the client window shows all of them. Never in a new-thread draft.
-    val historyRow = if (draft == null) historyRowState(window, history, state.selectedThreadId) else null
+    // Server history row: above the loaded rows once the client window shows all of them. Never in a new-thread draft
+    // or before the initial timeline rows have landed (prevents premature history prefetch from disabling bottom follow).
+    val historyRow = if (draft == null && entries.isNotEmpty()) historyRowState(window, history, state.selectedThreadId) else null
     val historyRowShown = historyRow != null
     val latestLoadHistory by rememberUpdatedState(onLoadEarlierHistory)
     val onPrefetchHistory = remember(followingState) {
@@ -907,7 +911,7 @@ internal fun Conversation(
             latestLoadHistory()
         }
     }
-    PrefetchEarlierHistoryEffect(list, history, historyRow, onPrefetchHistory)
+    PrefetchEarlierHistoryEffect(list, history, historyRow, following = followingState.value, onPrefetchHistory)
     // A page arrived (the cursor advanced): the older rows land above the reader, so put the row they were looking at back
     // where it was. The list layout still describes the frame before this state, which is what identifies that row. The
     // history row is first, so key tracking alone would keep it in place and push the reader's row down.
@@ -4818,18 +4822,19 @@ private fun PrefetchEarlierHistoryEffect(
     listState: LazyListState,
     history: ThreadHistoryState,
     historyRow: HistoryRowState?,
+    following: Boolean,
     onLoadEarlierHistory: () -> Unit,
 ) {
     val latestLoadHistory by rememberUpdatedState(onLoadEarlierHistory)
     var autoLoadedKey by remember(history.threadId) { mutableStateOf<Int?>(null) }
-    LaunchedEffect(listState, historyRow, history.threadId, history.hasMore, history.load, history.supported, history.cursorKey) {
-        if (historyRow != HistoryRowState.Idle || !history.hasMore || !history.supported || history.load != HistoryLoadState.Idle) {
+    LaunchedEffect(listState, historyRow, following, history.threadId, history.hasMore, history.load, history.supported, history.cursorKey) {
+        if (following || historyRow != HistoryRowState.Idle || !history.hasMore || !history.supported || history.load != HistoryLoadState.Idle) {
             return@LaunchedEffect
         }
-        snapshotFlow { listState.firstVisibleItemIndex }
+        snapshotFlow { listState.firstVisibleItemIndex to listState.layoutInfo.totalItemsCount }
             .distinctUntilChanged()
-            .collect { firstVisibleIndex ->
-                if (firstVisibleIndex <= HISTORY_PREFETCH_THRESHOLD && autoLoadedKey != history.cursorKey) {
+            .collect { (firstVisibleIndex, totalItemsCount) ->
+                if (totalItemsCount > 2 && firstVisibleIndex <= HISTORY_PREFETCH_THRESHOLD && autoLoadedKey != history.cursorKey) {
                     autoLoadedKey = history.cursorKey
                     latestLoadHistory()
                 }
