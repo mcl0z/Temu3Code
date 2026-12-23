@@ -117,6 +117,26 @@ internal object TfMotion {
         stiffness = 560f,
     )
 
+    /** Smooth critically-damped spring for composer stage morphing (corners, padding, opacity). */
+    val ComposerStageFloatSpring: SpringSpec<Float> = spring(
+        dampingRatio = 0.92f,
+        stiffness = 500f,
+    )
+
+    /** Smooth critically-damped Dp spring for composer overhang & spacing transitions. */
+    val ComposerStageDpSpring: SpringSpec<Dp> = spring(
+        dampingRatio = 0.92f,
+        stiffness = 500f,
+        visibilityThreshold = Dp.VisibilityThreshold,
+    )
+
+    /** Smooth critically-damped size spring for composer toolbar & dock expand/collapse. */
+    val ComposerStageSizeSpring: SpringSpec<IntSize> = spring(
+        dampingRatio = 0.92f,
+        stiffness = 480f,
+        visibilityThreshold = IntSize.VisibilityThreshold,
+    )
+
     /** Official Material 3 Expressive Fast Spatial spring (`damping = 0.6`, `stiffness = 800`). */
     fun <T> md3eFastSpatial(): SpringSpec<T> = spring(dampingRatio = 0.6f, stiffness = 800f)
 
