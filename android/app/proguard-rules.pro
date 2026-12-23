@@ -20,3 +20,15 @@
 # WebView bridge methods are called from JavaScript.
 -keepclassmembers class * { @android.webkit.JavascriptInterface <methods>; }
 -keepattributes JavascriptInterface
+
+# AGP 9.5 + Kotlin 2.4 + R8 aggressive optimization / class merging can corrupt large Compose UI
+# files (notably ConversationUiKt) into silent ART verification/native crashes on release builds.
+# Keep dead-code & resource shrinking enabled for small APK size, but disable destructive
+# bytecode optimization and protect ConversationUiKt & motion threshold metadata.
+-dontoptimize
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-keep class com.tajchert.trefoil.ui.ConversationUiKt { *; }
+-keep class com.tajchert.trefoil.ui.ConversationUiKt$** { *; }
+-keep class com.tajchert.trefoil.ui.TfMotion { *; }
+-keepclassmembers class androidx.compose.animation.core.Spring { <fields>; }
+-keepclassmembers class androidx.compose.ui.unit.*$Companion { *; }
