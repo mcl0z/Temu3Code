@@ -223,6 +223,7 @@ private fun threadIsSnoozed(
 }
 
 internal fun threadIsWorking(thread: ThreadSummary): Boolean {
+    if (thread.pendingGuestMessageCount > 0) return false
     if (thread.pendingRequestKind != null && thread.pendingRequestKind != "auth_refresh" || thread.backgroundWorkNeedsUserAction || thread.pendingChildRequestKind != null) return false
     val status = if (thread.completionHeldBackgroundWork && thread.status != "failed") "idle" else thread.activityRunStatus ?: thread.status
     val active = status in WorkingRunStatuses
@@ -1224,6 +1225,9 @@ internal fun ThreadList(
     var addingToGroup by rememberSaveable(envId) { mutableStateOf(false) }
     var renamingGroup by rememberSaveable(envId) { mutableStateOf<String?>(null) }
     var ungrouping by rememberSaveable(envId) { mutableStateOf<String?>(null) }
+    var snoozingGroup by rememberSaveable(envId) { mutableStateOf(emptyList<String>()) }
+    var snoozingGroupId by rememberSaveable(envId) { mutableStateOf("") }
+    var snoozeBlocked by rememberSaveable(envId) { mutableStateOf<String?>(null) }
     val latestOnWrite = rememberUpdatedState(onWrite)
     fun dispatchWrites(writes: List<ThreadWrite>) {
         bulkSelection = bulkSelection.exit()
@@ -2252,12 +2256,26 @@ internal fun ThreadList(
                                 onEditGroup = onRowEditGroup,
                                 swipes = swipes,
                                 groupMenu = if (outline == null || heading == null || bulkSelection.active || !slice.threadGroupsEnabled) null else ({
+                                    val menuEnv = envId.orEmpty()
+                                    val members = section.threads.filter { it.group?.id == outline.groupId }
                                     ThreadGroupMenu(
                                         heading = thread.group?.name.orEmpty(),
                                         enabled = groupsWritable,
                                         onRename = { renamingGroup = outline.groupId },
                                         onUngroup = { ungrouping = outline.groupId },
                                         onEdit = if (canEditGroups) ({ onRowEditGroup(outline) }) else null,
+                                        actions = groupHeadingMenu(section.title, members),
+                                        configured = groupsWritable && slice.threadActionsConfigured,
+                                        onPin = { dispatchWrites(groupPinWrites(menuEnv, section.title, outline.groupId, members, slice.threads)) },
+                                        onSettle = { dispatchWrites(groupSettleWrites(menuEnv, section.title, members)) },
+                                        onSnooze = {
+                                            if (section.title == "Snoozed") {
+                                                dispatchWrites(threadActionWrites(menuEnv, members, ThreadAction.Wake))
+                                            } else {
+                                                snoozingGroupId = outline.groupId
+                                                snoozingGroup = members.map { it.id }
+                                            }
+                                        },
                                     )
                                 }),
                                 onLongPressSelect = if (canBulkSelect && rowSelectable && !bulkSelection.active) ({
@@ -2426,6 +2444,24 @@ internal fun ThreadList(
                     dispatchWrites(threadActionWrites(dialogEnv, nowState.threads.filter { it.id in picked }, ThreadAction.Snooze, until))
                 }
             }
+        }
+        if (snoozingGroup.isNotEmpty()) {
+            val picked = snoozingGroup.toSet()
+            SnoozeDialog(
+                heading = tr("Snooze group", "稍后提醒分组"),
+                enabled = writable && slice.threadActionsConfigured,
+                onDismiss = { snoozingGroup = emptyList() },
+            ) { until ->
+                val nowState = readMenuState()
+                if (nowState.environment?.id != dialogEnv) return@SnoozeDialog
+                val members = groupSnoozeMembers(nowState.threads, dialogEnv, snoozingGroupId, picked)
+                val blocked = groupSnoozeBlocked(members)
+                if (blocked != null) snoozeBlocked = blocked
+                else dispatchWrites(threadActionWrites(dialogEnv, members, ThreadAction.Snooze, until))
+            }
+        }
+        snoozeBlocked?.let { reason ->
+            GroupSnoozeBlockedDialog(reason = reason) { snoozeBlocked = null }
         }
         if (addingToGroup) {
             AddToGroupDialog(

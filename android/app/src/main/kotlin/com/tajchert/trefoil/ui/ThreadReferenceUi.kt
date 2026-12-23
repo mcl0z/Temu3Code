@@ -62,6 +62,7 @@ import com.tajchert.trefoil.core.model.ContextLinkMatch
 import com.tajchert.trefoil.core.model.collectContextLinkMatches
 import com.tajchert.trefoil.core.model.joinCitationDraft
 import com.tajchert.trefoil.core.model.joinThreadReferenceDraft
+import com.tajchert.trefoil.core.model.linkPastedSecretReferences
 import com.tajchert.trefoil.core.model.sanitizeContextLabel
 import com.tajchert.trefoil.core.model.sideThreadKind
 import com.tajchert.trefoil.core.model.splitCitationDraft
@@ -117,7 +118,8 @@ internal fun removeThreadReference(text: String, contextId: String): String {
 
 /* ---------- /side ---------- */
 
-private val SideCommandPrefix = Regex("^/(?:side|btw)\\s+", RegexOption.IGNORE_CASE)
+/** `/side ` or its alias `/btw ` (T3 `parseSideChatCommand`); a `/btw` repeated on the same line counts once. */
+private val SideCommandPrefix = Regex("^/(?=(?:side|btw)\\s)(?:side|btw(?:[^\\S\\n]+/btw(?=\\s|$))*)\\s*", RegexOption.IGNORE_CASE)
 
 /** Whether `/side` can start a side chat from the selected thread: the server supports it and this thread may have one. */
 internal fun sideChatsAvailable(state: ClientState, isDraft: Boolean): Boolean {
@@ -355,7 +357,9 @@ internal fun userTextParts(text: String, matches: List<ContextLinkMatch>): List<
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun UserWords(text: String, modifier: Modifier = Modifier) {
+internal fun UserWords(raw: String, modifier: Modifier = Modifier) {
+    // A saved key shows as its name, never the path the agent reads.
+    val text = remember(raw) { linkPastedSecretReferences(raw) }
     val matches = remember(text) { collectContextLinkMatches(text) }
     if (matches.isEmpty()) {
         Text(rememberLinkified(text), modifier, style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp))
@@ -391,6 +395,7 @@ internal fun UserWords(text: String, modifier: Modifier = Modifier) {
 private fun contextKindIcon(kind: String) = when (kind) {
     "image", "file" -> TfIcons.File
     "terminal" -> TfIcons.Terminal
+    "secret" -> TfIcons.Lock
     else -> TfIcons.Link
 }
 

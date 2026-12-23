@@ -248,8 +248,12 @@ class T3Client(
     /** Rows a slim shell left out and were read on demand (ShellOlderSettled.kt); environment [shellExtrasEnvironment]. */
     private val shellExtras = ShellExtraRows()
     private var shellExtrasEnvironment: String? = null
-    /** Threads whose family was read since the last authoritative snapshot. Guarded by [lifecycleLock]. */
-    private val familiesRead = mutableSetOf<String>()
+    /**
+     * Family reads in flight per thread, and the threads whose failed read was tried again, both for the current snapshot; the
+     * finished ones are [ClientState.familiesRead]. Guarded by [lifecycleLock].
+     */
+    private val familyReads = mutableMapOf<String, Int>()
+    private val familyRetries = mutableSetOf<String>()
     private var olderCountJob: Job? = null
     /** Counts authoritative shell snapshots: on-demand reads of an earlier one are dropped. Guarded by [lifecycleLock]. */
     private var shellSnapshots = 0L
@@ -497,7 +501,7 @@ class T3Client(
             retainedRawThreads.remove(id)
             retainedRawThreads[id] = rawShellThreads
             environmentStates.remove(id)
-            environmentStates[id] = current.copy(canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, canReadFiles = false, addProjectConfig = null, projectClones = emptyMap(), projectClonesLoaded = false, pullRequestsSupported = false, pullRequestChecksSupported = false, canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = null, screens = ScreenCatalog(), localServers = LocalServerCatalog(), portForwards = emptyList(), promptSuggestion = null, inspector = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), hostPressure = null, canManageProviders = false, usageAccessAnswers = null, serverSettings = ServerSettingsState(), threads = visibleShellThreads(rawShellThreads, false), olderSettled = current.olderSettled?.idle(), archived = current.archived.idle(), threadGroupsSupported = false, threadGroupsEnabled = false)
+            environmentStates[id] = current.copy(canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, canReadFiles = false, addProjectConfig = null, projectClones = emptyMap(), projectClonesLoaded = false, pullRequestsSupported = false, pullRequestChecksSupported = false, canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, runResume = null, forkPoint = null, canSteer = false, canStop = false, busy = false, error = null, screens = ScreenCatalog(), localServers = LocalServerCatalog(), portForwards = emptyList(), promptSuggestion = null, inspector = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, pastedSecretFilesSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), hostPressure = null, canManageProviders = false, usageAccessAnswers = null, serverSettings = ServerSettingsState(), threads = visibleShellThreads(rawShellThreads, false), olderSettled = current.olderSettled?.idle(), archived = current.archived.idle(), threadGroupsSupported = false, threadGroupsEnabled = false)
             evictRetained()
         }
     }
@@ -888,14 +892,17 @@ class T3Client(
             val retained = environmentStates[environment.id] ?: ClientState()
             rawShellThreads = retainedRawThreads[environment.id] ?: retained.threads
             olderCountJob?.cancel(); olderCountJob = null
-            if (shellExtrasEnvironment != environment.id) { shellExtras.clear(); familiesRead.clear(); shellExtrasEnvironment = environment.id }
+            // A read the old connection dropped is asked again; a finished one stays with the rows it read.
+            familyReads.clear(); familyRetries.clear()
+            val keepsExtras = shellExtrasEnvironment == environment.id
+            if (!keepsExtras) { shellExtras.clear(); shellExtrasEnvironment = environment.id }
             slimShell = false
             threadGroupsEnabled = false
             clearProjection()
             // The inspector's stream ended with the old connection; a reconnect to the same environment keeps its stale rows.
             val staleInspector = state.value.inspector?.takeIf { state.value.environment?.id == environment.id }?.copy(ready = false)
-            update { retained.copy(inspector = staleInspector, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), hostPressure = null, canManageProviders = false, usageAccessAnswers = null, environment = environment, connection = ConnectionStatus.Connecting, canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, canReadFiles = false, addProjectConfig = null, projectClones = emptyMap(), projectClonesLoaded = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = null, settlementUndo = null, threadActionsConfigured = false, activeRoute = null,
-                localServers = LocalServerCatalog(), previewTunnelSetting = null, previewTunnelDisabled = false, portForwards = emptyList(), promptSuggestion = null, threads = shownShellThreads(rawShellThreads, false), olderSettled = retained.olderSettled?.let { if (shellExtras.isEmpty) it.copy(pages = emptyMap()) else it.idle() }, archived = if (retained.environment?.id == environment.id) retained.archived.idle() else ArchivedThreadsState(), threadGroupsSupported = false, threadGroupsEnabled = false) }
+            update { retained.copy(inspector = staleInspector, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, pastedSecretFilesSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), hostPressure = null, canManageProviders = false, usageAccessAnswers = null, environment = environment, connection = ConnectionStatus.Connecting, canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, canReadFiles = false, addProjectConfig = null, projectClones = emptyMap(), projectClonesLoaded = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, runResume = null, forkPoint = null, canSteer = false, canStop = false, busy = false, error = null, settlementUndo = null, threadActionsConfigured = false, activeRoute = null,
+                localServers = LocalServerCatalog(), previewTunnelSetting = null, previewTunnelDisabled = false, portForwards = emptyList(), promptSuggestion = null, threads = shownShellThreads(rawShellThreads, false), olderSettled = retained.olderSettled?.let { if (shellExtras.isEmpty) it.copy(pages = emptyMap()) else it.idle() }, familiesRead = retained.familiesRead?.let { if (keepsExtras) it else emptySet() }, archived = if (retained.environment?.id == environment.id) retained.archived.idle() else ArchivedThreadsState(), threadGroupsSupported = false, threadGroupsEnabled = false) }
         }
         // Set once the session check succeeded: any later failure is [ConnectFailure.AfterSession].
         var sessionChecked = false
@@ -1009,6 +1016,7 @@ class T3Client(
             val peerLinksCapable = peerLinksSupported(config)
             val peerLinkPairingCodesCapable = peerLinkPairingCodesSupported(config)
             val workspaceMoves = threadWorkspaceMovesSupported(config)
+            val pastedSecretFiles = pastedSecretFilesSupported(config)
             val envJson = config.obj("environment")
             val envCaps = envJson.obj("capabilities")
             val serverVer = envJson.string("serverVersion").trim().takeIf { it.isNotEmpty() }
@@ -1051,7 +1059,7 @@ class T3Client(
                 update { it.copy(canManageProviders = mayManageProviders, usageAccessAnswers = settingsProviderInstances?.let(::usageAccessAnswers)) }
                 // An early shell synchronized before its origin was known has a checkpoint without its cursor.
                 if (shellSynced) checkpointShell(marker = false)
-                update { it.copy(connection = ConnectionStatus.Connected, threadActionsConfigured = true, activeRoute = route, canReadUsage = mayReadUsage, models = models, providers = providers, providerCommands = commands, defaultRuntimeMode = defaultMode, defaultThreadEnvMode = defaultEnvMode, defaultModelSelection = defaultModel, projectDefaults = projectDefaults, modelPreferences = preferences, serverSettings = parsedServerSettings, serverVersion = serverVer, serverDatabaseMigration = serverDbMigration, npmReleaseLookupSupported = npmReleaseLookup, serverSelfUpdateCapability = serverSelfUpdateCap, addProjectConfig = addProject, canReadFiles = mayReadFiles, threadStopSupported = threadStop, sideChatsSupported = sideChats, threadWorkspaceMovesSupported = workspaceMoves, issuesSupported = issues, issueLinkedThreadsSupported = issueLinkedThreads, pullRequestsSupported = pullRequestsCapable, pullRequestChecksSupported = pullRequestChecksCapable, threadHandoffSupported = handoffSupported, peerLinksSupported = peerLinksCapable, peerLinkPairingCodesSupported = peerLinkPairingCodesCapable, directEndpointUrls = endpoints.orEmpty().map { e -> e.httpBaseUrl }, canWriteSourceControl = mayWriteSourceControl, canReadAccess = mayReadAccess, canWriteAccess = mayWriteAccess, previewTunnelSetting = tunnel.capability, previewTunnelDisabled = tunnel.disabled,
+                update { it.copy(connection = ConnectionStatus.Connected, threadActionsConfigured = true, activeRoute = route, canReadUsage = mayReadUsage, models = models, providers = providers, providerCommands = commands, defaultRuntimeMode = defaultMode, defaultThreadEnvMode = defaultEnvMode, defaultModelSelection = defaultModel, projectDefaults = projectDefaults, modelPreferences = preferences, serverSettings = parsedServerSettings, serverVersion = serverVer, serverDatabaseMigration = serverDbMigration, npmReleaseLookupSupported = npmReleaseLookup, serverSelfUpdateCapability = serverSelfUpdateCap, addProjectConfig = addProject, canReadFiles = mayReadFiles, threadStopSupported = threadStop, sideChatsSupported = sideChats, threadWorkspaceMovesSupported = workspaceMoves, pastedSecretFilesSupported = pastedSecretFiles, issuesSupported = issues, issueLinkedThreadsSupported = issueLinkedThreads, pullRequestsSupported = pullRequestsCapable, pullRequestChecksSupported = pullRequestChecksCapable, threadHandoffSupported = handoffSupported, peerLinksSupported = peerLinksCapable, peerLinkPairingCodesSupported = peerLinkPairingCodesCapable, directEndpointUrls = endpoints.orEmpty().map { e -> e.httpBaseUrl }, canWriteSourceControl = mayWriteSourceControl, canReadAccess = mayReadAccess, canWriteAccess = mayWriteAccess, previewTunnelSetting = tunnel.capability, previewTunnelDisabled = tunnel.disabled,
                     threadGroupsSupported = threadGroupsSupported, threadGroupsEnabled = groupsEnabled, threads = shownShellThreads(rawShellThreads, groupsEnabled),
                     selectedModel = it.selectedModel?.let { selected -> models.firstOrNull { m -> m.instanceId == selected.instanceId && m.model == selected.model } ?: selected }) }
                 // Route hints (a second config snapshot and the link-state read) would compete with the snapshot on a slow
@@ -1237,7 +1245,7 @@ class T3Client(
         streamProviders(event, configProviders)?.let(::applyConfigProviders)
         when (event.string("type")) {
             "settingsUpdated" -> ((event["payload"] as? JsonObject)?.get("settings") as? JsonObject)?.let { applyAddProjectSource(addProjectSourceWithSettings(addProjectSource, it)); applyTunnelConfig(tunnelConfig.withSettings(it)); applyModelPreferences(it); applyPromptSuggestionsSetting(promptSuggestionsSetting(it)); applyThreadGroupsSetting(threadGroupsSetting(it)); applyServerSettings(it) }
-            "snapshot" -> (event["config"] as? JsonObject)?.let { applyServerMaintenance(environmentId, it); applyAddProjectSource(it); applyTunnelConfig(tunnelConfig.withConfig(it)); applyModelPreferences(it["settings"] as? JsonObject); applyPromptSuggestionsSetting(promptSuggestionsSetting(it["settings"] as? JsonObject)); applyThreadGroupsConfig(it); applyServerSettings(it["settings"] as? JsonObject); parseHostPressure(it["hostPressure"])?.let(::applyHostPressure) }
+            "snapshot" -> (event["config"] as? JsonObject)?.let { applyServerMaintenance(environmentId, it); applyAddProjectSource(it); applyTunnelConfig(tunnelConfig.withConfig(it)); applyModelPreferences(it["settings"] as? JsonObject); applyPromptSuggestionsSetting(promptSuggestionsSetting(it["settings"] as? JsonObject)); applyThreadGroupsConfig(it); applyPastedSecretFiles(it); applyServerSettings(it["settings"] as? JsonObject); parseHostPressure(it["hostPressure"])?.let(::applyHostPressure) }
             "hostPressureUpdated" -> parseHostPressure(event["payload"])?.let(::applyHostPressure)
         }
         if (event.string("type") != "snapshot") return
@@ -1406,6 +1414,12 @@ class T3Client(
         if (state.value.threadGroupsSupported != supported || state.value.threadGroupsEnabled != enabled || shown !== state.value.threads) {
             update { it.copy(threadGroupsSupported = supported, threadGroupsEnabled = enabled, threads = shown) }
         }
+    }
+
+    /** Adopts `pastedSecretFiles` from a config snapshot. Caller holds [lifecycleLock]. */
+    private fun applyPastedSecretFiles(config: JsonObject) {
+        val supported = pastedSecretFilesSupported(config)
+        if (state.value.pastedSecretFilesSupported != supported) update { it.copy(pastedSecretFilesSupported = supported) }
     }
 
     /** Adopts `settings.threadGroupsEnabled` from a settings update, blanking or revealing `group`. Caller holds [lifecycleLock]. */
@@ -1777,7 +1791,7 @@ class T3Client(
         undoPlan = null; pendingModelSelections = null; serverPreferences = ModelPreferences(); pendingFavorites.clear(); pendingHiddenModels.clear()
         olderCountJob?.cancel(); olderCountJob = null
         threadGroupsEnabled = false
-        update { it.copy(connection =ConnectionStatus.Error, canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, canReadFiles = false, addProjectConfig = null, projectClones = emptyMap(), projectClonesLoaded = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = message, threadActionsConfigured = false, settlementUndo = null, activeRoute = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), hostPressure = null, issuesSupported = false, issueLinkedThreadsSupported = false, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false, threads = shownShellThreads(rawShellThreads, false), olderSettled = it.olderSettled?.idle(), archived = it.archived.idle()) }
+        update { it.copy(connection =ConnectionStatus.Error, canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, canReadFiles = false, addProjectConfig = null, projectClones = emptyMap(), projectClonesLoaded = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, runResume = null, forkPoint = null, canSteer = false, canStop = false, busy = false, error = message, threadActionsConfigured = false, settlementUndo = null, activeRoute = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, pastedSecretFilesSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), hostPressure = null, issuesSupported = false, issueLinkedThreadsSupported = false, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false, threads = shownShellThreads(rawShellThreads, false), olderSettled = it.olderSettled?.idle(), archived = it.archived.idle()) }
         pending.values.forEach { it.completeExceptionally(IllegalStateException(message)) }; pending.clear()
         streams.clear(); endCommandOutputStreams(); heartbeat?.cancel(); stopReplyWatch(); socket?.cancel(); socket = null
         pullRequestSessionLost()
@@ -1813,7 +1827,7 @@ class T3Client(
         undoPlan = null; pendingModelSelections = null; serverPreferences = ModelPreferences(); pendingFavorites.clear(); pendingHiddenModels.clear()
         olderCountJob?.cancel(); olderCountJob = null
         threadGroupsEnabled = false
-        update { it.copy(connection =ConnectionStatus.Disconnected, canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, canReadFiles = false, addProjectConfig = null, projectClones = emptyMap(), projectClonesLoaded = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, busy = false, error = reason ?: it.error, threadActionsConfigured = false, settlementUndo = null, activeRoute = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), hostPressure = null, issuesSupported = false, issueLinkedThreadsSupported = false, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false, threads = shownShellThreads(rawShellThreads, false), olderSettled = it.olderSettled?.idle(), archived = it.archived.idle()) }
+        update { it.copy(connection =ConnectionStatus.Disconnected, canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, canReadFiles = false, addProjectConfig = null, projectClones = emptyMap(), projectClonesLoaded = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, runResume = null, forkPoint = null, canSteer = false, canStop = false, busy = false, error = reason ?: it.error, threadActionsConfigured = false, settlementUndo = null, activeRoute = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, pastedSecretFilesSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), hostPressure = null, issuesSupported = false, issueLinkedThreadsSupported = false, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false, threads = shownShellThreads(rawShellThreads, false), olderSettled = it.olderSettled?.idle(), archived = it.archived.idle()) }
     }
 
     private fun usageEnvironment(): SavedEnvironment {
@@ -1995,10 +2009,7 @@ class T3Client(
             val current = state.value
             if (epoch != generation || current.environment?.id != environmentId || current.connection != ConnectionStatus.Connected) return false
             if (superseded(token)) return false
-            if (snapshots == shellSnapshots) {
-                familiesRead.add(threadId)
-                if (shellExtras.add(reply.objects("threads").map { threadSummary(it) }, reply.replySequence())) update { it.copy(threads = shownShellThreads(rawShellThreads)) }
-            }
+            if (snapshots == shellSnapshots) applyThreadFamily(threadId, reply)
             if (state.value.threads.none { it.id == threadId }) return false
             selectThreadNow(threadId)
             return true
@@ -2044,7 +2055,11 @@ class T3Client(
             if (state.value.selectedThreadId != threadId) { clearProjection(); showEmptySelection(threadId) }
             return@synchronized
         }
-        if (state.value.selectedThreadId == threadId && (threadSubscription != null || deferredThread == threadId)) return@synchronized
+        if (state.value.selectedThreadId == threadId && (threadSubscription != null || deferredThread == threadId)) {
+            // Opened again after its family could not be read.
+            if (slimShell && shellReady) readThreadFamily(threadId)
+            return@synchronized
+        }
         if (state.value.error == THREAD_TOO_LARGE) update { it.copy(error = null) }
         threadSubscription?.let { streams.remove(it); send(EffectRpc.signal("Interrupt", it)) }
         threadSubscription = null
@@ -2180,7 +2195,7 @@ class T3Client(
             }
         }
     }
-    private fun showEmptySelection(threadId: String?) { update { projectionLive = false; it.copy(selectedThreadId = threadId, messages = emptyList(), requests = emptyList(), activities = emptyList(), runs = emptyList(), attempts = emptyList(), subagents = emptyList(), backgroundWork = emptyList(), queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, activeRunId = null, canRead = false, canWrite = false, selectedRuntimeMode = null, selectedModel = null, selectedModelOptions = emptyMap(), selectedProviderLocked = false, checkpoints = emptyList(), threadPullRequests = emptyList(), selectedThreadHandoff = null, contextWindow = null) }; publishHistory() }
+    private fun showEmptySelection(threadId: String?) { update { projectionLive = false; it.copy(selectedThreadId = threadId, runResume = null, forkPoint = null, messages = emptyList(), requests = emptyList(), activities = emptyList(), runs = emptyList(), attempts = emptyList(), subagents = emptyList(), backgroundWork = emptyList(), queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, activeRunId = null, canRead = false, canWrite = false, selectedRuntimeMode = null, selectedModel = null, selectedModelOptions = emptyMap(), selectedProviderLocked = false, checkpoints = emptyList(), threadPullRequests = emptyList(), selectedThreadHandoff = null, contextWindow = null) }; publishHistory() }
     /** Drops the selection of a thread the synchronized shell no longer lists, without touching the connection. Caller holds [lifecycleLock]. */
     private fun clearThreadSelection() {
         threadSubscription?.let { streams.remove(it); runCatching { send(EffectRpc.signal("Interrupt", it)) } }
@@ -2660,26 +2675,51 @@ class T3Client(
         slimShell -> readThreadFamily(threadId, select = true)
         else -> clearThreadSelection()
     }
+    /** Lists the family's rows and marks it read in one update, so nothing sees it complete without them. Caller holds [lifecycleLock]. */
+    private fun applyThreadFamily(threadId: String, reply: JsonObject) {
+        val rows = reply.objects("threads").map { threadSummary(it) }
+        val changed = shellExtras.add(rows, reply.replySequence())
+        val known = rows.any { it.id == threadId }
+        if (changed || known) update {
+            it.copy(threads = if (changed) shownShellThreads(rawShellThreads) else it.threads,
+                familiesRead = if (known) it.familiesRead.orEmpty() + threadId else it.familiesRead)
+        }
+    }
     /**
      * Reads [threadId]'s family on a slim shell (`orchestration.getThreadFamily`: the root, its forks and their subagent
-     * trees, in any run state), once per authoritative snapshot, and lists the rows the shell left out. With [select] the
+     * trees, in any run state), once per authoritative snapshot, and lists the rows the shell left out. A failed read of the
+     * open thread is tried once more after [FAMILY_RETRY_MS]; selecting the thread again asks again. With [select] the
      * selection that waited for it is subscribed when the family lists the thread or the read fails (a transient failure
      * keeps the open thread), settled again after a newer snapshot, and cleared only when the family confirms it is gone.
      * Read-only. Caller holds [lifecycleLock].
      */
     private fun readThreadFamily(threadId: String, select: Boolean = false) {
         if (!slimShell || socket == null) { if (select) clearThreadSelection(); return }
-        if (!familiesRead.add(threadId) && !select) return
+        if (!select && (threadId in familyReads || threadId in state.value.familiesRead.orEmpty())) return
         val epoch = generation
         val snapshots = shellSnapshots
+        familyReads[threadId] = (familyReads[threadId] ?: 0) + 1
+        // Both are cleared by a newer connection or snapshot, whose own reads these must not touch. Caller holds the lock.
+        fun current() = epoch == generation && snapshots == shellSnapshots
+        fun finished() {
+            if (current()) {
+                val left = (familyReads[threadId] ?: 0) - 1
+                if (left > 0) familyReads[threadId] = left else familyReads.remove(threadId)
+            }
+        }
         scope.launch {
             val reply = try { expandShellReply(rpc("orchestration.getThreadFamily", threadFamilyInput(threadId), epoch).jsonObject) }
-                catch (error: CancellationException) { throw error } catch (_: Exception) { null }
+                catch (error: CancellationException) { synchronized(lifecycleLock) { finished() }; throw error } catch (_: Exception) { null }
             synchronized(lifecycleLock) {
                 if (epoch != generation) return@synchronized
+                finished()
                 if (snapshots == shellSnapshots) {
-                    if (reply == null) familiesRead.remove(threadId)
-                    else if (shellExtras.add(reply.objects("threads").map { threadSummary(it) }, reply.replySequence())) update { it.copy(threads = shownShellThreads(rawShellThreads)) }
+                    if (reply != null) applyThreadFamily(threadId, reply)
+                    // A failed [select] reads again below, when it subscribes the thread.
+                    else if (!select && state.value.selectedThreadId == threadId && threadId !in state.value.familiesRead.orEmpty() && familyRetries.add(threadId)) scope.launch {
+                        delay(FAMILY_RETRY_MS)
+                        synchronized(lifecycleLock) { if (current() && state.value.selectedThreadId == threadId) readThreadFamily(threadId) }
+                    }
                 }
                 if (select && state.value.selectedThreadId == threadId && state.value.connection == ConnectionStatus.Connected) when {
                     state.value.threads.any { it.id == threadId } -> selectThreadNow(threadId)
@@ -2965,9 +3005,9 @@ class T3Client(
                         }
                         rawShellThreads = parsedThreads
                         // On-demand rows are read again for this snapshot; a complete shell has no cut.
-                        shellExtras.clear(); familiesRead.clear(); olderCountJob?.cancel(); olderCountJob = null; shellSnapshots++
+                        shellExtras.clear(); familyReads.clear(); familyRetries.clear(); olderCountJob?.cancel(); olderCountJob = null; shellSnapshots++
                         val cut = if (slimMatches) entry.olderSettled else if (slimShell) olderSettledCut(snapshot) else null
-                        update { it.copy(projects = projects, threads = visibleShellThreads(parsedThreads), shellLoaded = true, olderSettled = cut) }
+                        update { it.copy(projects = projects, threads = visibleShellThreads(parsedThreads), shellLoaded = true, olderSettled = cut, familiesRead = if (slimShell) emptySet() else null) }
                         // A complete shell lists every thread, so persisted windows of the others belong to deleted threads.
                         // A slim one leaves threads out on purpose and deletes nothing.
                         if (!slimShell) state.value.environment?.id?.let { environmentId ->
@@ -2990,8 +3030,8 @@ class T3Client(
                         deferredThread = null
                         if (state.value.selectedThreadId == id && state.value.connection == ConnectionStatus.Connected) settleSelection(id)
                     }
-                    // A slim snapshot may leave out the open thread (an older settled one, an idle subagent): read it back.
-                    state.value.selectedThreadId?.takeIf { id -> id != deferred && slimShell && state.value.threads.none { it.id == id } }?.let { readThreadFamily(it) }
+                    // A slim snapshot may leave out the open thread (an older settled one, an idle subagent) or its children: read them back.
+                    state.value.selectedThreadId?.takeIf { id -> id != deferred && slimShell }?.let { readThreadFamily(it) }
                     scheduleThreadPrefetch(generation)
                     shellResume.applied(item, ShellRows(state.value.projects, rawShellThreads))
                     if (shellSynced) { checkpointShell(marker = true); inspector.shellChanged(state.value.threads) }
@@ -3304,6 +3344,8 @@ class T3Client(
             runs = shown.runs, attempts = shown.attempts, subagents = shown.subagents,
             backgroundWork = shown.backgroundWork,
             queuedMessages = shown.queuedMessages, queueHeld = shown.queueHeld,
+            runResume = shown.runResume.takeIf { live },
+            forkPoint = shown.forkPoint?.takeIf { point -> live && inheritedForkAllowed(value, threadId, point) { source -> environmentId?.let { id -> threadProjections[id to source]?.projection } } },
             canSteer = live && shown.steerable, canStop = live && shown.stoppable,
             selectedRuntimeMode = shown.runtimeMode,
             selectedModel = selectedModel(shown.modelSelection, it.models),
@@ -4059,21 +4101,11 @@ class T3Client(
             val parent = current.threads.firstOrNull { it.id == parentId } ?: error("Select a thread")
             check(parent.sideThreadKind() == null) { "Side chats start from a main conversation" }
             check(parent.latestUserMessageAt != null || current.messages.any { it.role == "user" }) { "Send a first message before starting a side chat" }
-            threadSession() to buildJsonObject {
-                put("type", "thread.fork"); put("commandId", UUID.randomUUID().toString())
-                provenance()
-                put("sourceThreadId", parentId); put("targetThreadId", target)
-                put("sourcePoint", buildJsonObject { put("type", "latest_stable") })
-                put("title", SIDE_CHAT_TITLE); put("sideChat", true)
-            }
+            threadSession() to forkCommand(UUID.randomUUID().toString(), parentId, target, runId = null, title = SIDE_CHAT_TITLE, sideChat = true) { provenance() }
         }
         sendInSession(session, "side chat", fork)
         val epoch = session.epoch
-        val listed = withTimeoutOrNull(sideChatShellWaitMillis) {
-            state.first { s -> s.connection != ConnectionStatus.Connected || s.threads.any { it.id == target } }
-        }
-        val present = listed != null && synchronized(lifecycleLock) { epoch == generation && threadWritable() && state.value.threads.any { it.id == target } }
-        if (!present) {
+        if (!awaitForkListed(epoch, target)) {
             discardSideChat(epoch, target)
             error("The side chat was created, but it is not here yet. Check the thread list.")
         }
@@ -4094,6 +4126,29 @@ class T3Client(
             discardSideChat(epoch, target)
             throw error
         }
+        target
+    }
+    /** Waits until the shell of connection [epoch] lists the fork [target]; false when it does not in time or the connection ends. */
+    private suspend fun awaitForkListed(epoch: Long, target: String): Boolean {
+        withTimeoutOrNull(sideChatShellWaitMillis) {
+            state.first { s -> s.connection != ConnectionStatus.Connected || s.threads.any { it.id == target } }
+        } ?: return false
+        return synchronized(lifecycleLock) { epoch == generation && threadWritable() && state.value.threads.any { it.id == target } }
+    }
+    /** T3 `forkFromRun`: one `thread.fork` at the last completed reply's run, then a wait for the shell to list the new thread, which stays unselected. */
+    override suspend fun forkThread(source: ThreadTarget, point: ThreadForkPoint): String = mutating {
+        val sameThread = requestCardCheck(source.environmentId, source.threadId)
+        val target = UUID.randomUUID().toString()
+        val offered = { state.value.let { it.forkPoint == point && !it.workBlocksFork(point) } }
+        val (session, fork) = synchronized(lifecycleLock) {
+            sameThread(); requireWrite(); requireNotMoved()
+            val current = state.value
+            if (!offered()) throw CommandNotSent(FORK_UNAVAILABLE)
+            val title = current.threads.firstOrNull { it.id == current.selectedThreadId }?.title?.takeIf { it.isNotBlank() }?.let { "$it fork" }
+            threadSession() to forkCommand(UUID.randomUUID().toString(), point.sourceThreadId, target, point.runId, title, sideChat = false) { provenance() }
+        }
+        sendInSession(session, "fork", fork, offered)
+        check(awaitForkListed(session.epoch, target)) { "Fork created. Its thread data did not reach this client. Reconnect and try opening it from the thread list." }
         target
     }
     /**
@@ -4172,6 +4227,35 @@ class T3Client(
         }
     override suspend fun cancelHandoff(threadId: String, turnItemId: String?, handoffId: String?) =
         handoffMutation(if (turnItemId == null) "keep-here request" else "move decline", requestTimeoutMillis) { threadHandoffCancelPayload(threadId, turnItemId, handoffId) to "threadHandoff.cancel" }
+    /**
+     * For an answer to a request card, a key pasted, or a Resume or Fork drawn in [threadId]: fails unless that thread is open on [environmentId], waits out a short
+     * refresh, and returns the check to repeat under [lifecycleLock] just before sending. A card may come from the cache, so
+     * nothing is answered until the thread itself is fresh.
+     */
+    private suspend fun requestCardCheck(environmentId: String, threadId: String): () -> Unit {
+        fun requireOpen() {
+            val current = state.value
+            if (current.environment?.id != environmentId || current.selectedThreadId != threadId) throw CommandNotSent("Open that thread first")
+        }
+        requireOpen()
+        awaitFreshThread()
+        return { requireOpen(); if (!threadReady) throw CommandNotSent() }
+    }
+    override suspend fun answerSecretRequest(environmentId: String, threadId: String, itemId: String, answer: SecretRequestAnswer): Unit = mutating {
+        val check = requestCardCheck(environmentId, threadId)
+        refusableMutation(environmentId, "secret answer", "secrets.answerRequest", secretRequestAnswerPayload(threadId, itemId, answer), SECRET_ERROR_TAGS,
+            SECRET_ANSWER_FAILED, ::SecretRequestRefused, ::secretFailure, check)
+        Unit
+    }
+    override suspend fun storePastedSecret(environmentId: String, threadId: String, value: String): String = mutating {
+        val check = requestCardCheck(environmentId, threadId)
+        val reply = refusableMutation(environmentId, "key save", "secrets.storePasted", pastedSecretPayload(threadId, value), SECRET_ERROR_TAGS,
+            PASTED_SECRET_FAILED, ::PastedSecretRefused, ::secretFailure) {
+            check()
+            if (!state.value.pastedSecretFilesSupported) throw PastedSecretRefused("This server cannot save pasted keys.")
+        }
+        pastedSecretFile(reply) ?: throw UncertainOutcomeException("The server did not say where it saved the key.")
+    }
     /**
      * Answers a pending `secret_request` (`secrets.answerRequest`), sent once while writable and never replayed.
      * Only known server error tags (`SecretRequestError`, `EnvironmentAuthorizationError`) expose their message; any
@@ -4367,6 +4451,12 @@ class T3Client(
         }
         return parsePeerPairingCodeResult(reply, expectedAccess = access)
             ?: throw PeerPairingCodeUnavailable("The environment did not issue a valid peer-link code.")
+    }
+    override suspend fun answerFeedbackRequest(environmentId: String, threadId: String, itemId: String, send: Boolean, includeConversation: Boolean): Unit = mutating {
+        val check = requestCardCheck(environmentId, threadId)
+        refusableMutation(environmentId, "feedback answer", "agentFeedback.answerRequest", feedbackRequestAnswerPayload(threadId, itemId, send, includeConversation), FEEDBACK_ERROR_TAGS,
+            FEEDBACK_ANSWER_FAILED, ::FeedbackRequestRefused, ::feedbackFailure, check)
+        Unit
     }
     /** Answers a pending `feedback_request` card (`agentFeedback.answerRequest`). */
     override suspend fun answerFeedbackRequest(threadId: String, turnItemId: String, send: Boolean, includeConversation: Boolean): Unit = mutating {
@@ -4845,7 +4935,7 @@ class T3Client(
         }
         try {
             mutation(epoch, subject) {
-                try { rpc(tag, payload, epoch, guard = ::threadWritable) }
+                try { rpc(tag, payload, epoch, guard = { threadWritable() && runCatching(precheck).isSuccess }) }
                 catch (error: ServerRejected) {
                     // Rethrown as a plain failure, [mutation] treats it as uncertain.
                     if (error.error?.string("_tag") !in definiteTags) throw IllegalStateException("Unrecognized failure", error)
@@ -4986,6 +5076,44 @@ class T3Client(
     }
     override suspend fun resumeQueue() {
         dispatchSelected("queue change") { check(state.value.queueHeld) { "The queue is not paused" }; command("queue.resume", JsonObject(emptyMap())) }
+    }
+    override suspend fun resumeQueue(target: ThreadTarget): Unit = mutating {
+        val sameThread = requestCardCheck(target.environmentId, target.threadId)
+        val offered = { state.value.let { it.queueHeld && it.runResume == null && !it.threadBusy && !it.selectedHandoff.closesComposer } }
+        val (session, resume) = synchronized(lifecycleLock) {
+            sameThread(); requireWrite(); requireNotMoved()
+            check(state.value.queueHeld) { "The queue is not paused" }
+            // A run that can be continued goes first; releasing only the queue would skip it.
+            if (!offered()) throw CommandNotSent("The conversation changed; try again")
+            threadSession() to threadCommand("queue.resume", target.threadId)
+        }
+        sendInSession(session, "queue change", resume, offered)
+    }
+    /**
+     * T3 `resumeThread`: continues the stopped run, then releases a held queue. Once the continuation is accepted this succeeds:
+     * the queue follow-up goes out on the same connection only, whichever thread is open by then, and what became of it shows
+     * in [ClientState.queueHeld] (an unknown outcome fails the session like any other). Nothing is replayed.
+     */
+    override suspend fun resumeThread(target: ThreadTarget, runId: String): Unit = mutating {
+        val sameThread = requestCardCheck(target.environmentId, target.threadId)
+        val offered = { state.value.let { it.runResume == RunResume(runId) && !it.threadBusy } }
+        val (session, message, held) = synchronized(lifecycleLock) {
+            sameThread(); requireWrite(); requireNotMoved()
+            val resume = state.value.runResume ?: error("There is nothing to resume")
+            check(!resume.blocked) { "Answer the pending request first" }
+            if (!offered()) throw CommandNotSent("The conversation changed; try again")
+            Triple(threadSession(), threadCommand("message.dispatch", target.threadId, resumeRunMessage(runId, UUID.randomUUID().toString()) { provenance() }), state.value.queueHeld)
+        }
+        sendInSession(session, "resume", message, offered)
+        if (held) releaseQueueAfterResume(session.epoch, target.threadId)
+    }
+    private suspend fun releaseQueueAfterResume(epoch: Long, threadId: String) {
+        val payload = synchronized(lifecycleLock) {
+            if (epoch != generation || !threadWritable()) return
+            threadCommand("queue.resume", threadId)
+        }
+        try { mutation(epoch, "queue change") { requireReceipt(rpc("orchestration.dispatchCommand", payload, epoch, guard = ::threadWritable)) } }
+        catch (error: Exception) { currentCoroutineContext().ensureActive() }
     }
     /**
      * Sends the draft's own `threadId` and `commandId`, so an explicit resend after an uncertain
@@ -6011,12 +6139,13 @@ class T3Client(
     /**
      * Sends one command of [session] once, after waiting briefly for a stale projection to refresh (an earlier command of
      * the same stop marks it stale). The guard re-checks selection and [ClientState.canWrite] under the send lock, so a
-     * selection change or a still-stale thread sends nothing ([CommandNotSent], which ends a multi-command stop).
+     * selection change or a still-stale thread sends nothing ([CommandNotSent], which ends a multi-command stop). [stillOffered]
+     * is checked there too, for a command that depends on what the refreshed thread offers.
      */
-    private suspend fun sendInSession(session: ThreadSession, subject: String, payload: JsonObject) {
+    private suspend fun sendInSession(session: ThreadSession, subject: String, payload: JsonObject, stillOffered: () -> Boolean = { true }) {
         if (!state.value.canWrite) withTimeoutOrNull(FRESH_THREAD_WAIT_MS) { state.first { it.canWrite || it.connection != ConnectionStatus.Connected } }
         if (!writableSession(session)) throw CommandNotSent()
-        mutation(session.epoch, subject) { requireReceipt(rpc("orchestration.dispatchCommand", payload, session.epoch, guard = { writableSession(session) })) }
+        mutation(session.epoch, subject) { requireReceipt(rpc("orchestration.dispatchCommand", payload, session.epoch, guard = { writableSession(session) && stillOffered() })) }
     }
     /**
      * [stoppedChildren] holds the child threads this batch already stopped: each task still gets its parent `subagent.stop`,
@@ -6374,7 +6503,7 @@ class T3Client(
         retainedRawThreads[id] = shell.threads
         if (shown) { rawShellThreads = shell.threads; threadGroupsEnabled = false }
         val restored = base.copy(projects = shell.projects, threads = visibleShellThreads(shell.threads, groupsEnabled = false), shellLoaded = true, shellLive = false,
-            canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, canReadFiles = false, addProjectConfig = null, projectClones = emptyMap(), projectClonesLoaded = false, pullRequestsSupported = false, pullRequestChecksSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), canRead = false, canReadUsage = false, busy = false, promptSuggestion = null, hostPressure = null, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false)
+            canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, canReadFiles = false, addProjectConfig = null, projectClones = emptyMap(), projectClonesLoaded = false, pullRequestsSupported = false, pullRequestChecksSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), canRead = false, canReadUsage = false, busy = false, promptSuggestion = null, pastedSecretFilesSupported = false, hostPressure = null, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false)
         if (shown) mutable.value = restored
         environmentStates.remove(id)
         environmentStates[id] = restored
@@ -7137,4 +7266,60 @@ internal fun parseHostResourcesSnapshot(reply: JsonObject): HostResourcesSnapsho
         availableMemoryBytes = availableMemoryBytes,
         totalMemoryBytes = totalMemoryBytes,
     )
+}
+
+/** Server config `pastedSecretFiles`: it can keep a pasted key in a private file. Absent on older servers. */
+private fun pastedSecretFilesSupported(config: JsonObject): Boolean =
+    (config["pastedSecretFiles"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull == true
+
+/** `secrets.storePasted` payload. It holds the key: hand it to the socket and nothing else. */
+private fun pastedSecretPayload(threadId: String, value: String): JsonObject = buildJsonObject {
+    put("threadId", threadId)
+    put("value", value)
+}
+
+/** `secrets.storePasted` success: the stored file's path on the server. */
+private fun pastedSecretFile(value: JsonElement): String? =
+    ((value as? JsonObject)?.get("file") as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+
+private fun JsonObject.nonBlankWireText(key: String): String? =
+    (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+
+private fun JsonObject?.ownWireMessage(): String? = this?.nonBlankWireText("message")?.trim()?.take(300)
+
+private val SECRET_ERROR_TAGS = setOf("SecretRequestError", "EnvironmentAuthorizationError")
+private const val SECRET_ANSWER_FAILED = "Could not answer the request. Try again."
+private const val PASTED_SECRET_FAILED = "Could not save the secret. Try again."
+
+/** T3 `SecretRequestError`'s message; only its `reason` is on the wire. Other errors carry their own `message`. */
+private fun secretFailure(error: JsonObject?): String? {
+    if (error?.string("_tag") != "SecretRequestError") return error.ownWireMessage()
+    return when (error.nonBlankWireText("reason")) {
+        "load_failed" -> "Could not load the secret request."
+        "not_found" -> "This secret request no longer exists."
+        "already_answered" -> "This secret request was already answered."
+        "fields_mismatch" -> "This request asks for different values. Update the app and try again."
+        "agent_stopped" -> "The agent that asked has stopped, so this secret can't be used."
+        "store_failed" -> "Could not store the secret."
+        "reference_unreadable" -> error.nonBlankWireText("provider")?.let { "Could not read the secret from the secret provider \"$it\". Unlock it and try again, or enter the value." }
+            ?: "Could not read the secret from the secret provider."
+        "record_failed" -> "Saved the secret, but could not update the request."
+        else -> null
+    }
+}
+
+private val FEEDBACK_ERROR_TAGS = setOf("AgentFeedbackRequestError", "EnvironmentAuthorizationError")
+private const val FEEDBACK_ANSWER_FAILED = "Could not send your answer. Try again."
+
+/** T3 `AgentFeedbackRequestError`'s message; only its `reason` is on the wire. */
+private fun feedbackFailure(error: JsonObject?): String? {
+    if (error?.string("_tag") != "AgentFeedbackRequestError") return error.ownWireMessage()
+    return when (error.nonBlankWireText("reason")) {
+        "load_failed" -> "Could not load the feedback report."
+        "not_found" -> "This feedback report no longer exists."
+        "already_answered" -> "This feedback report was already answered."
+        "feedback_off" -> "Agent feedback is off, so this report was not sent."
+        "record_failed" -> "Could not record your answer."
+        else -> null
+    }
 }

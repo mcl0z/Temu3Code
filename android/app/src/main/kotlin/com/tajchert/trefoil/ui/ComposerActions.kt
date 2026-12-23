@@ -2,11 +2,12 @@ package com.tajchert.trefoil.ui
 
 import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.FollowUpMode
+import com.tajchert.trefoil.core.model.canResumeThread
 import com.tajchert.trefoil.core.model.threadBusy
 
 /** What the composer's primary (trailing) button does for the current text and thread state. */
 internal enum class ComposerPrimary {
-    Send, Steer, Queue, Stop;
+    Send, Steer, Queue, Stop, Resume;
 
     val description: String
         get() = when (this) {
@@ -14,9 +15,10 @@ internal enum class ComposerPrimary {
             Steer -> l10n("Steer message", "转向引导消息")
             Queue -> l10n("Queue message", "排队发送消息")
             Stop -> l10n("Stop", "停止")
+            Resume -> l10n("Resume thread", "恢复对话")
         }
 
-    /** The follow-up delivery this action sends with, or null for a plain send / stop. */
+    /** The follow-up delivery this action sends with, or null for a plain send / stop / resume. */
     val followUp: FollowUpMode? get() = when (this) { Steer -> FollowUpMode.Steer; Queue -> FollowUpMode.Queue; else -> null }
 }
 
@@ -116,6 +118,19 @@ internal fun resolveComposerButton(
         else -> ComposerPrimary.Queue
     }
     return ComposerButton(action, canSend && hasContent && !waiting)
+}
+
+/** What an empty composer's button becomes when T3 can continue the thread's last run, or its queue is paused ([canResumeThread]); null keeps [resolved]. */
+internal fun resumeComposerButton(
+    resolved: ComposerButton,
+    state: ClientState,
+    isDraft: Boolean,
+    blank: Boolean,
+    waiting: Boolean,
+    resumeBusy: Boolean,
+): ComposerButton? {
+    if (isDraft || !blank || waiting || !state.canResumeThread || resolved.action == ComposerPrimary.Stop) return null
+    return ComposerButton(ComposerPrimary.Resume, state.canWrite && !resumeBusy)
 }
 
 /**

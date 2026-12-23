@@ -15,6 +15,7 @@ import com.tajchert.trefoil.core.model.WorkspaceFileContent
 import com.tajchert.trefoil.core.model.WorkspaceFileKind
 import com.tajchert.trefoil.core.model.WorkspaceFilesException
 import com.tajchert.trefoil.core.model.WorkspaceFilesFailure
+import com.tajchert.trefoil.core.model.pickWorkspaceBasenameMatch
 import com.tajchert.trefoil.core.model.workspaceFileKind
 import com.tajchert.trefoil.downloads.InlineImageLoader
 import com.tajchert.trefoil.ui.l10n
@@ -35,6 +36,16 @@ import kotlinx.coroutines.sync.withPermit
 
 /** 上游搜索上限（`FilesScreen`）：`projects.searchEntries` `limit`。 */
 internal const val FILES_SEARCH_LIMIT = 200
+
+/** T3 `WORKSPACE_BASENAME_LOOKUP_LIMIT`：裸文件名定位搜索上限。 */
+private const val BASENAME_LOOKUP_LIMIT = 25
+
+/** 连接或权限类失败不可被回退直读掩盖，直接透传。 */
+private val LOOKUP_FATAL = setOf(
+    WorkspaceFilesFailure.Offline,
+    WorkspaceFilesFailure.Unanswered,
+    WorkspaceFilesFailure.NotAllowed,
+)
 
 /** 对话的工作区根目录：优先取自身 worktree，否则取所属项目根目录；均为空时返回 null。 */
 internal fun threadWorkspaceCwd(state: ClientState, thread: ThreadSummary): String? =
@@ -137,6 +148,8 @@ internal class WorkspaceFilesController(
     private val loads = HashMap<String, Job>()
     private var searchJob: Job? = null
     private var previewJob: Job? = null
+    /** 尚未定位完成的聊天文件链接裸文件名；重试时会重新执行 basename 搜索。 */
+    private var linkedName: String? = null
     private var watchJob: Job? = null
     private var closed = false
     private val listPermits = Semaphore(FILES_MAX_CONCURRENT_LISTS)
@@ -211,7 +224,7 @@ internal class WorkspaceFilesController(
         _tree.update { it.copy(expanded = it.expanded + offline.filter { dir -> dir.isNotEmpty() }) }
         offline.forEach { loadDirectory(it, force = true) }
         if (tree.searchError == WorkspaceFilesFailure.Offline && tree.query.isNotBlank()) search(tree.query)
-        (_preview.value as? FilePreviewState.Failed)?.takeIf { it.failure == WorkspaceFilesFailure.Offline }?.let { openFile(it.path) }
+        (_preview.value as? FilePreviewState.Failed)?.takeIf { it.failure == WorkspaceFilesFailure.Offline }?.let { retryPreview() }
     }
 
     /** 移除已被删除或移动的 [directory] 及其所有子目录状态。 */
@@ -320,6 +333,7 @@ internal class WorkspaceFilesController(
 
     fun openFile(path: String) {
         previewJob?.cancel()
+        linkedName = null
         val kind = workspaceFileKind(path)
         if (kind == WorkspaceFileKind.Unsupported || kind == WorkspaceFileKind.Svg) {
             _preview.value = FilePreviewState.Unsupported(path)
@@ -352,8 +366,35 @@ internal class WorkspaceFilesController(
         }
     }
 
+    /** 打开聊天消息里的文件链接；裸文件名（如 `user.ts`）会通过工作区搜索定位唯一/最佳匹配项（T3 basename lookup）。 */
+    fun openLinked(path: String) {
+        if ('/' in path) return openFile(path)
+        previewJob?.cancel()
+        linkedName = path
+        if (!isLive()) {
+            _preview.value = FilePreviewState.Failed(path, WorkspaceFilesFailure.Offline)
+            return
+        }
+        _preview.value = FilePreviewState.Loading(path)
+        previewJob = scope.launch {
+            val found = runCatching { client.searchWorkspaceEntries(environmentId, cwd, path, BASENAME_LOOKUP_LIMIT).entries }
+            val error = found.exceptionOrNull()
+            if (error is CancellationException) throw error
+            if (closed || _preview.value?.path != path) return@launch
+            val failure = if (!isLive()) WorkspaceFilesFailure.Offline
+                else (error as? WorkspaceFilesException)?.failure?.takeIf { it in LOOKUP_FATAL }
+            if (failure != null) {
+                _preview.value = FilePreviewState.Failed(path, failure)
+            } else {
+                // 其他搜索失败时回退按原名打开，由 readFile 返回准确错误原因。
+                openFile(pickWorkspaceBasenameMatch(path, found.getOrDefault(emptyList())) ?: path)
+            }
+        }
+    }
+
     fun retryPreview() {
-        _preview.value?.path?.let { openFile(it) }
+        val path = _preview.value?.path ?: return
+        if (path == linkedName) openLinked(path) else openFile(path)
     }
 
     fun closeFile() {

@@ -293,6 +293,8 @@ data class ModelOption(
     val descriptors: List<ModelOptionDescriptor> = emptyList(),
     /** Catalog metadata (T3 `ServerProviderModel`): optional short name, backend, legacy/default flags and `badge` ("new"). */
     val shortName: String? = null, val subProvider: String? = null, val isLegacy: Boolean = false, val isDefault: Boolean = false, val badge: String? = null,
+    /** A model the user added (`isCustom`); never hidden from new-thread defaults. */
+    val isCustom: Boolean = false,
 ) {
     /** The model's reasoning control (T3 `isReasoningSelect`): the first reasoning select. */
     val reasoning: ModelOptionDescriptor.Select? get() = descriptors.filterIsInstance<ModelOptionDescriptor.Select>().firstOrNull { it.isReasoning }
@@ -337,15 +339,20 @@ data class ModelDefault(val instanceId: String, val model: String, val options: 
 /** New-thread defaults one scope sets; null means the scope does not set it (the wider scope applies). */
 data class NewThreadDefaults(val model: ModelDefault? = null, val runtimeMode: RuntimeMode? = null, val envMode: ThreadEnvMode? = null)
 
+/** Models a new thread may default to: not hidden, or custom; every model when all of them are hidden. */
+fun ClientState.defaultableModels(): List<ModelOption> =
+    models.filter { it.isCustom || it.model !in modelPreferences.hiddenModels[it.instanceId].orEmpty() }.ifEmpty { models }
 /**
  * T3 `resolveProjectSettings` for new threads: a project override wins over the environment setting. A configured
  * model the catalog does not offer (provider disabled, model gone) is skipped, so the next scope applies; with neither,
- * [NewThreadSettings.model] is the catalog's first model. Options keep only values the model still offers.
+ * [NewThreadSettings.model] is the catalog's first model. Options keep only values the model still offers. Hidden models
+ * are never a default (configured or first) unless custom, or every model is hidden.
  */
 fun ClientState.newThreadSettings(projectId: String?): NewThreadSettings {
     val project = projectId?.let { projectDefaults[it] }
-    fun offered(selection: ModelDefault?) = selection?.let { s -> models.firstOrNull { it.instanceId == s.instanceId && it.model == s.model }?.let { it to s } }
-    val (model, selection) = offered(project?.model) ?: offered(defaultModelSelection) ?: (models.firstOrNull() to null)
+    val defaultable = defaultableModels()
+    fun offered(selection: ModelDefault?) = selection?.let { s -> defaultable.firstOrNull { it.instanceId == s.instanceId && it.model == s.model }?.let { it to s } }
+    val (model, selection) = offered(project?.model) ?: offered(defaultModelSelection) ?: (defaultable.firstOrNull() to null)
     return NewThreadSettings(
         model,
         selection?.let { model?.validOptions(it.options) }.orEmpty(),
@@ -468,6 +475,10 @@ data class ClientState(
     val queuedMessages: List<QueuedMessage> = emptyList(),
     /** A stop (or restart) held the selected thread's queue; it starts again only on [Client.resumeQueue]. */
     val queueHeld: Boolean = false,
+    /** The selected thread's stopped or failed run that can be continued ([TrefoilClient.resumeThread]); null when there is none. */
+    val runResume: RunResume? = null,
+    /** Where a fork of the selected thread would start ([TrefoilClient.forkThread]); null when it cannot be forked. */
+    val forkPoint: ThreadForkPoint? = null,
     /** The selected thread's active turn accepts steering (T3 `canPromoteToSteer`); otherwise follow-ups queue. */
     val canSteer: Boolean = false,
     /** Something on the selected thread can be stopped: a live run, pending background work or an active subagent. */
@@ -496,6 +507,12 @@ data class ClientState(
     val shellLive: Boolean = false,
     /** Older settled threads a slim shell left out ([OlderSettledThreads]); null when [threads] holds every settled thread. */
     val olderSettled: OlderSettledThreads? = null,
+    /**
+     * Null when [threads] came from a complete shell. On a slim one (whether or not it said where it cut, [olderSettled]), the
+     * threads whose family was read for its snapshot: idle subagents are left out too, so a child missing from [threads] is only
+     * known to be gone when its parent is in here.
+     */
+    val familiesRead: Set<String>? = null,
     /** On-demand archived threads fetched via `orchestration.getArchivedShellSnapshot`; memory-only. */
     val archived: ArchivedThreadsState = ArchivedThreadsState(),
     /** Dev servers T3 discovered on the environment host; see PortModels.kt. */
@@ -521,6 +538,8 @@ data class ClientState(
     val sideChatsSupported: Boolean = false,
     /** Server `environment.capabilities.threadWorkspaceMoves` (JSON `true` only); gates [TrefoilClient.moveThreadWorkspace]. */
     val threadWorkspaceMovesSupported: Boolean = false,
+    /** Server config `pastedSecretFiles` (JSON `true` only) as of the last connection; gates [TrefoilClient.storePastedSecret]. */
+    val pastedSecretFilesSupported: Boolean = false,
     /** Selected thread's projection `checkpoints` with a non-null `appRunOrdinal`, in turn order; see [TrefoilClient.loadTurnDiff]. */
     val checkpoints: List<ThreadCheckpoint> = emptyList(),
     /** Selected thread's projection `pullRequests` links (without `stack-dismissed` ones), in wire order. */
@@ -834,6 +853,8 @@ interface TrefoilClient {
     suspend fun reorderQueuedMessage(runId: String, beforeRunId: String?) { error("Queue changes are unavailable") }
     /** `queue.resume`: restarts a held queue. */
     suspend fun resumeQueue() { error("Queue changes are unavailable") }
+    /** `queue.resume`: restarts the held queue of [target], the thread it was offered on. Refused if another thread is open or a run became resumable. */
+    suspend fun resumeQueue(target: ThreadTarget) { error("Queue changes are unavailable") }
     /**
      * Stops one subagent of the selected (parent) thread, following T3 mobile's
      * `resolveSubagentStopTarget` rules. Never replayed; outcomes reconcile from the projection.
@@ -873,6 +894,23 @@ interface TrefoilClient {
     suspend fun approveProposedPlan(planId: String?, planMarkdown: String) { error("Plan approval is unavailable") }
     /** Answers a pending `secret_request` card (`secrets.answerRequest`); never replayed and never logs typed secrets. */
     suspend fun answerSecretRequest(threadId: String, turnItemId: String, answer: SecretRequestAnswer) { error("Secret requests are unavailable") }
+    /**
+     * Answers a pending [SecretRequest] (`secrets.answerRequest`) while [threadId] is open and fresh on the connected
+     * [environmentId]; otherwise it throws before sending. Sent once, never replayed: a
+     * rejection throws [SecretRequestRefused] with the server's reason, an unknown outcome [UncertainOutcomeException]. No
+     * exception carries the typed value.
+     */
+    suspend fun answerSecretRequest(environmentId: String, threadId: String, itemId: String, answer: SecretRequestAnswer) {
+        throw SecretRequestRefused("Answering secret requests is unavailable")
+    }
+    /**
+     * Stores a key pasted for [threadId] in a private file on the connected [environmentId] (`secrets.storePasted`) and returns the
+     * file's path there. Sent once, never replayed: a rejection throws [PastedSecretRefused] with the server's reason, an unknown
+     * outcome [UncertainOutcomeException]. No exception carries [value].
+     */
+    suspend fun storePastedSecret(environmentId: String, threadId: String, value: String): String {
+        throw PastedSecretRefused("Saving pasted keys is unavailable")
+    }
     /** Answers a pending `link_request` card (`peerLinks.answerRequest`); pairing codes are never logged. */
     suspend fun answerLinkRequest(threadId: String, turnItemId: String, answer: LinkRequestAnswer) { error("Link requests are unavailable") }
     /** Lists linked environments configured on this host (`peerLinks.list`); requires `access:read`. */
@@ -885,6 +923,13 @@ interface TrefoilClient {
     suspend fun mintPeerPairingCode(access: PeerLinkAccess): String { throw PeerPairingCodeUnavailable("Automatic pairing codes are unavailable") }
     /** Answers a pending `feedback_request` card (`agentFeedback.answerRequest`). */
     suspend fun answerFeedbackRequest(threadId: String, turnItemId: String, send: Boolean, includeConversation: Boolean = false) { error("Feedback requests are unavailable") }
+    /**
+     * Sends or declines a pending [FeedbackRequest] (`agentFeedback.answerRequest`), with [answerSecretRequest]'s rules.
+     * [includeConversation] sends [FeedbackRequest.conversationTrace] in place of the outline.
+     */
+    suspend fun answerFeedbackRequest(environmentId: String, threadId: String, itemId: String, send: Boolean, includeConversation: Boolean) {
+        throw FeedbackRequestRefused("Answering feedback requests is unavailable")
+    }
     /** Dispatches `thread.model-selection.set` for the selected thread. */
     suspend fun setModel(model: ModelOption) { error("Model changes are unavailable") }
     /**
@@ -946,6 +991,16 @@ interface TrefoilClient {
      * Never replayed: an uncertain fork fails the session rather than creating a duplicate.
      */
     suspend fun forkThread(runId: String? = null): String { error("Forking threads is unavailable") }
+    /**
+     * Forks [source] after its last completed reply [point] and returns the new thread id. Sent once, and only while [source]
+     * is the open thread and [point] is still its [ClientState.forkPoint].
+     */
+    suspend fun forkThread(source: ThreadTarget, point: ThreadForkPoint): String { error(FORK_UNAVAILABLE) }
+    /**
+     * Continues the stopped run [runId] of [target], then releases a held queue. Each command is sent once, and the first only
+     * while [target] is the open thread and [runId] its [ClientState.runResume]. Returns normally once the run was continued.
+     */
+    suspend fun resumeThread(target: ThreadTarget, runId: String) { error("Resuming is unavailable") }
     /** Linked machines [threadId] can move to (`threadHandoff.options`); read-only. Only when [ClientState.threadHandoffSupported]. */
     suspend fun handoffOptions(threadId: String): List<ThreadHandoffOption> { error("Moving threads is unavailable") }
     /** Moves [threadId] to [environmentId] (`threadHandoff.start`), answering the request [turnItemId] when set. Sent once. */

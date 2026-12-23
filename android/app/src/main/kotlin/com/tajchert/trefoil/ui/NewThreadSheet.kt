@@ -178,6 +178,14 @@ internal fun searchProjects(projects: List<Project>, query: String): List<Projec
         .sortedBy { p -> when { p.title.startsWith(q, ignoreCase = true) -> 0; terms.all { p.title.contains(it, ignoreCase = true) } -> 1; else -> 2 } }
 }
 
+/** Index in [ClientState.models] of the model a stored draft may bring back; -1 when it is gone or may not be a default. */
+internal fun ClientState.rememberedModelIndex(instanceId: String?, model: String?): Int =
+    models.indexOfFirst { it.instanceId == instanceId && it.model == model && it in defaultableModels() }
+
+/** True for a model the catalog offers that a new thread may not default to. */
+private fun ClientState.isHiddenModel(instanceId: String?, model: String?): Boolean =
+    rememberedModelIndex(instanceId, model) < 0 && models.any { it.instanceId == instanceId && it.model == model }
+
 /** The last two segments of a workspace path (`priv/trefoil`), enough to tell same-named projects apart. */
 internal fun shortProjectPath(path: String): String = path.trimEnd('/', '\\').split('/', '\\').filter { it.isNotEmpty() }.takeLast(2).joinToString("/")
 
@@ -404,17 +412,17 @@ internal fun NewThreadSheetContent(
     LaunchedEffect(model, reasoning) { if (chosenEffort != null && (reasoning == null || model.validOptions(mapOf(reasoning.id to chosenEffort!!)).isEmpty())) chosenEffort = null }
     LaunchedEffect(model) { if (chosenFast != null && (model == null || model.validOptions(mapOf(FAST_MODE_OPTION_ID to chosenFast!!)).isEmpty())) chosenFast = null }
     // Restore the stored draft only when explicitly opened for a specific project (never auto-select a project otherwise).
-    LaunchedEffect(composerDrafts.drafts, loaded, state.models, state.projects, environmentId, openProjectId) {
+    LaunchedEffect(composerDrafts.drafts, loaded, state.models, state.modelPreferences, state.projects, environmentId, openProjectId) {
         if (touched || environmentId == null || !loaded || openProjectId == null || effectiveProjectId.isEmpty()) return@LaunchedEffect
         val saved = composerDrafts.get(ComposerDraftKey.NewThread(environmentId, effectiveProjectId)) ?: return@LaunchedEffect
         if (prompt.isBlank() && saved.text.isNotBlank()) prompt = saved.text
-        val savedModel = state.models.firstOrNull { it.instanceId == saved.modelInstanceId && it.model == saved.model }
-        if (savedModel != null) {
-            chosenModelInstanceId = savedModel.instanceId
-            chosenModelId = savedModel.model
-        }
+        // A remembered model that is gone or hidden by now gives way to the project's defaults, and a hidden one takes its options with it.
+        val savedModel = state.models.getOrNull(state.rememberedModelIndex(saved.modelInstanceId, saved.model))
+        chosenModelInstanceId = savedModel?.instanceId
+        chosenModelId = savedModel?.model
         saved.runtimeMode?.let { chosenMode = it }
         saved.envMode?.let { chosenEnv = it }
+        if (state.isHiddenModel(saved.modelInstanceId, saved.model)) { chosenEffort = null; chosenFast = null; return@LaunchedEffect }
         val restored = savedModel ?: resolveChosenModel(fallbackProjectId = effectiveProjectId)
         restored.offeredEffort(saved.effort)?.let { chosenEffort = it }
         restored.offeredFast(saved.fastMode)?.let { chosenFast = it }
@@ -465,14 +473,16 @@ internal fun NewThreadSheetContent(
         if (target != null) {
             projectId = matchedId
             if (target.hasContent()) prompt = target.text
-            state.models.firstOrNull { it.instanceId == target.modelInstanceId && it.model == target.model }?.let { matched ->
-                chosenModelInstanceId = matched.instanceId
-                chosenModelId = matched.model
+            if (target.model != null) {
+                val targetModel = state.models.getOrNull(state.rememberedModelIndex(target.modelInstanceId, target.model))
+                chosenModelInstanceId = targetModel?.instanceId
+                chosenModelId = targetModel?.model
             }
             target.runtimeMode?.let { chosenMode = it }
             chosenEnv = target.envMode
-            chosenEffort = target.effort
-            chosenFast = target.fastMode
+            val hiddenTarget = state.isHiddenModel(target.modelInstanceId, target.model)
+            chosenEffort = target.effort.takeUnless { hiddenTarget }
+            chosenFast = target.fastMode.takeUnless { hiddenTarget }
             if (!target.hasContent() && prompt.isNotBlank()) {
                 persist(id = matchedId)
                 if (prevProjectId.isNotEmpty()) {

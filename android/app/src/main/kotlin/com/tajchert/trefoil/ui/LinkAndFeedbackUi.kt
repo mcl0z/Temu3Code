@@ -26,9 +26,13 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import kotlinx.coroutines.launch
+
+private fun String.trimEdge(): String = trim { it.isWhitespace() || it == '\uFEFF' }
 
 private data class LinkAccessChoice(
     val wire: String,
@@ -99,29 +103,37 @@ private fun PendingLinkRequestCard(
 ) {
     val c = Tf.colors
     val extras = LocalConversationExtras.current
+    val activeThreadId = LocalActiveThreadId.current
     val scope = rememberCoroutineScope()
 
-    var expanded by remember(request.itemId) { mutableStateOf(false) }
-    var address by remember(request.itemId) { mutableStateOf(request.url.orEmpty()) }
-    var labelInput by remember(request.itemId) { mutableStateOf(request.label ?: request.hint.orEmpty()) }
-    var selectedAccess by remember(request.itemId) {
+    var expanded by remember(request.itemId, request.threadId) { mutableStateOf(false) }
+    var address by remember(request.itemId, request.threadId) { mutableStateOf(request.url.orEmpty()) }
+    var labelInput by remember(request.itemId, request.threadId) { mutableStateOf(request.label ?: request.hint.orEmpty()) }
+    var selectedAccess by remember(request.itemId, request.threadId) {
         mutableStateOf(
             LINK_ACCESS_CHOICES.firstOrNull { it.wire == request.requestedAccess }?.wire ?: "approval-required",
         )
     }
     // Pairing code lives in memory only, never persisted.
-    var pairingCode by remember(request.itemId) { mutableStateOf("") }
-    var showCode by remember(request.itemId) { mutableStateOf(false) }
-    var submitting by remember(request.itemId) { mutableStateOf(false) }
-    var error by remember(request.itemId) { mutableStateOf<String?>(null) }
+    var pairingCode by remember(request.itemId, request.threadId) { mutableStateOf("") }
+    var showCode by remember(request.itemId, request.threadId) { mutableStateOf(false) }
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { showCode = false }
+    var submitting by remember(request.itemId, request.threadId) { mutableStateOf(false) }
+    var error by remember(request.itemId, request.threadId) { mutableStateOf<String?>(null) }
 
-    val canAnswer = !readOnly && extras.onAnswerLinkRequest != null
+    val sameThread = activeThreadId == null || activeThreadId == request.threadId
+    val canAnswer = !readOnly && sameThread && extras.onAnswerLinkRequest != null
     val fallbackError = tr("Could not answer the link request. Try again.", "无法提交关联请求，请重试。")
+    val threadChangedError = tr("Open the original thread to answer this link request.", "请回到原对话后再处理此关联请求。")
     val titleTarget = request.url ?: request.label ?: request.hint
 
     fun submit(answer: LinkRequestAnswer) {
         val handler = extras.onAnswerLinkRequest ?: return
         if (submitting || !canAnswer) return
+        if (activeThreadId != null && activeThreadId != request.threadId) {
+            error = threadChangedError
+            return
+        }
         submitting = true
         error = null
         val savedCode = pairingCode
@@ -161,7 +173,11 @@ private fun PendingLinkRequestCard(
 
             if (!canAnswer) {
                 Text(
-                    tr("Only a connected session with write access can answer this.", "需要保持具备写权限的连接才能处理此请求。"),
+                    if (!sameThread) {
+                        threadChangedError
+                    } else {
+                        tr("Only a connected session with write access can answer this.", "需要保持具备写权限的连接才能处理此请求。")
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = c.muted,
                 )
@@ -277,15 +293,15 @@ private fun PendingLinkRequestCard(
                             Text(tr("Review & link…", "配置并关联…"), style = MaterialTheme.typography.labelLarge)
                         }
                     } else {
-                        val ready = address.trim().isNotEmpty() && pairingCode.trim().isNotEmpty()
+                        val ready = address.trimEdge().isNotEmpty() && pairingCode.trimEdge().isNotEmpty()
                         Button(
                             onClick = {
                                 submit(
                                     LinkRequestAnswer.Link(
-                                        urls = listOf(address.trim()),
+                                        urls = listOf(address.trimEdge()),
                                         access = selectedAccess,
-                                        pairingCode = pairingCode.trim(),
-                                        label = labelInput.trim().takeIf { it.isNotEmpty() },
+                                        pairingCode = pairingCode.trimEdge(),
+                                        label = labelInput.trimEdge().takeIf { it.isNotEmpty() },
                                     ),
                                 )
                             },
@@ -378,14 +394,17 @@ private fun PendingFeedbackRequestCard(
 ) {
     val c = Tf.colors
     val extras = LocalConversationExtras.current
+    val activeThreadId = LocalActiveThreadId.current
     val scope = rememberCoroutineScope()
 
-    var includeConversation by remember(request.itemId) { mutableStateOf(false) }
-    var submitting by remember(request.itemId) { mutableStateOf(false) }
-    var error by remember(request.itemId) { mutableStateOf<String?>(null) }
+    var includeConversation by remember(request.itemId, request.threadId) { mutableStateOf(false) }
+    var submitting by remember(request.itemId, request.threadId) { mutableStateOf(false) }
+    var error by remember(request.itemId, request.threadId) { mutableStateOf<String?>(null) }
 
-    val canAnswer = !readOnly && extras.onAnswerFeedbackRequest != null
+    val sameThread = activeThreadId == null || activeThreadId == request.threadId
+    val canAnswer = !readOnly && sameThread && extras.onAnswerFeedbackRequest != null
     val fallbackError = tr("Could not answer the feedback request. Try again.", "无法提交反馈请求，请重试。")
+    val threadChangedError = tr("Open the original thread to answer this feedback request.", "请回到原对话后再处理此反馈请求。")
     val effectivePreview = remember(request, includeConversation) {
         if (includeConversation && request.conversationTrace != null) {
             request.preview.copy(trace = request.conversationTrace)
@@ -397,6 +416,10 @@ private fun PendingFeedbackRequestCard(
     fun submit(send: Boolean) {
         val handler = extras.onAnswerFeedbackRequest ?: return
         if (submitting || !canAnswer) return
+        if (activeThreadId != null && activeThreadId != request.threadId) {
+            error = threadChangedError
+            return
+        }
         submitting = true
         error = null
         scope.launch {
@@ -467,7 +490,11 @@ private fun PendingFeedbackRequestCard(
 
             if (!canAnswer) {
                 Text(
-                    tr("Only a connected session with write access can send or decline it.", "需要保持具备写权限的连接才能发送或拒绝。"),
+                    if (!sameThread) {
+                        threadChangedError
+                    } else {
+                        tr("Only a connected session with write access can send or decline it.", "需要保持具备写权限的连接才能发送或拒绝。")
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = c.muted,
                 )

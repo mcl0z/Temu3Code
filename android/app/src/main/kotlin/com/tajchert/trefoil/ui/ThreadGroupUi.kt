@@ -23,6 +23,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -58,7 +59,7 @@ import java.util.UUID
 internal fun threadGroupNamed(listed: List<ThreadGroup>, name: String, newId: String): ThreadGroup =
     listed.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: ThreadGroup(id = newId, name = name)
 
-/** Overflow menu for a thread group heading (supports optional icon editor hook alongside rename/ungroup). */
+/** Overflow menu for a thread group heading (supports bulk pin/settle/snooze actions alongside customize, rename, and ungroup). */
 @Composable
 internal fun ThreadGroupMenu(
     heading: String,
@@ -66,6 +67,11 @@ internal fun ThreadGroupMenu(
     onRename: () -> Unit,
     onUngroup: () -> Unit,
     onEdit: (() -> Unit)? = null,
+    actions: GroupHeadingMenu? = null,
+    configured: Boolean = enabled,
+    onPin: (() -> Unit)? = null,
+    onSettle: (() -> Unit)? = null,
+    onSnooze: (() -> Unit)? = null,
 ) {
     var open by remember { mutableStateOf(false) }
     Box {
@@ -79,25 +85,84 @@ internal fun ThreadGroupMenu(
             tooltip = tr("Group actions", "分组操作"),
         )
         DropdownMenu(open, { open = false }) {
-            if (onEdit != null) {
-                DropdownMenuItem(
-                    text = { Text(tr("Customize group…", "自定义分组…")) },
-                    enabled = enabled,
-                    onClick = { open = false; onEdit() },
-                )
-            }
-            DropdownMenuItem(
-                text = { Text(tr("Rename group", "重命名分组")) },
+            ThreadGroupMenuItems(
+                actions = actions ?: GroupHeadingMenu(null, null, null),
                 enabled = enabled,
-                onClick = { open = false; onRename() },
-            )
-            DropdownMenuItem(
-                text = { Text(tr("Ungroup", "解散分组"), color = Tf.colors.red) },
-                enabled = enabled,
-                onClick = { open = false; onUngroup() },
+                configured = configured,
+                close = { open = false },
+                onPin = onPin,
+                onSettle = onSettle,
+                onSnooze = onSnooze,
+                onEdit = onEdit,
+                onRename = onRename,
+                onUngroup = onUngroup,
             )
         }
     }
+}
+
+/** The group heading menu items; split out so previews and callers can render them without a popup. */
+@Composable
+internal fun ThreadGroupMenuItems(
+    actions: GroupHeadingMenu,
+    enabled: Boolean,
+    configured: Boolean,
+    close: () -> Unit,
+    onPin: (() -> Unit)? = null,
+    onSettle: (() -> Unit)? = null,
+    onSnooze: (() -> Unit)? = null,
+    onEdit: (() -> Unit)? = null,
+    onRename: () -> Unit,
+    onUngroup: () -> Unit,
+) {
+    val c = Tf.colors
+    val pinLabel = actions.pin.takeIf { onPin != null }
+    val settleLabel = actions.settle.takeIf { onSettle != null }
+    val snoozeLabel = actions.snooze.takeIf { onSnooze != null }
+    pinLabel?.let { label ->
+        DropdownMenuItem(
+            text = { Text(label) },
+            leadingIcon = { Icon(if (label.startsWith("Unpin") || label.startsWith("取消")) TfIcons.PinOff else TfIcons.Pin, null, Modifier.size(16.dp)) },
+            enabled = configured,
+            onClick = { close(); onPin?.invoke() },
+        )
+    }
+    settleLabel?.let { label ->
+        DropdownMenuItem(
+            text = { Text(label) },
+            leadingIcon = { Icon(TfIcons.Settled, null, Modifier.size(16.dp)) },
+            enabled = enabled,
+            onClick = { close(); onSettle?.invoke() },
+        )
+    }
+    snoozeLabel?.let { label ->
+        DropdownMenuItem(
+            text = { Text(label) },
+            leadingIcon = { Icon(TfIcons.Clock, null, Modifier.size(16.dp)) },
+            enabled = configured,
+            onClick = { close(); onSnooze?.invoke() },
+        )
+    }
+    if (pinLabel != null || settleLabel != null || snoozeLabel != null) {
+        HorizontalDivider(color = c.line.copy(alpha = 0.6f))
+    }
+    if (onEdit != null) {
+        DropdownMenuItem(
+            text = { Text(tr("Customize group…", "自定义分组…")) },
+            enabled = enabled,
+            onClick = { close(); onEdit() },
+        )
+    }
+    DropdownMenuItem(
+        text = { Text(tr("Rename group", "重命名分组")) },
+        enabled = enabled,
+        onClick = { close(); onRename() },
+    )
+    DropdownMenuItem(
+        text = { Text(tr("Ungroup", "解散分组"), color = c.red) },
+        enabled = enabled,
+        onClick = { close(); onUngroup() },
+    )
 }
 
 /**
@@ -402,6 +467,53 @@ internal fun UngroupDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text(tr("Cancel", "取消"), color = c.muted) }
+        },
+    )
+}
+
+/** Dialog explaining why a thread group could not be snoozed together. */
+@Composable
+internal fun GroupSnoozeBlockedDialog(
+    reason: String,
+    onDismiss: () -> Unit,
+) {
+    val c = Tf.colors
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = c.sheet,
+        shape = RoundedCornerShape(24.dp),
+        icon = {
+            Box(
+                Modifier
+                    .size(40.dp)
+                    .background(c.amberSoft, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(TfIcons.Clock, null, Modifier.size(18.dp), tint = c.amber)
+            }
+        },
+        title = {
+            Text(
+                tr("Could not snooze group", "无法稍后提醒此分组"),
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = c.text,
+            )
+        },
+        text = {
+            Text(reason, color = c.muted)
+        },
+        confirmButton = {
+            Button(
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = c.accent,
+                    contentColor = c.onAccent,
+                ),
+                onClick = onDismiss,
+                modifier = Modifier.tactileSpringPress(pressedScale = 0.96f),
+            ) {
+                Text(tr("OK", "知道了"), fontWeight = FontWeight.SemiBold)
+            }
         },
     )
 }

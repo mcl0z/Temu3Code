@@ -122,6 +122,7 @@ import com.tajchert.trefoil.ui.shell.serversMenuLabel
 import com.tajchert.trefoil.ui.shell.sidePanelOpenTarget
 import com.tajchert.trefoil.ui.shell.sidePanelPresentation
 import com.tajchert.trefoil.ui.diff.ChangesEntry
+import com.tajchert.trefoil.ui.diff.ChangesFocus
 import com.tajchert.trefoil.ui.diff.ChangesScreen
 import com.tajchert.trefoil.ui.diff.ChangesUi
 import com.tajchert.trefoil.ui.pr.PullRequestChip
@@ -268,6 +269,9 @@ fun TrefoilApp(
     onSubmitMessage: (ComposerSubmission, FollowUpMode?) -> Unit = { submission, _ -> onSend(submission.text) },
     sendOutcomes: Map<String, SendOutcome> = emptyMap(), onConsumeSendOutcome: (String) -> Unit = {}, stopPendingKeys: Set<String> = emptySet(),
     sendsInFlight: Set<String> = emptySet(), queueOperationKeys: Set<String> = emptySet(),
+    resumeOperationKeys: Set<String> = emptySet(),
+    onResumeThread: ((ThreadTarget, String) -> Unit)? = null,
+    onForkFromPoint: ((ThreadTarget, ThreadForkPoint) -> Unit)? = null,
     onCancelQueued: (String) -> Unit = {}, onSteerQueued: (String) -> Unit = {}, onReorderQueued: (String, String?) -> Unit = { _, _ -> }, onResumeQueue: () -> Unit = {},
     keepConnected: Boolean = false, onSetModelOption: (String, Any) -> Unit = { _, _ -> }, onSetModelFavorite: (ModelKey, Boolean) -> Unit = { _, _ -> },
     onKeepConnectedChange: (Boolean) -> Unit = {},
@@ -391,6 +395,10 @@ fun TrefoilApp(
         var screenFullscreen by rememberSaveable { mutableStateOf(false) }
         // The turn the Changes screen shows (null: the newest); it belongs to the selected thread.
         var changesTurn by rememberSaveable(state.selectedThreadId) { mutableStateOf<Int?>(null) }
+        // What a tapped chat file link asks for: the file Changes scrolls to, and the file the Files viewer opens.
+        var changesFocus by remember(state.environment?.id, state.selectedThreadId) { mutableStateOf<ChangesFocus?>(null) }
+        var focusRequestId by remember { mutableIntStateOf(0) }
+        var pendingLinkedFile by remember(state.environment?.id, state.selectedThreadId) { mutableStateOf<String?>(null) }
         // The side panel beside the conversation: the open tab and the last used one, saved by enum name only. It belongs to one machine.
         var sidePanelTabName by rememberSaveable { mutableStateOf(start.sidePanelTab) }
         var lastPanelTabName by rememberSaveable { mutableStateOf(start.sidePanelTab) }
@@ -432,6 +440,7 @@ fun TrefoilApp(
         var issueDetailOpen by rememberSaveable { mutableStateOf(false) }
         val closePanel: () -> Unit = {
             panelIssueOpen = false
+            changesFocus = null
             if (portBrowser != null) onClosePortBrowser()
             screenFullscreen = false; onCloseScreen()
             sidePanelTabName = null
@@ -624,7 +633,12 @@ fun TrefoilApp(
         val effectiveAgents = remember(state.subagents, state.threads, state.childApprovals) {
             effectiveSubagents(state.subagents, state.threads, state.childApprovals)
         }
-        val roster = remember(state.runs, effectiveAgents) { if (effectiveAgents.isEmpty()) null else subagentRoster(state.runs, effectiveAgents) }
+        val shellThreadIds = remember(state.threads, state.shellLive, state.connection, state.selectedThreadId, state.familiesRead) {
+            completeShellThreadIds(state)
+        }
+        val roster = remember(state.runs, effectiveAgents, shellThreadIds) {
+            if (effectiveAgents.isEmpty()) null else subagentRoster(state.runs, effectiveAgents, shellThreadIds = shellThreadIds)
+        }
         val pill = remember(roster) { roster?.let { subagentPill(it) } }
         // A subagent child or side chat goes back to its parent when that parent is loaded, otherwise to the list.
         val parentThread = remember(draft != null, selectedThread, state.threads) {
@@ -1151,8 +1165,29 @@ fun TrefoilApp(
                 // Changes: docked beside the conversation where a panel fits, otherwise a full-screen route. A run opens its own turn when it has a checkpoint.
                 val openChanges: (String?) -> Unit = { runId ->
                     changesTurn = runId?.let { id -> latestState.runs.firstOrNull { it.id == id }?.ordinal }
+                    changesFocus = null
                     if (canDock) openPanelTab(SidePanelTab.Changes) else openPanel(SidePanelTab.Changes)
                 }
+                val openFileDiff: (TurnFile) -> Unit = { turnFile ->
+                    changesTurn = turnFile.turnCount
+                    changesFocus = ChangesFocus(turnFile.turnCount, turnFile.path, ++focusRequestId)
+                    if (canDock) openPanelTab(SidePanelTab.Changes) else openPanel(SidePanelTab.Changes)
+                }
+                val latestOpenFileDiff by rememberUpdatedState(openFileDiff)
+                val selectedWorkspaceCwd = selectedThread?.takeIf { draft == null }?.let {
+                    com.tajchert.trefoil.ui.files.threadWorkspaceCwd(state, it)
+                }
+                val openWorkspaceFile: ((String) -> Unit)? = if (workspaceFiles != null && state.canReadFiles && selectedWorkspaceCwd != null) {
+                    { path -> pendingLinkedFile = path; showFiles = true }
+                } else {
+                    null
+                }
+                val fileLinks = rememberFileLinks(
+                    cwd = selectedWorkspaceCwd,
+                    checkpoints = state.checkpoints,
+                    openDiff = { turnFile -> latestOpenFileDiff(turnFile) },
+                    openViewer = openWorkspaceFile,
+                )
                 val latestOpenChanges by rememberUpdatedState(openChanges)
                 val hasCheckpoints = state.checkpoints.isNotEmpty()
                 // The pull request: docked as the PR tab where a panel fits, otherwise a sheet. The header chip is the way in.
@@ -1168,7 +1203,7 @@ fun TrefoilApp(
                 }
                 val changesEntry = remember(hasCheckpoints) { if (hasCheckpoints) ChangesEntry { runId -> latestOpenChanges(runId) } else null }
                 val changesSurface: @Composable (Modifier, (() -> Unit)?) -> Unit = { modifier, onClose ->
-                    ChangesScreen(state, changes, changesTurn, { changesTurn = it }, onClose, modifier)
+                    ChangesScreen(state, changes, changesTurn, { changesTurn = it; changesFocus = null }, onClose, modifier, focus = changesFocus)
                 }
                 val toggleOpen: () -> Unit = { if (docked) closePanelToToggle() else sidePanelOpenTarget(SidePanelTab.entries.firstOrNull { it.name == lastPanelTabName }, panelTabs, panelDisabled)?.let(openPanelTab) }
                 val canShowContextSidebar = twoPane &&
@@ -1533,7 +1568,7 @@ fun TrefoilApp(
                                 uiScope = uiScope,
                                 snackbar = snackbar,
                             )
-                            CompositionLocalProvider(LocalTimelineFoldMemo provides timelineFolds, LocalChangesEntry provides changesEntry, LocalSendMoveOn provides sendMoveOnUi) {
+                            CompositionLocalProvider(LocalTimelineFoldMemo provides timelineFolds, LocalChangesEntry provides changesEntry, LocalSendMoveOn provides sendMoveOnUi, LocalFileLinks provides fileLinks) {
                                 AnimatedContent(
                                     targetState = routeKey,
                                     modifier = Modifier.fillMaxSize(),
@@ -1623,7 +1658,7 @@ fun TrefoilApp(
                                                 needsYou = if (targetState.connection == ConnectionStatus.Connected) needsYouThreads else emptyList(),
                                                 newThreadEnabled = navModel.entries.newThreadEnabled, onOpenThread = select, onNewThread = { creatingProject = null; creating = true },
                                                 leading = if (listHidden) ({ ShowThreadListButton(otherNeedsYou, showList, showListFocus) }) else null,
-                                            ) else Conversation(targetState, onSend, onStop, onRespond, submitMessage = onSubmitMessage, sendOutcomes = sendOutcomes, sendsInFlight = sendsInFlight, onConsumeSendOutcome = onConsumeSendOutcome, stopPendingKeys = stopPendingKeys, queueOperationKeys = queueOperationKeys, onCancelQueued = onCancelQueued, onSteerQueued = onSteerQueued, onReorderQueued = onReorderQueued, onResumeQueue = onResumeQueue, onLoadActivity = onLoadActivity, history = if (pendingOpenId != null) ThreadHistoryState() else history, onLoadEarlierHistory = onLoadEarlierHistory, composerDrafts = composerDrafts, composerAttachments = composerAttachments, sendWithAttachments = onSendWithAttachments, promptSuggestions = promptSuggestions, fileDownloadUi = fileDownloadUi,
+                                            ) else Conversation(targetState, onSend, onStop, onRespond, submitMessage = onSubmitMessage, sendOutcomes = sendOutcomes, sendsInFlight = sendsInFlight, onConsumeSendOutcome = onConsumeSendOutcome, stopPendingKeys = stopPendingKeys, queueOperationKeys = queueOperationKeys, resumeOperationKeys = resumeOperationKeys, onResumeThread = onResumeThread, onForkFromPoint = onForkFromPoint, onOpenFileDiff = if (isCurrent) openFileDiff else null, onOpenWorkspaceFile = if (isCurrent) openWorkspaceFile else null, onCancelQueued = onCancelQueued, onSteerQueued = onSteerQueued, onReorderQueued = onReorderQueued, onResumeQueue = onResumeQueue, onLoadActivity = onLoadActivity, history = if (pendingOpenId != null) ThreadHistoryState() else history, onLoadEarlierHistory = onLoadEarlierHistory, composerDrafts = composerDrafts, composerAttachments = composerAttachments, sendWithAttachments = onSendWithAttachments, promptSuggestions = promptSuggestions, fileDownloadUi = fileDownloadUi,
                                                 sideChat = sideChat, handoff = conversationHandoff, workspace = workspace, threadReferenceInsert = if (isCurrent) referenceInsert else null, onThreadReferenceInserted = clearReferenceInsert,
                                                 onOpenFiles = openCurrentFiles,
                                                 pendingFileMention = if (isCurrent) fileInsert else null,
@@ -2406,6 +2441,12 @@ fun TrefoilApp(
                 val filesEnvironment = state.environment?.id
                 if (filesThread != null && filesCwd != null && filesEnvironment != null && workspaceFiles != null) {
                     val controller = remember(workspaceFiles, filesEnvironment, filesThread.id, filesCwd) { workspaceFiles.open(filesEnvironment, filesThread.id, filesCwd) }
+                    LaunchedEffect(controller, pendingLinkedFile) {
+                        pendingLinkedFile?.let { path ->
+                            controller.openLinked(path)
+                            pendingLinkedFile = null
+                        }
+                    }
                     val filesArtifactGroups = rememberThreadArtifactGroups(
                         enabled = true,
                         environmentId = filesEnvironment,

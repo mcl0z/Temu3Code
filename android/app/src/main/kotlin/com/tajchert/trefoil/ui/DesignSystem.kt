@@ -260,6 +260,10 @@ object TfIcons {
     val Inbox by lazy { strokeIcon("inbox", "M3 13l2.2-7A2 2 0 0 1 7.1 4.5h9.8a2 2 0 0 1 1.9 1.5L21 13v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M3 13h5l1.5 2.5h5L16 13h5", "M12 7.5v4.5M9.8 10.2L12 12.4l2.2-2.2") }
     val ArrowUp by lazy { strokeIcon("arrowUp", "M12 19V5M6 11l6-6 6 6") }
     val ArrowDown by lazy { strokeIcon("arrowDown", "M12 5v14M6 13l6 6 6-6") }
+    val Grid by lazy { strokeIcon("grid", rect(4f, 4f, 6f, 6f, 1.5f), rect(14f, 4f, 6f, 6f, 1.5f), rect(4f, 14f, 6f, 6f, 1.5f), rect(14f, 14f, 6f, 6f, 1.5f)) }
+    val Person by lazy { strokeIcon("person", circle(12f, 8f, 3.5f), "M5 20a7 7 0 0 1 14 0") }
+    val Cube by lazy { strokeIcon("cube", "M12 3l8 4.5v9L12 21l-8-4.5v-9z", "M4 7.5l8 4.5 8-4.5M12 12v9") }
+    val Key by lazy { strokeIcon("key", circle(8f, 15f, 4f), "M11.2 11.8L20 3M17 6l3 3M14.5 8.5l2 2") }
 }
 
 /* ---------- Brand mark ---------- */

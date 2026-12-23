@@ -163,17 +163,39 @@ import com.tajchert.trefoil.ui.adaptive.focusRing
 internal fun draftComposerKey(draft: ThreadDraft) = "draft:${draft.projectId}:${draft.threadId}"
 
 @Stable
-private class ComposerTextHolder(initialText: String, initialRevision: Int = 0) {
+private class ComposerTextHolder(
+    initialText: String,
+    initialRevision: Int = 0,
+    initialAnswersSinceSend: List<String> = emptyList(),
+    initialDisplacedAnswers: List<String> = emptyList(),
+) {
     var text: String by mutableStateOf(initialText)
     var editRevision: Int = initialRevision
+    var syncedDraft: String = initialText
+    /** Typed answers appended after a submission in flight; preserved when the sent portion settles. */
+    var answersSinceSend: List<String> by mutableStateOf(initialAnswersSinceSend)
+    /** Typed answers displaced by selecting an option, waiting for draft load or room in the draft. */
+    var displacedAnswers: List<String> by mutableStateOf(initialDisplacedAnswers)
+    /** True while sent text was cleared on screen before the correlated send outcome settled. */
+    var clearedEarlyPending: Boolean by mutableStateOf(false)
 }
 
 private val ComposerTextHolderSaver: Saver<ComposerTextHolder, Any> = listSaver(
-    save = { listOf(it.text, it.editRevision) },
+    save = {
+        listOf(
+            it.text,
+            it.editRevision,
+            ArrayList(it.answersSinceSend),
+            ArrayList(it.displacedAnswers),
+        )
+    },
     restore = { restored ->
+        @Suppress("UNCHECKED_CAST")
         ComposerTextHolder(
             initialText = restored.getOrNull(0) as? String ?: "",
             initialRevision = (restored.getOrNull(1) as? Int) ?: 0,
+            initialAnswersSinceSend = (restored.getOrNull(2) as? List<String>).orEmpty(),
+            initialDisplacedAnswers = (restored.getOrNull(3) as? List<String>).orEmpty(),
         )
     },
 )
@@ -271,6 +293,16 @@ internal fun Conversation(
     stopPendingKeys: Set<String> = emptySet(),
     /** Threads (see [stopKey]) with a queue command in flight: the queue strip's controls wait for it. */
     queueOperationKeys: Set<String> = emptySet(),
+    /** Threads (see [stopKey]) with a Resume operation in flight: sends wait and the Resume button is held. */
+    resumeOperationKeys: Set<String> = emptySet(),
+    /** Continues an interrupted or failed run on the given thread; null hides run-resume from the primary button. */
+    onResumeThread: ((ThreadTarget, String) -> Unit)? = null,
+    /** Forks the thread from the given completed assistant reply point (used by `/fork` and reply fork button). */
+    onForkFromPoint: ((ThreadTarget, ThreadForkPoint) -> Unit)? = null,
+    /** Opens the diff for a workspace file changed in a turn from a tapped chat file link. */
+    onOpenFileDiff: ((TurnFile) -> Unit)? = null,
+    /** Opens a workspace file in the file viewer from a tapped chat file link. */
+    onOpenWorkspaceFile: ((String) -> Unit)? = null,
     onCancelQueued: (String) -> Unit = {}, onSteerQueued: (String) -> Unit = {}, onReorderQueued: (String, String?) -> Unit = { _, _ -> }, onResumeQueue: () -> Unit = {},
     /** Dismissed prompt suggestions and how to dismiss one; the composer decides when the hint shows. */
     promptSuggestions: PromptSuggestionUi = PromptSuggestionUi(),
@@ -358,26 +390,35 @@ internal fun Conversation(
     val textHolder = rememberSaveable(state.environment?.id, composerKey, saver = ComposerTextHolderSaver) {
         ComposerTextHolder(if (isWatchMode) "" else editorKey?.let { composerDrafts.get(it)?.text }.orEmpty())
     }
-    // The store loads asynchronously: a stored draft that arrives later fills an untouched, empty composer, never one the user edited.
+    // The store loads asynchronously: a stored draft that arrives later fills an untouched composer, never one the user edited.
     var edited by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(false) }
     if (!isWatchMode) {
         LaunchedEffect(editorKey, composerDrafts.loaded) {
-            if (composerDrafts.loaded && !edited && textHolder.text.isBlank()) {
-                editorKey?.let { composerDrafts.get(it)?.text }?.takeIf { it.isNotBlank() }?.let { textHolder.text = it }
+            if (composerDrafts.loaded && !edited && textHolder.text == textHolder.syncedDraft) {
+                val loadedText = editorKey?.let { composerDrafts.get(it)?.text }.orEmpty()
+                textHolder.syncedDraft = loadedText
+                if (loadedText.isNotBlank() && textHolder.text.isBlank()) textHolder.text = loadedText
             }
         }
     }
     // The last `/side` failure (or a reference that did not fit), shown above the composer until the text is edited again.
     var sideNotice by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
     val commandUi = remember(state.environment?.id, composerKey) { ConversationCommandUiState() }
-    fun editText(value: String) {
+    /** Shows [value]; [stored] is the persisted draft, which keeps sent text while a speculative clear awaits its outcome. */
+    fun editTextStoring(value: String, stored: String) {
         textHolder.text = value
         edited = true
         textHolder.editRevision++
         sideNotice = null
         commandUi.commandNotice = null
-        if (!isWatchMode && composerDrafts.loaded) editorKey?.let { composerDrafts.updateText(it, value) }
+        if (!isWatchMode && composerDrafts.loaded) {
+            editorKey?.let {
+                composerDrafts.updateText(it, stored)
+                textHolder.syncedDraft = composerDrafts.get(it)?.text.orEmpty()
+            }
+        }
     }
+    fun editText(value: String) = editTextStoring(value, value)
     var submitted by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
     var submittedAt by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
     var submittedFreshContext by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(false) }
@@ -396,21 +437,92 @@ internal fun Conversation(
     val canSend = state.canWrite && !state.busy
     // The thread's folder is gone: messages (and side chats) wait until it is back or the thread moves; answers to requests do not.
     val workspaceHold = !readOnly && draft == null && workspaceBlocksSending(workspace, state.environment?.id, state.selectedThreadId)
-    /** The send settled: the composer clears unless the text was edited since the submission. */
+    val waveBridge = rememberConversationWaveBridge(
+        state = state,
+        draft = draft,
+        readOnly = readOnly,
+        selectedHandoff = selectedHandoff,
+        resumeOperationKeys = resumeOperationKeys,
+        onResumeThread = onResumeThread,
+        onResumeQueue = onResumeQueue,
+        onForkFromPoint = onForkFromPoint,
+        onOpenFileDiff = onOpenFileDiff,
+        onOpenWorkspaceFile = onOpenWorkspaceFile,
+        onForkNotice = { sideNotice = it },
+    )
+    /** True while the composer cleared sent text on screen before the correlated send outcome arrived. */
+    fun clearedEarly(): Boolean =
+        textHolder.clearedEarlyPending &&
+            (submitted != null || submissionId != null) &&
+            (textHolder.editRevision == revisionAtSend || textHolder.answersSinceSend.isNotEmpty()) &&
+            textHolder.text == appendUnsentAnswers("", textHolder.answersSinceSend)
+    /** Clears the sent text on screen only: the stored draft keeps it until the send's own outcome is known. */
+    fun clearSentTextEarly() {
+        if (textHolder.editRevision == revisionAtSend ||
+            (textHolder.answersSinceSend.isNotEmpty() && textHolder.text == appendUnsentAnswers(sentText, textHolder.answersSinceSend))
+        ) {
+            textHolder.text = appendUnsentAnswers("", textHolder.answersSinceSend)
+            textHolder.clearedEarlyPending = true
+        }
+        submitted = null
+        submittedAt = null
+        submittedFreshContext = false
+    }
+    /** The send settled: the composer (and persisted draft) clears unless the text was edited since the submission. */
     fun settle(clear: Boolean) {
-        if (clear && textHolder.editRevision == revisionAtSend) textHolder.text = ""
+        if (clear) {
+            if (textHolder.answersSinceSend.isNotEmpty()) {
+                if (clearedEarly() || textHolder.text == appendUnsentAnswers(sentText, textHolder.answersSinceSend)) {
+                    editText(appendUnsentAnswers("", textHolder.answersSinceSend))
+                }
+            } else if (textHolder.editRevision == revisionAtSend) {
+                textHolder.text = ""
+                if (!isWatchMode && composerDrafts.loaded) {
+                    editorKey?.let {
+                        composerDrafts.updateText(it, "")
+                        textHolder.syncedDraft = composerDrafts.get(it)?.text.orEmpty()
+                    }
+                }
+            }
+        }
+        textHolder.answersSinceSend = emptyList()
+        textHolder.clearedEarlyPending = false
         submitted = null
         submittedAt = null
         submittedFreshContext = false
         submissionId?.let(onConsumeSendOutcome)
         submissionId = null
     }
-    /** The send failed (or its outcome was lost): the composer frees up, and its text comes back unless it was edited since. */
+    /** The send failed (or its outcome was lost): the composer frees up, and its text (plus any displaced answers) comes back. */
     fun failSubmission() {
         moveOnState.submissionId = null
-        val restore = textHolder.editRevision == revisionAtSend && textHolder.text.isEmpty() && sentText.isNotEmpty()
+        val restore = if (
+            (clearedEarly() || (textHolder.editRevision == revisionAtSend && textHolder.text.isEmpty())) &&
+            sentText.isNotEmpty()
+        ) {
+            appendUnsentAnswers(sentText, textHolder.answersSinceSend)
+        } else null
         settle(clear = false)
-        if (restore) editText(sentText)
+        if (restore != null) editText(restore)
+    }
+    fun keepDisplacedAnswers() {
+        if (isWatchMode || textHolder.displacedAnswers.isEmpty() || !composerDrafts.loaded) return
+        val current = if (!edited && textHolder.text.isBlank()) editorKey?.let { composerDrafts.get(it)?.text }.orEmpty() else textHolder.text
+        val next = appendUnsentAnswers(current, textHolder.displacedAnswers)
+        val stored = if (clearedEarly()) appendUnsentAnswers(sentText, textHolder.answersSinceSend + textHolder.displacedAnswers) else next
+        if (stored.length > ComposerDraftStore.MAX_TEXT) {
+            sideNotice = answerDraftFullNotice()
+            return
+        }
+        val sending = (submitted != null || submissionId != null) &&
+            (textHolder.editRevision == revisionAtSend || textHolder.answersSinceSend.isNotEmpty())
+        val moved = textHolder.displacedAnswers
+        textHolder.displacedAnswers = emptyList()
+        editTextStoring(next, stored)
+        if (sending) textHolder.answersSinceSend = textHolder.answersSinceSend + moved
+    }
+    if (!isWatchMode) {
+        DisplacedAnswersEffect(editorKey, composerDrafts.loaded, textHolder, ::keepDisplacedAnswers)
     }
     // Tracks message entrance animation state and seamless optimistic -> server-ACK handoff.
     val entranceTracker = remember(state.environment?.id, composerKey) { TimelineEntranceTracker() }
@@ -432,7 +544,15 @@ internal fun Conversation(
      */
     fun submit(value: String, requested: FollowUpMode? = null, moveOn: Boolean = false): Boolean {
         val attachments = pendingAttachments
-        if ((value.isBlank() && attachments.isEmpty()) || submitted != null || composerAttachments.uploading || !canSend || workspaceHold) return false
+        if ((value.isBlank() && attachments.isEmpty()) || submitted != null || composerAttachments.uploading || !canSend || workspaceHold || waveBridge.pastedKeyHold || waveBridge.resumePending) return false
+        if (attachments.isEmpty() && isForkCommand(value)) {
+            return if (waveBridge.triggerFork()) {
+                editText("")
+                true
+            } else {
+                false
+            }
+        }
         if (isCompactCommand(value, draft, attachments, state.messages)) {
             commandUi.commandNotice = l10n("Start a conversation before compacting this thread.", "请先开始对话后再压缩上下文。")
             return false
@@ -443,6 +563,7 @@ internal fun Conversation(
         }
         val route = routeSend(state, draft != null, requested, compacting = compactionUi.isCompacting)
         if (route == SendRoute.Refused) return false
+        if (clearedEarly()) editText(textHolder.text) // supersede an earlier speculative clear in the stored draft
         commandUi.commandNotice = null
         val useFreshContext = commandUi.freshSessionArmed && draft == null
         composerAttachments.onClearError()
@@ -450,13 +571,14 @@ internal fun Conversation(
         entranceTracker.onSubmit()
         resetAutoHide()
         idsAtSend = ArrayList(state.messages.map { it.id } + state.queuedMessages.map { it.messageId })
+        textHolder.answersSinceSend = emptyList()
         submitted = value
         sentText = value
         submittedAt = java.time.Instant.now().toString()
         submittedFreshContext = useFreshContext
-        // Clear the composer immediately so the outgoing message lives in the timeline instead of stalling in the input box.
+        // Speculatively clear the on-screen composer while keeping the persisted draft intact until settlement.
         textHolder.text = ""
-        if (!isWatchMode && composerDrafts.loaded) editorKey?.let { composerDrafts.updateText(it, "") }
+        textHolder.clearedEarlyPending = true
         revisionAtSend = textHolder.editRevision
         if (useFreshContext) commandUi.freshSessionArmed = false
         if (draft != null) {
@@ -489,7 +611,7 @@ internal fun Conversation(
         !readOnly && state.canWriteThreads && state.connection == ConnectionStatus.Connected && !state.busy
     }?.let { environmentId -> { chat -> sideChat.delete(ThreadTarget(environmentId, chat.id)) } }
     fun startSideChat(question: String) {
-        if (sideChat.inFlight || readOnly || draft != null || workspaceHold) return
+        if (sideChat.inFlight || readOnly || draft != null || workspaceHold || waveBridge.pastedKeyHold || waveBridge.resumePending) return
         sideNotice = null
         sideSubmitted = true
         sideRevision = textHolder.editRevision
@@ -548,12 +670,7 @@ internal fun Conversation(
                     // A matching message may be another client's. A correlated send frees the composer but keeps its submission, so its own
                     // outcome still decides: a later failure brings the text back (unless it was edited meanwhile).
                     if (submissionId == null) settle(clear = true)
-                    else {
-                        if (textHolder.editRevision == revisionAtSend) textHolder.text = ""
-                        submitted = null
-                        submittedAt = null
-                        submittedFreshContext = false
-                    }
+                    else clearSentTextEarly()
                 }
             }
         }
@@ -1136,6 +1253,8 @@ internal fun Conversation(
             LocalConversationLayout provides layout,
             LocalAssistantCiting provides assistantCiting,
             LocalAssistantForking provides assistantForking,
+            LocalForkReply provides waveBridge.forkReply,
+            LocalFileLinks provides waveBridge.fileLinks,
             LocalThreadReferenceLinks provides referenceLinks,
             LocalMcpSignIn provides mcpSignIn,
             LocalMessageRewind provides onRequestRewind,
@@ -1515,7 +1634,7 @@ internal fun Conversation(
                                     entranceInitialProgress = entranceTracker.initialProgressFor(entry.key, entryEntranceStyle, entranceSnapshot),
                                     onEntranceRevealed = if (entryEntranceStyle != null) ({ entranceTracker.markPlayed(entry.key) }) else null,
                                     reducedMotion = reducedMotion,
-                                    showMetadata = entryShowsMetadata(entry, metadataIds),
+                                    showMetadata = entryShowsMetadata(entry, metadataIds) || (waveBridge.forkReply != null && entry.message.id == waveBridge.forkReply.messageId),
                                     showStreamingIndicator = showStreamingIndicator && entry.message.streaming,
                                     deliveryStatus = entryDeliveryStatus(entry, userDeliveryStatuses),
                                     shareTitle = threadShareTitle,
@@ -1578,7 +1697,7 @@ internal fun Conversation(
                                         entranceInitialProgress = entranceTracker.initialProgressFor(entry.key, entryEntranceStyle, entranceSnapshot),
                                         onEntranceRevealed = if (entryEntranceStyle != null) ({ entranceTracker.markPlayed(entry.key) }) else null,
                                         reducedMotion = reducedMotion,
-                                        showMetadata = entryShowsMetadata(entry, metadataIds),
+                                        showMetadata = entryShowsMetadata(entry, metadataIds) || (waveBridge.forkReply != null && entry.message.id == waveBridge.forkReply.messageId),
                                         showStreamingIndicator = showStreamingIndicator && entry.message.streaming,
                                         deliveryStatus = entryDeliveryStatus(entry, userDeliveryStatuses),
                                         shareTitle = threadShareTitle,
@@ -1691,7 +1810,19 @@ internal fun Conversation(
                             Box(if (reqTop > 0.dp) Modifier.padding(top = reqTop) else Modifier) {
                                 ProseBlock {
                                     if (readOnly) ReadOnlyRequestNotice(request)
-                                    else ConversationRequestRow(request, answerController, canSend, pendingAnswerUi.pendingIds, answerRequest, answerHandler, respond)
+                                    else ConversationRequestRow(
+                                        request = request,
+                                        answerController = answerController,
+                                        canSend = canSend,
+                                        answersPending = pendingAnswerUi.pendingIds,
+                                        answerRequest = answerRequest,
+                                        answerHandler = answerHandler,
+                                        respond = respond,
+                                        onDisplacedAnswers = { displaced ->
+                                            textHolder.displacedAnswers = textHolder.displacedAnswers + displaced
+                                            keepDisplacedAnswers()
+                                        },
+                                    )
                                 }
                             }
                         }
@@ -1843,6 +1974,12 @@ internal fun Conversation(
                     pendingComposerFocus = pendingComposerFocus,
                     onFocusRequestConsumed = { pendingComposerFocus = false },
                     sendMoveOn = LocalSendMoveOn.current,
+                    waveBridge = waveBridge,
+                    onDisplacedAnswers = { displaced ->
+                        textHolder.displacedAnswers = textHolder.displacedAnswers + displaced
+                        keepDisplacedAnswers()
+                    },
+                    answerDraftFullNotice = answerDraftFullNotice().takeIf { textHolder.displacedAnswers.isNotEmpty() && composerDrafts.loaded },
                 )
                 }),
             )
@@ -2640,6 +2777,13 @@ internal fun ConversationComposer(
     promptSuggestions: PromptSuggestionUi = PromptSuggestionUi(),
     /** `/side`: a start is in flight; the last failure to show; and how to start one with the question the composer holds. */
     sideInFlight: Boolean = false, sideNotice: String? = null, onStartSideChat: (String) -> Unit = {},
+    /** Resume operation in flight for this thread, and callback to resume an interrupted run or held queue. */
+    resumePending: Boolean = false,
+    onResume: (() -> Unit)? = null,
+    /** `/fork`: whether the thread can be forked now, whether fork/resume is busy, and callback returning true if started. */
+    forkAvailable: Boolean = false,
+    forkBusy: Boolean = false,
+    onFork: (() -> Boolean)? = null,
     /** Non-null holds every send (the primary button except Stop, steering and "Send now" of queued messages) and says why. */
     sendHeldNotice: String? = null,
     commandNotice: String? = null,
@@ -2693,14 +2837,49 @@ internal fun ConversationComposer(
     val sideQuestion = sideChatQuestion(fullText, state, draft != null)
     val hasAttachments = pendingAttachments.isNotEmpty()
     val sideBlockedByAttachments = sideQuestion != null && hasAttachments
+    // Keys pasted here wait outside the draft until the user saves them privately, pastes as text, or removes them.
+    val appPastedKeys = LocalPastedKeys.current
+    val pastedKeys = remember(appPastedKeys, draft != null, envId, state.selectedThreadId, state.canWrite, state.connection) {
+        if (draft != null) PastedKeysUi()
+        else appPastedKeys.forConversation(
+            envId,
+            state.selectedThreadId,
+            fresh = state.canWrite && state.connection == ConnectionStatus.Connected,
+        )
+    }
+    val keyOffer = pastedKeys.offer
+    val forkTyped = draft == null && keyOffer == null && !hasAttachments && isForkCommand(fullText)
     val resolved = if (sideQuestion != null) {
         ComposerButton(ComposerPrimary.Send, state.canWrite && !hasAttachments && sideQuestion.isNotBlank() && !sideInFlight && !waiting)
     } else {
         resolveComposerButton(state, draft != null, fullText, waiting, stopPending, hasAttachments = hasAttachments, compacting = compacting)
     }
-    val button = if (sendHeldNotice != null) heldComposerButton(resolved, state, stopPending) else resolved
+    val blank = fullText.isBlank() && !hasAttachments
+    val resumeButton = if (onResume != null && keyOffer == null && sendHeldNotice == null && !resumePending) {
+        resumeComposerButton(
+            resolved = resolved,
+            state = state,
+            isDraft = draft != null,
+            blank = blank,
+            waiting = waiting,
+            resumeBusy = queueBusy || !canWriteNow,
+        )
+    } else null
+    val button = when {
+        forkTyped -> ComposerButton(ComposerPrimary.Send, state.canWrite && !forkBusy && !waiting && !resumePending)
+        sendHeldNotice != null || keyOffer != null -> heldComposerButton(resolved, state, stopPending)
+        resumeButton != null -> resumeButton
+        resumePending -> heldComposerButton(resolved, state, stopPending)
+        else -> resolved
+    }
     val send: (FollowUpMode?) -> Unit = { mode ->
-        if (sideQuestion != null) {
+        if (forkTyped) {
+            if (onFork != null) {
+                if (onFork()) onFullText("")
+            } else {
+                onSend(mode)
+            }
+        } else if (sideQuestion != null) {
             if (!hasAttachments && sideQuestion.isNotBlank()) onStartSideChat(sideQuestion)
         } else {
             onSend(mode)
@@ -2726,7 +2905,36 @@ internal fun ConversationComposer(
     var dismissedSlash by remember { mutableStateOf<SlashTrigger?>(null) }
     var dismissedMention by remember { mutableStateOf<MentionTrigger?>(null) }
     fun edited(next: TextFieldValue) { dismissedSlash = null; dismissedMention = null; edit = next; caretStart = next.selection.start; caretEnd = next.selection.end; if (next.text != text) onText(next.text) }
-    val slashTrigger = if (state.canWrite && !waiting && value.selection.collapsed) detectSlashTrigger(value.text, value.selection.end) else null
+    /** Field edits: intercepts pasted API keys before they enter the persisted draft when private storage is available. */
+    fun typed(next: TextFieldValue) {
+        if (keyOffer != null) return
+        val paste = if (draft != null || state.selectedThreadId == null || !pastedKeys.canStore) null else pastedSecretsInEdit(value.text, next.text)
+        if (paste == null) {
+            edited(next)
+            return
+        }
+        val before = next.text.substring(0, paste.start)
+        val after = next.text.substring(paste.end)
+        val offer = PastedKeyOffer(
+            before = before,
+            rest = paste.text,
+            pasted = next.text.substring(paste.start, paste.end),
+            secrets = paste.secrets,
+            after = after,
+        )
+        pastedKeys.onOffer(offer)
+        val kept = offer.before + offer.rest + offer.after
+        val same = kept == text
+        edited(TextFieldValue(kept, TextRange(offer.before.length + offer.rest.length)))
+        if (same) onText(kept)
+    }
+    LaunchedEffect(keyOffer) {
+        if (keyOffer?.status == PastedKeyStatus.Saved && pastedKeys.onTake(keyOffer)) {
+            val (nextText, cursor) = keyOffer.withReferences(value.text)
+            edited(TextFieldValue(nextText, TextRange(cursor)))
+        }
+    }
+    val slashTrigger = if (state.canWrite && !waiting && keyOffer == null && value.selection.collapsed) detectSlashTrigger(value.text, value.selection.end) else null
     val slashMenuVisible = slashTrigger != null && slashTrigger != dismissedSlash
     val activeProjectPath = remember(state.projects, state.threads, state.selectedThreadId, draft) {
         activeWorkspaceCwd(state, draft)
@@ -2734,7 +2942,7 @@ internal fun ConversationComposer(
     val activeSlashProviderId = activeSlashProviderInstanceId(state, draft)
     val slashCommandsScanning = rememberProviderWorkspaceCommands(state, activeSlashProviderId, activeProjectPath, slashMenuVisible)
     val slashItems = rememberComposerSlashItems(slashTrigger, state, draft, hasAttachments, activeProjectPath)
-    val mentionTrigger = if (!slashMenuVisible && state.canWrite && !waiting && value.selection.collapsed) detectMentionTrigger(value.text, value.selection.end) else null
+    val mentionTrigger = if (!slashMenuVisible && state.canWrite && !waiting && keyOffer == null && value.selection.collapsed) detectMentionTrigger(value.text, value.selection.end) else null
     val activeMentionTrigger = mentionTrigger?.takeIf { it != dismissedMention }
     val menuSelection = remember { ComposerMenuSelectionState() }
     menuSelection.sync(slashTrigger, slashItems.size, activeMentionTrigger)
@@ -2742,8 +2950,18 @@ internal fun ConversationComposer(
         val trigger = activeMentionTrigger ?: return
         edited(applyMentionSelection(value, trigger, item.insertion))
     }
+    fun handleSlashFork() {
+        val trigger = slashTrigger ?: return
+        if (forkAvailable && !forkBusy && !hasAttachments && !waiting && onFork?.invoke() == true) {
+            edited(applySlashMenuSelection(value, trigger, ""))
+        }
+    }
     fun selectSlashItem(item: SlashMenuItem) {
         val trigger = slashTrigger ?: return
+        if (item.id == "slash:fork" && onFork != null) {
+            handleSlashFork()
+            return
+        }
         when (val action = item.action) {
             SlashMenuAction.OpenModelPicker -> {
                 edited(applySlashMenuSelection(value, trigger, ""))
@@ -2801,13 +3019,15 @@ internal fun ConversationComposer(
             shift = event.isShiftPressed, alt = event.isAltPressed, ctrl = event.isCtrlPressed, meta = event.isMetaPressed,
             hardware = isHardwareKeyboardEvent(native), composing = value.composition != null,
         )
-        when (composerEnterDecision(key, canSend = button.enabled && button.action != ComposerPrimary.Stop)) {
+        when (composerEnterDecision(key, canSend = button.enabled && button.action != ComposerPrimary.Stop && button.action != ComposerPrimary.Resume)) {
             ComposerEnterDecision.Ignore -> false
             ComposerEnterDecision.Swallow -> true
             // Ctrl+Shift+Enter while a turn runs sends the way the primary button does not (Steer <-> Queue); with no alternate it is the primary send.
             ComposerEnterDecision.Send -> { send((if (key.ctrl && key.shift) alternateFollowUp(button, state.canSteer && !compacting) else null) ?: button.action.followUp); true }
             ComposerEnterDecision.SendAndMoveOn -> {
-                if (sideQuestion != null) {
+                if (forkTyped) {
+                    send(null)
+                } else if (sideQuestion != null) {
                     if (!hasAttachments && sideQuestion.isNotBlank()) onStartSideChat(sideQuestion)
                 } else if (onSendAndMoveOn != null) {
                     onSendAndMoveOn(button.action.followUp)
@@ -2817,13 +3037,13 @@ internal fun ConversationComposer(
                 true
             }
             ComposerEnterDecision.Newline -> {
-                if (key.isDown) edited(value.withLineBreak())
+                if (key.isDown) typed(value.withLineBreak())
                 true
             }
         }
     }
     // Prompt suggestion: a ghost in the empty field's placeholder slot. Accepting writes it into the draft (never sends); see PromptSuggestionHint.kt.
-    val candidate = promptSuggestionCandidate(state, draft != null, fullText, waiting, canWriteNow, promptSuggestions.dismissed)
+    val candidate = if (keyOffer != null) null else promptSuggestionCandidate(state, draft != null, fullText, waiting, canWriteNow, promptSuggestions.dismissed)
     val hint = rememberSettledPromptSuggestion(candidate, promptSuggestions.appearDelayMs)
     val ghostOn = hint.shown
     val reducedMotion = rememberAnimationsOff()
@@ -2920,6 +3140,16 @@ internal fun ConversationComposer(
                 ComposerConnectingNotice(noticeStyle = noticeStyle)
             }
         }
+        if (resumePending && draft == null) {
+            Row(
+                Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("resume-pending-notice"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Md3MorphingLoadingIndicator(size = 13.dp, color = c.accent, animated = !reducedMotion)
+                Text(tr("Resuming thread…", "正在恢复对话…"), style = noticeStyle.copy(color = c.accent))
+            }
+        }
         if (sendHeldNotice != null && state.canWrite) Text(sendHeldNotice, Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("send-held-notice"), style = noticeStyle.copy(color = c.amber))
         if (attachmentError != null) Text(attachmentError, Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("attachment-error"), style = noticeStyle.copy(color = c.red))
         if (commandNotice != null) Text(commandNotice, Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("command-notice"), style = noticeStyle.copy(color = c.amber))
@@ -2932,7 +3162,42 @@ internal fun ConversationComposer(
             enter = if (reducedMotion) EnterTransition.None else expandVertically(TfMotion.ComposerStageSizeSpring) + fadeIn(TfMotion.ComposerStageFloatSpring),
             exit = if (reducedMotion) ExitTransition.None else shrinkVertically(TfMotion.ComposerStageSizeSpring) + fadeOut(tween(100)),
         ) {
-            QueuedMessagesStrip(state, canWriteNow && !queueBusy, onCancelQueued, onSteerQueued, onResumeQueue, canSendNow = canWriteNow && !queueBusy && sendHeldNotice == null, onEdit = extras.onEditQueuedMessage, onReorder = onReorderQueued)
+            QueuedMessagesStrip(
+                state = state,
+                canWrite = canWriteNow && !queueBusy,
+                onCancel = onCancelQueued,
+                onSteer = onSteerQueued,
+                onResume = onResume ?: onResumeQueue,
+                canSendNow = canWriteNow && !queueBusy && sendHeldNotice == null,
+                canResume = canWriteNow && !queueBusy && !resumePending && sendHeldNotice == null && keyOffer == null && !waiting,
+                onEdit = extras.onEditQueuedMessage,
+                onReorder = onReorderQueued,
+            )
+        }
+        val pastedKeyOfferSnapshot = remember(envId, composerKey) { object { var offer: PastedKeyOffer? = null } }
+        if (keyOffer != null) pastedKeyOfferSnapshot.offer = keyOffer
+        AnimatedVisibility(
+            visible = keyOffer != null,
+            enter = if (reducedMotion) EnterTransition.None else expandVertically(TfMotion.ComposerStageSizeSpring, expandFrom = Alignment.Bottom) + fadeIn(TfMotion.EffectsFastSpring),
+            exit = if (reducedMotion) ExitTransition.None else shrinkVertically(TfMotion.ComposerStageSizeSpring, shrinkTowards = Alignment.Bottom) + fadeOut(TfMotion.EffectsFastSpring),
+            label = "composer-pasted-key-banner",
+        ) {
+            val shownOffer = keyOffer ?: pastedKeyOfferSnapshot.offer
+            if (shownOffer != null) {
+                PastedKeyBanner(
+                    offer = shownOffer,
+                    ui = pastedKeys,
+                    onSave = pastedKeys.onSave,
+                    onKeepText = {
+                        if (pastedKeys.onTake(shownOffer)) {
+                            val (keptText, caret) = shownOffer.pastedAsText(value.text)
+                            edited(TextFieldValue(keptText, TextRange(caret)))
+                        }
+                    },
+                    onRemove = { pastedKeys.onTake(shownOffer) },
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
+            }
         }
         if (slashMenuVisible) SlashCommandMenu(
             slashItems,
@@ -2941,6 +3206,7 @@ internal fun ConversationComposer(
             onHoverIndex = { menuSelection.slashIndex = it },
             loading = slashCommandsScanning,
             providerLabel = activeSlashProviderLabel(state, activeSlashProviderId),
+            onFork = if (onFork != null) ::handleSlashFork else null,
         )
         ComposerMentionHost(
             trigger = activeMentionTrigger,
@@ -3209,7 +3475,8 @@ internal fun ConversationComposer(
                         )
                         ComposerBasicTextField(
                             value = value,
-                            onValueChange = ::edited,
+                            onValueChange = ::typed,
+                            readOnly = keyOffer != null,
                             maxLines = if (!composerExpanded) 1 else Int.MAX_VALUE,
                             baseTextStyle = MaterialTheme.typography.bodyLarge,
                             solidifyState = solidifyState,
@@ -3351,7 +3618,8 @@ internal fun ConversationComposer(
                                         canSteer = state.canSteer,
                                         stop = stop,
                                         onSend = send,
-                                        onSendAndMoveOn = if (sideQuestion == null) onSendAndMoveOn else null,
+                                        onResume = { onResume?.invoke() },
+                                        onSendAndMoveOn = if (sideQuestion == null && !forkTyped) onSendAndMoveOn else null,
                                         compactSize = 36.dp,
                                         onExpandFocus = {
                                             manualExpand = true
@@ -3429,7 +3697,8 @@ internal fun ConversationComposer(
                                 canSteer = state.canSteer,
                                 stop = stop,
                                 onSend = send,
-                                onSendAndMoveOn = if (sideQuestion == null) onSendAndMoveOn else null,
+                                onResume = { onResume?.invoke() },
+                                onSendAndMoveOn = if (sideQuestion == null && !forkTyped) onSendAndMoveOn else null,
                             )
                         }
                     }
@@ -3609,7 +3878,7 @@ private fun AuxiliaryStopButton(
     }
 }
 
-/** Stop, Send, Steer or Queue. Long press offers alternate follow-up delivery and/or Send-and-move-on when available. */
+/** Stop, Send, Steer, Queue or Resume. Long press offers alternate follow-up delivery and/or Send-and-move-on when available. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PrimaryComposerButton(
@@ -3617,6 +3886,7 @@ private fun PrimaryComposerButton(
     canSteer: Boolean,
     stop: () -> Unit,
     onSend: (FollowUpMode?) -> Unit,
+    onResume: () -> Unit = {},
     onSendAndMoveOn: ((FollowUpMode?) -> Unit)? = null,
     compactSize: androidx.compose.ui.unit.Dp? = null,
     onExpandFocus: (() -> Unit)? = null,
@@ -3639,6 +3909,7 @@ private fun PrimaryComposerButton(
         ComposerPrimary.Steer -> c.accent to c.onAccent
         ComposerPrimary.Queue -> c.accent to c.onAccent
         ComposerPrimary.Send -> c.accent to c.onAccent
+        ComposerPrimary.Resume -> c.accent to c.onAccent
     }
     val buttonColorSpec = remember(reducedMotion) {
         if (reducedMotion) tween<Color>(0)
@@ -3646,7 +3917,7 @@ private fun PrimaryComposerButton(
     }
     val animatedContainer by animateColorAsState(container, buttonColorSpec, label = "composer-btn-bg")
     val animatedContent by animateColorAsState(content, buttonColorSpec, label = "composer-btn-fg")
-    val canMoveOn = onSendAndMoveOn != null && button.enabled && button.action != ComposerPrimary.Stop
+    val canMoveOn = onSendAndMoveOn != null && button.enabled && button.action != ComposerPrimary.Stop && button.action != ComposerPrimary.Resume
     val hasLongPressMenu = (button.offersAlternate || canMoveOn) && button.enabled
     // The menu only makes sense while at least one long-press option is available.
     LaunchedEffect(hasLongPressMenu) { if (!hasLongPressMenu) menu = false }
@@ -3655,6 +3926,7 @@ private fun PrimaryComposerButton(
         ComposerPrimary.Steer -> tr("Steer message", "转向引导消息")
         ComposerPrimary.Queue -> tr("Queue message", "排队发送消息")
         ComposerPrimary.Stop -> tr("Stop", "停止")
+        ComposerPrimary.Resume -> tr("Resume thread", "恢复对话")
     }
     val longClickLabel = when {
         button.offersAlternate && canMoveOn -> tr("More send options", "更多发送选项")
@@ -3662,7 +3934,7 @@ private fun PrimaryComposerButton(
         canMoveOn -> tr("Send and open next", "发送并处理下一个")
         else -> null
     }
-    val expandOnTap = !button.enabled && button.action != ComposerPrimary.Stop && onExpandFocus != null
+    val expandOnTap = !button.enabled && button.action != ComposerPrimary.Stop && button.action != ComposerPrimary.Resume && onExpandFocus != null
     val expandDescription = tr("Expand input", "展开输入框")
     val buttonSize = compactSize ?: if (LocalConversationLayout.current.wide) 48.dp else 44.dp
     val buttonAlpha = if (button.enabled) 1f else if (expandOnTap) .65f else .4f
@@ -3689,15 +3961,21 @@ private fun PrimaryComposerButton(
                         }
                         if (!reducedMotion && button.action != ComposerPrimary.Stop) {
                             scope.launch {
-                                pressScale.snapTo(0.82f)
+                                pressScale.snapTo(if (button.action == ComposerPrimary.Resume) 0.86f else 0.82f)
                                 pressScale.animateTo(1f, spring(dampingRatio = 0.52f, stiffness = Spring.StiffnessMedium))
                             }
-                            scope.launch {
-                                sendLift.snapTo(-6f)
-                                sendLift.animateTo(0f, spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium))
+                            if (button.action != ComposerPrimary.Resume) {
+                                scope.launch {
+                                    sendLift.snapTo(-6f)
+                                    sendLift.animateTo(0f, spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium))
+                                }
                             }
                         }
-                        if (button.action == ComposerPrimary.Stop) stop() else onSend(button.action.followUp)
+                        when (button.action) {
+                            ComposerPrimary.Stop -> stop()
+                            ComposerPrimary.Resume -> onResume()
+                            else -> onSend(button.action.followUp)
+                        }
                     },
                 )) {
             Box(contentAlignment = Alignment.Center) {
@@ -3720,6 +3998,7 @@ private fun PrimaryComposerButton(
                         ComposerPrimary.Steer -> TfIcons.Steer
                         ComposerPrimary.Queue -> TfIcons.Queue
                         ComposerPrimary.Send -> TfIcons.Send
+                        ComposerPrimary.Resume -> TfIcons.Play
                     }
                     Icon(actionIcon, null, Modifier.size(22.dp).graphicsLayer { translationY = sendLift.value })
                 }
@@ -3769,6 +4048,7 @@ internal fun QueuedMessagesStrip(
     onSteer: (String) -> Unit,
     onResume: () -> Unit,
     canSendNow: Boolean = canWrite,
+    canResume: Boolean = canSendNow,
     onEdit: ((String, String) -> Unit)? = null,
     onReorder: (String, String?) -> Unit = { _, _ -> },
 ) {
@@ -3789,7 +4069,7 @@ internal fun QueuedMessagesStrip(
         Column(Modifier.padding(vertical = 4.dp)) {
             if (state.queueHeld) Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(tr("Queue paused", "队列已暂停"), Modifier.weight(1f), style = TrefoilType.meta, color = c.amber)
-                TextButton(onClick = onResume, enabled = canSendNow) { Text(tr("Resume", "恢复")) }
+                TextButton(onClick = onResume, enabled = canResume && state.canResumeThread) { Text(tr("Resume", "恢复")) }
             }
             Column(Modifier.heightIn(max = QUEUE_STRIP_MAX_HEIGHT).verticalScroll(rememberScrollState())) {
                 state.queuedMessages.forEachIndexed { index, queued ->
@@ -3797,7 +4077,7 @@ internal fun QueuedMessagesStrip(
                     val moves = queuedRunMoves(state.queuedMessages, index)
                     Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                         TelegramDeliveryTicks(UserMessageDeliveryStatus.SentToServer)
-                        Text(assistantCitationsToPlainText(queued.text), Modifier.weight(1f).padding(horizontal = 8.dp), style = TrefoilType.preview, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(pastedSecretReferencesToNames(assistantCitationsToPlainText(queued.text)), Modifier.weight(1f).padding(horizontal = 8.dp), style = TrefoilType.preview, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (moves != QueuedMoves.None) {
                             TfIconButton(TfIcons.ChevronUp, tr("Move queued message up", "上移排队消息"), { moves.up?.let { onReorder(queued.runId, it.beforeRunId) } }, Modifier.size(32.dp), enabled = canWrite && moves.up != null, iconSize = 16.dp)
                             TfIconButton(TfIcons.ChevronDown, tr("Move queued message down", "下移排队消息"), { moves.down?.let { onReorder(queued.runId, it.beforeRunId) } }, Modifier.size(32.dp), enabled = canWrite && moves.down != null, iconSize = 16.dp)
@@ -4881,12 +5161,18 @@ private fun ConversationRequestRow(
     answerRequest: RuntimeRequest?,
     answerHandler: (String, Map<String, List<String>>, Map<String, String>) -> Unit,
     respond: (String, String, Map<String, List<String>>) -> Unit,
+    onDisplacedAnswers: (List<String>) -> Unit = {},
 ) {
     RequestCard(
         request = request,
         enabled = answerController.canAnswer(request.id, canSend, answersPending),
         draft = answerController.draft(request.id),
-        onDraft = { change -> answerController.update(request.id, change) },
+        onDraft = { change ->
+            val before = answerController.draft(request.id)
+            answerController.update(request.id, change)
+            val displaced = displacedCustomAnswers(before, answerController.draft(request.id))
+            if (displaced.isNotEmpty()) onDisplacedAnswers(displaced)
+        },
         onSubmit = { answerController.submit(request, canSend, answersPending, answerHandler) },
         answering = answerRequest != null && request.id == answerRequest.id,
         respond = respond,
@@ -4951,6 +5237,9 @@ private fun ConversationBottomDock(
     pendingComposerFocus: Boolean,
     onFocusRequestConsumed: () -> Unit,
     sendMoveOn: SendMoveOnUi,
+    waveBridge: ConversationWaveBridge,
+    onDisplacedAnswers: (List<String>) -> Unit = {},
+    answerDraftFullNotice: String? = null,
 ) {
     Column(Modifier.windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))) {
         if (ConversationHandoffAndWorkspaceBars(state, readOnly, readOnlyNotice, draft, mcpSignIn, handoff, selectedHandoff, workspace, rawState.canWriteThreads, onOpenThread)) return@Column
@@ -5014,7 +5303,12 @@ private fun ConversationBottomDock(
                     QuickReplies(
                         requests = state.requests,
                         enabled = { req -> answerController.canAnswer(req.id, canSend, answersPending) },
-                        onChoose = { req, q, opt -> answerController.chooseQuickReply(req, q, opt, canSend, answersPending, answerHandler) },
+                        onChoose = { req, q, opt ->
+                            val before = answerController.draft(req.id)
+                            answerController.chooseQuickReply(req, q, opt, canSend, answersPending, answerHandler)
+                            val displaced = displacedCustomAnswers(before, answerController.draft(req.id))
+                            if (displaced.isNotEmpty()) onDisplacedAnswers(displaced)
+                        },
                     )
                 }
                 val sideChatSnapshot = remember(state.environment?.id, attachmentKey) { object { var chats: List<ThreadSummary> = sideChats } }
@@ -5088,6 +5382,8 @@ private fun ConversationBottomDock(
                             onSteerQueued = onSteerQueued,
                             onReorderQueued = onReorderQueued,
                             onResumeQueue = onResumeQueue,
+                            onDisplacedAnswers = onDisplacedAnswers,
+                            sideNotice = answerDraftFullNotice,
                         )
                     }
                 } else {
@@ -5099,7 +5395,13 @@ private fun ConversationBottomDock(
                                 queueBusy = stopKey(state.environment?.id, state.selectedThreadId) in queueOperationKeys,
                                 onCancelQueued = onCancelQueued, onSteerQueued = onSteerQueued, onReorderQueued = onReorderQueued, onResumeQueue = onResumeQueue,
                                 promptSuggestions = promptSuggestions, sideInFlight = sideChat.inFlight, sideNotice = sideNotice,
-                                onStartSideChat = onComposerSideChat, sendHeldNotice = WORKSPACE_MISSING_SEND_NOTICE.takeIf { workspaceHold },
+                                onStartSideChat = onComposerSideChat,
+                                resumePending = waveBridge.resumePending,
+                                onResume = waveBridge.onResume,
+                                forkAvailable = waveBridge.forkAvailable,
+                                forkBusy = waveBridge.forkBusy,
+                                onFork = waveBridge.triggerFork,
+                                sendHeldNotice = WORKSPACE_MISSING_SEND_NOTICE.takeIf { workspaceHold },
                                 commandNotice = commandUi.commandNotice, compacting = compacting,
                                 freshSessionArmed = commandUi.freshSessionArmed,
                                 onArmFreshSession = onComposerArmFreshSession,
@@ -5168,6 +5470,8 @@ private fun AnswerModeComposerSlot(
     onSteerQueued: (String) -> Unit,
     onReorderQueued: (String, String?) -> Unit,
     onResumeQueue: () -> Unit,
+    onDisplacedAnswers: (List<String>) -> Unit = {},
+    sideNotice: String? = null,
 ) {
     val answerDraftNow = controller.draft(request.id)
     val question = answerDraftNow.activeQuestion(request) ?: return
@@ -5177,9 +5481,15 @@ private fun AnswerModeComposerSlot(
     AnswerComposerBar(
         state = state,
         text = text,
-        onText = { typed -> controller.update(request.id) { it.withCustom(question, typed) } },
+        onText = { typed ->
+            val before = controller.draft(request.id)
+            controller.update(request.id) { it.withCustom(question, typed) }
+            val displaced = displacedCustomAnswers(before, controller.draft(request.id))
+            if (displaced.isNotEmpty()) onDisplacedAnswers(displaced)
+        },
         waiting = waiting,
         mode = mode,
+        sideNotice = sideNotice,
         onSetRuntimeMode = onSetRuntimeMode,
         onSetModel = onSetModel,
         onSetModelOption = onSetModelOption,
@@ -5194,6 +5504,7 @@ private fun AnswerComposerBar(
     onText: (String) -> Unit,
     waiting: Boolean,
     mode: AnswerComposerMode,
+    sideNotice: String? = null,
     onSetRuntimeMode: (RuntimeMode) -> Unit,
     onSetModel: (ModelOption) -> Unit,
     onSetModelOption: (String, Any) -> Unit,
@@ -5237,6 +5548,9 @@ private fun AnswerComposerBar(
     }
     val noticeStyle = TrefoilType.meta.copy(color = c.muted)
     ReadingDock(phoneHorizontal = 12.dp, top = if (compactHeight) 2.dp else 4.dp, bottom = if (compactHeight) 8.dp else 16.dp) {
+        if (sideNotice != null) {
+            Text(sideNotice, Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("side-chat-notice"), style = noticeStyle.copy(color = c.red))
+        }
         if (!state.canWrite) {
             val composerSyncing = conversationSyncing(state, isDraft = false) ||
                 state.connection == ConnectionStatus.Connecting ||
@@ -5670,12 +5984,14 @@ private fun ComposerBasicTextField(
     cursorBrush: Brush,
     onTextLayout: (TextLayoutResult) -> Unit,
     modifier: Modifier,
+    readOnly: Boolean = false,
     decorationBox: @Composable (@Composable () -> Unit) -> Unit,
 ) {
     val fieldColor = lerp(ghostColor, textColor, solidifyState.value)
     BasicTextField(
         value = value,
         onValueChange = onValueChange,
+        readOnly = readOnly,
         maxLines = maxLines,
         textStyle = baseTextStyle.copy(color = fieldColor),
         cursorBrush = cursorBrush,
@@ -5683,6 +5999,154 @@ private fun ComposerBasicTextField(
         modifier = modifier,
         decorationBox = decorationBox,
     )
+}
+
+/**
+ * Isolated holder bundling Wave 1 + Wave 2 conversation capabilities (thread resume, `/fork` & reply fork,
+ * workspace file links, and pasted-key send hold) so `Conversation(...)` stays well within K2 DFA limits.
+ */
+@Stable
+private class ConversationWaveBridge(
+    val resumePending: Boolean,
+    val onResume: (() -> Unit)?,
+    val forkAvailable: Boolean,
+    val forkBusy: Boolean,
+    val forkReply: ForkReply?,
+    val triggerFork: () -> Boolean,
+    val fileLinks: FileLinks?,
+    val pastedKeyHold: Boolean,
+)
+
+@Composable
+private fun rememberConversationWaveBridge(
+    state: ClientState,
+    draft: ThreadDraft?,
+    readOnly: Boolean,
+    selectedHandoff: ThreadHandoff?,
+    resumeOperationKeys: Set<String>,
+    onResumeThread: ((ThreadTarget, String) -> Unit)?,
+    onResumeQueue: () -> Unit,
+    onForkFromPoint: ((ThreadTarget, ThreadForkPoint) -> Unit)?,
+    onOpenFileDiff: ((TurnFile) -> Unit)?,
+    onOpenWorkspaceFile: ((String) -> Unit)?,
+    onForkNotice: (String) -> Unit,
+): ConversationWaveBridge {
+    val envId = state.environment?.id
+    val threadId = state.selectedThreadId
+    val isDraft = draft != null
+    val thread = remember(isDraft, state.threads, state.archived.threads, threadId) {
+        if (isDraft) null else state.findThread(threadId)
+    }
+    val project = remember(state.projects, state.archived.projects, draft?.projectId, thread?.projectId) {
+        state.findProject(draft?.projectId ?: thread?.projectId)
+    }
+    val cwd = remember(thread, project, state.projects, state.threads, threadId, draft) {
+        thread?.workspaceCwd(project)?.takeIf { it.isNotBlank() }
+            ?: activeWorkspaceCwd(state, draft).takeIf { it.isNotBlank() }
+    }
+    val parentFileLinks = LocalFileLinks.current
+    val hasLocalFileHandlers = !readOnly && !isDraft && (onOpenFileDiff != null || onOpenWorkspaceFile != null)
+    val latestOpenFileDiff by rememberUpdatedState(onOpenFileDiff)
+    val latestOpenWorkspaceFile by rememberUpdatedState(onOpenWorkspaceFile)
+    val localFileLinks = rememberFileLinks(
+        cwd = if (hasLocalFileHandlers) cwd else null,
+        checkpoints = state.checkpoints,
+        openDiff = { file ->
+            val diffOpener = latestOpenFileDiff
+            if (diffOpener != null) diffOpener(file) else latestOpenWorkspaceFile?.invoke(file.path)
+        },
+        openViewer = if (hasLocalFileHandlers) onOpenWorkspaceFile else null,
+    )
+    val resolvedFileLinks = localFileLinks ?: parentFileLinks
+
+    val resumePending = !readOnly && !isDraft && stopKey(envId, threadId) in resumeOperationKeys
+    val latestResumeThread by rememberUpdatedState(onResumeThread)
+    val latestResumeQueue by rememberUpdatedState(onResumeQueue)
+    val runResumeId = state.runResume?.takeIf { !it.blocked }?.runId
+    val onResume: (() -> Unit)? = remember(readOnly, isDraft, envId, threadId, runResumeId, onResumeThread != null, state.runResume == null, state.queueHeld) {
+        when {
+            readOnly || isDraft || envId == null || threadId == null -> null
+            runResumeId != null && onResumeThread != null -> ({
+                latestResumeThread?.invoke(ThreadTarget(envId, threadId), runResumeId)
+                Unit
+            })
+            state.runResume == null && state.queueHeld -> ({ latestResumeQueue() })
+            else -> null
+        }
+    }
+
+    val forkUi = LocalForkUi.current
+    val forkBusy = forkUi.state.busy || resumePending
+    val forkPoint = if (!readOnly && !isDraft) state.forkPoint else null
+    val forkSource = if (!readOnly && !isDraft && envId != null && threadId != null) ThreadTarget(envId, threadId) else null
+    val canForkNow = !readOnly && !isDraft && onForkFromPoint != null && forkAvailable(state, isDraft = false)
+    val latestState by rememberUpdatedState(state)
+    val latestOnFork by rememberUpdatedState(onForkFromPoint)
+    val latestOnForkNotice by rememberUpdatedState(onForkNotice)
+    val latestForkBusy by rememberUpdatedState(forkBusy)
+    fun dispatchFork(source: ThreadTarget?, point: ThreadForkPoint?): Boolean {
+        val handler = latestOnFork
+        if (readOnly || isDraft || latestForkBusy || handler == null || source == null || point == null ||
+            !forkAvailable(latestState, isDraft = false)
+        ) {
+            latestOnForkNotice(l10n(FORK_UNAVAILABLE, "无法从最后一条回复分叉对话。"))
+            return false
+        }
+        handler(source, point)
+        return true
+    }
+    val triggerFork: () -> Boolean = remember(readOnly, isDraft, forkSource, forkPoint) { { dispatchFork(forkSource, forkPoint) } }
+    val onForkReply: () -> Unit = remember(readOnly, isDraft, forkSource, forkPoint) { { dispatchFork(forkSource, forkPoint); Unit } }
+    val forkReply = if (!readOnly && !isDraft && onForkFromPoint != null &&
+        selectedHandoff?.closesComposer != true &&
+        thread?.isProviderNativeSubagentThread() != true &&
+        forkSource != null && forkPoint != null
+    ) {
+        ForkReply(
+            messageId = forkPoint.messageId,
+            enabled = canForkNow && !forkBusy,
+            onFork = onForkReply,
+        )
+    } else null
+
+    val appPastedKeys = LocalPastedKeys.current
+    val pastedKeyHold = remember(appPastedKeys, readOnly, isDraft, envId, threadId, state.canWrite, state.connection) {
+        !readOnly && !isDraft && appPastedKeys.forConversation(
+            envId,
+            threadId,
+            fresh = state.canWrite && state.connection == ConnectionStatus.Connected,
+        ).offer != null
+    }
+
+    return remember(resumePending, onResume, canForkNow, forkBusy, forkReply, triggerFork, resolvedFileLinks, pastedKeyHold) {
+        ConversationWaveBridge(
+            resumePending = resumePending,
+            onResume = onResume,
+            forkAvailable = canForkNow,
+            forkBusy = forkBusy,
+            forkReply = forkReply,
+            triggerFork = triggerFork,
+            fileLinks = resolvedFileLinks,
+            pastedKeyHold = pastedKeyHold,
+        )
+    }
+}
+
+/** Replays displaced custom answers into the message draft once drafts finish loading or room frees up. */
+@Composable
+private fun DisplacedAnswersEffect(
+    editorKey: ComposerDraftKey?,
+    draftsLoaded: Boolean,
+    textHolder: ComposerTextHolder,
+    onKeep: () -> Unit,
+) {
+    val latestKeep by rememberUpdatedState(onKeep)
+    val displaced = textHolder.displacedAnswers
+    LaunchedEffect(editorKey, draftsLoaded, displaced) {
+        if (displaced.isNotEmpty() && draftsLoaded) {
+            snapshotFlow { textHolder.text }.collect { latestKeep() }
+        }
+    }
 }
 
 private val AlwaysFalse: () -> Boolean = { false }

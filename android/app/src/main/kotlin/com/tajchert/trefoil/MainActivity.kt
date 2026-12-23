@@ -64,7 +64,9 @@ import com.tajchert.trefoil.ui.ConversationExtrasUi
 import com.tajchert.trefoil.ui.LocalConversationExtras
 import com.tajchert.trefoil.ui.LocalMcpSettings
 import com.tajchert.trefoil.ui.LocalMcpSignIn
+import com.tajchert.trefoil.ui.LocalPastedKeys
 import com.tajchert.trefoil.ui.LocalPromptTemplates
+import com.tajchert.trefoil.ui.pastedKeysUi
 import com.tajchert.trefoil.ui.LocalProviderUpdate
 import com.tajchert.trefoil.ui.LocalServerUpdate
 import com.tajchert.trefoil.ui.LocalThreadIcons
@@ -583,6 +585,31 @@ class MainActivity : ComponentActivity() {
         val sendsInFlight by model.sendsInFlight.collectAsStateWithLifecycle()
         val stopPending by model.stopPending.collectAsStateWithLifecycle()
         val queueOperations by model.queueOperationPending.collectAsStateWithLifecycle()
+        val resumePending by model.resumePending.collectAsStateWithLifecycle()
+        val pastedKeysState by model.pastedKeys.state.collectAsStateWithLifecycle()
+        val pastedKeys = remember(
+            pastedKeysState,
+            state.environment?.id,
+            state.selectedThreadId,
+            state.connection,
+            state.shellLive,
+            state.canWriteThreads,
+            state.pastedSecretFilesSupported,
+        ) {
+            pastedKeysUi(pastedKeysState, state, model.pastedKeys)
+        }
+        val onResumeThread = remember(model) {
+            { target: com.tajchert.trefoil.core.model.ThreadTarget, runId: String ->
+                lifecycleScope.launch { model.resumeThread(target, runId) }
+                Unit
+            }
+        }
+        val onForkFromPoint = remember(model) {
+            { source: com.tajchert.trefoil.core.model.ThreadTarget, point: com.tajchert.trefoil.core.model.ThreadForkPoint ->
+                lifecycleScope.launch { model.forkThread(source, point) }
+                Unit
+            }
+        }
         val sshHostKey by model.sshHostKey.collectAsStateWithLifecycle()
         val sshLogin by model.sshLogin.collectAsStateWithLifecycle()
         val connectionAttempt by model.connectionAttempt.collectAsStateWithLifecycle()
@@ -827,6 +854,7 @@ class MainActivity : ComponentActivity() {
                 canManageProviders = state.canManageProviders,
                 hostAnimationsPaused = hostAnimationsPaused,
             ) {
+                CompositionLocalProvider(LocalPastedKeys provides pastedKeys) {
                 TrefoilApp(
                     onThreadShown = onThreadShown,
                     onHtmlPreviewTheme = model::setHtmlPreviewTheme,
@@ -854,6 +882,9 @@ class MainActivity : ComponentActivity() {
                     onConsumeSendOutcome = model::consumeSendOutcome,
                     stopPendingKeys = stopPending,
                     queueOperationKeys = queueOperations,
+                    resumeOperationKeys = resumePending,
+                    onResumeThread = onResumeThread,
+                    onForkFromPoint = onForkFromPoint,
                     sendOutcomes = sendOutcomes,
                     sendsInFlight = sendsInFlight,
                     onStop = model::stopThread,
@@ -948,6 +979,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 }
+                }
             }
         }
     }
@@ -1032,14 +1064,36 @@ private fun ProvideStandardLocals(
     hostAnimationsPaused: Boolean,
     content: @Composable () -> Unit,
 ) {
-    val conversationExtrasUi = remember(model) {
+    val conversationExtrasUi = remember(model, environmentId, connection) {
+        val boundEnvironmentId = environmentId
+        val boundConnected = connection == com.tajchert.trefoil.core.model.ConnectionStatus.Connected
         ConversationExtrasUi(
             onSetRuntimeMode = model::setRuntimeMode,
             onSetInteractionMode = model::setInteractionMode,
             onApproveProposedPlan = model::approveProposedPlan,
-            onAnswerSecretRequest = model::answerSecretRequest,
+            onAnswerSecretRequest = { threadId, itemId, answer ->
+                if (!boundConnected || boundEnvironmentId == null) {
+                    Result.failure(
+                        com.tajchert.trefoil.core.model.SecretRequestRefused(
+                            com.tajchert.trefoil.ui.l10n("Reconnect to answer this request.", "请重新连接后再提交此凭证请求。"),
+                        ),
+                    )
+                } else {
+                    model.answerSecretRequest(boundEnvironmentId, threadId, itemId, answer)
+                }
+            },
             onAnswerLinkRequest = model::answerLinkRequest,
-            onAnswerFeedbackRequest = model::answerFeedbackRequest,
+            onAnswerFeedbackRequest = { threadId, itemId, send, includeConversation ->
+                if (!boundConnected || boundEnvironmentId == null) {
+                    Result.failure(
+                        com.tajchert.trefoil.core.model.FeedbackRequestRefused(
+                            com.tajchert.trefoil.ui.l10n("Reconnect to answer this feedback request.", "请重新连接后再提交此反馈请求。"),
+                        ),
+                    )
+                } else {
+                    model.answerFeedbackRequest(boundEnvironmentId, threadId, itemId, send, includeConversation)
+                }
+            },
             onRespondWithFeedback = model::respondWithFeedback,
             onDismissUserInput = model::dismissUserInput,
             onRespondChildApproval = model::respondChildApproval,

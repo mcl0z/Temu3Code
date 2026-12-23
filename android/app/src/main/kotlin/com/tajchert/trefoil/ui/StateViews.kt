@@ -24,8 +24,9 @@ private val ComposerOtherMarker = listOf(ConversationMessage("composer-view:othe
  * `threads` keeps only the selected thread. Timeline-only fields are blanked so streamed deltas
  * do not trigger composer recompositions.
  *
- * Wave 1A fields (`addProjectConfig`, `projectClones`, `projectClonesLoaded`, `canReadFiles`) are
- * intentionally kept (passed through by `copy(...)`) so callers reading them never lose state.
+ * Wave 1A/1B fields (`addProjectConfig`, `projectClones`, `projectClonesLoaded`, `canReadFiles`,
+ * `pastedSecretFilesSupported`) are intentionally kept (passed through by `copy(...)`) so callers
+ * reading them never lose state.
  */
 internal fun ClientState.composerView(): ClientState {
     val marker = when {
@@ -50,6 +51,7 @@ internal fun ClientState.composerView(): ClientState {
         hostPressure = null,
         contextWindow = null,
         olderSettled = null,
+        familiesRead = null,
         settlementUndo = null,
     )
 }
@@ -59,8 +61,9 @@ internal fun ClientState.composerView(): ClientState {
  * keeps the shell (projects, threads, connection, capabilities) and blanks selected-thread
  * conversation fields so streaming replies do not recompose the list.
  *
- * Wave 1A fields (`addProjectConfig`, `projectClones`, `projectClonesLoaded`, `canReadFiles`) are
- * intentionally kept (passed through by `copy(...)`) so callers reading them never lose state.
+ * Wave 1A/1B fields (`addProjectConfig`, `projectClones`, `projectClonesLoaded`, `canReadFiles`,
+ * `pastedSecretFilesSupported`) are intentionally kept (passed through by `copy(...)`) so callers
+ * reading them never lose state.
  */
 internal fun ClientState.threadListView(): ClientState = copy(
     messages = emptyList(),
@@ -73,6 +76,8 @@ internal fun ClientState.threadListView(): ClientState = copy(
     backgroundWork = emptyList(),
     queuedMessages = emptyList(),
     queueHeld = false,
+    runResume = null,
+    forkPoint = null,
     checkpoints = emptyList(),
     threadPullRequests = emptyList(),
     threadHistory = ThreadHistoryState(),
@@ -82,4 +87,5 @@ internal fun ClientState.threadListView(): ClientState = copy(
     activeRunId = null,
     canSteer = false,
     canStop = false,
+    familiesRead = null,
 )

@@ -26,12 +26,17 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.tajchert.trefoil.core.model.SecretRequest
 import com.tajchert.trefoil.core.model.SecretRequestAnswer
 import com.tajchert.trefoil.core.model.SecretRequestStatus
 import com.tajchert.trefoil.core.model.secretRequestLink
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import kotlinx.coroutines.launch
+
+/** JavaScript `trim()`: strips Unicode whitespace and BOM (`\uFEFF`), matching the server check. */
+private fun String.trimSecretEdge(): String = trim { it.isWhitespace() || it == '\uFEFF' }
 
 private data class SecretInputSpec(
     val key: String,
@@ -52,15 +57,23 @@ internal fun SecretRequestCard(
     modifier: Modifier = Modifier,
 ) {
     val c = Tf.colors
-    if (request.actionable) {
+    // Unknown delivery mode stays a plain status row instead of promising the value is hidden.
+    val deliveryKnown = request.delivery == null || request.delivery == "file"
+    if (request.actionable && deliveryKnown) {
         PendingSecretRequestCard(request = request, readOnly = readOnly, modifier = modifier)
         return
     }
-    val (icon, statusLabel) = when (request.status) {
-        SecretRequestStatus.Pending -> TfIcons.Lock to tr("Waiting for an answer in the original thread", "等待在原对话中填写")
-        SecretRequestStatus.Saved -> TfIcons.Check to tr("Saved securely and kept private", "已安全保存并保密")
-        SecretRequestStatus.Declined -> TfIcons.Close to tr("Declined", "已拒绝")
-        SecretRequestStatus.Cancelled -> TfIcons.Close to tr("Request ended", "请求已结束")
+    val (icon, statusLabel) = when {
+        request.actionable && !deliveryKnown ->
+            TfIcons.Lock to tr("Unsupported secret delivery on this client", "当前客户端暂不支持此凭证传递方式")
+        request.status == SecretRequestStatus.Pending ->
+            TfIcons.Lock to tr("Waiting for an answer in the original thread", "等待在原对话中填写")
+        request.status == SecretRequestStatus.Saved ->
+            TfIcons.Check to tr("Saved securely and kept private", "已安全保存并保密")
+        request.status == SecretRequestStatus.Declined ->
+            TfIcons.Close to tr("Declined", "已拒绝")
+        else ->
+            TfIcons.Close to tr("Request ended", "请求已结束")
     }
     Row(
         modifier = modifier
@@ -90,6 +103,7 @@ private fun PendingSecretRequestCard(
 ) {
     val c = Tf.colors
     val extras = LocalConversationExtras.current
+    val activeThreadId = LocalActiveThreadId.current
     val uriHandler = LocalUriHandler.current
     val scope = rememberCoroutineScope()
 
@@ -120,19 +134,27 @@ private fun PendingSecretRequestCard(
     val link = remember(request.url, request.reason) { secretRequestLink(request) }
     val focusRequesters = remember(request.itemId, inputs.size) { List(inputs.size) { FocusRequester() } }
     // Keep typed secrets in memory only (never rememberSaveable) so they never serialize into saved instance state.
-    val values = remember(request.itemId) { mutableStateMapOf<String, String>() }
-    val revealed = remember(request.itemId) { mutableStateMapOf<String, Boolean>() }
-    var submitting by remember(request.itemId) { mutableStateOf(false) }
-    var error by remember(request.itemId) { mutableStateOf<String?>(null) }
+    val values = remember(request.itemId, request.threadId) { mutableStateMapOf<String, String>() }
+    val revealed = remember(request.itemId, request.threadId) { mutableStateMapOf<String, Boolean>() }
+    // Mask any revealed secrets before the app can appear in the OS Recents switcher.
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { revealed.clear() }
+    var submitting by remember(request.itemId, request.threadId) { mutableStateOf(false) }
+    var error by remember(request.itemId, request.threadId) { mutableStateOf<String?>(null) }
 
-    val canAnswer = !readOnly && extras.onAnswerSecretRequest != null
-    val allFilled = inputs.all { spec -> values[spec.key].orEmpty().trim().isNotEmpty() }
+    val sameThread = activeThreadId == null || activeThreadId == request.threadId
+    val canAnswer = !readOnly && sameThread && extras.onAnswerSecretRequest != null
+    val allFilled = inputs.all { spec -> values[spec.key].orEmpty().trimSecretEdge().isNotEmpty() }
 
     val fallbackError = tr("Could not answer the request. Try again.", "无法提交该请求，请重试。")
+    val threadChangedError = tr("Open the original thread to answer this request.", "请回到原对话后再提交此凭证请求。")
 
     fun submitAnswer(answer: SecretRequestAnswer) {
         val handler = extras.onAnswerSecretRequest ?: return
         if (submitting || !canAnswer) return
+        if (activeThreadId != null && activeThreadId != request.threadId) {
+            error = threadChangedError
+            return
+        }
         submitting = true
         error = null
         // Clear fields while in-flight to discourage password managers from offering login save prompts; restore on failure.
@@ -151,7 +173,7 @@ private fun PendingSecretRequestCard(
     }
 
     fun submitSave() {
-        val snapshot = inputs.associate { it.key to values[it.key].orEmpty().trim() }
+        val snapshot = inputs.associate { it.key to values[it.key].orEmpty().trimSecretEdge() }
         if (snapshot.values.any { it.isEmpty() }) return
         val answer = if (!multiple) {
             SecretRequestAnswer.SaveSecret(snapshot[""].orEmpty())
@@ -240,10 +262,14 @@ private fun PendingSecretRequestCard(
 
             if (!canAnswer) {
                 Text(
-                    text = tr(
-                        "Reconnect with write access to answer this secret request.",
-                        "需要保持可写连接才能提交此凭证请求。",
-                    ),
+                    text = if (!sameThread) {
+                        threadChangedError
+                    } else {
+                        tr(
+                            "Reconnect with write access to answer this secret request.",
+                            "需要保持可写连接才能提交此凭证请求。",
+                        )
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = c.muted,
                 )

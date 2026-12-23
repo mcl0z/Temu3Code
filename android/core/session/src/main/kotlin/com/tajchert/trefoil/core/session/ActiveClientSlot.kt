@@ -192,6 +192,8 @@ class ActiveClientSlot(
     override suspend fun steerQueuedMessage(runId: String) = client.steerQueuedMessage(runId)
     override suspend fun reorderQueuedMessage(runId: String, beforeRunId: String?) = client.reorderQueuedMessage(runId, beforeRunId)
     override suspend fun resumeQueue() = client.resumeQueue()
+    override suspend fun resumeQueue(target: ThreadTarget) = client.resumeQueue(target)
+    override suspend fun resumeThread(target: ThreadTarget, runId: String) = client.resumeThread(target, runId)
     override suspend fun stopSubagent(subagentId: String) = client.stopSubagent(subagentId)
     override suspend fun respond(requestId: String, decision: String, answers: Map<String, List<String>>) = client.respond(requestId, decision, answers)
     override suspend fun respond(requestId: String, decision: String, answers: Map<String, List<String>>, feedback: String?) =
@@ -209,6 +211,10 @@ class ActiveClientSlot(
     override suspend fun approveProposedPlan(planId: String?, planMarkdown: String) = client.approveProposedPlan(planId, planMarkdown)
     override suspend fun answerSecretRequest(threadId: String, turnItemId: String, answer: SecretRequestAnswer) =
         client.answerSecretRequest(threadId, turnItemId, answer)
+    override suspend fun answerSecretRequest(environmentId: String, threadId: String, itemId: String, answer: SecretRequestAnswer) =
+        client.answerSecretRequest(environmentId, threadId, itemId, answer)
+    override suspend fun storePastedSecret(environmentId: String, threadId: String, value: String) =
+        client.storePastedSecret(environmentId, threadId, value)
     override suspend fun answerLinkRequest(threadId: String, turnItemId: String, answer: LinkRequestAnswer) =
         client.answerLinkRequest(threadId, turnItemId, answer)
     override suspend fun listPeerLinks() = client.listPeerLinks()
@@ -217,6 +223,8 @@ class ActiveClientSlot(
     override suspend fun mintPeerPairingCode(access: PeerLinkAccess) = client.mintPeerPairingCode(access)
     override suspend fun answerFeedbackRequest(threadId: String, turnItemId: String, send: Boolean, includeConversation: Boolean) =
         client.answerFeedbackRequest(threadId, turnItemId, send, includeConversation)
+    override suspend fun answerFeedbackRequest(environmentId: String, threadId: String, itemId: String, send: Boolean, includeConversation: Boolean) =
+        client.answerFeedbackRequest(environmentId, threadId, itemId, send, includeConversation)
     override suspend fun setModel(model: ModelOption) = client.setModel(model)
     override suspend fun setModelOption(id: String, value: Any) = client.setModelOption(id, value)
     override suspend fun setModelFavorite(key: ModelKey, favorite: Boolean) = client.setModelFavorite(key, favorite)
@@ -242,6 +250,7 @@ class ActiveClientSlot(
     override fun closeInspector() = client.closeInspector()
     override suspend fun startSideChat(question: String) = client.startSideChat(question)
     override suspend fun forkThread(runId: String?) = client.forkThread(runId)
+    override suspend fun forkThread(source: ThreadTarget, point: ThreadForkPoint) = client.forkThread(source, point)
     override suspend fun handoffOptions(threadId: String) = client.handoffOptions(threadId)
     override suspend fun startHandoff(threadId: String, environmentId: String, projectId: String?, turnItemId: String?) =
         client.startHandoff(threadId, environmentId, projectId, turnItemId)

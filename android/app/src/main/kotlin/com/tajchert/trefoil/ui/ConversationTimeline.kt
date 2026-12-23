@@ -211,6 +211,8 @@ private val ConversationEntry.runId: String? get() = when (this) {
 
 private val interruptKinds = setOf("run_interrupt_request", "run_interrupt_result")
 private val failedToolStatuses = setOf("error", "failed", "failure", "declined")
+private val ToolActivity.isInlineRequestCard: Boolean
+    get() = secretRequest != null || linkRequest != null || feedbackRequest != null
 
 /**
  * Fold settled successful responses (T3 `deriveTurnFolds`). Settled failed/interrupted/cancelled runs are left
@@ -243,7 +245,8 @@ internal fun foldConversationTimeline(
         val final = finalByRun[runId]
         runId != activeRunId && final != null &&
             runEntries.filterIsInstance<ConversationEntry.Message>().none { it.message.streaming } &&
-            work.none { it.isRunning || it.kind in interruptKinds } &&
+            // A request card waits for the user, not for work, and stays visible beside a fold.
+            work.none { (it.isRunning && !it.isInlineRequestCard) || it.kind in interruptKinds } &&
             // Legacy snapshots lack runs. Settled tool work plus a terminal reply is evidence of success, unless a top-level
             // provider error failed the response.
             (if (run != null) run.status in successStatuses && run.completedAt != null

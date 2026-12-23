@@ -200,6 +200,7 @@ internal fun rememberComposerSlashItems(
     cwd: String,
 ): List<SlashMenuItem> {
     val templates = LocalPromptTemplates.current.templates
+    val canFork = !hasAttachments && forkAvailable(state, draft != null)
     return remember(
         slashTrigger,
         state.providerCommands,
@@ -212,6 +213,7 @@ internal fun rememberComposerSlashItems(
         state.selectedThreadId,
         state.messages,
         state.canWrite,
+        canFork,
         draft,
         hasAttachments,
         cwd,
@@ -262,6 +264,7 @@ internal fun buildSlashMenuItems(
 
     val canClear = !isDraft && state.messages.isNotEmpty()
     val hasCompactableConversation = !isDraft && state.messages.isNotEmpty()
+    val canFork = !hasAttachments && forkAvailable(state, isDraft)
     val items = mutableListOf<SlashMenuItem>()
     items += SlashMenuItem(
         id = "slash:model",
@@ -299,12 +302,23 @@ internal fun buildSlashMenuItems(
             action = SlashMenuAction.InsertText("/btw "),
         )
     }
+    if (atStart && canFork) {
+        items += SlashMenuItem(
+            id = "slash:fork",
+            category = SlashMenuCategory.BuiltIn,
+            matchName = "fork",
+            label = "/fork",
+            description = l10n("Fork from the last response", "从上一条回复分叉新对话"),
+            action = SlashMenuAction.InsertText("/fork"),
+        )
+    }
     if (atStart) {
         val reserved = buildSet {
             add("model")
             add("side")
             add("btw")
             if (canClear) add("clear")
+            if (canFork) add("fork")
         }
         val seen = mutableSetOf<String>()
         resolvedSlashCommands.forEach { cmd ->
@@ -393,6 +407,7 @@ internal fun SlashCommandMenu(
     onHoverIndex: ((Int) -> Unit)? = null,
     loading: Boolean = false,
     providerLabel: String? = null,
+    onFork: (() -> Unit)? = null,
 ) {
     val c = Tf.colors
     val shape = RoundedCornerShape(16.dp)
@@ -494,7 +509,9 @@ internal fun SlashCommandMenu(
                                 )
                                 .focusRing(rowShape)
                                 .handPointer()
-                                .clickable(role = Role.Button, onClick = { onSelect(item) })
+                                .clickable(role = Role.Button, onClick = {
+                                    if (item.id == "slash:fork" && onFork != null) onFork() else onSelect(item)
+                                })
                                 .padding(start = 6.dp, end = 10.dp, top = 8.dp, bottom = 8.dp)
                                 .testTag("slash-command-item:${item.id}"),
                             verticalAlignment = Alignment.CenterVertically,
@@ -573,6 +590,7 @@ internal fun SlashCommandMenu(
 private fun slashItemIcon(item: SlashMenuItem): ImageVector = when {
     item.id == "slash:model" -> TfIcons.Sparkle
     item.id == "slash:clear" -> TfIcons.Refresh
+    item.id == "slash:fork" -> TfIcons.Fork
     item.id == "slash:side" || item.id == "slash:btw" -> TfIcons.Agents
     item.category == SlashMenuCategory.Skill -> TfIcons.Bolt
     item.category == SlashMenuCategory.Template -> TfIcons.Quote

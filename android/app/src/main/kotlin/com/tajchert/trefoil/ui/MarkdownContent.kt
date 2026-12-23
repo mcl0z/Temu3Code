@@ -1,5 +1,6 @@
 package com.tajchert.trefoil.ui
 
+import com.tajchert.trefoil.core.model.unwrapLinkDestination
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -722,6 +723,7 @@ private fun AnnotatedString.Builder.appendInline(
     codeFont: FontFamily = TrefoilType.codeFontFamily,
     mutedTone: Boolean = false,
     linkRanges: MutableList<InlineAnnotatedCache.LinkSpan>? = null,
+    files: FileLinks? = null,
     onLink: (String) -> Unit,
 ) {
     if (!hasInlineSyntax(text)) {
@@ -751,18 +753,26 @@ private fun AnnotatedString.Builder.appendInline(
     inlineRegex.findAll(text).forEach { m ->
         append(text.substring(cursor, m.range.first))
         val g = m.groups
-        fun inner(s: String) = appendInline(s, c, codeSize, codeBg, codeFont, mutedTone, linkRanges, onLink)
+        fun inner(s: String) = appendInline(s, c, codeSize, codeBg, codeFont, mutedTone, linkRanges, files, onLink)
         when {
             g[1] != null -> append(g[1]!!.value)
             g[2] != null -> withStyle(tonedCodeStyle(g[2]!!.value)) { append(g[2]!!.value) }
             g[3] != null -> {
                 val label = g[3]!!.value
-                val url = (g[4] ?: g[5])!!.value
+                val url = unwrapLinkDestination((g[4] ?: g[5])!!.value)
                 if (isSafeLink(url)) {
                     recordOrAppendLink(url) { inner(label) }
-                } else if (url.startsWith("/") || url.startsWith("file://", true) || (label.contains('.') && fileExtensionPattern.matches(label.trim()))) {
-                    withStyle(tonedCodeStyle(label)) { append(label) }
-                } else inner(label)
+                } else {
+                    val file = files?.resolve?.invoke(url)
+                    // A file link opens in the app; it never reaches [onLink], which hands links to the platform.
+                    if (file != null) {
+                        appendLink(file, c, { files.open(file) }) { inner(label) }
+                    } else if (url.startsWith("/") || url.startsWith("file://", true) || (label.contains('.') && fileExtensionPattern.matches(label.trim()))) {
+                        withStyle(tonedCodeStyle(label)) { append(label) }
+                    } else {
+                        inner(label)
+                    }
+                }
             }
             g[6] != null -> g[6]!!.value.let { url ->
                 recordOrAppendLink(url) { append(url) }
@@ -806,13 +816,16 @@ private fun rememberInline(
     val codeFont = LocalCodeFontFamily.current
     val weightOffset = LocalFontWeightOffset.current
     val currentUri by rememberUpdatedState(LocalUriHandler.current)
+    val files = LocalFileLinks.current
     val paletteHash = remember(c) { c.hashCode() }
     val codeSizeSp = codeSize.value
     val codeBgArgb = codeBg.toArgb()
     val codeFontHash = remember(codeFont) { codeFont.hashCode() }
-    return remember(text, paletteHash, codeSizeSp, codeBgArgb, codeFontHash, mutedTone, weightOffset) {
+    return remember(text, paletteHash, codeSizeSp, codeBgArgb, codeFontHash, mutedTone, weightOffset, files) {
         val openLink: (String) -> Unit = { url -> runCatching { currentUri.openUri(url) } }
-        val cacheKey = if (text.length <= INLINE_ANNOTATED_CACHE_MAX_LENGTH) {
+        // Bypass the shared inline template cache when file links could resolve differently per conversation.
+        val mayContainFileLinks = files != null && text.contains("](")
+        val cacheKey = if (!mayContainFileLinks && text.length <= INLINE_ANNOTATED_CACHE_MAX_LENGTH) {
             InlineAnnotatedCache.Key(
                 text = text,
                 paletteHash = paletteHash,
@@ -857,6 +870,7 @@ private fun rememberInline(
                     codeBg = codeBg,
                     codeFont = codeFont,
                     mutedTone = mutedTone,
+                    files = files,
                     onLink = openLink,
                 )
             }

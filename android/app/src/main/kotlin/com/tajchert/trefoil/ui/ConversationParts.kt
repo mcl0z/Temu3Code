@@ -593,31 +593,39 @@ private fun AssistantMessageActionBar(
                     tint = c.muted,
                 )
             }
-            val forking = LocalAssistantForking.current
-            val forkRunId = message.runId?.trim()?.takeIf { it.isNotEmpty() }
-            if (forking.onForkFromRun != null && forkRunId != null && !message.streaming) {
-                val isThisForking = forking.busyRunId == forkRunId
-                val anyForking = forking.busyRunId != null
-                if (isThisForking) {
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .testTag("fork-message-busy-${message.id}"),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        WorkingSpinner(size = 14.dp, color = c.accent)
+            val forkReply = LocalForkReply.current?.takeIf { it.messageId == message.id }
+            if (forkReply != null && !message.streaming) {
+                ForkReplyButton(
+                    reply = forkReply,
+                    inFlight = LocalForkUi.current.state.inFlight,
+                )
+            } else {
+                val forking = LocalAssistantForking.current
+                val forkRunId = message.runId?.trim()?.takeIf { it.isNotEmpty() }
+                if (forking.onForkFromRun != null && forkRunId != null && !message.streaming) {
+                    val isThisForking = forking.busyRunId == forkRunId
+                    val anyForking = forking.busyRunId != null
+                    if (isThisForking) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .testTag("fork-message-busy-${message.id}"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            WorkingSpinner(size = 14.dp, color = c.accent)
+                        }
+                    } else {
+                        TfIconButton(
+                            icon = TfIcons.Fork,
+                            label = tr("Fork from this response", "从此处分叉会话"),
+                            onClick = { forking.onForkFromRun.invoke(forkRunId) },
+                            enabled = !anyForking,
+                            iconSize = 15.dp,
+                            tint = if (anyForking) c.muted.copy(alpha = 0.4f) else c.muted,
+                            tooltip = tr("Fork from this response", "从此处分叉会话"),
+                            modifier = Modifier.testTag("fork-message-${message.id}"),
+                        )
                     }
-                } else {
-                    TfIconButton(
-                        icon = TfIcons.Fork,
-                        label = tr("Fork from this response", "从此处分叉会话"),
-                        onClick = { forking.onForkFromRun.invoke(forkRunId) },
-                        enabled = !anyForking,
-                        iconSize = 15.dp,
-                        tint = if (anyForking) c.muted.copy(alpha = 0.4f) else c.muted,
-                        tooltip = tr("Fork from this response", "从此处分叉会话"),
-                        modifier = Modifier.testTag("fork-message-${message.id}"),
-                    )
                 }
             }
         }

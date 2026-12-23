@@ -263,7 +263,7 @@ class TrefoilViewModel internal constructor(
                 val preview = if (cached != null && cached.first == d.text) {
                     cached.second
                 } else {
-                    val computed = assistantCitationsToPlainText(d.text)
+                    val computed = pastedSecretReferencesToNames(assistantCitationsToPlainText(d.text))
                         .lineSequence()
                         .map { it.trim() }
                         .firstOrNull { it.isNotEmpty() }
@@ -309,6 +309,13 @@ class TrefoilViewModel internal constructor(
     private val queueGuard = QueueOperationGuard(StopGuard(android.os.SystemClock::elapsedRealtime))
     /** Threads (see [stopKey]) with a queue operation in flight; the queue strip disables its controls for them. */
     internal val queueOperationPending: StateFlow<Set<String>> = queueGuard.pending
+    /** Keys whose latest queue operation is a Resume; paired with [queueGuard.pending] via [resumePending]. */
+    private val resumeKeys = MutableStateFlow(emptySet<String>())
+    private fun resuming(key: String) = key in resumeKeys.value && key in queueGuard.pending.value
+    /** The part of [queueOperationPending] that is a Resume: the composer holds its sends for it, so two messages never race. */
+    internal val resumePending: StateFlow<Set<String>> =
+        combine(queueGuard.pending, resumeKeys) { pending, resumes -> pending intersect resumes }
+            .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
     /** Unsent new conversation; while non-null the UI shows the draft instead of the selected thread. */
     val draft: StateFlow<ThreadDraft?> = drafts.draft
     /** "Thread started; the issue was not linked": its action sends one new explicit link, never an automatic resend. */
@@ -2458,6 +2465,8 @@ class TrefoilViewModel internal constructor(
             var uploaded = emptyList<UploadedAttachment>()
             val failure = if (current.environment?.id != submission.environmentId || current.selectedThreadId != submission.threadId) {
                 "The conversation changed before the message was sent. Send it again."
+            } else if (resuming(stopKey(submission.environmentId, submission.threadId))) {
+                l10n("The thread is being resumed. Send the message again in a moment.", "对话正在恢复中，请稍后再发送消息。")
             } else try {
                 val envId = submission.environmentId
                 if (submission.attachments.isNotEmpty() && envId != null) {
@@ -2486,6 +2495,31 @@ class TrefoilViewModel internal constructor(
     }
     /** Thread moves to linked machines (`threadHandoff.*`); each start or answer is a counted mutation, sent once. */
     val handoff = HandoffController(viewModelScope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } }, notify = { _notice.value = it })
+    /** Keys pasted into a composer, until the user saves them privately or keeps them as text; each save is a counted mutation, sent once. */
+    val pastedKeys = PastedKeysController(viewModelScope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } })
+    init {
+        // Safely migrate unsent text reply drafts when a thread moves to another saved machine.
+        // Local `_composerAttachments` / `sendWithAttachments` remain untouched.
+        viewModelScope.launch {
+            composerDraftStore.storedRead.first { it }
+            val departed = clientSlot.state.distinctUntilChanged { a, b ->
+                a.threads === b.threads && a.selectedThreadHandoff == b.selectedThreadHandoff &&
+                    a.selectedThreadId == b.selectedThreadId && a.environment?.id == b.environment?.id &&
+                    a.connection == b.connection && a.shellLive == b.shellLive
+            }.map(::departedReplies).distinctUntilChanged()
+            val waitingKeys = composerDraftStore.drafts.map { it.keys }.distinctUntilChanged()
+            val savedMachineIds = _environments.map { saved -> saved.mapTo(HashSet()) { it.id } }
+            combine(departed, waitingKeys, savedMachineIds, _sendsInFlight) { moves, keys, saved, sending ->
+                if (sending.isNotEmpty()) emptyMap() else moves.filter { (from, to) -> from in keys && to.environmentId in saved }
+            }.collect { moves ->
+                moves.forEach { (from, to) ->
+                    if (composerDraftStore.get(to) == null && composerDraftStore.get(from) != null) {
+                        composerDraftStore.move(from, to)
+                    }
+                }
+            }
+        }
+    }
     /** Linked environments (`peerLinks.*`) management & one-tap bidirectional pairing across saved machines. */
     val peerLinks = PeerLinksController(
         scope = viewModelScope,
@@ -2591,29 +2625,71 @@ class TrefoilViewModel internal constructor(
     }
     private val forkInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     /**
+     * Forks [source] from its completed reply [point], both as the user saw them. Never replayed: concurrent taps while
+     * one fork is in flight are rejected. Opens the new fork only if the user is still viewing [source].
+     */
+    suspend fun forkThread(source: ThreadTarget, point: ThreadForkPoint): Result<String> {
+        val current = client.state.value
+        if (current.environment?.id != source.environmentId || current.selectedThreadId != source.threadId) {
+            val msg = l10n("The conversation changed before forking. Open it and try again.", "分叉前对话已切换，请回到原对话重试。")
+            return Result.failure(IllegalStateException(msg))
+        }
+        if (!forkInFlight.compareAndSet(false, true)) {
+            return Result.failure(IllegalStateException(l10n("Already forking this thread.", "正在分叉当前对话，请稍候。")))
+        }
+        return try {
+            _notice.value = null
+            val forkedId = mutationsInFlight.tracked { client.forkThread(source, point) }
+            val after = client.state.value
+            if (after.environment?.id == source.environmentId && after.selectedThreadId == source.threadId) {
+                selectThread(forkedId)
+                _openedThread.value = OpenThreadRequest(source.environmentId, forkedId)
+            }
+            Result.success(forkedId)
+        } catch (e: CancellationException) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            _notice.value = FORK_UNCERTAIN
+            Result.failure(IllegalStateException(FORK_UNCERTAIN, e))
+        } catch (_: UncertainOutcomeException) {
+            _notice.value = FORK_UNCERTAIN
+            Result.failure(IllegalStateException(FORK_UNCERTAIN))
+        } catch (e: Exception) {
+            val msg = e.message?.takeIf { it.isNotBlank() } ?: l10n("Could not fork this thread.", "无法分叉此对话。")
+            _notice.value = msg
+            Result.failure(IllegalStateException(msg, e))
+        } finally {
+            forkInFlight.set(false)
+        }
+    }
+    /**
      * Forks the selected thread at [runId] (or its latest stable point when null) into a new independent thread,
-     * then selects and opens it. Never replayed: concurrent taps while one fork is in flight are rejected.
+     * then selects and opens it only if the user is still viewing the source thread. Never replayed: concurrent taps
+     * while one fork is in flight are rejected.
      */
     internal suspend fun forkThread(runId: String? = null): Result<String> {
         val current = client.state.value
         val environmentId = current.environment?.id
             ?: return Result.failure(IllegalStateException(l10n("No active server.", "当前没有已连接的服务器。")))
+        val sourceThreadId = current.selectedThreadId
         if (!forkInFlight.compareAndSet(false, true)) {
             return Result.failure(IllegalStateException(l10n("Already forking this thread.", "正在分叉当前对话，请稍候。")))
         }
         return try {
             _notice.value = null
             val forkedId = mutationsInFlight.tracked { client.forkThread(runId) }
-            selectThread(forkedId)
-            _openedThread.value = OpenThreadRequest(environmentId, forkedId)
+            val after = client.state.value
+            if (sourceThreadId != null && after.environment?.id == environmentId && after.selectedThreadId == sourceThreadId) {
+                selectThread(forkedId)
+                _openedThread.value = OpenThreadRequest(environmentId, forkedId)
+            }
             Result.success(forkedId)
         } catch (e: CancellationException) {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            _notice.value = UNCERTAIN_MESSAGE
-            Result.failure(IllegalStateException(UNCERTAIN_MESSAGE, e))
+            _notice.value = FORK_UNCERTAIN
+            Result.failure(IllegalStateException(FORK_UNCERTAIN, e))
         } catch (_: UncertainOutcomeException) {
-            _notice.value = UNCERTAIN_MESSAGE
-            Result.failure(IllegalStateException(UNCERTAIN_MESSAGE))
+            _notice.value = FORK_UNCERTAIN
+            Result.failure(IllegalStateException(FORK_UNCERTAIN))
         } catch (e: Exception) {
             val msg = e.message?.takeIf { it.isNotBlank() } ?: l10n("Could not fork this thread.", "无法分叉此对话。")
             _notice.value = msg
@@ -2639,10 +2715,11 @@ class TrefoilViewModel internal constructor(
      * A queue command (Resume, Send now, Remove) for the selected thread. The per-thread guard is taken here, synchronously at
      * the tap: a second tap before the projection catches up is a no-op, never a second command.
      */
-    private fun queueOperation(failure: String, block: suspend () -> Unit) {
+    private fun queueOperation(failure: String, resume: Boolean = false, block: suspend () -> Unit) {
         val current = client.state.value
         val key = stopKey(current.environment?.id, current.selectedThreadId)
         val token = queueGuard.tryBegin(key, current.queueSignature()) ?: return
+        resumeKeys.update { if (resume) it + key else it - key }
         viewModelScope.launch { delay(queueGuard.holdMs); queueGuard.expire(key, token) }
         mutation(failure) {
             try {
@@ -2656,20 +2733,91 @@ class TrefoilViewModel internal constructor(
     fun editQueued(runId: String, newText: String) = queueOperation("Could not edit the queued message. Check the queue before trying again.") { client.editQueuedMessage(runId, newText) }
     fun steerQueued(runId: String) = queueOperation("Could not send the queued message now. Check the queue before trying again.") { client.steerQueuedMessage(runId) }
     fun reorderQueued(runId: String, beforeRunId: String?) = queueOperation("Could not move the queued message. Check the queue before trying again.") { client.reorderQueuedMessage(runId, beforeRunId) }
-    fun resumeQueue() = queueOperation("Could not resume the queue. Check the thread status before trying again.") { client.resumeQueue() }
+    fun resumeQueue() = queueOperation("Could not resume the queue. Check the thread status before trying again.", resume = true) { client.resumeQueue() }
+    /**
+     * Resume from the composer or paused queue of [target] as shown: continues stopped [runId] (which also releases a held queue),
+     * else only releases the queue.
+     */
+    fun resumeQueue(target: ThreadTarget, runId: String? = null) {
+        val current = client.state.value
+        if (current.environment?.id != target.environmentId || current.selectedThreadId != target.threadId) {
+            _notice.value = l10n("The conversation changed before it was resumed. Try again.", "恢复前对话已切换，请重试。")
+            return
+        }
+        if (runId != null) {
+            queueOperation("Could not resume the thread. Check the thread status before trying again.", resume = true) {
+                client.resumeThread(target, runId)
+            }
+        } else {
+            queueOperation("Could not resume the queue. Check the thread status before trying again.", resume = true) {
+                client.resumeQueue(target)
+            }
+        }
+    }
+    /** Resumes a stopped or failed [runId] for [target] directly as a tracked mutation with target verification. */
+    suspend fun resumeThread(target: ThreadTarget, runId: String): Result<Unit> {
+        val current = client.state.value
+        if (current.environment?.id != target.environmentId || current.selectedThreadId != target.threadId) {
+            return Result.failure(IllegalStateException(l10n("The conversation changed before it was resumed. Try again.", "恢复前对话已切换，请重试。")))
+        }
+        val key = stopKey(target.environmentId, target.threadId)
+        val token = queueGuard.tryBegin(key, current.queueSignature())
+            ?: return Result.failure(IllegalStateException(l10n("A queue or resume operation is already in progress.", "队列或恢复操作正在进行中。")))
+        resumeKeys.update { it + key }
+        viewModelScope.launch { delay(queueGuard.holdMs); queueGuard.expire(key, token) }
+        return try {
+            mutationsInFlight.tracked { client.resumeThread(target, runId) }
+            val now = client.state.value
+            queueGuard.completed(key, token, now.queueSignature().takeIf { stopKey(now.environment?.id, now.selectedThreadId) == key })
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            queueGuard.failed(key, token)
+            throw e
+        } catch (e: Exception) {
+            queueGuard.failed(key, token)
+            Result.failure(e)
+        }
+    }
     fun setInteractionMode(mode: String) = mutation("Could not change interaction mode. Check the connection and try again.") { client.setInteractionMode(mode) }
     fun approveProposedPlan(planId: String?, planMarkdown: String) = mutation("Could not approve the plan. Check the thread status before trying again.") { client.approveProposedPlan(planId, planMarkdown) }
-    suspend fun answerSecretRequest(threadId: String, turnItemId: String, answer: SecretRequestAnswer): Result<Unit> =
-        try {
-            mutationsInFlight.tracked { client.answerSecretRequest(threadId, turnItemId, answer) }
+    /**
+     * Answers a pending secret request bound to [environmentId] and [threadId], refusing mismatched or stale sessions.
+     */
+    suspend fun answerSecretRequest(environmentId: String, threadId: String, itemId: String, answer: SecretRequestAnswer): Result<Unit> {
+        when (answer) {
+            is SecretRequestAnswer.SaveSecret -> if (answer.secret.trim { it.isWhitespace() || it == '\uFEFF' }.isEmpty()) {
+                return Result.failure(SecretRequestRefused(l10n("Enter a value first.", "请先输入凭证内容。")))
+            }
+            is SecretRequestAnswer.SaveValues -> if (answer.values.isEmpty() || answer.values.values.any { it.trim { ch -> ch.isWhitespace() || ch == '\uFEFF' }.isEmpty() }) {
+                return Result.failure(SecretRequestRefused(l10n("Fill in all required fields.", "请填写所有必填项。")))
+            }
+            SecretRequestAnswer.Decline -> Unit
+        }
+        val current = client.state.value
+        if (current.environment?.id != environmentId || current.selectedThreadId != threadId) {
+            return Result.failure(SecretRequestRefused(l10n("Open that thread first.", "请先打开对应对话。")))
+        }
+        if (current.connection != ConnectionStatus.Connected || !current.shellLive) {
+            return Result.failure(SecretRequestRefused(l10n("Catching up with this machine. Try again in a moment.", "正在同步此机器状态，请稍后重试。")))
+        }
+        return try {
+            mutationsInFlight.tracked { client.answerSecretRequest(environmentId, threadId, itemId, answer) }
             Result.success(Unit)
         } catch (error: CancellationException) {
             throw error
         } catch (error: SecretRequestRefused) {
             Result.failure(error)
+        } catch (error: UncertainOutcomeException) {
+            Result.failure(error)
         } catch (_: Exception) {
-            Result.failure(SecretRequestRefused("Could not answer the request. Try again."))
+            Result.failure(SecretRequestRefused(l10n("Could not answer the request. Try again.", "无法提交该请求，请重试。")))
         }
+    }
+    suspend fun answerSecretRequest(threadId: String, turnItemId: String, answer: SecretRequestAnswer): Result<Unit> {
+        val environmentId = state.value.environment?.id
+            ?: return Result.failure(SecretRequestRefused(l10n("No active server.", "当前没有已连接的服务器。")))
+        return answerSecretRequest(environmentId, threadId, turnItemId, answer)
+    }
     suspend fun answerLinkRequest(threadId: String, turnItemId: String, answer: LinkRequestAnswer): Result<Unit> =
         try {
             mutationsInFlight.tracked { client.answerLinkRequest(threadId, turnItemId, answer) }
@@ -2681,17 +2829,35 @@ class TrefoilViewModel internal constructor(
         } catch (_: Exception) {
             Result.failure(LinkRequestRefused("Could not answer the link request. Try again."))
         }
-    suspend fun answerFeedbackRequest(threadId: String, turnItemId: String, send: Boolean, includeConversation: Boolean): Result<Unit> =
-        try {
-            mutationsInFlight.tracked { client.answerFeedbackRequest(threadId, turnItemId, send, includeConversation) }
+    /**
+     * Answers a pending feedback request bound to [environmentId] and [threadId], refusing mismatched or stale sessions.
+     */
+    suspend fun answerFeedbackRequest(environmentId: String, threadId: String, itemId: String, send: Boolean, includeConversation: Boolean): Result<Unit> {
+        val current = client.state.value
+        if (current.environment?.id != environmentId || current.selectedThreadId != threadId) {
+            return Result.failure(FeedbackRequestRefused(l10n("Open that thread first.", "请先打开对应对话。")))
+        }
+        if (current.connection != ConnectionStatus.Connected || !current.shellLive) {
+            return Result.failure(FeedbackRequestRefused(l10n("Catching up with this machine. Try again in a moment.", "正在同步此机器状态，请稍后重试。")))
+        }
+        return try {
+            mutationsInFlight.tracked { client.answerFeedbackRequest(environmentId, threadId, itemId, send, includeConversation) }
             Result.success(Unit)
         } catch (error: CancellationException) {
             throw error
         } catch (error: FeedbackRequestRefused) {
             Result.failure(error)
+        } catch (error: UncertainOutcomeException) {
+            Result.failure(error)
         } catch (_: Exception) {
-            Result.failure(FeedbackRequestRefused("Could not answer the feedback request. Try again."))
+            Result.failure(FeedbackRequestRefused(l10n("Could not answer the feedback request. Try again.", "无法提交反馈请求，请重试。")))
         }
+    }
+    suspend fun answerFeedbackRequest(threadId: String, turnItemId: String, send: Boolean, includeConversation: Boolean): Result<Unit> {
+        val environmentId = state.value.environment?.id
+            ?: return Result.failure(FeedbackRequestRefused(l10n("No active server.", "当前没有已连接的服务器。")))
+        return answerFeedbackRequest(environmentId, threadId, turnItemId, send, includeConversation)
+    }
     fun respondWithFeedback(id: String, decision: String, answers: Map<String, List<String>> = emptyMap(), feedback: String? = null) {
         if (!answerSubmissions.tryStart(id, state.value.selectedThreadId)) return
         mutation("Response failed or its outcome is uncertain. Check the thread before trying again.") {
@@ -3040,6 +3206,7 @@ class TrefoilViewModel internal constructor(
 
     fun disconnect() {
         dropPendingOpen()
+        state.value.environment?.id?.let(pastedKeys::clear)
         liveEnvironment = null; reconnectWhenOnline = null
         autoReconnectJob?.cancel(); autoReconnectJob = null
         agentAlerts.cancelAll()
@@ -3183,6 +3350,7 @@ class TrefoilViewModel internal constructor(
         }
         if (pendingOpen?.environmentId == environment.id) dropPendingOpen()
         composerDraftStore.clearEnvironment(environment.id)
+        pastedKeys.clear(environment.id)
         pendingSharedImages.update { map ->
             map.filterKeys { key -> !(key is ComposerDraftKey.NewThread && key.environmentId == environment.id) }
         }
@@ -3930,6 +4098,8 @@ internal class ComposerDraftSettlingClient(private val inner: TrefoilClient, pri
         const val UNCONFIRMED_LAUNCH = "An earlier start of this draft is not confirmed yet. Reconnect so it can be checked, send the original prompt again, or discard the draft."
     }
 }
+
+private const val FORK_UNCERTAIN = "Could not confirm fork. Reconnect and check the thread list before trying again."
 
 /** Counts the mutations [ThreadDraftController] sends, so a route switch can wait for them to settle. */
 internal class MutationTrackingClient(private val inner: TrefoilClient, private val inFlight: AtomicInteger) : TrefoilClient by inner {
