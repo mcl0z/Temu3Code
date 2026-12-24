@@ -2155,6 +2155,7 @@ private fun DisplayTypographySettingsSection(
             Text(tr("Code font family", "代码字体"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
             val codeFonts = listOf(
                 AppCodeFont.JetBrainsMono to "JetBrains Mono",
+                AppCodeFont.SystemDefault to tr("System Default", "系统默认"),
                 AppCodeFont.SystemMono to tr("System Mono", "系统等宽"),
                 AppCodeFont.NeoXiHei to tr("Neo XiHei (PingFang)", "新晰黑（苹方风）"),
                 AppCodeFont.ComicSans to "Comic Sans",

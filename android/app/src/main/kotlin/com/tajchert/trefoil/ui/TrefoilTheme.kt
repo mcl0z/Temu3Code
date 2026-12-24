@@ -763,6 +763,7 @@ internal fun resolveUiFontFamily(uiFont: AppUiFont): FontFamily = when (uiFont) 
 
 internal fun resolveCodeFontFamily(codeFont: AppCodeFont): FontFamily = when (codeFont) {
     AppCodeFont.JetBrainsMono -> MonoFamily
+    AppCodeFont.SystemDefault -> FontFamily.Default
     AppCodeFont.SystemMono -> FontFamily.Monospace
     AppCodeFont.ComicSans -> ComicFamily
     AppCodeFont.ComicSansBold -> ComicBoldFamily

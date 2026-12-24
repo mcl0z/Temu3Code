@@ -83,6 +83,7 @@ enum class AppUiFont(val wire: String) {
 
 enum class AppCodeFont(val wire: String) {
     JetBrainsMono("jetbrains"),
+    SystemDefault("system_default"),
     SystemMono("system"),
     ComicSans("comic_sans"),
     ComicSansBold("comic_sans_bold"),

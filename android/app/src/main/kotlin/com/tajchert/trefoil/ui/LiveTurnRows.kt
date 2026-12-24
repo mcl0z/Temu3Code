@@ -7,6 +7,7 @@ package com.tajchert.trefoil.ui
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -43,6 +44,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -673,38 +675,169 @@ internal fun BackgroundWorkRow(
         }
         return
     }
+    val animationsOff = rememberAnimationsOff()
+    val inWatch = LocalWatchConversationChrome.current != null
+    val cardGroupKey = remember(work.items) { "bg-card:" + work.items.joinToString(",") { it.taskId } }
+    var cardExpanded by rememberSaveable(cardGroupKey) { mutableStateOf(true) }
+    val collapsible = work.items.size >= 2
+    val effectiveExpanded = !collapsible || cardExpanded
+    val headerTitle = remember(work, isChineseLocale()) {
+        val single = work.items.singleOrNull()
+        if (single != null && single.kind != "subagent") {
+            when (single.kind) {
+                "command" -> if (work.waiting) l10n("Waiting on command", "正在等待命令") else l10n("Running command", "后台运行命令")
+                "monitor" -> if (work.waiting) l10n("Waiting on monitor", "正在等待监视器") else l10n("Running monitor", "后台监视中")
+                else -> if (work.waiting) l10n("Waiting on background task", "正在等待后台任务") else l10n("Running background task", "后台任务运行中")
+            }
+        } else {
+            work.title
+        }
+    }
+    val cardColor = c.s1.copy(alpha = if (c.hasBackdrop) 0.84f else 1f)
+    val cardBorder = if (spinning) {
+        c.accent.copy(alpha = if (c.isDark) 0.28f else 0.22f)
+    } else {
+        c.line.copy(alpha = 0.72f)
+    }
+    val headerTint = if (spinning) {
+        c.accent.copy(alpha = if (c.isDark) 0.065f else 0.045f)
+    } else {
+        Color.Transparent
+    }
+    val cardChevronRotation = animateFloatAsState(
+        targetValue = if (effectiveExpanded) 90f else 0f,
+        animationSpec = if (animationsOff) tween(0) else TfMotion.SpatialSpring,
+        label = "bg-card-chevron",
+    )
     Surface(
-        Modifier.fillMaxWidth().testTag("background-work-row"),
-        shape = RoundedCornerShape(16.dp),
-        color = c.s1,
+        Modifier
+            .fillMaxWidth()
+            .riseFromBottomEntrance(enabled = !animationsOff && !inWatch, offsetDp = 24.dp, durationMs = 220)
+            .testTag("background-work-row"),
+        shape = RoundedCornerShape(14.dp),
+        color = cardColor,
         contentColor = c.text,
-        border = BorderStroke(1.dp, c.line),
+        border = BorderStroke(0.5.dp, cardBorder),
     ) {
         Column(Modifier.fillMaxWidth()) {
+            val headerRowMod = Modifier
+                .fillMaxWidth()
+                .background(headerTint)
+                .then(
+                    if (collapsible) {
+                        Modifier
+                            .focusRing(RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp))
+                            .handPointer()
+                            .clickable(
+                                role = Role.Button,
+                                onClickLabel = if (cardExpanded) tr("Collapse background tasks", "收起后台任务") else tr("Expand background tasks", "展开后台任务"),
+                            ) { cardExpanded = !cardExpanded }
+                    } else {
+                        Modifier
+                    },
+                )
+                .semantics(mergeDescendants = true) { contentDescription = work.accessibilityLabel }
+                .padding(start = 12.dp, end = 10.dp, top = 9.dp, bottom = 9.dp)
             Row(
-                Modifier.fillMaxWidth()
-                    .heightIn(min = 42.dp)
-                    .semantics(mergeDescendants = true) { contentDescription = work.accessibilityLabel }
-                    .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                modifier = headerRowMod,
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (spinning) WorkingSpinner(size = 14.dp) else Icon(TfIcons.Agents, null, Modifier.size(15.dp), tint = c.muted)
-                Text(
-                    text = work.title,
-                    modifier = Modifier.weight(1f),
-                    style = WorkRowText.copy(fontWeight = FontWeight.Medium),
-                    color = if (spinning) c.blue else c.muted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (openAgents != null) {
-                    TextButton(
-                        onClick = openAgents,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    ) {
-                        Text(tr("Details", "详情"), style = TrefoilType.meta.copy(fontWeight = FontWeight.Medium))
+                val headerIcon = when {
+                    work.items.all { it.kind == "command" } -> TfIcons.Terminal
+                    work.items.all { it.kind == "monitor" } -> TfIcons.Eye
+                    work.hasSubagents -> TfIcons.Agents
+                    else -> TfIcons.Reasoning
+                }
+                Box(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(if (spinning) c.accentSoft else c.s2),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (spinning) {
+                        WorkingSpinner(size = 12.dp, color = c.accent, animated = !animationsOff)
+                    } else {
+                        Icon(headerIcon, null, Modifier.size(12.dp), tint = c.muted)
                     }
+                }
+                Box(Modifier.weight(1f)) {
+                    if (spinning && !inWatch) {
+                        ShimmerWipeText(
+                            text = headerTitle,
+                            style = TrefoilType.meta.copy(
+                                fontSize = 12.5.sp,
+                                lineHeight = 16.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            baseColor = c.text.copy(alpha = 0.88f),
+                            highlightColor = c.accent,
+                            enabled = !animationsOff,
+                            transitionKey = headerTitle,
+                            rollingNumbers = !animationsOff,
+                        )
+                    } else {
+                        Text(
+                            text = headerTitle,
+                            style = TrefoilType.meta.copy(
+                                fontSize = 12.5.sp,
+                                lineHeight = 16.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            color = if (spinning) c.text.copy(alpha = 0.88f) else c.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (openAgents != null) {
+                    Surface(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .focusRing(CircleShape)
+                            .handPointer()
+                            .clickable(
+                                role = Role.Button,
+                                onClickLabel = tr("Manage agents", "管理代理"),
+                                onClick = openAgents,
+                            ),
+                        shape = CircleShape,
+                        color = c.accentSoft.copy(alpha = 0.72f),
+                        contentColor = c.accent,
+                    ) {
+                        Text(
+                            text = tr("Details", "详情"),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                        )
+                    }
+                }
+                if (collapsible) {
+                    Surface(
+                        shape = CircleShape,
+                        color = c.s2.copy(alpha = if (c.hasBackdrop) 0.68f else 0.9f),
+                        border = BorderStroke(0.5.dp, c.line.copy(alpha = 0.65f)),
+                    ) {
+                        RollingNumberText(
+                            value = work.items.size,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.5.dp),
+                            style = TrefoilType.meta.copy(
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                fontFeatureSettings = "tnum",
+                            ),
+                            color = c.muted,
+                        )
+                    }
+                    Icon(
+                        TfIcons.ChevronRight,
+                        contentDescription = null,
+                        modifier = Modifier
+                            .size(14.dp)
+                            .graphicsLayer { rotationZ = cardChevronRotation.value },
+                        tint = c.muted.copy(alpha = 0.78f),
+                    )
                 }
             }
             if (work.items.isNotEmpty()) {
@@ -717,119 +850,41 @@ internal fun BackgroundWorkRow(
                         }
                     }
                 }
-                val anyMatchedActive = remember(matchedList, live) { live && matchedList.any { it?.isActive == true } }
-                val sharedPulse = rememberWorkingPulseAlphaState(anyMatchedActive)
-                HorizontalDivider(color = c.line.copy(alpha = 0.7f))
-                CompositionLocalProvider(LocalSharedWorkingPulse provides sharedPulse) {
-                    Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-                        work.items.forEachIndexed { index, item ->
-                            if (index > 0) {
-                                HorizontalDivider(
-                                    modifier = Modifier.padding(start = 50.dp, end = 12.dp),
-                                    thickness = 0.5.dp,
-                                    color = c.line.copy(alpha = 0.55f),
-                                )
-                            }
-                            val matched = matchedList[index]
-                            val threadId = item.childThreadId ?: matched?.childThreadId
-                            val open = if (threadId != null && onOpenThread != null) ({ onOpenThread(threadId) }) else null
-                            if (matched != null) {
-                                val row = remember(matched, isChineseLocale()) { subagentTimelineRow(matched, now = 0L) }
-                            val failedColor = c.red.copy(alpha = .85f)
-                            val trailing = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Normal, fontFeatureSettings = "tnum")
-                            Row(
-                                Modifier.fillMaxWidth()
-                                    .heightIn(min = 46.dp)
-                                    .testTag("background-work-item-${item.taskId}")
-                                    .then(
-                                        if (open != null) {
-                                            Modifier.focusRing().handPointer().clickable(
-                                                role = Role.Button,
-                                                onClickLabel = tr("Open ${row.title}", "打开 ${row.title}"),
-                                                onClick = open,
-                                            )
-                                        } else Modifier,
+                val anyActiveInCard = remember(matchedList, live, spinning) {
+                    spinning || (live && matchedList.any { it?.isActive == true })
+                }
+                val sharedPulse = rememberWorkingPulseAlphaState(anyActiveInCard)
+                AnimatedVisibility(
+                    visible = effectiveExpanded,
+                    enter = if (animationsOff) EnterTransition.None else expandVertically(TfMotion.SpatialIntSizeSpring) + fadeIn(TfMotion.EffectsFastSpring),
+                    exit = if (animationsOff) ExitTransition.None else shrinkVertically(TfMotion.SpatialIntSizeSpring) + fadeOut(TfMotion.EffectsFastSpring),
+                ) {
+                    CompositionLocalProvider(LocalSharedWorkingPulse provides sharedPulse) {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(start = 10.dp, end = 10.dp, top = 2.dp, bottom = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            work.items.forEachIndexed { index, item ->
+                                val matched = matchedList[index]
+                                val threadId = item.childThreadId ?: matched?.childThreadId
+                                val open = if (threadId != null && onOpenThread != null) ({ onOpenThread(threadId) }) else null
+                                if (matched != null) {
+                                    BackgroundWorkSubagentSlot(
+                                        taskId = item.taskId,
+                                        matched = matched,
+                                        open = open,
+                                        live = live,
                                     )
-                                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                SubagentAvatar(row.driver, row.tone)
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                                    Text(
-                                        text = row.title,
-                                        style = TrefoilType.meta.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Medium),
-                                        color = c.text,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                } else {
+                                    BackgroundWorkTerminalSlot(
+                                        item = item,
+                                        open = open,
+                                        active = spinning || live,
+                                        waiting = work.waiting,
+                                        animationsOff = animationsOff,
                                     )
-                                    val subline = listOfNotNull(
-                                        row.detail ?: row.statusLabel,
-                                        row.runsOn?.let { tr("on $it", "运行于 $it") },
-                                    ).joinToString(" · ")
-                                    Text(
-                                        text = subline,
-                                        style = TrefoilType.meta.copy(fontSize = 11.5.sp, lineHeight = 15.sp, fontWeight = FontWeight.Normal),
-                                        color = if (row.failed) failedColor else c.muted,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                SubagentElapsedLeaf(agent = matched, live = live, style = trailing)
-                                if (open != null) {
-                                    Icon(TfIcons.ChevronRight, null, Modifier.size(14.dp), tint = c.muted.copy(alpha = .7f))
-                                }
-                            }
-                        } else {
-                            val badgeIcon = when (item.kind) {
-                                "subagent" -> TfIcons.Bot
-                                "command" -> TfIcons.Terminal
-                                else -> TfIcons.Reasoning
-                            }
-                            Row(
-                                Modifier.fillMaxWidth()
-                                    .heightIn(min = 40.dp)
-                                    .testTag("background-work-item-${item.taskId}")
-                                    .then(
-                                        if (open != null) {
-                                            Modifier.focusRing().handPointer().clickable(
-                                                role = Role.Button,
-                                                onClickLabel = tr("Open ${item.label}", "打开 ${item.label}"),
-                                                onClick = open,
-                                            )
-                                        } else Modifier,
-                                    )
-                                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Box(Modifier.size(26.dp)) {
-                                    Box(
-                                        Modifier.size(24.dp).background(c.s2, CircleShape).border(1.dp, c.line, CircleShape),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Icon(badgeIcon, null, Modifier.size(13.dp), tint = c.muted)
-                                    }
-                                    if (spinning) {
-                                        Box(
-                                            Modifier.align(Alignment.BottomEnd)
-                                                .size(10.dp)
-                                                .background(c.s1, CircleShape)
-                                                .padding(1.5.dp)
-                                                .background(c.blue, CircleShape),
-                                        )
-                                    }
-                                }
-                                Text(
-                                    text = item.label,
-                                    modifier = Modifier.weight(1f),
-                                    style = TrefoilType.meta.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Normal),
-                                    color = c.text,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                if (open != null) {
-                                    Icon(TfIcons.ChevronRight, null, Modifier.size(14.dp), tint = c.muted.copy(alpha = .7f))
                                 }
                             }
                         }
@@ -839,6 +894,223 @@ internal fun BackgroundWorkRow(
         }
     }
 }
+
+@Composable
+private fun BackgroundWorkSubagentSlot(
+    taskId: String,
+    matched: Subagent,
+    open: (() -> Unit)?,
+    live: Boolean,
+) {
+    val c = Tf.colors
+    val row = remember(matched, isChineseLocale()) { subagentTimelineRow(matched, now = 0L) }
+    val failedColor = c.red.copy(alpha = 0.85f)
+    val trailing = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Normal, fontFeatureSettings = "tnum")
+    val slotShape = RoundedCornerShape(10.dp)
+    val slotBg = c.s2.copy(alpha = if (c.hasBackdrop) 0.56f else 0.72f)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 42.dp)
+            .clip(slotShape)
+            .background(slotBg)
+            .border(0.5.dp, c.line.copy(alpha = 0.52f), slotShape)
+            .testTag("background-work-item-$taskId")
+            .then(
+                if (open != null) {
+                    Modifier.focusRing(slotShape).handPointer().clickable(
+                        role = Role.Button,
+                        onClickLabel = tr("Open ${row.title}", "打开 ${row.title}"),
+                        onClick = open,
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(9.dp),
+    ) {
+        SubagentAvatar(row.driver, row.tone, ringColor = c.s2)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                text = row.title,
+                style = TrefoilType.meta.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+                color = c.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val subline = listOfNotNull(
+                row.detail ?: row.statusLabel,
+                row.runsOn?.let { tr("on $it", "运行于 $it") },
+            ).joinToString(" · ")
+            Text(
+                text = subline,
+                style = TrefoilType.meta.copy(fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.Normal),
+                color = if (row.failed) failedColor else c.muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        SubagentElapsedLeaf(agent = matched, live = live, style = trailing)
+        if (open != null) {
+            Icon(TfIcons.ChevronRight, null, Modifier.size(13.dp), tint = c.muted.copy(alpha = 0.7f))
+        }
+    }
+}
+
+@Composable
+private fun BackgroundWorkTerminalSlot(
+    item: BackgroundWorkItemUi,
+    open: (() -> Unit)?,
+    active: Boolean,
+    waiting: Boolean,
+    animationsOff: Boolean,
+) {
+    val c = Tf.colors
+    var expanded by remember(item.taskId) { mutableStateOf(false) }
+    var textTruncated by remember(item.taskId, item.label) { mutableStateOf(false) }
+    val isCodeLike = item.kind == "command" || item.kind == "monitor"
+    val canExpand = open == null && (expanded || textTruncated || item.label.length > 36)
+    val slotShape = RoundedCornerShape(10.dp)
+    val slotBg = c.s2.copy(alpha = if (c.hasBackdrop) 0.56f else 0.72f)
+    val slotBorder = c.line.copy(alpha = if (expanded) 0.85f else 0.52f)
+    val (badgeIcon, badgeBg, badgeTint, dotColor) = when (item.kind) {
+        "command" -> Quad(
+            TfIcons.Terminal,
+            if (waiting) c.accentSoft.copy(alpha = 0.78f) else c.s3,
+            if (waiting) c.accent else c.muted,
+            if (waiting) c.accent else c.muted,
+        )
+        "monitor" -> Quad(
+            TfIcons.Eye,
+            if (waiting) c.amberSoft.copy(alpha = 0.75f) else c.s3,
+            if (waiting) c.amber else c.muted,
+            if (waiting) c.amber else c.muted,
+        )
+        "subagent" -> Quad(
+            TfIcons.Bot,
+            if (waiting) c.accentSoft.copy(alpha = 0.72f) else c.s3,
+            if (waiting) c.accent else c.muted,
+            if (waiting) c.accent else c.muted,
+        )
+        else -> Quad(
+            TfIcons.Reasoning,
+            c.s3,
+            c.muted,
+            if (waiting) c.accent else c.muted,
+        )
+    }
+    val expandMod = if (animationsOff) {
+        Modifier
+    } else {
+        Modifier.animateContentSize(animationSpec = TfMotion.SpatialIntSizeSpring)
+    }
+    val clickMod = when {
+        open != null -> Modifier.focusRing(slotShape).handPointer().clickable(
+            role = Role.Button,
+            onClickLabel = tr("Open ${item.label}", "打开 ${item.label}"),
+            onClick = open,
+        )
+        canExpand -> Modifier.focusRing(slotShape).handPointer().clickable(
+            role = Role.Button,
+            onClickLabel = if (expanded) tr("Collapse command", "收起完整命令") else tr("Expand command", "展开完整命令"),
+        ) { expanded = !expanded }
+        else -> Modifier
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .then(expandMod)
+            .clip(slotShape)
+            .background(slotBg)
+            .border(0.5.dp, slotBorder, slotShape)
+            .testTag("background-work-item-${item.taskId}")
+            .then(clickMod)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = if (expanded) Alignment.Top else Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(9.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(24.dp)
+                .clip(RoundedCornerShape(7.dp))
+                .background(badgeBg),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(badgeIcon, null, Modifier.size(13.dp), tint = badgeTint)
+        }
+        Text(
+            text = item.label,
+            modifier = Modifier
+                .weight(1f)
+                .padding(top = if (expanded) 2.dp else 0.dp),
+            style = if (isCodeLike) {
+                TrefoilType.mono.copy(fontSize = 12.sp, lineHeight = 17.sp, fontWeight = FontWeight.Normal)
+            } else {
+                TrefoilType.meta.copy(fontSize = 12.5.sp, lineHeight = 17.sp, fontWeight = FontWeight.Normal)
+            },
+            color = c.text.copy(alpha = 0.90f),
+            maxLines = if (expanded) 6 else 1,
+            overflow = TextOverflow.Ellipsis,
+            onTextLayout = { result ->
+                if (!expanded && result.hasVisualOverflow && !textTruncated) {
+                    textTruncated = true
+                }
+            },
+        )
+        if (open != null) {
+            Icon(
+                TfIcons.ChevronRight,
+                contentDescription = null,
+                modifier = Modifier.size(13.dp),
+                tint = c.muted.copy(alpha = 0.7f),
+            )
+        } else if (active) {
+            BackgroundWorkPulseDot(
+                color = dotColor,
+                modifier = Modifier.padding(top = if (expanded) 5.dp else 0.dp),
+            )
+        }
+    }
+}
+
+private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+@Composable
+private fun BackgroundWorkPulseDot(
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    val sharedPulse = LocalSharedWorkingPulse.current
+    Box(
+        modifier = modifier.size(12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier
+                .size(12.dp)
+                .graphicsLayer {
+                    val p = sharedPulse?.value ?: 0.7f
+                    alpha = 0.14f + 0.16f * p
+                    val s = 0.88f + 0.18f * p
+                    scaleX = s
+                    scaleY = s
+                }
+                .clip(CircleShape)
+                .background(color),
+        )
+        Box(
+            Modifier
+                .size(5.5.dp)
+                .graphicsLayer {
+                    val p = sharedPulse?.value ?: 1f
+                    alpha = 0.72f + 0.28f * p
+                }
+                .clip(CircleShape)
+                .background(color),
+        )
+    }
 }
 
 /**

@@ -1126,6 +1126,7 @@ internal fun watchUiFontLabel(font: AppUiFont): String = when (font) {
 @Composable
 internal fun watchCodeFontLabel(font: AppCodeFont): String = when (font) {
     AppCodeFont.JetBrainsMono -> "JetBrains Mono"
+    AppCodeFont.SystemDefault -> tr("System Default", "系统默认")
     AppCodeFont.SystemMono -> tr("System Mono", "系统等宽")
     AppCodeFont.ComicSans -> "Comic Sans"
     AppCodeFont.ComicSansBold -> tr("Comic Sans Bold", "Comic Sans 粗体")
