@@ -21,11 +21,14 @@ internal data class LiveTurnLayout(val headerIndex: Int?, val orphanSubagents: L
 internal fun liveTurnLayout(
     entries: List<ConversationEntry>, activeRunId: String?, roster: SubagentRoster?, subagents: List<Subagent>,
     streaming: Boolean, hasRequests: Boolean, turnEnded: Boolean = false,
-): LiveTurnLayout = LiveTurnLayout(
-    activeTurnHeaderIndex(entries, activeRunId),
-    orphanSubagents(entries, roster, activeRunId),
-    thinkingRowLabel(entries, activeRunId, subagents, streaming, hasRequests, turnEnded),
-)
+): LiveTurnLayout {
+    val headerIndex = activeTurnHeaderIndex(entries, activeRunId)
+    return LiveTurnLayout(
+        headerIndex,
+        orphanSubagents(entries, roster, activeRunId, headerIndex),
+        thinkingRowLabel(entries, activeRunId, subagents, streaming, hasRequests, turnEnded),
+    )
+}
 
 /** The live header's LazyColumn key: the key the run's fold takes once it settles (see [ConversationEntry.Work]). */
 internal fun workingHeaderKey(activeRunId: String) = "run:$activeRunId"
@@ -95,9 +98,20 @@ internal fun orphanSubagents(
     entries: List<ConversationEntry>,
     roster: SubagentRoster?,
     activeRunId: String?,
+): List<Subagent> = orphanSubagents(
+    entries = entries,
+    roster = roster,
+    activeRunId = activeRunId,
+    headerIndex = if (roster == null || activeRunId == null) null else activeTurnHeaderIndex(entries, activeRunId),
+)
+
+internal fun orphanSubagents(
+    entries: List<ConversationEntry>,
+    roster: SubagentRoster?,
+    activeRunId: String?,
+    headerIndex: Int?,
 ): List<Subagent> {
-    if (roster == null || activeRunId == null) return emptyList()
-    val headerIndex = activeTurnHeaderIndex(entries, activeRunId) ?: return emptyList()
+    if (roster == null || activeRunId == null || headerIndex == null) return emptyList()
     val shownAfter = entries.subList(headerIndex.coerceIn(0, entries.size), entries.size)
     if (shownAfter.any { entry ->
             entry is ConversationEntry.Message &&

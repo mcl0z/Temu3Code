@@ -159,6 +159,15 @@ internal fun effectiveSubagents(
     if (subagents.isEmpty() || (threads.isEmpty() && childApprovals.isEmpty())) return subagents
     val threadById = if (threads.isEmpty()) emptyMap() else threads.associateBy { it.id }
     val approvalByThreadId = if (childApprovals.isEmpty()) emptyMap() else childApprovals.associateBy { it.threadId }
+    return effectiveSubagentsIndexed(subagents, threadById, approvalByThreadId)
+}
+
+internal fun effectiveSubagentsIndexed(
+    subagents: List<Subagent>,
+    threadById: Map<String, ThreadSummary>,
+    approvalByThreadId: Map<String, ChildPendingApproval>,
+): List<Subagent> {
+    if (subagents.isEmpty() || (threadById.isEmpty() && approvalByThreadId.isEmpty())) return subagents
     var changed = false
     val reconciled = subagents.map { subagent ->
         val childId = subagent.childThreadId

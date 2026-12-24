@@ -284,14 +284,17 @@ internal fun threadShelves(
     threads: List<ThreadSummary>,
     now: Long = System.currentTimeMillis(),
     alreadyNormalized: Boolean = false,
+    parseEpoch: ((String?) -> Long?)? = null,
 ): List<ThreadShelf> {
-    val parsedCache = HashMap<String, Long?>()
+    val localCache = if (parseEpoch == null) HashMap<String, Long?>() else null
     fun parseCached(value: String?): Long? {
         if (value == null) return null
-        val hit = parsedCache[value]
-        if (hit != null || parsedCache.containsKey(value)) return hit
+        if (parseEpoch != null) return parseEpoch(value)
+        val cache = localCache!!
+        val hit = cache[value]
+        if (hit != null || cache.containsKey(value)) return hit
         val parsed = parsedTimestamp(value)
-        parsedCache[value] = parsed
+        cache[value] = parsed
         return parsed
     }
     fun tsCached(value: String?): Long = parseCached(value) ?: 0L
@@ -966,6 +969,217 @@ private fun threadActionWrites(
     value: String? = null,
 ): List<ThreadWrite> = threads.map { ThreadWrite.Action(ThreadTarget(environmentId, it.id), action, value) }
 
+private const val MAX_THREAD_LIST_EPOCH_CACHE = 2048
+
+/**
+ * Pure Kotlin bounded cache hoisted above [ThreadList] (via [LocalThreadListDerivedCache]) so narrow-screen
+ * back navigation into the thread list reuses parsed ISO timestamps and heavy list derivations on frame 1.
+ */
+internal class ThreadListDerivedCache {
+    private val epochCache = HashMap<String, Long?>()
+
+    fun parseEpoch(value: String?): Long? {
+        if (value.isNullOrBlank()) return null
+        val hit = epochCache[value]
+        if (hit != null || epochCache.containsKey(value)) return hit
+        if (epochCache.size >= MAX_THREAD_LIST_EPOCH_CACHE) epochCache.clear()
+        val parsed = parsedTimestamp(value)
+        epochCache[value] = parsed
+        return parsed
+    }
+
+    private var lastSnoozeFiltered: List<ThreadSummary>? = null
+    private var lastSnoozeDeadlines: List<Long> = emptyList()
+
+    fun snoozeDeadlines(filtered: List<ThreadSummary>, compute: () -> List<Long>): List<Long> {
+        if (lastSnoozeFiltered == filtered) return lastSnoozeDeadlines
+        val next = compute()
+        lastSnoozeFiltered = filtered
+        lastSnoozeDeadlines = next
+        return next
+    }
+
+    private var lastShelvesFiltered: List<ThreadSummary>? = null
+    private var lastShelvesFixedClock: Long? = Long.MIN_VALUE
+    private var lastShelvesSnoozeTick: Int = -1
+    private var lastShelves: List<ThreadShelf> = emptyList()
+
+    fun shelves(
+        filtered: List<ThreadSummary>,
+        fixedClock: Long?,
+        snoozeTick: Int,
+        compute: () -> List<ThreadShelf>,
+    ): List<ThreadShelf> {
+        if (lastShelvesFiltered == filtered && lastShelvesFixedClock == fixedClock && lastShelvesSnoozeTick == snoozeTick) {
+            return lastShelves
+        }
+        val next = compute()
+        lastShelvesFiltered = filtered
+        lastShelvesFixedClock = fixedClock
+        lastShelvesSnoozeTick = snoozeTick
+        lastShelves = next
+        return next
+    }
+
+    private var lastFloorSection: ThreadSection? = null
+    private var lastFloorMillis: Long = 0L
+
+    fun singleRecentFloorMillis(recentSection: ThreadSection?): Long {
+        if (recentSection == lastFloorSection && recentSection != null) return lastFloorMillis
+        val threads = recentSection?.threads ?: return 0L.also { lastFloorSection = null; lastFloorMillis = 0L }
+        var maxTs = 0L
+        for (i in threads.indices) {
+            val t = threads[i]
+            val ts = maxOf(parseEpoch(t.updatedAt) ?: 0L, parseEpoch(t.latestRunCompletedAt) ?: 0L, parseEpoch(t.createdAt) ?: 0L)
+            if (ts > maxTs) maxTs = ts
+        }
+        lastFloorSection = recentSection
+        lastFloorMillis = maxTs
+        return maxTs
+    }
+
+    private var lastDisplaySectionsIn: List<ThreadSection>? = null
+    private var lastDisplayUnreadIds: Set<String>? = null
+    private var lastDisplayEnvId: String? = null
+    private var lastDisplayPromotions: Map<String, Long>? = null
+    private var lastDisplaySections: List<ThreadSection> = emptyList()
+
+    fun displaySections(
+        sections: List<ThreadSection>,
+        recentUnreadIds: Set<String>,
+        envId: String?,
+        recentPromotions: Map<String, Long>,
+        compute: () -> List<ThreadSection>,
+    ): List<ThreadSection> {
+        if (lastDisplaySectionsIn == sections &&
+            lastDisplayUnreadIds == recentUnreadIds &&
+            lastDisplayEnvId == envId &&
+            lastDisplayPromotions == recentPromotions
+        ) {
+            return lastDisplaySections
+        }
+        val next = compute()
+        lastDisplaySectionsIn = sections
+        lastDisplayUnreadIds = recentUnreadIds
+        lastDisplayEnvId = envId
+        lastDisplayPromotions = recentPromotions
+        lastDisplaySections = next
+        return next
+    }
+
+    private var lastOutlinesIn: List<ThreadSection>? = null
+    private var lastSectionOutlines: Map<String, Map<ThreadSummary, ThreadGroupRow>> = emptyMap()
+
+    fun sectionOutlines(
+        displaySections: List<ThreadSection>,
+        compute: () -> Map<String, Map<ThreadSummary, ThreadGroupRow>>,
+    ): Map<String, Map<ThreadSummary, ThreadGroupRow>> {
+        if (lastOutlinesIn == displaySections) return lastSectionOutlines
+        val next = compute()
+        lastOutlinesIn = displaySections
+        lastSectionOutlines = next
+        return next
+    }
+
+    private var lastGroupMembersIn: List<ThreadSection>? = null
+    private var lastGroupMembers: Map<String, Map<String, List<ThreadSummary>>> = emptyMap()
+
+    fun sectionGroupMembers(
+        displaySections: List<ThreadSection>,
+        compute: () -> Map<String, Map<String, List<ThreadSummary>>>,
+    ): Map<String, Map<String, List<ThreadSummary>>> {
+        if (lastGroupMembersIn == displaySections) return lastGroupMembers
+        val next = compute()
+        lastGroupMembersIn = displaySections
+        lastGroupMembers = next
+        return next
+    }
+
+    private var lastMultiDisplayIn: List<ScopedThreadSection>? = null
+    private var lastMultiDisplayUnreadKeys: Set<String>? = null
+    private var lastMultiDisplayPromotions: Map<String, Long>? = null
+    private var lastMultiDisplaySections: List<ScopedThreadSection> = emptyList()
+
+    fun multiDisplaySections(
+        sections: List<ScopedThreadSection>?,
+        unreadKeys: Set<String>,
+        recentPromotions: Map<String, Long>,
+        compute: () -> List<ScopedThreadSection>,
+    ): List<ScopedThreadSection> {
+        if (lastMultiDisplayIn == sections &&
+            lastMultiDisplayUnreadKeys == unreadKeys &&
+            lastMultiDisplayPromotions == recentPromotions
+        ) {
+            return lastMultiDisplaySections
+        }
+        val next = compute()
+        lastMultiDisplayIn = sections
+        lastMultiDisplayUnreadKeys = unreadKeys
+        lastMultiDisplayPromotions = recentPromotions
+        lastMultiDisplaySections = next
+        return next
+    }
+
+    private var lastMultiOutlinesIn: List<ScopedThreadSection>? = null
+    private var lastMultiOutlines: Map<String, java.util.IdentityHashMap<ScopedThreadEntry, ThreadGroupRow>> = emptyMap()
+
+    fun multiSectionOutlines(
+        multiDisplaySections: List<ScopedThreadSection>,
+        compute: () -> Map<String, java.util.IdentityHashMap<ScopedThreadEntry, ThreadGroupRow>>,
+    ): Map<String, java.util.IdentityHashMap<ScopedThreadEntry, ThreadGroupRow>> {
+        if (lastMultiOutlinesIn == multiDisplaySections) return lastMultiOutlines
+        val next = compute()
+        lastMultiOutlinesIn = multiDisplaySections
+        lastMultiOutlines = next
+        return next
+    }
+
+    private var lastDeadlineVisible: List<ThreadSummary>? = null
+    private var lastDeadlineMulti: List<ScopedThreadSection>? = null
+    private var lastDeadlineExpanded: Collection<String>? = null
+    private var lastDeadlineForceExpanded: Boolean = false
+    private var lastDeadlineConnection: ConnectionStatus? = null
+    private var lastDeadlineFixedClock: Long? = Long.MIN_VALUE
+    private var lastDeadlineSnoozeTick: Int = -1
+    private var lastDeadlineMillis: Long = 0L
+
+    fun activeSecondDeadlineMillis(
+        visibleThreads: List<ThreadSummary>,
+        multiDisplaySections: List<ScopedThreadSection>,
+        expanded: Collection<String>,
+        forceExpanded: Boolean,
+        connection: ConnectionStatus,
+        fixedClock: Long?,
+        snoozeTick: Int,
+        nowMillis: Long,
+        compute: () -> Long,
+    ): Long {
+        if (lastDeadlineVisible == visibleThreads &&
+            lastDeadlineMulti == multiDisplaySections &&
+            lastDeadlineExpanded == expanded &&
+            lastDeadlineForceExpanded == forceExpanded &&
+            lastDeadlineConnection == connection &&
+            lastDeadlineFixedClock == fixedClock &&
+            lastDeadlineSnoozeTick == snoozeTick &&
+            !(lastDeadlineMillis > 0L && nowMillis >= lastDeadlineMillis)
+        ) {
+            return lastDeadlineMillis
+        }
+        val next = compute()
+        lastDeadlineVisible = visibleThreads
+        lastDeadlineMulti = multiDisplaySections
+        lastDeadlineExpanded = expanded
+        lastDeadlineForceExpanded = forceExpanded
+        lastDeadlineConnection = connection
+        lastDeadlineFixedClock = fixedClock
+        lastDeadlineSnoozeTick = snoozeTick
+        lastDeadlineMillis = next
+        return next
+    }
+}
+
+internal val LocalThreadListDerivedCache = staticCompositionLocalOf<ThreadListDerivedCache?> { null }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ThreadList(
@@ -992,6 +1206,7 @@ internal fun ThreadList(
 ) {
     LocalRecompositionProbe.current?.invoke("ThreadList")
     val envId = slice.environment?.id
+    val derivedCache = LocalThreadListDerivedCache.current ?: remember(envId) { ThreadListDerivedCache() }
     val inboxUi = LocalInboxUi.current
     val effectiveScopeIds = remember(inboxUi.savedEnvironments, envId, inboxUi.scopedMachineIds) {
         resolveEffectiveScopedMachineIds(inboxUi.savedEnvironments, envId, inboxUi.scopedMachineIds)
@@ -1061,10 +1276,12 @@ internal fun ThreadList(
         }
     }
     var snoozeTick by remember { mutableIntStateOf(0) }
-    val snoozeDeadlines = remember(filtered) {
-        filtered.mapNotNull { thread ->
-            thread.snoozedUntil?.takeUnless(::isIndefiniteSnooze)?.let(::validThreadInstant)
-        }.sorted()
+    val snoozeDeadlines = remember(filtered, derivedCache) {
+        derivedCache.snoozeDeadlines(filtered) {
+            filtered.mapNotNull { thread ->
+                thread.snoozedUntil?.takeUnless(::isIndefiniteSnooze)?.let(derivedCache::parseEpoch)
+            }.sorted()
+        }
     }
     var lastSnoozeCheckedAt by remember(filtered, fixedClock) {
         mutableLongStateOf(fixedClock ?: System.currentTimeMillis())
@@ -1084,8 +1301,15 @@ internal fun ThreadList(
             snoozeTick++
         }
     }
-    val shelves = remember(filtered, fixedClock, snoozeTick) {
-        threadShelves(filtered, fixedClock ?: System.currentTimeMillis(), alreadyNormalized = true)
+    val shelves = remember(filtered, fixedClock, snoozeTick, derivedCache) {
+        derivedCache.shelves(filtered, fixedClock, snoozeTick) {
+            threadShelves(
+                filtered,
+                fixedClock ?: System.currentTimeMillis(),
+                alreadyNormalized = true,
+                parseEpoch = derivedCache::parseEpoch,
+            )
+        }
     }
     val older = slice.olderSettled
     val rawSections = remember(shelves, filter) { threadSections(shelves, filter) }
@@ -1161,11 +1385,13 @@ internal fun ThreadList(
             ?: emptySet()
     }
     val recentUnreadCount = recentUnreadIds.size
-    val singleRecentFloorMillis = remember(recentSection) {
-        maxRecentSortMillis(recentSection?.threads.orEmpty())
+    val singleRecentFloorMillis = remember(recentSection, derivedCache) {
+        derivedCache.singleRecentFloorMillis(recentSection)
     }
-    val displaySections = remember(sections, recentUnreadIds, envId, readUi.recentPromotions) {
-        splitUnreadFromRecentSections(sections, recentUnreadIds, envId, readUi.recentPromotions)
+    val displaySections = remember(sections, recentUnreadIds, envId, readUi.recentPromotions, derivedCache) {
+        derivedCache.displaySections(sections, recentUnreadIds, envId, readUi.recentPromotions) {
+            splitUnreadFromRecentSections(sections, recentUnreadIds, envId, readUi.recentPromotions)
+        }
     }
     val displayCounts = multiModel?.counts ?: counts
     val forceExpanded = trimmedQuery.isNotEmpty() || filter != ThreadFilter.All
@@ -1246,26 +1472,30 @@ internal fun ThreadList(
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     val compactHeight = LocalCompactHeight.current
-    val sectionOutlines = remember(displaySections) {
-        buildMap(displaySections.size) {
-            for (section in displaySections) {
-                if (section.threads.isNotEmpty()) {
-                    put(section.title, threadGroupRows(section.threads))
+    val sectionOutlines = remember(displaySections, derivedCache) {
+        derivedCache.sectionOutlines(displaySections) {
+            buildMap(displaySections.size) {
+                for (section in displaySections) {
+                    if (section.threads.isNotEmpty()) {
+                        put(section.title, threadGroupRows(section.threads))
+                    }
                 }
             }
         }
     }
-    val sectionGroupMembersById = remember(displaySections) {
-        buildMap<String, Map<String, List<ThreadSummary>>>(displaySections.size) {
-            for (section in displaySections) {
-                if (section.threads.isEmpty()) continue
-                var grouped: HashMap<String, ArrayList<ThreadSummary>>? = null
-                for (thread in section.threads) {
-                    val gid = thread.group?.id ?: continue
-                    val map = grouped ?: HashMap<String, ArrayList<ThreadSummary>>().also { grouped = it }
-                    map.getOrPut(gid) { ArrayList() }.add(thread)
+    val sectionGroupMembersById = remember(displaySections, derivedCache) {
+        derivedCache.sectionGroupMembers(displaySections) {
+            buildMap<String, Map<String, List<ThreadSummary>>>(displaySections.size) {
+                for (section in displaySections) {
+                    if (section.threads.isEmpty()) continue
+                    var grouped: HashMap<String, ArrayList<ThreadSummary>>? = null
+                    for (thread in section.threads) {
+                        val gid = thread.group?.id ?: continue
+                        val map = grouped ?: HashMap<String, ArrayList<ThreadSummary>>().also { grouped = it }
+                        map.getOrPut(gid) { ArrayList() }.add(thread)
+                    }
+                    grouped?.let { put(section.title, it) }
                 }
-                grouped?.let { put(section.title, it) }
             }
         }
     }
@@ -1285,9 +1515,11 @@ internal fun ThreadList(
         }
         maxTs
     }
-    val multiDisplaySections = remember(multiModel?.sections, multiRecentUnreadKeys, readUi.recentPromotions) {
-        val secs = multiModel?.sections ?: return@remember emptyList<ScopedThreadSection>()
-        splitUnreadFromScopedSections(secs, multiRecentUnreadKeys, readUi.recentPromotions)
+    val multiDisplaySections = remember(multiModel?.sections, multiRecentUnreadKeys, readUi.recentPromotions, derivedCache) {
+        derivedCache.multiDisplaySections(multiModel?.sections, multiRecentUnreadKeys, readUi.recentPromotions) {
+            val secs = multiModel?.sections ?: return@multiDisplaySections emptyList<ScopedThreadSection>()
+            splitUnreadFromScopedSections(secs, multiRecentUnreadKeys, readUi.recentPromotions)
+        }
     }
     val archivedShelfOpen = "Archived" in expanded
     val archivedProjectsMap = remember(projects, slice.archived.projects) {
@@ -1448,11 +1680,13 @@ internal fun ThreadList(
         }
     }
 
-    val multiSectionOutlines = remember(multiDisplaySections) {
-        buildMap(multiDisplaySections.size) {
-            for (sec in multiDisplaySections) {
-                if (sec.entries.isNotEmpty()) {
-                    put(sec.title, scopedThreadGroupRows(sec.entries))
+    val multiSectionOutlines = remember(multiDisplaySections, derivedCache) {
+        derivedCache.multiSectionOutlines(multiDisplaySections) {
+            buildMap(multiDisplaySections.size) {
+                for (sec in multiDisplaySections) {
+                    if (sec.entries.isNotEmpty()) {
+                        put(sec.title, scopedThreadGroupRows(sec.entries))
+                    }
                 }
             }
         }
@@ -1484,35 +1718,57 @@ internal fun ThreadList(
         slice.connection,
         fixedClock,
         snoozeTick,
+        derivedCache,
     ) {
         if (fixedClock != null) return@remember 0L
         val now = System.currentTimeMillis()
-        var maxDeadline = 0L
-        fun inspect(thread: ThreadSummary, connection: ConnectionStatus) {
-            val kind = threadIndicator(thread, connection).kind
-            if (kind != "working" && kind != "waiting") return
-            val anchor = if (kind == "working") threadWorkStartedAtMillis(thread) else validThreadInstant(thread.latestRunCompletedAt)
-            if (anchor != null) {
-                val deadline = anchor + 60_000L
-                if (deadline > now && deadline > maxDeadline) {
-                    maxDeadline = deadline
+        derivedCache.activeSecondDeadlineMillis(
+            visibleThreads = visibleThreads,
+            multiDisplaySections = multiDisplaySections,
+            expanded = expanded,
+            forceExpanded = forceExpanded,
+            connection = slice.connection,
+            fixedClock = fixedClock,
+            snoozeTick = snoozeTick,
+            nowMillis = now,
+        ) {
+            var maxDeadline = 0L
+            fun inspect(thread: ThreadSummary, connection: ConnectionStatus) {
+                val kind = threadIndicator(thread, connection).kind
+                if (kind != "working" && kind != "waiting") return
+                val anchor = if (kind == "working") {
+                    if (thread.activityRunStartedAtPresent) {
+                        derivedCache.parseEpoch(thread.activityRunStartedAt)
+                    } else if (thread.latestRunCompletedAt == null && thread.latestRunId != null && thread.latestRunId == thread.activeRunId) {
+                        derivedCache.parseEpoch(thread.latestRunStartedAt) ?: derivedCache.parseEpoch(thread.latestRunRequestedAt)
+                    } else {
+                        null
+                    }
+                } else {
+                    derivedCache.parseEpoch(thread.latestRunCompletedAt)
+                }
+                if (anchor != null) {
+                    val deadline = anchor + 60_000L
+                    if (deadline > now && deadline > maxDeadline) {
+                        maxDeadline = deadline
+                    }
                 }
             }
-        }
-        if (multiDisplaySections.isNotEmpty()) {
-            for (sec in multiDisplaySections) {
-                if (!forceExpanded && sec.title !in expanded) continue
-                for (entry in sec.entries) {
-                    val conn = if (entry.isCurrentMachine) slice.connection else ConnectionStatus.Connected
-                    inspect(entry.thread, conn)
+            if (multiDisplaySections.isNotEmpty()) {
+                for (sec in multiDisplaySections) {
+                    if (!forceExpanded && sec.title !in expanded) continue
+                    for (entry in sec.entries) {
+                        val conn = if (entry.isCurrentMachine) slice.connection else ConnectionStatus.Connected
+                        inspect(entry.thread, conn)
+                    }
+                }
+            } else {
+                for (thread in visibleThreads) {
+                    inspect(thread, slice.connection)
                 }
             }
-        } else {
-            for (thread in visibleThreads) {
-                inspect(thread, slice.connection)
-            }
+            maxDeadline
         }
-        maxDeadline
     }
     val hasActiveSecondClock = fixedClock == null && activeSecondDeadlineMillis > 0L
     val sharedSecondClock = remember(hasActiveSecondClock) {

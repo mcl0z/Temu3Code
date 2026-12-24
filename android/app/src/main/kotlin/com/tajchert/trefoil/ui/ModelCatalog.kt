@@ -72,7 +72,37 @@ private fun compareVersions(a: List<Long>, b: List<Long>): Int {
     return 0
 }
 
-private class ParsedModel(val option: ModelOption, val parsed: ParsedName)
+private class ParsedModel(val option: ModelOption, val parsed: ParsedName, val searchBlob: String)
+
+private class CatalogBuildCacheEntry(
+    val models: List<ModelOption>,
+    val providers: List<ProviderInstance>,
+    val prefs: ModelPreferences,
+    val current: ModelOption?,
+    val catalog: ModelCatalog,
+    val searchBlobs: Map<ModelKey, String>,
+)
+
+@Volatile
+private var lastCatalogBuild: CatalogBuildCacheEntry? = null
+
+@Volatile
+private var lastSearchBlobsByCatalog: Pair<ModelCatalog, Map<ModelKey, String>>? = null
+
+private fun buildSearchBlob(option: ModelOption, parsed: ParsedName, header: String): String =
+    buildString(option.label.length + option.model.length + header.length + parsed.name.length + 16) {
+        append(option.label.lowercase())
+        append('\n')
+        append(option.model.lowercase())
+        option.shortName?.let {
+            append('\n')
+            append(it.lowercase())
+        }
+        append('\n')
+        append(parsed.name.lowercase())
+        append('\n')
+        append(header.lowercase())
+    }
 
 private val newestFirst = compareBy<ParsedModel> { it.option.isLegacy }.then { a, b ->
     val va = a.parsed.version
@@ -80,13 +110,22 @@ private val newestFirst = compareBy<ParsedModel> { it.option.isLegacy }.then { a
     if (va != null && vb != null) compareVersions(vb, va) else 0
 }
 
-private fun sectionFamilies(driver: String, instanceId: String, models: List<ModelOption>, prefs: ModelPreferences): List<ModelFamily> {
+private fun sectionFamilies(
+    driver: String,
+    instanceId: String,
+    header: String,
+    models: List<ModelOption>,
+    prefs: ModelPreferences,
+    searchBlobsOut: MutableMap<ModelKey, String>,
+): List<ModelFamily> {
     // LinkedHashMap keeps first appearance; only versioned models share a family, unversioned ones stand alone by slug.
     val groups = LinkedHashMap<String, MutableList<ParsedModel>>()
     models.forEach { m ->
         val parsed = parseName(m)
+        val blob = buildSearchBlob(m, parsed, header)
+        searchBlobsOut[ModelKey.of(m)] = blob
         val groupKey = if (parsed.version != null) "v:${parsed.key}" else "u:${m.model}"
-        groups.getOrPut(groupKey) { mutableListOf() }.add(ParsedModel(m, parsed))
+        groups.getOrPut(groupKey) { mutableListOf() }.add(ParsedModel(m, parsed, blob))
     }
     val order = prefs.modelOrder[instanceId].orEmpty()
     val orderIndex = if (order.isNotEmpty()) {
@@ -122,13 +161,36 @@ private fun sectionFamilies(driver: String, instanceId: String, models: List<Mod
 }
 
 internal fun buildModelCatalog(models: List<ModelOption>, providers: List<ProviderInstance>, prefs: ModelPreferences, current: ModelOption?): ModelCatalog {
+    lastCatalogBuild?.let { cached ->
+        if (cached.models == models && cached.providers == providers && cached.prefs == prefs && cached.current == current) {
+            return cached.catalog
+        }
+    }
     val visible = models.filter { m -> m.sameModelAs(current) || m.model !in prefs.hiddenModels[m.instanceId].orEmpty() }
+    val searchBlobs = HashMap<ModelKey, String>(visible.size.coerceAtLeast(4) * 2)
+    val headerById = HashMap<String, String>(providers.size.coerceAtLeast(4) * 2)
+    for (p in providers) {
+        if (p.instanceId !in headerById) {
+            headerById[p.instanceId] = instanceHeader(p.instanceId, providers)
+        }
+    }
     val sections = visible.groupBy { it.instanceId }.map { (instanceId, members) ->
         val driver = providers.firstOrNull { it.instanceId == instanceId }?.driver ?: instanceId
-        ProviderSection(instanceId, driver, instanceHeader(instanceId, providers), sectionFamilies(driver, instanceId, members, prefs))
+        val header = headerById.getOrPut(instanceId) { instanceHeader(instanceId, providers) }
+        ProviderSection(instanceId, driver, header, sectionFamilies(driver, instanceId, header, members, prefs, searchBlobs))
     }.sortedBy { if (it.driver == LEGACY_GROK_DRIVER) 6 else driverRank[it.driver] ?: 4 }
-    val favorites = prefs.favorites.distinct().mapNotNull { key -> models.firstOrNull { ModelKey.of(it) == key } }
-    return ModelCatalog(favorites, sections)
+    val favorites = prefs.favorites.distinct().mapNotNull { key ->
+        models.firstOrNull { ModelKey.of(it) == key }?.also { fav ->
+            if (key !in searchBlobs) {
+                val header = headerById.getOrPut(fav.instanceId) { instanceHeader(fav.instanceId, providers) }
+                searchBlobs[key] = buildSearchBlob(fav, parseName(fav), header)
+            }
+        }
+    }
+    val catalog = ModelCatalog(favorites, sections)
+    lastCatalogBuild = CatalogBuildCacheEntry(models, providers, prefs, current, catalog, searchBlobs)
+    lastSearchBlobsByCatalog = catalog to searchBlobs
+    return catalog
 }
 
 /**
@@ -146,17 +208,21 @@ internal fun searchModels(
     val tokens = query.lowercase().split(whitespaceSplit).filter { it.isNotEmpty() }
     if (tokens.isEmpty()) return emptyList()
     val catalog = precomputedCatalog ?: buildModelCatalog(models, providers, prefs, null)
-    val headerById = HashMap<String, String>(providers.size.coerceAtLeast(4) * 2)
-    for (p in providers) {
-        if (p.instanceId !in headerById) {
-            headerById[p.instanceId] = instanceHeader(p.instanceId, providers)
+    val cachedBlobs = lastSearchBlobsByCatalog?.takeIf { it.first === catalog }?.second
+    val headerById = if (cachedBlobs != null) null else HashMap<String, String>(providers.size.coerceAtLeast(4) * 2).also { map ->
+        for (p in providers) {
+            if (p.instanceId !in map) {
+                map[p.instanceId] = instanceHeader(p.instanceId, providers)
+            }
         }
     }
     val ordered = catalog.favorites + catalog.sections.flatMap { s -> s.families.flatMap { it.versions } }
     return ordered.distinctBy { ModelKey.of(it) }.filter { m ->
-        val header = headerById.getOrPut(m.instanceId) { instanceHeader(m.instanceId, providers) }
-        val fields = listOfNotNull(m.label, m.model, m.shortName, parseName(m).name, header).map { it.lowercase() }
-        tokens.all { t -> fields.any { t in it } }
+        val blob = cachedBlobs?.get(ModelKey.of(m)) ?: run {
+            val header = headerById!!.getOrPut(m.instanceId) { instanceHeader(m.instanceId, providers) }
+            buildSearchBlob(m, parseName(m), header)
+        }
+        tokens.all { t -> t in blob }
     }
 }
 

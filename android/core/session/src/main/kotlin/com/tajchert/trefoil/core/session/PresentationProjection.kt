@@ -544,7 +544,9 @@ internal fun truncatedCommandNotificationPrefix(item: JsonObject): String? {
 private val truncatedCommandSummary = Regex("""^Command "(.+)…" (?:finished|failed|was stopped|updated)(?: \(exit -?\d+\))?$""")
 
 /** A detail read is needed: omitted command/tool output, stripped file bodies, or a truncated notification. */
-internal fun activityDetailsOmitted(item: JsonObject): Boolean =
+internal fun activityDetailsOmitted(item: JsonObject): Boolean = !item.jsonLiteralTrue("outputExpired") && detailsWithheld(item)
+
+private fun detailsWithheld(item: JsonObject): Boolean =
     (item["outputOmitted"] as? JsonPrimitive)?.booleanOrNull == true || fileDetailsOmitted(item) || notificationDetailTruncated(item)
 
 private fun hydrateActivityItem(item: JsonObject, fullItem: JsonObject): JsonObject {
@@ -553,7 +555,7 @@ private fun hydrateActivityItem(item: JsonObject, fullItem: JsonObject): JsonObj
     // The full read is untruncated; drop the snapshot's flag unless the reply repeats it.
     // The item as the stream sent it, so a persisted window drops the fetched body ([withoutFetchedDetails]).
     val base = item["_trefoilBase"] as? JsonObject ?: item
-    return JsonObject(item.filterKeys { it != "detailTruncated" } + fullItem.filterKeys { it !in HYDRATE_METADATA_KEYS } + mapOf(
+    return JsonObject(item.filterKeys { it != "detailTruncated" && it != "outputExpired" } + fullItem.filterKeys { it !in HYDRATE_METADATA_KEYS } + mapOf(
         "outputOmitted" to JsonPrimitive(false), "_trefoilDetailsLoaded" to JsonPrimitive(true),
         "_trefoilCompactInput" to compactInput, "_trefoilBase" to base,
     ))
@@ -577,6 +579,10 @@ internal fun hydrateActivityProjection(projection: JsonObject, itemId: String, f
         }
     })
 }
+
+/** [itemId] once `orchestration.getTurnItem` answered with no item: its body is no longer available (T3 `unavailable`). */
+internal fun expireActivityProjection(projection: JsonObject, itemId: String): JsonObject =
+    hydrateActivityProjection(projection, itemId, JsonObject(mapOf("outputExpired" to JsonPrimitive(true))))
 
 /**
  * [projection] with every body read by `orchestration.getTurnItem` ([hydrateActivityProjection]) put back to the item the
@@ -605,11 +611,27 @@ internal fun fileDetailsOmitted(item: JsonObject): Boolean = item.string("type")
     FILE_DETAIL_KEYS.none { item[it] is JsonPrimitive && item[it] != JsonNull } &&
     item.objects("changes").none { change -> FILE_DETAIL_KEYS.any { change[it] is JsonPrimitive && change[it] != JsonNull } }
 
+private fun hasLoadedActivity(projection: JsonObject): Boolean {
+    val rows = projection["visibleTurnItems"] as? JsonArray
+    if (rows != null) {
+        for (i in 0 until rows.size) {
+            val item = (rows[i] as? JsonObject)?.get("item") as? JsonObject ?: continue
+            if (item.detailsLoaded()) return true
+        }
+        return false
+    }
+    val items = projection["turnItems"] as? JsonArray ?: return false
+    for (i in 0 until items.size) {
+        val item = items[i] as? JsonObject ?: continue
+        if (item.detailsLoaded()) return true
+    }
+    return false
+}
+
 /** Keep fetched bodies while the server repeats the same stripped revision, never after an update. */
 internal fun retainHydratedActivities(incoming: JsonObject, previous: JsonObject): JsonObject {
-    // Most refreshes have no fetched bodies to keep: a raw scan skips rebuilding either projection's rows then.
-    val rawRows = (previous["visibleTurnItems"] as? JsonArray)?.mapNotNull { (it as? JsonObject)?.get("item") as? JsonObject } ?: previous.objects("turnItems")
-    if (rawRows.none { it.detailsLoaded() }) return incoming
+    // Most refreshes have no fetched bodies to keep: a zero-allocation scan skips materializing either projection's rows.
+    if (!hasLoadedActivity(previous)) return incoming
     val loaded = presentationItems(previous).filter { it.detailsLoaded() }
     if (loaded.isEmpty()) return incoming
     val incomingItems = presentationItems(incoming).associateBy { it.string("id") }
@@ -619,7 +641,8 @@ internal fun retainHydratedActivities(incoming: JsonObject, previous: JsonObject
         val current = incomingItems[id] ?: continue
         val compactInput = old["_trefoilCompactInput"] as? JsonObject ?: old
         if (HYDRATE_IDENTITY_KEYS.all { (if (it == "input") compactInput else old)[it] == current[it] } &&
-            activityDetailsOmitted(current)) {
+            // A body read before the server deleted it stays readable.
+            (activityDetailsOmitted(current) || current.jsonLiteralTrue("outputExpired"))) {
             hydratedById[id] = old
         }
     }
@@ -782,6 +805,7 @@ internal fun projectConversationMessage(
         nodeId = item?.optionalText("nodeId"), providerTurnId = item?.optionalText("providerTurnId"),
         runAttemptId = runAttemptId,
         inputIntent = message.optionalText("inputIntent") ?: item?.optionalText("inputIntent"),
+        phase = item?.takeIf { it.string("type") == "assistant_message" }?.optionalText("phase"),
         status = item?.optionalText("status") ?: message.optionalText("status"),
         linkedSender = message["linkedSender"] is JsonObject || item?.get("linkedSender") is JsonObject,
         linkedSenderEnvironmentId = ((message["linkedSender"] ?: item?.get("linkedSender")) as? JsonObject)?.optionalText("environmentId"),
@@ -831,6 +855,129 @@ internal fun conversationMessages(
             )
         projectConversationMessage(message, item, freshContext, item?.let(resolver::resolve))
     }
+}
+
+private fun findAttemptByRootNode(attempts: JsonArray?, rootNodeId: String): Pair<String, String>? {
+    if (attempts == null) return null
+    for (i in attempts.lastIndex downTo 0) {
+        val attempt = attempts[i] as? JsonObject ?: continue
+        if (attempt.optionalText("rootNodeId") == rootNodeId) {
+            val optionalId = attempt.optionalText("id") ?: return null
+            return attempt.string("runId") to optionalId
+        }
+    }
+    return null
+}
+
+private fun findNodeAncestry(nodes: JsonArray?, nodeId: String): NodeAncestry? {
+    if (nodes == null) return null
+    for (i in nodes.lastIndex downTo 0) {
+        val node = nodes[i] as? JsonObject ?: continue
+        if (node.string("id") == nodeId) {
+            return NodeAncestry(node.string("rootNodeId"), node.optionalText("parentNodeId"))
+        }
+    }
+    return null
+}
+
+private fun findAttemptByTurnId(turns: JsonArray?, turnId: String): String? {
+    if (turns == null) return null
+    for (i in turns.lastIndex downTo 0) {
+        val turn = turns[i] as? JsonObject ?: continue
+        if (turn.string("id") == turnId) return turn.optionalText("runAttemptId")
+    }
+    return null
+}
+
+private fun findRunIdByAttemptId(attempts: JsonArray?, attemptId: String): String? {
+    if (attempts == null) return null
+    for (i in attempts.lastIndex downTo 0) {
+        val attempt = attempts[i] as? JsonObject ?: continue
+        if (attempt.string("id") == attemptId) return attempt.string("runId")
+    }
+    return null
+}
+
+/** Single-item equivalent of [AttemptResolver.resolve] without indexing all attempts, nodes and turns on every streaming frame. */
+private fun resolveAttemptSingle(projection: JsonObject, item: JsonObject): String? {
+    val runId = item.optionalText("runId") ?: return null
+    val attempts = projection["attempts"] as? JsonArray
+    var nodeId = item.optionalText("nodeId")
+    if (nodeId != null) {
+        val nodes = projection["nodes"] as? JsonArray
+        var firstVisited: String? = null
+        var visited: HashSet<String>? = null
+        while (nodeId != null) {
+            if (firstVisited == null) {
+                firstVisited = nodeId
+            } else if (visited == null) {
+                if (nodeId == firstVisited) break
+                visited = HashSet<String>(4).apply { add(firstVisited); add(nodeId) }
+            } else if (!visited.add(nodeId)) {
+                break
+            }
+            findAttemptByRootNode(attempts, nodeId)?.takeIf { it.first == runId }?.let { return it.second }
+            val node = findNodeAncestry(nodes, nodeId) ?: break
+            findAttemptByRootNode(attempts, node.rootNodeId)?.takeIf { it.first == runId }?.let { return it.second }
+            nodeId = node.parentNodeId
+        }
+    }
+    val attemptId = findAttemptByTurnId(projection["providerTurns"] as? JsonArray, item.string("providerTurnId")) ?: return null
+    return attemptId.takeIf { findRunIdByAttemptId(attempts, it) == runId }
+}
+
+/**
+ * Lightweight targeted message projection for [patchTextPresentation]: looks up only [messageIds] from the tail of
+ * `messages` (streaming messages sit near the end) without indexing the full `messages` and `runs` arrays.
+ * Returns null if any matched message record has a non-assistant role.
+ */
+internal fun patchAssistantConversationMessages(
+    projection: JsonObject,
+    items: List<JsonObject>,
+    messageIds: Set<String>,
+): List<ConversationMessage>? {
+    if (messageIds.isEmpty()) return emptyList()
+    val messagesArray = projection["messages"] as? JsonArray
+    val matchedMessages = if (messagesArray != null) {
+        HashMap<String, JsonObject>(messageIds.size * 2).also { map ->
+            for (i in messagesArray.lastIndex downTo 0) {
+                val msg = messagesArray[i] as? JsonObject ?: continue
+                val id = msg.string("id")
+                if (id in messageIds && id !in map) {
+                    if (msg.string("role") != "assistant") return null
+                    map[id] = msg
+                    if (map.size == messageIds.size) break
+                }
+            }
+        }
+    } else emptyMap()
+    if (items.isEmpty()) return emptyList()
+    val result = ArrayList<ConversationMessage>(items.size)
+    for (item in items) {
+        if (item.string("type") !in MESSAGE_ITEM_TYPES) continue
+        val message = matchedMessages[item.string("messageId")] ?: syntheticMessageFromTurnItem(item)
+        if (message.string("role") != "assistant") return null
+        // Assistant messages always have freshContext == false (see conversationMessages).
+        result.add(projectConversationMessage(message, item, freshContext = false, runAttemptId = resolveAttemptSingle(projection, item)))
+    }
+    return result
+}
+
+/** Lightweight targeted activity projection for [patchTextPresentation] without building a full [AttemptResolver]. */
+internal fun patchToolActivities(
+    projection: JsonObject,
+    items: List<JsonObject>,
+): List<ToolActivity> {
+    if (items.isEmpty()) return emptyList()
+    val threadObj = projection.obj("thread")
+    val threadIdOpt = threadObj.optionalText("id")
+    val threadIdStr = threadObj.string("id")
+    val result = ArrayList<ToolActivity>(items.size)
+    for (item in items) {
+        if (!isToolActivityItem(item)) continue
+        result.add(projectToolActivity(item, threadIdOpt, threadIdStr, resolveAttemptSingle(projection, item)))
+    }
+    return result
 }
 
 /** Reads an already image-stripped JSON field as display text without re-walking [withoutImageData]. */
@@ -980,7 +1127,8 @@ internal fun projectToolActivity(
         },
         output = output, exitCode = (item["exitCode"] as? JsonPrimitive)?.intOrNull,
         outputIndicatesFailure = (item["outputIndicatesFailure"] as? JsonPrimitive)?.booleanOrNull,
-        outputOmitted = (item["outputOmitted"] as? JsonPrimitive)?.booleanOrNull == true,
+        outputOmitted = (item["outputOmitted"] as? JsonPrimitive)?.booleanOrNull == true || item.jsonLiteralTrue("outputExpired"),
+        outputExpired = item.jsonLiteralTrue("outputExpired"),
         detailsOmitted = fileDetailsOmitted(item),
         fileName = item.optionalText("fileName"), diffStr = diffStrDirect ?: normalized.objects("changes").mapNotNull { it.normalizedDetailText("diffStr") }.takeIf { it.isNotEmpty() }?.joinToString("\n\n"),
         oldStr = oldStrText, newStr = newStrText,

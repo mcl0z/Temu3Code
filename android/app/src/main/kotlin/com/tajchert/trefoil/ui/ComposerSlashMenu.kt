@@ -364,27 +364,31 @@ internal fun buildSlashMenuItems(
         }
     }
 
-    val query = trigger.query.trim().trimStart('/').lowercase()
+    val typed = trigger.query.trim().trimStart('/').lowercase()
+    val query = foldSearchText(typed)
     if (query.isEmpty()) return items
     return items.mapNotNull { item ->
-        slashItemScore(item, query)?.let { score -> item to score }
+        slashItemScore(item, typed, query)?.let { score -> item to score }
     }.sortedWith(compareBy<Pair<SlashMenuItem, Int>>({ it.second }, { it.first.category.order }, { it.first.matchName.lowercase() }))
         .map { it.first }
 }
 
-private fun slashItemScore(item: SlashMenuItem, query: String): Int? {
+private fun slashItemScore(item: SlashMenuItem, typed: String, query: String): Int? {
     if (item.category == SlashMenuCategory.Skill) {
         if (query == "skill") return 0
-        val skillQuery = query.removePrefix("skill:")
+        val skillTyped = typed.removePrefix("skill:")
+        val skillQuery = foldSearchText(skillTyped)
         if (skillQuery.isEmpty()) return 0
-        val nameScore = matchTextScore(item.matchName.lowercase(), skillQuery, exact = 0, prefix = 2, boundary = 4, includes = 6)
-        val descScore = matchTextScore(item.description.lowercase(), skillQuery, exact = 20, prefix = 22, boundary = 24, includes = 26)
+        val exact = if (isExactName(item.matchName, skillTyped)) 0 else 1
+        val nameScore = matchTextScore(foldSearchText(item.matchName), skillQuery, exact = exact, prefix = 2, boundary = 4, includes = 6)
+        val descScore = matchTextScore(foldSearchText(item.description), skillQuery, exact = 20, prefix = 22, boundary = 24, includes = 26)
         val best = listOfNotNull(nameScore, descScore).minOrNull()
         if (best != null) return best
         return if ("skill".startsWith(query)) 100 else null
     }
-    val nameScore = matchTextScore(item.matchName.lowercase(), query, exact = 0, prefix = 2, boundary = 4, includes = 6)
-    val descScore = matchTextScore(item.description.lowercase(), query, exact = 20, prefix = 22, boundary = 24, includes = 26)
+    val exact = if (isExactName(item.matchName, typed)) 0 else 1
+    val nameScore = matchTextScore(foldSearchText(item.matchName), query, exact = exact, prefix = 2, boundary = 4, includes = 6)
+    val descScore = matchTextScore(foldSearchText(item.description), query, exact = 20, prefix = 22, boundary = 24, includes = 26)
     return listOfNotNull(nameScore, descScore).minOrNull()
 }
 

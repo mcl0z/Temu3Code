@@ -62,7 +62,14 @@ import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.watch.LocalWatchConversationChrome
 
-private val LocalSharedWorkingPulse = staticCompositionLocalOf<State<Float>?> { null }
+internal val LocalSharedWorkingPulse = staticCompositionLocalOf<State<Float>?> { null }
+
+@Composable
+internal fun rememberSharedWorkingPulse(active: Boolean): State<Float>? {
+    if (!active) return null
+    LocalSharedWorkingPulse.current?.let { return it }
+    return rememberWorkingPulseAlphaState(active = true)
+}
 
 @Composable
 private fun rememberWorkingPulseAlphaState(active: Boolean): State<Float>? {
@@ -266,20 +273,7 @@ internal fun ComposerWorkTimerPill(
     modifier: Modifier = Modifier,
 ) {
     val c = Tf.colors
-    val animationsOff = rememberAnimationsOff()
-    val dotAlphaState: State<Float>? = if (animationsOff) {
-        null
-    } else {
-        rememberInfiniteTransition(label = "composer-timer-pulse").animateFloat(
-            initialValue = 0.42f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1000, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "composer-timer-dot",
-        )
-    }
+    val dotAlphaState: State<Float>? = rememberSharedWorkingPulse(active = true)
     Surface(
         modifier = modifier
             .testTag("composer-work-timer-pill")
@@ -372,20 +366,7 @@ internal fun ComposerAgentsPill(
 ) {
     val c = Tf.colors
     val needsAttention = pill.attentionCount > 0
-    val animationsOff = rememberAnimationsOff()
-    val dotAlphaState: State<Float>? = if ((!running && !needsAttention) || animationsOff) {
-        null
-    } else {
-        rememberInfiniteTransition(label = "composer-agents-pulse").animateFloat(
-            initialValue = 0.42f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1000, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "composer-agents-dot",
-        )
-    }
+    val dotAlphaState: State<Float>? = rememberSharedWorkingPulse(active = running || needsAttention)
     val displayLabel = localizedSubagentPillLabel(pill.label)
     Surface(
         modifier = modifier

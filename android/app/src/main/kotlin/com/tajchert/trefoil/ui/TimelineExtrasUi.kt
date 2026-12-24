@@ -133,9 +133,10 @@ internal fun resolveDockedTodoActivity(
 ): ToolActivity? {
     val todoActivities = activities.filter { it.todoList != null && it.todoList!!.steps.isNotEmpty() }
     if (todoActivities.isEmpty()) return null
-    val ordered = todoActivities.sortedWith(
-        compareBy<ToolActivity>({ it.ordinal ?: Int.MAX_VALUE }, { todoActivities.indexOf(it) }),
-    )
+    val ordered = todoActivities
+        .withIndex()
+        .sortedWith(compareBy({ it.value.ordinal ?: Int.MAX_VALUE }, { it.index }))
+        .map { it.value }
     if (activeRunId != null) {
         val activeTodo = ordered.lastOrNull { it.runId == activeRunId }
         if (activeTodo != null) return activeTodo
@@ -182,13 +183,17 @@ internal fun suppressedTodoActivityIds(
             }
         }
     }
+    val indexById = HashMap<String, Int>(activities.size)
+    for (i in activities.indices) {
+        indexById.putIfAbsent(activities[i].id, i)
+    }
     val remainingByPlan = todoActivities
         .filter { it.id !in suppressed }
         .groupBy { it.todoList?.planId ?: it.id }
     for ((_, group) in remainingByPlan) {
         if (group.size > 1) {
             val keeper = group.maxWithOrNull(
-                compareBy<ToolActivity>({ it.ordinal ?: Int.MIN_VALUE }, { activities.indexOf(it) }),
+                compareBy<ToolActivity>({ it.ordinal ?: Int.MIN_VALUE }, { indexById[it.id] ?: -1 }),
             )
             group.forEach { if (it.id != keeper?.id) suppressed += it.id }
         }

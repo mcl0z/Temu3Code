@@ -2195,7 +2195,7 @@ class T3Client(
             }
         }
     }
-    private fun showEmptySelection(threadId: String?) { update { projectionLive = false; it.copy(selectedThreadId = threadId, runResume = null, forkPoint = null, messages = emptyList(), requests = emptyList(), activities = emptyList(), runs = emptyList(), attempts = emptyList(), subagents = emptyList(), backgroundWork = emptyList(), queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, activeRunId = null, canRead = false, canWrite = false, selectedRuntimeMode = null, selectedModel = null, selectedModelOptions = emptyMap(), selectedProviderLocked = false, checkpoints = emptyList(), threadPullRequests = emptyList(), selectedThreadHandoff = null, contextWindow = null) }; publishHistory() }
+    private fun showEmptySelection(threadId: String?) { update { projectionLive = false; it.copy(selectedThreadId = threadId, runResume = null, forkPoint = null, messages = emptyList(), requests = emptyList(), unansweredRequestIds = emptySet(), activities = emptyList(), runs = emptyList(), attempts = emptyList(), subagents = emptyList(), backgroundWork = emptyList(), queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, activeRunId = null, canRead = false, canWrite = false, selectedRuntimeMode = null, selectedModel = null, selectedModelOptions = emptyMap(), selectedProviderLocked = false, checkpoints = emptyList(), threadPullRequests = emptyList(), selectedThreadHandoff = null, contextWindow = null) }; publishHistory() }
     /** Drops the selection of a thread the synchronized shell no longer lists, without touching the connection. Caller holds [lifecycleLock]. */
     private fun clearThreadSelection() {
         threadSubscription?.let { streams.remove(it); runCatching { send(EffectRpc.signal("Interrupt", it)) } }
@@ -3238,12 +3238,14 @@ class T3Client(
         showProjection(frame.projection, rows.presentation, frame.threadId, framed = true, lists = rows.lists)
     }
     /** [threadId]'s window as the memory cache holds it now, for [threadDiskCache]; null once evicted or forgotten. */
-    private fun threadDiskWindow(environmentId: String, threadId: String): CachedThreadWindow? = synchronized(lifecycleLock) {
+    private fun threadDiskWindow(environmentId: String, threadId: String): CachedThreadWindow? {
         // Only the window the stream sent is kept: older history paged in and bodies read on demand stay in memory.
-        val current = state.value
-        val expanded = heldHistory.expanded && current.environment?.id == environmentId && current.selectedThreadId == threadId
-        val window = (if (expanded) historyWindow else null) ?: threadProjections[environmentId to threadId]?.projection ?: return@synchronized null
-        CachedThreadWindow(environmentId, threadId, withoutFetchedDetails(window), System.currentTimeMillis())
+        val window = synchronized(lifecycleLock) {
+            val current = state.value
+            val expanded = heldHistory.expanded && current.environment?.id == environmentId && current.selectedThreadId == threadId
+            (if (expanded) historyWindow else null) ?: threadProjections[environmentId to threadId]?.projection
+        } ?: return null
+        return CachedThreadWindow(environmentId, threadId, withoutFetchedDetails(window), System.currentTimeMillis())
     }
     /** Which selection request this is, and what was selected when it began (see [superseded]). */
     private class SelectionToken(val request: Long, val environmentId: String?, val threadId: String?)
@@ -3301,7 +3303,9 @@ class T3Client(
         val shown = if (current.selectedThreadId != threadId) derived else derived.copy(
             messages = stableRows(current.messages, derived.messages) { it.id },
             activities = stableRows(current.activities, derived.activities) { it.id },
-            requests = stableValue(current.requests, derived.requests), runs = stableValue(current.runs, derived.runs),
+            requests = stableValue(current.requests, derived.requests),
+            unansweredRequestIds = stableValue(current.unansweredRequestIds, derived.unansweredRequestIds),
+            runs = stableValue(current.runs, derived.runs),
             attempts = stableValue(current.attempts, derived.attempts), subagents = stableValue(current.subagents, derived.subagents),
             backgroundWork = stableValue(current.backgroundWork, derived.backgroundWork), queuedMessages = stableValue(current.queuedMessages, derived.queuedMessages),
         )
@@ -3340,7 +3344,7 @@ class T3Client(
         // thread's own stream has answered (a later event only marks it stale, so a running turn keeps its Stop).
         val live = current.connection == ConnectionStatus.Connected && projectionLive
         update { it.copy(selectedThreadId = threadId, canWrite = it.canWrite && threadReady, canRead = it.canRead && threadReady, messages = shown.messages,
-            activities = shown.activities, requests = shown.requests, activeRunId = shown.activeRunId,
+            activities = shown.activities, requests = shown.requests, unansweredRequestIds = shown.unansweredRequestIds, activeRunId = shown.activeRunId,
             runs = shown.runs, attempts = shown.attempts, subagents = shown.subagents,
             backgroundWork = shown.backgroundWork,
             queuedMessages = shown.queuedMessages, queueHeld = shown.queueHeld,
@@ -3472,11 +3476,23 @@ class T3Client(
                     state.value.selectedThreadId == captured.threadId &&
                     threadReady
             }
-        val full = rpc("orchestration.getTurnItem", buildJsonObject {
+        val reply = rpc("orchestration.getTurnItem", buildJsonObject {
             put("threadId", sourceThreadId); put("itemId", sourceItemId)
-        }, captured.generation, guard = ::current).jsonObject["item"] as? JsonObject ?: error("Activity details are unavailable")
+        }, captured.generation, guard = ::current).jsonObject["item"]
         synchronized(lifecycleLock) {
             check(current()) { "Activity changed; load its details again" }
+            // T3 answers `item: null` for a body it no longer keeps: a settled fact, not a failure.
+            if (reply == JsonNull) {
+                if (captured.forInspector) {
+                    check(inspector.expireActivity(captured.threadId, captured.revision, itemId)) {
+                        "Activity changed; load its details again"
+                    }
+                } else {
+                    applyProjection(expireActivityProjection(projection, itemId), captured.threadId, authoritative = false)
+                }
+                return
+            }
+            val full = reply as? JsonObject ?: error("Activity details are unavailable")
             check(full.string("id") == sourceItemId && full.string("type") == captured.item.string("type") &&
                 (full["outputOmitted"] as? JsonPrimitive)?.booleanOrNull != true &&
                 (full["detailTruncated"] as? JsonPrimitive)?.booleanOrNull != true) { "Activity details are unavailable" }

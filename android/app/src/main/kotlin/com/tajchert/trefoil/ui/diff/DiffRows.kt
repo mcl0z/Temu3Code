@@ -12,7 +12,7 @@ internal enum class DiffItemKind { FileHeader, Hunk, Line, Notice, Collapsed }
  * "Show N lines" placeholder for a collapsed one. Rows are kept as indices into [DiffDocument.rows] (a negative code
  * `-(fileIndex + 1)` is a collapsed placeholder), so a 60k-row document costs one `IntArray`, not 60k wrappers.
  */
-internal class VisibleDiffRows(private val document: DiffDocument, private val codes: IntArray) {
+internal class VisibleDiffRows(internal val document: DiffDocument, private val codes: IntArray) {
     val size: Int get() = codes.size
 
     /** Raw encoded row index at [index]: `>= 0` for a document row, `< 0` for a collapsed file placeholder. */
@@ -76,6 +76,20 @@ internal fun buildVisibleDiffRows(document: DiffDocument, isCollapsed: (fileInde
 internal fun diffBannerCount(document: DiffDocument): Int = if (document.truncated || document.rowCapHit) 1 else 0
 
 /**
+ * Index of file [fileIndex]'s header in the viewer's LazyColumn (banner included),
+ * reusing already computed [visibleRows] to avoid rescanning the document.
+ */
+internal fun diffItemIndexOfFile(
+    document: DiffDocument,
+    fileIndex: Int,
+    visibleRows: VisibleDiffRows,
+): Int? {
+    val file = document.fileByIndex(fileIndex) ?: return null
+    val at = visibleRows.indexOfRow(file.firstRowIndex)
+    return if (at < 0) null else at + diffBannerCount(document)
+}
+
+/**
  * Index of file [fileIndex]'s header in the viewer's LazyColumn (banner included), or null when the file is unknown.
  * [isCollapsed] defaults to each file's `collapsedByDefault`.
  */
@@ -84,11 +98,14 @@ internal fun diffItemIndexOfFile(
     fileIndex: Int,
     isCollapsed: ((Int) -> Boolean)? = null,
 ): Int? {
-    val file = document.fileByIndex(fileIndex) ?: return null
-    val byDefault = document.files.associate { it.index to it.collapsedByDefault }
-    val visible = buildVisibleDiffRows(document, isCollapsed ?: { byDefault[it] ?: false })
-    val at = visible.indexOfRow(file.firstRowIndex)
-    return if (at < 0) null else at + diffBannerCount(document)
+    if (document.fileByIndex(fileIndex) == null) return null
+    val visible = if (isCollapsed != null) {
+        buildVisibleDiffRows(document, isCollapsed)
+    } else {
+        val byDefault = document.files.associate { it.index to it.collapsedByDefault }
+        buildVisibleDiffRows(document) { byDefault[it] ?: false }
+    }
+    return diffItemIndexOfFile(document, fileIndex, visible)
 }
 
 /**

@@ -371,6 +371,8 @@ internal fun MessageRow(
 ) {
     val c = Tf.colors
     val user = message.role == "user"
+    // What is drawn; Copy and Share keep the message as written.
+    val shownText = remember(message.text, user) { if (user) message.text else blankCodexQuestionFences(message.text) }
     val clipboard = LocalClipboardManager.current
     val layout = LocalConversationLayout.current
     // Both phone and wide columns shrink-wrap user bubbles up to their cap at the column's end; files sit under it (user) or at prose width.
@@ -399,7 +401,7 @@ internal fun MessageRow(
                 )
             }
         } else {
-            MarkdownContent(message.text, Modifier.fillMaxWidth(), streaming = message.streaming, streamingId = message.id)
+            MarkdownContent(shownText, Modifier.fillMaxWidth(), streaming = message.streaming, streamingId = message.id)
         }
         MessageFileCards(
             message = message,
@@ -1346,62 +1348,79 @@ private fun BranchPreviewTicker(
     val minVisibleWidthPx = with(density) { 28.dp.toPx() }
     val fadeEdgePx = with(density) { 18.dp.toPx() }
 
-    val slots = remember { mutableStateListOf<BranchTickerSlot>() }
-    val mounted = remember { booleanArrayOf(false) }
+    var animatedSlots by remember {
+        mutableStateOf(
+            items.mapIndexed { idx, item ->
+                BranchTickerSlot(item = item, targetIndex = idx, exiting = false, animateEnter = false, initialX = 0f)
+            },
+        )
+    }
 
-    // Synchronously reconcile active vs. displaced slots so measurement immediately reflects the new order.
-    remember(items, animationsOff) {
+    // Reconcile active vs. displaced slots outside composition to avoid mutating snapshot state during composition.
+    LaunchedEffect(items, animationsOff) {
         if (animationsOff) {
-            slots.clear()
-            items.forEachIndexed { idx, item ->
-                slots.add(BranchTickerSlot(item = item, targetIndex = idx, exiting = false, animateEnter = false, initialX = 0f))
+            animatedSlots = items.mapIndexed { idx, item ->
+                BranchTickerSlot(item = item, targetIndex = idx, exiting = false, animateEnter = false, initialX = 0f)
             }
-        } else {
-            val isUpdate = mounted[0]
-            val incomingIndexById = HashMap<String, Int>(items.size * 2)
-            items.forEachIndexed { idx, item -> incomingIndexById[item.id] = idx }
-
-            val existingById = HashMap<String, BranchTickerSlot>(slots.size * 2)
-            for (slot in slots) existingById[slot.item.id] = slot
-
-            val nextOrder = ArrayList<BranchTickerSlot>(items.size + 2)
-            items.forEachIndexed { idx, item ->
-                val reused = existingById[item.id]
-                if (reused != null) {
-                    reused.targetIndex = idx
-                    reused.exiting = false
-                    nextOrder.add(reused)
-                } else {
-                    nextOrder.add(
-                        BranchTickerSlot(
-                            item = item,
-                            targetIndex = idx,
-                            exiting = false,
-                            animateEnter = isUpdate,
-                            initialX = if (isUpdate) -enterShiftPx else 0f,
-                        ),
-                    )
-                }
-            }
-            var exitingKept = 0
-            for (slot in slots) {
-                if (slot.item.id !in incomingIndexById && exitingKept < 2) {
-                    slot.exiting = true
-                    nextOrder.add(slot)
-                    exitingKept++
-                }
-            }
-            slots.clear()
-            slots.addAll(nextOrder)
+            return@LaunchedEffect
         }
-        mounted[0] = true
-        Unit
+        val currentSlots = animatedSlots
+        val alreadySynced = currentSlots.size == items.size && currentSlots.indices.all { i ->
+            val slot = currentSlots[i]
+            !slot.exiting && slot.item.id == items[i].id && slot.item.label == items[i].label
+        }
+        if (alreadySynced) return@LaunchedEffect
+
+        val incomingIndexById = HashMap<String, Int>(items.size * 2)
+        items.forEachIndexed { idx, item -> incomingIndexById[item.id] = idx }
+
+        val existingById = HashMap<String, BranchTickerSlot>(currentSlots.size * 2)
+        for (slot in currentSlots) existingById[slot.item.id] = slot
+
+        val nextOrder = ArrayList<BranchTickerSlot>(items.size + 2)
+        items.forEachIndexed { idx, item ->
+            val reused = existingById[item.id]
+            if (reused != null && reused.item.label == item.label) {
+                reused.targetIndex = idx
+                reused.exiting = false
+                nextOrder.add(reused)
+            } else {
+                nextOrder.add(
+                    BranchTickerSlot(
+                        item = item,
+                        targetIndex = idx,
+                        exiting = false,
+                        animateEnter = true,
+                        initialX = -enterShiftPx,
+                    ),
+                )
+            }
+        }
+        var exitingKept = 0
+        for (slot in currentSlots) {
+            if (slot.item.id !in incomingIndexById && exitingKept < 2) {
+                slot.exiting = true
+                nextOrder.add(slot)
+                exitingKept++
+            }
+        }
+        animatedSlots = nextOrder
+    }
+
+    val displaySlots = if (animationsOff) {
+        remember(items) {
+            items.mapIndexed { idx, item ->
+                BranchTickerSlot(item = item, targetIndex = idx, exiting = false, animateEnter = false, initialX = 0f)
+            }
+        }
+    } else {
+        animatedSlots
     }
 
     val overflowRef = remember { booleanArrayOf(false) }
 
     // Drive enter/shift/exit animations per slot in LaunchedEffect without mutating state in measure.
-    for (slot in slots) {
+    for (slot in displaySlots) {
         key(slot.item.id) {
             LaunchedEffect(slot, slot.exiting, slot.xInitialized, slot.targetX, animationsOff) {
                 if (animationsOff) {
@@ -1419,7 +1438,7 @@ private fun BranchPreviewTicker(
                     }
                     slot.alphaAnim.animateTo(0f, tween(durationMillis = 160, easing = FastOutSlowInEasing))
                     slideJob.join()
-                    slots.remove(slot)
+                    animatedSlots = animatedSlots.filterNot { it === slot }
                 } else if (slot.xInitialized) {
                     if (!slot.animateEnter && slot.xAnim.value == 0f && slot.targetX != 0f && slot.alphaAnim.value == 1f) {
                         slot.xAnim.snapTo(slot.targetX)
@@ -1472,7 +1491,7 @@ private fun BranchPreviewTicker(
     Layout(
         modifier = contentModifier,
         content = {
-            for (slot in slots) {
+            for (slot in displaySlots) {
                 key(slot.item.id) {
                     val tierAlpha = when (slot.targetIndex) {
                         0 -> 0.72f
@@ -1520,12 +1539,12 @@ private fun BranchPreviewTicker(
         )
         val placeables = measurables.map { it.measure(childConstraints) }
         val maxH = placeables.maxOfOrNull { it.height } ?: 0
-        val count = minOf(placeables.size, slots.size)
+        val count = minOf(placeables.size, displaySlots.size)
 
         // Compute target X for active slots in newest-first order.
         var cursorX = 0f
         for (i in 0 until count) {
-            val slot = slots[i]
+            val slot = displaySlots[i]
             val p = placeables[i]
             if (!slot.exiting) {
                 val nextX = cursorX
@@ -1541,7 +1560,7 @@ private fun BranchPreviewTicker(
 
         layout(availableWidth, maxH) {
             for (i in 0 until count) {
-                val slot = slots[i]
+                val slot = displaySlots[i]
                 val p = placeables[i]
                 val y = (maxH - p.height) / 2
                 val x = when {
@@ -1707,7 +1726,7 @@ internal fun ToolActivity.hasExpandableDetail(): Boolean {
         !failure.isNullOrBlank() ||
         images.isNotEmpty() ||
         (detail.isNotBlank() && !((kind == "checkpoint" || title.equals("checkpoint", true)) && detail.trim().equals("completed", true))) ||
-        outputOmitted || detailsOmitted || detailTruncated || (exitCode != null && exitCode != 0)
+        outputOmitted || detailsOmitted || detailTruncated || outputExpired || (exitCode != null && exitCode != 0)
 }
 
 @Composable
@@ -1781,6 +1800,7 @@ internal fun RequestCard(
     onSubmit: () -> Unit = {},
     answering: Boolean = false,
     respond: (String, String, Map<String, List<String>>) -> Unit,
+    onAnswer: ((String, Map<String, List<String>>, Map<String, String>) -> Unit)? = null,
 ) {
     if (request.questions.isNotEmpty() && request.canApprove) {
         val pendingAnswerUi = LocalPendingAnswerUi.current
@@ -1788,7 +1808,9 @@ internal fun RequestCard(
             request = request,
             enabled = enabled && request.id !in pendingAnswerUi.pendingIds,
             respond = respond,
-            onAnswer = pendingAnswerUi.onAnswer,
+            onAnswer = onAnswer ?: pendingAnswerUi.onAnswer,
+            draft = draft,
+            onDraft = onDraft,
         )
         return
     }

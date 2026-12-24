@@ -69,8 +69,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 internal const val CODE_BLOCK_COLLAPSE_THRESHOLD = 18
-internal const val CODE_HIGHLIGHT_ASYNC_THRESHOLD = 2_000
+internal const val CODE_HIGHLIGHT_ASYNC_THRESHOLD = 700
 private const val CODE_HIGHLIGHT_CACHE_CAPACITY = 128
+private const val CODE_STREAMING_FADE_MAX_CHARS = 420
+private const val CODE_STREAMING_FADE_MAX_LINES = 16
 
 private val CodeBlockFadeWidth = 24.dp
 
@@ -419,8 +421,8 @@ internal object CodeHighlightCache {
  * Highlights [code] following the performance budget:
  * - Unclosed streaming fence -> plain [AnnotatedString] immediately.
  * - Cached `(code, language, paletteKey)` -> immediate hit.
- * - `<= 2000` chars -> synchronous highlight + cache.
- * - `> 2000` chars -> immediate plain monospace text, then highlighted on [Dispatchers.Default] + cached.
+ * - `<= 700` chars -> synchronous highlight + cache.
+ * - `> 700` chars -> immediate plain monospace text, then highlighted on [Dispatchers.Default] + cached.
  */
 @Composable
 internal fun rememberHighlightedCode(
@@ -468,8 +470,10 @@ internal fun CodeBlockCard(
 ) {
     val c = Tf.colors
     val clipboard = LocalClipboardManager.current
-    val firstLineEnd = code.indexOf('\n')
-    val firstLine = if (firstLineEnd >= 0) code.substring(0, firstLineEnd) else code
+    val firstLine = remember(code) {
+        val firstLineEnd = code.indexOf('\n')
+        if (firstLineEnd >= 0) code.substring(0, firstLineEnd) else code
+    }
     val meta = remember(rawLanguage, firstLine) { parseCodeFenceMeta(rawLanguage, firstLine) }
     val plan = rememberCodeCollapsePlan(code, streaming = streaming)
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -648,7 +652,12 @@ internal fun CodeBlockBody(
         colors = c,
         highlightEnabled = highlightEnabled,
     )
-    val displayText = if (trackTail && !showCollapsed && !highlightEnabled) {
+    val streamFadeEligible = trackTail &&
+        !showCollapsed &&
+        !highlightEnabled &&
+        visibleText.length <= CODE_STREAMING_FADE_MAX_CHARS &&
+        plan.totalLines <= CODE_STREAMING_FADE_MAX_LINES
+    val displayText = if (streamFadeEligible) {
         rememberStreamingAnnotatedString(highlighted, active = tailFadeActive, textColor = c.text)
     } else {
         highlighted

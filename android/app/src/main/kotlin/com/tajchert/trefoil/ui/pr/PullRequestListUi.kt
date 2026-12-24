@@ -36,7 +36,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -67,6 +70,7 @@ import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.l10n
+import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
 import com.tajchert.trefoil.ui.platform.collectAsPlatformState
 import com.tajchert.trefoil.ui.tr
 
@@ -255,7 +259,20 @@ private fun RowsList(
     onRefresh: () -> Unit,
 ) {
     val c = Tf.colors
-    val now = LocalFixedClock.current ?: System.currentTimeMillis()
+    val fixedClock = LocalFixedClock.current
+    val minuteClock = remember(fixedClock) { mutableLongStateOf(fixedClock ?: System.currentTimeMillis()) }
+    PlatformForegroundEffect(fixedClock) {
+        if (fixedClock != null) {
+            minuteClock.longValue = fixedClock
+            return@PlatformForegroundEffect
+        }
+        while (coroutineContext.isActive) {
+            val current = System.currentTimeMillis()
+            minuteClock.longValue = current
+            delay((60_000L - Math.floorMod(current, 60_000L)).coerceAtLeast(1L))
+        }
+    }
+    val now = fixedClock ?: minuteClock.longValue
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
@@ -390,7 +407,10 @@ private fun EntryRow(entry: PrListEntry, nowMillis: Long, onClick: () -> Unit) {
             ) {
                 val tone = checksTone(entry.checksState, null)
                 if (tone != PrChecksTone.None) ChecksDot(tone)
-                val age = remember(entry.updatedAt, nowMillis) { listAgeLabel(entry.updatedAt, nowMillis) }
+                val updatedAtMillis = remember(entry.updatedAt) {
+                    runCatching { java.time.Instant.parse(entry.updatedAt).toEpochMilli() }.getOrNull()
+                }
+                val age = remember(updatedAtMillis, nowMillis) { updatedAtMillis?.let { agoLabel(it, nowMillis) } }
                 val meta = listOfNotNull(
                     entry.author?.login,
                     age,

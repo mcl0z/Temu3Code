@@ -30,6 +30,8 @@ internal data class ThreadPresentation(
     /** Resume and fork as the projection allows them; shown only once the thread is live. */
     val runResume: RunResume? = null,
     val forkPoint: ThreadForkPoint? = null,
+    /** T3 `unansweredRequestIds`: requests no longer pending that carry no `answers`. */
+    val unansweredRequestIds: Set<String> = emptySet(),
 ) {
     /** The rows this thread holds in memory: what the cache budget counts. */
     val rows: Int get() = messages.size + activities.size
@@ -107,14 +109,18 @@ internal fun threadPresentation(value: JsonObject): ThreadPresentation {
     val items = presentationItems(value)
     val promotion = steerPromotion(value)
     val requests = pendingRuntimeRequests(value, items)
+    val unanswered = value.objects("runtimeRequests").filter { request ->
+        request.string("status").let { it.isNotBlank() && it != "pending" } && (request["answers"] ?: JsonNull) == JsonNull
+    }.mapTo(HashSet()) { it.string("id") }
     // Highest ordinal; the stable sort keeps wire order for runs without one.
     val active = value.objects("runs").filter { it.string("status") in ACTIVE_RUN_STATUSES }
         .sortedBy { (it["ordinal"] as? JsonPrimitive)?.intOrNull ?: Int.MIN_VALUE }.lastOrNull()?.string("id")
     val thread = value.obj("thread")
     val agents = subagents(value)
     val background = pendingBackgroundWork(value)
+    val resolver = attemptResolver(value)
     return ThreadPresentation(
-        messages = conversationMessages(value, items), activities = toolActivities(value, items), requests = requests, activeRunId = active,
+        messages = conversationMessages(value, items, resolver), activities = toolActivities(value, items, resolver), requests = requests, activeRunId = active,
         runs = conversationRuns(value), attempts = runAttempts(value), subagents = agents, backgroundWork = background,
         queuedMessages = queuedMessages(value, promotion), queueHeld = queueHeld(value),
         steerable = canSteer(value, promotion, items), stoppable = canStopThread(active, background, agents),
@@ -122,7 +128,8 @@ internal fun threadPresentation(value: JsonObject): ThreadPresentation {
         modelSelection = thread["modelSelection"] as? JsonObject,
         modelOptions = modelOptionValues(thread.obj("modelSelection")["options"]),
         providerLocked = providerLocked(value),
-        runResume = runResume(value), forkPoint = threadForkPoint(value, items))
+        runResume = runResume(value), forkPoint = threadForkPoint(value, items),
+        unansweredRequestIds = unanswered)
 }
 
 /**
@@ -134,7 +141,10 @@ internal fun threadPresentation(value: JsonObject): ThreadPresentation {
  * adds on top of the open thread. Not thread-safe: the client guards it with its lifecycle lock.
  */
 internal class ThreadProjectionCache(private val maxThreads: Int = 20, private val maxRows: Int = 12_000) {
+    private class EnvStats(var count: Int = 0, var rows: Int = 0)
+
     private val entries = linkedMapOf<Pair<String, String>, CachedThread>()
+    private val envStats = HashMap<String, EnvStats>()
 
     operator fun get(key: Pair<String, String>): CachedThread? = entries[key]
 
@@ -143,23 +153,48 @@ internal class ThreadProjectionCache(private val maxThreads: Int = 20, private v
      * the inspector stores a child beside it) is never evicted by this call, however old it is.
      */
     fun put(key: Pair<String, String>, entry: CachedThread, keep: Pair<String, String>? = null) {
-        entries.remove(key)
+        val envId = key.first
+        val stats = envStats.getOrPut(envId) { EnvStats() }
+        val previous = entries.remove(key)
+        if (previous != null) {
+            stats.rows -= previous.presentation.rows
+        } else {
+            stats.count++
+        }
         entries[key] = entry
-        val all = entries.keys.filter { it.first == key.first }
-        var count = all.size
-        var rows = all.sumOf { entries.getValue(it).presentation.rows }
-        val evictable = all.filter { it != keep || it == key }.toMutableList() // eldest first; ends with [key]
-        while (evictable.size > 1 && (count > maxThreads || rows > maxRows)) {
-            rows -= entries.remove(evictable.removeAt(0))!!.presentation.rows
-            count--
+        stats.rows += entry.presentation.rows
+        if (stats.count <= maxThreads && stats.rows <= maxRows) return
+        val iterator = entries.entries.iterator()
+        while (iterator.hasNext() && (stats.count > maxThreads || stats.rows > maxRows)) {
+            val candidate = iterator.next()
+            val candidateKey = candidate.key
+            if (candidateKey.first != envId) continue
+            if (candidateKey == key || candidateKey == keep) continue
+            stats.rows -= candidate.value.presentation.rows
+            stats.count--
+            iterator.remove()
         }
     }
 
-    fun forget(key: Pair<String, String>) { entries.remove(key) }
+    fun forget(key: Pair<String, String>) {
+        val removed = entries.remove(key) ?: return
+        val stats = envStats[key.first] ?: return
+        stats.count--
+        stats.rows -= removed.presentation.rows
+        if (stats.count <= 0) envStats.remove(key.first)
+    }
 
-    fun forgetEnvironment(environmentId: String?) { entries.keys.removeAll { it.first == environmentId } }
+    fun forgetEnvironment(environmentId: String?) {
+        if (environmentId == null) return
+        if (envStats.remove(environmentId) != null) {
+            entries.keys.removeAll { it.first == environmentId }
+        }
+    }
 
-    fun clear() = entries.clear()
+    fun clear() {
+        entries.clear()
+        envStats.clear()
+    }
 
     val keys: Set<Pair<String, String>> get() = entries.keys
 }

@@ -122,6 +122,8 @@ data class ConversationMessage(
     val createdBy: String? = null,
     /** T3 `workflowScript`: whether this user message is a provider-native workflow script. */
     val workflowScript: Boolean? = null,
+    /** Assistant messages only: T3 `phase` (`commentary`, `partial_answer`, `final_answer`), when the provider reports one. */
+    val phase: String? = null,
 )
 data class ToolActivity(
     val id: String, val title: String, val detail: String = "",
@@ -176,6 +178,8 @@ data class ToolActivity(
     val detailTruncated: Boolean = false,
     /** `system_notice` items only: T3 `mcpSignIn`, an MCP server of the agent waiting for an OAuth sign-in. */
     val mcpSignIn: McpSignInTarget? = null,
+    /** T3 `outputExpired`, or a detail read that found no item: the omitted body is gone from the server and cannot be loaded. */
+    val outputExpired: Boolean = false,
 )
 /**
  * The MCP server a `system_notice` asks to sign in to (T3 `mcpSignIn.server`), with the notice's thread and provider
@@ -422,6 +426,8 @@ data class ClientState(
     val messages: List<ConversationMessage> = emptyList(),
     val activities: List<ToolActivity> = emptyList(),
     val requests: List<RuntimeRequest> = emptyList(),
+    /** Requests of the selected thread that closed with no answer (T3 `unansweredRequestIds`), never ones merely missing from [requests]. */
+    val unansweredRequestIds: Set<String> = emptySet(),
     /** Pending approvals surfaced from child/subagent threads of the selected thread. */
     val childApprovals: List<ChildPendingApproval> = emptyList(),
     val models: List<ModelOption> = emptyList(),

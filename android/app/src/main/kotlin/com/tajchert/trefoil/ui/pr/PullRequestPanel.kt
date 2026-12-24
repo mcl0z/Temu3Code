@@ -459,7 +459,7 @@ private fun LinkSwitcher(links: List<ThreadPullRequest>, selected: Int, onSelect
 @Composable
 private fun SectionTabs(section: PrSection, onSection: (PrSection) -> Unit, panel: PrPanelState, env: PrPanelEnv) {
     val filesCount = panel.detail?.changedFiles
-    val checks = panel.visibleChecks.count { !it.placeholder }
+    val checks = remember(panel.visibleChecks) { panel.visibleChecks.count { !it.placeholder } }
     val artifactsCount = env.artifacts.items.size.takeIf { env.artifacts.loaded && it > 0 }
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         PrSection.entries.filter { it != PrSection.Artifacts || panel.detail?.artifactsSupported == true }.forEach { s ->

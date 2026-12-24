@@ -10,6 +10,7 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -249,6 +250,19 @@ internal class PendingAnswerController(initialDrafts: Map<String, PendingAnswerD
         if (claimed.any { it in answersPending }) claimed = claimed - answersPending
     }
 
+    /**
+     * T3 `unsentCustomAnswers`: a question that closed unanswered gives its typed answers back to the message draft.
+     * Removes those drafts first so they are returned once, and runs before [onRequestsUpdated] so an answer sent
+     * too late to an unanswered request is returned rather than dropped.
+     */
+    fun drainUnanswered(unansweredRequestIds: Set<String>): List<String> {
+        if (unansweredRequestIds.isEmpty() || drafts.isEmpty()) return emptyList()
+        val closed = drafts.filterKeys { it in unansweredRequestIds }
+        if (closed.isEmpty()) return emptyList()
+        drafts = drafts - closed.keys
+        return closed.values.flatMap { displacedCustomAnswers(it, PendingAnswerDraft()) }
+    }
+
     fun onRequestsUpdated(listedRequestIds: Set<String>) {
         val done = submitted.filterTo(HashSet()) { it !in listedRequestIds }
         if (done.isNotEmpty()) {
@@ -330,13 +344,18 @@ internal fun rememberPendingAnswerController(
     composerKey: String?,
     requests: List<RuntimeRequest>,
     answersPending: Set<String>,
+    unansweredRequestIds: Set<String> = emptySet(),
+    onReturnedAnswers: (List<String>) -> Unit = {},
 ): PendingAnswerController {
     val controller = rememberSaveable(environmentId, composerKey, saver = PendingAnswerControllerSaver) {
         PendingAnswerController()
     }
+    val latestOnReturnedAnswers by rememberUpdatedState(onReturnedAnswers)
     LaunchedEffect(answersPending) { controller.onPendingUpdated(answersPending) }
     val listedRequestIds = remember(requests) { requests.mapTo(HashSet()) { it.id } }
-    LaunchedEffect(listedRequestIds) {
+    LaunchedEffect(unansweredRequestIds, listedRequestIds) {
+        val returned = controller.drainUnanswered(unansweredRequestIds)
+        if (returned.isNotEmpty()) latestOnReturnedAnswers(returned)
         controller.onRequestsUpdated(listedRequestIds)
         controller.seedInitialAnswers(requests)
     }

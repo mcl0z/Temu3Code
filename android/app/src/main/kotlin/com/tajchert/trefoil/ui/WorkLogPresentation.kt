@@ -131,7 +131,7 @@ internal val ToolActivity.severeFailure: Boolean get() = kind == "error"
  * visible, including running entries outside the live run (their outcome is unknown and must remain inspectable).
  */
 internal fun ToolActivity.visibleInGroup(): Boolean =
-    if (kind == "reasoning") reasoningText.isNotBlank() || outputOmitted || detailsOmitted else true
+    if (kind == "reasoning") reasoningText.isNotBlank() || outputOmitted || detailsOmitted || outputExpired else true
 
 /** Reasoning body text (output, falling back to detail). */
 internal val ToolActivity.reasoningText: String get() = output?.takeIf { it.isNotBlank() } ?: detail
@@ -518,7 +518,7 @@ internal fun ToolActivity.isRedundantOrInlineInterruptDetail(): Boolean {
     if (!input.isNullOrBlank() || !output.isNullOrBlank() || !diffStr.isNullOrBlank() ||
         !oldStr.isNullOrBlank() || !newStr.isNullOrBlank() || !searchResults.isNullOrBlank() ||
         !failure.isNullOrBlank() || images.isNotEmpty() || outputOmitted || detailsOmitted ||
-        detailTruncated || (exitCode != null && exitCode != 0)
+        detailTruncated || outputExpired || (exitCode != null && exitCode != 0)
     ) return false
     val raw = detail.trim()
     if (raw.isEmpty()) return true

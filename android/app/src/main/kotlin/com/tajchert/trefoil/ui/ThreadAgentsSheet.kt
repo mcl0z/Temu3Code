@@ -146,7 +146,7 @@ internal fun agentRows(
 ): List<AgentRowUi> {
     val threadById = if (threads.isEmpty()) emptyMap() else threads.associateBy { it.id }
     val approvalByThreadId = if (childApprovals.isEmpty()) emptyMap() else childApprovals.associateBy { it.threadId }
-    val reconciled = effectiveSubagents(roster.subagents, threads, childApprovals)
+    val reconciled = effectiveSubagentsIndexed(roster.subagents, threadById, approvalByThreadId)
     if (reconciled.isEmpty()) return emptyList()
 
     val baseById = LinkedHashMap<String, AgentRowUi>(reconciled.size)
@@ -308,9 +308,37 @@ internal fun ThreadAgentsSheet(
         val currentMs = System.currentTimeMillis()
         requestedDeadlines = requestedDeadlines.filterValues { it > currentMs }
     }
+    val relevantThreads = remember(roster.subagents, threads) {
+        if (roster.subagents.isEmpty() || threads.isEmpty()) {
+            emptyList()
+        } else {
+            val childIds = HashSet<String>(roster.subagents.size * 2)
+            for (s in roster.subagents) {
+                s.childThreadId?.let(childIds::add)
+                s.workflow?.agents?.forEach { m -> m.childThreadId?.let(childIds::add) }
+            }
+            if (childIds.isEmpty()) {
+                emptyList()
+            } else {
+                threads.filter { t -> t.id in childIds || (t.parentThreadId != null && t.parentThreadId in childIds) }
+            }
+        }
+    }
+    val relevantApprovals = remember(roster.subagents, childApprovals) {
+        if (roster.subagents.isEmpty() || childApprovals.isEmpty()) {
+            emptyList()
+        } else {
+            val childIds = HashSet<String>(roster.subagents.size * 2)
+            for (s in roster.subagents) {
+                s.childThreadId?.let(childIds::add)
+                s.workflow?.agents?.forEach { m -> m.childThreadId?.let(childIds::add) }
+            }
+            if (childIds.isEmpty()) emptyList() else childApprovals.filter { it.threadId in childIds }
+        }
+    }
     // Live elapsed timers tick inside AgentElapsedText leaves via rememberThreadWorkClock (foreground-only).
-    val rows = remember(roster, providers, models, initialNow, canWrite, requestedDeadlines.keys, threads, childApprovals) {
-        markRowsStopping(agentRows(roster, providers, models, initialNow, canWrite, threads, childApprovals), requestedDeadlines.keys)
+    val rows = remember(roster, providers, models, initialNow, canWrite, requestedDeadlines.keys, relevantThreads, relevantApprovals) {
+        markRowsStopping(agentRows(roster, providers, models, initialNow, canWrite, relevantThreads, relevantApprovals), requestedDeadlines.keys)
     }
     val onStopRow = { id: String ->
         requestedDeadlines = requestedDeadlines + (id to (System.currentTimeMillis() + AGENT_STOP_REQUEST_TIMEOUT_MS))

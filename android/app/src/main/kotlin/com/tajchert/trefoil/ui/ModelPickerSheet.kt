@@ -423,7 +423,7 @@ internal fun ModelPickerContent(
     }
 
     // Opens on favourites when they hold the current model (or nothing is current), else on the current model's provider.
-    val initialTab = remember(catalog.sections.isEmpty(), catalog.sections.size, current?.instanceId, current?.model, startOnFavourites) {
+    val initialTab = remember(catalog.sections.isEmpty(), catalog.sections.size, current?.instanceId, current?.model, highlighted?.instanceId, highlighted?.model, startOnFavourites) {
         val favouriteHit = catalog.favorites.isNotEmpty() && (highlighted == null || catalog.favorites.any { it.sameModelAs(highlighted) })
         when {
             favouriteHit || startOnFavourites -> FAVOURITES_TAB
@@ -1512,7 +1512,7 @@ private fun ModelRow(
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                         ),
                         color = if (enabled) c.text else c.muted,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                     if (isDefault) DefaultBadge(enabled)

@@ -54,6 +54,8 @@ import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.platform.platformScreenWidthDp
 import com.tajchert.trefoil.ui.watch.LocalWatchConversationChrome
 import com.tajchert.trefoil.ui.watch.LocalWatchEnv
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -65,6 +67,7 @@ import kotlinx.serialization.json.booleanOrNull
 private val toolDetailJson = Json { ignoreUnknownKeys = true; isLenient = true }
 private val prettyToolDetailJson = Json { prettyPrint = true; ignoreUnknownKeys = true; isLenient = true }
 private const val TOOL_DETAIL_LOAD_TIMEOUT_MS = 12_000L
+private const val ASYNC_DETAIL_PARSE_THRESHOLD = 4_000
 private val camelCaseSplitRegex = Regex("([a-z0-9])([A-Z])")
 private val imagePathExtRegex = Regex("""\.(png|jpe?g|webp|gif|bmp)$""", RegexOption.IGNORE_CASE)
 private val codeSearchLineRegex = Regex("""^([^\s:][^:]{0,220}):(\d+)(?::\d+)?[:\s]+(.*)$""")
@@ -232,6 +235,34 @@ private fun prettyPrintJsonIfPossible(raw: String): String {
 }
 
 @Composable
+private fun rememberParsedJsonObject(raw: String?): JsonObject? {
+    val isLarge = (raw?.length ?: 0) > ASYNC_DETAIL_PARSE_THRESHOLD
+    val syncObj = remember(raw, isLarge) {
+        if (isLarge) null else parseJsonObjectOrNull(raw)
+    }
+    if (!isLarge) return syncObj
+    val asyncObj by produceState<JsonObject?>(initialValue = null, key1 = raw) {
+        value = withContext(Dispatchers.Default) { parseJsonObjectOrNull(raw) }
+    }
+    return asyncObj
+}
+
+@Composable
+private fun rememberPrettyPrintedJson(raw: String?, enabled: Boolean = true): String {
+    if (raw.isNullOrEmpty()) return ""
+    if (!enabled) return raw
+    val isLarge = raw.length > ASYNC_DETAIL_PARSE_THRESHOLD
+    val syncText = remember(raw, isLarge) {
+        if (isLarge) raw else prettyPrintJsonIfPossible(raw)
+    }
+    if (!isLarge) return syncText
+    val asyncText by produceState(initialValue = raw, key1 = raw) {
+        value = withContext(Dispatchers.Default) { prettyPrintJsonIfPossible(raw) }
+    }
+    return asyncText
+}
+
+@Composable
 internal fun ToolActivityDetailCard(
     activity: ToolActivity,
     live: Boolean = false,
@@ -246,7 +277,7 @@ internal fun ToolActivityDetailCard(
     val ultraNarrow = watchMode || platformScreenWidthDp() < 220
     val activeThreadId = LocalActiveThreadId.current ?: activity.sourceThreadId
 
-    val needsLoad = activity.outputOmitted || activity.detailsOmitted || activity.detailTruncated
+    val needsLoad = !activity.outputExpired && (activity.outputOmitted || activity.detailsOmitted || activity.detailTruncated)
     var autoLoadAttempted by remember(activity.id, needsLoad) { mutableStateOf(false) }
     var autoLoading by remember(activity.id) { mutableStateOf(false) }
     var loadAttemptToken by remember(activity.id) { mutableIntStateOf(0) }
@@ -292,8 +323,8 @@ internal fun ToolActivityDetailCard(
         activity.images,
         activity.isWarningNotice,
     ) { workEntryIcon(activity) }
-    val inputObj = remember(activity.input) { parseJsonObjectOrNull(activity.input) }
-    val outputObj = remember(activity.output) { parseJsonObjectOrNull(activity.output) }
+    val inputObj = rememberParsedJsonObject(activity.input)
+    val outputObj = rememberParsedJsonObject(activity.output)
     val detailImages = remember(activity.images, activity.sourceThreadId, outputObj, excludeAlreadyShownImages) {
         extractDetailImages(activity, outputObj, excludeAlreadyShownImages)
     }
@@ -381,7 +412,7 @@ internal fun ToolActivityDetailCard(
             activity.failure?.takeIf { it.isNotBlank() }?.let { err ->
                 ToolFailureBanner(err)
             }
-            if (needsLoad) {
+            if (needsLoad || activity.outputExpired) {
                 ToolDetailLoadRow(
                     activity = activity,
                     autoLoading = autoLoading,
@@ -523,7 +554,7 @@ internal fun ToolActivityDetailCard(
                 ToolFailureBanner(err)
             }
 
-            if (needsLoad) {
+            if (needsLoad || activity.outputExpired) {
                 ToolDetailLoadRow(
                     activity = activity,
                     autoLoading = autoLoading,
@@ -565,11 +596,10 @@ internal fun ToolActivityDetailCard(
                     enter = if (animationsOff) EnterTransition.None else expandVertically(tween(200, easing = ComposerEmphasizedDecelerate)) + fadeIn(tween(150)),
                     exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(170, easing = ComposerEmphasizedAccelerate)) + fadeOut(tween(110)),
                 ) {
-                    val rawCombined = remember(activity.input, activity.output) {
-                        listOfNotNull(
-                            activity.input?.takeIf { it.isNotBlank() }?.let { prettyPrintJsonIfPossible(it) },
-                            activity.output?.takeIf { it.isNotBlank() }?.let { prettyPrintJsonIfPossible(it) },
-                        ).joinToString("\n\n")
+                    val rawInputPretty = rememberPrettyPrintedJson(activity.input?.takeIf { it.isNotBlank() })
+                    val rawOutputPretty = rememberPrettyPrintedJson(activity.output?.takeIf { it.isNotBlank() })
+                    val rawCombined = remember(rawInputPretty, rawOutputPretty) {
+                        listOf(rawInputPretty, rawOutputPretty).filter { it.isNotEmpty() }.joinToString("\n\n")
                     }
                     if (watchMode) {
                         CollapsibleMonoBox(
@@ -647,6 +677,24 @@ private fun ToolDetailLoadRow(
     onReload: () -> Unit,
 ) {
     val c = Tf.colors
+    if (activity.outputExpired) {
+        // A shortened body can outlive the full one, so say which of the two is gone.
+        val shortened = !activity.output.isNullOrBlank() ||
+            !activity.diffStr.isNullOrBlank() ||
+            !activity.newStr.isNullOrBlank() ||
+            !activity.searchResults.isNullOrBlank()
+        Text(
+            text = if (shortened) {
+                tr("Full output is no longer available.", "完整输出已过期，无法再加载。")
+            } else {
+                tr("Output is no longer available.", "输出已过期，无法再加载。")
+            },
+            style = TrefoilType.meta.copy(fontSize = 12.sp),
+            color = c.muted,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        return
+    }
     Row(
         Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -959,6 +1007,49 @@ private fun LabeledDiffBlock(
     }
 }
 
+private data class PreparedColoredDiff(
+    val totalLines: Int,
+    val annotated: AnnotatedString,
+)
+
+private fun buildColoredDiffAnnotatedString(
+    lines: List<String>,
+    green: Color,
+    red: Color,
+    blue: Color,
+    muted: Color,
+): AnnotatedString = buildAnnotatedString {
+    lines.forEachIndexed { index, line ->
+        val (bg, fg) = when {
+            line.startsWith("+") && !line.startsWith("+++") -> green.copy(alpha = 0.14f) to green
+            line.startsWith("-") && !line.startsWith("---") -> red.copy(alpha = 0.14f) to red
+            line.startsWith("@@") -> blue.copy(alpha = 0.12f) to blue
+            else -> Color.Transparent to muted
+        }
+        withStyle(SpanStyle(color = fg, background = bg)) {
+            append(line)
+        }
+        if (index < lines.lastIndex) append('\n')
+    }
+}
+
+private fun prepareColoredDiff(
+    diff: String,
+    expanded: Boolean,
+    maxCollapsedLines: Int,
+    green: Color,
+    red: Color,
+    blue: Color,
+    muted: Color,
+): PreparedColoredDiff {
+    val allLines = diff.lines()
+    val shown = if (!expanded && allLines.size > maxCollapsedLines) allLines.take(maxCollapsedLines) else allLines
+    return PreparedColoredDiff(
+        totalLines = allLines.size,
+        annotated = buildColoredDiffAnnotatedString(shown, green, red, blue, muted),
+    )
+}
+
 @Composable
 private fun ColoredDiffBox(
     diff: String,
@@ -967,27 +1058,34 @@ private fun ColoredDiffBox(
     ultraNarrow: Boolean,
 ) {
     val c = Tf.colors
-    val allLines = remember(diff) { diff.lines() }
     var expanded by remember(stateKey) { mutableStateOf(false) }
-    val truncated = !expanded && allLines.size > maxCollapsedLines
-    val shown = remember(allLines, truncated, maxCollapsedLines) {
-        if (truncated) allLines.take(maxCollapsedLines) else allLines
-    }
-    val diffAnnotated = remember(shown, c) {
-        buildAnnotatedString {
-            shown.forEachIndexed { index, line ->
-                val (bg, fg) = when {
-                    line.startsWith("+") && !line.startsWith("+++") -> c.green.copy(alpha = 0.14f) to c.green
-                    line.startsWith("-") && !line.startsWith("---") -> c.red.copy(alpha = 0.14f) to c.red
-                    line.startsWith("@@") -> c.blue.copy(alpha = 0.12f) to c.blue
-                    else -> Color.Transparent to c.muted
-                }
-                withStyle(SpanStyle(color = fg, background = bg)) {
-                    append(line)
-                }
-                if (index < shown.lastIndex) append('\n')
-            }
+    val isLarge = diff.length > ASYNC_DETAIL_PARSE_THRESHOLD
+    val prepared = if (!isLarge) {
+        remember(diff, expanded, maxCollapsedLines, c.green, c.red, c.blue, c.muted) {
+            prepareColoredDiff(diff, expanded, maxCollapsedLines, c.green, c.red, c.blue, c.muted)
         }
+    } else {
+        val initial = remember(diff, maxCollapsedLines) {
+            val preview = diff.lineSequence().take(maxCollapsedLines).joinToString("\n")
+            PreparedColoredDiff(
+                totalLines = maxCollapsedLines + 1,
+                annotated = AnnotatedString(preview),
+            )
+        }
+        produceState(
+            initialValue = initial,
+            diff,
+            expanded,
+            maxCollapsedLines,
+            c.green,
+            c.red,
+            c.blue,
+            c.muted,
+        ) {
+            value = withContext(Dispatchers.Default) {
+                prepareColoredDiff(diff, expanded, maxCollapsedLines, c.green, c.red, c.blue, c.muted)
+            }
+        }.value
     }
     val codeStyle = TrefoilType.code.copy(fontSize = 11.5.sp, lineHeight = 16.sp)
     val verticalConstraintModifier = if (!ultraNarrow) {
@@ -1007,7 +1105,7 @@ private fun ColoredDiffBox(
         SelectionContainer {
             Box(verticalConstraintModifier) {
                 Text(
-                    text = diffAnnotated,
+                    text = prepared.annotated,
                     style = codeStyle,
                     softWrap = false,
                     modifier = Modifier
@@ -1017,10 +1115,10 @@ private fun ColoredDiffBox(
                 )
             }
         }
-        if (allLines.size > maxCollapsedLines) {
+        if (prepared.totalLines > maxCollapsedLines) {
             ExpandLinesToggle(
                 expanded = expanded,
-                totalLines = allLines.size,
+                totalLines = prepared.totalLines,
                 onToggle = { expanded = !expanded },
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
             )
@@ -1136,8 +1234,9 @@ private fun BrowserOrDeviceDetailSection(
             trailingAction = inlineCopyButton,
         )
     } else if ((inputObj == null || noHeaderAndNoFields) && !activity.input.isNullOrBlank()) {
+        val formattedInput = rememberPrettyPrintedJson(activity.input, enabled = inputObj != null)
         CollapsibleMonoBox(
-            text = if (inputObj != null) prettyPrintJsonIfPossible(activity.input.orEmpty()) else activity.input.orEmpty(),
+            text = formattedInput,
             stateKey = "${activity.id}:browser-in",
             maxCollapsedLines = if (watchMode) 6 else 10,
             ultraNarrow = ultraNarrow,
@@ -1154,8 +1253,9 @@ private fun BrowserOrDeviceDetailSection(
             trailingAction = if (!hasInputBlock) inlineCopyButton else null,
         )
     } else if ((outputObj == null || noHeaderAndNoFields) && !activity.output.isNullOrBlank()) {
+        val formattedOutput = rememberPrettyPrintedJson(activity.output, enabled = outputObj != null)
         CollapsibleMonoBox(
-            text = if (outputObj != null) prettyPrintJsonIfPossible(activity.output.orEmpty()) else activity.output.orEmpty(),
+            text = formattedOutput,
             stateKey = "${activity.id}:browser-out",
             maxCollapsedLines = if (watchMode) 6 else 12,
             ultraNarrow = ultraNarrow,
@@ -1322,7 +1422,7 @@ private fun SearchDetailSection(
                 ultraNarrow = ultraNarrow,
             )
         } else if (!activity.output.isNullOrBlank()) {
-            val formattedOut = remember(activity.output) { prettyPrintJsonIfPossible(activity.output.orEmpty()) }
+            val formattedOut = rememberPrettyPrintedJson(activity.output)
             CollapsibleMonoBox(
                 text = formattedOut,
                 stateKey = "${activity.id}:search-out-raw",
@@ -1392,9 +1492,7 @@ private fun GenericToolDetailSection(
             trailingAction = inlineCopyButton,
         )
     } else if (!activity.input.isNullOrBlank()) {
-        val formattedInput = remember(activity.input, inputObj != null) {
-            if (inputObj != null) prettyPrintJsonIfPossible(activity.input.orEmpty()) else activity.input.orEmpty()
-        }
+        val formattedInput = rememberPrettyPrintedJson(activity.input, enabled = inputObj != null)
         CollapsibleMonoBox(
             text = formattedInput,
             stateKey = "${activity.id}:generic-in",
@@ -1413,9 +1511,7 @@ private fun GenericToolDetailSection(
             trailingAction = if (!hasInputBlock) inlineCopyButton else null,
         )
     } else if (!activity.output.isNullOrBlank()) {
-        val formattedOutput = remember(activity.output, outputObj != null) {
-            if (outputObj != null) prettyPrintJsonIfPossible(activity.output.orEmpty()) else activity.output.orEmpty()
-        }
+        val formattedOutput = rememberPrettyPrintedJson(activity.output, enabled = outputObj != null)
         CollapsibleMonoBox(
             text = formattedOutput,
             stateKey = "${activity.id}:generic-out",

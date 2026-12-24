@@ -39,7 +39,9 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -162,6 +164,19 @@ private class ShimmerSharedBounds {
 }
 
 private class LiveStatusStateHolder(var value: LiveStatusTransitionState)
+
+private class ShimmerTextLayoutHolder {
+    var result: TextLayoutResult? = null
+    var label: String = ""
+}
+
+private fun hasAnyAsciiDigit(text: String): Boolean {
+    for (i in 0 until text.length) {
+        val ch = text[i]
+        if (ch in '0'..'9') return true
+    }
+    return false
+}
 
 /** Optional shared ambient shimmer clock so multiple live rows share one InfiniteTransition. */
 internal val LocalSharedLiveStatusShimmerProgress = staticCompositionLocalOf<State<Float>?> { null }
@@ -313,6 +328,49 @@ internal fun LiveStatusShimmerRow(
     val wipeGeneration = effectiveState.wipeGeneration
     val sharedBounds = remember { ShimmerSharedBounds() }
     val brushCache = remember(highlightColor) { ShimmerBrushCache(buildShimmerColorStops(highlightColor)) }
+    val useDirectTextShimmer = !hasPrevious &&
+        leading == null &&
+        effectiveState.current.icon == null &&
+        (!rollingNumbers || maxLines != 1 || !hasAnyAsciiDigit(effectiveState.current.label))
+    if (useDirectTextShimmer) {
+        val layoutHolder = remember { ShimmerTextLayoutHolder() }
+        val currentLabel = effectiveState.current.label
+        Text(
+            text = currentLabel,
+            modifier = modifier.drawWithCache {
+                val w = size.width
+                val h = size.height
+                val minBandWidthPx = 72.dp.toPx()
+                val band = shimmerBandWidthPx(w, minBandWidthPx)
+                onDrawWithContent {
+                    drawContent()
+                    val result = layoutHolder.result ?: return@onDrawWithContent
+                    if (layoutHolder.label != currentLabel) return@onDrawWithContent
+                    val centerX = resolveShimmerOverlayCenterX(
+                        widthPx = w,
+                        bandWidthPx = band,
+                        hasPrevious = false,
+                        wipeProgress = 0f,
+                        ambientProgress = ambientProgressState.value,
+                    )
+                    if (centerX.isNaN()) return@onDrawWithContent
+                    val brush = brushCache.getOrCreateAt(band, h, centerX)
+                    if (brush != null) {
+                        drawText(textLayoutResult = result, brush = brush)
+                    }
+                }
+            },
+            style = style,
+            color = baseColor,
+            maxLines = maxLines,
+            overflow = overflow,
+            onTextLayout = { result ->
+                layoutHolder.result = result
+                layoutHolder.label = currentLabel
+            },
+        )
+        return
+    }
     val readWipeProgress: () -> Float = {
         if (hasPrevious && startedGenerationState.intValue != wipeGeneration) 0f else wipeAnim.value
     }
@@ -507,6 +565,10 @@ private class ShimmerBrushCache(private val colorStops: Array<Pair<Float, Color>
     private var lastBandWidthPx = Float.NaN
     private var lastContentHeightPx = Float.NaN
     private var lastBrush: Brush? = null
+    private var lastOffsetBandWidthPx = Float.NaN
+    private var lastOffsetContentHeightPx = Float.NaN
+    private var lastCenterX = Float.NaN
+    private var lastOffsetBrush: Brush? = null
 
     fun getOrCreate(
         bandWidthPx: Float,
@@ -527,6 +589,35 @@ private class ShimmerBrushCache(private val colorStops: Array<Pair<Float, Color>
             lastBandWidthPx = bandWidthPx
             lastContentHeightPx = contentHeightPx
             lastBrush = it
+        }
+    }
+
+    fun getOrCreateAt(
+        bandWidthPx: Float,
+        contentHeightPx: Float,
+        centerX: Float,
+    ): Brush? {
+        if (bandWidthPx <= 1f) return null
+        val qCenterX = centerX.toInt().toFloat()
+        val cached = lastOffsetBrush
+        if (cached != null &&
+            bandWidthPx == lastOffsetBandWidthPx &&
+            contentHeightPx == lastOffsetContentHeightPx &&
+            qCenterX == lastCenterX
+        ) {
+            return cached
+        }
+        val halfBand = bandWidthPx * 0.5f
+        val endY = contentHeightPx * 0.18f
+        return Brush.linearGradient(
+            *colorStops,
+            start = Offset(qCenterX - halfBand, 0f),
+            end = Offset(qCenterX + halfBand, endY),
+        ).also {
+            lastOffsetBandWidthPx = bandWidthPx
+            lastOffsetContentHeightPx = contentHeightPx
+            lastCenterX = qCenterX
+            lastOffsetBrush = it
         }
     }
 }

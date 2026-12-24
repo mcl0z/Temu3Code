@@ -4,7 +4,6 @@ package com.tajchert.trefoil.core.session
 
 import com.tajchert.trefoil.core.model.ConversationMessage
 import com.tajchert.trefoil.core.model.ToolActivity
-import com.tajchert.trefoil.core.protocol.objects
 import com.tajchert.trefoil.core.protocol.string
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -72,40 +71,66 @@ internal fun patchTextPresentation(previous: ThreadPresentation, projection: Jso
     val rows = (projection["visibleTurnItems"] as? JsonArray) ?: return null
     val messageIds = HashSet(targets.messageIds)
     val activityIds = HashSet<String>()
-    // Which shown rows the streamed items are: a mirrored message, or a reasoning or plan activity.
-    for (element in rows) {
-        val row = element as? JsonObject ?: continue
+    val messageItems = ArrayList<JsonObject>(maxOf(messageIds.size, 1))
+    val activityItems = ArrayList<JsonObject>(maxOf(targets.itemIds.size, 1))
+    var addedNewMessageId = false
+    // Single pass over visibleTurnItems: resolves streamed item targets and collects matching message/activity rows together.
+    for (i in 0 until rows.size) {
+        val row = rows[i] as? JsonObject ?: continue
         val item = row["item"] as? JsonObject ?: continue
         val id = item.string("id").ifEmpty { row.string("sourceItemId") }
-        if (id !in targets.itemIds) continue
-        when (item.string("type")) {
-            in MESSAGE_ITEM_TYPES -> messageIds += item.string("messageId").ifEmpty { return null }
-            in STREAMED_ACTIVITY_TYPES -> activityIds += id
-            else -> return null
+        val type = item.string("type")
+        if (id in targets.itemIds) {
+            when (type) {
+                in MESSAGE_ITEM_TYPES -> {
+                    val mid = item.string("messageId").ifEmpty { return null }
+                    if (type == "user_message") return null
+                    if (messageIds.add(mid)) addedNewMessageId = true
+                    messageItems += row
+                    continue
+                }
+                in STREAMED_ACTIVITY_TYPES -> {
+                    activityIds += id
+                    activityItems += row
+                    continue
+                }
+                else -> return null
+            }
+        }
+        if (messageIds.isNotEmpty()) {
+            val messageId = item.string("messageId")
+            if (messageId.isNotEmpty() && messageId in messageIds) {
+                if (type == "user_message") return null
+                messageItems += row
+            }
         }
     }
-    // User text feeds the queue, Steer and compaction rules; only assistant text takes the fast path.
-    if (messageIds.isNotEmpty()) {
-        val roles = HashMap<String, String>()
-        projection.objects("messages").forEach { if (it.string("id") in messageIds) roles[it.string("id")] = it.string("role") }
-        if (roles.values.any { it != "assistant" }) return null
-    }
-    val messageItems = ArrayList<JsonObject>(); val activityItems = ArrayList<JsonObject>()
-    for (element in rows) {
-        val row = element as? JsonObject ?: continue
-        val item = row["item"] as? JsonObject ?: continue
-        val id = item.string("id").ifEmpty { row.string("sourceItemId") }
-        val messageId = item.string("messageId")
-        if (messageId.isNotEmpty() && messageId in messageIds) {
-            if (item.string("type") == "user_message") return null
-            messageItems += row
+    if (addedNewMessageId) {
+        // Rare case: a turn-item delta revealed a messageId not in targets.messageIds; ensure earlier rows for it are included.
+        messageItems.clear()
+        for (i in 0 until rows.size) {
+            val row = rows[i] as? JsonObject ?: continue
+            val item = row["item"] as? JsonObject ?: continue
+            val messageId = item.string("messageId")
+            if (messageId.isNotEmpty() && messageId in messageIds) {
+                if (item.string("type") == "user_message") return null
+                messageItems += row
+            }
         }
-        if (id in activityIds) activityItems += row
     }
     // The same stable order as [presentationItems], restricted to these rows.
-    fun shown(selected: List<JsonObject>) = selected.sortedBy(::rowPosition).mapNotNull(::presentationItemFromVisibleRow)
-    val messages = replaceRows(previous.messages, conversationMessages(projection, shown(messageItems)), messageIds) { it.id } ?: return null
-    val activities = replaceRows(previous.activities, toolActivities(projection, shown(activityItems)), activityIds) { it.id } ?: return null
+    fun shown(selected: List<JsonObject>): List<JsonObject> = when (selected.size) {
+        0 -> emptyList()
+        1 -> listOfNotNull(presentationItemFromVisibleRow(selected[0]))
+        else -> selected.sortedBy(::rowPosition).mapNotNull(::presentationItemFromVisibleRow)
+    }
+    val messages = if (messageIds.isEmpty()) previous.messages else {
+        val freshMessages = patchAssistantConversationMessages(projection, shown(messageItems), messageIds) ?: return null
+        replaceRows(previous.messages, freshMessages, messageIds) { it.id } ?: return null
+    }
+    val activities = if (activityIds.isEmpty()) previous.activities else {
+        replaceRows(previous.activities, patchToolActivities(projection, shown(activityItems)), activityIds) { it.id } ?: return null
+    }
     return if (messages === previous.messages && activities === previous.activities) previous else previous.copy(messages = messages, activities = activities)
 }
 
@@ -115,6 +140,21 @@ internal fun patchTextPresentation(previous: ThreadPresentation, projection: Jso
  */
 private fun <T : Any> replaceRows(previous: List<T>, fresh: List<T>, ids: Set<String>, id: (T) -> String): List<T>? {
     if (ids.isEmpty()) return previous
+    if (ids.size == 1 && fresh.size == 1) {
+        val targetId = ids.first()
+        val replacement = fresh[0]
+        if (id(replacement) != targetId) return null
+        var matchIndex = -1
+        for (i in previous.indices) {
+            if (id(previous[i]) == targetId) {
+                if (matchIndex != -1) return null
+                matchIndex = i
+            }
+        }
+        if (matchIndex == -1) return null
+        if (previous[matchIndex] == replacement) return previous
+        return previous.toMutableList().also { it[matchIndex] = replacement }
+    }
     val byId = fresh.groupBy(id)
     val cursor = HashMap<String, Int>()
     var changed: MutableList<T>? = null

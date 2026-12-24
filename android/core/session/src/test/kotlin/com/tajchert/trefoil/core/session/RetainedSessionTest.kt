@@ -49,7 +49,7 @@ class RetainedSessionTest {
                                 "orchestration.subscribeShell" -> { shellPayload = frame.obj("payload"); shells.trySend(webSocket to id) }
                                 "orchestration.subscribeThread" -> { subscriptions.incrementAndGet(); threads.trySend(webSocket to id) }
                                 "orchestration.getTurnItem" -> itemReads.trySend(webSocket to frame)
-                                "subscribeDiscoveredLocalServers" -> Unit
+                                "subscribeDiscoveredLocalServers", PROJECT_CLONES_STREAM_TAG, "orchestration.subscribePromptSuggestion", "subscribeHtmlPreviewTheme", "orchestration.getThreadProjection", "orchestration.getThreadFamily", "subscribeDeviceState", "device.list", "subscribePreviewEvents", "preview.list" -> Unit
                                 "orchestration.dispatchCommand" -> {
                                     commands.trySend(frame.obj("payload"))
                                     val rejected = rejectThread != null && frame.obj("payload").string("threadId") == rejectThread
@@ -573,6 +573,31 @@ class RetainedSessionTest {
             second.first.send("""{"_tag":"Exit","requestId":"${second.second.string("id")}","exit":{"_tag":"Success","value":{"item":$fullCommand}}}""")
             retry.await()
             assertEquals("Full output", f.client.state.value.activities.single().output)
+            assertTrue(f.otherCalls.tryReceive().isFailure)
+        }
+    }
+
+    @Test fun aNullItemMeansTheOutputIsGoneAndAMissingOneIsAFailure() = runBlocking {
+        Fixture().use { f ->
+            f.shell(f.connect()); f.client.selectThread("working")
+            val stream = withTimeout(30_000) { f.threads.receive() }
+            f.chunk(stream, omittedSnapshot)
+            val failed = async { runCatching { f.client.loadActivity("command") } }
+            val (socket, request) = withTimeout(30_000) { f.itemReads.receive() }
+            socket.send("""{"_tag":"Exit","requestId":"${request.string("id")}","exit":{"_tag":"Success","value":{}}}""")
+            assertTrue(failed.await().isFailure)
+            assertFalse(f.client.state.value.activities.single().outputExpired)
+            val load = async { f.client.loadActivity("command") }
+            val second = withTimeout(30_000) { f.itemReads.receive() }
+            second.first.send("""{"_tag":"Exit","requestId":"${second.second.string("id")}","exit":{"_tag":"Success","value":{"item":null}}}""")
+            load.await()
+            assertTrue(f.client.state.value.activities.single().outputExpired)
+            assertEquals("test", f.client.state.value.activities.single().input)
+            // The same revision again stays settled; nothing is read twice.
+            f.chunk(stream, omittedSnapshot)
+            assertTrue(f.client.state.value.activities.single().outputExpired)
+            assertTrue(runCatching { f.client.loadActivity("command") }.isFailure)
+            assertTrue(f.itemReads.tryReceive().isFailure)
             assertTrue(f.otherCalls.tryReceive().isFailure)
         }
     }

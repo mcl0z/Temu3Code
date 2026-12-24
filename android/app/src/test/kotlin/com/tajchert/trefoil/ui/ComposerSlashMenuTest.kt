@@ -112,4 +112,40 @@ class ComposerSlashMenuTest {
         compose.onNode(hasSetTextAction()).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("/compact ")))
         compose.onNodeWithTag("slash-command-menu").assertDoesNotExist()
     }
+
+    @Test fun ignoresLatinAccentsAndRanksExactAccentMatchFirst() {
+        val model = ModelOption("antigravity", "gemini-4-neon", "Gemini 4 Neon")
+        val state = ClientState(
+            connection = ConnectionStatus.Connected,
+            canWrite = true,
+            threads = listOf(ThreadSummary("t1", "p1", "Main")),
+            selectedThreadId = "t1",
+            messages = listOf(ConversationMessage("m1", "user", "hello")),
+            selectedModel = model,
+            models = listOf(model),
+            providerCommands = mapOf(
+                "antigravity" to ProviderCommandCatalog(
+                    slashCommands = listOf(
+                        ProviderSlashCommand("résumé", "Accented resume command"),
+                        ProviderSlashCommand("resume", "Plain resume command"),
+                    ),
+                    skills = listOf(
+                        ProviderSkill("Rédige", shortDescription = "Rédige une note claire"),
+                    ),
+                ),
+            ),
+        )
+
+        val plainQuery = buildSlashMenuItems(SlashTrigger(0, 7, "resume"), state, draft = null)
+        assertEquals(listOf("/resume", "/résumé"), plainQuery.map { it.label })
+
+        val accentedQuery = buildSlashMenuItems(SlashTrigger(0, 7, "résumé"), state, draft = null)
+        assertEquals(listOf("/résumé", "/resume"), accentedQuery.map { it.label })
+
+        val skillFolded = buildSlashMenuItems(SlashTrigger(0, 7, "redige"), state, draft = null)
+        assertEquals(listOf("/skill:Rédige"), skillFolded.map { it.label })
+
+        val skillPrefixed = buildSlashMenuItems(SlashTrigger(0, 13, "skill:redige"), state, draft = null)
+        assertEquals(listOf("/skill:Rédige"), skillPrefixed.map { it.label })
+    }
 }

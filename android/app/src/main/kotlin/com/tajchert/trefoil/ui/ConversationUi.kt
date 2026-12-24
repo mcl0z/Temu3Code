@@ -3,6 +3,7 @@
  */
 package com.tajchert.trefoil.ui
 
+import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
 import com.tajchert.trefoil.ui.platform.platformKeyRepeatCount
 import com.tajchert.trefoil.ui.platform.platformReadClipboardAttachmentPaths
 import com.tajchert.trefoil.ui.platform.rememberPlatformMultiFilePicker
@@ -147,6 +148,7 @@ import androidx.compose.ui.zIndex
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.core.session.ComposerDraftKey
 import com.tajchert.trefoil.core.session.ComposerDraftStore
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -359,7 +361,7 @@ internal fun Conversation(
     val issueLinkOpener by rememberUpdatedState(onOpenIssueLink)
     val timelineUriHandler = remember(platformUriHandler) { IssueAwareUriHandler(platformUriHandler) { url -> issueLinkOpener?.invoke(url) == true } }
     // A draft hides whatever thread was previously selected; its first message creates the real thread.
-    val base = if (draft == null) rawState else rawState.copy(messages = emptyList(), activities = emptyList(), requests = emptyList(), activeRunId = null, runs = emptyList(), attempts = emptyList())
+    val base = if (draft == null) rawState else rawState.copy(messages = emptyList(), activities = emptyList(), requests = emptyList(), unansweredRequestIds = emptySet(), activeRunId = null, runs = emptyList(), attempts = emptyList())
     // A draft launches a new thread, which needs only the shell; an open thread rides out its refresh gaps. Read-only never writes.
     val steadyWrite = rememberSteadyCanWrite(base)
     // A thread moving, or moved, to another machine takes no messages here (T3 `threadHandoffClosesComposer`).
@@ -427,7 +429,18 @@ internal fun Conversation(
     // settled while the conversation was closed is reconciled from the view model's outcomes when it is shown again.
     var submissionId by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
     val moveOnState = remember(state.environment?.id, composerKey) { MoveOnSubmissionHolder() }
-    val answerController = rememberPendingAnswerController(state.environment?.id, composerKey, state.requests, pendingAnswerUi.pendingIds)
+    val answerController = rememberPendingAnswerController(
+        environmentId = state.environment?.id,
+        composerKey = composerKey,
+        requests = state.requests,
+        answersPending = pendingAnswerUi.pendingIds,
+        unansweredRequestIds = state.unansweredRequestIds,
+        onReturnedAnswers = { returned ->
+            if (returned.isNotEmpty()) {
+                textHolder.displacedAnswers = textHolder.displacedAnswers + returned
+            }
+        },
+    )
     val answerRequest = if (readOnly || draft != null) null else answerModeRequest(state.requests)
     var revisionAtSend by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(0) }
     // The text of the submission in flight: restored into an emptied, unedited composer if the send turns out to have failed.
@@ -536,9 +549,7 @@ internal fun Conversation(
     val turnEnded = remember(state.runs, state.activeRunId) {
         state.runs.firstOrNull { it.id == state.activeRunId }?.turnEnded == true
     }
-    val compactionUi = remember(draft, state.activities, state.messages, state.activeRunId, submitted, turnEnded) {
-        resolveCompactionUiState(draft, state.activities, state.messages, state.activeRunId, submitted, turnEnded)
-    }
+    val compactionUi = rememberCompactionUi(currentEnvId, composerKey, draft, state.activities, state.messages, state.activeRunId, submitted, turnEnded)
     /**
      * The one send path: the Send button and the seeded first prompt both go through here. [requested] is the delivery the
      * user chose (the button's label or the menu entry); it is revalidated against the live state, never downgraded to a plain send.
@@ -692,9 +703,7 @@ internal fun Conversation(
         LaunchedEffect(sendFailed) { sendFailed.collect { if (submissionId == null && submitted != null) failSubmission() } }
     }
     val foldMemo = LocalTimelineFoldMemo.current
-    val dockedTodo = remember(draft, state.activities, state.messages, state.activeRunId, state.runs) {
-        if (draft != null) null else resolveDockedTodoActivity(state.activities, state.messages, state.activeRunId, state.runs)
-    }
+    val dockedTodo = rememberDockedTodo(currentEnvId, composerKey, draft, state.activities, state.messages, state.activeRunId, state.runs)
     val suppressedTodoIds = remember(state.activities, dockedTodo) {
         suppressedTodoActivityIds(state.activities, dockedTodo)
     }
@@ -836,7 +845,7 @@ internal fun Conversation(
         activeRunId = state.activeRunId,
         hasRequests = state.requests.isNotEmpty(),
         error = state.error,
-        assistantMessageCount = state.messages.count { it.role == "assistant" },
+        assistantMessageCount = rememberAssistantMessageCount(currentEnvId, composerKey, state.messages),
         scopeKey = "$currentEnvId:$composerKey",
     )
     val providerStartingUi = remember(activeRun, sendStarting, fallbackInstanceId, state.providers) {
@@ -1180,9 +1189,12 @@ internal fun Conversation(
         }
     }
     val conversationStartingLabel = resolveStartingLabelText(compactionUi.isCompacting, providerStartingUi)
-    val hasActiveSpinners = hasActiveConversationSpinners(isWatchMode, conversationWorking, streaming, historyRow, roster, backgroundWork != null) || forkingRunId != null
-    val sharedSpinnerAngle = if (isWatchMode) LocalSharedWorkingSpinnerAngle.current else rememberSharedWorkingSpinnerAngle(hasActiveSpinners)
-    val sharedShimmerProgress = LocalSharedLiveStatusShimmerProgress.current ?: rememberSharedLiveStatusShimmerProgress(conversationWorking || streaming)
+    val sharedAnimations = rememberSharedConversationAnimations(
+        isWatchMode = isWatchMode,
+        hasActiveSpinners = hasActiveConversationSpinners(isWatchMode, conversationWorking, streaming, historyRow, roster, backgroundWork != null) || forkingRunId != null,
+        shimmerActive = conversationWorking || streaming,
+        pulseActive = trailingTurnWorking || streaming,
+    )
     // The layout follows the width of the pane this conversation is given, never the window: a pane under 600dp is the phone UI.
     // Subtract the docked trailing sidebar width so timeline padding and ReadingDock align with the real reading column.
     val chatWidth = com.tajchert.trefoil.ui.settings.LocalClientAppearance.current.chatWidth
@@ -1206,8 +1218,9 @@ internal fun Conversation(
             LocalMessageRewind provides onRequestRewind,
             LocalProposedPlanUi provides proposedPlanUi,
             LocalActiveThreadId provides state.selectedThreadId,
-            LocalSharedWorkingSpinnerAngle provides sharedSpinnerAngle,
-            LocalSharedLiveStatusShimmerProgress provides sharedShimmerProgress,
+            LocalSharedWorkingSpinnerAngle provides sharedAnimations.spinnerAngle,
+            LocalSharedLiveStatusShimmerProgress provides sharedAnimations.shimmerProgress,
+            LocalSharedWorkingPulse provides sharedAnimations.workingPulse,
         ) {
             ConversationRewindHost(
                 message = rewindMessage,
@@ -1224,7 +1237,7 @@ internal fun Conversation(
             )
             val citedMessage = citingMessageId?.let { id -> state.messages.find { it.id == id && it.role == "assistant" && !it.streaming } }
             if (citedMessage != null && citeEnvironment != null && citeThread != null) {
-                CiteSheet(remember(citedMessage.text, fileDownloadUi.imageLoader != null) { renderedAssistantText(citedMessage.text, fileDownloadUi.imageLoader != null) }, { citingMessageId = null }) { selector, comment ->
+                CiteSheet(remember(citedMessage.text, fileDownloadUi.imageLoader != null) { renderedAssistantText(blankCodexQuestionFences(citedMessage.text), fileDownloadUi.imageLoader != null) }, { citingMessageId = null }) { selector, comment ->
                     val citation = AssistantCitation(citeEnvironment, citeThread, citedMessage.id, selector.text, selector.start.toLong(), selector.end.toLong(), selector.prefix, selector.suffix, comment)
                     when (val added = addCitation(textHolder.text, citation, ComposerDraftStore.MAX_TEXT)) {
                         is CitationAdded.Text -> { if (!added.duplicate) editText(added.text); citingMessageId = null; null }
@@ -5119,6 +5132,7 @@ private fun ConversationRequestRow(
     respond: (String, String, Map<String, List<String>>) -> Unit,
     onDisplacedAnswers: (List<String>) -> Unit = {},
 ) {
+    val hasCustomAnswerHandler = LocalPendingAnswerUi.current.onAnswer != null
     RequestCard(
         request = request,
         enabled = answerController.canAnswer(request.id, canSend, answersPending),
@@ -5131,7 +5145,20 @@ private fun ConversationRequestRow(
         },
         onSubmit = { answerController.submit(request, canSend, answersPending, answerHandler) },
         answering = answerRequest != null && request.id == answerRequest.id,
-        respond = respond,
+        respond = { id, decision, answers ->
+            if (request.isAnswerable()) {
+                answerController.submitDirect(id, answers, emptyMap(), canSend, answersPending) { reqId, ans, _ ->
+                    respond(reqId, decision, ans)
+                }
+            } else {
+                respond(id, decision, answers)
+            }
+        },
+        onAnswer = if (hasCustomAnswerHandler) {
+            { id, chosen, custom ->
+                answerController.submitDirect(id, chosen, custom, canSend, answersPending, answerHandler)
+            }
+        } else null,
     )
 }
 
@@ -6202,6 +6229,250 @@ private class ActiveRunStartOrdinalMemo {
         cached = minOrd
         return minOrd
     }
+}
+
+/**
+ * Tracks assistant message count across streaming text deltas without scanning `messages` on every frame.
+ * Handles steady-state streaming updates and single-message tail appends in O(1).
+ */
+private class AssistantMessageCountMemo {
+    private var lastSize: Int = -1
+    private var lastFirstId: String? = null
+    private var lastTailId: String? = null
+    private var lastTailRole: String? = null
+    private var cachedCount: Int = 0
+
+    fun resolve(messages: List<ConversationMessage>): Int {
+        val size = messages.size
+        if (size == 0) {
+            lastSize = 0
+            lastFirstId = null
+            lastTailId = null
+            lastTailRole = null
+            cachedCount = 0
+            return 0
+        }
+        val firstId = messages[0].id
+        val tail = messages[size - 1]
+        if (size == lastSize && firstId == lastFirstId && tail.id == lastTailId && tail.role == lastTailRole) {
+            return cachedCount
+        }
+        val nextCount = if (
+            lastSize >= 0 &&
+            size == lastSize + 1 &&
+            firstId == lastFirstId &&
+            (lastSize == 0 || messages[lastSize - 1].id == lastTailId)
+        ) {
+            if (tail.role == "assistant") cachedCount + 1 else cachedCount
+        } else {
+            var count = 0
+            for (i in 0 until size) {
+                if (messages[i].role == "assistant") count++
+            }
+            count
+        }
+        lastSize = size
+        lastFirstId = firstId
+        lastTailId = tail.id
+        lastTailRole = tail.role
+        cachedCount = nextCount
+        return nextCount
+    }
+}
+
+@Composable
+private fun rememberAssistantMessageCount(
+    environmentId: String?,
+    composerKey: String?,
+    messages: List<ConversationMessage>,
+): Int {
+    val memo = remember(environmentId, composerKey) { AssistantMessageCountMemo() }
+    return remember(memo, messages) { memo.resolve(messages) }
+}
+
+/**
+ * Stable summary of user-message identity and max ordinal, immune to streaming assistant text deltas.
+ */
+private data class UserMessagesFingerprint(
+    val lastUserId: String?,
+    val lastUserText: String?,
+    val maxUserOrdinal: Int?,
+)
+
+private class UserMessagesFingerprintMemo {
+    private var lastSize: Int = -1
+    private var lastFirstId: String? = null
+    private var lastTailId: String? = null
+    private var lastTailRole: String? = null
+    private var lastTailText: String? = null
+    private var lastTailOrdinal: Int? = null
+    private var cached: UserMessagesFingerprint = UserMessagesFingerprint(null, null, null)
+
+    fun resolve(messages: List<ConversationMessage>): UserMessagesFingerprint {
+        val size = messages.size
+        if (size == 0) {
+            if (lastSize != 0) {
+                lastSize = 0
+                lastFirstId = null
+                lastTailId = null
+                lastTailRole = null
+                lastTailText = null
+                lastTailOrdinal = null
+                cached = UserMessagesFingerprint(null, null, null)
+            }
+            return cached
+        }
+        val firstId = messages[0].id
+        val tail = messages[size - 1]
+        if (size == lastSize &&
+            firstId == lastFirstId &&
+            tail.id == lastTailId &&
+            tail.role == lastTailRole &&
+            (tail.role != "user" || (tail.text == lastTailText && tail.ordinal == lastTailOrdinal))
+        ) {
+            return cached
+        }
+        if (lastSize >= 0 &&
+            size == lastSize + 1 &&
+            firstId == lastFirstId &&
+            (lastSize == 0 || messages[lastSize - 1].id == lastTailId)
+        ) {
+            val next = if (tail.role == "user") {
+                val prevMax = cached.maxUserOrdinal
+                val ord = tail.ordinal
+                val nextMax = when {
+                    ord == null -> prevMax
+                    prevMax == null -> ord
+                    else -> maxOf(prevMax, ord)
+                }
+                UserMessagesFingerprint(tail.id, tail.text, nextMax)
+            } else {
+                cached
+            }
+            lastSize = size
+            lastFirstId = firstId
+            lastTailId = tail.id
+            lastTailRole = tail.role
+            lastTailText = if (tail.role == "user") tail.text else null
+            lastTailOrdinal = if (tail.role == "user") tail.ordinal else null
+            cached = next
+            return next
+        }
+        var lastUser: ConversationMessage? = null
+        var maxUserOrd: Int? = null
+        for (i in 0 until size) {
+            val msg = messages[i]
+            if (msg.role == "user") {
+                lastUser = msg
+                val ord = msg.ordinal
+                if (ord != null && (maxUserOrd == null || ord > maxUserOrd)) {
+                    maxUserOrd = ord
+                }
+            }
+        }
+        val next = UserMessagesFingerprint(lastUser?.id, lastUser?.text, maxUserOrd)
+        lastSize = size
+        lastFirstId = firstId
+        lastTailId = tail.id
+        lastTailRole = tail.role
+        lastTailText = if (tail.role == "user") tail.text else null
+        lastTailOrdinal = if (tail.role == "user") tail.ordinal else null
+        cached = next
+        return next
+    }
+}
+
+@Composable
+private fun rememberCompactionUi(
+    environmentId: String?,
+    composerKey: String?,
+    draft: ThreadDraft?,
+    activities: List<ToolActivity>,
+    messages: List<ConversationMessage>,
+    activeRunId: String?,
+    submitted: String?,
+    turnEnded: Boolean,
+): CompactionUiState {
+    val userFpMemo = remember(environmentId, composerKey) { UserMessagesFingerprintMemo() }
+    val userFp = userFpMemo.resolve(messages)
+    return remember(draft, activities, userFp, activeRunId, submitted, turnEnded) {
+        resolveCompactionUiState(draft, activities, messages, activeRunId, submitted, turnEnded)
+    }
+}
+
+@Composable
+private fun rememberDockedTodo(
+    environmentId: String?,
+    composerKey: String?,
+    draft: ThreadDraft?,
+    activities: List<ToolActivity>,
+    messages: List<ConversationMessage>,
+    activeRunId: String?,
+    runs: List<ConversationRun>,
+): ToolActivity? {
+    val userFpMemo = remember(environmentId, composerKey) { UserMessagesFingerprintMemo() }
+    val userFp = userFpMemo.resolve(messages)
+    return remember(draft, activities, userFp, activeRunId, runs) {
+        if (draft != null) null else resolveDockedTodoActivity(activities, messages, activeRunId, runs)
+    }
+}
+
+/** Static frozen states provided while backgrounded so descendant widgets never fall back to private infinite clocks. */
+private val PausedZeroAnimationState: State<Float> = mutableFloatStateOf(0f)
+private val PausedPulseAnimationState: State<Float> = mutableFloatStateOf(0.75f)
+
+private data class SharedConversationAnimations(
+    val spinnerAngle: State<Float>?,
+    val shimmerProgress: State<Float>?,
+    val workingPulse: State<Float>?,
+)
+
+@Composable
+private fun rememberIsAppInForeground(): Boolean {
+    var inForeground by remember { mutableStateOf(true) }
+    PlatformForegroundEffect(Unit) {
+        inForeground = true
+        try {
+            awaitCancellation()
+        } finally {
+            inForeground = false
+        }
+    }
+    return inForeground
+}
+
+@Composable
+private fun rememberSharedConversationAnimations(
+    isWatchMode: Boolean,
+    hasActiveSpinners: Boolean,
+    shimmerActive: Boolean,
+    pulseActive: Boolean,
+): SharedConversationAnimations {
+    val inForeground = rememberIsAppInForeground()
+    val spinnerAngle = if (isWatchMode) {
+        LocalSharedWorkingSpinnerAngle.current
+    } else if (!inForeground) {
+        PausedZeroAnimationState
+    } else {
+        rememberSharedWorkingSpinnerAngle(hasActiveSpinners)
+    }
+    val shimmerProgress = if (!inForeground) {
+        PausedZeroAnimationState
+    } else {
+        LocalSharedLiveStatusShimmerProgress.current ?: rememberSharedLiveStatusShimmerProgress(shimmerActive)
+    }
+    val workingPulse = if (isWatchMode) {
+        null
+    } else if (!inForeground) {
+        PausedPulseAnimationState
+    } else {
+        LocalSharedWorkingPulse.current ?: rememberSharedWorkingPulse(pulseActive)
+    }
+    return SharedConversationAnimations(
+        spinnerAngle = spinnerAngle,
+        shimmerProgress = shimmerProgress,
+        workingPulse = workingPulse,
+    )
 }
 
 private data class BottomFollowSample(

@@ -21,6 +21,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
@@ -81,16 +82,22 @@ fun formatSnoozeRemainingLabel(
     now: Instant = Instant.now(),
 ): String? = formatSnoozeRemainingLabel(snoozedUntil, now, isChineseLocale())
 
-private fun formatSnoozeRemainingLabel(
-    snoozedUntil: String?,
-    now: Instant,
+private const val INDEFINITE_SNOOZE_SENTINEL_MILLIS = Long.MAX_VALUE
+
+private fun parseSnoozeWakeMillis(snoozedUntil: String?): Long? {
+    if (snoozedUntil.isNullOrBlank()) return null
+    if (isIndefiniteSnooze(snoozedUntil)) return INDEFINITE_SNOOZE_SENTINEL_MILLIS
+    return runCatching { Instant.parse(snoozedUntil).toEpochMilli() }.getOrNull()
+}
+
+private fun formatSnoozeRemainingFromMillis(
+    wakeMillis: Long,
+    nowMillis: Long,
     chinese: Boolean,
 ): String? {
-    if (snoozedUntil.isNullOrBlank()) return null
-    if (isIndefiniteSnooze(snoozedUntil)) return "∞"
-    val wake = runCatching { Instant.parse(snoozedUntil) }.getOrNull() ?: return null
-    if (!wake.isAfter(now)) return null
-    val remainingMillis = Duration.between(now, wake).toMillis()
+    if (wakeMillis == INDEFINITE_SNOOZE_SENTINEL_MILLIS) return "∞"
+    if (wakeMillis <= nowMillis) return null
+    val remainingMillis = wakeMillis - nowMillis
     val minutes = ((remainingMillis + 59_999L) / 60_000L).coerceAtLeast(1L)
     if (minutes < 60L) {
         return if (chinese) "${minutes}分钟后" else "${minutes}m"
@@ -103,6 +110,15 @@ private fun formatSnoozeRemainingLabel(
     return if (chinese) "${days}天后" else "${days}d"
 }
 
+private fun formatSnoozeRemainingLabel(
+    snoozedUntil: String?,
+    now: Instant,
+    chinese: Boolean,
+): String? {
+    val wakeMillis = parseSnoozeWakeMillis(snoozedUntil) ?: return null
+    return formatSnoozeRemainingFromMillis(wakeMillis, now.toEpochMilli(), chinese)
+}
+
 /**
  * Compact pill badge showing remaining snooze time or `"∞"` with an alarm icon.
  * Hidden automatically when [snoozedUntil] is absent, invalid, or expired.
@@ -113,8 +129,9 @@ internal fun SnoozeTimeBadge(
     now: Instant = Instant.now(),
     modifier: Modifier = Modifier,
 ) {
+    val wakeMillis = remember(snoozedUntil) { parseSnoozeWakeMillis(snoozedUntil) } ?: return
     val chinese = isChineseLocale()
-    val label = formatSnoozeRemainingLabel(snoozedUntil, now, chinese) ?: return
+    val label = formatSnoozeRemainingFromMillis(wakeMillis, now.toEpochMilli(), chinese) ?: return
     val c = Tf.colors
     val description = if (label == "∞") {
         tr("Snoozed indefinitely", "已无限期延后")

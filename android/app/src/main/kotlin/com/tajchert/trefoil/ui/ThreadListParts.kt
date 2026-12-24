@@ -1521,6 +1521,70 @@ internal data class ThreadRowEnv(
     val providersById: Map<String, ProviderInstance> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         if (providers.isEmpty()) emptyMap() else providers.associateBy { it.instanceId }
     }
+    val enabledDriverCounts: Map<String, Int> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (providers.isEmpty()) emptyMap()
+        else buildMap {
+            for (p in providers) {
+                if (p.enabled) put(p.driver, (get(p.driver) ?: 0) + 1)
+            }
+        }
+    }
+    val allDriverCounts: Map<String, Int> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (providers.isEmpty()) emptyMap()
+        else buildMap {
+            for (p in providers) {
+                put(p.driver, (get(p.driver) ?: 0) + 1)
+            }
+        }
+    }
+}
+
+@Immutable
+private class ThreadRowStyles(
+    val meta: androidx.compose.ui.text.TextStyle,
+    val metaMedium: androidx.compose.ui.text.TextStyle,
+    val desktopMeta: androidx.compose.ui.text.TextStyle,
+    val desktopProject: androidx.compose.ui.text.TextStyle,
+    val desktopTitleRegular: androidx.compose.ui.text.TextStyle,
+    val desktopTitleEmphasized: androidx.compose.ui.text.TextStyle,
+    val phoneTitleRegular: androidx.compose.ui.text.TextStyle,
+    val phoneTitleEmphasized: androidx.compose.ui.text.TextStyle,
+)
+
+@Composable
+private fun rememberThreadRowStyles(): ThreadRowStyles {
+    val metaBase = TrefoilType.meta
+    val rowTitleBase = TrefoilType.rowTitle
+    return remember(metaBase, rowTitleBase) {
+        val meta = metaBase.copy(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Normal)
+        ThreadRowStyles(
+            meta = meta,
+            metaMedium = meta.copy(fontWeight = FontWeight.Medium),
+            desktopMeta = metaBase.copy(fontSize = 11.5.sp, lineHeight = 15.sp),
+            desktopProject = metaBase.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+            desktopTitleRegular = rowTitleBase.copy(fontSize = 13.5.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium),
+            desktopTitleEmphasized = rowTitleBase.copy(fontSize = 13.5.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold),
+            phoneTitleRegular = rowTitleBase.copy(fontSize = 14.5.sp, lineHeight = 19.sp, fontWeight = FontWeight.Medium),
+            phoneTitleEmphasized = rowTitleBase.copy(fontSize = 14.5.sp, lineHeight = 19.sp, fontWeight = FontWeight.SemiBold),
+        )
+    }
+}
+
+/** Zero-Sequence first non-blank trimmed line extraction for hot list rows. */
+private fun firstNonBlankLine(text: String): String? {
+    var start = 0
+    val len = text.length
+    while (start <= len) {
+        val end = text.indexOf('\n', start).let { if (it < 0) len else it }
+        var a = start
+        var b = end
+        while (a < b && text[a].isWhitespace()) a++
+        while (b > a && text[b - 1].isWhitespace()) b--
+        if (a < b) return text.substring(a, b)
+        if (end == len) break
+        start = end + 1
+    }
+    return null
 }
 
 internal fun ClientState.toThreadRowEnv(): ThreadRowEnv = ThreadRowEnv(
@@ -1872,7 +1936,10 @@ internal fun ThreadRow(
                 hovered && rowEnabled -> c.s2.copy(alpha = .55f)
                 else -> Color.Transparent
             }
-            val rowBgState = if (animationsOff) null else animateColorAsState(
+            var hadRowBgTransition by remember { mutableStateOf(false) }
+            val needsRowBgAnim = !animationsOff && (hadRowBgTransition || selected || hovered || selectionMode)
+            if (selected || hovered || selectionMode) hadRowBgTransition = true
+            val rowBgState = if (!needsRowBgAnim) null else animateColorAsState(
                 targetValue = targetRowBg,
                 animationSpec = tween(120),
                 label = "threadRowBg",
@@ -1880,9 +1947,7 @@ internal fun ThreadRow(
             val rowGap = if (tabletChrome) 8.dp else 10.dp
             val rowVerticalPad = if (tabletChrome) (if (compact) 6.dp else 8.dp) else (if (compact) 6.dp else 8.dp)
             val tileSize = if (compact) 28.dp else 32.dp
-            val preview = remember(thread.latestMessage) {
-                thread.latestMessage.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
-            }
+            val preview = remember(thread.latestMessage) { firstNonBlankLine(thread.latestMessage) }
             val needs = indicator.kind in NeedsYouIndicatorKinds
             val draftLine = remember(replyDraft, selected) { replyDraft?.takeIf { !selected }?.let(::draftFirstLine) }
             val providerStack = remember(
@@ -1891,7 +1956,8 @@ internal fun ThreadRow(
                 thread.providerInstanceHistory,
                 env.providers,
             ) { threadProviders(thread, env.providersById) }
-            val metaStyle = TrefoilType.meta.copy(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Normal)
+            val rowStyles = rememberThreadRowStyles()
+            val metaStyle = rowStyles.meta
             val projectLabel = project?.title?.takeIf { it.isNotBlank() }
             val branchLabel = thread.branch?.takeIf { it.isNotBlank() }
             val selectedBorderColor = if (tabletChrome && !selectionMode && selected) c.line.copy(alpha = 0.85f) else Color.Transparent
@@ -2022,7 +2088,7 @@ internal fun ThreadRow(
                                         Text(
                                             projectLabel,
                                             Modifier.weight(1f, fill = false),
-                                            style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                                            style = rowStyles.desktopProject,
                                             color = c.muted,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
@@ -2049,11 +2115,7 @@ internal fun ThreadRow(
                             Text(
                                 title,
                                 Modifier.fillMaxWidth(),
-                                style = TrefoilType.rowTitle.copy(
-                                    fontSize = 13.5.sp,
-                                    lineHeight = 18.sp,
-                                    fontWeight = if (unread || selected) FontWeight.SemiBold else FontWeight.Medium,
-                                ),
+                                style = if (unread || selected) rowStyles.desktopTitleEmphasized else rowStyles.desktopTitleRegular,
                                 color = c.text,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -2066,7 +2128,7 @@ internal fun ThreadRow(
                                 indicator.kind in ThreadConnectionKinds ||
                                 providerStack.isNotEmpty()
                             if (showBottomRow) {
-                                val desktopMetaStyle = TrefoilType.meta.copy(fontSize = 11.5.sp, lineHeight = 15.sp)
+                                val desktopMetaStyle = rowStyles.desktopMeta
                                 Row(
                                     Modifier.fillMaxWidth().heightIn(min = 18.dp),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -2176,11 +2238,7 @@ internal fun ThreadRow(
                                 Text(
                                     title,
                                     Modifier.weight(1f),
-                                    style = TrefoilType.rowTitle.copy(
-                                        fontSize = 14.5.sp,
-                                        lineHeight = 19.sp,
-                                        fontWeight = if (unread || selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    ),
+                                    style = if (unread || selected) rowStyles.phoneTitleEmphasized else rowStyles.phoneTitleRegular,
                                     color = c.text,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -2429,7 +2487,7 @@ private suspend fun PointerInputScope.openMenuOnSecondaryPress(density: Density,
 }
 
 /** First non-blank line of a draft's text, trimmed; null when there is none. */
-internal fun draftFirstLine(draft: ComposerDraft): String? = draft.text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
+internal fun draftFirstLine(draft: ComposerDraft): String? = firstNonBlankLine(draft.text)
 
 /** Pencil plus "Draft: <first line>" in the accent colour. */
 @Composable

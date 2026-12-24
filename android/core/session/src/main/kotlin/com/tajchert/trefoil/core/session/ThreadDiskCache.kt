@@ -2,6 +2,7 @@ package com.tajchert.trefoil.core.session
 
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.lang.ref.WeakReference
 import java.security.MessageDigest
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
@@ -260,14 +261,17 @@ class ThreadDiskCache(
         var job: Job? = null
     }
 
+    private class RememberedWrite(val hash: String, val projectionRef: WeakReference<JsonObject>)
+
     private val lock = Any()
     private val pending = mutableMapOf<Pair<String, String>, Pending>()
     /**
-     * Content hash of the window last written or read per thread (least recently used first, bounded past any store's
-     * entries). A match skips a write only while the store still holds the entry, so an evicted thread is written again.
+     * Content hash and weak reference of the window last written or read per thread (least recently used first, bounded
+     * past any store's entries). A match skips a write only while the store still holds the entry, so an evicted thread
+     * is written again.
      */
-    private val written = object : LinkedHashMap<Pair<String, String>, String>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<String, String>, String>?) = size > MAX_REMEMBERED
+    private val written = object : LinkedHashMap<Pair<String, String>, RememberedWrite>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<String, String>, RememberedWrite>?) = size > MAX_REMEMBERED
     }
     private var closed = false
 
@@ -330,7 +334,7 @@ class ThreadDiskCache(
         // Checked in the same section that records it: a delete clears [written] after its store call too (see [forget]).
         synchronized(lock) {
             if (!store.valid(environmentId, threadId, ticket)) return null
-            written[key] = hash
+            written[key] = RememberedWrite(hash, WeakReference(window.projection))
         }
         return window
     }
@@ -405,15 +409,25 @@ class ThreadDiskCache(
     private suspend fun persist(window: CachedThreadWindow, ticket: ThreadDiskTicket) {
         val env = window.environmentId; val thread = window.threadId
         val key = env to thread
+        val remembered = synchronized(lock) { written[key] }
+        if (remembered != null && remembered.projectionRef.get() === window.projection) {
+            var present = false
+            if (attempt { present = store.contains(env, thread) } && present) return
+        }
         val projectionBytes = ThreadDiskCodec.encodeProjection(window.projection)
         val hash = ThreadDiskCodec.sha256Hex(projectionBytes)
-        val last = synchronized(lock) { written[key] }
+        val last = synchronized(lock) { written[key]?.hash }
         var present = false
-        if (last == hash && attempt { present = store.contains(env, thread) } && present) return
+        if (last == hash && attempt { present = store.contains(env, thread) } && present) {
+            synchronized(lock) {
+                if (written[key]?.hash == hash) written[key] = RememberedWrite(hash, WeakReference(window.projection))
+            }
+            return
+        }
         val (preparedGzip, rawJsonBytes) = ThreadDiskCodec.gzipWithProjection(window, projectionBytes)
         var stored = false
         if (attempt { stored = store.writePrepared(window, ticket, preparedGzip, rawJsonBytes) } && stored) synchronized(lock) {
-            if (store.valid(env, thread, ticket)) written[key] = hash
+            if (store.valid(env, thread, ticket)) written[key] = RememberedWrite(hash, WeakReference(window.projection))
         }
     }
 

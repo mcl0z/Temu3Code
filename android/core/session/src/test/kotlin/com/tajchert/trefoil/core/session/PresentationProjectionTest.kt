@@ -1,6 +1,7 @@
 package com.tajchert.trefoil.core.session
 
 import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.core.protocol.objects
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.*
@@ -18,6 +19,32 @@ class PresentationProjectionTest {
         assertEquals("parent", activity.images[1].sourceThreadId)
         assertFalse(activity.detail.contains("SECRET"))
         assertEquals("parent", activity.sourceThreadId)
+    }
+
+    @Test fun onlyRequestsClosedWithoutAnswersAreUnanswered() {
+        val shown = threadPresentation(fixture("""{"messages":[],"turnItems":[],"runs":[],"runtimeRequests":[
+            {"id":"open","kind":"user_input","status":"pending"},{"id":"answered","kind":"user_input","status":"resolved","answers":{"q":"yes"}},
+            {"id":"empty","kind":"user_input","status":"resolved","answers":{}},{"id":"dismissed","kind":"user_input","status":"resolved"},
+            {"id":"expired","kind":"user_input","status":"expired"},{"id":"cancelled","kind":"user_input","status":"cancelled","answers":null},{"id":"unknown"}]}"""))
+        assertEquals(setOf("dismissed", "expired", "cancelled"), shown.unansweredRequestIds)
+        assertEquals(listOf("open"), shown.requests.map { it.id })
+    }
+
+    @Test fun assistantPhaseComesFromItsTurnItemWithOrWithoutTheMessageRecord() {
+        val rows = """[{"position":0,"item":{"id":"i1","type":"assistant_message","messageId":"m1","text":"One","phase":"final_answer"}},
+            {"position":1,"item":{"id":"i2","type":"assistant_message","messageId":"m2","text":"Two","phase":"commentary"}},
+            {"position":2,"item":{"id":"i3","type":"assistant_message","messageId":"m3","text":"Three"}}]"""
+        val messages = conversationMessages(fixture("""{"messages":[{"id":"m1","role":"assistant","text":"One"}],"visibleTurnItems":$rows}"""))
+        assertEquals(listOf("final_answer", "commentary", null), messages.map { it.phase })
+    }
+
+    @Test fun expiredOutputIsNotOfferedForLoadingButABodyReadEarlierStays() {
+        val omitted = """{"id":"i","type":"dynamic_tool","status":"completed","input":"q","outputOmitted":true}"""
+        val expired = fixture("""{"turnItems":[${omitted.replace("\"outputOmitted\"", "\"outputExpired\":true,\"outputOmitted\"")}]}""")
+        assertFalse(activityDetailsOmitted(expired.objects("turnItems").single()))
+        toolActivities(expired).single().let { assertTrue(it.outputExpired); assertTrue(it.outputOmitted) }
+        val loaded = hydrateActivityProjection(fixture("{\"turnItems\":[$omitted]}"), "i", fixture("""{"id":"i","type":"dynamic_tool","output":"Full"}"""))
+        toolActivities(retainHydratedActivities(expired, loaded)).single().let { assertEquals("Full", it.output); assertFalse(it.outputExpired) }
     }
 
     @Test fun toolImageCapAndRevisionSensitiveIdentity() {

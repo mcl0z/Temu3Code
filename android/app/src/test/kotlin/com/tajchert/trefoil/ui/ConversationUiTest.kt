@@ -8,8 +8,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.width
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import com.tajchert.trefoil.core.session.ComposerDraft
+import com.tajchert.trefoil.core.session.ComposerDraftKey
 import com.tajchert.trefoil.ui.settings.AppLanguageMode
 import androidx.compose.ui.test.*
 import androidx.compose.ui.semantics.SemanticsActions
@@ -927,5 +930,215 @@ class ConversationUiTest {
         }
         compose.onNodeWithTag("composer-context-halo", useUnmergedTree = true).assertDoesNotExist()
         compose.onNodeWithTag("composer-context-ring", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    private class ReplyDraft(initial: String) {
+        var stored: String = initial
+        fun ui() = ComposerDraftUi(
+            get = { key -> ComposerDraft(key, stored, updatedAtMillis = 1L) },
+            updateText = { _, text -> stored = text },
+            loaded = true,
+        )
+    }
+
+    private fun asking(vararg questions: Question) = ClientState(
+        selectedThreadId = "fixture",
+        canWrite = true,
+        connection = ConnectionStatus.Connected,
+        environment = SavedEnvironment("env", "Env", "https://e.test", "t"),
+        requests = listOf(RuntimeRequest("ask", "Question", questions = questions.toList())),
+    )
+
+    @Test fun aCodexQuestionShowsWithoutItsMarkersAndCopiesAsWritten() {
+        val prevLang = appLanguageOverride
+        appLanguageOverride = AppLanguageMode.English
+        try {
+            val text = "I recommend weekly.\n:::question_for_user{recommend=1}\n\nHow often?\n\n:::"
+            var clipboard: androidx.compose.ui.platform.ClipboardManager? = null
+            compose.setContent {
+                clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+                MaterialTheme {
+                    Conversation(
+                        ClientState(
+                            selectedThreadId = "fixture",
+                            messages = listOf(ConversationMessage("a", "assistant", text, ordinal = 0)),
+                        ),
+                        {},
+                        {},
+                        { _, _, _ -> },
+                    )
+                }
+            }
+            compose.onNodeWithText("How often?", substring = true).assertExists()
+            compose.onAllNodesWithText(":::", substring = true).assertCountEquals(0)
+            compose.onNodeWithContentDescription("Copy response").performClick()
+            compose.runOnIdle { assertEquals(text, clipboard?.getText()?.text) }
+        } finally {
+            appLanguageOverride = prevLang
+        }
+    }
+
+    @Test fun expiredOutputSaysSoWithoutALoadButton() {
+        val prevLang = appLanguageOverride
+        appLanguageOverride = AppLanguageMode.English
+        try {
+            val loads = mutableListOf<String>()
+            compose.setContent {
+                MaterialTheme {
+                    Conversation(
+                        ClientState(
+                            selectedThreadId = "fixture",
+                            canRead = true,
+                            connection = ConnectionStatus.Connected,
+                            activities = listOf(
+                                ToolActivity(
+                                    "tool",
+                                    "Search",
+                                    kind = "dynamic_tool",
+                                    status = "completed",
+                                    input = "fixture query",
+                                    outputOmitted = true,
+                                    outputExpired = true,
+                                ),
+                            ),
+                        ),
+                        {},
+                        {},
+                        { _, _, _ -> },
+                        onLoadActivity = { loads += it },
+                    )
+                }
+            }
+            compose.onNode(clickLabeled("Expand details")).performClick()
+            compose.onNodeWithText("fixture query").assertExists()
+            compose.onNodeWithText("Output is no longer available.").assertExists()
+            compose.onNodeWithText("Reload").assertDoesNotExist()
+            compose.runOnIdle { assertTrue(loads.isEmpty()) }
+        } finally {
+            appLanguageOverride = prevLang
+        }
+    }
+
+    @Test fun expiredOutputNextToAShortenedBodySaysOnlyTheFullOneIsGone() {
+        val prevLang = appLanguageOverride
+        appLanguageOverride = AppLanguageMode.English
+        try {
+            compose.setContent {
+                MaterialTheme {
+                    Conversation(
+                        ClientState(
+                            selectedThreadId = "fixture",
+                            canRead = true,
+                            connection = ConnectionStatus.Connected,
+                            activities = listOf(
+                                ToolActivity(
+                                    "tool",
+                                    "Search",
+                                    kind = "dynamic_tool",
+                                    status = "completed",
+                                    input = "fixture query",
+                                    output = "short body",
+                                    outputExpired = true,
+                                ),
+                            ),
+                        ),
+                        {},
+                        {},
+                        { _, _, _ -> },
+                    )
+                }
+            }
+            compose.onNode(clickLabeled("Expand details")).performClick()
+            compose.onNodeWithText("short body").assertExists()
+            compose.onNodeWithText("Full output is no longer available.").assertExists()
+            compose.onNodeWithText("Reload").assertDoesNotExist()
+        } finally {
+            appLanguageOverride = prevLang
+        }
+    }
+
+    @Test fun aQuestionThatClosesUnansweredReturnsItsTypedAnswersOnce() {
+        val prevLang = appLanguageOverride
+        appLanguageOverride = AppLanguageMode.English
+        try {
+            val draft = ReplyDraft("Unsent reply")
+            val open = asking(Question("name", "Name?"), Question("note", "Note?"))
+            val state = mutableStateOf(open)
+            compose.setContent { MaterialTheme { Conversation(state.value, {}, {}, { _, _, _ -> }, composerDrafts = draft.ui()) } }
+            compose.onNodeWithTag("ask-question-custom-input").performTextInput(" Trefoil ")
+            compose.onNodeWithText("Next question").performClick()
+            compose.onNodeWithTag("ask-question-custom-input").performTextInput("ship it")
+            // Missing from the list is not closed: the thread may be loading.
+            compose.runOnIdle { state.value = open.copy(requests = emptyList()) }
+            compose.runOnIdle { assertEquals("Unsent reply", draft.stored); state.value = open }
+            compose.runOnIdle { state.value = open.copy(requests = emptyList(), unansweredRequestIds = setOf("ask", "older")) }
+            compose.onNode(hasSetTextAction()).assertTextContains("Unsent reply\n\nTrefoil\n\nship it")
+            compose.runOnIdle { assertEquals("Unsent reply\n\nTrefoil\n\nship it", draft.stored) }
+            // A reload repeats the closed request.
+            compose.runOnIdle { state.value = open.copy(requests = emptyList()) }
+            compose.runOnIdle { state.value = open.copy(requests = emptyList(), unansweredRequestIds = setOf("ask")) }
+            compose.runOnIdle { assertEquals("Unsent reply\n\nTrefoil\n\nship it", draft.stored) }
+        } finally {
+            appLanguageOverride = prevLang
+        }
+    }
+
+    @Test fun anAnswerSentToAQuestionThatClosedUnansweredComesBack() = assertEquals("Trefoil", draftAfterSentAnswer(unanswered = setOf("ask")))
+    @Test fun anAnsweredQuestionLeavesTheDraftAlone() = assertEquals("", draftAfterSentAnswer(unanswered = emptySet()))
+    private fun draftAfterSentAnswer(unanswered: Set<String>): String {
+        val prevLang = appLanguageOverride
+        appLanguageOverride = AppLanguageMode.English
+        try {
+            val draft = ReplyDraft("")
+            val answers = mutableListOf<Map<String, String>>()
+            val state = mutableStateOf(asking(Question("name", "Name?")))
+            compose.setContent {
+                CompositionLocalProvider(LocalPendingAnswerUi provides PendingAnswerUi(onAnswer = { _, _, typed -> answers += typed })) {
+                    MaterialTheme { Conversation(state.value, {}, {}, { _, _, _ -> }, composerDrafts = draft.ui()) }
+                }
+            }
+            compose.onNodeWithTag("ask-question-custom-input").performTextInput("Trefoil")
+            compose.onNodeWithText("Submit answer").performClick()
+            compose.runOnIdle {
+                assertEquals(listOf(mapOf("name" to "Trefoil")), answers)
+                state.value = state.value.copy(requests = emptyList(), unansweredRequestIds = unanswered)
+            }
+            return compose.runOnIdle { draft.stored }
+        } finally {
+            appLanguageOverride = prevLang
+        }
+    }
+
+    @Test fun anotherThreadsTypedAnswerStaysPutWhenThisOnesQuestionCloses() {
+        val prevLang = appLanguageOverride
+        appLanguageOverride = AppLanguageMode.English
+        try {
+            val drafts = mutableStateMapOf<ComposerDraftKey, String>()
+            val ui = ComposerDraftUi(
+                get = { key -> drafts[key]?.let { ComposerDraft(key, it, updatedAtMillis = 1L) } },
+                updateText = { key, text -> drafts[key] = text },
+                loaded = true,
+            )
+            val first = asking(Question("name", "Name?"))
+            val second = first.copy(selectedThreadId = "other", requests = emptyList())
+            val state = mutableStateOf(first)
+            compose.setContent {
+                MaterialTheme {
+                    val holder = rememberSaveableStateHolder()
+                    holder.SaveableStateProvider(state.value.selectedThreadId!!) {
+                        Conversation(state.value, {}, {}, { _, _, _ -> }, composerDrafts = ui)
+                    }
+                }
+            }
+            compose.onNodeWithTag("ask-question-custom-input").performTextInput("Trefoil")
+            compose.runOnIdle { state.value = second.copy(unansweredRequestIds = setOf("else")) }
+            compose.runOnIdle { assertTrue(drafts.values.all { it.isEmpty() }); state.value = first.copy(requests = emptyList(), unansweredRequestIds = setOf("ask")) }
+            compose.runOnIdle {
+                assertEquals("Trefoil", drafts[ComposerDraftKey.Reply("env", "fixture")])
+                assertTrue(drafts[ComposerDraftKey.Reply("env", "other")].isNullOrEmpty())
+            }
+        } finally {
+            appLanguageOverride = prevLang
+        }
     }
 }

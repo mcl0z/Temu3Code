@@ -157,25 +157,60 @@ internal object ThreadEventApply {
             "message" -> {
                 val messages = projection["messages"] as? JsonArray ?: return null
                 val (index, existing) = findLastById(messages, "id", id) ?: return null
-                if (!existing.flagTrue("streaming") || existing.string("text").length.toLong() != offset) return null
+                val existingText = existing.string("text")
+                if (!existing.flagTrue("streaming") || existingText.length.toLong() != offset) return null
                 val updatedAt = delta["updatedAt"] ?: occurredAt
-                var message = existing.with("text", JsonPrimitive(existing.string("text") + chunk)).with("updatedAt", updatedAt)
-                if (done) message = message.with("streaming", JsonPrimitive(false))
-                val next = projection.with("updatedAt", occurredAt).with("messages", replaceAt(messages, index, message))
+                val textChanged = chunk.isNotEmpty()
+                val updatedAtChanged = existing["updatedAt"] != updatedAt
+                val appendedPrimitive = if (textChanged) JsonPrimitive(existingText + chunk) else null
+                val message = if (!textChanged && !updatedAtChanged && !done) {
+                    existing
+                } else {
+                    JsonObject(LinkedHashMap(existing).also {
+                        if (appendedPrimitive != null) it["text"] = appendedPrimitive
+                        if (updatedAtChanged) it["updatedAt"] = updatedAt
+                        if (done) it["streaming"] = JsonPrimitive(false)
+                    })
+                }
+                val next = if (message === existing) {
+                    projection.with("updatedAt", occurredAt)
+                } else {
+                    JsonObject(LinkedHashMap(projection).also {
+                        it["updatedAt"] = occurredAt
+                        it["messages"] = replaceAt(messages, index, message)
+                    })
+                }
                 val mirror = delta.string("mirrorItemId").ifEmpty { return next }
-                applyTurnItemTextDelta(next, mirror, "assistant_message", id, offset, chunk, occurredAt, delta["mirrorUpdatedAt"] ?: updatedAt, done, options)
+                applyTurnItemTextDelta(
+                    next, mirror, "assistant_message", id, offset, chunk, occurredAt,
+                    delta["mirrorUpdatedAt"] ?: updatedAt, done, options,
+                    reusedSourceText = existingText, reusedAppendedPrimitive = appendedPrimitive,
+                )
             }
             "turn-item" -> applyTurnItemTextDelta(projection, id, null, null, offset, chunk, occurredAt, delta["updatedAt"] ?: occurredAt, done, options)
             "plan" -> {
                 val plans = projection["plans"] as? JsonArray ?: return null
                 val (index, existing) = findLastById(plans, "id", id) ?: return null
+                val existingMarkdown = existing.string("markdown")
                 if (existing.string("kind") != "proposed_plan" || existing.string("status") !in setOf("draft", "active") ||
-                    existing.string("markdown").length.toLong() != offset
+                    existingMarkdown.length.toLong() != offset
                 ) return null
-                val plan = existing.with("markdown", JsonPrimitive(existing.string("markdown") + chunk))
-                val next = projection.with("updatedAt", occurredAt).with("plans", replaceAt(plans, index, plan))
+                val appendedPrimitive = if (chunk.isNotEmpty()) JsonPrimitive(existingMarkdown + chunk) else null
+                val next = if (appendedPrimitive == null) {
+                    projection.with("updatedAt", occurredAt)
+                } else {
+                    val plan = existing.withReplaced("markdown", appendedPrimitive)
+                    JsonObject(LinkedHashMap(projection).also {
+                        it["updatedAt"] = occurredAt
+                        it["plans"] = replaceAt(plans, index, plan)
+                    })
+                }
                 val mirror = delta.string("mirrorItemId").ifEmpty { return next }
-                applyTurnItemTextDelta(next, mirror, "proposed_plan", id, offset, chunk, occurredAt, delta["mirrorUpdatedAt"] ?: occurredAt, false, options)
+                applyTurnItemTextDelta(
+                    next, mirror, "proposed_plan", id, offset, chunk, occurredAt,
+                    delta["mirrorUpdatedAt"] ?: occurredAt, false, options,
+                    reusedSourceText = existingMarkdown, reusedAppendedPrimitive = appendedPrimitive,
+                )
             }
             else -> null
         }
@@ -184,6 +219,7 @@ internal object ThreadEventApply {
     private fun applyTurnItemTextDelta(
         projection: JsonObject, id: String, expectedType: String?, expectedRecordId: String?, offset: Long, chunk: String,
         occurredAt: JsonElement, updatedAt: JsonElement, done: Boolean, options: Options,
+        reusedSourceText: String? = null, reusedAppendedPrimitive: JsonPrimitive? = null,
     ): JsonObject? {
         val turnItems = projection["turnItems"] as? JsonArray ?: return null
         val (index, existing) = findLastById(turnItems, "id", id) ?: return null
@@ -196,9 +232,37 @@ internal object ThreadEventApply {
         val field = if (type == "proposed_plan") "markdown" else "text"
         val previousText = existing.string(field)
         if (previousText.length.toLong() != offset) return null
-        var item = existing.with(field, JsonPrimitive(previousText + chunk)).with("updatedAt", updatedAt)
-        if (done) item = item.with("status", JsonPrimitive("completed")).with("streaming", JsonPrimitive(false)).with("completedAt", updatedAt)
-        val next = projection.with("updatedAt", occurredAt).with("turnItems", replaceAt(turnItems, index, item))
+        val textChanged = chunk.isNotEmpty()
+        val updatedAtChanged = existing["updatedAt"] != updatedAt
+        val itemChanged = textChanged || updatedAtChanged || done
+        val item = if (!itemChanged) {
+            existing
+        } else {
+            val newTextPrimitive = if (textChanged) {
+                if (reusedAppendedPrimitive != null && (previousText === reusedSourceText || previousText == reusedSourceText)) {
+                    reusedAppendedPrimitive
+                } else {
+                    JsonPrimitive(previousText + chunk)
+                }
+            } else null
+            JsonObject(LinkedHashMap(existing).also {
+                if (newTextPrimitive != null) it[field] = newTextPrimitive
+                if (updatedAtChanged) it["updatedAt"] = updatedAt
+                if (done) {
+                    it["status"] = JsonPrimitive("completed")
+                    it["streaming"] = JsonPrimitive(false)
+                    it["completedAt"] = updatedAt
+                }
+            })
+        }
+        val next = if (!itemChanged) {
+            projection.with("updatedAt", occurredAt)
+        } else {
+            JsonObject(LinkedHashMap(projection).also {
+                it["updatedAt"] = occurredAt
+                it["turnItems"] = replaceAt(turnItems, index, item)
+            })
+        }
         val visibleArray = next["visibleTurnItems"] as? JsonArray
         val existingVisible = findLastById(visibleArray, "sourceItemId", id)
         if (visibleArray != null && existingVisible != null) {
@@ -207,7 +271,7 @@ internal object ThreadEventApply {
             if (prevRow.string("visibility") == "local" && prevRow["sourceThreadId"] == threadId &&
                 prevRow.obj("item").longField("ordinal") == item.longField("ordinal")
             ) {
-                if (prevRow["item"] == item) return next
+                if (!itemChanged && (prevRow["item"] === existing || prevRow["item"] == item)) return next
                 val updatedRow = JsonObject(linkedMapOf(
                     "position" to JsonPrimitive(prevRow.position() ?: visIndex),
                     "visibility" to JsonPrimitive("local"),
@@ -215,7 +279,7 @@ internal object ThreadEventApply {
                     "sourceItemId" to JsonPrimitive(id),
                     "item" to item,
                 ))
-                return next.with("visibleTurnItems", replaceAt(visibleArray, visIndex, updatedRow))
+                return next.withReplaced("visibleTurnItems", replaceAt(visibleArray, visIndex, updatedRow))
             }
         }
         val rows = if (isVisible(next, item)) upsertVisibleTurnItem(next, item, options.partialTimeline, options.latestLocalTurnOrdinal)
@@ -391,6 +455,8 @@ internal object ThreadEventApply {
 
     private fun JsonObject.with(key: String, value: JsonElement): JsonObject =
         if (this[key] == value) this else JsonObject(LinkedHashMap(this).also { it[key] = value })
+    private fun JsonObject.withReplaced(key: String, value: JsonElement): JsonObject =
+        JsonObject(LinkedHashMap(this).also { it[key] = value })
     private fun JsonObject.position(): Int? = (this["position"] as? JsonPrimitive)?.intOrNull
     private fun JsonObject.nullableString(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
 }

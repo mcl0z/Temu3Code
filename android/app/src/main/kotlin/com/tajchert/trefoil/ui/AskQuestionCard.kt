@@ -71,6 +71,8 @@ internal fun AskQuestionCard(
     enabled: Boolean,
     respond: (String, String, Map<String, List<String>>) -> Unit,
     onAnswer: ((String, Map<String, List<String>>, Map<String, String>) -> Unit)? = null,
+    draft: PendingAnswerDraft = PendingAnswerDraft(),
+    onDraft: ((PendingAnswerDraft) -> PendingAnswerDraft) -> Unit = {},
 ) {
     val questions = request.questions
     if (questions.isEmpty()) return
@@ -84,12 +86,11 @@ internal fun AskQuestionCard(
     }
 
     var selectedOptionsByQuestion by rememberSaveable(request.id) {
-        mutableStateOf<Map<String, List<String>>>(emptyMap())
+        mutableStateOf<Map<String, List<String>>>(draft.selections)
     }
     var customAnswersByQuestion by rememberSaveable(request.id) {
-        mutableStateOf(
-            questions.mapNotNull { q -> q.initialAnswer?.takeIf { it.isNotBlank() }?.let { q.id to it } }.toMap(),
-        )
+        val seeded = questions.mapNotNull { q -> q.initialAnswer?.takeIf { it.isNotBlank() }?.let { q.id to it } }.toMap()
+        mutableStateOf(seeded + draft.custom)
     }
     var customExpandedByQuestion by rememberSaveable(request.id) {
         mutableStateOf<Map<String, Boolean>>(emptyMap())
@@ -209,6 +210,7 @@ internal fun AskQuestionCard(
             selectedOptionsByQuestion = selectedOptionsByQuestion + (question.id to listOf(option))
             customExpandedByQuestion = customExpandedByQuestion + (question.id to false)
             customAnswersByQuestion = customAnswersByQuestion - question.id
+            onDraft { it.chosen(question, option) }
             if (onAnswer != null) {
                 onAnswer(request.id, mapOf(question.id to listOf(option)), emptyMap())
             } else {
@@ -220,10 +222,12 @@ internal fun AskQuestionCard(
         if (question.multiple) {
             val next = if (option in current) current - option else current + option
             selectedOptionsByQuestion = selectedOptionsByQuestion + (question.id to next)
+            onDraft { draftNow -> draftNow.copy(selections = draftNow.selections + (question.id to next)) }
         } else {
             selectedOptionsByQuestion = selectedOptionsByQuestion + (question.id to listOf(option))
             customExpandedByQuestion = customExpandedByQuestion + (question.id to false)
             customAnswersByQuestion = customAnswersByQuestion - question.id
+            onDraft { it.chosen(question, option) }
             if (!isLastQuestion) {
                 autoAdvanceToken += 1
             }
@@ -350,6 +354,10 @@ internal fun AskQuestionCard(
                             },
                             onCustomTextChange = { text ->
                                 customAnswersByQuestion = customAnswersByQuestion + (q.id to text)
+                                onDraft { current ->
+                                    if (q.allowCustomAnswer) current.withCustom(q, text)
+                                    else current.copy(custom = current.custom + (q.id to text))
+                                }
                                 if (text.isNotEmpty() && !q.multiple) {
                                     selectedOptionsByQuestion = selectedOptionsByQuestion - q.id
                                     autoAdvanceToken = 0
@@ -357,6 +365,7 @@ internal fun AskQuestionCard(
                             },
                             onClearCustom = {
                                 customAnswersByQuestion = customAnswersByQuestion - q.id
+                                onDraft { current -> current.copy(custom = current.custom + (q.id to "")) }
                                 if (q.options.isNotEmpty()) {
                                     customExpandedByQuestion = customExpandedByQuestion + (q.id to false)
                                 }
@@ -419,6 +428,12 @@ internal fun AskQuestionCard(
                                 selectedOptionsByQuestion = selectedOptionsByQuestion - activeQuestion.id
                                 customAnswersByQuestion = customAnswersByQuestion - activeQuestion.id
                                 customExpandedByQuestion = customExpandedByQuestion + (activeQuestion.id to false)
+                                onDraft { current ->
+                                    current.copy(
+                                        selections = current.selections - activeQuestion.id,
+                                        custom = current.custom + (activeQuestion.id to ""),
+                                    )
+                                }
                                 if (!isLastQuestion) {
                                     questionIndex = activeIndex + 1
                                 } else {

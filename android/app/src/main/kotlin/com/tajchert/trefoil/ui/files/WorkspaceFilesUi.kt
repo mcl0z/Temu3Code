@@ -42,7 +42,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import com.tajchert.trefoil.ui.platform.collectAsPlatformState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -116,8 +116,8 @@ internal fun WorkspaceFilesHost(
         controller.start()
         onDispose { controller.close() }
     }
-    val tree by controller.tree.collectAsState()
-    val preview by controller.preview.collectAsState()
+    val tree by controller.tree.collectAsPlatformState()
+    val preview by controller.preview.collectAsPlatformState()
     val c = Tf.colors
     Dialog(
         onDismissRequest = { if (preview != null) controller.closeFile() else onClose() },
@@ -845,7 +845,9 @@ private fun CodeLines(contents: String) {
                             .wrapContentWidth(Alignment.Start, unbounded = true)
                             .onSizeChanged { size ->
                                 val w = size.width.toFloat()
-                                if (w > maxLineWidthPx) maxLineWidthPx = w
+                                if (w > maxLineWidthPx && (maxLineWidthPx == 0f || w - maxLineWidthPx >= 4f)) {
+                                    maxLineWidthPx = w
+                                }
                             }
                             .graphicsLayer { translationX = -hOffset },
                     )

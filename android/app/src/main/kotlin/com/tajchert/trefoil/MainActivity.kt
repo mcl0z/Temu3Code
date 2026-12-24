@@ -815,7 +815,11 @@ class MainActivity : ComponentActivity() {
         val providerActionBusy by model.providerActionBusy.collectAsStateWithLifecycle()
         val settingsNotice by model.settingsNotice.collectAsStateWithLifecycle()
         val peerLinksState by model.peerLinks.state.collectAsStateWithLifecycle()
-        val settingsActions = remember(keepConnected, noBackgroundMode, agentNotifications, hideTestFiles, providerActionBusy, settingsNotice, peerLinksState, environments) {
+        val appVersionLabel = remember {
+            val name = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull()
+            if (!name.isNullOrBlank()) "v$name" else ""
+        }
+        val settingsActions = remember(keepConnected, noBackgroundMode, agentNotifications, hideTestFiles, providerActionBusy, settingsNotice, peerLinksState, environments, appVersionLabel) {
             SettingsActions(
                 onUpdateAppearance = model::updateAppearance,
                 onResetAppearance = model::resetAppearance,
@@ -849,7 +853,7 @@ class MainActivity : ComponentActivity() {
                 onClearPeerLinksBanner = model.peerLinks::clearBanner,
                 providerActionBusy = providerActionBusy,
                 settingsNotice = settingsNotice,
-                appVersionLabel = "v0.37.45",
+                appVersionLabel = appVersionLabel,
             )
         }
         val canDownload = state.connection == com.tajchert.trefoil.core.model.ConnectionStatus.Connected && (state.canRead || state.canWrite)

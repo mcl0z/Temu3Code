@@ -128,6 +128,8 @@ class DiffCollapseState internal constructor(private val defaults: Map<Int, Bool
 
     internal var collapseVersion: Int = 0
         private set
+    internal var activeVisibleRows: VisibleDiffRows? = null
+    internal var activeVisibleCollapseVersion: Int = -1
     internal var activeSideBySideRows: SideBySideDiffRows? = null
     internal var activeSideBySideMode: Boolean = false
     internal var activeSideBySideCollapseVersion: Int = -1
@@ -162,7 +164,14 @@ suspend fun LazyListState.scrollToFile(document: DiffDocument, fileIndex: Int, c
             val sideRows = cached ?: buildSideBySideDiffRows(document, collapseState::isCollapsed)
             diffItemIndexOfFile(document, fileIndex, sideRows)
         }
-        else -> diffItemIndexOfFile(document, fileIndex, collapseState::isCollapsed)
+        else -> {
+            val cached = collapseState.activeVisibleRows?.takeIf {
+                it.document === document &&
+                    collapseState.activeVisibleCollapseVersion == collapseState.collapseVersion
+            }
+            if (cached != null) diffItemIndexOfFile(document, fileIndex, cached)
+            else diffItemIndexOfFile(document, fileIndex, collapseState::isCollapsed)
+        }
     } ?: return
     scrollToItem(index)
 }
@@ -280,12 +289,16 @@ private fun decimalDigits(n: Int): Int = when {
     else -> n.toString().length
 }
 
-private fun scanDiffLayoutMetrics(document: DiffDocument): DiffLayoutScan {
+private const val DIFF_ASYNC_LAYOUT_SCAN_THRESHOLD = 2_000
+private const val DIFF_INITIAL_SCAN_SAMPLE_ROWS = 500
+
+private fun scanDiffLayoutMetrics(document: DiffDocument, maxRows: Int = document.rows.size): DiffLayoutScan {
     val rows = document.rows
+    val limit = minOf(rows.size, maxRows)
     var maxLineNumber = 0
     var maxChars = 0
     var bestCols = 0f
-    for (i in rows.indices) {
+    for (i in 0 until limit) {
         val row = rows[i]
         if (row !is DiffRow.Line) continue
         val oldNum = row.oldNumber ?: 0
@@ -342,7 +355,17 @@ fun DiffViewer(
 ) {
     val c = Tf.colors
     val palette = remember(c) { DiffPalette(c) }
-    val layoutScan = remember(document) { scanDiffLayoutMetrics(document) }
+    val isLargeDocument = document.rows.size > DIFF_ASYNC_LAYOUT_SCAN_THRESHOLD
+    val initialLayoutScan = remember(document) {
+        if (isLargeDocument) scanDiffLayoutMetrics(document, DIFF_INITIAL_SCAN_SAMPLE_ROWS)
+        else scanDiffLayoutMetrics(document)
+    }
+    var layoutScan by remember(document) { mutableStateOf(initialLayoutScan) }
+    LaunchedEffect(document) {
+        if (isLargeDocument) {
+            layoutScan = withContext(Dispatchers.Default) { scanDiffLayoutMetrics(document) }
+        }
+    }
     val density = LocalDensity.current
     val dims = remember(density.density, density.fontScale, layoutScan) { DiffDims(density, layoutScan) }
     val visible by remember(document, collapseState) { derivedStateOf { buildVisibleDiffRows(document, collapseState::isCollapsed) } }
@@ -407,6 +430,8 @@ fun DiffViewer(
                 val activeSideRows = if (effectiveMode == DiffViewMode.SideBySide) sideBySideRows else null
                 val renderedSideBySide = activeSideRows != null
                 SideEffect {
+                    collapseState.activeVisibleRows = visible
+                    collapseState.activeVisibleCollapseVersion = currentCollapseVersion
                     if (renderedSideBySide) {
                         collapseState.activeSideBySideRows = activeSideRows
                         collapseState.activeSideBySideMode = true

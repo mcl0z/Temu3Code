@@ -645,7 +645,7 @@ internal fun highlightCodeBlock(code: String, language: String, c: TrefoilColors
     }
 }
 
-private const val INLINE_ANNOTATED_CACHE_CAPACITY = 512
+private const val INLINE_ANNOTATED_CACHE_CAPACITY = 1024
 private const val INLINE_ANNOTATED_CACHE_MAX_LENGTH = 2_000
 
 /**
@@ -1417,7 +1417,11 @@ private fun MdTable(
     val shape = TableOuterShape
     val cellStyle = TrefoilType.message.copy(fontSize = 13.5.sp, lineHeight = 19.sp)
     val shouldCollapse = table.rows.size > TABLE_COLLAPSE_THRESHOLD
-    val tableKey = remember(table.header, cols) { "${table.header.joinToString("\u0000")}:$cols" }
+    val firstRowDigest = table.rows.firstOrNull()?.joinToString("\u0000").orEmpty()
+    val rowCountKey = table.rows.size
+    val tableKey = remember(table.header, cols, rowCountKey, firstRowDigest) {
+        "${table.header.joinToString("\u0000")}:$cols:$rowCountKey:${firstRowDigest.hashCode()}"
+    }
     var expanded by rememberSaveable(tableKey) { mutableStateOf(false) }
     val isCollapsed = shouldCollapse && !expanded
     val visibleDataRowCount = if (isCollapsed) TABLE_COLLAPSED_ROWS else table.rows.size

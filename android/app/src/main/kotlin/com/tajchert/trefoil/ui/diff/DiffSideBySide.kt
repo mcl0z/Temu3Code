@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,12 +43,16 @@ import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.tr
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** Minimum viewer width (dp) to offer the Unified / Side-by-side toggle. */
 internal const val DIFF_SIDE_BY_SIDE_MIN_WIDTH_DP = 840
 
 /** Maximum length per line for word-level highlighting in side-by-side paired rows (performance budget). */
 internal const val SIDE_BY_SIDE_WORD_DIFF_MAX_LINE_LENGTH = 400
+private const val SIDE_BY_SIDE_ASYNC_WORD_DIFF_PRODUCT = 1_600
+private val EmptyWordRangePair: Pair<IntArray?, IntArray?> = null to null
 
 internal enum class DiffViewMode { Unified, SideBySide }
 
@@ -478,6 +484,28 @@ private val SideCodeStyle: TextStyle get() = resolveSideMonoStyles().code
 private val SideGutterStyle: TextStyle get() = resolveSideMonoStyles().gutter
 
 @Composable
+private fun rememberSideBySideWordRanges(
+    left: DiffRow.Line?,
+    right: DiffRow.Line?,
+): Pair<IntArray?, IntArray?> {
+    if (left == null || right == null) return EmptyWordRangePair
+    if (left.kind != DiffLineKind.Del || right.kind != DiffLineKind.Add) return EmptyWordRangePair
+    if (left.text.length > SIDE_BY_SIDE_WORD_DIFF_MAX_LINE_LENGTH || right.text.length > SIDE_BY_SIDE_WORD_DIFF_MAX_LINE_LENGTH) {
+        return EmptyWordRangePair
+    }
+    if (left.wordRanges != null || right.wordRanges != null) {
+        return remember(left, right) { left.wordRanges to right.wordRanges }
+    }
+    if (left.text.length * right.text.length <= SIDE_BY_SIDE_ASYNC_WORD_DIFF_PRODUCT) {
+        return remember(left, right) { computeWordDiffRanges(left.text, right.text) }
+    }
+    val ranges by produceState(initialValue = EmptyWordRangePair, key1 = left, key2 = right) {
+        value = withContext(Dispatchers.Default) { computeWordDiffRanges(left.text, right.text) }
+    }
+    return ranges
+}
+
+@Composable
 internal fun SideBySideLineRow(
     left: DiffRow.Line?,
     right: DiffRow.Line?,
@@ -491,7 +519,7 @@ internal fun SideBySideLineRow(
     modifier: Modifier = Modifier,
 ) {
     val c = Tf.colors
-    val wordPair = remember(left, right) { resolveSideBySideWordRanges(left, right) }
+    val wordPair = rememberSideBySideWordRanges(left, right)
     val hatchBg = c.s1.copy(alpha = if (c.isDark) 0.55f else 0.7f)
     val hatchStripe = c.line.copy(alpha = if (c.isDark) 0.5f else 0.65f)
 

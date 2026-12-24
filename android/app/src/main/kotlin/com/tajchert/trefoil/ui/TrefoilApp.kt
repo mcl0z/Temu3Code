@@ -462,7 +462,9 @@ fun TrefoilApp(
         }
         // The shell's view of the state (no transcript): the thread list and the connection banners take it, so a streaming reply
         // in the open thread does not recompose them; see threadListView.
-        val shellState = remember(state) { state.threadListView() }
+        val shellStateMemo = remember { ThreadListViewMemo() }
+        val shellState = remember(state) { shellStateMemo.get(state) }
+        val threadListDerivedCache = remember(environmentId) { ThreadListDerivedCache() }
         val choosingEnvironment = destination == ShellDestination.Machines
         val showInbox = destination == ShellDestination.Inbox
         val showUsage = destination == ShellDestination.Usage
@@ -1424,6 +1426,7 @@ fun TrefoilApp(
                 val stableListSelect: (String) -> Unit = remember { { id -> latestListSelect(id) } }
                 val onOpenDraftProject: (String) -> Unit = remember { { projectId -> creatingProject = projectId; creating = true } }
                 val sidebarThreadGroupTint = state.serverSettings.sidebarThreadGroupTint
+                val updatesAvailable = currentMachineUpdateCount(shellState)
                 val threadListSlice = remember(
                     shellState.environment,
                     shellState.connection,
@@ -1442,8 +1445,10 @@ fun TrefoilApp(
                     shellState.threadActionsConfigured,
                     sidebarThreadGroupTint,
                     shellState.hostPressure,
+                    shellState.threadGroupsEnabled,
+                    updatesAvailable,
                 ) {
-                    ThreadListStateSlice.from(shellState)
+                    ThreadListStateSlice.from(shellState).copy(updatesAvailable = updatesAvailable)
                 }
                 val latestShellState by rememberUpdatedState(shellState)
                 val readThreadListMenuState: () -> ClientState = remember { { latestShellState } }
@@ -1475,28 +1480,30 @@ fun TrefoilApp(
                 val list: @Composable (Modifier) -> Unit = { modifier ->
                     Box(modifier.statusBarsPadding().then(if (twoPane) Modifier.paneGroup(tr("Thread list", "对话列表"), PaneOrder.List).then(trackFocus(PaneFocus.List)) else Modifier)) {
                         conversationState.SaveableStateProvider("thread-list:${threadListSlice.environment?.id}") {
-                            ThreadList(
-                                slice = threadListSlice,
-                                readMenuState = readThreadListMenuState,
-                                select = stableListSelect,
-                                create = onNavNewThread,
-                                onAction = onThreadAction,
-                                selectedId = listSelectedId,
-                                shell = shell,
-                                isRefreshing = isRefreshing,
-                                onRefresh = onRefresh,
-                                onLoadOlder = onLoadOlderThreads,
-                                onLoadArchived = settingsActions.onLoadArchivedThreads,
-                                composerDrafts = composerDrafts,
-                                onOpenDraft = onOpenDraftProject,
-                                onDiscardDraft = discardDraft,
-                                // Two panes show one banner above both panes (ShellPanes); the phone keeps it in the list.
-                                banner = listBanner,
-                                chrome = listChrome,
-                                swipes = swipeActions,
-                                onWrite = onThreadWrites,
-                                recentSearches = resolvedRecentSearches,
-                            )
+                            CompositionLocalProvider(LocalThreadListDerivedCache provides threadListDerivedCache) {
+                                ThreadList(
+                                    slice = threadListSlice,
+                                    readMenuState = readThreadListMenuState,
+                                    select = stableListSelect,
+                                    create = onNavNewThread,
+                                    onAction = onThreadAction,
+                                    selectedId = listSelectedId,
+                                    shell = shell,
+                                    isRefreshing = isRefreshing,
+                                    onRefresh = onRefresh,
+                                    onLoadOlder = onLoadOlderThreads,
+                                    onLoadArchived = settingsActions.onLoadArchivedThreads,
+                                    composerDrafts = composerDrafts,
+                                    onOpenDraft = onOpenDraftProject,
+                                    onDiscardDraft = discardDraft,
+                                    // Two panes show one banner above both panes (ShellPanes); the phone keeps it in the list.
+                                    banner = listBanner,
+                                    chrome = listChrome,
+                                    swipes = swipeActions,
+                                    onWrite = onThreadWrites,
+                                    recentSearches = resolvedRecentSearches,
+                                )
+                            }
                         }
                     }
                 }
@@ -2911,17 +2918,10 @@ private fun rememberConversationHandoffUi(
         if (threadId == null) emptySet()
         else handoff.busy.filterTo(HashSet()) { it == "thread:$threadId" || it.startsWith("request:$threadId:") }
     }
-    val referencedEnvIds = remember(state.messages, selectedHandoff, threadAdoption, sheetOpenForThread, hasHandoffRequest) {
+    val envIdsMemo = remember(threadId) { ReferencedEnvIdsMemo() }
+    val referencedEnvIds = remember(state.messages, selectedHandoff?.environmentId, threadAdoption?.environmentId, sheetOpenForThread, hasHandoffRequest, envIdsMemo) {
         if (sheetOpenForThread || hasHandoffRequest) null
-        else buildSet<String> {
-            selectedHandoff?.environmentId?.let(::add)
-            threadAdoption?.environmentId?.let(::add)
-            for (msg in state.messages) {
-                if (msg.role == "user" && isThreadMoveMessage(msg.id, msg.linkedSender)) {
-                    msg.linkedSenderEnvironmentId?.let(::add)
-                }
-            }
-        }
+        else envIdsMemo.resolve(state.messages, selectedHandoff?.environmentId, threadAdoption?.environmentId)
     }
     val relevantMachineNames = remember(handoff.machineNames, referencedEnvIds) {
         when {
@@ -3017,6 +3017,91 @@ private fun rememberSendMoveOnUi(
     }
     return remember(hasNext, onMoveNext) {
         SendMoveOnUi(hasNext = hasNext, onMoveNext = onMoveNext)
+    }
+}
+
+/** Reuses the previous [ClientState] shell instance when transcript-only fields change during streaming. */
+private class ThreadListViewMemo {
+    private var source: ClientState? = null
+    private var view: ClientState? = null
+
+    fun get(state: ClientState): ClientState {
+        if (source === state) return view!!
+        val next = state.threadListView()
+        val prev = view
+        source = state
+        if (prev != null && prev == next) return prev
+        view = next
+        return next
+    }
+}
+
+/** Incrementally scans appended transcript messages for move/handoff environment IDs in O(1) during streaming tokens. */
+private class ReferencedEnvIdsMemo {
+    private var firstMessageId: String? = null
+    private var lastMessageId: String? = null
+    private var lastScannedSize: Int = 0
+    private var selectedHandoffEnvId: String? = null
+    private var threadAdoptionEnvId: String? = null
+    private var scannedMessageEnvIds: Set<String> = emptySet()
+    private var combinedEnvIds: Set<String> = emptySet()
+
+    fun resolve(
+        messages: List<com.tajchert.trefoil.core.model.ConversationMessage>,
+        selectedHandoffEnvId: String?,
+        threadAdoptionEnvId: String?,
+    ): Set<String> {
+        val size = messages.size
+        val firstId = messages.firstOrNull()?.id
+        val lastId = messages.lastOrNull()?.id
+        val canReuse = size >= lastScannedSize &&
+            firstId == firstMessageId &&
+            !(size == lastScannedSize && lastId != lastMessageId)
+        val msgEnvIds = if (!canReuse) {
+            val fresh = HashSet<String>()
+            for (i in 0 until size) {
+                val msg = messages[i]
+                if (msg.role == "user" && isThreadMoveMessage(msg.id, msg.linkedSender)) {
+                    msg.linkedSenderEnvironmentId?.let(fresh::add)
+                }
+            }
+            if (fresh.isEmpty()) emptySet() else fresh
+        } else if (size == lastScannedSize) {
+            scannedMessageEnvIds
+        } else {
+            var updated: HashSet<String>? = null
+            for (i in lastScannedSize until size) {
+                val msg = messages[i]
+                if (msg.role == "user" && isThreadMoveMessage(msg.id, msg.linkedSender)) {
+                    val envId = msg.linkedSenderEnvironmentId ?: continue
+                    if (envId !in scannedMessageEnvIds) {
+                        val set = updated ?: HashSet(scannedMessageEnvIds).also { updated = it }
+                        set.add(envId)
+                    }
+                }
+            }
+            updated ?: scannedMessageEnvIds
+        }
+        firstMessageId = firstId
+        lastMessageId = lastId
+        lastScannedSize = size
+        if (msgEnvIds === scannedMessageEnvIds &&
+            selectedHandoffEnvId == this.selectedHandoffEnvId &&
+            threadAdoptionEnvId == this.threadAdoptionEnvId
+        ) {
+            return combinedEnvIds
+        }
+        val nextCombined = buildSet {
+            selectedHandoffEnvId?.let(::add)
+            threadAdoptionEnvId?.let(::add)
+            addAll(msgEnvIds)
+        }
+        val stableCombined = if (nextCombined == combinedEnvIds) combinedEnvIds else nextCombined
+        scannedMessageEnvIds = msgEnvIds
+        this.selectedHandoffEnvId = selectedHandoffEnvId
+        this.threadAdoptionEnvId = threadAdoptionEnvId
+        combinedEnvIds = stableCombined
+        return stableCombined
     }
 }
 

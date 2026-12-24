@@ -37,6 +37,15 @@ class ConversationTimelineTest {
         val foldedImg = foldConversationTimeline(withInlineImage, runs = listOf(ConversationRun("r", "completed", completedAt = "2026-12-14T10:00:00Z")))
         assertTrue(foldedImg.any { it is ConversationEntry.Message && it.message.id == "img" })
     }
+    @Test fun everyFinalAnswerStaysOutOfTheFoldWhileOtherPhasesFold() {
+        fun message(id: String, phase: String?, ordinal: Int) = ConversationMessage(id, "assistant", id, runId = "r", ordinal = ordinal, phase = phase)
+        val entries = conversationTimeline(listOf(message("note", "commentary", 0), message("first", "final_answer", 2), message("part", "partial_answer", 3),
+            message("plain", null, 4), message("last", null, 6)),
+            listOf(ToolActivity("a", "Read", kind = "file_read", status = "completed", runId = "r", ordinal = 1), ToolActivity("b", "Read", kind = "file_read", status = "completed", runId = "r", ordinal = 5)))
+        val folded = foldConversationTimeline(entries, runs = listOf(ConversationRun("r", "completed", completedAt = "2026-11-06T10:00:00Z")))
+        assertEquals(listOf("first", "last"), folded.filterIsInstance<ConversationEntry.Message>().map { it.message.id })
+        assertEquals(listOf("message:note", "activity:a", "message:part", "message:plain", "activity:b"), folded.filterIsInstance<ConversationEntry.Work>().flatMap { it.entries }.map { it.key })
+    }
     @Test fun prominentPlansAndNoticesNeverJoinOrdinaryWorkOrDisappearIntoSuccessfulFold() {
         val activities = listOf(
             ToolActivity("command", "Run command", kind = "command_execution", status = "completed", runId = "r", ordinal = 0),

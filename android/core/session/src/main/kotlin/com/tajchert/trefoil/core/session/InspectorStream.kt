@@ -75,6 +75,14 @@ internal class InspectorStream(private val scope: CoroutineScope, private val lo
         return true
     }
 
+    /** Marks a turn item as expired after `orchestration.getTurnItem` answered null; caller holds [lock]. */
+    fun expireActivity(threadId: String, expectedRevision: Long, itemId: String): Boolean {
+        if (!isCurrentRevision(threadId, expectedRevision)) return false
+        val expired = expireActivityProjection(projection, itemId)
+        applyPrepared(expired, threadPresentation(expired), snapshot = false)
+        return true
+    }
+
     /** Replaces any inspector with [threadId]: cached rows at once (not ready), then the stream's own. */
     fun open(threadId: String, kind: SideThreadKind) {
         stop()

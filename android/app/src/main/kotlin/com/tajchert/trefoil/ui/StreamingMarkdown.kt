@@ -19,6 +19,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.unit.dp
 import kotlin.math.ceil
+import kotlin.math.roundToInt
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -249,7 +250,7 @@ private class IncrementalMarkdownParser {
     }
 }
 
-private const val SETTLED_MARKDOWN_CACHE_LIMIT = 96
+private const val SETTLED_MARKDOWN_CACHE_LIMIT = 192
 private const val SETTLED_MARKDOWN_CACHE_MAX_CHARS = 65_536
 
 private object SettledMarkdownCache {
@@ -390,36 +391,50 @@ internal fun rememberStreamingAnnotatedString(
     val len = base.length
     if (!active || len == 0 || len > STREAMING_MAX_TAIL_FADE_BASE_LENGTH) return base
     val prevTracked = tracking.lastText
-    val head = if (len > prevTracked.length && fastStartsWithPrefix(currentText, prevTracked)) {
+    val rawHead = if (len > prevTracked.length && fastStartsWithPrefix(currentText, prevTracked)) {
         // Clamp immediately on the first composition frame before LaunchedEffect wakes up,
         // preventing a 1-frame opaque flash of newly appended characters.
         minOf(revealHead, prevTracked.length.toFloat())
     } else {
         revealHead
     }
-    if (head >= len.toFloat() + STREAMING_FEATHER_CHARS - 0.05f) return base
+    val finishHead = len.toFloat() + STREAMING_FEATHER_CHARS
+    if (rawHead >= finishHead - 0.05f) return base
+    val quantizedHead = if (rawHead >= finishHead - 0.25f) {
+        finishHead
+    } else {
+        (rawHead * 4f).toInt() / 4f
+    }
+    if (quantizedHead >= finishHead - 0.05f) return base
 
-    val featherStart = (head - STREAMING_FEATHER_CHARS).toInt().coerceIn(0, len)
-    val featherEnd = ceil(head).toInt().coerceIn(featherStart, len)
+    val featherStart = (quantizedHead - STREAMING_FEATHER_CHARS).toInt().coerceIn(0, len)
+    val featherEnd = ceil(quantizedHead).toInt().coerceIn(featherStart, len)
     if (featherStart >= len) return base
 
-    return remember(base, head, textColor) {
+    val alphaStyles = remember(textColor) {
+        Array(33) { step -> SpanStyle(color = textColor.copy(alpha = step / 32f)) }
+    }
+
+    return remember(base, quantizedHead, alphaStyles) {
         AnnotatedString.Builder(base).apply {
             for (i in featherStart until featherEnd) {
-                val t = ((head - (i + 0.5f)) / STREAMING_FEATHER_CHARS).coerceIn(0f, 1f)
+                val t = ((quantizedHead - (i + 0.5f)) / STREAMING_FEATHER_CHARS).coerceIn(0f, 1f)
                 val inv = 1f - t
                 val eased = (1f - inv * inv * inv).coerceIn(0f, 1f)
                 if (eased < 0.995f) {
-                    addStyle(
-                        style = SpanStyle(color = textColor.copy(alpha = eased)),
-                        start = i,
-                        end = i + 1,
-                    )
+                    val step = (eased * 32f).roundToInt().coerceIn(0, 32)
+                    if (step < 32) {
+                        addStyle(
+                            style = alphaStyles[step],
+                            start = i,
+                            end = i + 1,
+                        )
+                    }
                 }
             }
             if (featherEnd < len) {
                 addStyle(
-                    style = SpanStyle(color = textColor.copy(alpha = 0f)),
+                    style = alphaStyles[0],
                     start = featherEnd,
                     end = len,
                 )
