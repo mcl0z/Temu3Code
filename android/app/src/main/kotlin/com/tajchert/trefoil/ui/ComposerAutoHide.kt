@@ -186,10 +186,10 @@ internal fun newlySentUserMessageKeys(
     .filterValues { it == MessageEntranceStyle.UserSend }
     .keys
 
-private val USER_SEND_OFFSET_Y_DP = 46.dp
-private val USER_SEND_OFFSET_X_DP = (-36).dp
-private const val USER_SEND_START_SCALE = 0.92f
-private const val USER_SEND_START_ALPHA = 0.80f
+private val USER_SEND_OFFSET_Y_DP = 54.dp
+private val USER_SEND_OFFSET_X_DP = (-48).dp
+private const val USER_SEND_START_SCALE = 0.90f
+private const val USER_SEND_START_ALPHA = 0.74f
 private val ASSISTANT_REPLY_OFFSET_Y_DP = 34.dp
 private const val ASSISTANT_REPLY_DURATION_MS = 240
 
@@ -237,7 +237,7 @@ internal fun SentMessageReveal(
                 MessageEntranceStyle.UserSend -> {
                     progress.animateTo(
                         targetValue = 1f,
-                        animationSpec = spring(dampingRatio = 0.96f, stiffness = 420f),
+                        animationSpec = spring(dampingRatio = 0.94f, stiffness = 290f),
                     ) {
                         latestOnProgress?.invoke(value)
                     }
@@ -272,16 +272,16 @@ internal fun SentMessageReveal(
             val p = progress.value.coerceIn(0f, 1f)
             when (style) {
                 MessageEntranceStyle.UserSend -> {
-                    // Quadratic vertical lead lifts the bubble swiftly out of the composer line while
-                    // linear-spring horizontal travel glides rightward along a smooth parabolic arc.
+                    // 1.5-power vertical lead lifts the bubble cleanly above the composer line without
+                    // snapping 80% of the distance on frame 1, while horizontal travel glides rightward.
                     val inv = 1f - p
-                    val py = 1f - inv * inv
+                    val py = 1f - inv * kotlin.math.sqrt(inv)
                     translationY = (1f - py) * userOffsetY
                     translationX = inv * userOffsetX
                     val s = USER_SEND_START_SCALE + (1f - USER_SEND_START_SCALE) * py
                     scaleX = s
                     scaleY = s
-                    transformOrigin = TransformOrigin(0.35f + 0.60f * p, 1f)
+                    transformOrigin = TransformOrigin(0.30f + 0.65f * p, 1f)
                     this.alpha = (USER_SEND_START_ALPHA + (1f - USER_SEND_START_ALPHA) * py).coerceIn(0f, 1f)
                 }
                 MessageEntranceStyle.AssistantReply -> {

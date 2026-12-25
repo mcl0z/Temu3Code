@@ -143,8 +143,17 @@ internal fun showsAuxiliaryStopButton(
     primaryAction: ComposerPrimary,
 ): Boolean = !isDraft && state.canStop && primaryAction != ComposerPrimary.Stop
 
-internal fun composerPlaceholder(state: ClientState, isDraft: Boolean, compacting: Boolean = false): String = when {
+internal fun composerPlaceholder(
+    state: ClientState,
+    isDraft: Boolean,
+    compacting: Boolean = false,
+    uploadingAttachments: Boolean = false,
+    awaitingTurnStart: Boolean = false,
+    providerStarting: Boolean = false,
+): String = when {
+    uploadingAttachments -> l10n("Uploading attachments…", "正在处理并上传附件…")
     isDraft -> l10n("What should the agent do?", "需要代理做什么？")
+    awaitingTurnStart || providerStarting -> l10n("Queue a message…", "排队发送消息…")
     state.runningFollowUp(isDraft) -> if (state.canSteer && !compacting) {
         l10n("Steer or queue a message…", "转向引导或排队发送消息…")
     } else {

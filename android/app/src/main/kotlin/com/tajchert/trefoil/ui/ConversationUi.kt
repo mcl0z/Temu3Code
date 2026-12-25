@@ -481,6 +481,7 @@ internal fun Conversation(
     // The text of the submission in flight: restored into an emptied, unedited composer if the send turns out to have failed.
     var sentText by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf("") }
     var submittedStartsTurn by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(true) }
+    var pendingSentEcho by remember(state.environment?.id, composerKey) { mutableStateOf<PendingSentEcho?>(null) }
     val stopPending = stopKey(state.environment?.id, state.selectedThreadId) in stopPendingKeys
     val canSend = state.canWrite && !state.busy
     // The thread's folder is gone: messages (and side chats) wait until it is back or the thread moves; answers to requests do not.
@@ -506,6 +507,19 @@ internal fun Conversation(
             (submitted != null || submissionId != null) &&
             (textHolder.editRevision == revisionAtSend || textHolder.answersSinceSend.isNotEmpty()) &&
             textHolder.text == appendUnsentAnswers("", textHolder.answersSinceSend)
+    fun bridgeSentEchoBeforeClear() {
+        val pending = (submitted ?: sentText).takeIf { it.isNotBlank() } ?: return
+        if (!sendAccepted(pending, state, idsAtSend)) {
+            pendingSentEcho = PendingSentEcho(
+                id = "optimistic:${submissionId ?: "draft"}",
+                text = pending,
+                createdAt = submittedAt,
+                freshContext = submittedFreshContext,
+                startsTurn = submittedStartsTurn,
+                idsAtSend = idsAtSend.toList(),
+            )
+        }
+    }
     /** Clears the sent text on screen only: the stored draft keeps it until the send's own outcome is known. */
     fun clearSentTextEarly() {
         if (textHolder.editRevision == revisionAtSend ||
@@ -517,10 +531,12 @@ internal fun Conversation(
         submitted = null
         submittedAt = null
         submittedFreshContext = false
+        pendingSentEcho = null
     }
     /** The send settled: the composer (and persisted draft) clears unless the text was edited since the submission. */
     fun settle(clear: Boolean) {
         if (clear) {
+            bridgeSentEchoBeforeClear()
             if (textHolder.answersSinceSend.isNotEmpty()) {
                 if (clearedEarly() || textHolder.text == appendUnsentAnswers(sentText, textHolder.answersSinceSend)) {
                     editText(appendUnsentAnswers("", textHolder.answersSinceSend))
@@ -545,6 +561,7 @@ internal fun Conversation(
     }
     /** The send failed (or its outcome was lost): the composer frees up, and its text (plus any displaced answers) comes back. */
     fun failSubmission() {
+        pendingSentEcho = null
         moveOnState.submissionId = null
         val restore = if (
             (clearedEarly() || (textHolder.editRevision == revisionAtSend && textHolder.text.isEmpty())) &&
@@ -628,6 +645,7 @@ internal fun Conversation(
         composerAttachments.onClearError()
         edited = true // the accepted send clears the stored draft; a late-loading one must not refill the composer
         entranceTracker.onSubmit()
+        pendingSentEcho = null
         resetAutoHide()
         idsAtSend = ArrayList(state.messages.map { it.id } + state.queuedMessages.map { it.messageId })
         textHolder.answersSinceSend = emptyList()
@@ -945,29 +963,64 @@ internal fun Conversation(
         workStartedAt ?: validThreadInstant(activeRun?.workStartedAt ?: activeRun?.startedAt)
     }
     val fallbackInstanceId = draft?.model?.instanceId ?: state.selectedModel?.instanceId ?: thread?.providerInstanceId ?: thread?.modelInstanceId
+    val activeUploadProgress = composerAttachments.uploadProgress
+    val uploadingSubmittedAttachments = submitted != null && (composerAttachments.uploading || activeUploadProgress != null)
+    val uploadingAttachmentStatusLabel: String? = if (!uploadingSubmittedAttachments) {
+        null
+    } else if (activeUploadProgress != null && !activeUploadProgress.isFinalizing && activeUploadProgress.totalBytes > 0L) {
+        tr("Uploading attachment (${activeUploadProgress.percent}%)…", "正在上传附件 (${activeUploadProgress.percent}%)…")
+    } else {
+        tr("Processing attachment…", "正在处理附件…")
+    }
+    LaunchedEffect(pendingSentEcho, state.messages, state.queuedMessages, state.error) {
+        val echo = pendingSentEcho ?: return@LaunchedEffect
+        if (state.error != null || sendAccepted(echo.text, state, echo.idsAtSend)) {
+            pendingSentEcho = null
+        } else {
+            delay(3_000L)
+            if (pendingSentEcho === echo) pendingSentEcho = null
+        }
+    }
     val sendStarting = rememberSendStartingBridge(
-        submitted = submitted != null,
+        submitted = (submitted != null || pendingSentEcho != null) && !uploadingSubmittedAttachments,
         activeRunId = state.activeRunId,
         hasRequests = state.requests.isNotEmpty(),
         error = state.error,
         assistantMessageCount = rememberAssistantMessageCount(!deferSlideTimeline, currentEnvId, composerKey, state.messages),
         scopeKey = "$currentEnvId:$composerKey",
     )
-    val providerStartingUi = remember(activeRun, sendStarting, fallbackInstanceId, state.providers) {
-        resolveProviderStartingUi(activeRun, sendStarting, fallbackInstanceId, state.providers)
+    val providerStartingUi = remember(activeRun, sendStarting, fallbackInstanceId, state.providers, uploadingSubmittedAttachments) {
+        if (uploadingSubmittedAttachments) null else resolveProviderStartingUi(activeRun, sendStarting, fallbackInstanceId, state.providers)
     }
-    val optimisticMessage = remember(submitted, submittedAt, submittedFreshContext, submissionId, state.messages, state.queuedMessages, idsAtSend) {
-        val pending = submitted?.takeIf { it.isNotBlank() } ?: return@remember null
-        if (sendAccepted(pending, state, idsAtSend)) {
-            null
+    val optimisticDeliveryStatus = if (submitted != null) UserMessageDeliveryStatus.Sending else UserMessageDeliveryStatus.SentToServer
+    val effectiveOptimisticStartsTurn = if (submitted != null) submittedStartsTurn else (pendingSentEcho?.startsTurn ?: submittedStartsTurn)
+    val optimisticMessage = remember(submitted, submittedAt, submittedFreshContext, submissionId, pendingSentEcho, state.messages, state.queuedMessages, idsAtSend) {
+        val pending = submitted?.takeIf { it.isNotBlank() }
+        if (pending != null) {
+            if (sendAccepted(pending, state, idsAtSend)) {
+                null
+            } else {
+                ConversationMessage(
+                    id = "optimistic:${submissionId ?: "draft"}",
+                    role = "user",
+                    text = pending,
+                    createdAt = submittedAt,
+                    freshContext = submittedFreshContext,
+                )
+            }
         } else {
-            ConversationMessage(
-                id = "optimistic:${submissionId ?: "draft"}",
-                role = "user",
-                text = pending,
-                createdAt = submittedAt,
-                freshContext = submittedFreshContext,
-            )
+            val echo = pendingSentEcho
+            if (echo == null || sendAccepted(echo.text, state, echo.idsAtSend)) {
+                null
+            } else {
+                ConversationMessage(
+                    id = echo.id,
+                    role = "user",
+                    text = echo.text,
+                    createdAt = echo.createdAt,
+                    freshContext = echo.freshContext,
+                )
+            }
         }
     }
     SideEffect {
@@ -1572,7 +1625,7 @@ internal fun Conversation(
                         autoHideConnection?.let { withKeyboardDismiss.nestedScroll(it) } ?: withKeyboardDismiss
                     }
                     val listTopPad = if (isWatchMode) (if (watchEnv.isRound) 34.dp else 26.dp) else (if (compactHeight) 60.dp else 72.dp)
-                    val listBottomPad = if (isWatchMode) (if (watchEnv.isRound) 50.dp else 42.dp) else 8.dp
+                    val listBottomPad = if (isWatchMode) (if (watchEnv.isRound) 50.dp else 42.dp) else 4.dp
                     val unifiedLiveStatus = remember(
                         compactionUi.isCompacting,
                         turnEnded,
@@ -1580,6 +1633,7 @@ internal fun Conversation(
                         state.activeRunId,
                         streaming,
                         providerStartingUi,
+                        uploadingAttachmentStatusLabel,
                         entries,
                         liveTurn.thinkingLabel,
                         providerSubagent,
@@ -1594,6 +1648,7 @@ internal fun Conversation(
                             entries = entries,
                             thinkingLabel = liveTurn.thinkingLabel,
                             providerSubagent = providerSubagent,
+                            uploadingAttachmentsLabel = uploadingAttachmentStatusLabel,
                         )
                     }
                     val userDeliveryStatusMemo = remember(currentEnvId, composerKey) { UserMessageDeliveryStatusMemo() }
@@ -1616,13 +1671,21 @@ internal fun Conversation(
                         )
                     }
                     val threadShareTitle = remember(thread) { threadTitleOf(thread) }
-                    val optimisticStartsTurn = optimisticMessage != null && submittedStartsTurn
-                    val headerAt = remember(liveTurn.headerIndex, window.hiddenCount, shown.size, optimisticStartsTurn) {
-                        liveTurn.headerIndex?.let { idx ->
-                            // While the new turn-starting optimistic prompt has not landed in `entries` yet,
-                            // keep WorkingTurnHeader pinned after `shown` (below the optimistic prompt) rather
-                            // than inserting it above the previous turn's settled assistant reply for 1-2 frames.
-                            if (optimisticStartsTurn) shown.size else (idx - window.hiddenCount).coerceIn(0, shown.size)
+                    val optimisticStartsTurn = optimisticMessage != null && effectiveOptimisticStartsTurn
+                    val preallocateWorkingHeader = optimisticStartsTurn &&
+                        !uploadingSubmittedAttachments &&
+                        state.activeRunId == null &&
+                        !compactionUi.isCompacting &&
+                        draft == null
+                    val headerAt = remember(liveTurn.headerIndex, window.hiddenCount, shown.size, optimisticStartsTurn, preallocateWorkingHeader) {
+                        if (preallocateWorkingHeader) {
+                            // Mount WorkingTurnHeader on frame 0 alongside the turn-starting optimistic bubble
+                            // so `activeRunId` arriving ~180ms later causes 0px vertical list displacement.
+                            shown.size
+                        } else {
+                            liveTurn.headerIndex?.let { idx ->
+                                if (optimisticStartsTurn) shown.size else (idx - window.hiddenCount).coerceIn(0, shown.size)
+                            }
                         }
                     }
                     val shownBeforeMemo = remember(currentEnvId, composerKey) { TimelineSliceMemo() }
@@ -1841,8 +1904,8 @@ internal fun Conversation(
                                 )
                             }
                         }
-                        val optimisticPreHeader = optimisticMessage?.takeIf { submittedStartsTurn }
-                        val optimisticPostTurn = optimisticMessage?.takeUnless { submittedStartsTurn }
+                        val optimisticPreHeader = optimisticMessage?.takeIf { effectiveOptimisticStartsTurn }
+                        val optimisticPostTurn = optimisticMessage?.takeUnless { effectiveOptimisticStartsTurn }
                         val hasAnyAboveTail = hasVisibleEntries || optimisticMessage != null
                         optimisticPreHeader?.let { pendingMsg ->
                             item(key = uniqueKeys.optimistic ?: pendingMsg.id, contentType = "optimistic-user") {
@@ -1860,7 +1923,7 @@ internal fun Conversation(
                                             stacked = false,
                                             showMetadata = true,
                                             showStreamingIndicator = false,
-                                            deliveryStatus = UserMessageDeliveryStatus.Sending,
+                                            deliveryStatus = optimisticDeliveryStatus,
                                             shareTitle = threadShareTitle,
                                             deferArtifacts = false,
                                         )
@@ -1871,8 +1934,9 @@ internal fun Conversation(
                         if (headerAt != null) {
                             val headerKey = uniqueKeys.header ?: "working-header"
                             val headerTop = if (hasVisibleBefore || optimisticPreHeader != null) 18.dp else 0.dp
-                            val headerBottom = if (hasVisibleAfter || optimisticPostTurn != null || liveTurn.orphanSubagents.isNotEmpty() || liveTurn.thinkingLabel != null || backgroundWork != null || state.requests.isNotEmpty()) 14.dp else 0.dp
-                            item(key = headerKey, contentType = "working-header") { Box(Modifier.padding(top = headerTop, bottom = headerBottom)) { ProseBlock { WorkingTurnHeader(turnStartedAt, startingLabel = conversationStartingLabel, lowPower = isWatchMode) } } }
+                            val headerBottom = if (hasVisibleAfter || optimisticPostTurn != null || liveTurn.orphanSubagents.isNotEmpty() || liveTurn.thinkingLabel != null || unifiedLiveStatus != null || backgroundWork != null || state.requests.isNotEmpty()) 14.dp else 0.dp
+                            val headerStartingLabel = if (preallocateWorkingHeader) null else conversationStartingLabel
+                            item(key = headerKey, contentType = "working-header") { Box(Modifier.padding(top = headerTop, bottom = headerBottom)) { ProseBlock { WorkingTurnHeader(turnStartedAt, startingLabel = headerStartingLabel, lowPower = isWatchMode) } } }
                             itemsIndexed(shownAfter, key = { idx, _ -> uniqueKeys.after[idx] }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
                                 if (entry is ConversationEntry.Message) {
                                     val isAssistant = entry.message.role == "assistant"
@@ -1954,7 +2018,7 @@ internal fun Conversation(
                                             stacked = false,
                                             showMetadata = true,
                                             showStreamingIndicator = false,
-                                            deliveryStatus = UserMessageDeliveryStatus.Sending,
+                                            deliveryStatus = optimisticDeliveryStatus,
                                             shareTitle = threadShareTitle,
                                             deferArtifacts = false,
                                         )
@@ -2163,6 +2227,9 @@ internal fun Conversation(
                     textHolder = textHolder,
                     editText = ::editText,
                     waiting = submitted != null || composerAttachments.uploading,
+                    uploadingAttachments = uploadingSubmittedAttachments,
+                    awaitingTurnStart = ((optimisticMessage != null && effectiveOptimisticStartsTurn) || sendStarting) && !uploadingSubmittedAttachments && state.activeRunId == null && draft == null,
+                    providerStarting = activeRun?.providerStarting == true,
                     stopPending = stopPending,
                     onSetRuntimeMode = onSetRuntimeMode,
                     onSetModel = onSetModel,
@@ -3097,6 +3164,9 @@ internal fun ConversationComposer(
     onSendAndMoveOn: ((FollowUpMode?) -> Unit)? = null,
     /** Optional fused top header (e.g. docked todo progress bar) rendered flush inside the composer's main rounded card. */
     fusedTopHeader: (@Composable () -> Unit)? = null,
+    uploadingAttachments: Boolean = false,
+    awaitingTurnStart: Boolean = false,
+    providerStarting: Boolean = false,
     /**
      * The full, latest state, read only when needed (for example, dictation hints read the transcript). [state] may be a
      * narrow view (see [composerView]) that leaves the transcript out, so streaming deltas do not recompose the composer.
@@ -3155,6 +3225,11 @@ internal fun ConversationComposer(
     val button = when {
         forkTyped -> ComposerButton(ComposerPrimary.Send, state.canWrite && !forkBusy && !waiting && !resumePending)
         sendHeldNotice != null || keyOffer != null -> heldComposerButton(resolved, state, stopPending)
+        // Morph straight from Send (`↑`) into Stop (`■`) the instant a turn-starting message launches
+        // (instead of bouncing Send -> disabled Send -> enabled Send -> Stop while awaiting WS `canStop`).
+        blank && sideQuestion == null && !uploadingAttachments && draft == null &&
+            (awaitingTurnStart || (state.activeRunId != null && !state.canStop && state.runs.firstOrNull { it.id == state.activeRunId }?.turnEnded != true)) ->
+            ComposerButton(ComposerPrimary.Stop, state.canStop && state.canWrite && !stopPending)
         resumeButton != null -> resumeButton
         resumePending -> heldComposerButton(resolved, state, stopPending)
         else -> resolved
@@ -3463,7 +3538,7 @@ internal fun ConversationComposer(
             },
             onRemove = { openCitation = null; onFullText(removeCitation(fullText, citation)) })
     }
-    ReadingDock(phoneHorizontal = 12.dp, top = if (compactHeight) 2.dp else 4.dp, bottom = if (compactHeight) 8.dp else 16.dp) {
+    ReadingDock(phoneHorizontal = 12.dp, top = 0.dp, bottom = if (compactHeight) 8.dp else 16.dp) {
         if (!state.canWrite) {
             val composerSyncing = conversationSyncing(state, isDraft = draft != null) ||
                 state.connection == ConnectionStatus.Connecting ||
@@ -3601,11 +3676,10 @@ internal fun ConversationComposer(
         if (split.citations.isNotEmpty()) chipRowSnapshot.citations = split.citations
         if (split.references.isNotEmpty()) chipRowSnapshot.references = split.references
         if (pendingAttachments.isNotEmpty()) chipRowSnapshot.attachments = pendingAttachments
-        val pillTopOverhang by animateDpAsState(
-            targetValue = if (showAnyBorderPill) 10.dp else 0.dp,
-            animationSpec = if (reducedMotion) tween(0) else TfMotion.ComposerStageDpSpring,
-            label = "work-timer-overhang",
-        )
+        // Reserve a constant 10.dp top border-pill overhang slot (when no fused top header sits above)
+        // so elapsed-timer (`• 0s`) and subagent pills appear/disappear purely via GPU scale+fade with
+        // 0.0px composer height shift and 0px upward yank on the conversation timeline above.
+        val fixedPillOverhang = if (fusedTopHeader != null) 0.dp else 10.dp
         val imeDensity = LocalDensity.current
         val softwareKeyboard = LocalSoftwareKeyboardController.current
         val imeInsets = WindowInsets.ime
@@ -3728,14 +3802,10 @@ internal fun ConversationComposer(
             InterpolatedRoundedRectShape(stageProgressState, 28.dp, 24.dp)
         }
         val composerShape = if (fusedTopHeader != null) RoundedCornerShape(24.dp) else interpolatedComposerShape
-        val hasTopChips = split.citations.isNotEmpty() || split.references.isNotEmpty() || pendingAttachments.isNotEmpty()
-        val targetFieldTop = when {
-            compactHeight -> if (showAnyBorderPill && !hasTopChips && fusedTopHeader == null) 12.dp else 10.dp
-            else -> if (showAnyBorderPill && !hasTopChips && fusedTopHeader == null) 16.dp else 14.dp
-        }
+        val targetFieldTop = if (compactHeight) 11.dp else 14.dp
         Box(Modifier.fillMaxWidth()) {
             Surface(
-                Modifier.fillMaxWidth().padding(top = pillTopOverhang),
+                Modifier.fillMaxWidth().padding(top = fixedPillOverhang),
                 shape = composerShape,
                 color = c.s1,
                 contentColor = c.text,
@@ -3862,7 +3932,14 @@ internal fun ConversationComposer(
                                     ),
                                 ) {
                                     if (text.isEmpty()) Text(
-                                        composerPlaceholder(state, draft != null, compacting = compacting),
+                                        composerPlaceholder(
+                                            state = state,
+                                            isDraft = draft != null,
+                                            compacting = compacting,
+                                            uploadingAttachments = uploadingAttachments,
+                                            awaitingTurnStart = awaitingTurnStart,
+                                            providerStarting = providerStarting,
+                                        ),
                                         Modifier.graphicsLayer { alpha = placeholderAlphaState.value }.then(if (ghostOn) Modifier.clearAndSetSemantics {} else Modifier),
                                         style = MaterialTheme.typography.bodyLarge,
                                         color = c.muted,
@@ -5292,6 +5369,7 @@ private fun resolveConversationLiveStatus(
     entries: List<ConversationEntry>,
     thinkingLabel: String?,
     providerSubagent: Boolean,
+    uploadingAttachmentsLabel: String? = null,
 ): LiveStatusSnapshot? {
     if (compacting || turnEnded || hasRequests) return null
     val lastActivities = entries.lastOrNull() as? ConversationEntry.Activities
@@ -5302,6 +5380,10 @@ private fun resolveConversationLiveStatus(
         lastActivities.activities.lastOrNull { it.visibleInGroup() && it.isRunning }
     } else null
     return when {
+        uploadingAttachmentsLabel != null && activeRunId == null -> LiveStatusSnapshot(
+            label = uploadingAttachmentsLabel,
+            icon = TfIcons.Attach,
+        )
         streaming -> LiveStatusSnapshot(label = l10n("Writing…", "正在回复…"), icon = TfIcons.Edit)
         activeTailTool != null -> LiveStatusSnapshot(
             label = conciseLiveToolStatusLabel(activeTailTool),
@@ -5487,6 +5569,15 @@ internal data class SendMoveOnUi(
 
 internal val LocalSendMoveOn = compositionLocalOf { SendMoveOnUi() }
 
+private data class PendingSentEcho(
+    val id: String,
+    val text: String,
+    val createdAt: String?,
+    val freshContext: Boolean,
+    val startsTurn: Boolean,
+    val idsAtSend: List<String>,
+)
+
 private class MoveOnSubmissionHolder {
     var submissionId: String? = null
 }
@@ -5638,6 +5729,9 @@ private fun ConversationBottomDock(
     textHolder: ComposerTextHolder,
     editText: (String) -> Unit,
     waiting: Boolean,
+    uploadingAttachments: Boolean = false,
+    awaitingTurnStart: Boolean = false,
+    providerStarting: Boolean = false,
     stopPending: Boolean,
     onSetRuntimeMode: (RuntimeMode) -> Unit,
     onSetModel: (ModelOption) -> Unit,
@@ -5882,6 +5976,9 @@ private fun ConversationBottomDock(
                                         )
                                     }
                                 }) else null,
+                                uploadingAttachments = uploadingAttachments,
+                                awaitingTurnStart = awaitingTurnStart,
+                                providerStarting = providerStarting,
                                 latestState = latestStateProvider,
                                 mentionThreadsProvider = mentionThreadsProvider,
                             )
@@ -5934,11 +6031,11 @@ private fun ComposerSlideShell(
     }
     ReadingDock(
         phoneHorizontal = 12.dp,
-        top = if (compactHeight) 2.dp else 4.dp,
+        top = 0.dp,
         bottom = if (compactHeight) 8.dp else 16.dp,
     ) {
         Surface(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
             shape = RoundedCornerShape(28.dp),
             color = c.s1,
             contentColor = c.text,
@@ -6127,7 +6224,7 @@ private fun AnswerComposerBar(
         }
     }
     val noticeStyle = TrefoilType.meta.copy(color = c.muted)
-    ReadingDock(phoneHorizontal = 12.dp, top = if (compactHeight) 2.dp else 4.dp, bottom = if (compactHeight) 8.dp else 16.dp) {
+    ReadingDock(phoneHorizontal = 12.dp, top = 0.dp, bottom = if (compactHeight) 8.dp else 16.dp) {
         if (sideNotice != null) {
             Text(sideNotice, Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("side-chat-notice"), style = noticeStyle.copy(color = c.red))
         }
