@@ -4,6 +4,10 @@ import java.util.Base64
 
 const val MAX_PRIVATE_KEY_BYTES = 256 * 1024
 
+private val PEM_PRIVATE_KEY_REGEX = Regex(
+    "-----BEGIN (OPENSSH PRIVATE KEY|PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY|DSA PRIVATE KEY|ENCRYPTED PRIVATE KEY)-----([\\s\\S]*?)-----END \\1-----",
+)
+
 /** Returns fixed, credential-free messages; never includes input in diagnostics. */
 fun privateKeyValidationError(value: String): String? {
     val text = value.trim()
@@ -11,10 +15,13 @@ fun privateKeyValidationError(value: String): String? {
     if (text.toByteArray(Charsets.UTF_8).size > MAX_PRIVATE_KEY_BYTES) return "Private key must be at most 256 KiB."
     if (text.startsWith("ssh-") || text.startsWith("ecdsa-") || text.startsWith("sk-") || text.contains("PUBLIC KEY"))
         return "This is a public key. Choose the private key file without the .pub extension."
-    val match = Regex("-----BEGIN (OPENSSH PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY|PRIVATE KEY|ENCRYPTED PRIVATE KEY)-----\\s*([\\s\\S]*?)\\s*-----END \\1-----").matchEntire(text)
+    val match = PEM_PRIVATE_KEY_REGEX.matchEntire(text)
         ?: return "Choose a valid OpenSSH or PEM private key."
+    val rawBody = match.groupValues[2]
+    if (rawBody.isBlank()) return "Choose a valid OpenSSH or PEM private key."
     return try {
-        val body = match.groupValues[2].lines().filterNot { it.contains(':') || it.isBlank() }.joinToString("").replace(" ", "")
+        val body = rawBody.lineSequence().filterNot { it.contains(':') || it.isBlank() }.joinToString("") { line -> line.filterNot(Char::isWhitespace) }
+        if (body.isEmpty()) return "Choose a valid OpenSSH or PEM private key."
         val bytes = Base64.getDecoder().decode(body)
         val valid = if (match.groupValues[1] == "OPENSSH PRIVATE KEY") {
             val reader = java.nio.ByteBuffer.wrap(bytes)

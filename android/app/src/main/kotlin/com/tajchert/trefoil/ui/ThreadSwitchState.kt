@@ -21,6 +21,7 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
     private class Entry(
         val messages: List<ConversationMessage>, val activities: List<ToolActivity>, val activeRunId: String?,
         val runs: List<ConversationRun>, val activeSubagentIds: Set<String>, val groupUngroupedActivities: Boolean,
+        val isChinese: Boolean,
         val folded: List<ConversationEntry>,
     ) {
         val rows get() = messages.size + activities.size
@@ -33,6 +34,7 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
         threadId: String?, messages: List<ConversationMessage>, activities: List<ToolActivity>,
         activeRunId: String?, runs: List<ConversationRun>, subagents: List<Subagent> = emptyList(),
         groupUngroupedActivities: Boolean = false,
+        isChinese: Boolean = isChineseLocale(),
     ): List<ConversationEntry> {
         if (threadId == null) return foldConversationTimeline(
             conversationTimeline(messages, activities, groupUngroupedActivities),
@@ -45,14 +47,15 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
         val hit = prev?.takeIf {
             it.messages === messages && it.activities === activities && it.runs === runs &&
                 it.activeRunId == activeRunId && it.activeSubagentIds == activeSubagentIds &&
-                it.groupUngroupedActivities == groupUngroupedActivities
+                it.groupUngroupedActivities == groupUngroupedActivities &&
+                it.isChinese == isChinese
         }
-        val fastTailFolded = if (hit == null && prev != null && prev.groupUngroupedActivities == groupUngroupedActivities) {
+        val fastTailFolded = if (hit == null && prev != null && prev.groupUngroupedActivities == groupUngroupedActivities && prev.isChinese == isChinese) {
             fastPatchStreamingTail(prev, messages, activities, activeRunId, runs, activeSubagentIds)
                 ?: fastPatchStreamingActivity(prev, messages, activities, activeRunId, runs, activeSubagentIds)
         } else null
         val entry = hit ?: Entry(
-            messages, activities, activeRunId, runs, activeSubagentIds, groupUngroupedActivities,
+            messages, activities, activeRunId, runs, activeSubagentIds, groupUngroupedActivities, isChinese,
             fastTailFolded ?: foldConversationTimeline(
                 conversationTimeline(messages, activities, groupUngroupedActivities),
                 activeRunId,

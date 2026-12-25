@@ -31,11 +31,13 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -111,19 +113,35 @@ internal fun ComposerAttachButton(
     modifier: Modifier = Modifier,
     iconSize: Dp = 18.dp,
     onPickFiles: (() -> Unit)? = null,
+    onMenuOpenChange: (Boolean) -> Unit = {},
 ) {
     val c = Tf.colors
     val defaultPickFiles = rememberPlatformMultiFilePicker(onAddUris)
     val pickFiles = onPickFiles ?: defaultPickFiles
     val cameraCapture = rememberPlatformCameraCapture { uri -> onAddUris(listOf(uri)) }
     var menuExpanded by remember { mutableStateOf(false) }
+    val latestOnMenuOpenChange by rememberUpdatedState(onMenuOpenChange)
+    fun setMenuExpanded(open: Boolean) {
+        if (menuExpanded != open) {
+            menuExpanded = open
+            latestOnMenuOpenChange(open)
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            if (menuExpanded) {
+                menuExpanded = false
+                latestOnMenuOpenChange(false)
+            }
+        }
+    }
     val attachLabel = tr("Attach files", "添加附件")
     Box {
         TfIconButton(
             TfIcons.Attach,
             attachLabel,
             onClick = {
-                if (cameraCapture != null) menuExpanded = true else pickFiles()
+                if (cameraCapture != null) setMenuExpanded(true) else pickFiles()
             },
             modifier = modifier.testTag("composer-attach-button"),
             enabled = enabled,
@@ -134,7 +152,7 @@ internal fun ComposerAttachButton(
         if (cameraCapture != null) {
             DropdownMenu(
                 expanded = menuExpanded,
-                onDismissRequest = { menuExpanded = false },
+                onDismissRequest = { setMenuExpanded(false) },
                 containerColor = c.sheet,
                 shape = RoundedCornerShape(16.dp),
             ) {
@@ -142,7 +160,7 @@ internal fun ComposerAttachButton(
                     text = { Text(tr("Take photo", "拍照")) },
                     leadingIcon = { Icon(Icons.Outlined.PhotoCamera, null, Modifier.size(18.dp)) },
                     onClick = {
-                        menuExpanded = false
+                        setMenuExpanded(false)
                         cameraCapture()
                     },
                     modifier = Modifier.testTag("composer-attach-take-photo"),
@@ -151,7 +169,7 @@ internal fun ComposerAttachButton(
                     text = { Text(tr("Choose file or photo", "选择图片或文件")) },
                     leadingIcon = { Icon(TfIcons.Attach, null, Modifier.size(18.dp)) },
                     onClick = {
-                        menuExpanded = false
+                        setMenuExpanded(false)
                         pickFiles()
                     },
                     modifier = Modifier.testTag("composer-attach-choose-file"),

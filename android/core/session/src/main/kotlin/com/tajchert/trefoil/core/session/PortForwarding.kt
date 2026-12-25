@@ -208,6 +208,7 @@ internal class TunnelAdmission(val limit: Int = MAX_CLIENT_TUNNEL_CONNECTIONS) {
  */
 internal fun tunnelClient(base: OkHttpClient, admission: TunnelAdmission): OkHttpClient = base.newBuilder()
     .dispatcher(okhttp3.Dispatcher().apply { maxRequests = admission.limit; maxRequestsPerHost = admission.limit })
+    .connectionPool(okhttp3.ConnectionPool())
     .readTimeout(0, TimeUnit.MILLISECONDS)
     .build()
 

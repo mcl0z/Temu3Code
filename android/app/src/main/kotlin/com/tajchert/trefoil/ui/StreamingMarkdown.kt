@@ -407,8 +407,12 @@ internal fun rememberStreamingAnnotatedString(
     }
     if (quantizedHead >= finishHead - 0.05f) return base
 
-    val featherStart = (quantizedHead - STREAMING_FEATHER_CHARS).toInt().coerceIn(0, len)
-    val featherEnd = ceil(quantizedHead).toInt().coerceIn(featherStart, len)
+    val rawFeatherStart = (quantizedHead - STREAMING_FEATHER_CHARS).toInt().coerceIn(0, len)
+    val rawFeatherEnd = ceil(quantizedHead).toInt().coerceIn(rawFeatherStart, len)
+    val baseText = base.text
+    // Align feather boundaries to full UTF-16 code points so surrogate pairs (emoji) are never split.
+    val featherStart = alignSurrogateStart(baseText, rawFeatherStart)
+    val featherEnd = alignSurrogateEnd(baseText, rawFeatherEnd).coerceIn(featherStart, len)
     if (featherStart >= len) return base
 
     val alphaStyles = remember(textColor) {
@@ -417,8 +421,19 @@ internal fun rememberStreamingAnnotatedString(
 
     return remember(base, quantizedHead, alphaStyles) {
         AnnotatedString.Builder(base).apply {
-            for (i in featherStart until featherEnd) {
-                val t = ((quantizedHead - (i + 0.5f)) / STREAMING_FEATHER_CHARS).coerceIn(0f, 1f)
+            var i = featherStart
+            while (i < featherEnd) {
+                val end = if (
+                    baseText[i].isHighSurrogate() &&
+                    i + 1 < len &&
+                    baseText[i + 1].isLowSurrogate()
+                ) {
+                    i + 2
+                } else {
+                    i + 1
+                }
+                val center = (i + end) * 0.5f
+                val t = ((quantizedHead - center) / STREAMING_FEATHER_CHARS).coerceIn(0f, 1f)
                 val inv = 1f - t
                 val eased = (1f - inv * inv * inv).coerceIn(0f, 1f)
                 if (eased < 0.995f) {
@@ -427,10 +442,11 @@ internal fun rememberStreamingAnnotatedString(
                         addStyle(
                             style = alphaStyles[step],
                             start = i,
-                            end = i + 1,
+                            end = end,
                         )
                     }
                 }
+                i = end
             }
             if (featherEnd < len) {
                 addStyle(
@@ -442,3 +458,17 @@ internal fun rememberStreamingAnnotatedString(
         }.toAnnotatedString()
     }
 }
+
+private fun alignSurrogateStart(text: String, index: Int): Int =
+    if (index in 1 until text.length && text[index].isLowSurrogate() && text[index - 1].isHighSurrogate()) {
+        index - 1
+    } else {
+        index
+    }
+
+private fun alignSurrogateEnd(text: String, index: Int): Int =
+    if (index in 1 until text.length && text[index].isLowSurrogate() && text[index - 1].isHighSurrogate()) {
+        index + 1
+    } else {
+        index
+    }

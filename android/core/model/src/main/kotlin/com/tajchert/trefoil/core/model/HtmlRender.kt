@@ -25,8 +25,11 @@ const val HTML_RENDER_MIN_HEIGHT = 80
 const val HTML_RENDER_MAX_HEIGHT = 2000
 const val HTML_RENDER_MAX_FIT_HEIGHT = 20_000
 
+private val HTML_FILE_UNSAFE_CHARS = Regex("[\\\\/:*?\"<>|\\p{Cntrl}]+")
+private val HTML_FILE_WHITESPACE = Regex("\\s+")
+
 /** Mirrors T3's htmlRenderFileName: reserved/control chars become spaces, cap at 120, append `.html`. */
 fun htmlRenderFileName(title: String): String {
-    val base = title.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]+"), " ").replace(Regex("\\s+"), " ").trim().take(120).trim().ifBlank { "Page" }
+    val base = title.replace(HTML_FILE_UNSAFE_CHARS, " ").replace(HTML_FILE_WHITESPACE, " ").trim().takeSafeUtf16(120).trim().ifBlank { "Page" }
     return "$base.html"
 }

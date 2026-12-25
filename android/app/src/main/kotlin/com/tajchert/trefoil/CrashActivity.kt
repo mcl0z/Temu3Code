@@ -35,6 +35,8 @@ import kotlin.system.exitProcess
 
 internal object CrashReportStore {
     private const val CRASH_FILE_NAME = "last_crash_report.txt"
+    private const val CRASH_REPORTS_DIR = "crash_reports"
+    private const val LAST_EXIT_TS_FILE_NAME = "last_seen_exit_ts.txt"
     private const val PREFS_NAME = "trefoil_crash_prefs"
     private const val KEY_LAST_EXIT_TS = "last_shown_exit_ts"
     private const val MAX_FILE_BYTES = 64 * 1024
@@ -44,6 +46,54 @@ internal object CrashReportStore {
     private fun crashFile(context: Context): File =
         File(context.applicationContext.filesDir, CRASH_FILE_NAME)
 
+    private fun lastSeenExitFile(context: Context): File =
+        File(File(context.applicationContext.filesDir, CRASH_REPORTS_DIR), LAST_EXIT_TS_FILE_NAME)
+
+    private fun isProcessForeground(): Boolean {
+        return try {
+            val info = ActivityManager.RunningAppProcessInfo()
+            ActivityManager.getMyMemoryState(info)
+            info.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun readLastSeenExitTs(context: Context): Long {
+        val file = lastSeenExitFile(context)
+        if (file.isFile) {
+            runCatching { file.readText(Charsets.UTF_8).trim().toLongOrNull() }.getOrNull()?.let { return it }
+        }
+        return runCatching {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getLong(KEY_LAST_EXIT_TS, 0L)
+        }.getOrDefault(0L)
+    }
+
+    private fun writeLastSeenExitTs(context: Context, ts: Long) {
+        try {
+            val target = lastSeenExitFile(context)
+            val dir = target.parentFile ?: return
+            if (!dir.exists()) dir.mkdirs()
+            val payload = ts.toString().toByteArray(Charsets.UTF_8)
+            val tmp = File(dir, "$LAST_EXIT_TS_FILE_NAME.${Process.myPid()}.${System.nanoTime()}.tmp")
+            FileOutputStream(tmp, false).use { fos ->
+                fos.write(payload)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (!tmp.renameTo(target)) {
+                FileOutputStream(target, false).use { fos ->
+                    fos.write(payload)
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                }
+                runCatching { tmp.delete() }
+            }
+        } catch (_: Throwable) {
+            // Ignore.
+        }
+    }
+
     fun install(appContext: Context) {
         if (!installed.compareAndSet(false, true)) return
         val ctx = appContext.applicationContext
@@ -51,7 +101,7 @@ internal object CrashReportStore {
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             val report = formatThrowableReport(ctx, thread, throwable)
             writeReportSync(ctx, report)
-            val launched = launchCrashActivity(ctx, report)
+            val launched = if (isProcessForeground()) launchCrashActivity(ctx, report) else false
             if (launched) {
                 Process.killProcess(Process.myPid())
                 exitProcess(10)
@@ -149,8 +199,7 @@ internal object CrashReportStore {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         return try {
             val am = context.getSystemService(ActivityManager::class.java) ?: return null
-            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val lastSeen = prefs.getLong(KEY_LAST_EXIT_TS, 0L)
+            val lastSeen = readLastSeenExitTs(context)
             val lastUpdateTime = runCatching {
                 context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
             }.getOrDefault(0L)
@@ -215,10 +264,7 @@ internal object CrashReportStore {
             val latestTs = am.getHistoricalProcessExitReasons(context.packageName, 0, 8)
                 .filter { !it.processName.endsWith(":crash") }
                 .maxOfOrNull { it.timestamp } ?: System.currentTimeMillis()
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putLong(KEY_LAST_EXIT_TS, maxOf(latestTs, System.currentTimeMillis()))
-                .commit()
+            writeLastSeenExitTs(context, maxOf(latestTs, System.currentTimeMillis()))
         } catch (_: Throwable) {
             // Ignore.
         }

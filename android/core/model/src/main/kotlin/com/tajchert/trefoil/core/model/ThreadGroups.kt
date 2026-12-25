@@ -54,7 +54,7 @@ data class ThreadGroup(
 
 /** T3 `threadGroupName`: control characters become spaces, trimmed, at most 80 characters; null when nothing is left. */
 fun threadGroupName(raw: String): String? =
-    raw.map { if (it.isISOControl()) ' ' else it }.joinToString("").trim().take(80).trim().ifEmpty { null }
+    raw.map { if (it.isISOControl()) ' ' else it }.joinToString("").trim().takeSafeUtf16(80).trim().ifEmpty { null }
 
 /**
  * The groups a thread can join (T3 `listedThreadGroups`): those with an unarchived, unsettled member, one entry per id

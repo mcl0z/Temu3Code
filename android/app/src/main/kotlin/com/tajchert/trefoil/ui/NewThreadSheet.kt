@@ -28,7 +28,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import com.tajchert.trefoil.ui.shell.isStartThreadChord
@@ -411,6 +413,18 @@ internal fun NewThreadSheetContent(
     )).orEmpty()
     LaunchedEffect(model, reasoning) { if (chosenEffort != null && (reasoning == null || model.validOptions(mapOf(reasoning.id to chosenEffort!!)).isEmpty())) chosenEffort = null }
     LaunchedEffect(model) { if (chosenFast != null && (model == null || model.validOptions(mapOf(FAST_MODE_OPTION_ID to chosenFast!!)).isEmpty())) chosenFast = null }
+    // When switching project/directory changes the available models, fall back to the new project default
+    // if the explicitly picked model is no longer in the catalog.
+    LaunchedEffect(state.models, matchedProject?.id, effectiveProjectId) {
+        val cid = chosenModelInstanceId
+        val mid = chosenModelId
+        if (cid != null && mid != null && state.models.none { it.instanceId == cid && it.model == mid }) {
+            chosenModelInstanceId = null
+            chosenModelId = null
+            chosenEffort = null
+            chosenFast = null
+        }
+    }
     // Restore the stored draft only when explicitly opened for a specific project (never auto-select a project otherwise).
     LaunchedEffect(composerDrafts.drafts, loaded, state.models, state.modelPreferences, state.projects, environmentId, openProjectId) {
         if (touched || environmentId == null || !loaded || openProjectId == null || effectiveProjectId.isEmpty()) return@LaunchedEffect
@@ -519,14 +533,35 @@ internal fun NewThreadSheetContent(
     // The field edits a TextFieldValue that follows the prompt (as the message box does), so the key handler can see an IME composition.
     var promptEdit by remember { mutableStateOf(TextFieldValue(prompt, TextRange(prompt.length))) }
     val promptValue = if (promptEdit.text == prompt) promptEdit else TextFieldValue(prompt, TextRange(prompt.length))
+    val activeSlash = if (!state.busy && !launchingProject && loaded && promptValue.selection.collapsed) {
+        detectSlashTrigger(promptValue.text, promptValue.selection.end)
+    } else null
+    val sheetTemplates = LocalPromptTemplates.current.templates
+    val sheetSlashItems = remember(activeSlash, state.providerCommands, state.providers, model, selectedDirectory, effectiveProjectId, sheetTemplates) {
+        if (activeSlash == null) emptyList()
+        else buildSlashMenuItems(activeSlash, state, previewDraft, hasAttachments = false, cwd = selectedDirectory, templates = sheetTemplates)
+    }
+    var slashSelectedIndex by remember(activeSlash?.query, sheetSlashItems.size) { mutableIntStateOf(0) }
+    val slashMenuVisible = activeSlash != null && (sheetSlashItems.isNotEmpty() || sheetSlashScanning)
+    val latestEnvIdForLaunch = rememberUpdatedState(environmentId)
 
     val defaultCreateError = tr("Could not add this working directory as a project.", "无法将该工作目录创建为项目。")
     fun launchThread() {
-        val chosenModel = model ?: return
-        if (!canStart) return
+        val chosenModel = model ?: run {
+            startedByKey = false
+            return
+        }
+        if (!canStart) {
+            startedByKey = false
+            return
+        }
         val existing = matchedProject
         if (existing != null) {
-            start(ThreadDraft(existing.id, chosenModel, mode, modelOptions = chosenModel.validOptions(explicitOptions), envMode = envMode), prompt)
+            try {
+                start(ThreadDraft(existing.id, chosenModel, mode, modelOptions = chosenModel.validOptions(explicitOptions), envMode = envMode), prompt)
+            } finally {
+                startedByKey = false
+            }
             return
         }
         val ensureProject = extras.onEnsureProjectForDirectory
@@ -537,20 +572,46 @@ internal fun NewThreadSheetContent(
         }
         launchingProject = true
         launchError = null
+        val launchEnvId = environmentId
         val targetDir = selectedDirectory.trim()
         val shouldCreateMissing = createIfMissing
         val options = chosenModel.validOptions(explicitOptions)
         val chosenEnvMode = envMode
         scope.launch {
-            val result = ensureProject(targetDir, shouldCreateMissing)
-            launchingProject = false
-            result.onSuccess { created ->
-                projectId = created.id
-                selectedDirectory = created.path
-                start(ThreadDraft(created.id, chosenModel, mode, modelOptions = options, envMode = chosenEnvMode), prompt)
-            }.onFailure { err ->
+            try {
+                val result = ensureProject(targetDir, shouldCreateMissing)
+                // Ignore stale callbacks if the user switched environments while project creation was in flight.
+                if (latestEnvIdForLaunch.value != launchEnvId) return@launch
+                result.onSuccess { created ->
+                    projectId = created.id
+                    selectedDirectory = created.path
+                    start(ThreadDraft(created.id, chosenModel, mode, modelOptions = options, envMode = chosenEnvMode), prompt)
+                }.onFailure { err ->
+                    launchError = err.message?.takeIf { it.isNotBlank() } ?: defaultCreateError
+                }
+            } finally {
+                launchingProject = false
                 startedByKey = false
-                launchError = err.message?.takeIf { it.isNotBlank() } ?: defaultCreateError
+            }
+        }
+    }
+
+    fun applySlashItem(item: SlashMenuItem) {
+        val trigger = activeSlash ?: return
+        when (val action = item.action) {
+            SlashMenuAction.OpenModelPicker -> {
+                val next = applySlashMenuSelection(promptValue, trigger, "")
+                promptEdit = next; prompt = next.text; touched = true; persist(text = next.text)
+                modelMenu = true
+            }
+            SlashMenuAction.ArmFreshSession -> Unit
+            is SlashMenuAction.InsertText -> {
+                val next = applySlashMenuSelection(promptValue, trigger, action.replacement)
+                promptEdit = next; prompt = next.text; touched = true; persist(text = next.text)
+            }
+            is SlashMenuAction.ApplyTemplate -> {
+                val next = applySlashMenuSelection(promptValue, trigger, action.renderedText)
+                promptEdit = next; prompt = next.text; touched = true; persist(text = next.text)
             }
         }
     }
@@ -709,42 +770,19 @@ internal fun NewThreadSheetContent(
             ProjectCloneBanner(state, clone, matchedProject?.title.orEmpty(), projectAdd, Modifier.padding(top = top))
         }
         val editorGap = if (clone != null) 8.dp else top
-        val activeSlash = if (!state.busy && !launchingProject && loaded && promptValue.selection.collapsed) {
-            detectSlashTrigger(promptValue.text, promptValue.selection.end)
-        } else null
-        val sheetTemplates = LocalPromptTemplates.current.templates
-        val sheetSlashItems = remember(activeSlash, state.providerCommands, state.providers, model, selectedDirectory, effectiveProjectId, sheetTemplates) {
-            if (activeSlash == null) emptyList()
-            else buildSlashMenuItems(activeSlash, state, previewDraft, hasAttachments = false, cwd = selectedDirectory, templates = sheetTemplates)
-        }
-        if (activeSlash != null && (sheetSlashItems.isNotEmpty() || sheetSlashScanning)) {
+        if (slashMenuVisible) {
             Box(Modifier.padding(top = editorGap)) {
                 SlashCommandMenu(
                     items = sheetSlashItems,
-                    onSelect = { item ->
-                        when (val action = item.action) {
-                            SlashMenuAction.OpenModelPicker -> {
-                                val next = applySlashMenuSelection(promptValue, activeSlash, "")
-                                promptEdit = next; prompt = next.text; touched = true; persist(text = next.text)
-                                modelMenu = true
-                            }
-                            SlashMenuAction.ArmFreshSession -> Unit
-                            is SlashMenuAction.InsertText -> {
-                                val next = applySlashMenuSelection(promptValue, activeSlash, action.replacement)
-                                promptEdit = next; prompt = next.text; touched = true; persist(text = next.text)
-                            }
-                            is SlashMenuAction.ApplyTemplate -> {
-                                val next = applySlashMenuSelection(promptValue, activeSlash, action.renderedText)
-                                promptEdit = next; prompt = next.text; touched = true; persist(text = next.text)
-                            }
-                        }
-                    },
+                    onSelect = ::applySlashItem,
+                    selectedIndex = slashSelectedIndex,
+                    onHoverIndex = { slashSelectedIndex = it },
                     loading = sheetSlashScanning,
                     providerLabel = activeSlashProviderLabel(state, model?.instanceId),
                 )
             }
         }
-        Column(Modifier.padding(top = if (activeSlash != null && (sheetSlashItems.isNotEmpty() || sheetSlashScanning)) 0.dp else editorGap).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(c.s1).border(1.dp, c.line, RoundedCornerShape(24.dp))) {
+        Column(Modifier.padding(top = if (slashMenuVisible) 0.dp else editorGap).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(c.s1).border(1.dp, c.line, RoundedCornerShape(24.dp))) {
             val promptEditable = !state.busy && !launchingProject && loaded
             val promptStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 17.sp, lineHeight = 24.sp)
             val promptColors = TextFieldDefaults.colors(
@@ -915,9 +953,29 @@ internal fun NewThreadSheetContent(
 
     // The container's own width picks the layout: the 720dp dialog is two panes, the 520dp dialog and the phone sheet one column.
     BoxWithConstraints(modifier.fillMaxWidth().onPreviewKeyEvent { event ->
+        if (promptValue.composition != null) return@onPreviewKeyEvent false
+        if (slashMenuVisible && sheetSlashItems.isNotEmpty() && event.type == KeyEventType.KeyDown) {
+            when (event.key) {
+                Key.DirectionDown -> {
+                    slashSelectedIndex = (slashSelectedIndex + 1) % sheetSlashItems.size
+                    return@onPreviewKeyEvent true
+                }
+                Key.DirectionUp -> {
+                    slashSelectedIndex = (slashSelectedIndex - 1 + sheetSlashItems.size) % sheetSlashItems.size
+                    return@onPreviewKeyEvent true
+                }
+                Key.Enter, Key.NumPadEnter, Key.Tab -> {
+                    if (!isStartThreadChord(event)) {
+                        val picked = sheetSlashItems[slashSelectedIndex.coerceIn(0, sheetSlashItems.lastIndex)]
+                        applySlashItem(picked)
+                        return@onPreviewKeyEvent true
+                    }
+                }
+                else -> Unit
+            }
+        }
         if (!isStartThreadChord(event)) return@onPreviewKeyEvent false
         // While the IME composes, the key belongs to it (the message box does the same): starting now would send half-composed text.
-        if (promptValue.composition != null) return@onPreviewKeyEvent false
         if (event.type == KeyEventType.KeyDown && platformKeyRepeatCount(event.nativeKeyEvent) == 0 && canStart && !startedByKey) {
             startedByKey = true
             launchThread()

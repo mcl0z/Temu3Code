@@ -1,6 +1,8 @@
 package com.tajchert.trefoil.ui.shell
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -111,6 +113,13 @@ internal fun ShellPanes(
         if (panes.sidePanel > 0f) panelSnapshot.width = panes.sidePanel
         panelSnapshot.content = sidePanel
     }
+    val panelVisibleState = remember { MutableTransitionState(sidePanel != null) }
+    SideEffect { panelVisibleState.targetState = sidePanel != null }
+    LaunchedEffect(panelVisibleState.isIdle, panelVisibleState.currentState, panelVisibleState.targetState, animationsOff, sidePanel == null) {
+        if (sidePanel == null && (animationsOff || (panelVisibleState.isIdle && !panelVisibleState.currentState && !panelVisibleState.targetState))) {
+            panelSnapshot.content = null
+        }
+    }
     Column(modifier.fillMaxSize().statusBarsPadding()) {
         banner()
         Row(Modifier.weight(1f)) {
@@ -130,7 +139,7 @@ internal fun ShellPanes(
                 }
             } else {
                 AnimatedVisibility(
-                    visible = sidePanel != null,
+                    visibleState = panelVisibleState,
                     enter = sidePanelExpandEnter(animationsOff),
                     exit = sidePanelShrinkExit(animationsOff),
                     label = "sidePanelVisibility",

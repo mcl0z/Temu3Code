@@ -35,7 +35,9 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
@@ -301,7 +303,7 @@ internal fun Md3WavyLinearProgressIndicator(
     val transition = if (animationsOff) null else rememberInfiniteTransition(label = "md3-wavy-linear")
     val waveShift = transition?.animateFloat(
         initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
+        targetValue = 1f,
         animationSpec = infiniteRepeatable(
             animation = tween(durationMillis = 850, easing = LinearEasing),
             repeatMode = RepeatMode.Restart,
@@ -317,7 +319,7 @@ internal fun Md3WavyLinearProgressIndicator(
         ),
         label = "md3-wave-sweep",
     )
-    val wavePath = remember { Path() }
+    val cachedWavePath = remember { Path() }
 
     Spacer(
         modifier
@@ -336,6 +338,25 @@ internal fun Md3WavyLinearProgressIndicator(
                 val stepPx = maxOf(3f, wlPx / 10f)
                 val freq = (2.0 * PI).toFloat() / wlPx
                 val waveStroke = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                // Pre-build a single static sine path spanning [-wavelength, width + wavelength] so each frame does zero sin() or Path work.
+                cachedWavePath.reset()
+                if (w > 0f && h > 0f) {
+                    val pathStart = -wlPx - halfStroke
+                    val pathEnd = w + wlPx + halfStroke
+                    var x = pathStart
+                    var first = true
+                    while (x <= pathEnd) {
+                        val y = cy + sin(x * freq) * amp
+                        if (first) {
+                            cachedWavePath.moveTo(x, y)
+                            first = false
+                        } else {
+                            cachedWavePath.lineTo(x, y)
+                        }
+                        x += stepPx
+                    }
+                    cachedWavePath.lineTo(pathEnd, cy + sin(pathEnd * freq) * amp)
+                }
                 onDrawBehind {
                     if (w <= 0f || h <= 0f) return@onDrawBehind
 
@@ -349,7 +370,8 @@ internal fun Md3WavyLinearProgressIndicator(
                     )
 
                     val p = sweepProgress?.value ?: 0.35f
-                    val phase = waveShift?.value ?: 0f
+                    val phaseFraction = waveShift?.value ?: 0f
+                    val shift = phaseFraction * wlPx
 
                     // Smooth indeterminate head/tail sweep (expressive stretch & compress)
                     val head = if (animationsOff) 0.75f else (p * 1.45f).coerceIn(0f, 1f)
@@ -358,26 +380,20 @@ internal fun Md3WavyLinearProgressIndicator(
                     val endX = (head * w).coerceIn(startX, maxX)
 
                     if (endX - startX > 2f) {
-                        wavePath.reset()
-                        var x = startX
-                        var first = true
-                        while (x <= endX) {
-                            val y = cy + sin(x * freq - phase) * amp
-                            if (first) {
-                                wavePath.moveTo(x, y)
-                                first = false
-                            } else {
-                                wavePath.lineTo(x, y)
+                        clipRect(
+                            left = (startX - halfStroke).coerceAtLeast(0f),
+                            top = 0f,
+                            right = (endX + halfStroke).coerceAtMost(w),
+                            bottom = h,
+                        ) {
+                            translate(left = shift) {
+                                drawPath(
+                                    path = cachedWavePath,
+                                    color = color,
+                                    style = waveStroke,
+                                )
                             }
-                            x += stepPx
                         }
-                        val endY = cy + sin(endX * freq - phase) * amp
-                        wavePath.lineTo(endX, endY)
-                        drawPath(
-                            path = wavePath,
-                            color = color,
-                            style = waveStroke,
-                        )
                     }
                 }
             },

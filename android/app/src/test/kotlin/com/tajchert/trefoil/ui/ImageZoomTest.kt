@@ -34,4 +34,19 @@ class ImageZoomTest {
     @Test fun zoomingOutPullsThePanBackIn() {
         assertEquals(ImageZoom(2f, Offset(200f, 0f)), ImageZoom(4f, Offset(600f, 0f)).transform(Offset.Zero, 0.5f, view, wide))
     }
+
+    @Test fun invalidGeometryAndNaNInputsSafelyNoOp() {
+        assertEquals(ImageZoom(), ImageZoom().doubleTap(Offset(10f, 10f), Size.Zero, wide))
+        assertEquals(ImageZoom(), ImageZoom().doubleTap(Offset(10f, 10f), view, Size.Zero))
+        val zoomed = ImageZoom(2f, Offset(40f, 0f))
+        assertEquals(zoomed, zoomed.transform(Offset(10f, 0f), Float.NaN, view, wide))
+        assertEquals(zoomed, zoomed.transform(Offset(10f, 0f), 1.5f, Size.Zero, wide))
+        assertEquals(zoomed, zoomed.transform(Offset(10f, 0f), 1.5f, view, Size.Zero))
+    }
+
+    @Test fun pinchZoomCompensatesAroundCentroid() {
+        val tall = Size(100f, 200f)
+        val result = ImageZoom(1f, Offset.Zero).transform(Offset(100f, 600f), Offset.Zero, 2f, view, tall)
+        assertEquals(ImageZoom(2f, Offset(100f, -200f)), result)
+    }
 }

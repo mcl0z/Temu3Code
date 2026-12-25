@@ -449,9 +449,27 @@ fun TrefoilApp(
             inspectorThreadId = null; inspectorFrom = null
         }
         // Every destination change (rail, drawer, menus, Back out of a destination) closes the side panel.
-        val navigate: (ShellDestination) -> Unit = { if (sidePanelTabName != null) closePanel(); savedDestination = it; destinationEnvironment = environmentId }
+        val navigate: (ShellDestination) -> Unit = { next ->
+            val leavingScreens = destination == ShellDestination.Screens && next != ShellDestination.Screens
+            if (sidePanelTabName != null) {
+                closePanel()
+            } else if (leavingScreens) {
+                screenFullscreen = false
+                onCloseScreen()
+            }
+            savedDestination = next
+            destinationEnvironment = environmentId
+        }
         // The Thread tab is never the "last used" tab: it only exists while its target does.
-        val openPanel: (SidePanelTab) -> Unit = { sidePanelTabName = it.name; if (it != SidePanelTab.Thread) lastPanelTabName = it.name; panelEnvironment = environmentId }
+        val openPanel: (SidePanelTab) -> Unit = { nextTab ->
+            if (sidePanelTabName == SidePanelTab.Screens.name && nextTab != SidePanelTab.Screens && destination != ShellDestination.Screens) {
+                screenFullscreen = false
+                onCloseScreen()
+            }
+            sidePanelTabName = nextTab.name
+            if (nextTab != SidePanelTab.Thread) lastPanelTabName = nextTab.name
+            panelEnvironment = environmentId
+        }
         // "Dock beside thread": the open browser leaves the Servers destination for the Preview tab in one state change (same composition).
         val dockBrowserBesideThread: () -> Unit = {
             savedDestination = ShellDestination.Threads; destinationEnvironment = environmentId; openPanel(SidePanelTab.Preview)
@@ -789,7 +807,6 @@ fun TrefoilApp(
             if (portBrowser != null) onClosePortBrowser()
             select(targetId)
         }
-        PlatformBackHandler(recentSwitcher != null) { recentSwitcher = null }
         HtmlPreviewThemeEffect(onHtmlPreviewTheme)
         val otherNeedsYou = remember(state.connection, needsYouThreads, openThreadId) {
             if (state.connection == ConnectionStatus.Connected) needsYouThreads.count { it.id != openThreadId } else 0
@@ -955,6 +972,19 @@ fun TrefoilApp(
                 val canDock = panelMode != SidePanelMode.FullScreen
                 val presentation = sidePanelPresentation(destination, panelTab, panelMode, screenFullscreen)
                 val hasConversation = draft != null || state.selectedThreadId != null
+                val latestHasConversation by rememberUpdatedState(hasConversation)
+                var prevTwoPane by remember { mutableStateOf(twoPane) }
+                LaunchedEffect(twoPane) {
+                    if (prevTwoPane && !twoPane && latestHasConversation) {
+                        showThread = true
+                    }
+                    prevTwoPane = twoPane
+                }
+                LaunchedEffect(canDock, sidePanelTabName) {
+                    if (!canDock && sidePanelTabName == SidePanelTab.Thread.name) {
+                        dropInspector()
+                    }
+                }
                 val docked = canDock && presentation.docked && hasConversation && connected
                 // Without a thread the detail is the empty state: no header, no toggle, so an open docked panel closes.
                 LaunchedEffect(presentation.docked && canDock && connected && !hasConversation) { if (presentation.docked && canDock && connected && !hasConversation) closePanel() }
@@ -980,6 +1010,11 @@ fun TrefoilApp(
                     derivedStateOf { twoPane && panesState.value.list == 0f }
                 }
                 val nav = navChrome(policy.rail, twoPane, policy.compactHeight, connected)
+                LaunchedEffect(nav) {
+                    if (nav != NavChrome.Drawer && drawerState.isOpen) {
+                        drawerState.snapTo(DrawerValue.Closed)
+                    }
+                }
                 val besideRail = nav == NavChrome.Rail
                 SideEffect { besideChrome = besideRail || docked; inPanel = docked; canDockBrowser = canDock && !docked && hasConversation && connected }
                 val closePanelToToggle: () -> Unit = { closePanel(); focusRequest = toggleFocus }
@@ -1256,7 +1291,8 @@ fun TrefoilApp(
                     browserHosted ||
                     (showPorts && portsAvailable && !besideChrome) ||
                     (showScreens && (!besideChrome || screenFullscreen || screenViewer.target != null)) ||
-                    !drawerState.isClosed
+                    (nav == NavChrome.Drawer && drawerState.isOpen) ||
+                    recentSwitcher != null
                 // Refresh follows the screen in front and the same enabled rule as its refresh button.
                 val refreshMode = when {
                     machines || browserHosted || (showPorts && portsAvailable) -> 0
@@ -1309,6 +1345,7 @@ fun TrefoilApp(
                 val latestHasRoster = rememberUpdatedState(hasRoster)
                 val latestHasPullRequests = rememberUpdatedState(hasPullRequests)
                 val latestDrawerState = rememberUpdatedState(drawerState)
+                val latestNav = rememberUpdatedState(nav)
                 val latestRecentSwitcher = rememberUpdatedState(recentSwitcher)
                 val latestSetRecentSwitcher = rememberUpdatedState<(RecentSwitcherOpen?) -> Unit> { recentSwitcher = it }
                 val latestRecentVisits = rememberUpdatedState(recentVisits)
@@ -1326,7 +1363,7 @@ fun TrefoilApp(
                             (latestShowIssueLinks.value && latestShortcutIssueLinks.value.isNotEmpty()) ||
                             (latestPresentation.value.agentsSheet && latestHasRoster.value) ||
                             (latestPresentation.value.prSheet && latestHasPullRequests.value) ||
-                            !latestDrawerState.value.isClosed || latestRecentSwitcher.value?.shown == true
+                            (latestNav.value == NavChrome.Drawer && latestDrawerState.value.isOpen) || latestRecentSwitcher.value?.shown == true
                     }
                     StableShortcutHandlers(
                         showShortcuts = { shortcutsOpen = true; true },
@@ -2377,27 +2414,46 @@ fun TrefoilApp(
                             } else {
                                 Modifier
                             }
-                            val edgeShadowMod = Modifier.telegramLeadingEdgeShadow {
-                                if (itemTransition.currentState == itemTransition.targetState) return@telegramLeadingEdgeShadow 0f
-                                val entering = itemTransition.targetState == androidx.compose.animation.EnterExitState.Visible
-                                val exiting = itemTransition.targetState == androidx.compose.animation.EnterExitState.PostExit
-                                if (!entering && !exiting) return@telegramLeadingEdgeShadow 0f
-                                val isTopPage = (entering && target != ShellRoute.ThreadList) || (exiting && target != ShellRoute.ThreadList)
-                                if (!isTopPage) return@telegramLeadingEdgeShadow 0f
-                                val v = itemVisibility.value.coerceIn(0f, 1f)
-                                (if (entering) 1f - v else v).coerceIn(0f, 1f)
+                            val latestShellRoute by rememberUpdatedState(shellRoute)
+                            val edgeShadowAlphaProvider = remember(target, itemTransition, itemVisibility) {
+                                {
+                                    if (itemTransition.currentState == itemTransition.targetState) 0f
+                                    else {
+                                        val entering = itemTransition.targetState == androidx.compose.animation.EnterExitState.Visible
+                                        val exiting = itemTransition.targetState == androidx.compose.animation.EnterExitState.PostExit
+                                        if (!entering && !exiting) 0f
+                                        else {
+                                            val isTopPage = (entering && target != ShellRoute.ThreadList) || (exiting && target != ShellRoute.ThreadList)
+                                            if (!isTopPage) 0f
+                                            else {
+                                                val v = itemVisibility.value.coerceIn(0f, 1f)
+                                                (if (entering) 1f - v else v).coerceIn(0f, 1f)
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            val parallaxScrimMod = Modifier.telegramParallaxScrim {
-                                if (itemTransition.currentState == itemTransition.targetState) return@telegramParallaxScrim 0f
-                                val isBottomPage = target == ShellRoute.ThreadList || target == ShellRoute.Conversation
-                                if (!isBottomPage) return@telegramParallaxScrim 0f
-                                val entering = itemTransition.targetState == androidx.compose.animation.EnterExitState.Visible
-                                val exiting = itemTransition.targetState == androidx.compose.animation.EnterExitState.PostExit
-                                if (!entering && !exiting) return@telegramParallaxScrim 0f
-                                // Only dim the underlying page while another higher-depth page slides over it.
-                                if (target == ShellRoute.Conversation && shellRoute == ShellRoute.ThreadList) return@telegramParallaxScrim 0f
-                                val v = itemVisibility.value.coerceIn(0f, 1f)
-                                (1f - v).coerceIn(0f, 1f)
+                            val edgeShadowMod = remember(edgeShadowAlphaProvider) {
+                                Modifier.telegramLeadingEdgeShadow(edgeShadowAlphaProvider)
+                            }
+                            val parallaxScrimAlphaProvider = remember(target, itemTransition, itemVisibility) {
+                                {
+                                    if (itemTransition.currentState == itemTransition.targetState) 0f
+                                    else {
+                                        val isBottomPage = target == ShellRoute.ThreadList || target == ShellRoute.Conversation
+                                        if (!isBottomPage) 0f
+                                        else {
+                                            val entering = itemTransition.targetState == androidx.compose.animation.EnterExitState.Visible
+                                            val exiting = itemTransition.targetState == androidx.compose.animation.EnterExitState.PostExit
+                                            if (!entering && !exiting) 0f
+                                            else if (target == ShellRoute.Conversation && latestShellRoute == ShellRoute.ThreadList) 0f
+                                            else (1f - itemVisibility.value.coerceIn(0f, 1f)).coerceIn(0f, 1f)
+                                        }
+                                    }
+                                }
+                            }
+                            val parallaxScrimMod = remember(parallaxScrimAlphaProvider) {
+                                Modifier.telegramParallaxScrim(parallaxScrimAlphaProvider)
                             }
                             Box(
                                 Modifier
@@ -2432,6 +2488,9 @@ fun TrefoilApp(
                         }
                         NavChrome.Header -> content(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(if (split) WindowInsetsSides.End else WindowInsetsSides.Horizontal)))
                     }
+                }
+                PlatformBackHandler(enabled = nav == NavChrome.Drawer && drawerState.isOpen) {
+                    uiScope.launch { drawerState.close() }
                 }
                 // Beside a hinge the snackbar belongs to the region of the destination, not to the window centre.
                 val snackbarRegion by remember(split, panesState) {
@@ -2628,6 +2687,8 @@ fun TrefoilApp(
                         onDismiss = { recentSwitcher = null },
                     )
                 }
+                // Registered after drawer and route handlers so Back closes the quick switcher first.
+                PlatformBackHandler(enabled = recentSwitcher != null) { recentSwitcher = null }
             }
         }
         }

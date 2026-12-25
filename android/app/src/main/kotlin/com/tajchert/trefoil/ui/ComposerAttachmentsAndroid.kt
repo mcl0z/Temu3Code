@@ -14,11 +14,43 @@ import com.tajchert.trefoil.core.model.validateAttachmentUploadSpec
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /** Image MIME types that Android can decode and transcode to JPEG before uploading as an image attachment. */
 private val CONVERTIBLE_SHARED_IMAGE_MIME_TYPES = setOf("image/heic", "image/heif", "image/avif", "image/bmp")
 private const val SHARED_IMAGE_MAX_EDGE_PX = 4096
 private const val SHARED_IMAGE_JPEG_QUALITY = 90
+private const val SHARED_IMAGE_MAX_AGE_MS = 24L * 60L * 60L * 1000L
+private const val SHARED_IMAGE_MAX_FILES = 32
+private val sharedImagesCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+
+private fun pruneSharedImagesCacheAsync(dir: File, keepName: String) {
+    sharedImagesCleanupScope.launch {
+        runCatching {
+            val now = System.currentTimeMillis()
+            val files = dir.listFiles()?.filter { it.isFile && it.name != keepName } ?: return@runCatching
+            val kept = ArrayList<File>(files.size)
+            for (file in files) {
+                val age = now - file.lastModified()
+                if (age > SHARED_IMAGE_MAX_AGE_MS || age < 0L) {
+                    file.delete()
+                } else {
+                    kept += file
+                }
+            }
+            val maxOthers = (SHARED_IMAGE_MAX_FILES - 1).coerceAtLeast(0)
+            if (kept.size > maxOthers) {
+                kept.sortByDescending { it.lastModified() }
+                for (i in maxOthers until kept.size) {
+                    kept[i].delete()
+                }
+            }
+        }
+    }
+}
 
 /** Reads display name, MIME type and exact byte size from [resolver] and validates against T3's upload limits. */
 internal fun readDocumentAttachment(resolver: ContentResolver, uri: Uri): Result<PendingComposerAttachment> {
@@ -115,8 +147,8 @@ private fun transcodeSharedImageToJpeg(
         throw IllegalStateException(l10n("Shared item is not a valid image.", "分享的内容不是有效图片。"))
     }
     var sampleSize = 1
-    while (bounds.outWidth / (sampleSize * 2) >= SHARED_IMAGE_MAX_EDGE_PX ||
-        bounds.outHeight / (sampleSize * 2) >= SHARED_IMAGE_MAX_EDGE_PX
+    while (bounds.outWidth / sampleSize > SHARED_IMAGE_MAX_EDGE_PX ||
+        bounds.outHeight / sampleSize > SHARED_IMAGE_MAX_EDGE_PX
     ) {
         sampleSize *= 2
     }
@@ -141,5 +173,6 @@ private fun transcodeSharedImageToJpeg(
         runCatching { outFile.delete() }
         throw error
     }
+    pruneSharedImagesCacheAsync(dir, outFile.name)
     PendingComposerAttachment(UUID.randomUUID().toString(), outFile.absolutePath, spec)
 }

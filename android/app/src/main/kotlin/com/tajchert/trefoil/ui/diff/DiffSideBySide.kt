@@ -28,6 +28,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -75,6 +76,7 @@ internal class SideBySideDiffRows(
     internal val document: DiffDocument,
     internal val leftCodes: IntArray,
     internal val rightCodes: IntArray,
+    internal val fileHeaderIndices: IntArray = computeSideBySideFileHeaderIndices(document, leftCodes, rightCodes),
 ) {
     private val keyStride: Long = maxOf(131_072L, document.rows.size.toLong() + 2L)
 
@@ -137,6 +139,26 @@ internal class SideBySideDiffRows(
     }
 }
 
+private fun computeSideBySideFileHeaderIndices(
+    document: DiffDocument,
+    leftCodes: IntArray,
+    rightCodes: IntArray,
+): IntArray {
+    val rows = document.rows
+    var buf = IntArray(maxOf(8, document.files.size))
+    var count = 0
+    for (i in leftCodes.indices) {
+        if (rightCodes[i] == SIDE_ROW_FULL_SPAN) {
+            val code = leftCodes[i]
+            if (code >= 0 && rows[code] is DiffRow.FileHeader) {
+                if (count == buf.size) buf = buf.copyOf(count * 2)
+                buf[count++] = i
+            }
+        }
+    }
+    return buf.copyOf(count)
+}
+
 /**
  * Pairs contiguous Deleted + Added line runs side by side in a single linear pass, emitting two flat [IntArray]s.
  * Designed to run on [kotlinx.coroutines.Dispatchers.Default] for large diffs.
@@ -146,12 +168,14 @@ internal fun buildSideBySideDiffRows(
     visible: VisibleDiffRows,
 ): SideBySideDiffRows {
     val count = visible.size
-    if (count == 0) return SideBySideDiffRows(document, IntArray(0), IntArray(0))
+    if (count == 0) return SideBySideDiffRows(document, IntArray(0), IntArray(0), IntArray(0))
 
     val rows = document.rows
     val leftOut = IntArray(count)
     val rightOut = IntArray(count)
     var outN = 0
+    var headerBuf = IntArray(maxOf(8, document.files.size))
+    var headerCount = 0
 
     var delBuf = IntArray(16)
     var delSize = 0
@@ -192,6 +216,10 @@ internal fun buildSideBySideDiffRows(
         val row = rows[code]
         if (row !is DiffRow.Line) {
             flushRuns()
+            if (row is DiffRow.FileHeader) {
+                if (headerCount == headerBuf.size) headerBuf = headerBuf.copyOf(headerCount * 2)
+                headerBuf[headerCount++] = outN
+            }
             leftOut[outN] = code
             rightOut[outN] = SIDE_ROW_FULL_SPAN
             outN++
@@ -219,6 +247,7 @@ internal fun buildSideBySideDiffRows(
         document = document,
         leftCodes = leftOut.copyOf(outN),
         rightCodes = rightOut.copyOf(outN),
+        fileHeaderIndices = headerBuf.copyOf(headerCount),
     )
 }
 
@@ -523,7 +552,14 @@ internal fun SideBySideLineRow(
     val hatchBg = c.s1.copy(alpha = if (c.isDark) 0.55f else 0.7f)
     val hatchStripe = c.line.copy(alpha = if (c.isDark) 0.5f else 0.65f)
 
-    Row(modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+    val density = LocalDensity.current
+    val rowHeightModifier = if (wrap) {
+        Modifier.height(IntrinsicSize.Min)
+    } else {
+        Modifier.height(with(density) { SideLineHeightSp.toDp() })
+    }
+
+    Row(modifier.fillMaxWidth().then(rowHeightModifier)) {
         SideBySideCell(
             line = left,
             lineNumber = left?.oldNumber,

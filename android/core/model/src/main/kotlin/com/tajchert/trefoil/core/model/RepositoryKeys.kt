@@ -21,6 +21,8 @@ object RepositoryKeys {
     private val GITLAB_ALT_SSH = Regex("^altssh\\.gitlab\\.com/(.+)$")
     private val BITBUCKET_SSH = Regex("^(?:alt)?ssh\\.bitbucket\\.org/([^/]+/[^/]+)$")
     private val AZURE_SSH = Regex("^(ssh\\.dev\\.azure\\.com|vs-ssh\\.visualstudio\\.com)/v3/([^/]+)/([^/]+)/([^/]+)$")
+    private val WINDOWS_DRIVE_PREFIX = Regex("^[a-z]:", RegexOption.IGNORE_CASE)
+    private val SLASH_RUN = Regex("/+")
 
     /** T3 `sourceControlClients.repositoryKeyFromRemote`: [normalize] in the spelling the remote's host uses on the web. */
     fun fromRemote(remoteUrl: String): String {
@@ -57,10 +59,10 @@ object RepositoryKeys {
             return if (host.isNotEmpty() && segments.size > 1) host to drop(segments.joinToString("/")).trimEnd('/') else null
         }
         // A userless one-letter prefix is a Windows drive, not an SCP host.
-        if (Regex("^[a-z]:", RegexOption.IGNORE_CASE).containsMatchIn(normalized)) return null
+        if (WINDOWS_DRIVE_PREFIX.containsMatchIn(normalized)) return null
         val match = SCP.find(normalized) ?: return null
         val host = canonicalHost(match.groupValues[1]) ?: return null
-        val path = drop(canonicalPath(match.groupValues[2].replace(Regex("/+"), "/"))).trimEnd('/')
+        val path = drop(canonicalPath(match.groupValues[2].replace(SLASH_RUN, "/"))).trimEnd('/')
         return host to path
     }
 
@@ -120,7 +122,7 @@ object RepositoryKeys {
 
     private fun percentDecode(value: String): String? {
         if ('%' !in value) return value
-        val bytes = java.io.ByteArrayOutputStream()
+        val bytes = java.io.ByteArrayOutputStream(value.length)
         var i = 0
         while (i < value.length) {
             val c = value[i]
@@ -128,7 +130,12 @@ object RepositoryKeys {
                 if (i + 2 >= value.length) return null
                 val byte = value.substring(i + 1, i + 3).toIntOrNull(16) ?: return null
                 bytes.write(byte); i += 3
-            } else { bytes.write(c.toString().toByteArray(Charsets.UTF_8)); i++ }
+            } else if (c.code < 0x80) {
+                bytes.write(c.code); i++
+            } else {
+                val end = if (c.isHighSurrogate() && i + 1 < value.length && value[i + 1].isLowSurrogate()) i + 2 else i + 1
+                bytes.write(value.substring(i, end).toByteArray(Charsets.UTF_8)); i = end
+            }
         }
         val decoder = Charsets.UTF_8.newDecoder()
         return try { decoder.decode(java.nio.ByteBuffer.wrap(bytes.toByteArray())).toString() } catch (_: java.nio.charset.CharacterCodingException) { null }

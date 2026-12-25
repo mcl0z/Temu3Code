@@ -63,6 +63,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -1830,7 +1832,8 @@ private fun DisplayTypographySettingsSection(
 ) {
     val c = Tf.colors
     val currentZoom = normalizeUiZoom(appearance.uiZoom)
-    val zoomPercent = (currentZoom * 100f).roundToInt()
+    var zoomDraft by remember(currentZoom) { mutableFloatStateOf(currentZoom) }
+    val zoomPercent = (zoomDraft * 100f).roundToInt()
     val zoomPresets = listOf(0.80f, 0.90f, 1.00f, 1.10f, 1.25f)
 
     SectionLabel(tr("Page zoom", "页面缩放（类似网页 Ctrl+ / -）"))
@@ -1877,7 +1880,10 @@ private fun DisplayTypographySettingsSection(
                     }
                     if (zoomPercent != 100) {
                         TextButton(
-                            onClick = { actions.onUpdateAppearance(appearance.copy(uiZoom = 1.0f)) },
+                            onClick = {
+                                zoomDraft = 1.0f
+                                actions.onUpdateAppearance(appearance.copy(uiZoom = 1.0f))
+                            },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                             modifier = Modifier.height(30.dp),
                         ) {
@@ -1894,21 +1900,22 @@ private fun DisplayTypographySettingsSection(
             ) {
                 Surface(
                     onClick = {
-                        val next = normalizeUiZoom(currentZoom - UI_ZOOM_STEP)
+                        val next = normalizeUiZoom(zoomDraft - UI_ZOOM_STEP)
+                        zoomDraft = next
                         actions.onUpdateAppearance(appearance.copy(uiZoom = next))
                     },
-                    enabled = currentZoom > MIN_UI_ZOOM + 0.001f,
+                    enabled = zoomDraft > MIN_UI_ZOOM + 0.001f,
                     shape = RoundedCornerShape(10.dp),
                     color = c.s2,
                     border = BorderStroke(1.dp, c.line),
-                    modifier = Modifier.size(34.dp).handPointer(currentZoom > MIN_UI_ZOOM + 0.001f),
+                    modifier = Modifier.size(34.dp).handPointer(zoomDraft > MIN_UI_ZOOM + 0.001f),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             Icons.Default.Remove,
                             tr("Zoom out", "缩小页面"),
                             Modifier.size(16.dp),
-                            tint = if (currentZoom > MIN_UI_ZOOM + 0.001f) c.text else c.muted.copy(alpha = 0.4f),
+                            tint = if (zoomDraft > MIN_UI_ZOOM + 0.001f) c.text else c.muted.copy(alpha = 0.4f),
                         )
                     }
                 }
@@ -1918,9 +1925,12 @@ private fun DisplayTypographySettingsSection(
                 ) {
                     zoomPresets.forEach { preset ->
                         val presetPct = (preset * 100f).roundToInt()
-                        val selected = kotlin.math.abs(currentZoom - preset) < 0.005f
+                        val selected = kotlin.math.abs(zoomDraft - preset) < 0.005f
                         Surface(
-                            onClick = { actions.onUpdateAppearance(appearance.copy(uiZoom = preset)) },
+                            onClick = {
+                                zoomDraft = preset
+                                actions.onUpdateAppearance(appearance.copy(uiZoom = preset))
+                            },
                             shape = RoundedCornerShape(10.dp),
                             color = if (selected) c.accentSoft else c.s2,
                             border = BorderStroke(1.dp, if (selected) c.accent else c.line),
@@ -1942,30 +1952,36 @@ private fun DisplayTypographySettingsSection(
                 }
                 Surface(
                     onClick = {
-                        val next = normalizeUiZoom(currentZoom + UI_ZOOM_STEP)
+                        val next = normalizeUiZoom(zoomDraft + UI_ZOOM_STEP)
+                        zoomDraft = next
                         actions.onUpdateAppearance(appearance.copy(uiZoom = next))
                     },
-                    enabled = currentZoom < MAX_UI_ZOOM - 0.001f,
+                    enabled = zoomDraft < MAX_UI_ZOOM - 0.001f,
                     shape = RoundedCornerShape(10.dp),
                     color = c.s2,
                     border = BorderStroke(1.dp, c.line),
-                    modifier = Modifier.size(34.dp).handPointer(currentZoom < MAX_UI_ZOOM - 0.001f),
+                    modifier = Modifier.size(34.dp).handPointer(zoomDraft < MAX_UI_ZOOM - 0.001f),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             Icons.Default.Add,
                             tr("Zoom in", "放大页面"),
                             Modifier.size(16.dp),
-                            tint = if (currentZoom < MAX_UI_ZOOM - 0.001f) c.text else c.muted.copy(alpha = 0.4f),
+                            tint = if (zoomDraft < MAX_UI_ZOOM - 0.001f) c.text else c.muted.copy(alpha = 0.4f),
                         )
                     }
                 }
             }
 
             Slider(
-                value = currentZoom,
+                value = zoomDraft,
                 onValueChange = { raw ->
-                    actions.onUpdateAppearance(appearance.copy(uiZoom = normalizeUiZoom(raw)))
+                    zoomDraft = normalizeUiZoom(raw)
+                },
+                onValueChangeFinished = {
+                    if (zoomDraft != currentZoom) {
+                        actions.onUpdateAppearance(appearance.copy(uiZoom = zoomDraft))
+                    }
                 },
                 valueRange = MIN_UI_ZOOM..MAX_UI_ZOOM,
                 steps = ((MAX_UI_ZOOM - MIN_UI_ZOOM) / UI_ZOOM_STEP).roundToInt() - 1,
@@ -2214,8 +2230,15 @@ private fun DisplayTypographySettingsSection(
 
     SectionLabel(tr("Sizing, weight & live preview", "字号、粗细与实时预览"))
     SettingsCard {
-        val percent = (appearance.fontScale * 100f).roundToInt()
-        val weightOffset = normalizeFontWeightOffset(appearance.fontWeightOffset)
+        val currentFontScale = appearance.fontScale.coerceIn(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
+        var fontScaleDraft by remember(currentFontScale) { mutableFloatStateOf(currentFontScale) }
+        val currentWeightOffset = normalizeFontWeightOffset(appearance.fontWeightOffset)
+        var weightOffsetDraft by remember(currentWeightOffset) { mutableIntStateOf(currentWeightOffset) }
+        val currentCodeFontSize = appearance.codeFontSizeSp.coerceIn(MIN_CODE_FONT_SIZE_SP, MAX_CODE_FONT_SIZE_SP)
+        var codeFontSizeDraft by remember(currentCodeFontSize) { mutableIntStateOf(currentCodeFontSize) }
+
+        val percent = (fontScaleDraft * 100f).roundToInt()
+        val weightOffset = weightOffsetDraft
         val displayWeight = BASE_BODY_FONT_WEIGHT + weightOffset
         val weightLabel = when (weightOffset) {
             -100 -> tr("Light", "偏细")
@@ -2244,10 +2267,14 @@ private fun DisplayTypographySettingsSection(
                 }
             }
             Slider(
-                value = appearance.fontScale.coerceIn(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE),
+                value = fontScaleDraft,
                 onValueChange = { raw ->
-                    val stepped = ((raw * 20f).roundToInt() / 20f).coerceIn(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
-                    actions.onUpdateAppearance(appearance.copy(fontScale = stepped))
+                    fontScaleDraft = ((raw * 20f).roundToInt() / 20f).coerceIn(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
+                },
+                onValueChangeFinished = {
+                    if (fontScaleDraft != currentFontScale) {
+                        actions.onUpdateAppearance(appearance.copy(fontScale = fontScaleDraft))
+                    }
                 },
                 valueRange = MIN_UI_FONT_SCALE..MAX_UI_FONT_SCALE,
                 steps = 8,
@@ -2285,9 +2312,14 @@ private fun DisplayTypographySettingsSection(
                 }
             }
             Slider(
-                value = weightOffset.toFloat(),
+                value = weightOffsetDraft.toFloat(),
                 onValueChange = { raw ->
-                    actions.onUpdateAppearance(appearance.copy(fontWeightOffset = normalizeFontWeightOffset(raw.roundToInt())))
+                    weightOffsetDraft = normalizeFontWeightOffset(raw.roundToInt())
+                },
+                onValueChangeFinished = {
+                    if (weightOffsetDraft != currentWeightOffset) {
+                        actions.onUpdateAppearance(appearance.copy(fontWeightOffset = weightOffsetDraft))
+                    }
                 },
                 valueRange = MIN_FONT_WEIGHT_OFFSET.toFloat()..MAX_FONT_WEIGHT_OFFSET.toFloat(),
                 steps = ((MAX_FONT_WEIGHT_OFFSET - MIN_FONT_WEIGHT_OFFSET) / FONT_WEIGHT_OFFSET_STEP) - 1,
@@ -2340,7 +2372,7 @@ private fun DisplayTypographySettingsSection(
                 Text(tr("Code font size", "代码字号"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
                 Surface(shape = RoundedCornerShape(8.dp), color = c.s2) {
                     RollingNumberText(
-                        value = appearance.codeFontSizeSp,
+                        value = codeFontSizeDraft,
                         suffix = "sp",
                         style = TrefoilType.mono,
                         color = c.accent,
@@ -2349,9 +2381,14 @@ private fun DisplayTypographySettingsSection(
                 }
             }
             Slider(
-                value = appearance.codeFontSizeSp.coerceIn(MIN_CODE_FONT_SIZE_SP, MAX_CODE_FONT_SIZE_SP).toFloat(),
+                value = codeFontSizeDraft.toFloat(),
                 onValueChange = { raw ->
-                    actions.onUpdateAppearance(appearance.copy(codeFontSizeSp = raw.roundToInt().coerceIn(MIN_CODE_FONT_SIZE_SP, MAX_CODE_FONT_SIZE_SP)))
+                    codeFontSizeDraft = raw.roundToInt().coerceIn(MIN_CODE_FONT_SIZE_SP, MAX_CODE_FONT_SIZE_SP)
+                },
+                onValueChangeFinished = {
+                    if (codeFontSizeDraft != currentCodeFontSize) {
+                        actions.onUpdateAppearance(appearance.copy(codeFontSizeSp = codeFontSizeDraft))
+                    }
                 },
                 valueRange = MIN_CODE_FONT_SIZE_SP.toFloat()..MAX_CODE_FONT_SIZE_SP.toFloat(),
                 steps = MAX_CODE_FONT_SIZE_SP - MIN_CODE_FONT_SIZE_SP - 1,
@@ -2373,8 +2410,8 @@ private fun DisplayTypographySettingsSection(
                     style = TextStyle(
                         fontFamily = codeFamily,
                         fontWeight = adjustFontWeight(FontWeight.Normal, weightOffset),
-                        fontSize = appearance.codeFontSizeSp.sp,
-                        lineHeight = (appearance.codeFontSizeSp + 6).sp,
+                        fontSize = codeFontSizeDraft.sp,
+                        lineHeight = (codeFontSizeDraft + 6).sp,
                     ),
                     color = c.text,
                     modifier = Modifier.padding(12.dp),

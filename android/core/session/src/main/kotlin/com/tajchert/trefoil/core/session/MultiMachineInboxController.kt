@@ -18,7 +18,6 @@ import com.tajchert.trefoil.core.model.ThreadTarget
 import com.tajchert.trefoil.core.model.TrefoilClient
 import com.tajchert.trefoil.core.model.candidateRoutes
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -107,6 +106,9 @@ class MultiMachineInboxController(
     private val isAuthRejected: (String) -> Boolean = { false },
 ) {
     private val lock = Any()
+    private val controllerJob = SupervisorJob(scope.coroutineContext[Job])
+    private val controllerScope = CoroutineScope(scope.coroutineContext + controllerJob)
+    @Volatile private var closed: Boolean = false
     private val refreshSemaphore = Semaphore(INBOX_MAX_CONCURRENT_REFRESHES)
     private val pooledConnectSemaphore = Semaphore(MAX_CONCURRENT_POOLED_CONNECTS)
 
@@ -169,7 +171,7 @@ class MultiMachineInboxController(
         var collectorJob: Job? = null,
         var routeHintsJob: Job? = null,
         var supervisorJob: Job? = null,
-        @Volatile var wakeSignal: CompletableDeferred<Unit> = CompletableDeferred(),
+        val wakeChannel: Channel<Unit> = Channel(Channel.CONFLATED),
         @Volatile var lastProjection: LiveInboxProjection? = null,
         @Volatile var lastProvidersRef: List<ProviderInstance>? = null,
         @Volatile var lastProviderVisualKeys: List<String> = emptyList(),
@@ -183,13 +185,13 @@ class MultiMachineInboxController(
         @Volatile var parkedForGate: Boolean = false,
     ) {
         fun signalWake() {
-            wakeSignal.complete(Unit)
+            wakeChannel.trySend(Unit)
         }
 
-        fun resetWake(): CompletableDeferred<Unit> {
-            val next = CompletableDeferred<Unit>()
-            wakeSignal = next
-            return next
+        fun drainPendingWakes() {
+            while (wakeChannel.tryReceive().isSuccess) {
+                // Coalesce stale wakes before starting a fresh connect attempt.
+            }
         }
 
         fun detachJobsOnly() {
@@ -203,6 +205,7 @@ class MultiMachineInboxController(
 
         fun closeAll() {
             detachJobsOnly()
+            wakeChannel.close()
             handle.close()
         }
     }
@@ -413,7 +416,7 @@ class MultiMachineInboxController(
         val displaced: PooledLiveSession?
         val created: PooledLiveSession?
         synchronized(lock) {
-            val envStillSaved = savedEnvironments.any { it.id == environment.id }
+            val envStillSaved = !closed && savedEnvironments.any { it.id == environment.id }
             val envIsScoped = environment.id in scopedMachineIds
             val withinCapacity = environment.id in liveSessions || liveSessions.size < maxLivePooledMachines
             shouldPool = envStillSaved && envIsScoped && withinCapacity
@@ -532,7 +535,7 @@ class MultiMachineInboxController(
             if (st.connection == ConnectionStatus.Connected) {
                 if ((now - session.lastWakeRefreshAtMillis) >= WAKE_REFRESH_MIN_INTERVAL_MS) {
                     session.lastWakeRefreshAtMillis = now
-                    scope.launch(Dispatchers.IO) {
+                    controllerScope.launch(Dispatchers.IO) {
                         runCatching { session.handle.client.resyncThreads() }
                     }
                 }
@@ -546,11 +549,11 @@ class MultiMachineInboxController(
 
     /** Loads archived threads on demand for every live pooled machine (used by multi-machine list & Settings). */
     fun loadArchivedForLivePool(force: Boolean = false) {
-        val sessions = synchronized(lock) { liveSessions.values.toList() }
+        val sessions = synchronized(lock) { if (closed) emptyList() else liveSessions.values.toList() }
         for (session in sessions) {
             val st = session.handle.client.state.value
             if (st.connection == ConnectionStatus.Connected && st.shellLive) {
-                scope.launch(Dispatchers.IO) {
+                controllerScope.launch(Dispatchers.IO) {
                     runCatching { session.handle.client.loadArchivedThreads(force) }
                 }
             }
@@ -646,6 +649,7 @@ class MultiMachineInboxController(
         val jobs: List<Job>
         val sessions: List<PooledLiveSession>
         synchronized(lock) {
+            closed = true
             visible = false
             jobs = activeRefreshJobs.values.toList() + listOfNotNull(cacheLoadJob, recomputeThrottleJob)
             sessions = liveSessions.values.toList()
@@ -655,6 +659,7 @@ class MultiMachineInboxController(
             cacheLoadJob = null
             recomputeThrottleJob = null
         }
+        controllerJob.cancel()
         jobs.forEach { it.cancel() }
         sessions.forEach { closeSessionAsync(it, forceDetached = true) }
     }
@@ -664,6 +669,7 @@ class MultiMachineInboxController(
         val st = session.handle.client.state.value
         if (st.connection == ConnectionStatus.Connected) {
             val started = synchronized(lock) {
+                if (closed) return@synchronized false
                 machineErrors.remove(id)
                 if (id in refreshingIds) {
                     false
@@ -674,7 +680,7 @@ class MultiMachineInboxController(
             }
             if (!started) return
             recompute()
-            scope.launch(Dispatchers.IO) {
+            controllerScope.launch(Dispatchers.IO) {
                 try {
                     withTimeout(REFRESH_TIMEOUT_MS) {
                         session.handle.client.refreshThreads()
@@ -702,6 +708,7 @@ class MultiMachineInboxController(
             }
         } else {
             synchronized(lock) {
+                if (closed) return
                 machineErrors.remove(id)
                 session.connectingNow = true
             }
@@ -713,13 +720,13 @@ class MultiMachineInboxController(
     private fun reconcileLivePool() {
         val toClose = mutableListOf<PooledLiveSession>()
         val toStart = mutableListOf<PooledLiveSession>()
-        val allowNewStarts = canAttemptNetwork() && !primaryConnecting
+        val allowNewStarts = !closed && canAttemptNetwork() && !primaryConnecting
         synchronized(lock) {
             val currentId = liveState.environment?.id
             val targetId = primaryTargetEnvironmentId
             val envById = savedEnvironments.associateBy { it.id }
             val desiredIds = LinkedHashSet<String>()
-            if (foregroundActive) {
+            if (!closed && foregroundActive) {
                 for (id in scopedMachineIds) {
                     if (id == currentId || id == targetId) continue
                     if (id !in envById) continue
@@ -745,7 +752,7 @@ class MultiMachineInboxController(
                     // Cancel any redundant short refresh when promoting this machine to a persistent session.
                     activeRefreshJobs.remove(id)?.cancel()
                     refreshingIds.remove(id)
-                    val childScope = CoroutineScope(SupervisorJob(scope.coroutineContext[Job]) + Dispatchers.IO)
+                    val childScope = CoroutineScope(SupervisorJob(controllerJob) + Dispatchers.IO)
                     val client = createShortClient(childScope).apply {
                         enableThreadPrefetch = false
                         setBackgroundPoolMode(true)
@@ -773,8 +780,9 @@ class MultiMachineInboxController(
         session.collectorJob?.cancel()
         session.routeHintsJob?.cancel()
         session.supervisorJob?.cancel()
+        if (closed) return
 
-        session.collectorJob = scope.launch(Dispatchers.IO) {
+        session.collectorJob = controllerScope.launch(Dispatchers.IO) {
             session.handle.client.state.collect { st ->
                 val nextProj = st.toInboxProjection(session.lastProvidersRef, session.lastProviderVisualKeys)
                 var streamDeltaOnly = false
@@ -813,7 +821,7 @@ class MultiMachineInboxController(
             }
         }
 
-        session.routeHintsJob = scope.launch(Dispatchers.IO) {
+        session.routeHintsJob = controllerScope.launch(Dispatchers.IO) {
             session.handle.client.routeHints.collect { hints ->
                 if (synchronized(lock) { liveSessions[session.environmentId] === session }) {
                     onRouteHints(hints)
@@ -821,27 +829,29 @@ class MultiMachineInboxController(
             }
         }
 
-        session.supervisorJob = scope.launch(Dispatchers.IO) {
+        session.supervisorJob = controllerScope.launch(Dispatchers.IO) {
             var attempt = 0
             var needConnect = connectImmediately ||
                 session.handle.client.state.value.connection != ConnectionStatus.Connected
 
             while (isActive) {
-                if (synchronized(lock) { liveSessions[session.environmentId] !== session }) break
+                if (synchronized(lock) { closed || liveSessions[session.environmentId] !== session }) break
 
                 if (needConnect) {
                     if (!canAttemptNetwork() || isAuthRejected(session.environmentId) || primaryConnecting) {
                         session.connectingNow = false
                         session.parkedForGate = true
                         recompute()
-                        val wake = session.resetWake()
-                        wake.await()
+                        if (!canAttemptNetwork() || isAuthRejected(session.environmentId) || primaryConnecting) {
+                            if (session.wakeChannel.receiveCatching().isClosed) break
+                        }
                         session.parkedForGate = false
                         attempt = 0
                         continue
                     }
                     session.parkedForGate = false
                     session.connectingNow = true
+                    session.drainPendingWakes()
                     recompute()
                     val outcome = runCatching { connectPooledSessionOnce(session) }
                     session.connectingNow = false
@@ -861,24 +871,28 @@ class MultiMachineInboxController(
                         if (authRejected || sshNeedsLogin || !canAttemptNetwork()) {
                             // Do not tight-loop on auth rejection, missing SSH password, or offline state; wait for explicit wake/refresh.
                             session.parkedForGate = !authRejected && !sshNeedsLogin
-                            val wake = session.resetWake()
-                            wake.await()
+                            if (authRejected || sshNeedsLogin || !canAttemptNetwork()) {
+                                if (session.wakeChannel.receiveCatching().isClosed) break
+                            }
                             session.parkedForGate = false
                             attempt = 0
                             continue
                         }
                         val delayMs = liveReconnectDelayMillis(attempt)
                         attempt++
-                        val wake = session.resetWake()
                         val timer = launch { delay(delayMs) }
-                        try {
-                            select<Unit> {
-                                wake.onAwait { attempt = 0 }
-                                timer.onJoin { }
+                        val channelClosed = try {
+                            select<Boolean> {
+                                session.wakeChannel.onReceiveCatching { res ->
+                                    if (!res.isClosed) attempt = 0
+                                    res.isClosed
+                                }
+                                timer.onJoin { false }
                             }
                         } finally {
                             timer.cancel()
                         }
+                        if (channelClosed) break
                         continue
                     }
                     attempt = 0
@@ -893,7 +907,6 @@ class MultiMachineInboxController(
                 }
 
                 // Already connected: stay quietly subscribed until socket drops, SSH tunnel drops, or an explicit wake asks to reconnect.
-                val wake = session.resetWake()
                 val dropJob = launch {
                     session.handle.client.state.first {
                         it.connection == ConnectionStatus.Disconnected || it.connection == ConnectionStatus.Error
@@ -904,18 +917,30 @@ class MultiMachineInboxController(
                     launch { tunnelActive.filter { !it }.first() }
                 } else null
                 var tunnelDropped = false
-                val wokeExplicitly = select<Boolean> {
-                    dropJob.onJoin { false }
-                    if (tunnelDropJob != null) {
-                        tunnelDropJob.onJoin {
-                            tunnelDropped = true
-                            false
+                var wakeClosed = false
+                val wokeExplicitly = try {
+                    select<Boolean> {
+                        dropJob.onJoin { false }
+                        if (tunnelDropJob != null) {
+                            tunnelDropJob.onJoin {
+                                tunnelDropped = true
+                                false
+                            }
+                        }
+                        session.wakeChannel.onReceiveCatching { res ->
+                            if (res.isClosed) {
+                                wakeClosed = true
+                                false
+                            } else {
+                                true
+                            }
                         }
                     }
-                    wake.onAwait { true }
+                } finally {
+                    dropJob.cancel()
+                    tunnelDropJob?.cancel()
                 }
-                dropJob.cancel()
-                tunnelDropJob?.cancel()
+                if (wakeClosed) break
                 if (wokeExplicitly && session.handle.client.state.value.connection == ConnectionStatus.Connected) {
                     needConnect = false
                     continue
@@ -932,24 +957,28 @@ class MultiMachineInboxController(
                 recompute()
                 if (authRejected || !canAttemptNetwork()) {
                     session.parkedForGate = !authRejected
-                    val retryWake = session.resetWake()
-                    retryWake.await()
+                    if (authRejected || !canAttemptNetwork()) {
+                        if (session.wakeChannel.receiveCatching().isClosed) break
+                    }
                     session.parkedForGate = false
                     attempt = 0
                     needConnect = true
                 } else {
                     val delayMs = liveReconnectDelayMillis(attempt)
                     attempt++
-                    val retryWake = session.resetWake()
                     val timer = launch { delay(delayMs) }
-                    try {
-                        select<Unit> {
-                            retryWake.onAwait { attempt = 0 }
-                            timer.onJoin { }
+                    val channelClosed = try {
+                        select<Boolean> {
+                            session.wakeChannel.onReceiveCatching { res ->
+                                if (!res.isClosed) attempt = 0
+                                res.isClosed
+                            }
+                            timer.onJoin { false }
                         }
                     } finally {
                         timer.cancel()
                     }
+                    if (channelClosed) break
                     needConnect = true
                 }
             }
@@ -997,8 +1026,10 @@ class MultiMachineInboxController(
                 try {
                     connectClientWithTimeout(client) { client.connect(env.copy(baseUrl = opened.baseUrl)) }
                     return@withPermit
-                } catch (e: Exception) {
-                    session.handle.closeSshOnly()
+                } catch (e: Throwable) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        session.handle.closeSshOnly()
+                    }
                     throw e
                 }
             } catch (e: CancellationException) {
@@ -1025,16 +1056,23 @@ class MultiMachineInboxController(
     }
 
     private suspend fun connectClientWithTimeout(client: T3Client, connectAction: suspend () -> Unit) {
-        withTimeout(CONNECT_TIMEOUT_MS) {
-            connectAction()
-            val finalState = client.state.first {
-                it.connection == ConnectionStatus.Connected ||
-                    it.connection == ConnectionStatus.Disconnected ||
-                    it.connection == ConnectionStatus.Error
+        try {
+            withTimeout(CONNECT_TIMEOUT_MS) {
+                connectAction()
+                val finalState = client.state.first {
+                    it.connection == ConnectionStatus.Connected ||
+                        it.connection == ConnectionStatus.Disconnected ||
+                        it.connection == ConnectionStatus.Error
+                }
+                if (finalState.connection != ConnectionStatus.Connected) {
+                    throw IllegalStateException(finalState.error ?: "Could not connect")
+                }
             }
-            if (finalState.connection != ConnectionStatus.Connected) {
-                throw IllegalStateException(finalState.error ?: "Could not connect")
+        } catch (e: Throwable) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching { client.disconnect() }
             }
+            throw e
         }
     }
 
@@ -1042,6 +1080,10 @@ class MultiMachineInboxController(
         val now = clockMillis()
         if (!force && (now - session.lastCachePersistedAtMillis) < POOLED_CACHE_PERSIST_INTERVAL_MS) return
         val envId = session.environmentId
+        val stillSaved = synchronized(lock) { !closed && savedEnvironments.any { it.id == envId } }
+        if (!stillSaved) return
+        // Ticket MUST be taken before capturing the snapshot so any delete or newer capture invalidates it.
+        val ticket = shellCache.ticket(envId)
         val snapshotState = session.handle.client.state.value
         val cached = session.handle.client.shellCacheEntry(envId, now) ?: CachedShell(
             environmentId = envId,
@@ -1058,9 +1100,8 @@ class MultiMachineInboxController(
             session.lastCachePersistedAtMillis = now
             return
         }
-        val stillSaved = synchronized(lock) { savedEnvironments.any { it.id == envId } }
-        if (!stillSaved) return
-        val ticket = shellCache.ticket(envId)
+        val stillSavedBeforeWrite = synchronized(lock) { !closed && savedEnvironments.any { it.id == envId } }
+        if (!stillSavedBeforeWrite || !shellCache.valid(envId, ticket)) return
         val wrote = try {
             shellCache.write(cached, ticket)
         } catch (e: CancellationException) {
@@ -1075,15 +1116,15 @@ class MultiMachineInboxController(
             session.lastPersistedCursor = cached.cursor
         }
         synchronized(lock) {
-            if (savedEnvironments.any { it.id == envId }) {
+            if (!closed && savedEnvironments.any { it.id == envId } && shellCache.valid(envId, ticket)) {
                 cachedShells[envId] = cached
             }
         }
     }
 
     private fun closeHandleAsync(handle: LiveClientHandle, forceDetached: Boolean = false) {
-        if (!forceDetached && scope.isActive) {
-            scope.launch(Dispatchers.IO) {
+        if (!forceDetached && controllerScope.isActive) {
+            controllerScope.launch(Dispatchers.IO) {
                 runCatching { handle.close() }
             }
         } else {
@@ -1096,11 +1137,13 @@ class MultiMachineInboxController(
 
     private fun closeSessionAsync(session: PooledLiveSession, forceDetached: Boolean = false) {
         session.detachJobsOnly()
+        session.wakeChannel.close()
         closeHandleAsync(session.handle, forceDetached = forceDetached)
     }
 
     private fun loadCachesFromDisk(environments: List<SavedEnvironment>) {
         val toLoad = synchronized(lock) {
+            if (closed) return@synchronized emptyList()
             val currentId = liveState.environment?.id
             val currentLive = liveState.connection == ConnectionStatus.Connected &&
                 (liveState.shellLive || liveState.shellLoaded)
@@ -1119,7 +1162,7 @@ class MultiMachineInboxController(
         }
         if (toLoad.isEmpty()) return
         val oldJob: Job?
-        val nextJob = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+        val nextJob = controllerScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             val loaded = mutableMapOf<String, CachedShell>()
             for (env in toLoad) {
                 val cached = try {
@@ -1167,6 +1210,7 @@ class MultiMachineInboxController(
 
     private fun launchShortRefresh(environment: SavedEnvironment, manual: Boolean) {
         val job = synchronized(lock) {
+            if (closed) return
             if (environment.id in liveSessions) return
             if (activeRefreshJobs[environment.id]?.isActive == true) return
             if (!manual && !visible && environment.id !in scopedMachineIds) return
@@ -1184,7 +1228,7 @@ class MultiMachineInboxController(
             lastAttemptAt[environment.id] = now
             refreshingIds += environment.id
             machineErrors.remove(environment.id)
-            scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            controllerScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
                 try {
                     refreshSemaphore.withPermit {
                         fetchOneMachineShell(environment)
@@ -1423,8 +1467,8 @@ class MultiMachineInboxController(
         }
         throttledRecomputeChannel.trySend(Unit)
         synchronized(lock) {
-            if (recomputeThrottleJob?.isActive == true || !scope.isActive) return
-            recomputeThrottleJob = scope.launch(Dispatchers.Default) {
+            if (closed || recomputeThrottleJob?.isActive == true || !controllerScope.isActive) return
+            recomputeThrottleJob = controllerScope.launch(Dispatchers.Default) {
                 for (ignored in throttledRecomputeChannel) {
                     val remaining = synchronized(lock) {
                         val throttleMs = if (!visible && !pendingForegroundStream) {
@@ -1627,8 +1671,9 @@ class MultiMachineInboxController(
             connectPooledSessionOnce(tempSession)
             block(client)
         } finally {
-            withContext(NonCancellable) {
-                handle.close()
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching { client.disconnect() }
+                runCatching { tempSession.closeAll() }
             }
         }
     }

@@ -92,20 +92,47 @@ class SshTunnelConnector internal constructor(private val keyLoader: KeyLoader) 
         sshInputValidationError(input)?.let { throw SshConnectionException(it) }
         val cancelledFlag = AtomicBoolean(false)
         val clientRef = AtomicReference<SSHClient?>(null)
+        val tunnelRef = AtomicReference<SshTunnel?>(null)
         val attempt = async(Dispatchers.IO) {
             val context = currentCoroutineContext()
             val client = SSHClient(ensureSshConfig())
             clientRef.set(client)
             if (cancelledFlag.get() || !context.isActive) {
+                clientRef.compareAndSet(client, null)
                 runCatching { client.close() }
                 throw kotlinx.coroutines.CancellationException("SSH connect cancelled")
             }
-            try { connect(client, input, expectedFingerprint, lowPower) { cancelledFlag.get() || !context.isActive } }
-            catch (e: Exception) { context.ensureActive(); throw e }
+            try {
+                val opened = connect(client, input, expectedFingerprint, lowPower, tunnelRef) { cancelledFlag.get() || !context.isActive }
+                if (cancelledFlag.get() || !context.isActive) {
+                    tunnelRef.compareAndSet(opened, null)
+                    runCatching { opened.close() }
+                    throw kotlinx.coroutines.CancellationException("SSH connect cancelled")
+                }
+                opened
+            } catch (e: Exception) {
+                context.ensureActive()
+                throw e
+            }
         }
-        try { attempt.await() } catch (e: kotlinx.coroutines.CancellationException) {
+        try {
+            val opened = attempt.await()
+            if (cancelledFlag.get()) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { tunnelRef.getAndSet(null)?.close() }
+                    runCatching { opened.close() }
+                    runCatching { clientRef.getAndSet(null)?.close() }
+                }
+                throw kotlinx.coroutines.CancellationException("SSH connect cancelled")
+            }
+            opened
+        } catch (e: kotlinx.coroutines.CancellationException) {
             cancelledFlag.set(true)
-            withContext(NonCancellable + Dispatchers.IO) { runCatching { clientRef.get()?.close() } }
+            attempt.cancel()
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching { tunnelRef.getAndSet(null)?.close() }
+                runCatching { clientRef.getAndSet(null)?.close() }
+            }
             throw e
         }
     }
@@ -117,7 +144,14 @@ class SshTunnelConnector internal constructor(private val keyLoader: KeyLoader) 
             catch (_: ExecutionException) { throw SshConnectionException("Could not unlock the private key. Check its format and passphrase; select the private key, not its .pub file.") }
         }
     }
-    private fun connect(client: SSHClient, input: SshConnectionInput, pin: String?, lowPower: Boolean, cancelled: () -> Boolean): SshTunnel {
+    private fun connect(
+        client: SSHClient,
+        input: SshConnectionInput,
+        pin: String?,
+        lowPower: Boolean,
+        tunnelRef: AtomicReference<SshTunnel?>,
+        cancelled: () -> Boolean,
+    ): SshTunnel {
         val presented = AtomicReference<SshHostKey>()
         var tunnel: SshTunnel? = null
         var keyLoad: Future<net.schmizz.sshj.userauth.keyprovider.KeyProvider>? = null
@@ -144,11 +178,16 @@ class SshTunnelConnector internal constructor(private val keyLoader: KeyLoader) 
                 SshAuthMethod.PrivateKey -> client.authPublickey(input.username.trim(), keys!!)
             }
             tunnel = SshTunnel(client, presented.get(), input.copy(password = "", privateKey = "", passphrase = ""), lowPower)
+            tunnelRef.set(tunnel)
+            if (cancelled()) throw kotlinx.coroutines.CancellationException("SSH connect cancelled")
             tunnel.initialize()
+            if (cancelled()) throw kotlinx.coroutines.CancellationException("SSH connect cancelled")
             return tunnel
-        } catch (e: Exception) {
-            tunnel?.close(); runCatching { client.close() }
+        } catch (e: Throwable) {
+            tunnelRef.compareAndSet(tunnel, null)
+            runCatching { tunnel?.close() }; runCatching { client.close() }
             if (e is kotlinx.coroutines.CancellationException) throw e
+            if (e !is Exception) throw e
             val key = presented.get()
             if (key != null && key.fingerprint != pin) throw SshHostKeyException(key, pin != null)
             if (e is SshConnectionException) throw e
@@ -252,9 +291,23 @@ class SshTunnel internal constructor(
     internal fun initialize() {
         val port = readRuntimePort()
         val socket = object : ServerSocket() {
-            override fun accept(): Socket = super.accept().also {
-                forwardedSockets.add(it)
-                if (closed.get()) it.close()
+            override fun accept(): Socket {
+                if (isClosed) throw SocketException("Socket is closed")
+                if (!isBound) throw SocketException("Socket is not bound yet")
+                val accepted = object : Socket(null as SocketImpl?) {
+                    override fun close() {
+                        try {
+                            super.close()
+                        } finally {
+                            forwardedSockets.remove(this)
+                        }
+                    }
+                }
+                implAccept(accepted)
+                forwardedSockets.removeIf { it.isClosed }
+                forwardedSockets.add(accepted)
+                if (closed.get()) runCatching { accepted.close() }
+                return accepted
             }
         }.apply { bind(InetSocketAddress("127.0.0.1", 0)) }
         synchronized(lifecycleLock) {
@@ -309,11 +362,9 @@ class SshTunnel internal constructor(
             val attemptContext = currentCoroutineContext()
             synchronized(this@SshTunnel) {
                 if (!active.value || pairingAttempted) throw SshConnectionException("Pairing was already attempted or SSH disconnected. Reconnect to reconcile its outcome.")
-                if (!descriptorValidated) {
-                    try { validateDescriptor() } catch (e: SshConnectionException) { attemptContext.ensureActive(); throw e } catch (_: Exception) {
-                        attemptContext.ensureActive()
-                        throw SshConnectionException("T3 descriptor could not be verified. Reconnect before pairing.")
-                    }
+                try { validateDescriptor() } catch (e: SshConnectionException) { attemptContext.ensureActive(); throw e } catch (_: Exception) {
+                    attemptContext.ensureActive()
+                    throw SshConnectionException("T3 descriptor could not be verified. Reconnect before pairing.")
                 }
                 attemptContext.ensureActive()
                 val resolved = try { resolveExecutable() } catch (e: SshConnectionException) { attemptContext.ensureActive(); throw e } catch (_: Exception) {
@@ -339,8 +390,8 @@ class SshTunnel internal constructor(
             var output: Future<ByteArray>? = null
             var errors: Future<ByteArray>? = null
             try {
-                output = outputPool.submit(Callable { cmd.inputStream.readBounded() })
-                errors = outputPool.submit(Callable { cmd.errorStream.readBounded() })
+                output = outputPool.submit(Callable { cmd.inputStream.readBounded(drainExcess = true) })
+                errors = outputPool.submit(Callable { cmd.errorStream.readBounded(drainExcess = true) })
                 cmd.join(15, TimeUnit.SECONDS)
                 if (!cmd.isEOF || cmd.exitStatus == null) throw SshConnectionException("T3 command timed out after 15 seconds. Check the running server and executable.")
                 if (cmd.exitStatus != 0) throw SshConnectionException("T3 command failed with exit code ${cmd.exitStatus}. Check the T3 executable and data directory.")
@@ -372,12 +423,21 @@ class SshTunnel internal constructor(
     }
 }
 
+private const val MAX_BOUNDED_BYTES = 65_536
+private const val BOUNDED_SENTINEL_BYTES = MAX_BOUNDED_BYTES + 1
+
 /** Avoid newer java.io methods unavailable on supported Android releases. */
-private fun java.io.InputStream.readBounded(): ByteArray {
+private fun java.io.InputStream.readBounded(drainExcess: Boolean = false): ByteArray {
     val output = java.io.ByteArrayOutputStream()
     val buffer = ByteArray(4096)
-    while (output.size() < 65_537) {
-        val count = read(buffer, 0, minOf(buffer.size, 65_537 - output.size()))
+    while (true) {
+        val remaining = BOUNDED_SENTINEL_BYTES - output.size()
+        if (remaining <= 0) {
+            if (!drainExcess || Thread.currentThread().isInterrupted) break
+            if (read(buffer) < 0) break
+            continue
+        }
+        val count = read(buffer, 0, minOf(buffer.size, remaining))
         if (count < 0) break
         output.write(buffer, 0, count)
     }

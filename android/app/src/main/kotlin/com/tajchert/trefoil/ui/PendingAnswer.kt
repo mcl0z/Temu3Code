@@ -16,6 +16,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import com.tajchert.trefoil.core.model.Question
 import com.tajchert.trefoil.core.model.RuntimeRequest
+import kotlinx.coroutines.delay
+
+/** Fallback timeout before an unconfirmed local submit claim releases so failed/ignored submits never lock AskQuestionCard. */
+internal const val PENDING_ANSWER_CLAIM_TIMEOUT_MS = 3_000L
 
 /**
  * The user's unsent answer to one `user_input` request: chosen option labels and typed (custom) answers per question id,
@@ -219,11 +223,15 @@ internal val LocalPendingAnswerUi = compositionLocalOf { PendingAnswerUi() }
  * inside `Conversation(...)`.
  */
 @Stable
-internal class PendingAnswerController(initialDrafts: Map<String, PendingAnswerDraft> = emptyMap()) {
+internal class PendingAnswerController(
+    initialDrafts: Map<String, PendingAnswerDraft> = emptyMap(),
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
     var drafts by mutableStateOf(initialDrafts)
         private set
     var claimed by mutableStateOf<Set<String>>(emptySet())
         private set
+    private var claimedAtMs by mutableStateOf<Map<String, Long>>(emptyMap())
     var submitted by mutableStateOf<Set<String>>(emptySet())
         private set
 
@@ -247,7 +255,53 @@ internal class PendingAnswerController(initialDrafts: Map<String, PendingAnswerD
     }
 
     fun onPendingUpdated(answersPending: Set<String>) {
-        if (claimed.any { it in answersPending }) claimed = claimed - answersPending
+        if (claimed.any { it in answersPending }) {
+            claimed = claimed - answersPending
+            claimedAtMs = claimedAtMs - answersPending
+        }
+    }
+
+    fun releaseClaim(requestId: String) {
+        if (requestId in claimed) claimed = claimed - requestId
+        if (requestId in claimedAtMs) claimedAtMs = claimedAtMs - requestId
+        if (requestId in submitted) submitted = submitted - requestId
+    }
+
+    fun nextClaimExpiryDelayMs(
+        nowMs: Long = clockMs(),
+        timeoutMs: Long = PENDING_ANSWER_CLAIM_TIMEOUT_MS,
+        answersPending: Set<String> = emptySet(),
+    ): Long? {
+        var minRemaining: Long? = null
+        for (id in claimed) {
+            if (id in answersPending) continue
+            val started = claimedAtMs[id] ?: 0L
+            val remaining = (timeoutMs - (nowMs - started)).coerceAtLeast(0L)
+            if (minRemaining == null || remaining < minRemaining) minRemaining = remaining
+        }
+        return minRemaining
+    }
+
+    fun releaseExpiredClaims(
+        nowMs: Long = clockMs(),
+        timeoutMs: Long = PENDING_ANSWER_CLAIM_TIMEOUT_MS,
+        answersPending: Set<String> = emptySet(),
+    ) {
+        if (claimed.isEmpty()) return
+        val expired = claimed.filterTo(HashSet()) { id ->
+            id !in answersPending && (nowMs - (claimedAtMs[id] ?: 0L)) >= timeoutMs
+        }
+        if (expired.isNotEmpty()) {
+            claimed = claimed - expired
+            claimedAtMs = claimedAtMs - expired
+            submitted = submitted - expired
+        }
+    }
+
+    private fun claim(requestId: String) {
+        claimed = claimed + requestId
+        claimedAtMs = claimedAtMs + (requestId to clockMs())
+        submitted = submitted + requestId
     }
 
     /**
@@ -265,10 +319,13 @@ internal class PendingAnswerController(initialDrafts: Map<String, PendingAnswerD
 
     fun onRequestsUpdated(listedRequestIds: Set<String>) {
         val done = submitted.filterTo(HashSet()) { it !in listedRequestIds }
-        if (done.isNotEmpty()) {
-            drafts = drafts - done
-            submitted = submitted - done
-            claimed = claimed - done
+        val staleClaimed = claimed.filterTo(HashSet()) { it !in listedRequestIds }
+        val allDone = if (staleClaimed.isEmpty()) done else done + staleClaimed
+        if (allDone.isNotEmpty()) {
+            drafts = drafts - allDone
+            submitted = submitted - allDone
+            claimed = claimed - allDone
+            claimedAtMs = claimedAtMs - allDone
         }
     }
 
@@ -286,9 +343,13 @@ internal class PendingAnswerController(initialDrafts: Map<String, PendingAnswerD
     ) {
         if (!canAnswer(request.id, canSend, answersPending)) return
         val payload = draft(request.id).payload(request) ?: return
-        claimed = claimed + request.id
-        submitted = submitted + request.id
-        onAnswer(request.id, payload.answers, payload.customAnswers)
+        claim(request.id)
+        try {
+            onAnswer(request.id, payload.answers, payload.customAnswers)
+        } catch (t: Throwable) {
+            releaseClaim(request.id)
+            throw t
+        }
     }
 
     fun submitDirect(
@@ -300,9 +361,13 @@ internal class PendingAnswerController(initialDrafts: Map<String, PendingAnswerD
         onAnswer: (String, Map<String, List<String>>, Map<String, String>) -> Unit,
     ) {
         if (!canAnswer(requestId, canSend, answersPending)) return
-        claimed = claimed + requestId
-        submitted = submitted + requestId
-        onAnswer(requestId, answers, customAnswers)
+        claim(requestId)
+        try {
+            onAnswer(requestId, answers, customAnswers)
+        } catch (t: Throwable) {
+            releaseClaim(requestId)
+            throw t
+        }
     }
 
     fun advance(
@@ -352,6 +417,13 @@ internal fun rememberPendingAnswerController(
     }
     val latestOnReturnedAnswers by rememberUpdatedState(onReturnedAnswers)
     LaunchedEffect(answersPending) { controller.onPendingUpdated(answersPending) }
+    LaunchedEffect(controller.claimed, answersPending) {
+        while (true) {
+            val waitMs = controller.nextClaimExpiryDelayMs(answersPending = answersPending) ?: break
+            if (waitMs > 0L) delay(waitMs)
+            controller.releaseExpiredClaims(answersPending = answersPending)
+        }
+    }
     val listedRequestIds = remember(requests) { requests.mapTo(HashSet()) { it.id } }
     LaunchedEffect(unansweredRequestIds, listedRequestIds) {
         val returned = controller.drainUnanswered(unansweredRequestIds)

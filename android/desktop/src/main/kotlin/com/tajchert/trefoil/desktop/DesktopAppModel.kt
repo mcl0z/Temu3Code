@@ -70,9 +70,16 @@ internal class DesktopAppModel(
         http = http,
         storeRenewed = { renewed, replaces -> saveRenewedToken(renewed, replaces) },
     )
+    private val foregroundState = MutableStateFlow(true)
+    var foreground: Boolean
+        get() = foregroundState.value
+        set(value) {
+            foregroundState.value = value
+            client.setAppForeground(value)
+        }
     private val clientSlot = ActiveClientSlot(scope) { childScope ->
         T3Client(childScope, tokens = tokens, http = http, clientActivityId = prefs.clientActivityId).apply {
-            setAppForeground(true)
+            setAppForeground(foregroundState.value)
         }
     }
     private val client: T3Client get() = clientSlot.client
@@ -95,6 +102,8 @@ internal class DesktopAppModel(
     val connectionAttempt: StateFlow<ConnectionAttempt> = _connectionAttempt.asStateFlow()
     private val _machineProbes = MutableStateFlow<Map<String, MachineProbe>>(emptyMap())
     val machineProbes: StateFlow<Map<String, MachineProbe>> = _machineProbes.asStateFlow()
+    private val _authRejected = MutableStateFlow<Map<String, String>>(emptyMap())
+    val authRejected: StateFlow<Map<String, String>> = _authRejected.asStateFlow()
     private val _sshHostKey = MutableStateFlow<SshHostKey?>(null)
     val sshHostKey: StateFlow<SshHostKey?> = _sshHostKey.asStateFlow()
     private val _sshLogin = MutableStateFlow<SshConnectionInput?>(null)
@@ -959,7 +968,11 @@ internal class DesktopAppModel(
     val replyDraftPreviews = composerDraftStore.drafts
         .map { all ->
             all.filterKeys { it is ComposerDraftKey.Reply }.mapValues { (_, d) ->
-                val preview = assistantCitationsToPlainText(d.text).lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
+                val preview = pastedSecretReferencesToNames(assistantCitationsToPlainText(d.text))
+                    .lineSequence()
+                    .map { it.trim() }
+                    .firstOrNull { it.isNotEmpty() }
+                    .orEmpty()
                 d.copy(text = preview, updatedAtMillis = 0)
             }
         }
@@ -1010,6 +1023,7 @@ internal class DesktopAppModel(
     val workspaceRecovery = WorkspaceRecoveryController(scope, clientSlot)
     val workspaceMoves = WorkspaceMoveController(scope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } }, notify = { _notice.value = it })
     val mcpSignIn = McpSignInController(scope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } })
+    val pastedKeys = PastedKeysController(scope, clientSlot, track = { block -> mutationsInFlight.tracked { block() } })
 
     private val pendingDraftAttachmentKeys = ConcurrentHashMap<String, String>()
     @Volatile private var draftLaunchInFlight = false
@@ -1051,6 +1065,10 @@ internal class DesktopAppModel(
     val stopPending: StateFlow<Set<String>> = stopGuard.pending
     private val queueGuard = QueueOperationGuard(StopGuard(::platformElapsedRealtime))
     val queueOperationPending: StateFlow<Set<String>> = queueGuard.pending
+    private val resumeKeys = MutableStateFlow(emptySet<String>())
+    val resumePending: StateFlow<Set<String>> =
+        combine(queueGuard.pending, resumeKeys) { pending, resumes -> pending intersect resumes }
+            .stateIn(scope, SharingStarted.Eagerly, emptySet())
     private val _composerAttachments = MutableStateFlow<Map<String, List<PendingComposerAttachment>>>(emptyMap())
     val composerAttachments: StateFlow<Map<String, List<PendingComposerAttachment>>> = _composerAttachments.asStateFlow()
     private val _attachmentUploading = MutableStateFlow(false)
@@ -1397,6 +1415,7 @@ internal class DesktopAppModel(
                             (selectedEnvironment ?: state.value.environment)?.id?.let { id ->
                                 prefs.lastEnvironmentId = id
                                 _machineProbes.update { it + (id to MachineProbe.Online) }
+                                _authRejected.update { it - id }
                             }
                         }
                     } catch (e: CancellationException) {
@@ -1419,7 +1438,15 @@ internal class DesktopAppModel(
                     } catch (e: SshConnectionException) {
                         if (epoch == connectionEpoch) { pendingInput = null; connectionFailed(epoch, kind, e.message ?: failure) }
                     } catch (e: PairingException) {
-                        if (epoch == connectionEpoch) { pendingInput = null; connectionFailed(epoch, kind, e.message ?: failure) }
+                        if (epoch == connectionEpoch) {
+                            if (e.failure == ConnectFailure.AuthRejected) {
+                                (selectedEnvironment ?: state.value.environment)?.id?.let { id ->
+                                    _authRejected.update { it + (id to (e.message ?: l10n("Session expired; pair again.", "会话已过期，请重新配对。"))) }
+                                }
+                            }
+                            pendingInput = null
+                            connectionFailed(epoch, kind, e.message ?: failure)
+                        }
                     } catch (_: Exception) {
                         if (epoch == connectionEpoch) { pendingInput = null; connectionFailed(epoch, kind, failure) }
                     }
@@ -1474,6 +1501,7 @@ internal class DesktopAppModel(
             oldHandle.sshEndpoint = InboxSshEndpoint(detachedTunnel.baseUrl) { runCatching { detachedTunnel.close() } }
         }
         val fresh = clientSlot.newFreshHandle()
+        fresh.client.setAppForeground(foreground)
         val previous = clientSlot.swap(fresh)
         inboxController.onClientState(state.value)
         inboxController.parkLiveSession(currentEnv!!, previous)
@@ -1509,6 +1537,7 @@ internal class DesktopAppModel(
             oldHandle.sshEndpoint = InboxSshEndpoint(detachedTunnel.baseUrl) { runCatching { detachedTunnel.close() } }
         }
         val previous = clientSlot.swap(pooled)
+        pooled.client.setAppForeground(foreground)
         val latestEnv = _environments.value.firstOrNull { it.id == environment.id } ?: environment
         selectedEnvironment = latestEnv.forStorage()
         liveEnvironment = if (state.value.connection == ConnectionStatus.Connected) selectedEnvironment else null
@@ -1990,6 +2019,11 @@ internal class DesktopAppModel(
     }
 
     fun submitMessage(submission: ComposerSubmission, mode: FollowUpMode?, freshContext: Boolean = false) {
+        if (submission.threadId != null && stopKey(submission.environmentId, submission.threadId) in resumePending.value) {
+            _notice.value = l10n("A resume operation is already in progress. Try again shortly.", "恢复操作正在进行中，请稍候重试。")
+            _sendOutcomes.update { it + (submission.id to SendOutcome.Failed) }
+            return
+        }
         val attachments = submission.attachments
         if (attachments.isNotEmpty() && _attachmentUploading.value) {
             _notice.value = l10n("Wait for the current attachment upload to finish.", "请等待当前附件上传完成。")
@@ -2074,6 +2108,39 @@ internal class DesktopAppModel(
     fun deleteSideChat(target: ThreadTarget) = mutation(l10n("Could not delete side chat.", "无法删除子对话。")) { client.deleteSideChat(target) }
 
     private val forkInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    suspend fun forkThread(source: ThreadTarget, point: ThreadForkPoint): Result<String> {
+        val current = client.state.value
+        if (current.environment?.id != source.environmentId || current.selectedThreadId != source.threadId) {
+            val msg = l10n("The conversation changed before forking. Open it and try again.", "分叉前对话已切换，请回到原对话重试。")
+            return Result.failure(IllegalStateException(msg))
+        }
+        if (!forkInFlight.compareAndSet(false, true)) {
+            return Result.failure(IllegalStateException(l10n("Already forking this thread.", "正在分叉当前对话，请稍候。")))
+        }
+        return try {
+            _notice.value = null
+            val forkedId = mutationsInFlight.tracked { client.forkThread(source, point) }
+            val after = client.state.value
+            if (after.environment?.id == source.environmentId && after.selectedThreadId == source.threadId) {
+                selectThread(forkedId)
+                _openedThread.value = OpenThreadRequest(source.environmentId, forkedId)
+            }
+            Result.success(forkedId)
+        } catch (e: CancellationException) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            _notice.value = UNCERTAIN_MESSAGE
+            Result.failure(IllegalStateException(UNCERTAIN_MESSAGE, e))
+        } catch (_: UncertainOutcomeException) {
+            _notice.value = UNCERTAIN_MESSAGE
+            Result.failure(IllegalStateException(UNCERTAIN_MESSAGE))
+        } catch (e: Exception) {
+            val msg = e.message?.takeIf { it.isNotBlank() } ?: l10n("Could not fork this thread.", "无法分叉此对话。")
+            _notice.value = msg
+            Result.failure(IllegalStateException(msg, e))
+        } finally {
+            forkInFlight.set(false)
+        }
+    }
     suspend fun forkThread(runId: String? = null): Result<String> {
         val current = client.state.value
         val environmentId = current.environment?.id
@@ -2111,10 +2178,11 @@ internal class DesktopAppModel(
             try { client.stopThread() } catch (e: Throwable) { stopGuard.release(key); throw e }
         }
     }
-    private fun queueOp(failure: String, block: suspend () -> Unit) {
+    private fun queueOp(failure: String, resume: Boolean = false, block: suspend () -> Unit) {
         val current = state.value
         val key = stopKey(current.environment?.id, current.selectedThreadId)
         val token = queueGuard.tryBegin(key, current.queueSignature()) ?: return
+        resumeKeys.update { if (resume) it + key else it - key }
         scope.launch { delay(queueGuard.holdMs); queueGuard.expire(key, token) }
         mutation(failure) {
             try {
@@ -2128,7 +2196,30 @@ internal class DesktopAppModel(
     fun editQueued(runId: String, newText: String) = queueOp(l10n("Could not edit queued message.", "无法编辑排队消息。")) { client.editQueuedMessage(runId, newText) }
     fun steerQueued(runId: String) = queueOp(l10n("Could not steer queued message.", "无法转向发送。")) { client.steerQueuedMessage(runId) }
     fun reorderQueued(runId: String, beforeRunId: String?) = queueOp(l10n("Could not move queued message.", "无法调整排队消息顺序。")) { client.reorderQueuedMessage(runId, beforeRunId) }
-    fun resumeQueue() = queueOp(l10n("Could not resume queue.", "无法继续队列。")) { client.resumeQueue() }
+    fun resumeQueue() = queueOp(l10n("Could not resume queue.", "无法继续队列。"), resume = true) { client.resumeQueue() }
+    suspend fun resumeThread(target: ThreadTarget, runId: String): Result<Unit> {
+        val current = client.state.value
+        if (current.environment?.id != target.environmentId || current.selectedThreadId != target.threadId) {
+            return Result.failure(IllegalStateException(l10n("The conversation changed before it was resumed. Try again.", "恢复前对话已切换，请重试。")))
+        }
+        val key = stopKey(target.environmentId, target.threadId)
+        val token = queueGuard.tryBegin(key, current.queueSignature())
+            ?: return Result.failure(IllegalStateException(l10n("A queue or resume operation is already in progress.", "队列或恢复操作正在进行中。")))
+        resumeKeys.update { it + key }
+        scope.launch { delay(queueGuard.holdMs); queueGuard.expire(key, token) }
+        return try {
+            mutationsInFlight.tracked { client.resumeThread(target, runId) }
+            val now = client.state.value
+            queueGuard.completed(key, token, now.queueSignature().takeIf { stopKey(now.environment?.id, now.selectedThreadId) == key })
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            queueGuard.failed(key, token)
+            throw e
+        } catch (e: Exception) {
+            queueGuard.failed(key, token)
+            Result.failure(e)
+        }
+    }
     fun setInteractionMode(mode: String) = mutation(l10n("Could not change mode.", "无法切换模式。")) { client.setInteractionMode(mode) }
     fun approveProposedPlan(planId: String?, planMarkdown: String) = mutation(l10n("Could not approve plan.", "无法批准计划。")) { client.approveProposedPlan(planId, planMarkdown) }
     suspend fun answerSecretRequest(threadId: String, turnItemId: String, answer: SecretRequestAnswer): Result<Unit> =
@@ -2376,6 +2467,7 @@ internal class DesktopAppModel(
     }
 
     fun disconnect() {
+        state.value.environment?.id?.let(pastedKeys::clear)
         dropPendingOpen()
         connectionEpoch++; autoReconnectJob?.cancel(); connectionJob?.cancel()
         scope.launch { connectionMutex.withLock { portForwards.releaseAll(); disconnectCurrent() } }
@@ -2403,6 +2495,8 @@ internal class DesktopAppModel(
 
     fun forget(environment: SavedEnvironment) = action(l10n("Could not remove machine.", "无法移除机器。")) {
         val id = environment.id
+        pastedKeys.clear(id)
+        _authRejected.update { it - id }
         shellCacheRead += id
         if (pendingOpen?.environmentId == id) dropPendingOpen()
         composerDraftStore.clearEnvironment(id)

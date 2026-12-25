@@ -91,24 +91,33 @@ class EnvironmentTokenRenewer(
      * [serial] orders renewals across the process; [replaces] holds the session's recent earlier tokens plus this one;
      * [sinceStored] every token of the session from the last one confirmed stored up to this one, in order.
      */
-    private class Latest(val environment: SavedEnvironment, val replaces: Set<String>, val serial: Long, val sinceStored: List<String>) {
+    private class Latest(
+        val environment: SavedEnvironment,
+        val replaces: Set<String>,
+        val serial: Long,
+        val sinceStored: List<String>,
+        val forgetGeneration: Long,
+    ) {
         fun holds(token: String) = token in replaces || token in sinceStored
     }
+    private val stateLock = Any()
     private val locks = ConcurrentHashMap<String, Mutex>()
-    private val latest = ConcurrentHashMap<String, Latest>()
+    private val latest = HashMap<String, Latest>()
+    private val forgetGenerations = HashMap<String, Long>()
     private val serials = AtomicLong()
     /** Serializes [onRenewed] per environment, apart from [locks]. */
     private val storeLocks = ConcurrentHashMap<String, Mutex>()
-    /** Serial background persistence so callers get the renewed token immediately without waiting for vault I/O. */
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     /** Serial of the newest renewal stored per environment. */
-    private val stored = ConcurrentHashMap<String, Long>()
+    private val stored = HashMap<String, Long>()
     /** When a renewal last failed without a definite answer; an unexpired token is not renewed again before [RETRY_AFTER_MS]. */
-    private val failedAt = ConcurrentHashMap<String, Long>()
+    private val failedAt = HashMap<String, Long>()
 
     /** The newest token known for [environment]'s session: a renewal made through any caller, or [environment] itself. */
-    fun current(environment: SavedEnvironment): SavedEnvironment =
+    fun current(environment: SavedEnvironment): SavedEnvironment = synchronized(stateLock) {
+        currentLocked(environment)
+    }
+
+    private fun currentLocked(environment: SavedEnvironment): SavedEnvironment =
         latest[environment.id]?.takeIf { it.holds(environment.accessToken) }?.let { environment.withTokenOf(it.environment) } ?: environment
 
     /** True for a DPoP token within [RENEW_BEFORE_EXPIRY_MS] of its expiry (or past it). An unknown expiry renews only on rejection. */
@@ -118,7 +127,13 @@ class EnvironmentTokenRenewer(
     fun isExpired(environment: SavedEnvironment): Boolean = environment.accessTokenExpiresAtMillis?.let { it <= clockMillis() } == true
 
     /** Drops what this renewer knows of [environmentId]'s session (forgotten or paired again). */
-    fun forget(environmentId: String) { latest.remove(environmentId); failedAt.remove(environmentId) }
+    fun forget(environmentId: String) = synchronized(stateLock) {
+        forgetGenerations[environmentId] = (forgetGenerations[environmentId] ?: 0L) + 1L
+        latest.remove(environmentId)
+        failedAt.remove(environmentId)
+        stored.remove(environmentId)
+        Unit
+    }
 
     /**
      * A usable token for [environment], renewing at [base] (an identity-verified route) when it is due, or when
@@ -129,26 +144,43 @@ class EnvironmentTokenRenewer(
         if (environment.tokenType != AccessTokenType.DPoP) return environment
         var adopted: Latest? = null
         val result = locks.getOrPut(environment.id) { Mutex() }.withLock {
-            val current = current(environment)
             val now = clockMillis()
-            if (current.accessToken != rejectedToken) {
-                if (!renewalDue(current, now)) return@withLock current
-                // Due but still valid, and a renewal just failed: keep using it rather than retrying on every request.
-                if (!isExpired(current) && failedAt[environment.id]?.let { now - it in 0 until RETRY_AFTER_MS } == true) return@withLock current
+            val (current, gen, skipDueToCooldown) = synchronized(stateLock) {
+                val cur = currentLocked(environment)
+                val forgetGen = forgetGenerations[environment.id] ?: 0L
+                val skip = if (cur.accessToken != rejectedToken) {
+                    !renewalDue(cur, now) ||
+                        (!isExpired(cur) && failedAt[environment.id]?.let { now - it in 0 until RETRY_AFTER_MS } == true)
+                } else false
+                Triple(cur, forgetGen, skip)
             }
-            val renewed = try { current.withTokenOf(renew(current, base)) } catch (error: TokenRenewalUnavailable) {
-                failedAt[environment.id] = clockMillis(); throw error
+            if (skipDueToCooldown) return@withLock current
+            val renewed = try {
+                current.withTokenOf(renew(current, base))
+            } catch (error: TokenRenewalUnavailable) {
+                synchronized(stateLock) {
+                    if ((forgetGenerations[environment.id] ?: 0L) == gen) {
+                        failedAt[environment.id] = clockMillis()
+                    }
+                }
+                throw error
             }
-            failedAt.remove(environment.id)
-            val previous = latest[environment.id]?.takeIf { it.holds(environment.accessToken) }
-            val chain = (previous?.replaces.orEmpty() + environment.accessToken + current.accessToken).toList().takeLast(MAX_CHAIN).toSet()
-            val sinceStored = (previous?.sinceStored.orEmpty() + environment.accessToken + current.accessToken + renewed.accessToken).distinct()
-            // Adopted before the lock is released: every later caller sees this token, whether or not it is stored yet.
-            adopted = Latest(renewed, chain + renewed.accessToken, serials.incrementAndGet(), sinceStored).also { latest[environment.id] = it }
+            adopted = synchronized(stateLock) {
+                if ((forgetGenerations[environment.id] ?: 0L) != gen) {
+                    null
+                } else {
+                    failedAt.remove(environment.id)
+                    val previous = latest[environment.id]?.takeIf { it.holds(environment.accessToken) }
+                    val chain = (previous?.replaces.orEmpty() + environment.accessToken + current.accessToken).toList().takeLast(MAX_CHAIN).toSet()
+                    val sinceStored = (previous?.sinceStored.orEmpty() + environment.accessToken + current.accessToken + renewed.accessToken).distinct()
+                    // Adopted before the lock is released: every later caller sees this token, whether or not it is stored yet.
+                    Latest(renewed, chain + renewed.accessToken, serials.incrementAndGet(), sinceStored, gen).also { latest[environment.id] = it }
+                }
+            }
             renewed
         }
-        // No suspension point since the lock was released; persist asynchronously so callers immediately proceed with the renewed token.
-        adopted?.let { renewal -> storeScope.launch { store(environment.id, renewal) } }
+        // No suspension point since the lock was released, so even a caller cancelled right after [renew] reaches [store].
+        adopted?.let { store(environment.id, it) }
         return result
     }
 
@@ -158,18 +190,32 @@ class EnvironmentTokenRenewer(
      */
     private suspend fun store(environmentId: String, renewal: Latest) = withContext(NonCancellable) {
         storeLocks.getOrPut(environmentId) { Mutex() }.withLock {
-            val newest = latest[environmentId]?.takeIf { it.serial > renewal.serial && it.holds(renewal.environment.accessToken) } ?: renewal
-            if (newest.serial <= (stored[environmentId] ?: 0L)) return@withLock
+            val newest = synchronized(stateLock) {
+                if ((forgetGenerations[environmentId] ?: 0L) != renewal.forgetGeneration) {
+                    null
+                } else {
+                    val candidate = latest[environmentId]
+                        ?.takeIf { it.forgetGeneration == renewal.forgetGeneration && it.serial > renewal.serial && it.holds(renewal.environment.accessToken) }
+                        ?: renewal
+                    if (candidate.serial <= (stored[environmentId] ?: 0L)) null else candidate
+                }
+            } ?: return@withLock
             val token = newest.environment.accessToken
             val confirmed = try { storeRenewed(newest.environment, newest.replaces + newest.sinceStored - token) }
             catch (error: CancellationException) { throw error } catch (_: Exception) { false }
             // Not confirmed: the in-memory token still works, the stored one still renews the same session, and the next
             // store still replaces it because the chain keeps reaching back to it.
             if (!confirmed) return@withLock
-            stored[environmentId] = newest.serial
-            latest.computeIfPresent(environmentId) { _, it ->
-                val from = it.sinceStored.indexOf(token)
-                if (from > 0) Latest(it.environment, it.replaces, it.serial, it.sinceStored.drop(from)) else it
+            synchronized(stateLock) {
+                if ((forgetGenerations[environmentId] ?: 0L) != newest.forgetGeneration) return@synchronized
+                stored[environmentId] = maxOf(stored[environmentId] ?: 0L, newest.serial)
+                val current = latest[environmentId]
+                if (current != null && current.forgetGeneration == newest.forgetGeneration) {
+                    val from = current.sinceStored.indexOf(token)
+                    if (from > 0) {
+                        latest[environmentId] = Latest(current.environment, current.replaces, current.serial, current.sinceStored.drop(from), current.forgetGeneration)
+                    }
+                }
             }
         }
     }

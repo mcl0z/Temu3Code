@@ -1,5 +1,6 @@
 package com.tajchert.trefoil.ui.platform
 
+import android.animation.ValueAnimator
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.content.ActivityNotFoundException
@@ -14,7 +15,6 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import android.os.Build
 import android.os.SystemClock
-import android.provider.Settings
 import android.text.format.DateFormat
 import android.util.LruCache
 import android.content.res.Configuration
@@ -136,20 +136,10 @@ internal fun platformHasHardwareKeyboard(): Boolean =
     LocalConfiguration.current.keyboard == Configuration.KEYBOARD_QWERTY
 
 @Composable
-internal fun platformReducedMotion(): Boolean {
-    val context = LocalContext.current
-    val configuration = LocalConfiguration.current
-    return remember(context, configuration) {
-        runCatching { Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f }
-            .getOrDefault(false)
-    }
-}
+internal fun platformReducedMotion(): Boolean = !ValueAnimator.areAnimatorsEnabled()
 
-internal fun CompositionLocalConsumerModifierNode.platformIsReducedMotion(): Boolean {
-    val context = currentValueOf(LocalContext)
-    return runCatching { Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f }
-        .getOrDefault(false)
-}
+internal fun CompositionLocalConsumerModifierNode.platformIsReducedMotion(): Boolean =
+    !ValueAnimator.areAnimatorsEnabled()
 
 @Composable
 internal fun platformIs24HourFormat(): Boolean {

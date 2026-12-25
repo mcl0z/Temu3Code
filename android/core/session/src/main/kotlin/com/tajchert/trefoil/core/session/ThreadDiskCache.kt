@@ -14,6 +14,8 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -261,10 +263,18 @@ class ThreadDiskCache(
         var job: Job? = null
     }
 
-    private class RememberedWrite(val hash: String, val projectionRef: WeakReference<JsonObject>)
+    private class RememberedWrite(val hash: String, val projectionRef: WeakReference<JsonObject>, val revision: Long = 0L)
+    private class KeyWriteLock {
+        val mutex = Mutex()
+        var refs = 0
+    }
 
     private val lock = Any()
     private val pending = mutableMapOf<Pair<String, String>, Pending>()
+    /** Per-key mutexes serializing async disk writes so A->B->A out-of-order writes cannot leave stale data B on disk. */
+    private val keyWriteLocks = HashMap<Pair<String, String>, KeyWriteLock>()
+    /** Highest requested ticket revision per key so superseded writes bail out before serializing or writing. */
+    private val latestRequestedRevisions = HashMap<Pair<String, String>, Long>()
     /**
      * Content hash and weak reference of the window last written or read per thread (least recently used first, bounded
      * past any store's entries). A match skips a write only while the store still holds the entry, so an evicted thread
@@ -330,11 +340,15 @@ class ThreadDiskCache(
         val ticket = store.ticket(environmentId)
         val window = try { store.read(environmentId, threadId) } catch (error: CancellationException) { throw error } catch (_: Exception) { null }
         if (window == null) { synchronized(lock) { written.remove(key) }; return null }
+        if (!store.valid(environmentId, threadId, ticket)) return null
         val hash = contentHash(window.projection)
         // Checked in the same section that records it: a delete clears [written] after its store call too (see [forget]).
         synchronized(lock) {
             if (!store.valid(environmentId, threadId, ticket)) return null
-            written[key] = RememberedWrite(hash, WeakReference(window.projection))
+            val existing = written[key]
+            if (existing == null || ticket.revision >= existing.revision) {
+                written[key] = RememberedWrite(hash, WeakReference(window.projection), ticket.revision)
+            }
         }
         return window
     }
@@ -386,6 +400,7 @@ class ThreadDiskCache(
         synchronized(lock) {
             pending.keys.filter(matches).forEach { pending.remove(it)?.job?.cancel() }
             written.keys.removeAll(matches)
+            latestRequestedRevisions.keys.removeAll(matches)
         }
         attempt { delete() }
         synchronized(lock) { written.keys.removeAll(matches) }
@@ -396,6 +411,10 @@ class ThreadDiskCache(
         if (!persistable(key.first)) return Job().apply { complete() }
         val ticket = store.ticket(key.first)
         val window = try { capture() } catch (_: Exception) { null } ?: return Job().apply { complete() }
+        val windowKey = window.environmentId to window.threadId
+        synchronized(lock) {
+            latestRequestedRevisions[windowKey] = maxOf(latestRequestedRevisions[windowKey] ?: 0L, ticket.revision)
+        }
         return scope.launch { persist(window, ticket) }
     }
 
@@ -403,31 +422,67 @@ class ThreadDiskCache(
         if (!persistable(key.first)) return
         val ticket = store.ticket(key.first)
         val window = try { capture() } catch (_: Exception) { null } ?: return
+        val windowKey = window.environmentId to window.threadId
+        synchronized(lock) {
+            latestRequestedRevisions[windowKey] = maxOf(latestRequestedRevisions[windowKey] ?: 0L, ticket.revision)
+        }
         persist(window, ticket)
     }
 
     private suspend fun persist(window: CachedThreadWindow, ticket: ThreadDiskTicket) {
         val env = window.environmentId; val thread = window.threadId
         val key = env to thread
-        val remembered = synchronized(lock) { written[key] }
-        if (remembered != null && remembered.projectionRef.get() === window.projection) {
-            var present = false
-            if (attempt { present = store.contains(env, thread) } && present) return
+        val keyLock = synchronized(lock) {
+            keyWriteLocks.getOrPut(key) { KeyWriteLock() }.also { it.refs++ }
         }
-        val projectionBytes = ThreadDiskCodec.encodeProjection(window.projection)
-        val hash = ThreadDiskCodec.sha256Hex(projectionBytes)
-        val last = synchronized(lock) { written[key]?.hash }
-        var present = false
-        if (last == hash && attempt { present = store.contains(env, thread) } && present) {
-            synchronized(lock) {
-                if (written[key]?.hash == hash) written[key] = RememberedWrite(hash, WeakReference(window.projection))
+        try {
+            keyLock.mutex.withLock {
+                if (synchronized(lock) { ticket.revision < (latestRequestedRevisions[key] ?: 0L) }) return
+                if (!store.valid(env, thread, ticket)) return
+                val remembered = synchronized(lock) { written[key] }
+                if (remembered != null && remembered.projectionRef.get() === window.projection) {
+                    var present = false
+                    if (attempt { present = store.contains(env, thread) } && present) {
+                        synchronized(lock) {
+                            if (store.valid(env, thread, ticket) && written[key] === remembered) {
+                                written[key] = RememberedWrite(remembered.hash, remembered.projectionRef, maxOf(remembered.revision, ticket.revision))
+                            }
+                        }
+                        return
+                    }
+                }
+                if (!store.valid(env, thread, ticket)) return
+                val projectionBytes = ThreadDiskCodec.encodeProjection(window.projection)
+                val hash = ThreadDiskCodec.sha256Hex(projectionBytes)
+                val last = synchronized(lock) { written[key] }
+                var present = false
+                if (last?.hash == hash && attempt { present = store.contains(env, thread) } && present) {
+                    synchronized(lock) {
+                        if (store.valid(env, thread, ticket) && written[key]?.hash == hash) {
+                            written[key] = RememberedWrite(hash, WeakReference(window.projection), maxOf(last.revision, ticket.revision))
+                        }
+                    }
+                    return
+                }
+                if (synchronized(lock) { ticket.revision < (latestRequestedRevisions[key] ?: 0L) }) return
+                if (!store.valid(env, thread, ticket)) return
+                val (preparedGzip, rawJsonBytes) = ThreadDiskCodec.gzipWithProjection(window, projectionBytes)
+                if (synchronized(lock) { ticket.revision < (latestRequestedRevisions[key] ?: 0L) }) return
+                if (!store.valid(env, thread, ticket)) return
+                var stored = false
+                if (attempt { stored = store.writePrepared(window, ticket, preparedGzip, rawJsonBytes) } && stored) synchronized(lock) {
+                    val current = written[key]
+                    if (store.valid(env, thread, ticket) && (current == null || ticket.revision >= current.revision)) {
+                        written[key] = RememberedWrite(hash, WeakReference(window.projection), ticket.revision)
+                    }
+                }
             }
-            return
-        }
-        val (preparedGzip, rawJsonBytes) = ThreadDiskCodec.gzipWithProjection(window, projectionBytes)
-        var stored = false
-        if (attempt { stored = store.writePrepared(window, ticket, preparedGzip, rawJsonBytes) } && stored) synchronized(lock) {
-            if (store.valid(env, thread, ticket)) written[key] = RememberedWrite(hash, WeakReference(window.projection))
+        } finally {
+            synchronized(lock) {
+                if (--keyLock.refs == 0 && keyWriteLocks[key] === keyLock) {
+                    keyWriteLocks.remove(key)
+                }
+            }
         }
     }
 

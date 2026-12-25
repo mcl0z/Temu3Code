@@ -104,6 +104,7 @@ data class SwipeActions(
 )
 
 /** A swipe action as one row offers it: revealed strip label/icon and callback when armed on release. */
+@Immutable
 internal class RowSwipe(
     val label: String,
     val icon: ImageVector? = null,
@@ -329,6 +330,8 @@ internal fun SwipeableRow(
                         }
                     } ?: return@awaitEachGesture
                     val threshold = minOf(size.width / 3f, 120.dp.toPx())
+                    var armedSide = 0
+                    var armedSnapshot: RowSwipe? = null
                     fun move(to: Float) {
                         offset = to.coerceIn(
                             if (currentLeft == null) 0f else -size.width.toFloat(),
@@ -337,7 +340,14 @@ internal fun SwipeableRow(
                         val wasArmed = armed
                         val nowArmed = abs(offset) >= threshold
                         armed = nowArmed
-                        if (nowArmed && !wasArmed) {
+                        if (!nowArmed) {
+                            armedSide = 0
+                            armedSnapshot = null
+                        } else if (!wasArmed) {
+                            // Lock the action snapshot when crossing the threshold so mid-drag state shifts
+                            // cannot accidentally fire a different destructive action on release.
+                            armedSide = if (offset > 0f) 1 else -1
+                            armedSnapshot = if (armedSide > 0) currentRight else currentLeft
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             if (!animationsOff) {
                                 iconPulseJob?.cancel()
@@ -352,24 +362,35 @@ internal fun SwipeableRow(
                         }
                     }
                     slideBack?.cancel()
-                    move(start)
-                    val released = horizontalDrag(first.id) {
-                        move(offset + it.positionChange().x)
-                        it.consume()
-                    }
-                    if (released && armed) {
-                        (if (offset > 0) currentRight else currentLeft)?.run?.invoke()
-                    }
-                    armed = false
-                    slideBack = scope.launch {
-                        if (animationsOff) {
-                            offset = 0f
-                        } else {
-                            animate(
-                                initialValue = offset,
-                                targetValue = 0f,
-                                animationSpec = spring(dampingRatio = 0.82f, stiffness = 520f),
-                            ) { value, _ -> offset = value }
+                    var released = false
+                    try {
+                        move(start)
+                        released = horizontalDrag(first.id) {
+                            move(offset + it.positionChange().x)
+                            it.consume()
+                        }
+                        if (released && armed && armedSnapshot != null && armedSide != 0) {
+                            val liveAction = if (armedSide > 0) currentRight else currentLeft
+                            if (liveAction != null && liveAction.label == armedSnapshot?.label) {
+                                armedSnapshot?.run?.invoke()
+                            }
+                        }
+                    } finally {
+                        armed = false
+                        armedSide = 0
+                        armedSnapshot = null
+                        if (offset != 0f) {
+                            slideBack = scope.launch {
+                                if (animationsOff) {
+                                    offset = 0f
+                                } else {
+                                    animate(
+                                        initialValue = offset,
+                                        targetValue = 0f,
+                                        animationSpec = spring(dampingRatio = 0.82f, stiffness = 520f),
+                                    ) { value, _ -> offset = value }
+                                }
+                            }
                         }
                     }
                 }

@@ -40,4 +40,13 @@ class AttachmentUploadsTest {
         assertFalse(isValidAttachmentId("../bad"))
         assertFalse(isValidAttachmentId(""))
     }
+
+    @Test fun truncationPreservesSurrogatePairBoundaries() {
+        val sanitized = sanitizeAttachmentFileName("a".repeat(254) + "\uD83D\uDE80")
+        assertEquals(254, sanitized.length)
+        assertFalse(sanitized.last().isHighSurrogate())
+
+        val htmlName = htmlRenderFileName("a".repeat(119) + "\uD83D\uDE80")
+        assertEquals("a".repeat(119) + ".html", htmlName)
+    }
 }

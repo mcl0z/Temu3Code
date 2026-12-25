@@ -97,24 +97,44 @@ fun detectPastedSecrets(text: String): PastedSecrets? {
 
 // The shortest recognized key is longer than this, so typing never pays for detection.
 private const val MIN_INSERT = 20
+private const val WRAPPER_PUNCTUATION = "()[]{}\"'<>"
+private val EXPORT_PREFIX = Regex("""(?:^|[\r\n])([ \t]*export[ \t]+)$""")
 
 /** T3 `pastedSecretsInEdit`: the recognized keys one edit inserted, for a field that reports a paste only as a text change. */
 fun pastedSecretsInEdit(previous: String, next: String): PastedSecretEdit? {
-    if (next.length < MIN_INSERT) return null
+    if (next.length < MIN_INSERT || previous == next) return null
     var prefix = 0
     while (prefix < previous.length && prefix < next.length && previous[prefix] == next[prefix]) prefix++
     var suffix = 0
     while (suffix < previous.length - prefix && suffix < next.length - prefix && previous[previous.length - 1 - suffix] == next[next.length - 1 - suffix]) suffix++
-    // A replaced selection counts what was inserted, not how much the text grew.
-    if (next.length - suffix - prefix < MIN_INSERT) return null
+    val rawStart = prefix
+    val rawEnd = next.length - suffix
+    // Pure deletions or short keystrokes cannot insert a recognized secret.
+    if (rawEnd <= rawStart || rawEnd - rawStart < MIN_INSERT) return null
     // Keys are whole tokens; an insert sharing letters with its neighbours must not lose them.
     fun word(index: Int) = index in next.indices && !isJsWhitespace(next[index])
-    var start = prefix
-    var end = next.length - suffix
+    var start = rawStart
+    var end = rawEnd
     if (word(start)) while (word(start - 1)) start--
     if (word(end - 1)) while (word(end)) end++
-    val paste = detectPastedSecrets(next.substring(start, end)) ?: return null
-    return PastedSecretEdit(start, end, paste.secrets, paste.text)
+    // Include a leading `export ` when pasting the assignment after it on the same line.
+    if (start > 0 && next[start - 1].let { it == ' ' || it == '\t' }) {
+        val exportMatch = EXPORT_PREFIX.find(next.substring(0, start))
+        if (exportMatch != null) {
+            val withExportStart = exportMatch.groups[1]!!.range.first
+            val withExport = detectPastedSecrets(next.substring(withExportStart, end))
+            if (withExport != null) return PastedSecretEdit(withExportStart, end, withExport.secrets, withExport.text)
+        }
+    }
+    val paste = detectPastedSecrets(next.substring(start, end))
+    if (paste != null) return PastedSecretEdit(start, end, paste.secrets, paste.text)
+    // Do not let surrounding wrapper punctuation hide an exact pasted secret.
+    val onlyWrappersAdded = (start < rawStart || end > rawEnd) &&
+        (start until rawStart).all { next[it] in WRAPPER_PUNCTUATION } &&
+        (rawEnd until end).all { next[it] in WRAPPER_PUNCTUATION }
+    if (!onlyWrappersAdded) return null
+    val rawPaste = detectPastedSecrets(next.substring(rawStart, rawEnd)) ?: return null
+    return PastedSecretEdit(rawStart, rawEnd, rawPaste.secrets, rawPaste.text)
 }
 
 private const val MAX_NAME_CHARS = 64

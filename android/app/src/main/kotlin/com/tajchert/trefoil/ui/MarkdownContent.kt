@@ -72,6 +72,20 @@ import kotlin.math.roundToInt
 
 private val fenceRegex = Regex("^(`{3,}|~{3,})(.*)$")
 
+/** CommonMark fenced code block marker: only 0..3 leading spaces allowed (tabs / 4+ spaces are indented code). */
+private fun matchCodeFence(line: String): MatchResult? {
+    var spaces = 0
+    while (spaces < line.length && line[spaces] == ' ') {
+        spaces++
+        if (spaces > 3) return null
+    }
+    if (spaces >= line.length) return null
+    val first = line[spaces]
+    if (first != '`' && first != '~') return null
+    val rest = line.substring(spaces)
+    return if (rest.startsWith("```") || rest.startsWith("~~~")) fenceRegex.matchEntire(rest) else null
+}
+
 internal data class MarkdownBlock(val text: String, val code: Boolean = false, val language: String = "", val closed: Boolean = true)
 internal data class MarkdownBlockSlice(val block: MarkdownBlock, val nextOffset: Int)
 
@@ -102,17 +116,18 @@ internal fun markdownBlocksWithOffsets(text: String): List<MarkdownBlockSlice> {
             lineEnd + 1
         }
         val line = text.substring(pos, lineEnd)
-        val trimmed = line.trimStart()
-        // Only a line that starts with a fence character can be a fence; skip the regex for every other line.
-        val fence = if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) fenceRegex.matchEntire(trimmed) else null
+        val fence = matchCodeFence(line)
         val marker = fence?.groupValues?.get(1)
-        if (!code && marker != null) {
+        val info = fence?.groupValues?.get(2).orEmpty()
+        // CommonMark: backtick opening fence info strings must not contain backticks (otherwise it's inline code).
+        val validOpening = marker != null && (marker.first() == '~' || !info.contains('`'))
+        if (!code && validOpening) {
             flush(pos, blockClosed = true)
             code = true
-            fenceCharacter = marker.first()
+            fenceCharacter = marker!!.first()
             fenceLength = marker.length
-            language = fence.groupValues[2].trim()
-        } else if (code && marker != null && marker.first() == fenceCharacter && marker.length >= fenceLength && fence.groupValues[2].isBlank()) {
+            language = info.trim()
+        } else if (code && marker != null && marker.first() == fenceCharacter && marker.length >= fenceLength && info.isBlank()) {
             flush(nextPos, blockClosed = true)
             code = false
             language = ""
@@ -146,14 +161,15 @@ internal fun hasUnclosedCodeFence(text: String): Boolean {
         } else {
             lineEnd + 1
         }
-        val line = text.substring(pos, lineEnd).trimStart()
-        val fence = if (line.startsWith("```") || line.startsWith("~~~")) fenceRegex.matchEntire(line) else null
+        val fence = matchCodeFence(text.substring(pos, lineEnd))
         val marker = fence?.groupValues?.get(1)
-        if (!code && marker != null) {
+        val info = fence?.groupValues?.get(2).orEmpty()
+        val validOpening = marker != null && (marker.first() == '~' || !info.contains('`'))
+        if (!code && validOpening) {
             code = true
-            fenceCharacter = marker.first()
+            fenceCharacter = marker!!.first()
             fenceLength = marker.length
-        } else if (code && marker != null && marker.first() == fenceCharacter && marker.length >= fenceLength && fence.groupValues[2].isBlank()) {
+        } else if (code && marker != null && marker.first() == fenceCharacter && marker.length >= fenceLength && info.isBlank()) {
             code = false
         }
         if (!hasNewline) break
@@ -200,22 +216,55 @@ private val quoteRegex = Regex("^\\s{0,3}>\\s?(.*)$")
 private val taskRegex = Regex("^\\[([ xX])]\\s+(.*)$")
 private val separatorCell = Regex("^:?-+:?$")
 
-/** Splits a table row on unescaped pipes; `\|` becomes a literal pipe inside the cell. */
+/** Splits a table row on unescaped pipes outside paired inline backtick spans; `\|` becomes a literal pipe. */
 internal fun splitTableRow(line: String): List<String> {
     var s = line.trim()
     if (s.startsWith("|")) s = s.substring(1)
-    if (s.endsWith("|") && !s.endsWith("\\|")) s = s.dropLast(1)
+    if (s.endsWith("|") && !isEscapedAt(s, s.lastIndex)) s = s.dropLast(1)
     val cells = mutableListOf<String>()
     val cell = StringBuilder()
     var i = 0
+    var openTickLen = 0
     while (i < s.length) {
         val ch = s[i]
-        if (ch == '\\' && i + 1 < s.length && s[i + 1] == '|') { cell.append('|'); i += 2; continue }
-        if (ch == '|') { cells += cell.toString().trim(); cell.clear() } else cell.append(ch)
+        if (ch == '\\' && i + 1 < s.length && s[i + 1] == '|') {
+            cell.append('|')
+            i += 2
+            continue
+        }
+        if (ch == '`') {
+            var runEnd = i
+            while (runEnd < s.length && s[runEnd] == '`') runEnd++
+            val runLen = runEnd - i
+            if (openTickLen == 0) {
+                openTickLen = runLen
+            } else if (runLen == openTickLen) {
+                openTickLen = 0
+            }
+            cell.append(s, i, runEnd)
+            i = runEnd
+            continue
+        }
+        if (ch == '|' && openTickLen == 0) {
+            cells += cell.toString().trim()
+            cell.clear()
+        } else {
+            cell.append(ch)
+        }
         i++
     }
     cells += cell.toString().trim()
     return cells
+}
+
+private fun isEscapedAt(text: String, index: Int): Boolean {
+    var slashes = 0
+    var pos = index - 1
+    while (pos >= 0 && text[pos] == '\\') {
+        slashes++
+        pos--
+    }
+    return slashes % 2 == 1
 }
 
 private fun isTableStart(lines: List<String>, i: Int): Boolean {
@@ -605,6 +654,9 @@ private val codeHighlightLiterals = setOf("true", "false", "null", "nil", "None"
 private val codeTokenRegex = Regex(
     """(//[^\n]*|/\*[\s\S]*?\*/|#[^\n]*)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\\n])*`)|(@[A-Za-z_]\w*)|(\b\d+(?:\.\d+)?(?:[uUlLfF]*)\b)|(\b[A-Za-z_]\w*\b)"""
 )
+private val codeTokenNoHashCommentRegex = Regex(
+    """(//[^\n]*|/\*[\s\S]*?\*/)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\\n])*`)|(@[A-Za-z_]\w*|#[ \t]*[A-Za-z_]\w*)|(\b\d+(?:\.\d+)?(?:[uUlLfF]*)\b)|(\b[A-Za-z_]\w*\b)"""
+)
 
 private val hashCommentLanguages = setOf(
     "py", "python", "sh", "bash", "zsh", "shell", "yaml", "yml", "toml", "ruby", "rb", "dockerfile", "makefile", "",
@@ -618,12 +670,12 @@ internal fun highlightCodeBlock(code: String, language: String, c: TrefoilColors
     val numberColor = Color(if (c.isDark) 0xFFF5C26B else 0xFFB45309)
     val typeColor = Color(if (c.isDark) 0xFF7DD3FC else 0xFF0369A1)
     val annotationColor = Color(if (c.isDark) 0xFFF4B55B else 0xFF955700)
-    val hashIsComment = language.lowercase() in hashCommentLanguages
+    val hashIsComment = language.lowercase(java.util.Locale.ROOT) in hashCommentLanguages
+    val tokenRegex = if (hashIsComment) codeTokenRegex else codeTokenNoHashCommentRegex
     return buildAnnotatedString {
         var cursor = 0
-        codeTokenRegex.findAll(code).forEach { m ->
+        tokenRegex.findAll(code).forEach { m ->
             val raw = m.value
-            if (m.groups[1] != null && raw.startsWith("#") && !hashIsComment) return@forEach
             if (m.range.first > cursor) append(code.substring(cursor, m.range.first))
             val style = when {
                 m.groups[1] != null -> SpanStyle(color = commentColor, fontStyle = FontStyle.Italic)
@@ -883,7 +935,7 @@ private val markdownCodeLanguages = setOf("md", "markdown", "gfm")
 
 /** Matches fenced code blocks declaring Markdown content (`md`, `markdown`, `gfm`, case-insensitive). */
 internal fun isMarkdownCodeLanguage(lang: String?): Boolean {
-    val token = lang?.trim()?.substringBefore(' ')?.substringBefore(':')?.lowercase().orEmpty()
+    val token = lang?.trim()?.substringBefore(' ')?.substringBefore(':')?.lowercase(java.util.Locale.ROOT).orEmpty()
     return token in markdownCodeLanguages
 }
 
@@ -1418,9 +1470,9 @@ private fun MdTable(
     val cellStyle = TrefoilType.message.copy(fontSize = 13.5.sp, lineHeight = 19.sp)
     val shouldCollapse = table.rows.size > TABLE_COLLAPSE_THRESHOLD
     val firstRowDigest = table.rows.firstOrNull()?.joinToString("\u0000").orEmpty()
-    val rowCountKey = table.rows.size
-    val tableKey = remember(table.header, cols, rowCountKey, firstRowDigest) {
-        "${table.header.joinToString("\u0000")}:$cols:$rowCountKey:${firstRowDigest.hashCode()}"
+    // Exclude table.rows.size so streaming new rows never resets the user's expanded state.
+    val tableKey = remember(table.header, cols, firstRowDigest) {
+        "${table.header.joinToString("\u0000")}:$cols:${firstRowDigest.hashCode()}"
     }
     var expanded by rememberSaveable(tableKey) { mutableStateOf(false) }
     val isCollapsed = shouldCollapse && !expanded

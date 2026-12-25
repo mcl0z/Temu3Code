@@ -26,11 +26,14 @@ class PendingAnswerTest {
         appLanguageOverride = savedLanguage
     }
 
-    @Test fun answerModeUsesTheFirstAnswerableRequest() {
+    @Test fun answerModeLeavesComposerIntactAndIsAnswerableFiltersRequests() {
         val approval = RuntimeRequest("a", "Run command")
         val unsupported = RuntimeRequest("u", "Elsewhere", questions = listOf(free), canApprove = false)
+        assertFalse(approval.isAnswerable())
+        assertFalse(unsupported.isAnswerable())
+        assertTrue(two.isAnswerable())
         assertNull(answerModeRequest(listOf(approval, unsupported)))
-        assertEquals("r", answerModeRequest(listOf(approval, unsupported, two))?.id)
+        assertNull(answerModeRequest(listOf(approval, unsupported, two)))
     }
 
     @Test fun typedTextAnswersTheActiveQuestionAndNextMovesOn() {
@@ -141,5 +144,53 @@ class PendingAnswerTest {
         val drafts = mapOf("r" to PendingAnswerDraft(mapOf("q2" to listOf("dev")), mapOf("q1" to "Name"), "q2"), "s" to PendingAnswerDraft())
         val saved = with(PendingAnswerDraftsSaver) { SaverScope { true }.save(drafts) }!!
         assertEquals(drafts, PendingAnswerDraftsSaver.restore(saved))
+    }
+
+    @Test fun submitAndSubmitDirectReleaseClaimOnSynchronousFailure() {
+        val single = RuntimeRequest("r1", "Q", questions = listOf(pick))
+        val controller = PendingAnswerController(mapOf("r1" to PendingAnswerDraft().toggled(pick, "main")))
+        assertThrows(IllegalStateException::class.java) {
+            controller.submit(single, canSend = true, answersPending = emptySet()) { _, _, _ ->
+                throw IllegalStateException("offline")
+            }
+        }
+        assertTrue(controller.canAnswer("r1", canSend = true, answersPending = emptySet()))
+        assertFalse("r1" in controller.claimed)
+        assertFalse("r1" in controller.submitted)
+
+        assertThrows(IllegalStateException::class.java) {
+            controller.submitDirect("r2", mapOf("q2" to listOf("dev")), emptyMap(), canSend = true, answersPending = emptySet()) { _, _, _ ->
+                throw IllegalStateException("rejected")
+            }
+        }
+        assertTrue(controller.canAnswer("r2", canSend = true, answersPending = emptySet()))
+        assertFalse("r2" in controller.claimed)
+    }
+
+    @Test fun expiredClaimReleasesWhenPendingNeverConfirms() {
+        var now = 1_000L
+        val controller = PendingAnswerController(clockMs = { now })
+        controller.submitDirect("r1", mapOf("q2" to listOf("main")), emptyMap(), canSend = true, answersPending = emptySet()) { _, _, _ -> }
+        assertFalse(controller.canAnswer("r1", canSend = true, answersPending = emptySet()))
+        assertEquals(PENDING_ANSWER_CLAIM_TIMEOUT_MS, controller.nextClaimExpiryDelayMs(nowMs = now))
+
+        now += PENDING_ANSWER_CLAIM_TIMEOUT_MS - 1L
+        controller.releaseExpiredClaims(nowMs = now)
+        assertFalse(controller.canAnswer("r1", canSend = true, answersPending = emptySet()))
+
+        now += 1L
+        controller.releaseExpiredClaims(nowMs = now)
+        assertTrue(controller.canAnswer("r1", canSend = true, answersPending = emptySet()))
+        assertNull(controller.nextClaimExpiryDelayMs(nowMs = now))
+    }
+
+    @Test fun pendingSetTakesOverClaimAndAllowsReattemptAfterServerClearsPending() {
+        var now = 5_000L
+        val controller = PendingAnswerController(clockMs = { now })
+        controller.submitDirect("r1", mapOf("q2" to listOf("main")), emptyMap(), canSend = true, answersPending = emptySet()) { _, _, _ -> }
+        controller.onPendingUpdated(setOf("r1"))
+        assertFalse("r1" in controller.claimed)
+        assertFalse(controller.canAnswer("r1", canSend = true, answersPending = setOf("r1")))
+        assertTrue(controller.canAnswer("r1", canSend = true, answersPending = emptySet()))
     }
 }

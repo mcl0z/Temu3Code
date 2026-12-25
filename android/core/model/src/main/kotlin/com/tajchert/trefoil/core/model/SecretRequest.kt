@@ -41,9 +41,13 @@ data class SecretRequest(
 /** User answer sent over `secrets.answerRequest`. */
 sealed interface SecretRequestAnswer {
     /** Single-value card answer. */
-    data class SaveSecret(val secret: String) : SecretRequestAnswer
+    data class SaveSecret(val secret: String) : SecretRequestAnswer {
+        override fun toString() = "SaveSecret(secret=<redacted>)"
+    }
     /** Multi-field card answer keyed by [SecretRequestField.name]. */
-    data class SaveValues(val values: Map<String, String>) : SecretRequestAnswer
+    data class SaveValues(val values: Map<String, String>) : SecretRequestAnswer {
+        override fun toString() = "SaveValues(keys=${values.keys})"
+    }
     /** User declined to provide the secret. */
     data object Decline : SecretRequestAnswer
 }
@@ -60,6 +64,16 @@ private val REASON_LINK_REGEX = Regex(
 )
 
 private val TRAILING_EMPHASIS_REGEX = Regex("""(\*{1,3}|_{1,3})$""")
+
+private class EmphasisPatterns(val opener: Regex, val closed: Regex)
+
+private val EMPHASIS_PATTERNS = listOf("*", "**", "***", "_", "__", "___").associateWith { run ->
+    val escaped = Regex.escape(run)
+    EmphasisPatterns(
+        opener = Regex("""(?:^|[\s(*_])$escaped(?=\S|$)"""),
+        closed = Regex("""\S$escaped(?:[\s.,;:!?)]|$)"""),
+    )
+}
 
 /** Only http(s) with a non-empty host, so an agent cannot make the card open another scheme. */
 fun parseSecretRequestPageUrl(raw: String): SecretRequestLink? {
@@ -85,10 +99,10 @@ private fun trimTrailingPunctuation(link: String): String {
 
 private fun trimTrailingEmphasis(link: String, before: String): String {
     val run = TRAILING_EMPHASIS_REGEX.find(link)?.groupValues?.getOrNull(1) ?: return link
-    val escaped = Regex.escape(run)
-    val opener = Regex("""(?:^|[\s(*_])$escaped(?=\S|$)""").findAll(before).lastOrNull() ?: return link
+    val patterns = EMPHASIS_PATTERNS[run] ?: return link
+    val opener = patterns.opener.findAll(before).lastOrNull() ?: return link
     val afterOpener = before.substring(opener.range.last + 1)
-    val closed = Regex("""\S$escaped(?:[\s.,;:!?)]|$)""").containsMatchIn(afterOpener)
+    val closed = patterns.closed.containsMatchIn(afterOpener)
     return if (closed) link else trimTrailingPunctuation(link.dropLast(run.length))
 }
 

@@ -73,31 +73,59 @@ internal fun AskQuestionCard(
     onAnswer: ((String, Map<String, List<String>>, Map<String, String>) -> Unit)? = null,
     draft: PendingAnswerDraft = PendingAnswerDraft(),
     onDraft: ((PendingAnswerDraft) -> PendingAnswerDraft) -> Unit = {},
+    stateScopeKey: String? = null,
 ) {
     val questions = request.questions
     if (questions.isEmpty()) return
 
     val c = Tf.colors
     val wide = LocalConversationLayout.current.wide
+    val activeThreadId = LocalActiveThreadId.current
+    val questionsSignature = remember(questions) { questions.joinToString("|") { it.id } }
+    val saveKey = "${stateScopeKey.orEmpty()}:${activeThreadId.orEmpty()}:${request.id}:$questionsSignature"
     val border = if (wide && request.canApprove) {
         BorderStroke(1.5.dp, c.amber.copy(alpha = 0.45f))
     } else {
         BorderStroke(1.dp, c.line)
     }
 
-    var selectedOptionsByQuestion by rememberSaveable(request.id) {
+    var selectedOptionsByQuestion by rememberSaveable(saveKey) {
         mutableStateOf<Map<String, List<String>>>(draft.selections)
     }
-    var customAnswersByQuestion by rememberSaveable(request.id) {
+    var customAnswersByQuestion by rememberSaveable(saveKey) {
         val seeded = questions.mapNotNull { q -> q.initialAnswer?.takeIf { it.isNotBlank() }?.let { q.id to it } }.toMap()
         mutableStateOf(seeded + draft.custom)
     }
-    var customExpandedByQuestion by rememberSaveable(request.id) {
+    var customExpandedByQuestion by rememberSaveable(saveKey) {
         mutableStateOf<Map<String, Boolean>>(emptyMap())
     }
-    var questionIndex by rememberSaveable(request.id) { mutableStateOf(0) }
-    var collapsed by rememberSaveable(request.id) { mutableStateOf(false) }
-    var autoAdvanceToken by remember { mutableStateOf(0) }
+    var questionIndex by rememberSaveable(saveKey) { mutableStateOf(0) }
+    var collapsed by rememberSaveable(saveKey) { mutableStateOf(false) }
+    var autoAdvanceToken by remember(saveKey) { mutableStateOf(0) }
+    var lastSyncedDraft by remember(saveKey) { mutableStateOf(draft) }
+
+    LaunchedEffect(draft, saveKey) {
+        if (draft == lastSyncedDraft) return@LaunchedEffect
+        lastSyncedDraft = draft
+        if (draft.selections != selectedOptionsByQuestion) {
+            selectedOptionsByQuestion = draft.selections
+        }
+        val mergedCustom = LinkedHashMap<String, String>()
+        questions.forEach { q ->
+            val fromDraft = draft.custom[q.id]
+            if (fromDraft != null) {
+                if (fromDraft.isNotEmpty()) mergedCustom[q.id] = fromDraft
+            } else {
+                val seeded = q.initialAnswer?.takeIf { it.isNotBlank() }
+                if (seeded != null && draft.selections[q.id].isNullOrEmpty() && q.id in customAnswersByQuestion) {
+                    mergedCustom[q.id] = customAnswersByQuestion[q.id].orEmpty()
+                }
+            }
+        }
+        if (mergedCustom != customAnswersByQuestion) {
+            customAnswersByQuestion = mergedCustom
+        }
+    }
 
     val activeIndex = questionIndex.coerceIn(0, questions.lastIndex)
     val activeQuestion = questions[activeIndex]
@@ -203,10 +231,16 @@ internal fun AskQuestionCard(
         }
     }
 
+    var isTypingInCustomField by remember(saveKey) { mutableStateOf(false) }
+    LaunchedEffect(activeQuestion.id, collapsed) {
+        isTypingInCustomField = false
+    }
+
     fun handleOptionClick(question: Question, option: String) {
         if (!enabled) return
         if (!question.multiple && !isMultiQuestion) {
             // Single-question single-select: immediate submit keeps quick-reply ergonomics & tests snappy.
+            isTypingInCustomField = false
             selectedOptionsByQuestion = selectedOptionsByQuestion + (question.id to listOf(option))
             customExpandedByQuestion = customExpandedByQuestion + (question.id to false)
             customAnswersByQuestion = customAnswersByQuestion - question.id
@@ -224,6 +258,7 @@ internal fun AskQuestionCard(
             selectedOptionsByQuestion = selectedOptionsByQuestion + (question.id to next)
             onDraft { draftNow -> draftNow.copy(selections = draftNow.selections + (question.id to next)) }
         } else {
+            isTypingInCustomField = false
             selectedOptionsByQuestion = selectedOptionsByQuestion + (question.id to listOf(option))
             customExpandedByQuestion = customExpandedByQuestion + (question.id to false)
             customAnswersByQuestion = customAnswersByQuestion - question.id
@@ -233,8 +268,6 @@ internal fun AskQuestionCard(
             }
         }
     }
-
-    var isTypingInCustomField by remember { mutableStateOf(false) }
 
     val useTitleInBody = request.title.isNotBlank() &&
         !request.title.equals("Question", ignoreCase = true) &&
@@ -347,8 +380,12 @@ internal fun AskQuestionCard(
                                 if (!enabled) return@AskQuestionStepBody
                                 val nextOpen = !customExpanded
                                 customExpandedByQuestion = customExpandedByQuestion + (q.id to nextOpen)
+                                if (!nextOpen) {
+                                    isTypingInCustomField = false
+                                }
                                 if (nextOpen && !q.multiple) {
                                     selectedOptionsByQuestion = selectedOptionsByQuestion - q.id
+                                    onDraft { current -> current.copy(selections = current.selections - q.id) }
                                     autoAdvanceToken = 0
                                 }
                             },
@@ -364,8 +401,9 @@ internal fun AskQuestionCard(
                                 }
                             },
                             onClearCustom = {
+                                isTypingInCustomField = false
                                 customAnswersByQuestion = customAnswersByQuestion - q.id
-                                onDraft { current -> current.copy(custom = current.custom + (q.id to "")) }
+                                onDraft { current -> current.copy(custom = current.custom - q.id) }
                                 if (q.options.isNotEmpty()) {
                                     customExpandedByQuestion = customExpandedByQuestion + (q.id to false)
                                 }
@@ -908,9 +946,18 @@ private fun CustomAnswerInputBox(
     val focusRequester = remember { FocusRequester() }
     var focused by remember { mutableStateOf(false) }
 
+    val latestOnFocusChange by rememberUpdatedState(onFocusChange)
     LaunchedEffect(autoFocus) {
         if (autoFocus && enabled) {
             runCatching { focusRequester.requestFocus() }
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            if (focused) {
+                focused = false
+            }
+            latestOnFocusChange(false)
         }
     }
 
@@ -956,7 +1003,7 @@ private fun CustomAnswerInputBox(
                     .focusRequester(focusRequester)
                     .onFocusChanged { state ->
                         focused = state.isFocused
-                        onFocusChange(state.isFocused)
+                        latestOnFocusChange(state.isFocused)
                     }
                     .testTag("ask-question-custom-input"),
             )

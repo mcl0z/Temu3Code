@@ -47,9 +47,11 @@ fun isPrivateLanAddress(host: String): Boolean {
     return octets[0] == 10 || (octets[0] == 172 && octets[1] in 16..31) || (octets[0] == 192 && octets[1] == 168)
 }
 
+private val PAIRING_LABEL_PREFIX = Regex("^(Pairing URL:|App link:)\\s*", RegexOption.IGNORE_CASE)
+
 fun parsePairingLink(value: String): PairingTarget {
     try {
-        var input = value.trim().replaceFirst(Regex("^(Pairing URL:|App link:)\\s*", RegexOption.IGNORE_CASE), "")
+        var input = value.trim().replaceFirst(PAIRING_LABEL_PREFIX, "")
         var uri = URI(input)
         fun parameter(query: String?, name: String): String? = query?.split('&')?.firstNotNullOfOrNull { part ->
             val key = URLDecoder.decode(part.substringBefore('='), "UTF-8")

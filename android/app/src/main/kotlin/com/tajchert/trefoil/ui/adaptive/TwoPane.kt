@@ -20,7 +20,6 @@ import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -47,6 +46,7 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -132,13 +132,28 @@ internal fun TfTwoPane(
     val startModifier = Modifier.onFocusChanged { startHasFocus = it.hasFocus }.then(
         if (hidden) Modifier.clearAndSetSemantics {}.focusProperties { onEnter = { cancelFocusChange() } }.focusGroup() else Modifier,
     ).then(if (isAnimatingWidth) Modifier.clipToBounds() else Modifier)
+    val contentModifier = Modifier
+        .fillMaxHeight()
+        .layout { measurable, constraints ->
+            val fixedWidth = if (isAnimatingWidth) stableContentWidth.roundToPx().coerceAtLeast(0) else null
+            val childConstraints = if (fixedWidth != null) {
+                constraints.copy(minWidth = fixedWidth, maxWidth = fixedWidth)
+            } else {
+                constraints
+            }
+            val placeable = measurable.measure(childConstraints)
+            val layoutWidth = if (fixedWidth != null && constraints.hasBoundedWidth) {
+                constraints.maxWidth
+            } else {
+                placeable.width
+            }
+            layout(layoutWidth, placeable.height) {
+                placeable.placeRelative(0, 0)
+            }
+        }
     Layout(content = {
         Box(startModifier) {
-            if (isAnimatingWidth) {
-                Box(Modifier.requiredWidth(stableContentWidth).fillMaxHeight()) { start() }
-            } else {
-                start()
-            }
+            Box(contentModifier) { start() }
         }
         Box { end() }
         if (divider) PaneDivider(state, defaultStartWidth, minStartWidth, maxStart, collapseBelow, locked, dividerLabel, onCollapsedChange, dividerTraversalIndex)

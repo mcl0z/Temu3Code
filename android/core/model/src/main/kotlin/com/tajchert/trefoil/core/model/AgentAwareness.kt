@@ -129,8 +129,9 @@ fun agentAlertStep(
         return AgentAlertStep(track, recheckAtMillis = due?.coerceAtLeast(now + STALE_RECHECK_MS))
     }
 
-    val children = waitingChildren(threads)
-    val requests = pendingRequests(threads)
+    val byId = indexThreadsById(threads)
+    val children = waitingChildren(threads, byId)
+    val requests = pendingRequests(threads, byId)
     val phases = LinkedHashMap<String, AwarenessPhase>()
     val worked = HashSet<String>()
     val runs = LinkedHashMap<String, AgentRun>()
@@ -143,7 +144,7 @@ fun agentAlertStep(
     val alertedAttention = LinkedHashMap<String, AgentAttention>()
     val alerts = ArrayList<AgentAlert>()
     val clear = LinkedHashSet<String>()
-    for (row in threads.distinctBy { it.id }) {
+    for (row in byId.values) {
         val id = row.id
         val child = children[id]
         val phase = awarenessOf(row, child?.kind)
@@ -235,16 +236,16 @@ fun agentAlertStep(
  * during a run count as working. Alerts kept across a connection loss stay when they still apply, else they are cleared.
  */
 private fun adopt(track: AgentAlertTrack, threads: List<ThreadSummary>): Pair<AgentAlertTrack, Set<String>> {
-    val children = waitingChildren(threads)
-    val requests = pendingRequests(threads)
+    val byId = indexThreadsById(threads)
+    val children = waitingChildren(threads, byId)
+    val requests = pendingRequests(threads, byId)
     val phases = LinkedHashMap<String, AwarenessPhase>()
     val attention = LinkedHashMap<String, AgentAttention>()
     val worked = HashSet<String>()
     val runs = LinkedHashMap<String, AgentRun>()
-    val rows = HashMap<String, ThreadSummary>()
-    for (row in threads.distinctBy { it.id }) {
+    val rows = byId
+    for (row in byId.values) {
         runs[row.id] = AgentRun(row.latestRunId, row.latestRunCompletedAt)
-        rows[row.id] = row
         val child = children[row.id]
         val phase = awarenessOf(row, child?.kind) ?: continue
         phases[row.id] = phase
@@ -348,14 +349,18 @@ private fun ThreadSummary.subagentUserWait(): SubagentUserWait? {
 
 private class WaitingChild(val kind: String, val requestId: String?, val updatedAt: Long)
 
+private fun indexThreadsById(threads: List<ThreadSummary>): LinkedHashMap<String, ThreadSummary> {
+    val byId = LinkedHashMap<String, ThreadSummary>(threads.size)
+    for (thread in threads) byId.putIfAbsent(thread.id, thread)
+    return byId
+}
+
 /**
  * Top-level thread id to its newest waiting subagent (relay `currentSubagentRequestFor`). A child maps to the
  * ancestor reached by walking `parentThreadId` through subagents and side chats; a missing parent or a cycle drops
  * it. Among several, the newest `updatedAt` wins and the first listed breaks ties.
  */
-private fun waitingChildren(threads: List<ThreadSummary>): Map<String, WaitingChild> {
-    val byId = HashMap<String, ThreadSummary>()
-    threads.forEach { byId.putIfAbsent(it.id, it) }
+private fun waitingChildren(threads: List<ThreadSummary>, byId: Map<String, ThreadSummary> = indexThreadsById(threads)): Map<String, WaitingChild> {
     val newest = HashMap<String, WaitingChild>()
     for (child in threads) {
         val wait = child.subagentUserWait() ?: continue
@@ -369,9 +374,7 @@ private fun waitingChildren(threads: List<ThreadSummary>): Map<String, WaitingCh
 }
 
 /** Top-level thread id to every pending request id that may decide its phase: its own and those of all its waiting subagents. */
-private fun pendingRequests(threads: List<ThreadSummary>): Map<String, Set<String>> {
-    val byId = HashMap<String, ThreadSummary>()
-    threads.forEach { byId.putIfAbsent(it.id, it) }
+private fun pendingRequests(threads: List<ThreadSummary>, byId: Map<String, ThreadSummary> = indexThreadsById(threads)): Map<String, Set<String>> {
     val result = HashMap<String, MutableSet<String>>()
     for (row in threads) {
         val childWait = row.subagentUserWait()

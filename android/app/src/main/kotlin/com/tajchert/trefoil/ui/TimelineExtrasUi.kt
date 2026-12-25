@@ -1527,6 +1527,13 @@ private fun tailWindowForLiveOutput(rawText: String, maxChars: Int = LIVE_CMD_TA
     }
 }
 
+private data class LiveCommandOutputMeta(
+    val windowTruncated: Boolean,
+    val needsAsyncClean: Boolean,
+    val inlineText: String,
+    val lineCount: Int,
+)
+
 @Composable
 internal fun LiveCommandOutputBox(
     threadId: String,
@@ -1546,15 +1553,25 @@ internal fun LiveCommandOutputBox(
     }
 
     val rawText = liveState?.text?.takeIf { it.isNotEmpty() } ?: fallbackOutput.orEmpty()
-    val windowTruncated = rawText.length > LIVE_CMD_TAIL_WINDOW_CHARS
-    val hasEscapeOrCr = rawText.indexOf('\u001B') >= 0 || rawText.indexOf('\r') >= 0
-    val needsAsyncClean = rawText.length > LIVE_CMD_ASYNC_THRESHOLD || hasEscapeOrCr
-    var asyncCleanedText by remember(threadId, itemId) {
-        mutableStateOf(if (!needsAsyncClean) rawText else "")
+    val outputMeta = remember(rawText) {
+        val windowTruncated = rawText.length > LIVE_CMD_TAIL_WINDOW_CHARS
+        val hasEscapeOrCr = rawText.indexOf('\u001B') >= 0 || rawText.indexOf('\r') >= 0
+        val needsAsyncClean = rawText.length > LIVE_CMD_ASYNC_THRESHOLD || hasEscapeOrCr
+        val inlineText = if (!needsAsyncClean) rawText else ""
+        val lines = if (inlineText.isEmpty()) 0 else inlineText.count { it == '\n' } + 1
+        LiveCommandOutputMeta(
+            windowTruncated = windowTruncated,
+            needsAsyncClean = needsAsyncClean,
+            inlineText = inlineText,
+            lineCount = lines,
+        )
     }
-    LaunchedEffect(rawText) {
-        if (!needsAsyncClean) {
-            asyncCleanedText = rawText
+    var asyncCleanedText by remember(threadId, itemId) {
+        mutableStateOf(outputMeta.inlineText)
+    }
+    LaunchedEffect(rawText, outputMeta.needsAsyncClean) {
+        if (!outputMeta.needsAsyncClean) {
+            asyncCleanedText = outputMeta.inlineText
             return@LaunchedEffect
         }
         val cleaned = withContext(Dispatchers.Default) {
@@ -1562,9 +1579,9 @@ internal fun LiveCommandOutputBox(
         }
         asyncCleanedText = cleaned
     }
-    val cleanedText = if (!needsAsyncClean) rawText else asyncCleanedText
+    val cleanedText = if (!outputMeta.needsAsyncClean) outputMeta.inlineText else asyncCleanedText
     val isRunning = liveState?.running ?: true
-    val truncated = liveState?.truncated == true || windowTruncated
+    val truncated = liveState?.truncated == true || outputMeta.windowTruncated
     val vScrollState = rememberScrollState()
     val hScrollState = rememberScrollState()
     var followBottom by remember(threadId, itemId) { mutableStateOf(true) }

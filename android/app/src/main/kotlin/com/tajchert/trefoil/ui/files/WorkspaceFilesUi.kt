@@ -58,6 +58,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -773,31 +774,85 @@ private fun TextPreview(preview: FilePreviewState.Text, source: Boolean, onRende
     }
 }
 
+private data class CodeLayoutMetrics(
+    val rows: List<CodeRow>,
+    val gutterDigits: Int,
+    val maxDisplayColumns: Float,
+)
+
+private fun isWideCodeChar(ch: Char): Boolean {
+    val code = ch.code
+    return code >= 0x1100 && (
+        code in 0x1100..0x115F ||
+            code in 0x2E80..0xA4CF ||
+            code in 0xAC00..0xD7A3 ||
+            code in 0xF900..0xFAFF ||
+            code in 0xFE10..0xFE19 ||
+            code in 0xFE30..0xFE6F ||
+            code in 0xFF00..0xFF60 ||
+            code in 0xFFE0..0xFFE6
+        )
+}
+
+private fun codeLineDisplayColumns(text: String): Float {
+    var cols = 0f
+    for (i in text.indices) {
+        val ch = text[i]
+        cols += when {
+            ch == '\t' -> 4f
+            isWideCodeChar(ch) -> 2f
+            else -> 1f
+        }
+    }
+    return cols
+}
+
+private fun buildCodeLayoutMetrics(contents: String): CodeLayoutMetrics {
+    val rows = codeRows(contents)
+    val gutterDigits = (rows.lastOrNull { it.number != null }?.number ?: 1).toString().length
+    var maxCols = 0f
+    for (i in rows.indices) {
+        val cols = codeLineDisplayColumns(rows[i].text)
+        if (cols > maxCols) maxCols = cols
+    }
+    return CodeLayoutMetrics(rows = rows, gutterDigits = gutterDigits, maxDisplayColumns = maxCols)
+}
+
 /** 带行号栏的等宽源码视图：共享单水平滚动偏移并通过 GPU translationX 平移正文，避免横向滚动包 LazyColumn。 */
 @Composable
 private fun CodeLines(contents: String) {
     val c = Tf.colors
+    val density = LocalDensity.current
     val isLarge = contents.length > FILES_CODE_ASYNC_THRESHOLD_CHARS
-    var asyncRows by remember(contents) { mutableStateOf<List<CodeRow>?>(null) }
-    val syncRows = remember(contents, isLarge) { if (isLarge) null else codeRows(contents) }
+    var asyncMetrics by remember(contents) { mutableStateOf<CodeLayoutMetrics?>(null) }
+    val syncMetrics = remember(contents, isLarge) { if (isLarge) null else buildCodeLayoutMetrics(contents) }
     LaunchedEffect(contents, isLarge) {
         if (isLarge) {
-            asyncRows = withContext(Dispatchers.Default) { codeRows(contents) }
+            asyncMetrics = withContext(Dispatchers.Default) { buildCodeLayoutMetrics(contents) }
         }
     }
-    val rows = syncRows ?: asyncRows
-    if (rows == null) {
+    val metrics = syncMetrics ?: asyncMetrics
+    if (metrics == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Md3ContainedLoadingIndicator()
         }
         return
     }
-    val gutter = remember(rows) { (rows.lastOrNull { it.number != null }?.number ?: 1).toString().length }
-    val gutterWidth = (gutter * 8 + 14).dp
+    val rows = metrics.rows
+    val gutter = metrics.gutterDigits
+    val codeSp = TrefoilType.code.fontSize.let { if (it != androidx.compose.ui.unit.TextUnit.Unspecified) it.value else 12.5f }
+    val gutterWidth = with(density) { (gutter * codeSp * 0.62f).sp.toDp() + 14.dp }
+    val maxLineWidthPx = with(density) {
+        (metrics.maxDisplayColumns * 1.05f + 4f) * codeSp.sp.toPx() * 0.62f
+    }
     var hOffset by remember(contents) { mutableFloatStateOf(0f) }
-    var maxLineWidthPx by remember(contents) { mutableFloatStateOf(0f) }
-    var viewportWidthPx by remember { mutableFloatStateOf(0f) }
+    var outerWidthPx by remember { mutableFloatStateOf(0f) }
+    val horizontalChromePx = with(density) { 24.dp.toPx() + gutterWidth.toPx() }
+    val viewportWidthPx = (outerWidthPx - horizontalChromePx).coerceAtLeast(0f)
     val maxScrollPx = (maxLineWidthPx - viewportWidthPx).coerceAtLeast(0f)
+    LaunchedEffect(maxScrollPx) {
+        if (hOffset > maxScrollPx) hOffset = maxScrollPx
+    }
     val hScrollState = rememberScrollableState { delta ->
         val next = (hOffset - delta).coerceIn(0f, maxScrollPx)
         val consumed = hOffset - next
@@ -807,6 +862,10 @@ private fun CodeLines(contents: String) {
     LazyColumn(
         Modifier
             .fillMaxSize()
+            .onSizeChanged { size ->
+                val w = size.width.toFloat()
+                if (w != outerWidthPx) outerWidthPx = w
+            }
             .scrollable(state = hScrollState, orientation = Orientation.Horizontal)
             .padding(vertical = 10.dp),
     ) {
@@ -828,11 +887,7 @@ private fun CodeLines(contents: String) {
                 Box(
                     Modifier
                         .weight(1f)
-                        .clipToBounds()
-                        .onSizeChanged { size ->
-                            val w = size.width.toFloat()
-                            if (w > viewportWidthPx) viewportWidthPx = w
-                        },
+                        .clipToBounds(),
                 ) {
                     Text(
                         text = row.text.ifEmpty { " " },
@@ -843,12 +898,6 @@ private fun CodeLines(contents: String) {
                         overflow = TextOverflow.Clip,
                         modifier = Modifier
                             .wrapContentWidth(Alignment.Start, unbounded = true)
-                            .onSizeChanged { size ->
-                                val w = size.width.toFloat()
-                                if (w > maxLineWidthPx && (maxLineWidthPx == 0f || w - maxLineWidthPx >= 4f)) {
-                                    maxLineWidthPx = w
-                                }
-                            }
                             .graphicsLayer { translationX = -hOffset },
                     )
                 }

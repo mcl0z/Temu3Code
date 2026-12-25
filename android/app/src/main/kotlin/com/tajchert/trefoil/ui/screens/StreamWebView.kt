@@ -16,6 +16,7 @@ import com.tajchert.trefoil.core.model.SavedEnvironment
 import com.tajchert.trefoil.core.model.ScreenAccess
 import com.tajchert.trefoil.core.model.ScreenTarget
 import com.tajchert.trefoil.core.session.validateScreenAccess
+import com.tajchert.trefoil.ui.ports.activeTunnelBrowsers
 import java.io.ByteArrayInputStream
 import java.net.URI
 import java.util.UUID
@@ -47,7 +48,10 @@ fun StreamWebView(
     var consumedAccess by remember { mutableStateOf<ScreenAccess?>(null) }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) resumed = true
+            if (event == Lifecycle.Event.ON_RESUME) {
+                resumed = true
+                holder.viewer?.resume()
+            }
             if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP || event == Lifecycle.Event.ON_DESTROY) {
                 holder.viewer?.halt(StreamPhase.Stopped)
                 consumedAccess = holder.access
@@ -155,9 +159,13 @@ private class NativeStreamViewer(
             setGeolocationEnabled(false)
         }
         // This app has no web login surface. Pixel viewers authenticate solely with media tickets.
+        // Avoid mutating the global CookieManager flag while a forwarded TunnelBrowserScreen is active.
         runCatching {
-            CookieManager.getInstance().setAcceptCookie(false)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
+            val cookies = CookieManager.getInstance()
+            if (activeTunnelBrowsers.get() == 0) {
+                cookies.setAcceptCookie(false)
+            }
+            cookies.setAcceptThirdPartyCookies(webView, false)
         }
         webView.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean = true
@@ -253,6 +261,10 @@ private class NativeStreamViewer(
         webView.evaluateJavascript(script, null)
         return true
     }
+    fun resume() {
+        if (!active || destroyed) return
+        runCatching { webView.onResume() }
+    }
     fun halt(phase: StreamPhase, decoderFailure: Boolean = false) {
         if (!active) return
         active = false
@@ -261,6 +273,7 @@ private class NativeStreamViewer(
         webView.removeCallbacks(bootstrapTimeout)
         webView.evaluateJavascript("window.__trefoilStop?.(); true;", null)
         webView.stopLoading()
+        runCatching { webView.onPause() }
         webView.removeJavascriptInterface(bridgeName)
         webView.loadUrl("about:blank")
         state = state.copy(phase = phase, inputConnected = false, canOperate = false, controller = null,
@@ -275,6 +288,7 @@ private class NativeStreamViewer(
         halt(StreamPhase.Stopped)
         if (destroyed) return
         destroyed = true
+        runCatching { webView.onPause() }
         webView.clearHistory()
         webView.clearCache(true)
         webView.clearFormData()

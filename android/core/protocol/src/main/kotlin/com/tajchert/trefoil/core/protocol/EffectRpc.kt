@@ -51,10 +51,15 @@ class FramePartJoiner(private val maxChars: Int = EffectRpc.MAX_FRAME_CHARS) {
         return pending.append(text).toString().also { reset() }
     }
     /** Drops a partial frame; a new socket or connection starts clean. */
-    fun reset() { pending.setLength(0); pending.trimToSize(); discarding = false }
+    fun reset() {
+        pending.setLength(0)
+        if (pending.capacity() > SHRINK_THRESHOLD_CHARS) pending.trimToSize()
+        discarding = false
+    }
     companion object {
         const val QUERY_PARAM = "frameParts"
         private const val PART_PREFIX = '\u001e'
+        private const val SHRINK_THRESHOLD_CHARS = 65_536
     }
 }
 /**

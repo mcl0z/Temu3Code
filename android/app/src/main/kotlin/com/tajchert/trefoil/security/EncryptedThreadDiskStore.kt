@@ -50,6 +50,9 @@ class EncryptedThreadDiskStore internal constructor(
         private val LOCK = Any()
         /** Last modification time handed out (under [LOCK]), so touches stay strictly ordered within a process. */
         private var lastStamp = 0L
+        /** Monotonic per-entry write generation (under [LOCK]) so concurrent writes within the same second are never misclassified as stale. */
+        private var writeSeq = 0L
+        private val fileWriteSeq = HashMap<File, Long>()
         private val KEY = ProcessKeyCache { keystoreKey("trefoil.thread-cache.v1") }
         /** Version byte, GCM nonce and tag around the ciphertext ([SecretEnvelope]). */
         private const val ENVELOPE_OVERHEAD = 1 + 12 + 16
@@ -94,13 +97,16 @@ class EncryptedThreadDiskStore internal constructor(
     override fun valid(environmentId: String, threadId: String, ticket: ThreadDiskTicket) = sequencer.valid(environmentId, threadId, ticket)
 
     override suspend fun contains(environmentId: String, threadId: String): Boolean =
-        withContext(Dispatchers.IO) { entryFile(environmentId, threadId).isFile }
+        withContext(Dispatchers.IO) {
+            val target = entryFile(environmentId, threadId)
+            target.isFile || File(target.path + ".bak").isFile
+        }
 
     override suspend fun read(environmentId: String, threadId: String): CachedThreadWindow? = withContext(Dispatchers.IO) {
         val target = entryFile(environmentId, threadId)
-        val (bytes, stamp) = synchronized(LOCK) {
+        val (bytes, seqBefore, readLen) = synchronized(LOCK) {
             seed()
-            val stamp = target.lastModified()
+            val seqBefore = fileWriteSeq[target] ?: 0L
             val bytes = try {
                 AtomicFile(target).openRead().use { readAtMost(it, maxJsonBytes + maxJsonBytes / 64 + 1024 + ENVELOPE_OVERHEAD) }
             } catch (_: FileNotFoundException) {
@@ -108,8 +114,12 @@ class EncryptedThreadDiskStore internal constructor(
             } catch (_: Exception) {
                 return@withContext null
             }
-            if (bytes == null) { AtomicFile(target).delete(); return@withContext null }
-            bytes to stamp
+            if (bytes == null) {
+                fileWriteSeq[target] = ++writeSeq
+                AtomicFile(target).delete()
+                return@withContext null
+            }
+            Triple(bytes, seqBefore, bytes.size.toLong())
         }
         val plaintext = try {
             cipher.open(bytes, aad(environmentId, threadId))
@@ -122,9 +132,24 @@ class EncryptedThreadDiskStore internal constructor(
             return@withContext null
         }
         val window = plaintext?.let { ThreadDiskCodec.decode(it, environmentId, threadId, maxJsonBytes) }
+        val readDigest = if (window == null) sha256Bytes(bytes) else null
         synchronized(LOCK) {
-            if (target.lastModified() == stamp) {
-                if (window == null) AtomicFile(target).delete() else touch(target)
+            if ((fileWriteSeq[target] ?: 0L) == seqBefore) {
+                if (window == null) {
+                    val stillSameCorruptFile = target.isFile &&
+                        target.length() == readLen &&
+                        runCatching {
+                            AtomicFile(target).openRead().use { current ->
+                                readAtMost(current, bytes.size)?.let { MessageDigest.isEqual(sha256Bytes(it), readDigest) } == true
+                            }
+                        }.getOrDefault(false)
+                    if (stillSameCorruptFile) {
+                        fileWriteSeq[target] = ++writeSeq
+                        AtomicFile(target).delete()
+                    }
+                } else {
+                    touch(target)
+                }
             }
         }
         window
@@ -154,12 +179,17 @@ class EncryptedThreadDiskStore internal constructor(
             seed()
             val target = entryFile(env, thread)
             val file = AtomicFile(target)
-            if (sealed == null || sealed.size > maxTotalBytes) { file.delete(); return@synchronized false }
+            if (sealed == null || sealed.size > maxTotalBytes) {
+                fileWriteSeq[target] = ++writeSeq
+                file.delete()
+                return@synchronized false
+            }
             target.parentFile?.mkdirs()
             val stream = file.startWrite()
             try { stream.write(sealed); file.finishWrite(stream) } catch (e: Exception) { file.failWrite(stream); throw e }
             val committed = target.exists() && target.length() == sealed.size.toLong()
             if (!committed) return@synchronized false
+            fileWriteSeq[target] = ++writeSeq
             sequencer.committed(env, thread, ticket)
             touch(target)
             evict(keep = target)
@@ -168,7 +198,12 @@ class EncryptedThreadDiskStore internal constructor(
     }
 
     override suspend fun delete(environmentId: String, threadId: String) = withContext(Dispatchers.IO) {
-        synchronized(LOCK) { sequencer.invalidate(environmentId, threadId); AtomicFile(entryFile(environmentId, threadId)).delete() }
+        synchronized(LOCK) {
+            sequencer.invalidate(environmentId, threadId)
+            val target = entryFile(environmentId, threadId)
+            fileWriteSeq[target] = ++writeSeq
+            AtomicFile(target).delete()
+        }
     }
 
     override suspend fun retainThreads(environmentId: String, threadIds: Set<String>) = withContext(Dispatchers.IO) {
@@ -202,9 +237,19 @@ class EncryptedThreadDiskStore internal constructor(
         if (seeded) return
         seeded = true
         files().forEach { file ->
-            if (file.name.endsWith(".bin")) lastStamp = maxOf(lastStamp, file.lastModified()) else file.delete()
+            when {
+                file.name.endsWith(".bin") -> lastStamp = maxOf(lastStamp, file.lastModified())
+                file.name.endsWith(".bin.bak") -> {
+                    // Keep AtomicFile backup files intact so AtomicFile.openRead() can recover interrupted writes.
+                    lastStamp = maxOf(lastStamp, file.lastModified())
+                }
+                else -> file.delete()
+            }
         }
     }
+
+    private fun sha256Bytes(bytes: ByteArray): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
 
     private fun touch(file: File) {
         lastStamp = maxOf(clock(), lastStamp + 1)
@@ -213,6 +258,7 @@ class EncryptedThreadDiskStore internal constructor(
 
     private fun evict(keep: File) {
         val entries = files()
+            .filter { it.name.endsWith(".bin") }
             .sortedWith(compareBy<File> { it.lastModified() }.thenBy { it.name })
             .toMutableList()
         var count = entries.size

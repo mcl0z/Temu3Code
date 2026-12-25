@@ -1,6 +1,7 @@
 package com.tajchert.trefoil.core.model
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -62,5 +63,11 @@ class ThreadGroupsTest {
         assertEquals(icon, outlines[second]?.icon)
         assertEquals("Release", outlines[first]?.groupName)
         assertEquals(2, outlines[first]?.memberCount)
+    }
+
+    @Test fun threadGroupNameDoesNotSplitSurrogatePairsAtLimit() {
+        val name = threadGroupName("a".repeat(79) + "\uD83D\uDE80")!!
+        assertEquals(79, name.length)
+        assertFalse(name.last().isHighSurrogate())
     }
 }

@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.AtomicFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.tajchert.trefoil.core.model.*
@@ -89,6 +90,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.channels.Channel
@@ -197,6 +199,8 @@ class TrefoilViewModel internal constructor(
     }
     /** Selects a thread linked from an issue, only inside its own environment; false when it is gone or cannot be opened. */
     suspend fun openIssueThread(environmentId: String, threadId: String): Boolean {
+        selectThreadIntentSeq.incrementAndGet()
+        selectThreadJob?.cancel()
         dropPendingOpen()
         clearDraft()
         return try { client.selectThreadIn(environmentId, threadId) } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
@@ -219,7 +223,13 @@ class TrefoilViewModel internal constructor(
     val state = clientSlot.state
     private val _environments = MutableStateFlow<List<SavedEnvironment>>(emptyList())
     val environments = _environments.asStateFlow()
-    private val widgetSync = com.tajchert.trefoil.widget.UsageWidgetSync(application, viewModelScope, clientSlot, environments)
+    private val widgetSync = com.tajchert.trefoil.widget.UsageWidgetSync(
+        application,
+        viewModelScope,
+        clientSlot,
+        environments,
+        hostKeysProvider = { awaitHostKeys() },
+    )
     private val _notice = MutableStateFlow<String?>(null)
     val notice = _notice.asStateFlow()
     /** Dev-server forwards and the in-app tunnel browser; failures surface as [notice] like other actions. */
@@ -463,6 +473,9 @@ class TrefoilViewModel internal constructor(
     val hiddenBrowserHeaderThreads: StateFlow<Set<String>> = _hiddenBrowserHeaderThreads.asStateFlow()
     private val _threadReadState = MutableStateFlow(ThreadReadUiState())
     internal val threadReadState: StateFlow<ThreadReadUiState> = _threadReadState.asStateFlow()
+    private val threadReadStateFile = AtomicFile(File(application.noBackupFilesDir, "thread-read-state.v1"))
+    private val threadReadIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val threadReadDirty = AtomicBoolean(false)
     init {
         viewModelScope.launch(Dispatchers.IO) {
             val loadedIcons = loadThreadIcons(prefs.all)
@@ -491,18 +504,19 @@ class TrefoilViewModel internal constructor(
                     }
                 }
             }
-            val loadedWatermarks = loadThreadReadWatermarks()
-            val loadedPromos = loadTimestampMapPref(THREAD_RECENT_PROMOTIONS_KEY)
-            if (loadedWatermarks.isNotEmpty() || loadedPromos.isNotEmpty()) {
+        }
+        threadReadIoScope.launch {
+            val loaded = loadAndMigrateThreadReadState()
+            if (loaded.watermarks.isNotEmpty() || loaded.recentPromotions.isNotEmpty()) {
                 _threadReadState.update { current ->
                     ThreadReadUiState(
-                        watermarks = if (loadedWatermarks.isNotEmpty()) {
-                            mergeTimestampMaps(loadedWatermarks, current.watermarks, maxEntries = 500)
+                        watermarks = if (loaded.watermarks.isNotEmpty()) {
+                            mergeTimestampMaps(loaded.watermarks, current.watermarks, maxEntries = 500)
                         } else {
                             current.watermarks
                         },
-                        recentPromotions = if (loadedPromos.isNotEmpty()) {
-                            mergeTimestampMaps(loadedPromos, current.recentPromotions, maxEntries = 200)
+                        recentPromotions = if (loaded.recentPromotions.isNotEmpty()) {
+                            mergeTimestampMaps(loaded.recentPromotions, current.recentPromotions, maxEntries = 200)
                         } else {
                             current.recentPromotions
                         },
@@ -510,6 +524,9 @@ class TrefoilViewModel internal constructor(
                 }
             }
             threadReadPrefsLoaded = true
+            if (threadReadDirty.getAndSet(false)) {
+                writeThreadReadStateSync(_threadReadState.value)
+            }
         }
     }
     private val answerSubmissions = AnswerSubmissions().also { guard ->
@@ -742,8 +759,70 @@ class TrefoilViewModel internal constructor(
         } else merged
     }
 
-    private fun loadThreadReadWatermarks(): Map<String, Long> =
-        loadTimestampMapPref(THREAD_READ_WATERMARKS_KEY)
+    private fun loadAndMigrateThreadReadState(): ThreadReadUiState {
+        val backup = File(threadReadStateFile.baseFile.path + ".bak")
+        if (threadReadStateFile.baseFile.exists() || backup.exists()) {
+            val raw = runCatching { threadReadStateFile.readFully().decodeToString() }.getOrNull()
+            if (raw != null) return decodeThreadReadState(raw)
+        }
+        val legacyWatermarks = loadTimestampMapPref(THREAD_READ_WATERMARKS_KEY)
+        val legacyPromos = loadTimestampMapPref(THREAD_RECENT_PROMOTIONS_KEY)
+        val legacy = ThreadReadUiState(watermarks = legacyWatermarks, recentPromotions = legacyPromos)
+        val hasLegacyKeys = prefs.contains(THREAD_READ_WATERMARKS_KEY) || prefs.contains(THREAD_RECENT_PROMOTIONS_KEY)
+        if (legacyWatermarks.isNotEmpty() || legacyPromos.isNotEmpty() || hasLegacyKeys) {
+            if (writeThreadReadStateSync(legacy) && hasLegacyKeys) {
+                prefs.edit()
+                    .remove(THREAD_READ_WATERMARKS_KEY)
+                    .remove(THREAD_RECENT_PROMOTIONS_KEY)
+                    .apply()
+            }
+        }
+        return legacy
+    }
+
+    private fun decodeThreadReadState(raw: String): ThreadReadUiState {
+        val watermarks = LinkedHashMap<String, Long>()
+        val promos = LinkedHashMap<String, Long>()
+        var section = 1
+        raw.lineSequence().forEach { line ->
+            when (line) {
+                "[watermarks]" -> section = 1
+                "[promotions]" -> section = 2
+                else -> {
+                    val idx = line.lastIndexOf('=')
+                    if (idx > 0) {
+                        val key = line.substring(0, idx)
+                        val ts = line.substring(idx + 1).toLongOrNull()
+                        if (key.isNotBlank() && ts != null && ts > 0L) {
+                            if (section == 2) promos[key] = ts else watermarks[key] = ts
+                        }
+                    }
+                }
+            }
+        }
+        return ThreadReadUiState(watermarks = watermarks, recentPromotions = promos)
+    }
+
+    private fun encodeThreadReadState(state: ThreadReadUiState): ByteArray = buildString {
+        appendLine("[watermarks]")
+        for ((k, v) in state.watermarks) append(k).append('=').append(v).append('\n')
+        appendLine("[promotions]")
+        for ((k, v) in state.recentPromotions) append(k).append('=').append(v).append('\n')
+    }.encodeToByteArray()
+
+    private fun writeThreadReadStateSync(state: ThreadReadUiState): Boolean = runCatching {
+        val bytes = encodeThreadReadState(state)
+        threadReadStateFile.baseFile.parentFile?.mkdirs()
+        val stream = threadReadStateFile.startWrite()
+        try {
+            stream.write(bytes)
+            threadReadStateFile.finishWrite(stream)
+            true
+        } catch (e: Exception) {
+            threadReadStateFile.failWrite(stream)
+            throw e
+        }
+    }.getOrDefault(false)
 
     private var watermarkPersistJob: Job? = null
     private val watchCacheIo = Dispatchers.IO.limitedParallelism(1)
@@ -784,28 +863,26 @@ class TrefoilViewModel internal constructor(
     private fun flushThreadReadWatermarksNow() {
         watermarkPersistJob?.cancel()
         watermarkPersistJob = null
-        if (!threadReadPrefsLoaded) return
-        val snapshot = _threadReadState.value
-        val watermarksSerialized = snapshot.watermarks.entries.joinToString("\n") { "${it.key}=${it.value}" }
-        val promosSerialized = snapshot.recentPromotions.entries.joinToString("\n") { "${it.key}=${it.value}" }
-        prefs.edit()
-            .putString(THREAD_READ_WATERMARKS_KEY, watermarksSerialized)
-            .putString(THREAD_RECENT_PROMOTIONS_KEY, promosSerialized)
-            .apply()
+        threadReadDirty.set(true)
+        threadReadIoScope.launch {
+            if (!threadReadPrefsLoaded) return@launch
+            if (threadReadDirty.getAndSet(false)) {
+                writeThreadReadStateSync(_threadReadState.value)
+            }
+        }
     }
 
     private fun scheduleThreadReadPersist() {
+        threadReadDirty.set(true)
         watermarkPersistJob?.cancel()
-        watermarkPersistJob = viewModelScope.launch(Dispatchers.IO) {
+        watermarkPersistJob = viewModelScope.launch(Dispatchers.Default) {
             delay(1_500L)
             if (!threadReadPrefsLoaded) return@launch
-            val snapshot = _threadReadState.value
-            val watermarksSerialized = snapshot.watermarks.entries.joinToString("\n") { "${it.key}=${it.value}" }
-            val promosSerialized = snapshot.recentPromotions.entries.joinToString("\n") { "${it.key}=${it.value}" }
-            prefs.edit()
-                .putString(THREAD_READ_WATERMARKS_KEY, watermarksSerialized)
-                .putString(THREAD_RECENT_PROMOTIONS_KEY, promosSerialized)
-                .apply()
+            threadReadIoScope.launch {
+                if (threadReadDirty.getAndSet(false)) {
+                    writeThreadReadStateSync(_threadReadState.value)
+                }
+            }
         }
     }
 
@@ -2177,15 +2254,36 @@ class TrefoilViewModel internal constructor(
         _connectionAttempt.value = ConnectionAttempt()
     }
 
+    private val selectThreadIntentSeq = AtomicLong(0L)
+    private var selectThreadJob: Job? = null
+
     fun selectThread(id: String) {
+        val intentSeq = selectThreadIntentSeq.incrementAndGet()
+        selectThreadJob?.cancel()
         dropPendingOpen()
         clearDraft()
-        state.value.environment?.id?.let { envId ->
+        val originEnvId = state.value.environment?.id
+        originEnvId?.let { envId ->
             prefs.edit().putString("$LAST_THREAD_PREFIX$envId", id).apply()
             restoreThreadSnapshotInBackground(envId, id)
         }
-        action("Could not open the thread. Reconnect and try again.") {
-            withContext(Dispatchers.Default) { client.selectThread(id) }
+        selectThreadJob = viewModelScope.launch {
+            _notice.value = null
+            try {
+                withContext(Dispatchers.Default) {
+                    if (selectThreadIntentSeq.get() != intentSeq) return@withContext
+                    if (originEnvId != null && client.state.value.environment?.id != originEnvId) return@withContext
+                    client.selectThread(id)
+                }
+            } catch (e: CancellationException) {
+                if (selectThreadIntentSeq.get() != intentSeq) return@launch
+                coroutineContext.ensureActive()
+                _notice.value = "Could not open the thread. Reconnect and try again."
+            } catch (_: Exception) {
+                if (selectThreadIntentSeq.get() == intentSeq) {
+                    _notice.value = "Could not open the thread. Reconnect and try again."
+                }
+            }
         }
     }
     /**
@@ -2480,33 +2578,49 @@ class TrefoilViewModel internal constructor(
      * (the user moved on before the tap landed) is refused rather than sent to the wrong conversation.
      */
     internal fun submitMessage(submission: ComposerSubmission, mode: FollowUpMode?, freshContext: Boolean = false) {
+        val originEnvId = submission.environmentId
+        val originThreadId = submission.threadId
         _sendsInFlight.update { it + submission.id }
         viewModelScope.launch {
             _notice.value = null
             _attachmentError.value = null
             val current = client.state.value
             var uploaded = emptyList<UploadedAttachment>()
-            val failure = if (current.environment?.id != submission.environmentId || current.selectedThreadId != submission.threadId) {
+            val failure = if (originEnvId == null || originThreadId == null ||
+                current.environment?.id != originEnvId || current.selectedThreadId != originThreadId || draft.value != null
+            ) {
                 "The conversation changed before the message was sent. Send it again."
-            } else if (resuming(stopKey(submission.environmentId, submission.threadId))) {
+            } else if (resuming(stopKey(originEnvId, originThreadId))) {
                 l10n("The thread is being resumed. Send the message again in a moment.", "对话正在恢复中，请稍后再发送消息。")
             } else try {
-                val envId = submission.environmentId
-                if (submission.attachments.isNotEmpty() && envId != null) {
-                    uploaded = uploadPendingAttachments(envId, submission.threadId, submission.attachments)
+                if (submission.attachments.isNotEmpty()) {
+                    uploaded = uploadPendingAttachments(originEnvId, originThreadId, submission.attachments)
                 }
-                val isFreshContext = freshContext || submission.freshContext
-                if (mode == null) composerClient.sendMessage(submission.text, uploaded, isFreshContext)
-                else composerClient.sendMessage(submission.text, mode, uploaded, isFreshContext)
-                clearComposerAttachments(submission.attachmentKey)
-                null
+                // Re-verify active environment and selected thread after suspending attachment uploads:
+                // T3Client.sendMessage dispatches to the currently selected thread, so switching mid-upload
+                // must abort and preserve local draft/attachments instead of misrouting the message.
+                val latest = client.state.value
+                if (latest.environment?.id != originEnvId || latest.selectedThreadId != originThreadId || draft.value != null) {
+                    if (uploaded.isNotEmpty()) {
+                        withContext(NonCancellable) { uploaded.forEach { client.discardAttachment(it.id, originEnvId) } }
+                    }
+                    l10n(
+                        "The conversation changed before the message was sent. Send it again.",
+                        "发送前会话已切换，消息未发送，请切回原对话重试。",
+                    )
+                } else {
+                    val isFreshContext = freshContext || submission.freshContext
+                    if (mode == null) composerClient.sendMessage(submission.text, uploaded, isFreshContext)
+                    else composerClient.sendMessage(submission.text, mode, uploaded, isFreshContext)
+                    clearComposerAttachments(submission.attachmentKey)
+                    null
+                }
             }
             catch (e: CancellationException) { coroutineContext.ensureActive(); UNCERTAIN_MESSAGE }
             catch (_: UncertainOutcomeException) { UNCERTAIN_MESSAGE }
             catch (e: Exception) {
-                val envId = submission.environmentId
-                if (uploaded.isNotEmpty() && envId != null) {
-                    withContext(NonCancellable) { uploaded.forEach { client.discardAttachment(it.id, envId) } }
+                if (uploaded.isNotEmpty()) {
+                    withContext(NonCancellable) { uploaded.forEach { client.discardAttachment(it.id, originEnvId) } }
                 }
                 e.message ?: "Could not send the message."
             }
@@ -3228,6 +3342,8 @@ class TrefoilViewModel internal constructor(
     }
 
     fun disconnect() {
+        selectThreadIntentSeq.incrementAndGet()
+        selectThreadJob?.cancel()
         dropPendingOpen()
         state.value.environment?.id?.let(pastedKeys::clear)
         liveEnvironment = null; reconnectWhenOnline = null
@@ -3414,7 +3530,7 @@ class TrefoilViewModel internal constructor(
     fun setHtmlPreviewTheme(theme: HtmlPreviewTheme?) = client.setHtmlPreviewTheme(theme)
     fun pause() {
         flushComposerDrafts()
-        if (watermarkPersistJob?.isActive == true) flushThreadReadWatermarksNow()
+        if (watermarkPersistJob?.isActive == true || threadReadDirty.get()) flushThreadReadWatermarksNow()
         state.value.environment?.id?.let(shellCacheWriter::flush)
         threadDiskCache.flushAll()
         if (!foreground) return
@@ -3881,16 +3997,20 @@ class TrefoilViewModel internal constructor(
         agentAlerts.cancelAll()
         if (keepAlive) { _keepAliveActive.value = false; try { keepAliveControl.stop(getApplication()) } catch (_: Exception) {} }
         widgetSync.close()
-        inboxController.close()
         probeJob?.cancel()
         screenSessions.close()
         tunnelMonitor?.cancel()
-        val closing = tunnel; tunnel = null
-        if (closing != null) Thread({ closing.close() }, "trefoil-ssh-cleanup").apply { isDaemon = true; start() }
+        val closingTunnel = tunnel; tunnel = null
         // Taken now, written on the cache's own scope; nothing is captured after it.
-        shellCacheWriter.close(state.value.environment?.id)
+        val lastEnvironmentId = state.value.environment?.id
+        shellCacheWriter.close(lastEnvironmentId)
         threadDiskCache.close()
-        clientSlot.close()
+        // Close pooled clients, SSH tunnel and active socket off the main thread so blocking I/O never triggers ANR.
+        Thread({
+            runCatching { inboxController.close() }
+            runCatching { closingTunnel?.close() }
+            runCatching { clientSlot.close() }
+        }, "trefoil-vm-cleanup").apply { isDaemon = true; start() }
     }
 
     private companion object {

@@ -62,11 +62,11 @@ private fun naturalCompare(left: String, right: String): Int {
     while (i < left.length && j < right.length) {
         val a = left[i]
         val b = right[j]
-        if (a.isDigit() && b.isDigit()) {
+        if (a in '0'..'9' && b in '0'..'9') {
             var ie = i
-            while (ie < left.length && left[ie].isDigit()) ie++
+            while (ie < left.length && left[ie] in '0'..'9') ie++
             var je = j
-            while (je < right.length && right[je].isDigit()) je++
+            while (je < right.length && right[je] in '0'..'9') je++
             val x = left.substring(i, ie).trimStart('0')
             val y = right.substring(j, je).trimStart('0')
             if (x.length != y.length) return x.length.compareTo(y.length)

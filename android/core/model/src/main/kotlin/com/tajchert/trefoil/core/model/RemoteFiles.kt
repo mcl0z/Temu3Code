@@ -56,24 +56,16 @@ fun ConversationMessage.remoteFiles(): List<RemoteFileReference> {
     // Keep offsets while masking code fences, inline code and destinations from the plain-text pass.
     val visible = maskedProse(text)
     fun mask(start: Int, end: Int) { for (i in start until end) if (visible[i] != '\n') visible[i] = ' ' }
-    var snapshot = String(visible)
-    var dirty = false
-    markdownLinkRegex.findAll(snapshot).forEach { match ->
+    val buffer = java.nio.CharBuffer.wrap(visible)
+    markdownLinkRegex.findAll(buffer).forEach { match ->
         markdownImageHostPath(markdownDestination(match))?.let { candidates += match.range.first to it }
         mask(match.range.first, match.range.last + 1)
-        dirty = true
     }
-    if (dirty) {
-        snapshot = String(visible)
-        dirty = false
-    }
-    inlineCodeRegex.findAll(snapshot).forEach { match ->
+    inlineCodeRegex.findAll(buffer).forEach { match ->
         absoluteFile(match.value.trim('`'))?.let { candidates += match.range.first to it }
         mask(match.range.first, match.range.last + 1)
-        dirty = true
     }
-    if (dirty) snapshot = String(visible)
-    plainPathRegex.findAll(snapshot).forEach { match ->
+    plainPathRegex.findAll(buffer).forEach { match ->
         absoluteFile(match.value.trimEnd('.', ',', '!', ')', ']'))?.let { candidates += match.range.first to it }
     }
     return (attachments + candidates.sortedBy { it.first }.map { (_, path) -> RemoteFileReference(path = path, fileName = path.substringAfterLast('/')) }).distinctBy { it.identity }

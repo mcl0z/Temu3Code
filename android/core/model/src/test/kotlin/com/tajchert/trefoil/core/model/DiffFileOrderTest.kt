@@ -68,4 +68,22 @@ class DiffFileOrderTest {
         assertEquals(emptyList<String>(), orderDiffFilesForReview(emptyList()))
         assertEquals(listOf("x"), orderDiffFilesForReview(listOf("x")))
     }
+
+    @Test fun `pathCollator stays antisymmetric for Kelvin sign and mixed Unicode tiers`() {
+        val paths = (0 until 40).map { i ->
+            when (i % 4) {
+                0 -> "K/$i.kt"
+                1 -> "\u212A/$i.kt"
+                2 -> "k/$i.kt"
+                else -> "a\u00A7/$i.kt"
+            }
+        } + listOf(
+            "a_b.kt", "a0.kt", "a\uFF10.kt", "a\u00A9.kt", "aa.kt",
+            "K.kt", "\u212A.kt", "k.kt", "K.KT", "\u212A.KT",
+            "src/\u212A.ts", "src/K.ts", "src/k.ts",
+        )
+        val sorted = orderDiffFilesForReview(paths)
+        assertEquals(paths.size, sorted.size)
+        assertEquals(sorted, orderDiffFilesForReview(paths.reversed()))
+    }
 }

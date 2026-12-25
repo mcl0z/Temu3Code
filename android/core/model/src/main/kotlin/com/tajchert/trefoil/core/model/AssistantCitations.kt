@@ -149,6 +149,7 @@ private fun percentBytes(text: String, plusIsSpace: Boolean, strict: Boolean): B
             if (strict) return null
             out.write('%'.code); i++
         } else if (plusIsSpace && ch == '+') { out.write(' '.code); i++ }
+        else if (ch.code < 0x80) { out.write(ch.code); i++ }
         else {
             val end = if (ch.isHighSurrogate() && i + 1 < text.length && text[i + 1].isLowSurrogate()) i + 2 else i + 1
             out.write(text.substring(i, end).toWellFormed().toByteArray(Charsets.UTF_8)); i = end
@@ -206,21 +207,43 @@ fun parseAssistantCitationHref(href: String): AssistantCitation? {
     val rawQuery = if (queryAt >= 0) beforeFragment.substring(queryAt + 1) else ""
     val parts = resolvedPathParts(rawPath)
     if (parts.size != 3) return null
-    val pairs = rawQuery.split('&').filter { it.isNotEmpty() }.map { pair ->
-        val eq = pair.indexOf('=')
-        if (eq < 0) decodeFormComponent(pair) to "" else decodeFormComponent(pair.substring(0, eq)) to decodeFormComponent(pair.substring(eq + 1))
+    val pairs = LinkedHashMap<String, String>(6)
+    var pos = 0
+    while (pos <= rawQuery.length) {
+        val amp = rawQuery.indexOf('&', pos)
+        val segEnd = if (amp < 0) rawQuery.length else amp
+        if (segEnd > pos) {
+            if (pairs.size >= 6) return null
+            val eq = rawQuery.indexOf('=', pos)
+            val key: String
+            val value: String
+            if (eq < 0 || eq >= segEnd) {
+                key = decodeFormComponent(rawQuery.substring(pos, segEnd))
+                value = ""
+            } else {
+                key = decodeFormComponent(rawQuery.substring(pos, eq))
+                value = decodeFormComponent(rawQuery.substring(eq + 1, segEnd))
+            }
+            if (pairs.put(key, value) != null) return null
+        }
+        if (amp < 0) break
+        pos = amp + 1
     }
-    fun all(key: String) = pairs.filter { it.first == key }
-    val comment = all("comment").firstOrNull()?.second
-    val required = listOf("text", "start", "end", "prefix", "suffix")
-    if (pairs.size != required.size + (if (comment == null) 0 else 1) || required.any { all(it).size != 1 }) return null
-    val start = parseNonNegative(all("start").single().second) ?: return null
-    val end = parseNonNegative(all("end").single().second) ?: return null
+    val comment = pairs["comment"]
+    val expectedSize = 5 + (if (comment == null) 0 else 1)
+    if (pairs.size != expectedSize) return null
+    val textValue = pairs["text"] ?: return null
+    val startValue = pairs["start"] ?: return null
+    val endValue = pairs["end"] ?: return null
+    val prefixValue = pairs["prefix"] ?: return null
+    val suffixValue = pairs["suffix"] ?: return null
+    val start = parseNonNegative(startValue) ?: return null
+    val end = parseNonNegative(endValue) ?: return null
     val ids = parts.map { decodeUriComponent(it)?.let(::jsTrim) ?: return null }
     return AssistantCitation(
         environmentId = ids[0], threadId = ids[1], messageId = ids[2],
-        text = all("text").single().second, start = start, end = end,
-        prefix = all("prefix").single().second, suffix = all("suffix").single().second, comment = comment,
+        text = textValue, start = start, end = end,
+        prefix = prefixValue, suffix = suffixValue, comment = comment,
     ).takeIf { it.isValid }
 }
 
@@ -289,6 +312,13 @@ fun collapseWhitespace(text: String): String {
 fun splitsSurrogatePair(text: String, offset: Int): Boolean =
     offset in 1 until text.length && text[offset - 1].isHighSurrogate() && text[offset].isLowSurrogate()
 
+internal fun String.takeSafeUtf16(limit: Int): String {
+    if (limit <= 0) return ""
+    if (length <= limit) return this
+    val end = if (splitsSurrogatePair(this, limit)) limit - 1 else limit
+    return substring(0, end)
+}
+
 /**
  * The selector for `[rawStart, rawEnd)` of the rendered [text] (not normalized): [AssistantTextSelector.text] is the raw quote,
  * the offsets and context are over the whitespace-normalized text. Null when the selection is blank.
@@ -326,7 +356,7 @@ fun findAssistantCitationText(text: String, selector: AssistantTextSelector): In
             normalized.substring(end, minOf(normalized.length, end + suffix.length)) == suffix
 
     var match: IntRange? =
-        if (selector.start >= 0 && selector.end - selector.start == quote.length && selector.end <= normalized.length &&
+        if (selector.start >= 0 && selector.end >= selector.start && selector.end - selector.start == quote.length && selector.end <= normalized.length &&
             normalized.substring(selector.start, selector.end) == quote && matchesContext(selector.start, selector.end)) selector.start until selector.end else null
     var onlyQuote: IntRange? = null
     var quoteCount = 0

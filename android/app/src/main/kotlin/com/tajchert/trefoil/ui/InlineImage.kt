@@ -139,25 +139,36 @@ internal fun InlineImageLoading(canDownload: Boolean, modifier: Modifier = Modif
 internal fun LoadedImageContent(reference: RemoteFileReference, image: ImageBitmap, modifier: Modifier = Modifier) {
     val ui = LocalFileDownloadUi.current
     val shape = RoundedCornerShape(14.dp)
-    val ratio = (image.width.toFloat() / image.height).coerceIn(0.5f, 3f)
+    val hasValidSize = image.width > 0 && image.height > 0
+    val rawRatio = if (hasValidSize) image.width.toFloat() / image.height.toFloat() else Float.NaN
+    val ratio = if (rawRatio.isFinite() && rawRatio > 0f) rawRatio.coerceIn(0.5f, 3f) else null
     var fullScreen by rememberSaveable(reference.identity) { mutableStateOf(false) }
     val key = ui.environmentId?.let { e -> ui.threadId?.let { DownloadKey(e, it, reference.identity) } }
     val state = ui.downloads[key]
     val saved = state?.status == DownloadStatus.Complete
     val saving = state?.status == DownloadStatus.Downloading
-    Box(
+    val sizingModifier = if (ratio != null) {
         modifier
             .widthIn(min = 120.dp, max = INLINE_IMAGE_MAX_HEIGHT * ratio)
             .heightIn(max = INLINE_IMAGE_MAX_HEIGHT)
             .aspectRatio(ratio)
+    } else {
+        modifier
+            .widthIn(min = 120.dp)
+            .heightIn(min = 96.dp, max = INLINE_IMAGE_MAX_HEIGHT)
+    }
+    Box(
+        sizingModifier
             .clip(shape)
             .background(Tf.colors.s1)
             .border(1.dp, Tf.colors.line, shape)
-            .clickable(onClickLabel = tr("Open image full screen", "全屏查看图片")) { fullScreen = true }
+            .clickable(enabled = hasValidSize, onClickLabel = tr("Open image full screen", "全屏查看图片")) { fullScreen = true }
             .focusRing()
-            .handPointer(),
+            .handPointer(hasValidSize),
     ) {
-        Image(image, reference.fileName, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+        if (hasValidSize) {
+            Image(image, reference.fileName, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+        }
         Box(Modifier.align(Alignment.BottomEnd).padding(8.dp).size(36.dp).clip(CircleShape).background(Color.Black.copy(alpha = .55f)), contentAlignment = Alignment.Center) {
             when {
                 saving -> Md3MorphingLoadingIndicator(size = 18.dp, color = Color.White)
@@ -170,25 +181,49 @@ internal fun LoadedImageContent(reference: RemoteFileReference, image: ImageBitm
             }
         }
     }
-    if (fullScreen) FullScreenImage(reference.fileName, image) { fullScreen = false }
+    if (fullScreen && hasValidSize) FullScreenImage(reference.fileName, image) { fullScreen = false }
 }
 
 /** Zoom of the full-screen picture: [scale] about the view's centre, then moved by [offset] pixels. */
 internal data class ImageZoom(val scale: Float = 1f, val offset: Offset = Offset.Zero) {
     /** Double-tap: back to fitted when zoomed, otherwise closer with the tapped point staying under the finger. */
-    fun doubleTap(tap: Offset, view: Size, image: Size): ImageZoom =
-        if (scale > 1f) ImageZoom() else ImageZoom(2.5f, (tap - view.center) * (1f - 2.5f)).within(view, image)
+    fun doubleTap(tap: Offset, view: Size, image: Size): ImageZoom {
+        if (!hasValidGeometry(view, image) || !scale.isFinite()) return ImageZoom()
+        if (!tap.x.isFinite() || !tap.y.isFinite()) return this
+        return if (scale > 1f) ImageZoom() else ImageZoom(2.5f, (tap - view.center) * (1f - 2.5f)).within(view, image)
+    }
 
+    /** Four-parameter overload zooming around the viewport center (preserved for existing callers/tests). */
     fun transform(pan: Offset, zoom: Float, view: Size, image: Size): ImageZoom =
-        ImageZoom((scale * zoom).coerceIn(1f, 6f), offset + pan).within(view, image)
+        transform(view.center, pan, zoom, view, image)
+
+    /** Zooms around [centroid] and pans by [pan], clamping safely against invalid geometry or NaN inputs. */
+    fun transform(centroid: Offset, pan: Offset, zoom: Float, view: Size, image: Size): ImageZoom {
+        if (!hasValidGeometry(view, image) || !scale.isFinite() || !zoom.isFinite() || zoom <= 0f) return this
+        val safePan = if (pan.x.isFinite() && pan.y.isFinite()) pan else Offset.Zero
+        val safeOffset = if (offset.x.isFinite() && offset.y.isFinite()) offset else Offset.Zero
+        val safeCentroid = if (centroid.x.isFinite() && centroid.y.isFinite()) centroid else view.center
+        val newScale = (scale * zoom).coerceIn(1f, 6f)
+        val ratio = if (scale > 0f) newScale / scale else 1f
+        val anchorShift = (safeCentroid - view.center - safeOffset) * (1f - ratio)
+        return ImageZoom(newScale, safeOffset + anchorShift + safePan).within(view, image)
+    }
 
     /** Pans only as far as the letterboxed picture itself overflows the view. */
     private fun within(view: Size, image: Size): ImageZoom {
+        if (!hasValidGeometry(view, image) || !scale.isFinite() || !offset.x.isFinite() || !offset.y.isFinite()) {
+            return ImageZoom()
+        }
         val fit = minOf(view.width / image.width, view.height / image.height)
+        if (!fit.isFinite() || fit <= 0f) return ImageZoom()
         val x = maxOf(0f, (image.width * fit * scale - view.width) / 2)
         val y = maxOf(0f, (image.height * fit * scale - view.height) / 2)
         return copy(offset = Offset(offset.x.coerceIn(0f - x, x), offset.y.coerceIn(0f - y, y)))
     }
+
+    private fun hasValidGeometry(view: Size, image: Size): Boolean =
+        view.width > 0f && view.height > 0f && view.width.isFinite() && view.height.isFinite() &&
+            image.width > 0f && image.height > 0f && image.width.isFinite() && image.height.isFinite()
 }
 
 @Composable
@@ -198,16 +233,29 @@ private fun FullScreenImage(name: String, image: ImageBitmap, onClose: () -> Uni
         val picture = Size(image.width.toFloat(), image.height.toFloat())
         Box(Modifier.fillMaxSize().background(Color.Black)) {
             // The gestures sit outside the layer, so their positions stay put while the picture zooms and pans.
-            Image(image, name, Modifier.fillMaxSize()
-                .pointerInput(image) { detectTapGestures(onDoubleTap = { tap -> zoomed = zoomed.doubleTap(tap, size.toSize(), picture) }) }
-                .pointerInput(image) { detectTransformGestures { _, pan, zoom, _ -> zoomed = zoomed.transform(pan, zoom, size.toSize(), picture) } }
-                .graphicsLayer {
-                    scaleX = zoomed.scale
-                    scaleY = zoomed.scale
-                    translationX = zoomed.offset.x
-                    translationY = zoomed.offset.y
-                },
-                contentScale = ContentScale.Fit)
+            Image(
+                image,
+                name,
+                Modifier.fillMaxSize()
+                    .pointerInput(image) {
+                        detectTapGestures(onDoubleTap = { tap -> zoomed = zoomed.doubleTap(tap, size.toSize(), picture) })
+                    }
+                    .pointerInput(image) {
+                        detectTransformGestures(panZoomLock = true) { centroid, pan, zoom, _ ->
+                            // Ignore unzoomed single-finger drags so double-tap and outer interactions stay responsive.
+                            if (zoom != 1f || zoomed.scale > 1f) {
+                                zoomed = zoomed.transform(centroid, pan, zoom, size.toSize(), picture)
+                            }
+                        }
+                    }
+                    .graphicsLayer {
+                        scaleX = zoomed.scale
+                        scaleY = zoomed.scale
+                        translationX = zoomed.offset.x
+                        translationY = zoomed.offset.y
+                    },
+                contentScale = ContentScale.Fit,
+            )
             Box(Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(8.dp)) { TfIconButton(Icons.Default.Close, tr("Close image", "关闭图片"), onClose, tint = Color.White) }
         }
     }

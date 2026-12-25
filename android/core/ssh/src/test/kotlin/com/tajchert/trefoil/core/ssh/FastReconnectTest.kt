@@ -87,9 +87,9 @@ class FastReconnectTest {
             assertFalse(fixture.commands.any { it.startsWith("if test") })
             assertEquals("fixture-only-credential", tunnel.issuePairingCredential())
             val lookup = fixture.commands.indexOfFirst { it.startsWith("if test") }
-            val version = fixture.commands.indexOfFirst { it.endsWith("--version") }
+            val version = fixture.commands.indexOfFirst { it.contains("--version") }
             val pairing = fixture.commands.indexOfFirst { it.contains("auth pairing create") }
-            assertTrue(lookup in 0 until version && version < pairing)
+            assertTrue(lookup >= 0 && version in lookup until pairing)
             tunnel.close()
         }
     }
@@ -109,7 +109,7 @@ class FastReconnectTest {
         TunnelIntegrationTest.Fixture().use { fixture ->
             val tunnel = fixture.open()
             assertTrue(fixture.commands.any { it.startsWith("if test") })
-            assertTrue(fixture.commands.any { it.endsWith("--version") })
+            assertTrue(fixture.commands.any { it.contains("--version") })
             tunnel.close()
         }
     }

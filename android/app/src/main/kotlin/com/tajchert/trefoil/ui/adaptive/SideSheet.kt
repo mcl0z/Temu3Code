@@ -110,12 +110,20 @@ internal fun TfModalSideSheet(onDismiss: () -> Unit, title: String, modifier: Mo
         if (dismissing) return
         dismissing = true
         if (animationsOff) {
-            latestOnDismiss()
+            try {
+                latestOnDismiss()
+            } finally {
+                dismissing = false
+            }
             return
         }
         scope.launch {
-            progress.animateTo(0f, exitSpring)
-            latestOnDismiss()
+            try {
+                progress.animateTo(0f, exitSpring)
+                latestOnDismiss()
+            } finally {
+                dismissing = false
+            }
         }
     }
     Dialog(onDismissRequest = ::dismissAnimated, properties = platformFullScreenDialogProperties()) {

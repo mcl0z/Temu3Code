@@ -51,8 +51,13 @@ internal class MovedThreadDrafts(
             a.threads === b.threads && a.selectedThreadHandoff == b.selectedThreadHandoff && a.selectedThreadId == b.selectedThreadId &&
                 a.environment?.id == b.environment?.id && a.connection == b.connection && a.shellLive == b.shellLive
         }.map(::departedReplies).distinctUntilChanged()
-        // The keys, not the text: typing elsewhere wakes nothing.
-        val waiting = combine(store.drafts.map { it.keys }.distinctUntilChanged(), attachments.state) { texts, files -> texts + files.keys }
+        // The keys and sending state only, not upload progress ticks or text edits: typing or 1% progress ticks wake nothing.
+        val attachmentKeys = attachments.state.map { map ->
+            map.keys to map.entries.filter { it.value.any { a -> a.sending } }.map { it.key }.toSet()
+        }.distinctUntilChanged()
+        val waiting = combine(store.drafts.map { it.keys }.distinctUntilChanged(), attachmentKeys) { texts, (fileKeys, sendingKeys) ->
+            (texts + fileKeys) - sendingKeys
+        }
         combine(departed, waiting, machines, sendsInFlight) { moves, keys, saved, sending ->
             if (sending.isNotEmpty()) emptyMap() else moves.filter { (from, to) -> from in keys && to.environmentId in saved }
         }.collect { moves -> moves.forEach { (from, to) -> move(from, to) } }

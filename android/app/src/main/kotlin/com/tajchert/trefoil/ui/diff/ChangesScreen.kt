@@ -148,11 +148,23 @@ internal fun ChangesContent(
     val collapse = rememberDiffCollapseState(arranged ?: DiffDocument.Empty)
     val scope = rememberCoroutineScope()
     val jump: (Int) -> Unit = { fileIndex -> arranged?.let { doc -> scope.launch { listState.scrollToFile(doc, fileIndex, collapse) } } }
-    LaunchedEffect(arranged, request?.requestId) {
+    LaunchedEffect(
+        arranged,
+        request?.requestId,
+        collapse.awaitingSideBySide,
+        collapse.renderedModeToken,
+        collapse.renderedForDocument,
+    ) {
         if (request == null || request.scrolled) return@LaunchedEffect
         val file = arranged?.files?.firstOrNull { it.path == request.path } ?: return@LaunchedEffect
+        if (collapse.isCollapsed(file.index)) {
+            collapse.setCollapsed(file.index, false)
+        }
+        if (collapse.awaitingSideBySide) return@LaunchedEffect
         listState.scrollToFile(arranged, file.index, collapse)
-        request.scrolled = true
+        if (collapse.renderedForDocument === arranged) {
+            request.scrolled = true
+        }
     }
     BoxWithConstraints(modifier.fillMaxSize().background(c.screenBg)) {
         val sideBySide = twoPane ?: (maxWidth >= TWO_PANE_MIN_WIDTH_DP.dp)

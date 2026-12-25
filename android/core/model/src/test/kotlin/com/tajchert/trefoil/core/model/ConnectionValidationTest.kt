@@ -19,4 +19,12 @@ class ConnectionValidationTest {
         assertNotNull(privateKeyValidationError("-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----"))
         assertNotNull(privateKeyValidationError("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----"))
     }
+
+    @Test fun rejectsLongUnclosedPemWithoutCatastrophicBacktracking() {
+        val payload = "-----BEGIN PRIVATE KEY-----" + " ".repeat(20_000)
+        val started = System.nanoTime()
+        assertNotNull(privateKeyValidationError(payload))
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue("took ${elapsedMs}ms", elapsedMs < 500)
+    }
 }

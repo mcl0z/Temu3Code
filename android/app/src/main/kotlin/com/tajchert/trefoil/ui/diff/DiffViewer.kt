@@ -133,6 +133,9 @@ class DiffCollapseState internal constructor(private val defaults: Map<Int, Bool
     internal var activeSideBySideRows: SideBySideDiffRows? = null
     internal var activeSideBySideMode: Boolean = false
     internal var activeSideBySideCollapseVersion: Int = -1
+    internal var awaitingSideBySide: Boolean by mutableStateOf(false)
+    internal var renderedModeToken: Int by mutableIntStateOf(0)
+    internal var renderedForDocument: DiffDocument? by mutableStateOf(null)
 
     fun isCollapsed(fileIndex: Int): Boolean = overrides[fileIndex] ?: defaults[fileIndex] ?: false
     fun setCollapsed(fileIndex: Int, collapsed: Boolean) {
@@ -338,7 +341,7 @@ private class DiffDims(density: Density, scan: DiffLayoutScan) {
             gutterPx = gutterWidth.toPx()
             sideGutterPx = (EdgePad + numberWidth + GutterGap).toPx()
             // Account for tab expansion, full-width CJK glyphs, and non-monospace code fonts.
-            val cols = minOf(maxOf(scan.maxChars.toFloat(), scan.maxDisplayColumns), DIFF_MAX_RENDER_CHARS.toFloat())
+            val cols = minOf(maxOf(scan.maxChars.toFloat(), scan.maxDisplayColumns), DIFF_MAX_RENDER_CHARS * 2f)
             contentPx = (cols * 1.05f + 8f) * CodeSp.toPx() * MonoAdvance + EdgePad.toPx()
         }
     }
@@ -369,6 +372,7 @@ fun DiffViewer(
     val density = LocalDensity.current
     val dims = remember(density.density, density.fontScale, layoutScan) { DiffDims(density, layoutScan) }
     val visible by remember(document, collapseState) { derivedStateOf { buildVisibleDiffRows(document, collapseState::isCollapsed) } }
+    val unifiedFileHeaders by remember(visible) { derivedStateOf { collectUnifiedFileHeaderIndices(visible) } }
     val hScroll = remember(document) { DiffHorizontalScroll() }
     var viewportPx by remember { mutableIntStateOf(0) }
     var preferredMode by rememberSaveable { mutableStateOf(DiffViewMode.Unified) }
@@ -429,7 +433,12 @@ fun DiffViewer(
 
                 val activeSideRows = if (effectiveMode == DiffViewMode.SideBySide) sideBySideRows else null
                 val renderedSideBySide = activeSideRows != null
+                val sideRowsUpToDate = activeSideRows != null &&
+                    activeSideRows.document === document &&
+                    sideBySideCollapseVersion == currentCollapseVersion
+                val awaitingSideBySide = effectiveMode == DiffViewMode.SideBySide && !sideRowsUpToDate
                 SideEffect {
+                    val modeChanged = collapseState.activeSideBySideMode != renderedSideBySide
                     collapseState.activeVisibleRows = visible
                     collapseState.activeVisibleCollapseVersion = currentCollapseVersion
                     if (renderedSideBySide) {
@@ -440,6 +449,11 @@ fun DiffViewer(
                         collapseState.activeSideBySideRows = null
                         collapseState.activeSideBySideMode = false
                         collapseState.activeSideBySideCollapseVersion = -1
+                    }
+                    collapseState.awaitingSideBySide = awaitingSideBySide
+                    collapseState.renderedForDocument = document
+                    if (modeChanged) {
+                        collapseState.renderedModeToken++
                     }
                 }
                 LazyColumn(
@@ -453,12 +467,24 @@ fun DiffViewer(
                     if (activeSideRows != null) {
                         diffSideBySideItems(document, activeSideRows, collapseState, wrap, hScroll, dims, palette)
                     } else {
-                        diffUnifiedItems(document, visible, collapseState, wrap, hScroll, dims, palette)
+                        diffUnifiedItems(document, visible, unifiedFileHeaders, collapseState, wrap, hScroll, dims, palette)
                     }
                 }
             }
         }
     }
+}
+
+private fun collectUnifiedFileHeaderIndices(rows: VisibleDiffRows): IntArray {
+    var buf = IntArray(maxOf(8, rows.document.files.size))
+    var count = 0
+    for (i in 0 until rows.size) {
+        if (rows.isFileHeader(i)) {
+            if (count == buf.size) buf = buf.copyOf(count * 2)
+            buf[count++] = i
+        }
+    }
+    return buf.copyOf(count)
 }
 
 private fun LazyListScope.diffSideBySideItems(
@@ -470,97 +496,109 @@ private fun LazyListScope.diffSideBySideItems(
     dims: DiffDims,
     palette: DiffPalette,
 ) {
-    var i = 0
-    while (i < rows.size) {
-        if (rows.isFileHeader(i)) {
-            val header = rows.fullSpanRow(i) as DiffRow.FileHeader
-            stickyHeader(key = header.id, contentType = SideBySideItemKind.FileHeader) {
-                val file = document.fileByIndex(header.fileIndex)
-                if (file != null) {
-                    val collapsed = collapseState.isCollapsed(file.index)
-                    DiffFileHeader(file, collapsed, onToggle = { collapseState.toggle(file.index) })
-                }
-            }
-            i++
-        } else {
-            val start = i
-            i++
-            while (i < rows.size && !rows.isFileHeader(i)) i++
-            items(
-                count = i - start,
-                key = { rows.key(start + it) },
-                contentType = { rows.kind(start + it) },
-            ) { offset ->
-                val index = start + offset
-                if (rows.isFullSpan(index)) {
-                    when (val row = rows.fullSpanRow(index)) {
-                        is DiffRow.Hunk -> DiffHunkRow(row, palette)
-                        is DiffRow.Notice -> DiffNoticeRow(row)
-                        is DiffRow.FileHeader, is DiffRow.Line -> Unit
-                        null -> {
-                            val file = document.fileByIndex(rows.collapsedFileIndex(index))
-                            if (file != null) DiffCollapsedRow(file.lineCount, onShow = { collapseState.setCollapsed(file.index, false) })
-                        }
+    val headers = rows.fileHeaderIndices
+    val total = rows.size
+    if (total == 0) return
+
+    fun emitRange(start: Int, endExclusive: Int) {
+        val count = endExclusive - start
+        if (count <= 0) return
+        items(
+            count = count,
+            key = { rows.key(start + it) },
+            contentType = { rows.kind(start + it) },
+        ) { offset ->
+            val index = start + offset
+            if (rows.isFullSpan(index)) {
+                when (val row = rows.fullSpanRow(index)) {
+                    is DiffRow.Hunk -> DiffHunkRow(row, palette)
+                    is DiffRow.Notice -> DiffNoticeRow(row)
+                    is DiffRow.FileHeader, is DiffRow.Line -> Unit
+                    null -> {
+                        val file = document.fileByIndex(rows.collapsedFileIndex(index))
+                        if (file != null) DiffCollapsedRow(file.lineCount, onShow = { collapseState.setCollapsed(file.index, false) })
                     }
-                } else {
-                    SideBySideLineRow(
-                        left = rows.leftLine(index),
-                        right = rows.rightLine(index),
-                        wrap = wrap,
-                        hScroll = hScroll,
-                        numberWidth = dims.numberWidth,
-                        addBg = palette.addBg,
-                        delBg = palette.delBg,
-                        addWord = palette.addWord,
-                        delWord = palette.delWord,
-                    )
                 }
+            } else {
+                SideBySideLineRow(
+                    left = rows.leftLine(index),
+                    right = rows.rightLine(index),
+                    wrap = wrap,
+                    hScroll = hScroll,
+                    numberWidth = dims.numberWidth,
+                    addBg = palette.addBg,
+                    delBg = palette.delBg,
+                    addWord = palette.addWord,
+                    delWord = palette.delWord,
+                )
             }
         }
     }
+
+    var cursor = 0
+    for (h in headers.indices) {
+        val headerIndex = headers[h]
+        if (headerIndex > cursor) emitRange(cursor, headerIndex)
+        val header = rows.fullSpanRow(headerIndex) as DiffRow.FileHeader
+        stickyHeader(key = header.id, contentType = SideBySideItemKind.FileHeader) {
+            val file = document.fileByIndex(header.fileIndex)
+            if (file != null) {
+                val collapsed = collapseState.isCollapsed(file.index)
+                DiffFileHeader(file, collapsed, onToggle = { collapseState.toggle(file.index) })
+            }
+        }
+        cursor = headerIndex + 1
+    }
+    if (cursor < total) emitRange(cursor, total)
 }
 
 private fun LazyListScope.diffUnifiedItems(
     document: DiffDocument,
     rows: VisibleDiffRows,
+    fileHeaderIndices: IntArray,
     collapseState: DiffCollapseState,
     wrap: Boolean,
     hScroll: DiffHorizontalScroll,
     dims: DiffDims,
     palette: DiffPalette,
 ) {
-    var i = 0
-    while (i < rows.size) {
-        if (rows.isFileHeader(i)) {
-            val header = rows.row(i) as DiffRow.FileHeader
-            stickyHeader(key = header.id, contentType = DiffItemKind.FileHeader) {
-                val file = document.fileByIndex(header.fileIndex)
-                if (file != null) {
-                    val collapsed = collapseState.isCollapsed(file.index)
-                    DiffFileHeader(file, collapsed, onToggle = { collapseState.toggle(file.index) })
-                }
-            }
-            i++
-        } else {
-            val start = i
-            i++
-            while (i < rows.size && !rows.isFileHeader(i)) i++
-            items(count = i - start, key = { rows.key(start + it) }, contentType = { rows.kind(start + it) }) { offset ->
-                val index = start + offset
-                val row = rows.row(index)
-                when (row) {
-                    is DiffRow.Line -> DiffLineRow(row, wrap, hScroll, dims, palette)
-                    is DiffRow.Hunk -> DiffHunkRow(row, palette)
-                    is DiffRow.Notice -> DiffNoticeRow(row)
-                    is DiffRow.FileHeader -> Unit // handled above
-                    null -> {
-                        val file = document.fileByIndex(rows.collapsedFileIndex(index))
-                        if (file != null) DiffCollapsedRow(file.lineCount, onShow = { collapseState.setCollapsed(file.index, false) })
-                    }
+    val total = rows.size
+    if (total == 0) return
+
+    fun emitRange(start: Int, endExclusive: Int) {
+        val count = endExclusive - start
+        if (count <= 0) return
+        items(count = count, key = { rows.key(start + it) }, contentType = { rows.kind(start + it) }) { offset ->
+            val index = start + offset
+            val row = rows.row(index)
+            when (row) {
+                is DiffRow.Line -> DiffLineRow(row, wrap, hScroll, dims, palette)
+                is DiffRow.Hunk -> DiffHunkRow(row, palette)
+                is DiffRow.Notice -> DiffNoticeRow(row)
+                is DiffRow.FileHeader -> Unit // handled above
+                null -> {
+                    val file = document.fileByIndex(rows.collapsedFileIndex(index))
+                    if (file != null) DiffCollapsedRow(file.lineCount, onShow = { collapseState.setCollapsed(file.index, false) })
                 }
             }
         }
     }
+
+    var cursor = 0
+    for (h in fileHeaderIndices.indices) {
+        val headerIndex = fileHeaderIndices[h]
+        if (headerIndex > cursor) emitRange(cursor, headerIndex)
+        val header = rows.row(headerIndex) as DiffRow.FileHeader
+        stickyHeader(key = header.id, contentType = DiffItemKind.FileHeader) {
+            val file = document.fileByIndex(header.fileIndex)
+            if (file != null) {
+                val collapsed = collapseState.isCollapsed(file.index)
+                DiffFileHeader(file, collapsed, onToggle = { collapseState.toggle(file.index) })
+            }
+        }
+        cursor = headerIndex + 1
+    }
+    if (cursor < total) emitRange(cursor, total)
 }
 
 @Composable

@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -46,7 +47,33 @@ class ConnectionKeepAliveService : Service() {
     }
 
     /** Only called if the system ever times a specialUse service out (API 35+); the view model then treats it as refused. */
-    override fun onTimeout(startId: Int, fgsType: Int) { stopSelf() }
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        try {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        } catch (_: RuntimeException) {
+        }
+        stopSelf()
+    }
+
+    /**
+     * Non-exported broadcast receiver for the notification's Disconnect action: avoids background service starts
+     * (Android 14/15/16 BackgroundServiceStartNotAllowedException) and immediately tears down the service and
+     * notification even if the ViewModel has already been destroyed.
+     */
+    class DisconnectReceiver : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent?) {
+            if (intent?.action != ACTION_DISCONNECT) return
+            ConnectionKeepAlive.requestDisconnect()
+            try {
+                context.stopService(baseIntent(context))
+            } catch (_: RuntimeException) {
+            }
+            try {
+                context.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+            } catch (_: RuntimeException) {
+            }
+        }
+    }
 
     private fun enterForeground(machineName: String, reconnecting: Boolean): Boolean = try {
         ensureChannel(this)
@@ -89,8 +116,9 @@ class ConnectionKeepAliveService : Service() {
                 Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
-            val disconnect = PendingIntent.getService(
-                context, 1, baseIntent(context).setAction(ACTION_DISCONNECT),
+            val disconnect = PendingIntent.getBroadcast(
+                context, 1,
+                Intent(context, DisconnectReceiver::class.java).setAction(ACTION_DISCONNECT),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             return NotificationCompat.Builder(context, CHANNEL_ID)

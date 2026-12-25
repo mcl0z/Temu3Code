@@ -332,15 +332,24 @@ internal class WorkspaceFilesController(
     }
 
     fun openFile(path: String) {
-        previewJob?.cancel()
-        linkedName = null
+        openFileInternal(path, preserveLinkedName = false, cancelPrevious = true)
+    }
+
+    private fun openFileInternal(rawPath: String, preserveLinkedName: Boolean, cancelPrevious: Boolean) {
+        if (cancelPrevious) previewJob?.cancel()
+        if (!preserveLinkedName) linkedName = null
+        val path = normalizeWorkspaceRelativePath(rawPath)
+        if (path == null) {
+            _preview.value = FilePreviewState.Failed(rawPath, WorkspaceFilesFailure.Unavailable)
+            return
+        }
         val kind = workspaceFileKind(path)
         if (kind == WorkspaceFileKind.Unsupported || kind == WorkspaceFileKind.Svg) {
             _preview.value = FilePreviewState.Unsupported(path)
             return
         }
         _preview.value = FilePreviewState.Loading(path)
-        previewJob = scope.launch {
+        val job = scope.launch {
             val next: FilePreviewState = try {
                 if (kind == WorkspaceFileKind.Image) {
                     // 图片走签名 `workspace-file` 下载链路，绝不按文本读取。
@@ -364,11 +373,20 @@ internal class WorkspaceFilesController(
             if (closed || _preview.value?.path != path) return@launch
             _preview.value = if (isLive()) next else FilePreviewState.Failed(path, WorkspaceFilesFailure.Offline)
         }
+        previewJob = job
     }
 
     /** 打开聊天消息里的文件链接；裸文件名（如 `user.ts`）会通过工作区搜索定位唯一/最佳匹配项（T3 basename lookup）。 */
-    fun openLinked(path: String) {
-        if ('/' in path) return openFile(path)
+    fun openLinked(rawPath: String) {
+        val slashNormalized = rawPath.replace('\\', '/')
+        if ('/' in slashNormalized) return openFile(slashNormalized)
+        val path = normalizeWorkspaceRelativePath(slashNormalized)
+        if (path == null) {
+            previewJob?.cancel()
+            linkedName = null
+            _preview.value = FilePreviewState.Failed(rawPath, WorkspaceFilesFailure.Unavailable)
+            return
+        }
         previewJob?.cancel()
         linkedName = path
         if (!isLive()) {
@@ -386,8 +404,13 @@ internal class WorkspaceFilesController(
             if (failure != null) {
                 _preview.value = FilePreviewState.Failed(path, failure)
             } else {
-                // 其他搜索失败时回退按原名打开，由 readFile 返回准确错误原因。
-                openFile(pickWorkspaceBasenameMatch(path, found.getOrDefault(emptyList())) ?: path)
+                // 其他搜索失败或未命中时回退按原名打开，并保留 linkedName 以便重试时重新搜索。
+                val matched = pickWorkspaceBasenameMatch(path, found.getOrDefault(emptyList()))
+                if (matched != null) {
+                    openFileInternal(matched, preserveLinkedName = false, cancelPrevious = false)
+                } else {
+                    openFileInternal(path, preserveLinkedName = true, cancelPrevious = false)
+                }
             }
         }
     }
@@ -402,6 +425,26 @@ internal class WorkspaceFilesController(
         _preview.value = null
     }
 
+    /** 规范化相对路径（统一 `/`、折叠 `.`/`..`），若为绝对路径、空路径或越出工作区根目录则返回 null。 */
+    private fun normalizeWorkspaceRelativePath(raw: String): String? {
+        val unified = raw.replace('\\', '/').trim()
+        if (unified.isEmpty() || '\u0000' in unified || unified.startsWith('/')) return null
+        // 拒绝 Windows 盘符绝对路径（如 C:/...）。
+        if (unified.length >= 2 && unified[0].isLetter() && unified[1] == ':') return null
+        val segments = ArrayDeque<String>()
+        for (part in unified.split('/')) {
+            when (part) {
+                "", "." -> Unit
+                ".." -> if (segments.isEmpty()) return null else segments.removeLast()
+                else -> segments.addLast(part)
+            }
+        }
+        return if (segments.isEmpty()) null else segments.joinToString("/")
+    }
+
     /** 将工作区相对路径拼接为宿主机绝对路径（资源服务仅接受绝对路径）。 */
-    private fun absolutePath(path: String): String = cwd.trimEnd('/', '\\') + "/" + path
+    private fun absolutePath(path: String): String {
+        val safe = requireNotNull(normalizeWorkspaceRelativePath(path)) { "Invalid workspace relative path." }
+        return cwd.trimEnd('/', '\\') + "/" + safe
+    }
 }

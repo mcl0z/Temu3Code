@@ -4,7 +4,9 @@ import com.tajchert.trefoil.core.model.*
 import java.io.InputStream
 import java.io.OutputStream
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
@@ -31,12 +33,12 @@ class ActiveClientSlot(
     private val createClient: (CoroutineScope) -> T3Client,
 ) : TrefoilClient {
     private val lock = Any()
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val forwardDispatcher = Dispatchers.Default.limitedParallelism(1)
     private var currentHandle: LiveClientHandle = newFreshHandle()
-    private var stateForwardJob: Job? = null
-    private var maintenanceForwardJob: Job? = null
-    private var snapshotForwardJob: Job? = null
-    private var shellForwardJob: Job? = null
-    private var routeForwardJob: Job? = null
+    private var bindGeneration: Long = 0L
+    private var closed: Boolean = false
+    private val forwardJobs = mutableListOf<Job>()
 
     private val _state = MutableStateFlow(currentHandle.client.state.value)
     override val state: StateFlow<ClientState> = _state.asStateFlow()
@@ -66,7 +68,11 @@ class ActiveClientSlot(
     val handle: LiveClientHandle get() = synchronized(lock) { currentHandle }
 
     init {
-        attachForwarders(currentHandle)
+        val initialJobs = synchronized(lock) {
+            val gen = ++bindGeneration
+            createForwardersLocked(currentHandle, gen).also { forwardJobs.addAll(it) }
+        }
+        initialJobs.forEach { it.start() }
     }
 
     fun newFreshHandle(): LiveClientHandle {
@@ -80,59 +86,76 @@ class ActiveClientSlot(
      * caller can park it into [MultiMachineInboxController] or close it.
      */
     fun swap(next: LiveClientHandle): LiveClientHandle {
-        val previous = synchronized(lock) {
+        val (previous, oldJobs, newJobs) = synchronized(lock) {
             val prev = currentHandle
             currentHandle = next
+            val gen = ++bindGeneration
+            val old = forwardJobs.toList()
+            forwardJobs.clear()
             _state.value = next.client.state.value
             _serverMaintenance.value = next.client.serverMaintenance.value
-            prev
+            val created = if (closed) emptyList() else createForwardersLocked(next, gen)
+            forwardJobs.addAll(created)
+            Triple(prev, old, created)
         }
-        attachForwarders(next)
+        oldJobs.forEach { it.cancel() }
+        newJobs.forEach { it.start() }
         return previous
     }
 
-    private fun attachForwarders(target: LiveClientHandle) {
-        val oldJobs = synchronized(lock) {
-            val old = listOfNotNull(stateForwardJob, maintenanceForwardJob, snapshotForwardJob, shellForwardJob, routeForwardJob)
-            stateForwardJob = parentScope.launch(Dispatchers.Unconfined) {
-                target.client.state.collect { st ->
-                    if (synchronized(lock) { currentHandle === target }) {
+    /**
+     * Creates LAZY forwarder jobs on a serialized dispatcher (never [Dispatchers.Unconfined]) so
+     * [T3Client] emissions under `lifecycleLock` never synchronously re-enter [lock] (preventing
+     * AB-BA lock inversion), and every emission checks [bindGeneration] under [lock] before writing.
+     * Caller holds [lock].
+     */
+    private fun createForwardersLocked(target: LiveClientHandle, gen: Long): List<Job> = listOf(
+        parentScope.launch(forwardDispatcher, start = CoroutineStart.LAZY) {
+            target.client.state.collect { st ->
+                synchronized(lock) {
+                    if (!closed && bindGeneration == gen && currentHandle === target) {
                         _state.value = st
                     }
                 }
             }
-            maintenanceForwardJob = parentScope.launch(Dispatchers.Unconfined) {
-                target.client.serverMaintenance.collect { maintenance ->
-                    if (synchronized(lock) { currentHandle === target }) {
+        },
+        parentScope.launch(forwardDispatcher, start = CoroutineStart.LAZY) {
+            target.client.serverMaintenance.collect { maintenance ->
+                synchronized(lock) {
+                    if (!closed && bindGeneration == gen && currentHandle === target) {
                         _serverMaintenance.value = maintenance
                     }
                 }
             }
-            snapshotForwardJob = parentScope.launch(Dispatchers.Default) {
-                target.client.threadSnapshotUpdated.collect { event ->
-                    if (synchronized(lock) { currentHandle === target }) {
+        },
+        parentScope.launch(forwardDispatcher, start = CoroutineStart.LAZY) {
+            target.client.threadSnapshotUpdated.collect { event ->
+                synchronized(lock) {
+                    if (!closed && bindGeneration == gen && currentHandle === target) {
                         _threadSnapshotUpdated.tryEmit(event)
                     }
                 }
             }
-            shellForwardJob = parentScope.launch(Dispatchers.Default) {
-                target.client.shellCheckpointed.collect { envId ->
-                    if (synchronized(lock) { currentHandle === target }) {
+        },
+        parentScope.launch(forwardDispatcher, start = CoroutineStart.LAZY) {
+            target.client.shellCheckpointed.collect { envId ->
+                synchronized(lock) {
+                    if (!closed && bindGeneration == gen && currentHandle === target) {
                         _shellCheckpointed.tryEmit(envId)
                     }
                 }
             }
-            routeForwardJob = parentScope.launch(Dispatchers.Default) {
-                target.client.routeHints.collect { hints ->
-                    if (synchronized(lock) { currentHandle === target }) {
+        },
+        parentScope.launch(forwardDispatcher, start = CoroutineStart.LAZY) {
+            target.client.routeHints.collect { hints ->
+                synchronized(lock) {
+                    if (!closed && bindGeneration == gen && currentHandle === target) {
                         _routeHints.tryEmit(hints)
                     }
                 }
             }
-            old
-        }
-        oldJobs.forEach { it.cancel() }
-    }
+        },
+    )
 
     // ---- TrefoilClient transparent delegation ----
 
@@ -324,12 +347,10 @@ class ActiveClientSlot(
 
     override fun close() {
         val (oldJobs, h) = synchronized(lock) {
-            val old = listOfNotNull(stateForwardJob, maintenanceForwardJob, snapshotForwardJob, shellForwardJob, routeForwardJob)
-            stateForwardJob = null
-            maintenanceForwardJob = null
-            snapshotForwardJob = null
-            shellForwardJob = null
-            routeForwardJob = null
+            closed = true
+            bindGeneration++
+            val old = forwardJobs.toList()
+            forwardJobs.clear()
             old to currentHandle
         }
         oldJobs.forEach { it.cancel() }

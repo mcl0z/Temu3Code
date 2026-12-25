@@ -796,7 +796,7 @@ private fun PhoneOptionsCard(ui: PickerUi) {
                 if (reasoning != null) {
                     val choices = reasoning.selectableChoices
                     val currentChoice = reasoningChoice(highlighted, ui.values, ui.threadSelection)
-                    val reasoningTitle = if (reasoning.label.isBlank() || reasoning.label == "Reasoning") tr("Thinking", "Thinking") else reasoning.label
+                    val reasoningTitle = if (reasoning.label.isBlank() || reasoning.label == "Reasoning") tr("Thinking", "思考") else reasoning.label
                     val chevronRotState = animateFloatAsState(if (reasoningExpanded) 180f else 0f, tween(180), label = "phoneReasoningChevron")
                     Row(
                         Modifier
@@ -1203,7 +1203,7 @@ internal fun PickerLazyList(
                 val section = ui.singleSection
                 if (ui.catalog.favorites.isNotEmpty()) {
                     stickyHeader(key = "h:favourites") { PickerHeader(tr("Favourites", "收藏"), top = 6.dp, bg = cardSurfaceBg) }
-                    itemsIndexed(ui.catalog.favorites, key = { _, m -> "f:${m.instanceId}:${m.model}" }) { _, option ->
+                    itemsIndexed(ui.catalog.favorites, key = { _, m -> "f:${m.instanceId}\u0000${m.model}" }) { _, option ->
                         ModelRow(
                             title = option.label,
                             subtitle = null,
@@ -1232,7 +1232,7 @@ internal fun PickerLazyList(
                         if (ui.canStar) tr("Star models in any provider tab to pin them here and sync with desktop.", "在任意服务商标签页中收藏模型即可置顶显示，并与桌面端同步。") else tr("Connect with settings write access to edit favourites.", "需要具备设置写入权限的连接才能编辑收藏。"),
                         Modifier.padding(bottom = 16.dp))
                 }
-                itemsIndexed(ui.catalog.favorites, key = { _, m -> "f:${m.instanceId}:${m.model}" }) { _, option ->
+                itemsIndexed(ui.catalog.favorites, key = { _, m -> "f:${m.instanceId}\u0000${m.model}" }) { _, option ->
                     ModelRow(
                         title = option.label,
                         subtitle = instanceHeader(option.instanceId, ui.providers),
@@ -1299,11 +1299,11 @@ private fun LazyListScope.familyItems(
     val provider = providers.firstOrNull { it.instanceId == section.instanceId }
     section.families.forEachIndexed { index, family ->
         if (index == firstLegacy) stickyHeader(key = "older:${section.instanceId}") { PickerHeader(tr("Older", "较早版本"), top = 10.dp, bg = cardSurfaceBg) }
-        item(key = "fam:${section.instanceId}:${family.key}") {
+        item(key = "fam:${section.instanceId}\u0000${family.key}") {
             val multi = family.versions.size > 1
             val selectedMember = family.versions.firstOrNull { it.sameModelAs(highlighted) }
             val shown = selectedMember ?: family.latest
-            val stateKey = "${section.instanceId}:${family.key}"
+            val stateKey = "${section.instanceId}\u0000${family.key}"
             val expanded = expandedFamilies[stateKey] ?: (selectedMember != null && selectedMember != family.latest)
             val title = if (multi) family.name else family.latest.label
             val verText = versionLabel(shown) ?: shown.label

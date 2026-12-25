@@ -183,7 +183,7 @@ internal fun threadListRows(threads: List<ThreadSummary>, environmentId: String?
         }
 }
 
-private fun parsedTimestamp(value: String?): Long? = runCatching { Instant.parse(value).toEpochMilli() }.getOrNull()
+internal fun parsedTimestamp(value: String?): Long? = runCatching { Instant.parse(value).toEpochMilli() }.getOrNull()
 private fun newestPendingUserInputAt(
     thread: ThreadSummary,
     parse: (String?) -> Long? = ::parsedTimestamp,
@@ -1002,21 +1002,42 @@ internal class ThreadListDerivedCache {
     private var lastShelvesFiltered: List<ThreadSummary>? = null
     private var lastShelvesFixedClock: Long? = Long.MIN_VALUE
     private var lastShelvesSnoozeTick: Int = -1
+    private var lastShelvesIsChinese: Boolean = false
+    private var lastShelvesNextSnoozeExpiryMillis: Long = 0L
     private var lastShelves: List<ThreadShelf> = emptyList()
 
     fun shelves(
         filtered: List<ThreadSummary>,
         fixedClock: Long?,
         snoozeTick: Int,
+        isChinese: Boolean,
+        nowMillis: Long,
         compute: () -> List<ThreadShelf>,
     ): List<ThreadShelf> {
-        if (lastShelvesFiltered == filtered && lastShelvesFixedClock == fixedClock && lastShelvesSnoozeTick == snoozeTick) {
+        val snoozeExpired = lastShelvesNextSnoozeExpiryMillis > 0L && nowMillis >= lastShelvesNextSnoozeExpiryMillis
+        if (lastShelvesFiltered == filtered &&
+            lastShelvesFixedClock == fixedClock &&
+            lastShelvesSnoozeTick == snoozeTick &&
+            lastShelvesIsChinese == isChinese &&
+            !snoozeExpired
+        ) {
             return lastShelves
         }
         val next = compute()
+        var earliestExpiry = Long.MAX_VALUE
+        for (i in filtered.indices) {
+            val raw = filtered[i].snoozedUntil ?: continue
+            if (isIndefiniteSnooze(raw)) continue
+            val ts = parseEpoch(raw) ?: continue
+            if (ts > nowMillis && ts < earliestExpiry) {
+                earliestExpiry = ts
+            }
+        }
         lastShelvesFiltered = filtered
         lastShelvesFixedClock = fixedClock
         lastShelvesSnoozeTick = snoozeTick
+        lastShelvesIsChinese = isChinese
+        lastShelvesNextSnoozeExpiryMillis = if (earliestExpiry == Long.MAX_VALUE) 0L else earliestExpiry
         lastShelves = next
         return next
     }
@@ -1042,6 +1063,7 @@ internal class ThreadListDerivedCache {
     private var lastDisplayUnreadIds: Set<String>? = null
     private var lastDisplayEnvId: String? = null
     private var lastDisplayPromotions: Map<String, Long>? = null
+    private var lastDisplayIsChinese: Boolean = false
     private var lastDisplaySections: List<ThreadSection> = emptyList()
 
     fun displaySections(
@@ -1049,12 +1071,14 @@ internal class ThreadListDerivedCache {
         recentUnreadIds: Set<String>,
         envId: String?,
         recentPromotions: Map<String, Long>,
+        isChinese: Boolean,
         compute: () -> List<ThreadSection>,
     ): List<ThreadSection> {
         if (lastDisplaySectionsIn == sections &&
             lastDisplayUnreadIds == recentUnreadIds &&
             lastDisplayEnvId == envId &&
-            lastDisplayPromotions == recentPromotions
+            lastDisplayPromotions == recentPromotions &&
+            lastDisplayIsChinese == isChinese
         ) {
             return lastDisplaySections
         }
@@ -1063,6 +1087,7 @@ internal class ThreadListDerivedCache {
         lastDisplayUnreadIds = recentUnreadIds
         lastDisplayEnvId = envId
         lastDisplayPromotions = recentPromotions
+        lastDisplayIsChinese = isChinese
         lastDisplaySections = next
         return next
     }
@@ -1098,17 +1123,20 @@ internal class ThreadListDerivedCache {
     private var lastMultiDisplayIn: List<ScopedThreadSection>? = null
     private var lastMultiDisplayUnreadKeys: Set<String>? = null
     private var lastMultiDisplayPromotions: Map<String, Long>? = null
+    private var lastMultiDisplayIsChinese: Boolean = false
     private var lastMultiDisplaySections: List<ScopedThreadSection> = emptyList()
 
     fun multiDisplaySections(
         sections: List<ScopedThreadSection>?,
         unreadKeys: Set<String>,
         recentPromotions: Map<String, Long>,
+        isChinese: Boolean,
         compute: () -> List<ScopedThreadSection>,
     ): List<ScopedThreadSection> {
         if (lastMultiDisplayIn == sections &&
             lastMultiDisplayUnreadKeys == unreadKeys &&
-            lastMultiDisplayPromotions == recentPromotions
+            lastMultiDisplayPromotions == recentPromotions &&
+            lastMultiDisplayIsChinese == isChinese
         ) {
             return lastMultiDisplaySections
         }
@@ -1116,6 +1144,7 @@ internal class ThreadListDerivedCache {
         lastMultiDisplayIn = sections
         lastMultiDisplayUnreadKeys = unreadKeys
         lastMultiDisplayPromotions = recentPromotions
+        lastMultiDisplayIsChinese = isChinese
         lastMultiDisplaySections = next
         return next
     }
@@ -1206,6 +1235,7 @@ internal fun ThreadList(
 ) {
     LocalRecompositionProbe.current?.invoke("ThreadList")
     val envId = slice.environment?.id
+    val isChinese = isChineseLocale()
     val derivedCache = LocalThreadListDerivedCache.current ?: remember(envId) { ThreadListDerivedCache() }
     val inboxUi = LocalInboxUi.current
     val effectiveScopeIds = remember(inboxUi.savedEnvironments, envId, inboxUi.scopedMachineIds) {
@@ -1301,11 +1331,26 @@ internal fun ThreadList(
             snoozeTick++
         }
     }
-    val shelves = remember(filtered, fixedClock, snoozeTick, derivedCache) {
-        derivedCache.shelves(filtered, fixedClock, snoozeTick) {
+    val nextSnoozeExpiryMillis = remember(snoozeDeadlines, fixedClock, snoozeTick) {
+        if (fixedClock != null || snoozeDeadlines.isEmpty()) 0L
+        else {
+            val now = System.currentTimeMillis()
+            snoozeDeadlines.firstOrNull { it > now } ?: 0L
+        }
+    }
+    LaunchedEffect(nextSnoozeExpiryMillis, fixedClock) {
+        if (fixedClock != null || nextSnoozeExpiryMillis <= 0L) return@LaunchedEffect
+        val waitMs = (nextSnoozeExpiryMillis - System.currentTimeMillis()).coerceAtLeast(1L)
+        delay(waitMs)
+        lastSnoozeCheckedAt = System.currentTimeMillis()
+        snoozeTick++
+    }
+    val shelves = remember(filtered, fixedClock, snoozeTick, isChinese, derivedCache) {
+        val now = fixedClock ?: System.currentTimeMillis()
+        derivedCache.shelves(filtered, fixedClock, snoozeTick, isChinese, now) {
             threadShelves(
                 filtered,
-                fixedClock ?: System.currentTimeMillis(),
+                now,
                 alreadyNormalized = true,
                 parseEpoch = derivedCache::parseEpoch,
             )
@@ -1367,6 +1412,7 @@ internal fun ThreadList(
             filter = filter,
             nowMillis = fixedClock ?: System.currentTimeMillis(),
             currentRefreshing = isRefreshing,
+            parseEpoch = derivedCache::parseEpoch,
         )
     }
     LaunchedEffect(multiModel?.projects, scopedProjectKey) {
@@ -1388,8 +1434,8 @@ internal fun ThreadList(
     val singleRecentFloorMillis = remember(recentSection, derivedCache) {
         derivedCache.singleRecentFloorMillis(recentSection)
     }
-    val displaySections = remember(sections, recentUnreadIds, envId, readUi.recentPromotions, derivedCache) {
-        derivedCache.displaySections(sections, recentUnreadIds, envId, readUi.recentPromotions) {
+    val displaySections = remember(sections, recentUnreadIds, envId, readUi.recentPromotions, isChinese, derivedCache) {
+        derivedCache.displaySections(sections, recentUnreadIds, envId, readUi.recentPromotions, isChinese) {
             splitUnreadFromRecentSections(sections, recentUnreadIds, envId, readUi.recentPromotions)
         }
     }
@@ -1438,7 +1484,14 @@ internal fun ThreadList(
         val reconciled = bulkSelection.reconcile(selectableIdSet, canBulkSelect)
         if (reconciled != bulkSelection) bulkSelection = reconciled
     }
-    PlatformBackHandler(enabled = bulkSelection.active) { bulkSelection = bulkSelection.exit() }
+    val listInteractable = isDesktopOrWideChrome || selectedId == null
+    PlatformBackHandler(enabled = listInteractable && bulkSelection.active) { bulkSelection = bulkSelection.exit() }
+    PlatformBackHandler(
+        enabled = listInteractable && !bulkSelection.active && !isDesktopOrWideChrome && (searching || query.isNotEmpty()),
+    ) {
+        query = ""
+        searching = false
+    }
     val selectedThreads = remember(visibleThreads, bulkSelection.selectedIds) {
         if (bulkSelection.selectedIds.isEmpty()) emptyList()
         else visibleThreads.filter { it.id in bulkSelection.selectedIds }
@@ -1515,8 +1568,8 @@ internal fun ThreadList(
         }
         maxTs
     }
-    val multiDisplaySections = remember(multiModel?.sections, multiRecentUnreadKeys, readUi.recentPromotions, derivedCache) {
-        derivedCache.multiDisplaySections(multiModel?.sections, multiRecentUnreadKeys, readUi.recentPromotions) {
+    val multiDisplaySections = remember(multiModel?.sections, multiRecentUnreadKeys, readUi.recentPromotions, isChinese, derivedCache) {
+        derivedCache.multiDisplaySections(multiModel?.sections, multiRecentUnreadKeys, readUi.recentPromotions, isChinese) {
             val secs = multiModel?.sections ?: return@multiDisplaySections emptyList<ScopedThreadSection>()
             splitUnreadFromScopedSections(secs, multiRecentUnreadKeys, readUi.recentPromotions)
         }
@@ -1840,7 +1893,7 @@ internal fun ThreadList(
                     ThreadRowEnv(
                         environmentId = entry.environmentId,
                         connection = entryConnection,
-                        canWriteThreads = entry.syncState == InboxMachineSyncState.Live,
+                        canWriteThreads = false,
                         busy = false,
                         threadActionsConfigured = false,
                         providers = entry.providers,
@@ -1945,7 +1998,7 @@ internal fun ThreadList(
     val onMultiRowClick = remember {
         { targetEnvId: String?, thread: ThreadSummary ->
             if (targetEnvId != null) {
-                val key = "$targetEnvId:${thread.id}"
+                val key = scopedKey(targetEnvId, thread.id)
                 if (key in latestMultiRecentUnreadKeys.value) {
                     promoteUnreadEntry(targetEnvId, thread, latestMultiRecentFloor.value)
                 } else {
@@ -1963,7 +2016,7 @@ internal fun ThreadList(
     val onMultiRowMarkRead = remember {
         { targetEnvId: String?, thread: ThreadSummary ->
             if (targetEnvId != null) {
-                val key = "$targetEnvId:${thread.id}"
+                val key = scopedKey(targetEnvId, thread.id)
                 if (key in latestMultiRecentUnreadKeys.value) {
                     promoteUnreadEntry(targetEnvId, thread, latestMultiRecentFloor.value)
                 } else {
@@ -1987,7 +2040,11 @@ internal fun ThreadList(
     val noOpThreadSelect = remember { { _: ThreadSummary -> } }
     val onRowAction = remember {
         { target: ThreadTarget, action: ThreadAction, value: String? ->
-            latestOnAction.value(target, action, value)
+            // Guard against cross-machine write misrouting: only forward actions for the active primary environment.
+            val currentEnvId = latestEnvId.value
+            if (currentEnvId != null && target.environmentId == currentEnvId) {
+                latestOnAction.value(target, action, value)
+            }
         }
     }
     val onRowEditGroup = remember {
@@ -2414,7 +2471,7 @@ internal fun ThreadList(
                                         machineBadgeName = entry.environmentName,
                                         machineBadgeIsSsh = entry.isSsh,
                                         machineSwitching = isSwitching,
-                                        actionsMenuEnabled = isCurrent || entry.syncState == InboxMachineSyncState.Live,
+                                        actionsMenuEnabled = isCurrent,
                                         modifier = Modifier.animateItem(
                                             fadeInSpec = itemFadeInSpec,
                                             placementSpec = itemPlacementSpec,

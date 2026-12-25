@@ -4,6 +4,7 @@ import com.tajchert.trefoil.core.model.ModelKey
 import com.tajchert.trefoil.core.model.ModelOption
 import com.tajchert.trefoil.core.model.ModelPreferences
 import com.tajchert.trefoil.core.model.ProviderInstance
+import java.util.Locale
 
 // ---------- Model catalog presentation (pure, unit-tested) ----------
 
@@ -32,14 +33,14 @@ private fun parseName(model: ModelOption): ParsedName {
     val text = model.label.takeIf { it.isNotBlank() && it != model.model } ?: model.model
     val tokens = text.split(separators).filter { it.isNotEmpty() }
     val start = tokens.indexOfFirst { numeric.matches(it) }
-    if (start < 0) return ParsedName(null, null, tokens.joinToString(" ") { it.lowercase() }, model.label.ifBlank { model.model })
+    if (start < 0) return ParsedName(null, null, tokens.joinToString(" ") { it.lowercase(Locale.ROOT) }, model.label.ifBlank { model.model })
     var end = start
     while (end < tokens.size && numeric.matches(tokens[end])) end++
     val versionText = tokens.subList(start, end).joinToString(".")
     val rest = tokens.subList(0, start) + tokens.subList(end, tokens.size)
     return ParsedName(
         versionText.split('.').map { it.toLongOrNull() ?: Long.MAX_VALUE }, versionText,
-        rest.joinToString(" ") { it.lowercase() }, rest.joinToString(" "),
+        rest.joinToString(" ") { it.lowercase(Locale.ROOT) }, rest.joinToString(" "),
     )
 }
 
@@ -56,7 +57,7 @@ private val brandWords = setOf("claude", "anthropic", "gpt", "openai", "gemini",
 internal fun shortModelLabel(model: ModelOption): String {
     val full = model.label.ifBlank { model.model }
     val tokens = full.split(separators).filter { it.isNotEmpty() }
-    val kept = tokens.filterNot { it.lowercase() in brandWords }
+    val kept = tokens.filterNot { it.lowercase(Locale.ROOT) in brandWords }
     if (kept.size == tokens.size || kept.none { !numeric.matches(it) }) return full
     // "6.2 Sol" (the brand stood before the version) reads as "Sol 6.2".
     val leadingVersion = kept.takeWhile { numeric.matches(it) }
@@ -91,17 +92,17 @@ private var lastSearchBlobsByCatalog: Pair<ModelCatalog, Map<ModelKey, String>>?
 
 private fun buildSearchBlob(option: ModelOption, parsed: ParsedName, header: String): String =
     buildString(option.label.length + option.model.length + header.length + parsed.name.length + 16) {
-        append(option.label.lowercase())
+        append(option.label.lowercase(Locale.ROOT))
         append('\n')
-        append(option.model.lowercase())
+        append(option.model.lowercase(Locale.ROOT))
         option.shortName?.let {
             append('\n')
-            append(it.lowercase())
+            append(it.lowercase(Locale.ROOT))
         }
         append('\n')
-        append(parsed.name.lowercase())
+        append(parsed.name.lowercase(Locale.ROOT))
         append('\n')
-        append(header.lowercase())
+        append(header.lowercase(Locale.ROOT))
     }
 
 private val newestFirst = compareBy<ParsedModel> { it.option.isLegacy }.then { a, b ->
@@ -137,12 +138,13 @@ private fun sectionFamilies(
     }
     val tiers = tierWords[driver]
     val unranked = Int.MAX_VALUE
-    val rankedFamilies = groups.values.map { members ->
+    val rankedFamilies = groups.entries.map { (groupKey, members) ->
         val sorted = members.sortedWith(newestFirst)
         val latest = sorted.first()
         val versions = sorted.map { it.option }
+        // Preserve the full v:/u: groupKey so versioned and unversioned families sharing a name never collide.
         val family = ModelFamily(
-            if (latest.parsed.version != null) latest.parsed.key else latest.option.model,
+            groupKey,
             latest.parsed.name,
             latest.option,
             versions,
@@ -205,7 +207,7 @@ internal fun searchModels(
     query: String,
     precomputedCatalog: ModelCatalog? = null,
 ): List<ModelOption> {
-    val tokens = query.lowercase().split(whitespaceSplit).filter { it.isNotEmpty() }
+    val tokens = query.lowercase(Locale.ROOT).split(whitespaceSplit).filter { it.isNotEmpty() }
     if (tokens.isEmpty()) return emptyList()
     val catalog = precomputedCatalog ?: buildModelCatalog(models, providers, prefs, null)
     val cachedBlobs = lastSearchBlobsByCatalog?.takeIf { it.first === catalog }?.second

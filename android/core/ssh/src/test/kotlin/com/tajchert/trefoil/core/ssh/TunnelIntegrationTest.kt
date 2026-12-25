@@ -58,7 +58,7 @@ class TunnelIntegrationTest {
                         body + "\n" + when { nonce == null || trailer == "none" -> ""; trailer == "wrong" -> "trefoil-live-$nonce:999\n"; else -> "trefoil-live-$nonce:123\n" }
                     }
                     command.startsWith("kill ") -> ""
-                    command.startsWith("if test") -> "runtime"
+                    command.startsWith("if test") -> if (command.contains("--version")) "runtime\n$cliVersion" else "runtime"
                     command.endsWith("--version") -> cliVersion
                     command.contains("auth pairing create") -> """{"credential":"fixture-only-credential"}"""
                     else -> ""

@@ -194,9 +194,14 @@ class WorkspaceMoveController(
 
     /** Asks for a fresh shell snapshot (read-only); once it is in, the thread's placement is authoritative and moves are offered again. */
     private fun confirmFromSnapshot(key: String, pending: WorkspaceMoveReconcile) = scope.launch {
-        val refreshed = try { client.refreshThreads(); true } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
-        if (refreshed && client.state.value.environment?.id == pending.environmentId) {
-            _state.update { s -> if (s.reconciling[key] == pending) s.copy(reconciling = s.reconciling - key) else s }
+        var refreshed = false
+        var cancelled = false
+        try {
+            refreshed = try { client.refreshThreads(); true } catch (e: CancellationException) { cancelled = true; throw e } catch (_: Exception) { false }
+        } finally {
+            if ((refreshed || cancelled) && client.state.value.environment?.id == pending.environmentId) {
+                _state.update { s -> if (s.reconciling[key] == pending) s.copy(reconciling = s.reconciling - key) else s }
+            }
         }
     }
 }

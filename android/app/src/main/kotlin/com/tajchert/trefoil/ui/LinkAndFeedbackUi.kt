@@ -26,10 +26,11 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LifecycleEventEffect
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.adaptive.handPointer
+import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 
 private fun String.trimEdge(): String = trim { it.isWhitespace() || it == '\uFEFF' }
@@ -117,9 +118,17 @@ private fun PendingLinkRequestCard(
     // Pairing code lives in memory only, never persisted.
     var pairingCode by remember(request.itemId, request.threadId) { mutableStateOf("") }
     var showCode by remember(request.itemId, request.threadId) { mutableStateOf(false) }
-    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { showCode = false }
+    PlatformForegroundEffect(request.itemId, request.threadId) {
+        try {
+            awaitCancellation()
+        } finally {
+            showCode = false
+        }
+    }
     var submitting by remember(request.itemId, request.threadId) { mutableStateOf(false) }
+    var submitted by remember(request.itemId, request.threadId) { mutableStateOf(false) }
     var error by remember(request.itemId, request.threadId) { mutableStateOf<String?>(null) }
+    val busy = submitting || submitted
 
     val sameThread = activeThreadId == null || activeThreadId == request.threadId
     val canAnswer = !readOnly && sameThread && extras.onAnswerLinkRequest != null
@@ -129,7 +138,7 @@ private fun PendingLinkRequestCard(
 
     fun submit(answer: LinkRequestAnswer) {
         val handler = extras.onAnswerLinkRequest ?: return
-        if (submitting || !canAnswer) return
+        if (submitting || submitted || !canAnswer) return
         if (activeThreadId != null && activeThreadId != request.threadId) {
             error = threadChangedError
             return
@@ -139,11 +148,22 @@ private fun PendingLinkRequestCard(
         val savedCode = pairingCode
         if (answer is LinkRequestAnswer.Link) pairingCode = ""
         scope.launch {
-            val res = handler(request.threadId, request.itemId, answer)
-            submitting = false
-            res.onFailure { failure ->
+            try {
+                val res = handler(request.threadId, request.itemId, answer)
+                if (res.isSuccess) {
+                    submitted = true
+                } else {
+                    if (answer is LinkRequestAnswer.Link && pairingCode.isEmpty()) pairingCode = savedCode
+                    error = res.exceptionOrNull()?.message?.takeIf { it.isNotBlank() } ?: fallbackError
+                }
+            } catch (e: CancellationException) {
                 if (answer is LinkRequestAnswer.Link && pairingCode.isEmpty()) pairingCode = savedCode
-                error = failure.message?.takeIf { it.isNotBlank() } ?: fallbackError
+                throw e
+            } catch (t: Throwable) {
+                if (answer is LinkRequestAnswer.Link && pairingCode.isEmpty()) pairingCode = savedCode
+                error = t.message?.takeIf { it.isNotBlank() } ?: fallbackError
+            } finally {
+                submitting = false
             }
         }
     }
@@ -187,7 +207,7 @@ private fun PendingLinkRequestCard(
                         OutlinedTextField(
                             value = address,
                             onValueChange = { address = it; if (error != null) error = null },
-                            enabled = !submitting,
+                            enabled = !busy,
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                             label = { Text(tr("Target URL", "目标环境地址")) },
@@ -204,7 +224,7 @@ private fun PendingLinkRequestCard(
                         OutlinedTextField(
                             value = labelInput,
                             onValueChange = { labelInput = it },
-                            enabled = !submitting,
+                            enabled = !busy,
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                             label = { Text(tr("Name (optional)", "设备名称（可选）")) },
@@ -224,11 +244,11 @@ private fun PendingLinkRequestCard(
                                     val selected = choice.wire == selectedAccess
                                     Surface(
                                         onClick = { selectedAccess = choice.wire },
-                                        enabled = !submitting,
+                                        enabled = !busy,
                                         shape = RoundedCornerShape(10.dp),
                                         color = if (selected) c.accentSoft else c.s2,
                                         border = BorderStroke(1.dp, if (selected) c.accent else c.line),
-                                        modifier = Modifier.handPointer(!submitting),
+                                        modifier = Modifier.handPointer(!busy),
                                     ) {
                                         Text(
                                             text = tr(choice.labelEn, choice.labelZh),
@@ -247,7 +267,7 @@ private fun PendingLinkRequestCard(
                         OutlinedTextField(
                             value = pairingCode,
                             onValueChange = { pairingCode = it; if (error != null) error = null },
-                            enabled = !submitting,
+                            enabled = !busy,
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                             label = { Text(tr("Pairing code", "配对码")) },
@@ -257,7 +277,7 @@ private fun PendingLinkRequestCard(
                                 val desc = if (showCode) tr("Hide pairing code", "隐藏配对码") else tr("Show pairing code", "显示配对码")
                                 IconButton(
                                     onClick = { showCode = !showCode },
-                                    enabled = !submitting,
+                                    enabled = !busy,
                                     modifier = Modifier.semantics { contentDescription = desc },
                                 ) {
                                     Icon(if (showCode) TfIcons.EyeOff else TfIcons.Eye, null, Modifier.size(18.dp), tint = c.muted)
@@ -283,8 +303,8 @@ private fun PendingLinkRequestCard(
                     if (!expanded) {
                         Button(
                             onClick = { expanded = true },
-                            enabled = !submitting,
-                            modifier = Modifier.weight(1f).heightIn(min = 42.dp).handPointer(!submitting),
+                            enabled = !busy,
+                            modifier = Modifier.weight(1f).heightIn(min = 42.dp).handPointer(!busy),
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
                         ) {
@@ -305,15 +325,15 @@ private fun PendingLinkRequestCard(
                                     ),
                                 )
                             },
-                            enabled = !submitting && ready,
-                            modifier = Modifier.weight(1f).heightIn(min = 42.dp).handPointer(!submitting && ready),
+                            enabled = !busy && ready,
+                            modifier = Modifier.weight(1f).heightIn(min = 42.dp).handPointer(!busy && ready),
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = c.accent, contentColor = c.onAccent,
                                 disabledContainerColor = c.s2, disabledContentColor = c.muted,
                             ),
                         ) {
-                            if (submitting) {
+                            if (busy) {
                                 WorkingSpinner(size = 14.dp, color = c.onAccent)
                                 Spacer(Modifier.width(8.dp))
                                 Text(tr("Linking…", "正在关联…"), style = MaterialTheme.typography.labelLarge)
@@ -325,8 +345,8 @@ private fun PendingLinkRequestCard(
 
                     OutlinedButton(
                         onClick = { submit(LinkRequestAnswer.Decline) },
-                        enabled = !submitting,
-                        modifier = Modifier.heightIn(min = 42.dp).handPointer(!submitting),
+                        enabled = !busy,
+                        modifier = Modifier.heightIn(min = 42.dp).handPointer(!busy),
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, c.line),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = c.muted),
@@ -399,7 +419,9 @@ private fun PendingFeedbackRequestCard(
 
     var includeConversation by remember(request.itemId, request.threadId) { mutableStateOf(false) }
     var submitting by remember(request.itemId, request.threadId) { mutableStateOf(false) }
+    var submitted by remember(request.itemId, request.threadId) { mutableStateOf(false) }
     var error by remember(request.itemId, request.threadId) { mutableStateOf<String?>(null) }
+    val busy = submitting || submitted
 
     val sameThread = activeThreadId == null || activeThreadId == request.threadId
     val canAnswer = !readOnly && sameThread && extras.onAnswerFeedbackRequest != null
@@ -415,7 +437,7 @@ private fun PendingFeedbackRequestCard(
 
     fun submit(send: Boolean) {
         val handler = extras.onAnswerFeedbackRequest ?: return
-        if (submitting || !canAnswer) return
+        if (submitting || submitted || !canAnswer) return
         if (activeThreadId != null && activeThreadId != request.threadId) {
             error = threadChangedError
             return
@@ -423,10 +445,19 @@ private fun PendingFeedbackRequestCard(
         submitting = true
         error = null
         scope.launch {
-            val res = handler(request.threadId, request.itemId, send, includeConversation)
-            submitting = false
-            res.onFailure { failure ->
-                error = failure.message?.takeIf { it.isNotBlank() } ?: fallbackError
+            try {
+                val res = handler(request.threadId, request.itemId, send, includeConversation)
+                if (res.isSuccess) {
+                    submitted = true
+                } else {
+                    error = res.exceptionOrNull()?.message?.takeIf { it.isNotBlank() } ?: fallbackError
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                error = t.message?.takeIf { it.isNotBlank() } ?: fallbackError
+            } finally {
+                submitting = false
             }
         }
     }
@@ -477,7 +508,7 @@ private fun PendingFeedbackRequestCard(
                     Switch(
                         checked = includeConversation,
                         onCheckedChange = { includeConversation = it },
-                        enabled = !submitting && canAnswer,
+                        enabled = !busy && canAnswer,
                     )
                 }
             }
@@ -502,12 +533,12 @@ private fun PendingFeedbackRequestCard(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = { submit(true) },
-                        enabled = !submitting,
-                        modifier = Modifier.weight(1f).heightIn(min = 42.dp).handPointer(!submitting),
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f).heightIn(min = 42.dp).handPointer(!busy),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
                     ) {
-                        if (submitting) {
+                        if (busy) {
                             WorkingSpinner(size = 14.dp, color = c.onAccent)
                             Spacer(Modifier.width(8.dp))
                             Text(tr("Sending…", "正在发送…"), style = MaterialTheme.typography.labelLarge)
@@ -517,8 +548,8 @@ private fun PendingFeedbackRequestCard(
                     }
                     OutlinedButton(
                         onClick = { submit(false) },
-                        enabled = !submitting,
-                        modifier = Modifier.heightIn(min = 42.dp).handPointer(!submitting),
+                        enabled = !busy,
+                        modifier = Modifier.heightIn(min = 42.dp).handPointer(!busy),
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, c.line),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = c.muted),

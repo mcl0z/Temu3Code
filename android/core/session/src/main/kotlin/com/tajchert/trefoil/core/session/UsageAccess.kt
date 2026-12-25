@@ -10,8 +10,8 @@ import kotlinx.serialization.json.*
  * `config`: keep them in memory only and never log them.
  */
 internal fun providerInstanceSettings(settings: JsonObject?): Map<String, JsonObject>? {
-    if (settings == null || "providerInstances" !in settings) return null
-    val instances = settings["providerInstances"] as? JsonObject ?: return null
+    if (settings == null) return null
+    val instances = settings["providerInstances"] as? JsonObject ?: return emptyMap()
     return instances.mapNotNull { (id, value) -> (value as? JsonObject)?.let { id to it } }.toMap()
 }
 

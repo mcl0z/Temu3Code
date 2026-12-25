@@ -150,10 +150,26 @@ internal class ThreadArtifactIndex {
     }
 }
 
-private val DIGITS_REGEX = Regex("\\d+")
+private val EXPLICIT_VERSION_SUFFIX_REGEX = Regex("""(?:[-_ ]v\d+(?:\.\d+)*|\s+\(\d+\))$""")
 
-/** A build's name with its version numbers blanked, so `app-1.2-release.apk` and `app-1.3-release.apk` compare equal. */
-internal fun versionlessName(fileName: String): String = fileName.lowercase().replace(DIGITS_REGEX, "#")
+/**
+ * Strips explicit version suffixes (`-v1.2`, `_v3`, ` v2`, ` (1)`) before the file extension so
+ * `app-v1.2.apk` and `app-v1.3.apk` compare equal while `part1.zip` / `part2.zip` stay distinct.
+ */
+internal fun versionlessName(fileName: String): String {
+    val lower = fileName.lowercase(java.util.Locale.ROOT)
+    val dot = lower.lastIndexOf('.')
+    val hasExt = dot > 0 && dot < lower.lastIndex
+    val stem = if (hasExt) lower.substring(0, dot) else lower
+    val ext = if (hasExt) lower.substring(dot) else ""
+    var normalized = stem
+    while (true) {
+        val stripped = normalized.replace(EXPLICIT_VERSION_SUFFIX_REGEX, "")
+        if (stripped == normalized || stripped.isBlank()) break
+        normalized = stripped
+    }
+    return normalized + ext
+}
 
 /** Packages and archives that a newer turn produced again under the same versionless name. */
 internal fun supersededArtifacts(groupsNewestFirst: List<ThreadArtifactGroup>): Set<String> {

@@ -74,6 +74,10 @@ import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.adaptive.LocalCompactHeight
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import java.net.URI
+import java.util.concurrent.atomic.AtomicInteger
+
+/** Process-wide count of active in-app forwarded dev-server browsers; guards shared CookieManager state. */
+internal val activeTunnelBrowsers = AtomicInteger(0)
 
 /** What the in-app browser does with a navigation request. */
 internal sealed interface TunnelNavigation {
@@ -293,6 +297,19 @@ private fun TunnelWebView(url: String, web: TunnelBrowserWebState, onOpenLink: (
     val renderGone by rememberUpdatedState(onRenderGone)
     val lifecycleOwner = LocalLifecycleOwner.current
     val newWebView = LocalWebViewFactory.current
+    DisposableEffect(Unit) {
+        activeTunnelBrowsers.incrementAndGet()
+        runCatching { CookieManager.getInstance().setAcceptCookie(true) }
+        onDispose {
+            if (activeTunnelBrowsers.decrementAndGet() <= 0) {
+                activeTunnelBrowsers.compareAndSet(-1, 0)
+                CookieManager.getInstance().apply {
+                    runCatching { removeAllCookies(null) }
+                    setAcceptCookie(false)
+                }
+            }
+        }
+    }
     DisposableEffect(lifecycleOwner, web) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -397,10 +414,6 @@ private fun TunnelWebView(url: String, web: TunnelBrowserWebState, onOpenLink: (
                 view.clearHistory()
                 view.removeAllViews()
                 view.destroy()
-            }
-            CookieManager.getInstance().apply {
-                runCatching { removeAllCookies(null) }
-                setAcceptCookie(false)
             }
         },
     )

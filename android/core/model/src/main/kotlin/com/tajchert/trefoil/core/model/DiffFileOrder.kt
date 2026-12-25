@@ -18,23 +18,29 @@ private fun reviewTier(path: String): Int {
 private const val ICU_PUNCTUATION = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$"
 
 private fun collationRank(c: Char): Int = when {
-    c.isLetter() -> 2000 + c.lowercaseChar().code
-    c.isDigit() -> 1000 + c.code
-    else -> ICU_PUNCTUATION.indexOf(c).let { if (it >= 0) it else ICU_PUNCTUATION.length + c.code }
+    c.isLetter() -> 0x50000 + c.lowercaseChar().code
+    c.isDigit() -> 0x30000 + c.code
+    else -> ICU_PUNCTUATION.indexOf(c).let { if (it >= 0) it else 0x10000 + c.code }
 }
 
 /** Approximation of JS `localeCompare` for paths: punctuation < digits < letters, case-insensitive, lowercase first on ties. */
 private val pathCollator = Comparator<String> { left, right ->
     val common = minOf(left.length, right.length)
     for (index in 0 until common) {
-        val difference = collationRank(left[index]) - collationRank(right[index])
+        val difference = collationRank(left[index]).compareTo(collationRank(right[index]))
         if (difference != 0) return@Comparator difference
     }
     if (left.length != right.length) return@Comparator left.length - right.length
     for (index in left.indices) {
         val l = left[index]
         val r = right[index]
-        if (l != r) return@Comparator if (l.isLowerCase()) -1 else 1
+        if (l != r) {
+            return@Comparator if (l.isLowerCase() != r.isLowerCase()) {
+                if (l.isLowerCase()) -1 else 1
+            } else {
+                l.compareTo(r)
+            }
+        }
     }
     0
 }

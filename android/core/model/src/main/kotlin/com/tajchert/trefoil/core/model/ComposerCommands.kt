@@ -113,7 +113,9 @@ private fun inlineCodeRanges(markdown: String, start: Int, end: Int, into: Mutab
         var runEnd = index
         while (runEnd < end && markdown[runEnd] == '`') runEnd++
         val length = runEnd - index
-        val paragraphEnd = markdown.indexOf("\n\n", runEnd).let { if (it == -1 || it > end) end else it }
+        val lfBreak = markdown.indexOf("\n\n", runEnd).let { if (it == -1 || it > end) end else it }
+        val crlfBreak = markdown.indexOf("\r\n\r\n", runEnd).let { if (it == -1 || it > end) end else it }
+        val paragraphEnd = minOf(lfBreak, crlfBreak)
         var search = runEnd
         var closed = -1
         while (search < paragraphEnd) {
@@ -267,16 +269,16 @@ private fun skillMenuItems(rawQuery: String, skills: List<ProviderSkill>): List<
     val enabled = userInvocableSkills(skills)
     var leading = rawQuery.trim()
     while (leading.isNotEmpty() && isCurrencySymbol(leading.codePointAt(0))) leading = leading.substring(Character.charCount(leading.codePointAt(0)))
-    val query = leading.lowercase()
+    val query = foldSearchText(leading)
     if (query.isEmpty()) return enabled.take(SKILL_MENU_LIMIT).map(ComposerMenuItem::Skill)
     data class Ranked(val skill: ProviderSkill, val score: Int, val tieBreaker: String)
     return enabled.mapNotNull { skill ->
-        val label = (skill.displayName ?: skill.name).lowercase()
+        val label = foldSearchText(skill.displayName ?: skill.name)
         listOfNotNull(
-            scoreQueryMatch(skill.name.lowercase(), query, 0, 2, 4, 6, fuzzyBase = 100, boundaryMarkers = NAME_BOUNDARIES),
+            scoreQueryMatch(foldSearchText(skill.name), query, 0, 2, 4, 6, fuzzyBase = 100, boundaryMarkers = NAME_BOUNDARIES),
             scoreQueryMatch(label, query, 1, 3, 5, 7, fuzzyBase = 110),
-            scoreQueryMatch(skill.shortDescription?.lowercase().orEmpty(), query, 20, 22, 24, 26),
-            scoreQueryMatch(skill.description?.lowercase().orEmpty(), query, 30, 32, 34, 36),
+            scoreQueryMatch(foldSearchText(skill.shortDescription.orEmpty()), query, 20, 22, 24, 26),
+            scoreQueryMatch(foldSearchText(skill.description.orEmpty()), query, 30, 32, 34, 36),
         ).minOrNull()?.let { Ranked(skill, it, "$label\u0000${skill.name}") }
     }.sortedWith(compareBy<Ranked> { it.score }.thenBy { it.tieBreaker })
         .take(SKILL_MENU_LIMIT)

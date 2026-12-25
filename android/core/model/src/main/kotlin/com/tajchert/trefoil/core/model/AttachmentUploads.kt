@@ -53,7 +53,7 @@ fun sanitizeAttachmentFileName(value: String): String =
     value.substringAfterLast('/').substringAfterLast('\\')
         .filter { !it.isISOControl() }
         .trim()
-        .take(255)
+        .takeSafeUtf16(255)
         .takeIf { it.isNotEmpty() && it !in setOf(".", "..") }
         ?: "attachment"
 

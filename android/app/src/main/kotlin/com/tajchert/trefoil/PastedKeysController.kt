@@ -75,33 +75,39 @@ class PastedKeysController(
                 current = next
                 return change(environmentId, threadId) { if (it === expected) next else it }?.takeIf { it === next }
             }
-            for (secret in saving.secrets.drop(saving.files.size)) {
-                if (!canSave(environmentId, threadId)) {
-                    move(current.with(status = PastedKeyStatus.Failed(stoppedMessage())))
-                    return@launch
+            try {
+                for (secret in saving.secrets.drop(saving.files.size)) {
+                    if (!canSave(environmentId, threadId)) {
+                        move(current.with(status = PastedKeyStatus.Failed(stoppedMessage())))
+                        return@launch
+                    }
+                    var file: String? = null
+                    val failure = try {
+                        track { file = client.storePastedSecret(environmentId, threadId, secret.value) }
+                        null
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: UncertainOutcomeException) {
+                        PastedKeyStatus.Unknown
+                    } catch (e: PastedSecretRefused) {
+                        PastedKeyStatus.Failed(e.message ?: failedMessage())
+                    } catch (_: Exception) {
+                        // Any other failure happened before sending; its text is not the server's, so it is not shown.
+                        PastedKeyStatus.Failed(failedMessage())
+                    }
+                    val stored = file
+                    if (failure != null || stored == null) {
+                        move(current.with(status = failure ?: PastedKeyStatus.Unknown))
+                        return@launch
+                    }
+                    move(current.with(files = current.files + stored)) ?: return@launch
                 }
-                var file: String? = null
-                val failure = try {
-                    track { file = client.storePastedSecret(environmentId, threadId, secret.value) }
-                    null
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: UncertainOutcomeException) {
-                    PastedKeyStatus.Unknown
-                } catch (e: PastedSecretRefused) {
-                    PastedKeyStatus.Failed(e.message ?: failedMessage())
-                } catch (_: Exception) {
-                    // Any other failure happened before sending; its text is not the server's, so it is not shown.
-                    PastedKeyStatus.Failed(failedMessage())
+                move(current.with(status = PastedKeyStatus.Saved))
+            } finally {
+                if (current.status == PastedKeyStatus.Saving) {
+                    move(current.with(status = PastedKeyStatus.Offered))
                 }
-                val stored = file
-                if (failure != null || stored == null) {
-                    move(current.with(status = failure ?: PastedKeyStatus.Unknown))
-                    return@launch
-                }
-                move(current.with(files = current.files + stored)) ?: return@launch
             }
-            move(current.with(status = PastedKeyStatus.Saved))
         }
     }
 

@@ -58,6 +58,7 @@ import java.io.FilenameFilter
 import java.net.URI
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.imageio.ImageIO
 import javax.swing.SwingUtilities
 import kotlinx.coroutines.CoroutineScope
@@ -327,6 +328,48 @@ private fun scaleBufferedImage(src: BufferedImage, maxEdgePx: Int): BufferedImag
     return out
 }
 
+private const val DESKTOP_THUMBNAIL_CACHE_MAX_ENTRIES = 96
+private const val DESKTOP_TEMP_MAX_AGE_MS = 24L * 60L * 60L * 1000L
+
+private val desktopThumbnailCacheLock = Any()
+private val desktopThumbnailCache = object : LinkedHashMap<String, ImageBitmap>(DESKTOP_THUMBNAIL_CACHE_MAX_ENTRIES, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>?): Boolean =
+        size > DESKTOP_THUMBNAIL_CACHE_MAX_ENTRIES
+}
+
+private fun getCachedDesktopThumbnail(key: String): ImageBitmap? = synchronized(desktopThumbnailCacheLock) {
+    desktopThumbnailCache[key]
+}
+
+private fun putCachedDesktopThumbnail(key: String, bitmap: ImageBitmap) {
+    synchronized(desktopThumbnailCacheLock) {
+        desktopThumbnailCache[key] = bitmap
+    }
+}
+
+private val desktopTempCleaned = AtomicBoolean(false)
+private val desktopTempCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+private fun desktopTempDir(): File {
+    val dir = File(System.getProperty("java.io.tmpdir"), "temu3code-temp")
+    if (!dir.exists()) {
+        dir.mkdirs()
+    }
+    if (desktopTempCleaned.compareAndSet(false, true)) {
+        desktopTempCleanupScope.launch {
+            runCatching {
+                val cutoff = System.currentTimeMillis() - DESKTOP_TEMP_MAX_AGE_MS
+                dir.listFiles()?.forEach { entry ->
+                    if (entry.isFile && entry.lastModified() in 1L until cutoff) {
+                        runCatching { entry.delete() }
+                    }
+                }
+            }
+        }
+    }
+    return dir
+}
+
 @Composable
 internal fun rememberPlatformLocalImageThumbnail(uriString: String, isImage: Boolean, maxEdgePx: Int = 96): ImageBitmap? {
     if (!isImage) return null
@@ -336,7 +379,11 @@ internal fun rememberPlatformLocalImageThumbnail(uriString: String, isImage: Boo
             runCatching {
                 val file = resolveDesktopFile(uriString)
                 if (!file.isFile || file.length() > 20L * 1024L * 1024L) return@runCatching null
-                platformDecodeImageBitmap(file.readBytes(), maxEdgePx)
+                val cacheKey = "${file.absolutePath}:${file.lastModified()}:$maxEdgePx"
+                getCachedDesktopThumbnail(cacheKey)?.let { return@runCatching it }
+                val decoded = platformDecodeImageBitmap(file.readBytes(), maxEdgePx) ?: return@runCatching null
+                putCachedDesktopThumbnail(cacheKey, decoded)
+                decoded
             }.getOrNull()
         }
     }
@@ -441,7 +488,7 @@ internal suspend fun platformRenderAnnotatedImage(
         } finally {
             g.dispose()
         }
-        val outFile = File.createTempFile("trefoil-annotated-", ".png").apply { deleteOnExit() }
+        val outFile = File.createTempFile("trefoil-annotated-", ".png", desktopTempDir())
         if (!ImageIO.write(canvasImg, "png", outFile) || !outFile.isFile || outFile.length() == 0L) {
             error("Failed to write annotated PNG")
         }
@@ -511,7 +558,7 @@ internal fun platformReadClipboardAttachmentPaths(): List<String> = runCatching<
     if (contents.isDataFlavorSupported(DataFlavor.imageFlavor)) {
         val image = contents.getTransferData(DataFlavor.imageFlavor) as? Image ?: return@runCatching emptyList()
         val buffered = toBufferedImage(image) ?: return@runCatching emptyList()
-        val out = File.createTempFile("trefoil-clipboard-", ".png").apply { deleteOnExit() }
+        val out = File.createTempFile("trefoil-clipboard-", ".png", desktopTempDir())
         if (ImageIO.write(buffered, "png", out) && out.isFile && out.length() > 0L) {
             return@runCatching listOf(out.absolutePath)
         }
@@ -1060,8 +1107,7 @@ internal fun platformOpenExternalUrl(url: String): Boolean = runCatching {
 
 internal fun platformOpenLocalHtml(title: String, html: String): Boolean = runCatching {
     val safeName = title.replace(HTML_FILENAME_INVALID_CHARS, "_").take(32).ifBlank { "preview" }
-    val temp = File.createTempFile("trefoil-$safeName-", ".html")
-    temp.deleteOnExit()
+    val temp = File.createTempFile("trefoil-$safeName-", ".html", desktopTempDir())
     temp.writeText(html)
     if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
         Desktop.getDesktop().browse(temp.toURI())

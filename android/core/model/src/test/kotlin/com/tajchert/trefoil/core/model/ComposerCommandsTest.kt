@@ -99,4 +99,23 @@ class ComposerCommandsTest {
         assertEquals(0, scoreSlashSkillQuery(ProviderSkill("café"), "café"))
         assertEquals(1, scoreSlashSkillQuery(ProviderSkill("café"), "cafe"))
     }
+
+    @Test fun skillDollarSearchFoldsAccentsAndCrlfParagraphBreaksInlineCode() {
+        val catalog = ProviderCommandCatalog(
+            skills = listOf(
+                ProviderSkill("redaction", displayName = "Rédige", description = "Résumé détaillé"),
+            ),
+        )
+        val trigger = ComposerTrigger(ComposerTriggerKind.Skill, "resume", 0, 7)
+        assertEquals(
+            listOf("skill:redaction"),
+            keys(composerMenuItems(trigger, catalog, start)),
+        )
+        // CRLF blank line terminates an inline code span so the next paragraph still triggers.
+        val text = "unclosed `code\r\n\r\n/model"
+        assertEquals(
+            ComposerTrigger(ComposerTriggerKind.Slash, "model", text.length - 6, text.length),
+            detectComposerTrigger(text, text.length),
+        )
+    }
 }

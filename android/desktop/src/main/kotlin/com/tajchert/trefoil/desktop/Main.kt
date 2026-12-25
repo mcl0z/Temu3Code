@@ -39,10 +39,13 @@ import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import com.tajchert.trefoil.core.model.ConnectionStatus
+import com.tajchert.trefoil.core.model.ThreadForkPoint
+import com.tajchert.trefoil.core.model.ThreadTarget
 import com.tajchert.trefoil.core.model.closesComposer
 import com.tajchert.trefoil.core.model.selectedHandoff
 import com.tajchert.trefoil.handoffUi
 import com.tajchert.trefoil.mcpSignInUi
+import com.tajchert.trefoil.pastedKeysBlockedReason
 import com.tajchert.trefoil.threadAdoption
 import com.tajchert.trefoil.ui.*
 import com.tajchert.trefoil.ui.adaptive.ProvideWindowFold
@@ -474,6 +477,80 @@ private fun DesktopAppContent(
     val sendsInFlight by model.sendsInFlight.collectAsState()
     val stopPending by model.stopPending.collectAsState()
     val queueOperations by model.queueOperationPending.collectAsState()
+    val resumePending by model.resumePending.collectAsState()
+    val pastedKeysState by model.pastedKeys.state.collectAsState()
+    val authRejected by model.authRejected.collectAsState()
+    val actionScope = rememberCoroutineScope()
+    val pastedKeysEnvId = state.environment?.id
+    val pastedKeysThreadId = state.selectedThreadId
+    val hasPastedKeysTarget = pastedKeysEnvId != null && pastedKeysThreadId != null
+    val pastedKeysBlocked = pastedKeysBlockedReason(state)
+    val pastedKeysOffer = if (hasPastedKeysTarget) {
+        pastedKeysState.offers[pastedKeysEnvId]?.get(pastedKeysThreadId)
+    } else null
+    // Only pin Target when an offer is actually open so switching between idle threads keeps PastedKeysUi stable.
+    val pastedKeysBoundTarget = if (pastedKeysOffer != null && pastedKeysEnvId != null && pastedKeysThreadId != null) {
+        ThreadTarget(pastedKeysEnvId, pastedKeysThreadId)
+    } else null
+    val latestPastedKeysEnvId by rememberUpdatedState(pastedKeysEnvId)
+    val latestPastedKeysThreadId by rememberUpdatedState(pastedKeysThreadId)
+    val pastedKeys = remember(
+        pastedKeysBlocked,
+        pastedKeysOffer,
+        pastedKeysBoundTarget,
+        hasPastedKeysTarget,
+        model.pastedKeys,
+    ) {
+        if (!hasPastedKeysTarget) {
+            PastedKeysUi(blockedReason = pastedKeysBlocked)
+        } else if (pastedKeysBoundTarget != null) {
+            val envId = pastedKeysBoundTarget.environmentId
+            val tid = pastedKeysBoundTarget.threadId
+            PastedKeysUi(
+                canStore = pastedKeysBlocked == null,
+                blockedReason = pastedKeysBlocked,
+                offer = pastedKeysOffer,
+                target = pastedKeysBoundTarget,
+                onOffer = { model.pastedKeys.offer(envId, tid, it) },
+                onSave = { model.pastedKeys.save(envId, tid) },
+                onTake = { model.pastedKeys.take(envId, tid, it) },
+            )
+        } else {
+            PastedKeysUi(
+                canStore = pastedKeysBlocked == null,
+                blockedReason = pastedKeysBlocked,
+                offer = null,
+                target = null,
+                onOffer = { offer ->
+                    val envId = latestPastedKeysEnvId ?: return@PastedKeysUi
+                    val tid = latestPastedKeysThreadId ?: return@PastedKeysUi
+                    model.pastedKeys.offer(envId, tid, offer)
+                },
+                onSave = {
+                    val envId = latestPastedKeysEnvId ?: return@PastedKeysUi
+                    val tid = latestPastedKeysThreadId ?: return@PastedKeysUi
+                    model.pastedKeys.save(envId, tid)
+                },
+                onTake = { offer ->
+                    val envId = latestPastedKeysEnvId ?: return@PastedKeysUi false
+                    val tid = latestPastedKeysThreadId ?: return@PastedKeysUi false
+                    model.pastedKeys.take(envId, tid, offer)
+                },
+            )
+        }
+    }
+    val onResumeThread = remember(model, actionScope) {
+        { target: ThreadTarget, runId: String ->
+            actionScope.launch { model.resumeThread(target, runId) }
+            Unit
+        }
+    }
+    val onForkFromPoint = remember(model, actionScope) {
+        { source: ThreadTarget, point: ThreadForkPoint ->
+            actionScope.launch { model.forkThread(source, point) }
+            Unit
+        }
+    }
     val working by model.working.collectAsState()
     val sshHostKey by model.sshHostKey.collectAsState()
     val sshLogin by model.sshLogin.collectAsState()
@@ -572,7 +649,10 @@ private fun DesktopAppContent(
             onClearPeerLinksBanner = model.peerLinks::clearBanner,
             providerActionBusy = providerActionBusy,
             settingsNotice = settingsNotice,
-            appVersionLabel = "v0.37.45",
+            appVersionLabel = System.getProperty("jpackage.app-version")
+                ?.takeIf { it.isNotBlank() }
+                ?.let { if (it.startsWith("v")) it else "v$it" }
+                ?: "v0.40.1",
         )
     }
 
@@ -633,7 +713,15 @@ private fun DesktopAppContent(
     }
     val environmentIdentities = remember(environments) { environments.associate { it.id to it.name } }
     val handoffUi = remember(handoffState, environmentIdentities, state.threadHandoffSupported, state.canWriteThreads, state.connection, state.shellLive, adoption, model) {
-        handoffUi(handoffState, environments, state, model.handoff, model::openHandoffThread)
+        handoffUi(
+            state = handoffState,
+            environments = environments,
+            client = state,
+            controller = model.handoff,
+            openThere = model::openHandoffThread,
+            machineNames = environmentIdentities,
+            adoption = adoption,
+        )
     }
     val canMoveWorkspace = remember(
         workspaceMoves,
@@ -708,6 +796,7 @@ private fun DesktopAppContent(
     ProvideWindowFold {
         CompositionLocalProvider(
             LocalMcpSignIn provides mcpSignInUi,
+            LocalPastedKeys provides pastedKeys,
         ) {
             TrefoilApp(
                 onThreadShown = onThreadShown,
@@ -733,8 +822,12 @@ private fun DesktopAppContent(
                 onConsumeSendOutcome = model::consumeSendOutcome,
                 stopPendingKeys = stopPending,
                 queueOperationKeys = queueOperations,
+                resumeOperationKeys = resumePending,
+                onResumeThread = onResumeThread,
+                onForkFromPoint = onForkFromPoint,
                 sendOutcomes = sendOutcomes,
                 sendsInFlight = sendsInFlight,
+                authRejected = authRejected,
                 onStop = model::stopThread,
                 onCancelQueued = model::cancelQueued,
                 onSteerQueued = model::steerQueued,

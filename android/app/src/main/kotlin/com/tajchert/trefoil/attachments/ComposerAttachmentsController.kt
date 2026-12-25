@@ -15,8 +15,10 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -26,6 +28,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 
 /**
  * One attachment item attached to a composer draft ([ComposerDraftKey]).
@@ -104,7 +107,7 @@ class ComposerAttachmentsController(
     /** Retries a failed upload (including one moved to another machine). */
     fun retry(key: ComposerDraftKey, id: String) {
         val item = find(key, id) ?: return
-        if (item.uploaded != null || item.sending || picks[id] == null) return
+        if (item.uploaded != null || item.sending || item.pending || picks[id] == null) return
         change(key, id) { it.copy(progress = null, error = null) }
         start(key, id)
     }
@@ -115,7 +118,9 @@ class ComposerAttachmentsController(
         jobs.remove(id)?.cancel()
         picks.remove(id)?.discard(true)
         _state.update { current -> current.dropItems(key) { it.id == id } }
-        item.uploaded?.let { uploaded -> scope.launch { runCatching { client.discardAttachment(uploaded.id, key.environmentId) } } }
+        item.uploaded?.let { uploaded ->
+            scope.launch { withContext(NonCancellable) { runCatching { client.discardAttachment(uploaded.id, key.environmentId) } } }
+        }
     }
 
     /** The machine was removed: stops and drops every attachment of its drafts. */
@@ -165,7 +170,7 @@ class ComposerAttachmentsController(
         items.forEach { jobs.remove(it.id)?.cancel() }
         _state.update { it - from + (to to items.map { item -> item.copy(uploaded = null, progress = null, error = movedMessage) }) }
         items.mapNotNull { it.uploaded }.forEach { uploaded ->
-            scope.launch { runCatching { client.discardAttachment(uploaded.id, from.environmentId) } }
+            scope.launch { withContext(NonCancellable) { runCatching { client.discardAttachment(uploaded.id, from.environmentId) } } }
         }
         return true
     }
@@ -173,23 +178,35 @@ class ComposerAttachmentsController(
     private fun start(key: ComposerDraftKey, id: String) {
         val pick = picks[id] ?: return
         jobs[id]?.cancel()
-        jobs[id] = scope.launch {
+        lateinit var job: Job
+        job = scope.launch(start = CoroutineStart.LAZY) {
+            var uploaded: UploadedAttachment? = null
+            var committed = false
             try {
-                val uploaded = upload(key, id, pick)
+                val result = upload(key, id, pick)
+                uploaded = result
                 if (find(key, id) == null) {
-                    runCatching { client.discardAttachment(uploaded.id, key.environmentId) }
+                    withContext(NonCancellable) { runCatching { client.discardAttachment(result.id, key.environmentId) } }
+                    committed = true
                     return@launch
                 }
-                change(key, id) { it.copy(uploaded = uploaded, progress = 1f, error = null) }
+                change(key, id) { it.copy(uploaded = result, progress = 1f, error = null) }
+                committed = true
             } catch (e: CancellationException) {
+                val orphan = uploaded
+                if (orphan != null && !committed) {
+                    withContext(NonCancellable) { runCatching { client.discardAttachment(orphan.id, key.environmentId) } }
+                }
                 throw e
             } catch (e: Exception) {
                 val fallback = l10n("Upload failed. Tap to retry.", "上传失败，请点击重试。")
                 change(key, id) { it.copy(progress = null, error = e.message?.takeIf { m -> m.isNotBlank() } ?: fallback) }
             } finally {
-                jobs.remove(id)
+                if (jobs[id] === job) jobs.remove(id)
             }
         }
+        jobs[id] = job
+        job.start()
     }
 
     /**

@@ -135,7 +135,7 @@ class ConversationTargetsTest {
     private val approval = RuntimeRequest("r1", "Run ./gradlew test", detail = "./gradlew test")
 
     private fun showApproval(widthDp: Int, enabled: Boolean, request: RuntimeRequest = approval, onRespond: (String) -> Unit = {}) = compose.setContent {
-        Pane(widthDp) { RequestCard(request, enabled) { _, decision, _ -> onRespond(decision) } }
+        Pane(widthDp) { RequestCard(request, enabled, respond = { _, decision, _ -> onRespond(decision) }) }
     }
 
     @Test fun allowAndDenyReach48dpWideAndNarrow() {

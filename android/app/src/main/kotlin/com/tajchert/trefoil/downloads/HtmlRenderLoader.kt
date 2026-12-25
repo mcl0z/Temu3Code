@@ -11,13 +11,19 @@ import java.io.IOException
 import java.io.OutputStream
 import java.net.URI
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 /** Result of fetching an `html_render` page. Never carries a URL, title, or attachment id in `toString`. */
@@ -57,6 +63,10 @@ class HtmlRenderLoader internal constructor(
 
     private data class Key(val environmentId: String, val threadId: String, val referenceId: String)
     private data class InFlightKey(val key: Key, val allowOversized: Boolean)
+    private class InFlightEntry(
+        val deferred: Deferred<HtmlRenderFetch>,
+        var waiters: Int = 0,
+    )
     /** [bytes] is the in-memory size of the decoded string (UTF-16), not the download size. */
     private class Page(val html: String, val bytes: Int)
     private class PageCache(private val maxBytes: Int) {
@@ -93,8 +103,10 @@ class HtmlRenderLoader internal constructor(
         }
     }
     private val cache = PageCache(cacheBytes)
+    private val loaderScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val loadSemaphore = Semaphore(MAX_CONCURRENT_LOADS)
     private val inFlightLock = Any()
-    private val inFlight = HashMap<InFlightKey, CompletableDeferred<HtmlRenderFetch>>()
+    private val inFlight = HashMap<InFlightKey, InFlightEntry>()
 
     /** Connected, and [environmentId]/[threadId] are still the selection. Safe to call from any thread. */
     fun isCurrent(environmentId: String, threadId: String): Boolean = isCurrent(client.state.value, environmentId, threadId)
@@ -131,59 +143,96 @@ class HtmlRenderLoader internal constructor(
         }
         val cacheKey = key(reference, environmentId, threadId)
         val inFlightKey = InFlightKey(cacheKey, allowOversized)
-        var ownedDeferred: CompletableDeferred<HtmlRenderFetch>? = null
-        val activeDeferred = synchronized(inFlightLock) {
-            inFlight[inFlightKey] ?: CompletableDeferred<HtmlRenderFetch>().also {
-                inFlight[inFlightKey] = it
-                ownedDeferred = it
-            }
-        }
-        val deferred = ownedDeferred ?: return activeDeferred.await()
-
-        val limit = if (allowOversized) effectiveOversizedCap else maxSourceBytes
-        val initialCapacity = knownSize?.takeIf { it in 1L..limit }?.coerceAtMost(MAX_INITIAL_BUFFER_BYTES.toLong())?.toInt() ?: INITIAL_BUFFER_BYTES
-        val sink = LimitedSink(limit, initialCapacity) { isCurrent(environmentId, threadId) }
-        var result: HtmlRenderFetch = HtmlRenderFetch.NotCurrent
-        try {
-            cached(reference, environmentId, threadId)?.let {
-                result = HtmlRenderFetch.Ready(it)
-                return result
-            }
-            client.downloadFile(reference.file, sink, environmentId, threadId)
+        while (true) {
             currentCoroutineContext().ensureActive()
-            if (!isCurrent(environmentId, threadId)) {
-                result = HtmlRenderFetch.NotCurrent
-                return result
+            val entry = synchronized(inFlightLock) {
+                val existing = inFlight[inFlightKey]?.takeIf { !it.deferred.isCancelled }
+                val target = existing ?: launchSingleFlight(
+                    reference = reference,
+                    environmentId = environmentId,
+                    threadId = threadId,
+                    allowOversized = allowOversized,
+                    effectiveOversizedCap = effectiveOversizedCap,
+                    knownSize = knownSize,
+                    cacheKey = cacheKey,
+                    inFlightKey = inFlightKey,
+                ).also { inFlight[inFlightKey] = it }
+                target.waiters++
+                target
             }
-            // Decoding up to 10-50 MiB directly from the sink buffer (without toByteArray copy) must stay off the main thread.
-            val html = withContext(decodeDispatcher) { sink.toUtf8StringAndRelease() }
-            if (!isCurrent(environmentId, threadId)) {
-                result = HtmlRenderFetch.NotCurrent
-                return result
+            try {
+                return entry.deferred.await()
+            } catch (cancelled: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                if (!isCurrent(environmentId, threadId)) return HtmlRenderFetch.NotCurrent
+            } finally {
+                val cancelEntry = synchronized(inFlightLock) {
+                    entry.waiters--
+                    if (entry.waiters <= 0 && !entry.deferred.isCompleted) {
+                        if (inFlight[inFlightKey] === entry) inFlight.remove(inFlightKey)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (cancelEntry) entry.deferred.cancel()
             }
-            val cost = html.length.toLong() * 2
-            // A page over the cap is shown but not cached: LruCache would evict everything else to make room.
-            if (cost <= cacheBytes) cache.put(cacheKey, Page(html, cost.toInt()))
-            result = HtmlRenderFetch.Ready(html)
-            return result
-        } catch (cancelled: CancellationException) {
-            result = HtmlRenderFetch.NotCurrent
-            if (sink.contextChanged) return result
-            throw cancelled
-        } catch (_: Exception) {
-            result = when {
-                sink.overflowed -> if (allowOversized) HtmlRenderFetch.TooLargeUnforceable else HtmlRenderFetch.TooLarge
-                sink.contextChanged || !isCurrent(environmentId, threadId) -> HtmlRenderFetch.NotCurrent
-                else -> HtmlRenderFetch.Failed
-            }
-            return result
-        } finally {
-            sink.release()
-            synchronized(inFlightLock) {
-                if (inFlight[inFlightKey] === deferred) inFlight.remove(inFlightKey)
-            }
-            deferred.complete(result)
         }
+    }
+
+    private fun launchSingleFlight(
+        reference: HtmlRenderReference,
+        environmentId: String,
+        threadId: String,
+        allowOversized: Boolean,
+        effectiveOversizedCap: Long,
+        knownSize: Long?,
+        cacheKey: Key,
+        inFlightKey: InFlightKey,
+    ): InFlightEntry {
+        lateinit var entry: InFlightEntry
+        val deferred = loaderScope.async(start = CoroutineStart.LAZY) {
+            try {
+                cached(reference, environmentId, threadId)?.let { return@async HtmlRenderFetch.Ready(it) }
+                loadSemaphore.withPermit {
+                    cached(reference, environmentId, threadId)?.let { return@withPermit HtmlRenderFetch.Ready(it) }
+                    if (!isCurrent(environmentId, threadId)) return@withPermit HtmlRenderFetch.NotCurrent
+                    val limit = if (allowOversized) effectiveOversizedCap else maxSourceBytes
+                    val initialCapacity = knownSize?.takeIf { it in 1L..limit }?.coerceAtMost(MAX_INITIAL_BUFFER_BYTES.toLong())?.toInt() ?: INITIAL_BUFFER_BYTES
+                    val sink = LimitedSink(limit, initialCapacity) { isCurrent(environmentId, threadId) }
+                    try {
+                        client.downloadFile(reference.file, sink, environmentId, threadId)
+                        currentCoroutineContext().ensureActive()
+                        if (!isCurrent(environmentId, threadId)) return@withPermit HtmlRenderFetch.NotCurrent
+                        // Decoding up to 10-50 MiB directly from the sink buffer (without toByteArray copy) must stay off the main thread.
+                        val html = withContext(decodeDispatcher) { sink.toUtf8StringAndRelease() }
+                        if (!isCurrent(environmentId, threadId)) return@withPermit HtmlRenderFetch.NotCurrent
+                        val cost = html.length.toLong() * 2
+                        // A page over the cap is shown but not cached: LruCache would evict everything else to make room.
+                        if (cost <= cacheBytes) cache.put(cacheKey, Page(html, cost.toInt()))
+                        HtmlRenderFetch.Ready(html)
+                    } catch (cancelled: CancellationException) {
+                        if (sink.contextChanged || !isCurrent(environmentId, threadId)) return@withPermit HtmlRenderFetch.NotCurrent
+                        throw cancelled
+                    } catch (_: Exception) {
+                        when {
+                            sink.overflowed -> if (allowOversized) HtmlRenderFetch.TooLargeUnforceable else HtmlRenderFetch.TooLarge
+                            sink.contextChanged || !isCurrent(environmentId, threadId) -> HtmlRenderFetch.NotCurrent
+                            else -> HtmlRenderFetch.Failed
+                        }
+                    } finally {
+                        sink.release()
+                    }
+                }
+            } finally {
+                synchronized(inFlightLock) {
+                    if (inFlight[inFlightKey] === entry) inFlight.remove(inFlightKey)
+                }
+            }
+        }
+        entry = InFlightEntry(deferred)
+        deferred.start()
+        return entry
     }
 
     /**
@@ -244,6 +293,7 @@ class HtmlRenderLoader internal constructor(
         const val MAX_SOURCE_BYTES = 10L * 1024 * 1024
         const val MAX_OVERSIZED_HTML_BYTES = 50L * 1024 * 1024
         const val CACHE_BYTES = 8 * 1024 * 1024
+        private const val MAX_CONCURRENT_LOADS = 4
         private const val INITIAL_BUFFER_BYTES = 8 * 1024
         private const val MAX_INITIAL_BUFFER_BYTES = 256 * 1024
         private val EMPTY_BYTES = ByteArray(0)

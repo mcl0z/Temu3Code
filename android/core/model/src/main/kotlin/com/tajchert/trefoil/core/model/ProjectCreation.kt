@@ -79,6 +79,13 @@ object AddProjectRules {
     private val PAGE_URL = Regex("^https?://(?:www\\.)?(github\\.com|gitlab\\.com)/([^?#]+?)/?(?:[?#].*)?$", RegexOption.IGNORE_CASE)
     private val WINDOWS_RESERVED_NAME = Regex("^(con|prn|aux|nul|com[1-9]|lpt[1-9])$")
     private val UNSAFE_SEGMENT = Regex("^\\.{1,2}$|[\\\\:*?\"<>|\\p{Cntrl}]|[ .]$")
+    private val PATH_SEPARATOR_RUN = Regex("[/\\\\:]+")
+    private val COMBINING_DIACRITIC = Regex("[\\u0300-\\u036f]")
+    private val NON_ALNUM_RUN = Regex("[^a-z0-9]+")
+    private val URL_USERINFO = Regex("^([a-z][a-z0-9+.-]*://)[^/?#]*@", RegexOption.IGNORE_CASE)
+    private val HTTP_SCHEME = Regex("^https?://", RegexOption.IGNORE_CASE)
+    private val QUERY_PART = Regex("\\?[^#]*")
+    private val WINDOWS_ROOT = Regex("^[a-zA-Z]:[/\\\\]$")
     internal val LATIN_FOLDS = mapOf('Ŀ' to "L", 'ŀ' to "l", 'ŉ' to "n", 'Đ' to "D", 'đ' to "d", 'Ð' to "D", 'ð' to "d", 'ß' to "ss",
         'ẞ' to "SS", 'Ł' to "L", 'ł' to "l", 'Ø' to "O", 'ø' to "o", 'Æ' to "AE", 'æ' to "ae", 'Œ' to "OE", 'œ' to "oe", 'Þ' to "TH",
         'þ' to "th", 'Ħ' to "H", 'ħ' to "h", 'ı' to "i", 'ĸ' to "q", 'Ŋ' to "N", 'ŋ' to "n", 'Ŧ' to "T", 'ŧ' to "t")
@@ -145,7 +152,7 @@ object AddProjectRules {
         }
         val hasHost = (scheme >= 0 && !withoutQuery.startsWith("file:///", ignoreCase = true)) || scp
         val path = if (scheme >= 0) withoutQuery.substring(scheme + 3) else withoutQuery
-        val segments = path.split(Regex("[/\\\\:]+")).filter { it.isNotBlank() }
+        val segments = path.split(PATH_SEPARATOR_RUN).filter { it.isNotBlank() }
         if (hasHost && segments.size < 2) return ""
         val last = segments.lastOrNull()?.trim().orEmpty()
         if (hasHost && segments.size == 2 && last.all { it.isDigit() }) return ""
@@ -206,8 +213,8 @@ object AddProjectRules {
     /** T3 `newProjectFolderName`: an ASCII slug of [name], "project" when nothing is left. */
     fun newProjectFolderName(name: String): String {
         val folded = java.text.Normalizer.normalize(name.map { LATIN_FOLDS[it] ?: it.toString() }.joinToString(""), java.text.Normalizer.Form.NFKD)
-            .replace(Regex("[\\u0300-\\u036f]"), "")
-        val slug = folded.lowercase().replace(Regex("[^a-z0-9]+"), "-").trimStart('-').take(64).trimEnd('-')
+            .replace(COMBINING_DIACRITIC, "")
+        val slug = folded.lowercase().replace(NON_ALNUM_RUN, "-").trimStart('-').take(64).trimEnd('-')
         if (slug.isEmpty()) return "project"
         return if (WINDOWS_RESERVED_NAME.matches(slug)) "$slug-project" else slug
     }
@@ -234,8 +241,9 @@ object AddProjectRules {
      * `withoutRemoteUrlCredentials` covers only http(s); a password can be pasted into any scheme.
      */
     fun withoutCredentials(url: String): String {
-        val stripped = url.replace(Regex("^([a-z][a-z0-9+.-]*://)[^/?#]*@", RegexOption.IGNORE_CASE), "$1")
-        return if (Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(url)) stripped.replace(Regex("\\?[^#]*"), "") else stripped
+        val trimmed = url.trim()
+        val stripped = trimmed.replace(URL_USERINFO, "$1")
+        return if (HTTP_SCHEME.containsMatchIn(trimmed)) stripped.replace(QUERY_PART, "") else stripped
     }
 
     private fun isWindowsAbsolutePath(value: String) = value.startsWith("\\\\") || WINDOWS_DRIVE.containsMatchIn(value)
@@ -254,7 +262,7 @@ object AddProjectRules {
         return directory + if (directory.endsWith("\\")) folder.replace('/', '\\') else folder
     }
     private fun trimTrailingSeparators(value: String): String {
-        if (value == "/" || value == "\\" || Regex("^[a-zA-Z]:[/\\\\]$").matches(value)) return value
+        if (value == "/" || value == "\\" || WINDOWS_ROOT.matches(value)) return value
         return value.trimEnd('/', '\\').ifEmpty { value }
     }
 }

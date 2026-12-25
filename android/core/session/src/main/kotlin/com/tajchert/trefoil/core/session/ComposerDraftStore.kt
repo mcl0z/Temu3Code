@@ -110,6 +110,8 @@ class ComposerDraftStore(
     private var nextRevision = 0L
     /** Changes made before the load finished win over the loaded copy. */
     private val touchedBeforeLoad = mutableSetOf<ComposerDraftKey>()
+    /** NewThread keys touched only by text/launch before load succeeded: keep stored settings if load later recovers. */
+    private val textOnlyBeforeLoad = mutableSetOf<ComposerDraftKey>()
     private val environmentsClearedBeforeLoad = mutableSetOf<String>()
 
     private val loading: Job = scope.launch { try { load() } finally { _loaded.value = true } }
@@ -139,6 +141,9 @@ class ComposerDraftStore(
     /** Writes [text] keeping the draft's settings and pending launch (the conversation composer edits text only). */
     fun updateText(key: ComposerDraftKey, text: String): Unit = synchronized(lock) {
         val current = all[key]
+        if (key is ComposerDraftKey.NewThread && current == null && loadState != LoadState.Loaded) {
+            textOnlyBeforeLoad += key
+        }
         if (key is ComposerDraftKey.NewThread && current != null) update(key, text, current.modelInstanceId, current.model, current.runtimeMode, current.effort, current.fastMode, current.envMode)
         else update(key, text)
     }
@@ -152,7 +157,10 @@ class ComposerDraftStore(
     }
 
     fun clear(key: ComposerDraftKey): Unit = synchronized(lock) {
-        if (loadState != LoadState.Loaded) touchedBeforeLoad += key
+        if (loadState != LoadState.Loaded) {
+            touchedBeforeLoad += key
+            textOnlyBeforeLoad -= key
+        }
         if (key !in all) return
         mutate(key) { it - key }
     }
@@ -165,9 +173,15 @@ class ComposerDraftStore(
 
     /** Removes every draft of [environmentId] (the environment was forgotten). */
     fun clearEnvironment(environmentId: String): Unit = synchronized(lock) {
-        if (loadState != LoadState.Loaded) environmentsClearedBeforeLoad += environmentId
+        if (loadState != LoadState.Loaded) {
+            environmentsClearedBeforeLoad += environmentId
+            textOnlyBeforeLoad.removeAll { it.environmentId == environmentId }
+        }
         val keys = all.keys.filter { it.environmentId == environmentId }
-        if (keys.isEmpty()) return
+        if (keys.isEmpty()) {
+            if (loadState == LoadState.Unreadable) scheduleWrite()
+            return
+        }
         keys.forEach { revisions[it] = ++nextRevision }
         all = all - keys.toSet()
         scheduleWrite()
@@ -216,6 +230,10 @@ class ComposerDraftStore(
         synchronized(lock) {
             val current = all[key]
             if (current?.pendingLaunch?.commandId != commandId) {
+                if (loadState != LoadState.Loaded) {
+                    touchedBeforeLoad += key
+                    if (current == null) textOnlyBeforeLoad += key
+                }
                 val base = current ?: ComposerDraft(key, text.take(MAX_TEXT), updatedAtMillis = clock())
                 all = all + (key to base.copy(pendingLaunch = PendingLaunch(threadId, commandId, text.take(MAX_TEXT))))
                 dirty = true
@@ -272,22 +290,49 @@ class ComposerDraftStore(
     private fun scheduleWrite() {
         dirty = true
         pendingWrite?.cancel()
-        pendingWrite = scope.launch { delay(debounceMillis); write() }
+        pendingWrite = scope.launch {
+            delay(debounceMillis)
+            synchronized(lock) {
+                if (pendingWrite === coroutineContext[Job]) pendingWrite = null
+            }
+            write()
+        }
     }
 
     /** Reads and merges the stored drafts; false when the storage could not be read (not corrupt: unreadable). */
-    private suspend fun load(): Boolean {
+    private suspend fun load(scheduleIfDirty: Boolean = true): Boolean {
         val stored = try { persistence.load()?.let(::decodeOrEmpty).orEmpty() }
         catch (e: CancellationException) { throw e }
         catch (_: CorruptComposerDraftsException) { emptyMap() }
-        catch (_: Exception) { synchronized(lock) { loadState = LoadState.Unreadable }; return false }
+        catch (_: Exception) {
+            synchronized(lock) {
+                if (loadState == LoadState.Loading) loadState = LoadState.Unreadable
+            }
+            return false
+        }
         synchronized(lock) {
             val kept = stored.filter { (key, _) -> key !in touchedBeforeLoad && key.environmentId !in environmentsClearedBeforeLoad }
-            all = kept + all
-            loadState = LoadState.Loaded; touchedBeforeLoad.clear(); environmentsClearedBeforeLoad.clear()
+            val mergedInMemory = all.mapValues { (key, draft) ->
+                if (key is ComposerDraftKey.NewThread && key in textOnlyBeforeLoad) {
+                    val saved = stored[key]
+                    if (saved != null) {
+                        draft.copy(
+                            modelInstanceId = draft.modelInstanceId ?: saved.modelInstanceId,
+                            model = draft.model ?: saved.model,
+                            runtimeMode = draft.runtimeMode ?: saved.runtimeMode,
+                            effort = draft.effort ?: saved.effort,
+                            fastMode = draft.fastMode ?: saved.fastMode,
+                            envMode = draft.envMode ?: saved.envMode,
+                        )
+                    } else draft
+                } else draft
+            }
+            all = kept + mergedInMemory
+            loadState = LoadState.Loaded
+            touchedBeforeLoad.clear(); textOnlyBeforeLoad.clear(); environmentsClearedBeforeLoad.clear()
             // Entries cleared before the load are still in the file.
             if (kept.size != stored.size) dirty = true
-            if (dirty) scheduleWrite()
+            if (dirty && scheduleIfDirty) scheduleWrite()
             _storedRead.value = true
         }
         return true
@@ -299,16 +344,42 @@ class ComposerDraftStore(
         loading.join()
         return writeMutex.withLock {
             // One retry of an unreadable load before the first write; after that the file is left alone.
-            if (synchronized(lock) { loadState } == LoadState.Unreadable && !load()) synchronized(lock) { loadState = LoadState.Blocked }
-            val snapshot = synchronized(lock) {
-                if (loadState != LoadState.Loaded) return@withLock false
-                if (!dirty) return@withLock true
-                dirty = false
-                all
+            if (synchronized(lock) { loadState } == LoadState.Unreadable && !load(scheduleIfDirty = false)) {
+                synchronized(lock) { loadState = LoadState.Blocked }
             }
-            try { persistence.save(if (snapshot.isEmpty()) null else encode(snapshot)); true }
-            catch (e: CancellationException) { synchronized(lock) { dirty = true }; throw e }
-            catch (_: Exception) { synchronized(lock) { dirty = true }; false }
+            var persisted: Boolean
+            while (true) {
+                val snapshot = synchronized(lock) {
+                    if (loadState != LoadState.Loaded) {
+                        persisted = false
+                        null
+                    } else if (!dirty) {
+                        persisted = true
+                        null
+                    } else {
+                        pendingWrite?.cancel(); pendingWrite = null
+                        dirty = false
+                        persisted = true
+                        all
+                    }
+                } ?: break
+                val encoded = if (snapshot.isEmpty()) null else encode(snapshot)
+                val saved = try {
+                    withContext(NonCancellable) { persistence.save(encoded) }
+                    true
+                } catch (e: CancellationException) {
+                    synchronized(lock) { dirty = true }
+                    throw e
+                } catch (_: Exception) {
+                    synchronized(lock) { dirty = true }
+                    false
+                }
+                if (!saved) {
+                    persisted = false
+                    break
+                }
+            }
+            persisted
         }
     }
 

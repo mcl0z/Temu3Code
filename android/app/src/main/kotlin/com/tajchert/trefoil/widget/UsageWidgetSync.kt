@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.glance.appwidget.GlanceAppWidgetManager
 import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.security.EnvironmentVault
 import com.tajchert.trefoil.watch.isWatchHardware
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -163,13 +164,38 @@ private data class WidgetProjection(
 )
 
 /** Owns only widget reads; errors never enter the app's error state or disconnect its client. */
-class UsageWidgetSync(private val context: Context, private val scope: CoroutineScope,
-    private val client: TrefoilClient, environments: StateFlow<List<SavedEnvironment>>) {
+class UsageWidgetSync(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val client: TrefoilClient,
+    private val environments: StateFlow<List<SavedEnvironment>>,
+    private val hostKeysProvider: suspend () -> List<SshHostKey> = {
+        withContext(Dispatchers.IO) {
+            runCatching { EnvironmentVault(context).readHostKeys() }.getOrDefault(emptyList())
+        }
+    },
+) {
     private val store = UsageWidgetStore.get(context)
     private val throttle = WidgetFetchThrottle()
     private val fetching = Mutex()
     private val liveState = { client.state.value }
     private val liveRefresh: suspend (Boolean) -> Unit = { force -> fetch(force) }
+
+    private suspend fun resolveBackgroundRefresh(
+        environment: SavedEnvironment,
+        existing: UsageWidgetSnapshot? = null,
+    ): Boolean {
+        val full = environments.value.firstOrNull { it.id == environment.id } ?: environment
+        val keys = runCatching { hostKeysProvider() }.getOrDefault(emptyList())
+        if (widgetRefreshEligible(full, keys)) return true
+        // Preserve an already-valid backgroundRefresh flag if only a credential-stripped copy is available.
+        val strippedSsh = full.ssh != null &&
+            full.ssh?.password.isNullOrEmpty() &&
+            full.ssh?.privateKey.isNullOrEmpty() &&
+            environments.value.none { it.id == environment.id }
+        return strippedSsh && existing?.environmentId == environment.id && existing.backgroundRefresh
+    }
+
     init {
         UsageWidgetLiveConnection.state = liveState
         UsageWidgetLiveConnection.refresh = liveRefresh
@@ -205,13 +231,14 @@ class UsageWidgetSync(private val context: Context, private val scope: Coroutine
                 }.distinctUntilChanged().collect { projection ->
                     if (projection != null) {
                         try {
+                            val backgroundRefresh = resolveBackgroundRefresh(projection.environment, store.snapshot.value)
                             store.update {
                                 mergeWidgetSnapshot(
                                     it,
                                     projection.environment,
                                     projection.providers,
                                     System.currentTimeMillis(),
-                                    widgetRefreshEligible(projection.environment, emptyList()),
+                                    backgroundRefresh,
                                     checkMoved = true,
                                 )
                             }
@@ -272,27 +299,46 @@ class UsageWidgetSync(private val context: Context, private val scope: Coroutine
     }
 
     private suspend fun read(environment: SavedEnvironment, state: ClientState) {
-        // Ensure the first reports have a snapshot even if the mapping collector is still starting.
-        store.update { mergeWidgetSnapshot(it, environment.forStorage(), widgetProviders(state.providers),
-            System.currentTimeMillis(), widgetRefreshEligible(environment, emptyList())) }
         var limitsFailed = false
         var reportsFailed = false
         try { client.refreshUsageLimits(automatic = true) } catch (e: CancellationException) { throw e } catch (_: Exception) { limitsFailed = true }
+        val collectedReports = LinkedHashMap<UsageRange, UsageReport>(UsageRange.entries.size)
+        val zoneId = ZoneId.systemDefault().id
         for (range in UsageRange.entries) {
             try {
-                val provisional = client.usageReport(range, ZoneId.systemDefault().id, false)
-                report(provisional)
-                if (provisional.refreshing) report(client.usageReport(range, ZoneId.systemDefault().id, true))
+                val provisional = client.usageReport(range, zoneId, false)
+                collectedReports[range] = provisional
+                if (provisional.refreshing) {
+                    collectedReports[range] = client.usageReport(range, zoneId, true)
+                }
             } catch (e: CancellationException) { throw e } catch (_: Exception) { reportsFailed = true }
         }
-        // A completed read is the freshness signal: provider check times no longer reach the store (see widgetProviders). The
-        // limits stamp depends on the limits read alone, so one failing report range cannot freeze it.
+        // Aggregate all ranges in memory and perform a single batched store.update() to avoid ~50 Glance IPC pushes.
+        val latestState = client.state.value
+        val activeProviders = if (latestState.environment?.id == environment.id) latestState.providers else state.providers
+        val fullEnv = environments.value.firstOrNull { it.id == environment.id } ?: environment
+        val backgroundRefresh = resolveBackgroundRefresh(fullEnv, store.snapshot.value)
         val failed = limitsFailed || reportsFailed
         val now = System.currentTimeMillis()
-        store.update { old -> if (old?.environmentId != environment.id) old else old.copy(
-            lastError = if (failed) "Could not refresh usage." else null,
-            lastErrorAtMillis = if (failed) now else null,
-            updatedAtMillis = if (failed) old.updatedAtMillis else now,
-            limitsUpdatedAtMillis = if (limitsFailed) old.limitsUpdatedAtMillis else now) }
+        store.update { old ->
+            val currentEnvId = client.state.value.environment?.id
+            if (currentEnvId != null && currentEnvId != environment.id) return@update old
+            var next: UsageWidgetSnapshot? = mergeWidgetSnapshot(
+                old,
+                fullEnv.forStorage(),
+                widgetProviders(activeProviders),
+                now,
+                backgroundRefresh,
+            )
+            for (report in collectedReports.values) {
+                next = mergeWidgetReport(next, report, now)
+            }
+            next?.copy(
+                lastError = if (failed) "Could not refresh usage." else null,
+                lastErrorAtMillis = if (failed) now else null,
+                updatedAtMillis = if (failed && old?.environmentId == environment.id) old.updatedAtMillis else now,
+                limitsUpdatedAtMillis = if (limitsFailed) next.limitsUpdatedAtMillis else now,
+            )
+        }
     }
 }

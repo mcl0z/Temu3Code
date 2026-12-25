@@ -13,6 +13,7 @@ import com.tajchert.trefoil.core.model.ThreadGroup
 import com.tajchert.trefoil.core.model.ThreadGroupRow
 import com.tajchert.trefoil.core.model.ThreadSummary
 import java.util.IdentityHashMap
+import java.util.Locale
 
 private const val SCOPED_KEY_SEPARATOR = "\u0000"
 
@@ -135,7 +136,7 @@ internal data class ScopedThreadEntry(
     val project: Project?,
     val providers: List<ProviderInstance> = emptyList(),
 ) {
-    val stableKey: String get() = "$environmentId:${thread.id}"
+    val stableKey: String get() = scopedKey(environmentId, thread.id)
     val scopedProjectKey: String get() = scopedKey(environmentId, thread.projectId)
 }
 
@@ -183,6 +184,7 @@ internal fun mergeMultiMachineThreads(
     filter: ThreadFilter,
     nowMillis: Long,
     currentRefreshing: Boolean = false,
+    parseEpoch: (String?) -> Long? = ::parsedTimestamp,
 ): MultiMachineMergedList {
     val currentEnvId = currentSlice.environment?.id
     val snapshotById = aggregation.snapshots.associateBy { it.environmentId }
@@ -279,11 +281,11 @@ internal fun mergeMultiMachineThreads(
     // Disambiguate projects with identical titles across different machines (mirrors T3 Code's cross-environment badges).
     val titleCounts = HashMap<String, Int>()
     for ((_, _, project) in rawProjects) {
-        val norm = project.title.trim().lowercase()
+        val norm = project.title.trim().lowercase(Locale.ROOT)
         titleCounts[norm] = (titleCounts[norm] ?: 0) + 1
     }
     val projectChoices = rawProjects.map { (envId, envName, project) ->
-        val norm = project.title.trim().lowercase()
+        val norm = project.title.trim().lowercase(Locale.ROOT)
         val label = if ((titleCounts[norm] ?: 0) > 1) "${project.title} · $envName" else project.title
         ScopedProjectChoice(
             key = scopedKey(envId, project.id),
@@ -328,7 +330,7 @@ internal fun mergeMultiMachineThreads(
         proxyThreads += proxy
     }
 
-    val shelves = threadShelves(proxyThreads, nowMillis, alreadyNormalized = true)
+    val shelves = threadShelves(proxyThreads, nowMillis, alreadyNormalized = true, parseEpoch = parseEpoch)
     val rawSections = threadSections(shelves, filter)
     val counts = threadFilterCounts(shelves)
     val scopedSections = rawSections.mapNotNull { section ->

@@ -21,8 +21,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,8 +45,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -175,8 +183,11 @@ internal fun InboxScreen(
     val working = remember(filteredEntries) { filteredEntries.filter { it.bucket == InboxBucket.Working } }
     val recent = remember(filteredEntries) { filteredEntries.filter { it.bucket == InboxBucket.RecentlyCompleted } }
 
-    val hasWorking = working.isNotEmpty()
-    val clockNow = rememberThreadWorkClock(hasWorking)
+    val baseNowMillis = remember(aggregation) { System.currentTimeMillis() }
+    val needsYouTitle = tr("Needs you", "需要你")
+    val workingTitle = tr("Working", "运行中")
+    val recentTitle = tr("Recently completed", "刚完成")
+    val recentHint = tr("(last 24h, unread bold)", "（最近 24 小时，未读加粗）")
 
     BoxWithConstraints(modifier.fillMaxSize().background(c.screenBg).testTag("inbox-screen")) {
         val wide = maxWidth >= 680.dp
@@ -202,46 +213,52 @@ internal fun InboxScreen(
             LazyColumn(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(start = horizontalPad, end = horizontalPad, top = 8.dp, bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.Top,
             ) {
                 if (aggregation.machines.isNotEmpty() && wide) {
-                    item(key = "machine-strip") {
-                        InboxMachineStrip(
-                            machines = aggregation.machines,
-                            selectedMachineId = effectiveSelectedMachineId,
-                            nowMillis = clockNow,
-                            onToggleMachine = { id ->
-                                selectedMachineId = if (effectiveSelectedMachineId == id) null else id
-                            },
-                            onRefreshMachine = inbox.onRefreshMachine,
-                        )
+                    item(key = "machine-strip", contentType = "machine-strip") {
+                        Box(Modifier.padding(bottom = 14.dp)) {
+                            InboxMachineStrip(
+                                machines = aggregation.machines,
+                                selectedMachineId = effectiveSelectedMachineId,
+                                nowMillis = baseNowMillis,
+                                onToggleMachine = { id ->
+                                    selectedMachineId = if (effectiveSelectedMachineId == id) null else id
+                                },
+                                onRefreshMachine = inbox.onRefreshMachine,
+                            )
+                        }
                     }
                 } else if (aggregation.machines.size > 1) {
-                    item(key = "machine-strip-compact") {
-                        InboxMachineStrip(
-                            machines = aggregation.machines,
-                            selectedMachineId = effectiveSelectedMachineId,
-                            nowMillis = clockNow,
-                            onToggleMachine = { id ->
-                                selectedMachineId = if (effectiveSelectedMachineId == id) null else id
-                            },
-                            onRefreshMachine = inbox.onRefreshMachine,
-                        )
+                    item(key = "machine-strip-compact", contentType = "machine-strip") {
+                        Box(Modifier.padding(bottom = 14.dp)) {
+                            InboxMachineStrip(
+                                machines = aggregation.machines,
+                                selectedMachineId = effectiveSelectedMachineId,
+                                nowMillis = baseNowMillis,
+                                onToggleMachine = { id ->
+                                    selectedMachineId = if (effectiveSelectedMachineId == id) null else id
+                                },
+                                onRefreshMachine = inbox.onRefreshMachine,
+                            )
+                        }
                     }
                 }
 
-                item(key = "filter-chips") {
-                    InboxFilterBar(
-                        selected = filter,
-                        counts = aggregation.counts,
-                        selectedMachine = aggregation.machines.firstOrNull { it.environmentId == effectiveSelectedMachineId },
-                        onSelect = { filter = it },
-                        onClearMachine = { selectedMachineId = null },
-                    )
+                item(key = "filter-chips", contentType = "filter-chips") {
+                    Box(Modifier.padding(bottom = 14.dp)) {
+                        InboxFilterBar(
+                            selected = filter,
+                            counts = aggregation.counts,
+                            selectedMachine = aggregation.machines.firstOrNull { it.environmentId == effectiveSelectedMachineId },
+                            onSelect = { filter = it },
+                            onClearMachine = { selectedMachineId = null },
+                        )
+                    }
                 }
 
                 if (filteredEntries.isEmpty()) {
-                    item(key = "inbox-empty") {
+                    item(key = "inbox-empty", contentType = "empty") {
                         InboxEmptyState(
                             hasMachines = aggregation.machines.isNotEmpty(),
                             filtered = filter != InboxFilter.All || effectiveSelectedMachineId != null,
@@ -250,64 +267,51 @@ internal fun InboxScreen(
                     }
                 } else {
                     if (needsYou.isNotEmpty()) {
-                        item(key = "group-needs-you-header") {
-                            InboxGroupHeader(
-                                title = tr("Needs you", "需要你"),
-                                count = needsYou.size,
-                                dotColor = c.amber,
-                            )
-                        }
-                        item(key = "group-needs-you-card") {
-                            InboxGroupCard(
-                                entries = needsYou,
-                                nowMillis = clockNow,
-                                wide = wide,
-                                openingEnvironmentId = inbox.openingEnvironmentId,
-                                openingThreadId = inbox.openingThreadId,
-                                onOpenEntry = inbox.onOpenEntry,
-                            )
-                        }
+                        inboxGroupSection(
+                            groupKey = "needs-you",
+                            title = needsYouTitle,
+                            dotColor = c.amber,
+                            hint = null,
+                            entries = needsYou,
+                            baseNowMillis = baseNowMillis,
+                            wide = wide,
+                            openingEnvironmentId = inbox.openingEnvironmentId,
+                            openingThreadId = inbox.openingThreadId,
+                            onOpenEntry = inbox.onOpenEntry,
+                            topSpacing = false,
+                        )
                     }
 
                     if (working.isNotEmpty()) {
-                        item(key = "group-working-header") {
-                            InboxGroupHeader(
-                                title = tr("Working", "运行中"),
-                                count = working.size,
-                                dotColor = c.green,
-                            )
-                        }
-                        item(key = "group-working-card") {
-                            InboxGroupCard(
-                                entries = working,
-                                nowMillis = clockNow,
-                                wide = wide,
-                                openingEnvironmentId = inbox.openingEnvironmentId,
-                                openingThreadId = inbox.openingThreadId,
-                                onOpenEntry = inbox.onOpenEntry,
-                            )
-                        }
+                        inboxGroupSection(
+                            groupKey = "working",
+                            title = workingTitle,
+                            dotColor = c.green,
+                            hint = null,
+                            entries = working,
+                            baseNowMillis = baseNowMillis,
+                            wide = wide,
+                            openingEnvironmentId = inbox.openingEnvironmentId,
+                            openingThreadId = inbox.openingThreadId,
+                            onOpenEntry = inbox.onOpenEntry,
+                            topSpacing = needsYou.isNotEmpty(),
+                        )
                     }
 
                     if (recent.isNotEmpty()) {
-                        item(key = "group-recent-header") {
-                            InboxGroupHeader(
-                                title = tr("Recently completed", "刚完成"),
-                                count = recent.size,
-                                dotColor = null,
-                                hint = tr("(last 24h, unread bold)", "（最近 24 小时，未读加粗）"),
-                            )
-                        }
-                        item(key = "group-recent-card") {
-                            InboxGroupCard(
-                                entries = recent,
-                                nowMillis = clockNow,
-                                wide = wide,
-                                openingEnvironmentId = inbox.openingEnvironmentId,
-                                openingThreadId = inbox.openingThreadId,
-                                onOpenEntry = inbox.onOpenEntry,
-                            )
-                        }
+                        inboxGroupSection(
+                            groupKey = "recent",
+                            title = recentTitle,
+                            dotColor = null,
+                            hint = recentHint,
+                            entries = recent,
+                            baseNowMillis = baseNowMillis,
+                            wide = wide,
+                            openingEnvironmentId = inbox.openingEnvironmentId,
+                            openingThreadId = inbox.openingThreadId,
+                            onOpenEntry = inbox.onOpenEntry,
+                            topSpacing = needsYou.isNotEmpty() || working.isNotEmpty(),
+                        )
                     }
                 }
             }
@@ -680,45 +684,124 @@ private fun InboxOpenErrorBanner(
     }
 }
 
-@Composable
-private fun InboxGroupCard(
+private fun LazyListScope.inboxGroupSection(
+    groupKey: String,
+    title: String,
+    dotColor: Color?,
+    hint: String?,
     entries: List<InboxEntry>,
-    nowMillis: Long,
+    baseNowMillis: Long,
     wide: Boolean,
     openingEnvironmentId: String?,
     openingThreadId: String?,
     onOpenEntry: (environmentId: String, threadId: String) -> Unit,
+    topSpacing: Boolean,
 ) {
-    val c = Tf.colors
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = c.s1,
-        contentColor = c.text,
-        border = BorderStroke(1.dp, c.line),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(Modifier.fillMaxWidth()) {
-            entries.forEachIndexed { index, entry ->
-                if (index > 0) {
-                    HorizontalDivider(color = c.line.copy(alpha = 0.7f))
-                }
-                val isOpening = openingEnvironmentId == entry.environmentId && openingThreadId == entry.threadId
-                InboxEntryRow(
-                    entry = entry,
-                    nowMillis = nowMillis,
-                    wide = wide,
-                    isOpening = isOpening,
-                    onClick = { onOpenEntry(entry.environmentId, entry.threadId) },
-                )
-            }
+    item(key = "group-$groupKey-header", contentType = "group-header") {
+        Box(Modifier.padding(top = if (topSpacing) 16.dp else 0.dp, bottom = 10.dp)) {
+            InboxGroupHeader(
+                title = title,
+                count = entries.size,
+                dotColor = dotColor,
+                hint = hint,
+            )
         }
+    }
+    itemsIndexed(
+        items = entries,
+        key = { _, entry -> "entry:$groupKey:${entry.stableKey}" },
+        contentType = { _, _ -> "inbox-entry" },
+    ) { index, entry ->
+        val c = Tf.colors
+        val isFirst = index == 0
+        val isLast = index == entries.lastIndex
+        val shape = when {
+            isFirst && isLast -> RoundedCornerShape(16.dp)
+            isFirst -> RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
+            isLast -> RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp)
+            else -> RoundedCornerShape(0.dp)
+        }
+        val borderColor = c.line
+        val dividerColor = c.line.copy(alpha = 0.7f)
+        val isOpening = openingEnvironmentId == entry.environmentId && openingThreadId == entry.threadId
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(c.s1)
+                .drawWithContent {
+                    drawContent()
+                    val stroke = 1.dp.toPx()
+                    val half = stroke / 2f
+                    val radius = 16.dp.toPx()
+                    if (isFirst && isLast) {
+                        drawRoundRect(
+                            color = borderColor,
+                            topLeft = Offset(half, half),
+                            size = Size(size.width - stroke, size.height - stroke),
+                            cornerRadius = CornerRadius(radius, radius),
+                            style = Stroke(width = stroke),
+                        )
+                    } else {
+                        // Left & right card borders
+                        drawLine(borderColor, Offset(half, 0f), Offset(half, size.height), strokeWidth = stroke)
+                        drawLine(borderColor, Offset(size.width - half, 0f), Offset(size.width - half, size.height), strokeWidth = stroke)
+                        if (isFirst) {
+                            drawLine(borderColor, Offset(radius, half), Offset(size.width - radius, half), strokeWidth = stroke)
+                            drawArc(borderColor, 180f, 90f, false, Offset(half, half), Size(radius * 2, radius * 2), style = Stroke(stroke))
+                            drawArc(borderColor, 270f, 90f, false, Offset(size.width - radius * 2 - half, half), Size(radius * 2, radius * 2), style = Stroke(stroke))
+                        } else {
+                            drawLine(dividerColor, Offset(0f, half), Offset(size.width, half), strokeWidth = stroke)
+                        }
+                        if (isLast) {
+                            drawLine(borderColor, Offset(radius, size.height - half), Offset(size.width - radius, size.height - half), strokeWidth = stroke)
+                            drawArc(borderColor, 90f, 90f, false, Offset(half, size.height - radius * 2 - half), Size(radius * 2, radius * 2), style = Stroke(stroke))
+                            drawArc(borderColor, 0f, 90f, false, Offset(size.width - radius * 2 - half, size.height - radius * 2 - half), Size(radius * 2, radius * 2), style = Stroke(stroke))
+                        }
+                    }
+                },
+        ) {
+            InboxEntryRow(
+                entry = entry,
+                baseNowMillis = baseNowMillis,
+                wide = wide,
+                isOpening = isOpening,
+                onClick = { onOpenEntry(entry.environmentId, entry.threadId) },
+            )
+        }
+    }
+}
+
+/** Leaf-scoped live clock so only genuinely running rows recompose every second. */
+@Composable
+private fun RunningDurationText(
+    workStartedAtMillis: Long?,
+    fallbackTimestampMillis: Long,
+    baseNowMillis: Long,
+    style: TextStyle,
+    color: Color,
+    prefix: String = "",
+) {
+    val active = workStartedAtMillis != null
+    val liveNow = if (active) rememberThreadWorkClock(true) else baseNowMillis
+    val label = if (workStartedAtMillis != null) {
+        formatWorkDuration((liveNow - workStartedAtMillis).coerceAtLeast(0L))
+    } else {
+        formatInboxShortTime(fallbackTimestampMillis, baseNowMillis)
+    }
+    if (label.isNotEmpty()) {
+        RollingNumericText(
+            text = "$prefix$label",
+            style = style,
+            color = color,
+        )
     }
 }
 
 @Composable
 private fun InboxEntryRow(
     entry: InboxEntry,
-    nowMillis: Long,
+    baseNowMillis: Long,
     wide: Boolean,
     isOpening: Boolean,
     onClick: () -> Unit,
@@ -742,10 +825,10 @@ private fun InboxEntryRow(
             if (entry.isCached) add(l10n("Cached", "缓存数据"))
         }.joinToString(" · ")
     }
-    val timeLabel = when (entry.bucket) {
-        InboxBucket.Working -> entry.workStartedAtMillis?.let { formatWorkDuration((nowMillis - it).coerceAtLeast(0L)) }
-            ?: formatInboxShortTime(entry.timestampMillis, nowMillis)
-        else -> formatInboxShortTime(entry.timestampMillis, nowMillis)
+    val staticTimeLabel = if (entry.bucket == InboxBucket.Working) {
+        ""
+    } else {
+        formatInboxShortTime(entry.timestampMillis, baseNowMillis)
     }
 
     Row(
@@ -793,9 +876,18 @@ private fun InboxEntryRow(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (timeLabel.isNotEmpty()) {
+                    if (entry.bucket == InboxBucket.Working) {
+                        RunningDurationText(
+                            workStartedAtMillis = entry.workStartedAtMillis,
+                            fallbackTimestampMillis = entry.timestampMillis,
+                            baseNowMillis = baseNowMillis,
+                            style = TrefoilType.meta.copy(fontSize = 12.sp),
+                            color = c.muted,
+                            prefix = " · ",
+                        )
+                    } else if (staticTimeLabel.isNotEmpty()) {
                         RollingNumericText(
-                            text = " · $timeLabel",
+                            text = " · $staticTimeLabel",
                             style = TrefoilType.meta.copy(fontSize = 12.sp),
                             color = c.muted,
                         )
@@ -841,17 +933,19 @@ private fun InboxEntryRow(
                         ),
                     ),
             )
-            if (wide && timeLabel.isNotEmpty()) {
-                RollingNumericText(
-                    text = timeLabel,
+            if (wide) {
+                RunningDurationText(
+                    workStartedAtMillis = entry.workStartedAtMillis,
+                    fallbackTimestampMillis = entry.timestampMillis,
+                    baseNowMillis = baseNowMillis,
                     style = TrefoilType.mono.copy(fontSize = 12.sp),
                     color = c.muted,
                 )
             }
         } else {
-            if (wide && timeLabel.isNotEmpty()) {
+            if (wide && staticTimeLabel.isNotEmpty()) {
                 RollingNumericText(
-                    text = timeLabel,
+                    text = staticTimeLabel,
                     style = TrefoilType.meta.copy(fontSize = 12.sp),
                     color = c.muted,
                 )

@@ -21,6 +21,7 @@ import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TrefoilColors
 import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.buildMermaidHtml
+import com.tajchert.trefoil.ui.ports.activeTunnelBrowsers
 import com.tajchert.trefoil.ui.tr
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -275,8 +276,10 @@ private object HtmlRenderCookies {
     @Volatile private var cleared = false
     fun disable(webView: WebView) {
         val cookies = CookieManager.getInstance()
-        cookies.setAcceptCookie(false)
         cookies.setAcceptThirdPartyCookies(webView, false)
+        // HtmlRenderPage runs in an opaque sandbox origin; protect active TunnelBrowserSession cookies.
+        if (activeTunnelBrowsers.get() > 0) return
+        cookies.setAcceptCookie(false)
         if (!cleared) {
             cleared = true
             runCatching { cookies.removeAllCookies(null) }

@@ -51,4 +51,4 @@ fun markdownImageHostPath(destination: String): String? {
 private fun splitSearchAndHash(value: String): String = value.substringBefore('#').substringBefore('?')
 
 private fun decodePercent(value: String): String =
-    try { java.net.URLDecoder.decode(value.replace("+", "%2B"), Charsets.UTF_8) } catch (_: Exception) { value }
+    try { java.net.URLDecoder.decode(value.replace("+", "%2B"), "UTF-8") } catch (_: Exception) { value }

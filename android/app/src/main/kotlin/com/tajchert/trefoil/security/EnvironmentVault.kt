@@ -57,7 +57,8 @@ class EnvironmentVault(context: Context) : EnvironmentStore {
         writeEncrypted(hostKeysFile, json.encodeToString(hostKeysSerializer, keys))
     }
     private fun readEncrypted(source: AtomicFile): String? {
-        if (!source.baseFile.exists()) return null
+        val backup = File(source.baseFile.path + ".bak")
+        if (!source.baseFile.exists() && !backup.exists()) return null
         val (nonce, encrypted) = SecretEnvelope.decode(source.readFully())
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         KEY.use { cipher.init(Cipher.DECRYPT_MODE, it, GCMParameterSpec(128, nonce)) }

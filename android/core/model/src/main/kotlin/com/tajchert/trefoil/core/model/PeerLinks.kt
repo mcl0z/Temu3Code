@@ -133,16 +133,95 @@ fun normalizePeerOrigin(rawUrl: String): String? {
     val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
     if (scheme != "http" && scheme != "https") return null
     val host = uri.host?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
+    val rawAuthority = uri.rawAuthority?.substringAfterLast('@').orEmpty()
+    val explicitPort = when {
+        rawAuthority.startsWith("[") -> {
+            val close = rawAuthority.indexOf(']')
+            if (close < 0) return null
+            if (close + 1 < rawAuthority.length) {
+                if (rawAuthority[close + 1] != ':') return null
+                rawAuthority.substring(close + 2)
+            } else null
+        }
+        ':' in rawAuthority -> rawAuthority.substringAfter(':')
+        else -> null
+    }
+    if (explicitPort != null) {
+        if (explicitPort.isEmpty() || explicitPort.any { it !in '0'..'9' }) return null
+        if (uri.port !in 1..65535) return null
+    } else if (uri.port != -1) {
+        if (uri.port !in 1..65535) return null
+    }
     val defaultPort = if (scheme == "https") 443 else 80
     val portPart = if (uri.port in 1..65535 && uri.port != defaultPort) ":${uri.port}" else ""
     val formattedHost = if (":" in host && !host.startsWith("[")) "[$host]" else host
     return "$scheme://$formattedHost$portPart"
 }
 
+private fun parseIpv4Octets(host: String): IntArray? {
+    val parts = host.split('.')
+    if (parts.size != 4) return null
+    val out = IntArray(4)
+    for (i in 0..3) {
+        val part = parts[i]
+        if (part.isEmpty() || part.length > 3 || part.any { it !in '0'..'9' }) return null
+        val value = part.toIntOrNull() ?: return null
+        if (value !in 0..255) return null
+        out[i] = value
+    }
+    return out
+}
+
+private fun parseIpv6Words(rawHost: String): IntArray? {
+    if (':' !in rawHost) return null
+    val zoneStripped = rawHost.substringBefore('%')
+    var address = zoneStripped
+    val lastColon = address.lastIndexOf(':')
+    if (lastColon >= 0 && '.' in address.substring(lastColon + 1)) {
+        val ipv4 = parseIpv4Octets(address.substring(lastColon + 1)) ?: return null
+        val hi = (ipv4[0] shl 8) or ipv4[1]
+        val lo = (ipv4[2] shl 8) or ipv4[3]
+        address = address.substring(0, lastColon + 1) + hi.toString(16) + ":" + lo.toString(16)
+    }
+    val halves = address.split("::")
+    if (halves.size > 2) return null
+    fun parseSide(side: String): List<Int>? {
+        if (side.isEmpty()) return emptyList()
+        val parts = side.split(':')
+        val out = ArrayList<Int>(parts.size)
+        for (part in parts) {
+            if (part.isEmpty() || part.length > 4) return null
+            val word = part.toIntOrNull(16) ?: return null
+            if (word !in 0..0xFFFF) return null
+            out += word
+        }
+        return out
+    }
+    val left = parseSide(halves[0]) ?: return null
+    val right = if (halves.size == 2) (parseSide(halves[1]) ?: return null) else emptyList()
+    val compressed = halves.size == 2
+    if (if (compressed) left.size + right.size > 7 else left.size != 8) return null
+    val words = IntArray(8)
+    for (i in left.indices) words[i] = left[i]
+    val rightOffset = 8 - right.size
+    for (i in right.indices) words[rightOffset + i] = right[i]
+    return words
+}
+
 private fun isLoopbackPeerOrigin(origin: String): Boolean {
-    val host = runCatching { URI(origin).host?.lowercase(Locale.ROOT) }.getOrNull() ?: return true
-    if (host == "localhost" || host == "::1" || host == "[::1]" || host.endsWith(".localhost")) return true
-    if (host.startsWith("127.")) return true
+    val rawHost = runCatching { URI(origin).host?.lowercase(Locale.ROOT) }.getOrNull() ?: return true
+    val host = rawHost.removePrefix("[").removeSuffix("]")
+    if (host == "localhost" || host.endsWith(".localhost")) return true
+    parseIpv4Octets(host)?.let { return it[0] == 127 || (it[0] == 0 && it[1] == 0 && it[2] == 0 && it[3] == 0) }
+    parseIpv6Words(host)?.let { w ->
+        val prefixZero = w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0 && w[4] == 0
+        if (prefixZero && w[5] == 0 && w[6] == 0 && (w[7] == 0 || w[7] == 1)) return true
+        // IPv4-mapped IPv6: ::ffff:127.0.0.0/8 or ::ffff:0.0.0.0
+        if (prefixZero && w[5] == 0xFFFF) {
+            if ((w[6] ushr 8) == 127) return true
+            if (w[6] == 0 && w[7] == 0) return true
+        }
+    }
     return false
 }
 

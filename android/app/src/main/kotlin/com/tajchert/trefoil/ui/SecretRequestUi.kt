@@ -26,13 +26,14 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LifecycleEventEffect
 import com.tajchert.trefoil.core.model.SecretRequest
 import com.tajchert.trefoil.core.model.SecretRequestAnswer
 import com.tajchert.trefoil.core.model.SecretRequestStatus
 import com.tajchert.trefoil.core.model.secretRequestLink
 import com.tajchert.trefoil.ui.adaptive.handPointer
+import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 
 /** JavaScript `trim()`: strips Unicode whitespace and BOM (`\uFEFF`), matching the server check. */
@@ -137,9 +138,17 @@ private fun PendingSecretRequestCard(
     val values = remember(request.itemId, request.threadId) { mutableStateMapOf<String, String>() }
     val revealed = remember(request.itemId, request.threadId) { mutableStateMapOf<String, Boolean>() }
     // Mask any revealed secrets before the app can appear in the OS Recents switcher.
-    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { revealed.clear() }
+    PlatformForegroundEffect(request.itemId, request.threadId) {
+        try {
+            awaitCancellation()
+        } finally {
+            revealed.clear()
+        }
+    }
     var submitting by remember(request.itemId, request.threadId) { mutableStateOf(false) }
+    var submitted by remember(request.itemId, request.threadId) { mutableStateOf(false) }
     var error by remember(request.itemId, request.threadId) { mutableStateOf<String?>(null) }
+    val busy = submitting || submitted
 
     val sameThread = activeThreadId == null || activeThreadId == request.threadId
     val canAnswer = !readOnly && sameThread && extras.onAnswerSecretRequest != null
@@ -150,7 +159,7 @@ private fun PendingSecretRequestCard(
 
     fun submitAnswer(answer: SecretRequestAnswer) {
         val handler = extras.onAnswerSecretRequest ?: return
-        if (submitting || !canAnswer) return
+        if (submitting || submitted || !canAnswer) return
         if (activeThreadId != null && activeThreadId != request.threadId) {
             error = threadChangedError
             return
@@ -161,13 +170,28 @@ private fun PendingSecretRequestCard(
         val snapshot = values.toMap()
         if (answer !is SecretRequestAnswer.Decline) values.clear()
         scope.launch {
-            val result = handler(request.threadId, request.itemId, answer)
-            submitting = false
-            result.onFailure { failure ->
+            try {
+                val result = handler(request.threadId, request.itemId, answer)
+                if (result.isSuccess) {
+                    submitted = true
+                } else {
+                    if (answer !is SecretRequestAnswer.Decline && values.isEmpty()) {
+                        values.putAll(snapshot)
+                    }
+                    error = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() } ?: fallbackError
+                }
+            } catch (e: CancellationException) {
                 if (answer !is SecretRequestAnswer.Decline && values.isEmpty()) {
                     values.putAll(snapshot)
                 }
-                error = failure.message?.takeIf { it.isNotBlank() } ?: fallbackError
+                throw e
+            } catch (t: Throwable) {
+                if (answer !is SecretRequestAnswer.Decline && values.isEmpty()) {
+                    values.putAll(snapshot)
+                }
+                error = t.message?.takeIf { it.isNotBlank() } ?: fallbackError
+            } finally {
+                submitting = false
             }
         }
     }
@@ -232,8 +256,8 @@ private fun PendingSecretRequestCard(
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     OutlinedButton(
                         onClick = { runCatching { uriHandler.openUri(link.href) } },
-                        enabled = !submitting,
-                        modifier = Modifier.fillMaxWidth().handPointer(!submitting),
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth().handPointer(!busy),
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, c.line),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = c.text),
@@ -297,7 +321,7 @@ private fun PendingSecretRequestCard(
                                     .fillMaxWidth()
                                     .focusRequester(focusRequesters[index])
                                     .testTag("secret-input:${request.itemId}:${spec.key}"),
-                                enabled = !submitting,
+                                enabled = !busy,
                                 singleLine = true,
                                 placeholder = {
                                     if (spec.placeholder.isNotBlank()) {
@@ -329,7 +353,7 @@ private fun PendingSecretRequestCard(
                                         }
                                         IconButton(
                                             onClick = { revealed[spec.key] = !showPlaintext },
-                                            enabled = !submitting,
+                                            enabled = !busy,
                                             modifier = Modifier.semantics { contentDescription = toggleDesc },
                                         ) {
                                             Icon(
@@ -387,11 +411,11 @@ private fun PendingSecretRequestCard(
                 ) {
                     Button(
                         onClick = ::submitSave,
-                        enabled = !submitting && allFilled,
+                        enabled = !busy && allFilled,
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 42.dp)
-                            .handPointer(!submitting && allFilled)
+                            .handPointer(!busy && allFilled)
                             .testTag("secret-save:${request.itemId}"),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
@@ -401,7 +425,7 @@ private fun PendingSecretRequestCard(
                             disabledContentColor = c.muted,
                         ),
                     ) {
-                        if (submitting) {
+                        if (busy) {
                             WorkingSpinner(size = 14.dp, color = c.onAccent)
                             Spacer(Modifier.width(8.dp))
                             Text(tr("Saving…", "正在保存…"), style = MaterialTheme.typography.labelLarge)
@@ -414,10 +438,10 @@ private fun PendingSecretRequestCard(
 
                     OutlinedButton(
                         onClick = { submitAnswer(SecretRequestAnswer.Decline) },
-                        enabled = !submitting,
+                        enabled = !busy,
                         modifier = Modifier
                             .heightIn(min = 42.dp)
-                            .handPointer(!submitting)
+                            .handPointer(!busy)
                             .testTag("secret-decline:${request.itemId}"),
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, c.line),

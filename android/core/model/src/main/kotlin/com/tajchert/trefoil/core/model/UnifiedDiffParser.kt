@@ -405,7 +405,9 @@ private class Parser(private val contentLimit: Int) {
             renamed && oldPath != null -> DiffChange.Renamed
             else -> DiffChange.Modified
         }
-        val generated = isGeneratedChangedFile(path)
+        val kind = classifyChangedFile(path)
+        val generated = kind == ChangedFileKind.Generated
+        val isTest = kind == ChangedFileKind.Tests || kind == ChangedFileKind.Mocks
         val collapsed = builder.lineCount > LARGE_DIFF_LINE_THRESHOLD || builder.characters > LARGE_DIFF_CHARACTER_THRESHOLD || generated
         files.add(
             DiffFile(
@@ -415,7 +417,7 @@ private class Parser(private val contentLimit: Int) {
                 change = change,
                 additions = builder.additions,
                 deletions = builder.deletions,
-                isTest = isTestChangedFile(path),
+                isTest = isTest,
                 isGenerated = generated,
                 collapsedByDefault = collapsed,
                 firstRowIndex = builder.firstRowIndex,
@@ -512,7 +514,7 @@ private fun quotedEnd(text: String, start: Int, end: Int): Int {
 private fun unquote(text: String, start: Int, end: Int): String {
     val out = ByteArrayOutputStream(end - start)
     var i = start + 1
-    val last = end - 1
+    val last = if (end > start + 1 && text[end - 1] == '"') end - 1 else end
     while (i < last) {
         if (text[i] != '\\' || i + 1 >= last) {
             var run = i + 1

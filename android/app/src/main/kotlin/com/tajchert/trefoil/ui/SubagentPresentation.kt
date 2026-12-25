@@ -360,7 +360,7 @@ internal fun formatSubagentDisplayTitle(title: String): String {
 internal fun subagentRowTitle(subagent: Subagent): String {
     subagent.title?.trim()?.takeIf { it.isNotEmpty() }?.let { return formatSubagentDisplayTitle(it) }
     val prompt = subagent.prompt.trim()
-    if (prompt.isEmpty()) return "Subagent"
+    if (prompt.isEmpty()) return l10n("Subagent", "子代理")
     return if (prompt.length > PROMPT_TITLE_LIMIT) prompt.take(PROMPT_TITLE_LIMIT - 3) + "..." else prompt
 }
 

@@ -159,6 +159,59 @@ private fun inferFileNameFromFirstLine(code: String): String? {
     return candidate.takeIf { fileNameLikeRegex.matches(it) }
 }
 
+private const val MAX_CODE_LINE_DISPLAY_CHARS = 4_096
+
+/**
+ * Truncates individual lines longer than [maxLineLength] for display so huge minified lines
+ * cannot freeze text layout while keeping the original `code` intact for copying.
+ */
+internal fun truncateLongCodeLines(
+    code: String,
+    isChinese: Boolean = false,
+    maxLineLength: Int = MAX_CODE_LINE_DISPLAY_CHARS,
+): String {
+    if (code.length <= maxLineLength) return code
+    var hasOverlong = false
+    var pos = 0
+    while (pos <= code.length) {
+        val nl = code.indexOf('\n', pos)
+        val end = if (nl < 0) code.length else nl
+        if (end - pos > maxLineLength) {
+            hasOverlong = true
+            break
+        }
+        if (nl < 0) break
+        pos = nl + 1
+    }
+    if (!hasOverlong) return code
+    val out = StringBuilder(minOf(code.length, maxLineLength * 2))
+    pos = 0
+    while (pos <= code.length) {
+        val nl = code.indexOf('\n', pos)
+        val end = if (nl < 0) code.length else nl
+        val lineLen = end - pos
+        if (lineLen > maxLineLength) {
+            var cut = pos + maxLineLength
+            if (cut > pos && cut < end && code[cut - 1].isHighSurrogate() && code[cut].isLowSurrogate()) {
+                cut--
+            }
+            out.append(code, pos, cut)
+            val omitted = end - cut
+            if (isChinese) {
+                out.append("… [已省略 ").append(omitted).append(" 字符]")
+            } else {
+                out.append("… [truncated ").append(omitted).append(" chars]")
+            }
+        } else {
+            out.append(code, pos, end)
+        }
+        if (nl < 0) break
+        out.append('\n')
+        pos = nl + 1
+    }
+    return out.toString()
+}
+
 /** Counts logical lines in a code block (`""` -> 0, `"a"` -> 1, `"a\nb"` -> 2). */
 internal fun countCodeLines(code: String): Int {
     if (code.isEmpty()) return 0
@@ -383,7 +436,7 @@ internal object CodeHighlightCache {
     }
 
     fun get(code: String, language: String, paletteKey: Int): AnnotatedString? =
-        synchronized(lock) { map[Key(code, language.lowercase(), paletteKey)] }
+        synchronized(lock) { map[Key(code, language.lowercase(java.util.Locale.ROOT), paletteKey)] }
 
     fun get(code: String, language: String, colors: TrefoilColors): AnnotatedString? =
         get(code, language, colors.hashCode())
@@ -393,7 +446,7 @@ internal object CodeHighlightCache {
         get(code, language, if (isDark) TrefoilDark.hashCode() else TrefoilLight.hashCode())
 
     fun put(code: String, language: String, paletteKey: Int, value: AnnotatedString) {
-        synchronized(lock) { map[Key(code, language.lowercase(), paletteKey)] = value }
+        synchronized(lock) { map[Key(code, language.lowercase(java.util.Locale.ROOT), paletteKey)] = value }
     }
 
     fun put(code: String, language: String, colors: TrefoilColors, value: AnnotatedString) {
@@ -643,9 +696,14 @@ internal fun CodeBlockBody(
     val animationsOff = rememberAnimationsOff()
     val layout = LocalConversationLayout.current
     val codeScroll = rememberScrollState()
+    val isChinese = isChineseLocale()
     val showCollapsed = plan.collapsible && !expanded
-    // Performance budget: in collapsed state only build AnnotatedString for the first 18 lines.
-    val visibleText = if (showCollapsed) plan.previewText else code
+    // Performance budget: in collapsed state only build AnnotatedString for the first 18 lines,
+    // and cap individual rendered lines to keep StaticLayout responsive (copy still uses raw code).
+    val rawVisibleText = if (showCollapsed) plan.previewText else code
+    val visibleText = remember(rawVisibleText, isChinese) {
+        truncateLongCodeLines(rawVisibleText, isChinese = isChinese)
+    }
     val highlighted = rememberHighlightedCode(
         code = visibleText,
         language = language,

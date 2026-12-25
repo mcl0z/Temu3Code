@@ -132,21 +132,26 @@ fun crossesT3ReleaseTrack(from: String, to: String): Boolean {
     return fromChannel != toChannel && fromChannel != "preview" && toChannel != "preview"
 }
 
+private val SAFE_SERVER_VERSION = Regex("""^[A-Za-z0-9._+-]+$""")
+
 /** T3 versionSkew.ts manualServerUpdateCommand, with single-quote shell escaping. */
 fun manualServerUpdateCommand(targetVersion: String, installation: ServerInstallation?): String {
     fun quote(value: String) = "'" + value.replace("'", "'\\''") + "'"
+    require(SAFE_SERVER_VERSION.matches(targetVersion)) { "Invalid target server version." }
     val prefix = installation?.prefix
-    if (installation?.kind == "npm-global" && prefix != null) return "npm install --global --prefix ${quote(prefix)} t3@$targetVersion"
+    if (installation?.kind == "npm-global" && prefix != null) {
+        return "npm install --global --prefix ${quote(prefix)} ${quote("t3@$targetVersion")}"
+    }
     val launcher = installation?.launcher
     val baseDir = installation?.baseDir
     // An inherited T3CODE_HOME would otherwise send the update to a home the launcher is not in.
     if (installation?.kind == "t3-launcher" && launcher != null && baseDir != null) {
-        return "${quote(launcher)} update --base-dir ${quote(baseDir)} $targetVersion"
+        return "${quote(launcher)} update --base-dir ${quote(baseDir)} ${quote(targetVersion)}"
     }
     val runner = when (installation?.kind) {
         "pnpm-dlx" -> "pnpm dlx"
         "bunx" -> "bunx"
         else -> "npx"
     }
-    return "$runner t3@$targetVersion"
+    return "$runner ${quote("t3@$targetVersion")}"
 }

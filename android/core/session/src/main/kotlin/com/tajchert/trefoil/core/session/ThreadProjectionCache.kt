@@ -39,7 +39,7 @@ internal data class ThreadPresentation(
 
 internal class CachedThread(val projection: JsonObject, val presentation: ThreadPresentation)
 
-private val IGNORED_RUNTIME_REQUEST_KINDS = setOf("auth_refresh", "dynamic_tool_call")
+private val IGNORED_RUNTIME_REQUEST_KINDS = setOf("dynamic_tool_call")
 private val VALID_APPROVAL_DECISIONS = setOf("accept", "acceptForSession", "acceptAlways", "decline", "cancel")
 
 internal fun pendingRuntimeRequests(value: JsonObject, items: List<JsonObject> = presentationItems(value)): List<RuntimeRequest> =
@@ -143,7 +143,7 @@ internal fun threadPresentation(value: JsonObject): ThreadPresentation {
 internal class ThreadProjectionCache(private val maxThreads: Int = 20, private val maxRows: Int = 12_000) {
     private class EnvStats(var count: Int = 0, var rows: Int = 0)
 
-    private val entries = linkedMapOf<Pair<String, String>, CachedThread>()
+    private val entries = LinkedHashMap<Pair<String, String>, CachedThread>(16, 0.75f, true)
     private val envStats = HashMap<String, EnvStats>()
 
     operator fun get(key: Pair<String, String>): CachedThread? = entries[key]

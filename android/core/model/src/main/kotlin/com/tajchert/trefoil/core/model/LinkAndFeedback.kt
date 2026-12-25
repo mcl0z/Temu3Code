@@ -37,7 +37,10 @@ sealed interface LinkRequestAnswer {
         val pairingCode: String,
         val environmentId: String? = null,
         val label: String? = null,
-    ) : LinkRequestAnswer
+    ) : LinkRequestAnswer {
+        override fun toString() =
+            "Link(urls=${urls.size}, access=$access, pairingCode=<redacted>, environmentId=$environmentId, label=$label)"
+    }
 
     data class UseExisting(val environmentId: String) : LinkRequestAnswer
     data object Decline : LinkRequestAnswer

@@ -7,7 +7,6 @@ package com.tajchert.trefoil.core.model
 private val POSITION_SUFFIX = Regex(":\\d+(?::\\d+|-\\d+)?$")
 private val SCHEME = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
 private val DRIVE = Regex("^[A-Za-z]:/")
-private val PERCENT_ESCAPES = Regex("(?:%[0-9A-Fa-f]{2})+")
 private val EXTENSION = Regex("\\.[A-Za-z0-9_-]+$")
 private val HOSTNAME_TLDS = setOf(
     "com", "net", "org", "io", "dev", "app", "ai", "co", "edu", "gov", "mil", "info", "biz", "xyz", "me", "tv", "gg", "chat",
@@ -32,8 +31,9 @@ fun unwrapLinkDestination(destination: String): String {
  * enforces the workspace root again on every read.
  */
 fun workspaceFileLinkPath(href: String, cwd: String?): String? {
-    val root = cwd?.trim()?.replace('\\', '/')?.trimEnd('/') ?: return null
-    if (root.isEmpty()) return null
+    val trimmedRoot = cwd?.trim()?.replace('\\', '/') ?: return null
+    if (trimmedRoot.isEmpty()) return null
+    val root = if (trimmedRoot.all { it == '/' }) "/" else trimmedRoot.trimEnd('/')
     var target = unwrapLinkDestination(href)
     if ('<' in target || '>' in target) return null
     target = target.substringBefore('#').substringBefore('?')
@@ -86,8 +86,49 @@ private fun collapse(path: String): List<String>? {
 }
 
 /** Decodes `%XX` runs as UTF-8, once; a lone `%` stays. */
-private fun decodePercents(value: String): String = PERCENT_ESCAPES.replace(value) { match ->
-    match.value.split('%').drop(1).map { it.toInt(16).toByte() }.toByteArray().decodeToString()
+private fun decodePercents(value: String): String {
+    if ('%' !in value) return value
+    val out = StringBuilder(value.length)
+    var buf: ByteArray? = null
+    var i = 0
+    while (i < value.length) {
+        if (value[i] == '%' && i + 2 < value.length) {
+            val hi = hexDigit(value[i + 1])
+            val lo = hexDigit(value[i + 2])
+            if (hi >= 0 && lo >= 0) {
+                var count = 0
+                var pos = i
+                while (pos + 2 < value.length && value[pos] == '%') {
+                    val h = hexDigit(value[pos + 1])
+                    val l = hexDigit(value[pos + 2])
+                    if (h < 0 || l < 0) break
+                    var bytes = buf
+                    if (bytes == null) {
+                        bytes = ByteArray(16)
+                        buf = bytes
+                    } else if (count == bytes.size) {
+                        bytes = bytes.copyOf(bytes.size * 2)
+                        buf = bytes
+                    }
+                    bytes[count++] = ((h shl 4) or l).toByte()
+                    pos += 3
+                }
+                out.append(buf!!.decodeToString(0, count))
+                i = pos
+                continue
+            }
+        }
+        out.append(value[i])
+        i++
+    }
+    return out.toString()
+}
+
+private fun hexDigit(ch: Char): Int = when (ch) {
+    in '0'..'9' -> ch - '0'
+    in 'a'..'f' -> ch - 'a' + 10
+    in 'A'..'F' -> ch - 'A' + 10
+    else -> -1
 }
 
 /** The turn to open for a file link, and the file's path in that turn's diff. */

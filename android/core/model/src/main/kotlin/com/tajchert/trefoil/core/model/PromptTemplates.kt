@@ -18,8 +18,7 @@ data class PromptTemplate(
     val showInSlash: Boolean = true,
 )
 
-private val ProjectVarRegex = Regex("""\{\{\s*project\s*\}\}""", RegexOption.IGNORE_CASE)
-private val BranchVarRegex = Regex("""\{\{\s*branch\s*\}\}""", RegexOption.IGNORE_CASE)
+private val TemplateVarRegex = Regex("""\{\{\s*(project|branch)\s*\}\}""", RegexOption.IGNORE_CASE)
 
 /**
  * Expands `{{project}}` and `{{branch}}` placeholders inside [body].
@@ -28,9 +27,9 @@ private val BranchVarRegex = Regex("""\{\{\s*branch\s*\}\}""", RegexOption.IGNOR
 fun renderPromptTemplate(body: String, project: String?, branch: String?): String {
     val safeProject = project?.trim().orEmpty()
     val safeBranch = branch?.trim().orEmpty()
-    return body
-        .replace(ProjectVarRegex) { safeProject }
-        .replace(BranchVarRegex) { safeBranch }
+    return TemplateVarRegex.replace(body) { match ->
+        if (match.groupValues[1].equals("project", ignoreCase = true)) safeProject else safeBranch
+    }
 }
 
 /** Built-in starter templates matching the v0.29 composer quick-template design. */

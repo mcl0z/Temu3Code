@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.handPointer
+import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import kotlinx.coroutines.delay
 
 private const val WORKSPACE_COMMAND_SNAPSHOT_TTL_MS = 5 * 60_000L
@@ -93,7 +94,7 @@ internal fun rememberProviderWorkspaceCommands(
     var scanning by remember(envId, cleanId, cleanCwd) { mutableStateOf(false) }
 
     LaunchedEffect(connected, envId, cleanId, cleanCwd, rescannedAt, slashMenuOpen, fetcher != null) {
-        if (!connected || fetcher == null || cleanId.isEmpty() || cleanCwd.isEmpty()) {
+        if (!slashMenuOpen || !connected || fetcher == null || cleanId.isEmpty() || cleanCwd.isEmpty()) {
             scanning = false
             return@LaunchedEffect
         }
@@ -412,7 +413,11 @@ internal fun SlashCommandMenu(
     loading: Boolean = false,
     providerLabel: String? = null,
     onFork: (() -> Unit)? = null,
+    onDismiss: (() -> Unit)? = null,
 ) {
+    if (onDismiss != null) {
+        PlatformBackHandler(enabled = true) { onDismiss() }
+    }
     val c = Tf.colors
     val shape = RoundedCornerShape(16.dp)
     val listState = rememberLazyListState()

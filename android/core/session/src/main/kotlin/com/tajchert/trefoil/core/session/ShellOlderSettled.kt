@@ -197,14 +197,27 @@ internal class ShellExtraRows {
     fun removed(threadId: String, sequence: Long?) {
         val at = sequence ?: Long.MAX_VALUE
         removedAt[threadId] = maxOf(at, removedAt[threadId] ?: -1)
-        rows[threadId]?.let { if (it.readSequence < at) rows.remove(threadId) }
+        rows[threadId]?.let { if (it.readSequence <= at) rows.remove(threadId) }
     }
 
-    /** Adds rows read at [readSequence], except those a later shell delta removed. Returns whether any row changed. */
+    /** Returns the on-demand row held for [threadId], or null if absent. */
+    fun get(threadId: String): ThreadSummary? = rows[threadId]?.row
+
+    /** Updates an existing on-demand row in place when a live `thread.patched` targets it. */
+    fun replace(threadId: String, row: ThreadSummary, sequence: Long?): Boolean {
+        val existing = rows[threadId] ?: return false
+        val nextSeq = if (sequence != null) maxOf(existing.readSequence, sequence) else existing.readSequence
+        if ((removedAt[threadId] ?: -1) >= nextSeq) return false
+        val changed = existing.row != row
+        rows[threadId] = Extra(row, nextSeq)
+        return changed
+    }
+
+    /** Adds rows read at [readSequence], except those a shell delta at or after [readSequence] removed. Returns whether any row changed. */
     fun add(read: List<ThreadSummary>, readSequence: Long): Boolean {
         var changed = false
         for (row in read) {
-            if ((removedAt[row.id] ?: -1) > readSequence) continue
+            if ((removedAt[row.id] ?: -1) >= readSequence) continue
             val existing = rows[row.id]
             if (existing != null && existing.readSequence > readSequence) continue
             if (existing?.row != row) changed = true

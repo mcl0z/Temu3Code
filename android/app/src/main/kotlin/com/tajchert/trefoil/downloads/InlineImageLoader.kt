@@ -10,8 +10,12 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
@@ -50,12 +54,17 @@ class InlineImageLoader(
 ) {
     private data class Key(val environmentId: String, val threadId: String, val referenceId: String)
     private data class InFlightKey(val key: Key, val allowOversized: Boolean)
+    private class InFlightEntry(
+        val deferred: Deferred<InlineImageFetch>,
+        var waiters: Int = 0,
+    )
     private val cache = PlatformLruCache<Key, ImageBitmap>(cacheBytes) { _, value ->
         (value.width.toLong() * value.height.toLong() * 4L).coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
     }
+    private val loaderScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val decodeSemaphore = Semaphore(MAX_CONCURRENT_LOADS)
     private val inFlightLock = Any()
-    private val inFlight = HashMap<InFlightKey, CompletableDeferred<InlineImageFetch>>()
+    private val inFlight = HashMap<InFlightKey, InFlightEntry>()
 
     private fun isCurrent(environmentId: String, threadId: String): Boolean = client.state.value.let {
         // Not canRead: that blinks off on every thread event until the projection refetch lands.
@@ -100,55 +109,96 @@ class InlineImageLoader(
         if (!isCurrent(environmentId, threadId)) return InlineImageFetch.Failed
         val cacheKey = Key(environmentId, threadId, reference.identity)
         val inFlightKey = InFlightKey(cacheKey, allowOversized)
-        var ownedDeferred: CompletableDeferred<InlineImageFetch>? = null
-        val activeDeferred = synchronized(inFlightLock) {
-            inFlight[inFlightKey] ?: CompletableDeferred<InlineImageFetch>().also {
-                inFlight[inFlightKey] = it
-                ownedDeferred = it
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val entry = synchronized(inFlightLock) {
+                val existing = inFlight[inFlightKey]?.takeIf { !it.deferred.isCancelled }
+                val target = existing ?: launchSingleFlight(
+                    reference = reference,
+                    environmentId = environmentId,
+                    threadId = threadId,
+                    allowOversized = allowOversized,
+                    effectiveOversizedCap = effectiveOversizedCap,
+                    knownSize = knownSize,
+                    cacheKey = cacheKey,
+                    inFlightKey = inFlightKey,
+                ).also { inFlight[inFlightKey] = it }
+                target.waiters++
+                target
+            }
+            try {
+                return entry.deferred.await()
+            } catch (cancelled: CancellationException) {
+                // If this caller was cancelled, rethrow; if only a stale shared entry was cancelled
+                // when its previous waiter left right as we joined, loop cleanly to start a fresh load.
+                currentCoroutineContext().ensureActive()
+                if (!isCurrent(environmentId, threadId)) return InlineImageFetch.Failed
+            } finally {
+                val cancelEntry = synchronized(inFlightLock) {
+                    entry.waiters--
+                    if (entry.waiters <= 0 && !entry.deferred.isCompleted) {
+                        if (inFlight[inFlightKey] === entry) inFlight.remove(inFlightKey)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (cancelEntry) entry.deferred.cancel()
             }
         }
-        val deferred = ownedDeferred ?: return activeDeferred.await()
+    }
 
-        var result: InlineImageFetch = InlineImageFetch.Failed
-        try {
-            cached(reference, environmentId, threadId)?.let {
-                result = InlineImageFetch.Ready(it)
-                return result
-            }
-            result = decodeSemaphore.withPermit {
-                cached(reference, environmentId, threadId)?.let { return@withPermit InlineImageFetch.Ready(it) }
-                if (!isCurrent(environmentId, threadId)) return@withPermit InlineImageFetch.Failed
-                val limit = if (allowOversized) effectiveOversizedCap else maxSourceBytes
-                val initialCapacity = knownSize?.takeIf { it in 1L..limit }?.coerceAtMost(MAX_INITIAL_BUFFER_BYTES.toLong())?.toInt() ?: INITIAL_BUFFER_BYTES
-                val sink = LimitedSink(limit, initialCapacity) { isCurrent(environmentId, threadId) }
-                try {
-                    client.downloadFile(reference, sink, environmentId, threadId)
-                    currentCoroutineContext().ensureActive()
+    private fun launchSingleFlight(
+        reference: RemoteFileReference,
+        environmentId: String,
+        threadId: String,
+        allowOversized: Boolean,
+        effectiveOversizedCap: Long,
+        knownSize: Long?,
+        cacheKey: Key,
+        inFlightKey: InFlightKey,
+    ): InFlightEntry {
+        lateinit var entry: InFlightEntry
+        val deferred = loaderScope.async(start = CoroutineStart.LAZY) {
+            try {
+                cached(reference, environmentId, threadId)?.let { return@async InlineImageFetch.Ready(it) }
+                decodeSemaphore.withPermit {
+                    cached(reference, environmentId, threadId)?.let { return@withPermit InlineImageFetch.Ready(it) }
                     if (!isCurrent(environmentId, threadId)) return@withPermit InlineImageFetch.Failed
-                    val bytes = sink.takeBytes()
-                    val bitmap = withContext(Dispatchers.Default) { platformDecodeImageBitmap(bytes, maxEdgePx) }
-                        ?: return@withPermit InlineImageFetch.Failed
-                    cache.put(cacheKey, bitmap)
-                    InlineImageFetch.Ready(bitmap)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    if (sink.overflowed) {
-                        InlineImageFetch.TooLarge(bytes = knownSize ?: sink.bytesWritten, allowForce = !allowOversized)
-                    } else {
-                        InlineImageFetch.Failed
+                    val limit = if (allowOversized) effectiveOversizedCap else maxSourceBytes
+                    val initialCapacity = knownSize?.takeIf { it in 1L..limit }?.coerceAtMost(MAX_INITIAL_BUFFER_BYTES.toLong())?.toInt() ?: INITIAL_BUFFER_BYTES
+                    val sink = LimitedSink(limit, initialCapacity) { isCurrent(environmentId, threadId) }
+                    try {
+                        client.downloadFile(reference, sink, environmentId, threadId)
+                        currentCoroutineContext().ensureActive()
+                        if (!isCurrent(environmentId, threadId)) return@withPermit InlineImageFetch.Failed
+                        val bytes = sink.takeBytes()
+                        val bitmap = withContext(Dispatchers.Default) { platformDecodeImageBitmap(bytes, maxEdgePx) }
+                            ?: return@withPermit InlineImageFetch.Failed
+                        cache.put(cacheKey, bitmap)
+                        InlineImageFetch.Ready(bitmap)
+                    } catch (cancelled: CancellationException) {
+                        if (!isCurrent(environmentId, threadId)) return@withPermit InlineImageFetch.Failed
+                        throw cancelled
+                    } catch (_: Exception) {
+                        if (sink.overflowed) {
+                            InlineImageFetch.TooLarge(bytes = knownSize ?: sink.bytesWritten, allowForce = !allowOversized)
+                        } else {
+                            InlineImageFetch.Failed
+                        }
+                    } finally {
+                        sink.release()
                     }
-                } finally {
-                    sink.release()
+                }
+            } finally {
+                synchronized(inFlightLock) {
+                    if (inFlight[inFlightKey] === entry) inFlight.remove(inFlightKey)
                 }
             }
-            return result
-        } finally {
-            synchronized(inFlightLock) {
-                if (inFlight[inFlightKey] === deferred) inFlight.remove(inFlightKey)
-            }
-            deferred.complete(result)
         }
+        entry = InFlightEntry(deferred)
+        deferred.start()
+        return entry
     }
 
     private class DirectByteArrayOutputStream(initialSize: Int) : ByteArrayOutputStream(initialSize) {

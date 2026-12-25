@@ -482,6 +482,12 @@ internal class ThreadLiveApply {
     val isFetching: Boolean get() = fetching
     private val pending = ArrayList<JsonObject>()
     private var lost = false
+    /** Monotonic counter incremented on every live WS snapshot or applied WS event/delta for this subscription. */
+    private var wsMutationSeq = 0L
+    /** Monotonic counter incremented on every live WS snapshot for this subscription. */
+    private var wsSnapshotSeq = 0L
+    private var fetchStartWsMutationSeq = 0L
+    private var fetchStartWsSnapshotSeq = 0L
 
     sealed interface Outcome {
         /** Already reflected (a replayed or overlapping sequence). */
@@ -499,13 +505,17 @@ internal class ThreadLiveApply {
         Untracked,
         /** A kept item did not fit the window (or items were dropped): read again. */
         Diverged,
+        /** A newer live WS snapshot or stream advance already superseded this late HTTP window; drop it without rolling back. */
+        Superseded,
     }
-    class WindowResult(val projection: JsonObject, val state: WindowState)
+    class WindowResult(val projection: JsonObject, val state: WindowState, val shouldApply: Boolean = state != WindowState.Superseded)
 
     /** A stream snapshot item (`snapshotSequence`, `latestLocalTurnOrdinal`). */
     fun snapshot(item: JsonObject) {
         sequence = item.longField("snapshotSequence"); latestLocalTurnOrdinal = item.longField("latestLocalTurnOrdinal")
         stale = sequence == null
+        wsSnapshotSeq++
+        wsMutationSeq++
         // A read already under way may predate this snapshot; its window must not count as current.
         if (fetching) { pending.clear(); lost = true }
     }
@@ -514,7 +524,16 @@ internal class ThreadLiveApply {
      * Applies a sequenced stream item to [projection] (and to the held bounded [window], when given), whose older
      * history is not all held when [partial].
      */
-    fun receive(item: JsonObject, projection: JsonObject, window: JsonObject?, partial: Boolean): Outcome {
+    fun receive(item: JsonObject, projection: JsonObject, window: JsonObject?, partial: Boolean): Outcome =
+        receiveInternal(item, projection, window, partial, trackWsMutation = true)
+
+    private fun receiveInternal(
+        item: JsonObject,
+        projection: JsonObject,
+        window: JsonObject?,
+        partial: Boolean,
+        trackWsMutation: Boolean,
+    ): Outcome {
         val seq = item.longField("sequence")
         val known = sequence
         if (seq != null && known != null && seq <= known) return Outcome.Skip
@@ -528,6 +547,7 @@ internal class ThreadLiveApply {
             return Outcome.Refetch
         }
         sequence = seq
+        if (trackWsMutation) wsMutationSeq++
         // T3 raises the partial timeline's watermark as turn items arrive.
         val event = item["event"] as? JsonObject
         if (partial && event?.string("type") == "turn-item.updated") {
@@ -539,7 +559,13 @@ internal class ThreadLiveApply {
     }
 
     /** A bounded refetch starts reading now; items from here on are kept for [window]. */
-    fun beginFetch() { fetching = true; pending.clear(); lost = false }
+    fun beginFetch() {
+        fetching = true
+        pending.clear()
+        lost = false
+        fetchStartWsMutationSeq = wsMutationSeq
+        fetchStartWsSnapshotSeq = wsSnapshotSeq
+    }
 
     /** The refetch failed or was dropped. */
     fun abandonFetch() { fetching = false; pending.clear(); lost = false }
@@ -547,23 +573,66 @@ internal class ThreadLiveApply {
     /**
      * A refetched [window] at [snapshotSequence] (null when the read reported none). Replays the items kept since
      * [beginFetch] that the window predates, and returns the projection to show with its [WindowState].
+     * Never rolls back a newer live WS snapshot or stream advance to an older HTTP window.
      */
     fun window(window: JsonObject, snapshotSequence: Long?, latestOrdinal: Long?, partial: Boolean): WindowResult {
         val kept = pending.toList(); val dropped = lost
+        val wasFetching = fetching
+        val prevSequence = sequence
+        val prevOrdinal = latestLocalTurnOrdinal
+        val prevStale = stale
+        val snapshotArrived = wasFetching && wsSnapshotSeq != fetchStartWsSnapshotSeq
+        val wsAdvanced = wasFetching && wsMutationSeq != fetchStartWsMutationSeq
         fetching = false; pending.clear(); lost = false
-        sequence = snapshotSequence; latestLocalTurnOrdinal = latestOrdinal
-        if (snapshotSequence == null) { stale = true; return WindowResult(window, WindowState.Untracked) }
-        if (dropped) { stale = true; return WindowResult(window, WindowState.Diverged) }
-        stale = false
+
+        val hasOlderExplicitSeq = prevSequence != null && snapshotSequence != null && snapshotSequence < prevSequence
+        val hasAtOrBehindExplicitSeq = prevSequence != null && snapshotSequence != null && snapshotSequence <= prevSequence
+        if (snapshotArrived) {
+            if (!prevStale && (snapshotSequence == null || hasAtOrBehindExplicitSeq)) {
+                return WindowResult(window, WindowState.Superseded, shouldApply = false)
+            }
+            if (hasOlderExplicitSeq) {
+                return WindowResult(window, WindowState.Diverged, shouldApply = false)
+            }
+            if (dropped && snapshotSequence != null) {
+                val strictlyNewer = prevSequence == null || snapshotSequence > prevSequence
+                if (strictlyNewer) {
+                    sequence = snapshotSequence; latestLocalTurnOrdinal = latestOrdinal; stale = true
+                    return WindowResult(window, WindowState.Diverged, shouldApply = true)
+                }
+                return WindowResult(window, WindowState.Diverged, shouldApply = false)
+            }
+        } else if (wsAdvanced && !prevStale && hasAtOrBehindExplicitSeq) {
+            return WindowResult(window, WindowState.Superseded, shouldApply = false)
+        } else if (!prevStale && hasOlderExplicitSeq) {
+            return WindowResult(window, WindowState.Superseded, shouldApply = false)
+        }
+
+        if (snapshotSequence == null) {
+            sequence = null; latestLocalTurnOrdinal = latestOrdinal; stale = true
+            return WindowResult(window, WindowState.Untracked, shouldApply = true)
+        }
+        if (dropped) {
+            sequence = snapshotSequence; latestLocalTurnOrdinal = latestOrdinal; stale = true
+            return WindowResult(window, WindowState.Diverged, shouldApply = true)
+        }
+
+        sequence = snapshotSequence; latestLocalTurnOrdinal = latestOrdinal; stale = false
         var current = window
         for (item in kept) {
-            when (val outcome = receive(item, current, null, partial)) {
+            when (val outcome = receiveInternal(item, current, null, partial, trackWsMutation = false)) {
                 Outcome.Skip -> Unit
                 is Outcome.Applied -> current = outcome.projection
-                Outcome.Refetch -> return WindowResult(current, WindowState.Diverged)
+                Outcome.Refetch -> {
+                    val regressed = prevSequence != null && (sequence == null || sequence!! < prevSequence)
+                    if (regressed) {
+                        sequence = prevSequence; latestLocalTurnOrdinal = prevOrdinal
+                    }
+                    return WindowResult(current, WindowState.Diverged, shouldApply = !regressed)
+                }
             }
         }
-        return WindowResult(current, WindowState.Current)
+        return WindowResult(current, WindowState.Current, shouldApply = true)
     }
 
     private fun apply(item: JsonObject, projection: JsonObject, partial: Boolean): JsonObject? {

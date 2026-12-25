@@ -3,6 +3,7 @@
  */
 package com.tajchert.trefoil.ui
 
+import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
 import com.tajchert.trefoil.ui.platform.platformKeyRepeatCount
 import com.tajchert.trefoil.ui.platform.platformReadClipboardAttachmentPaths
@@ -47,6 +48,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -60,6 +63,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -169,16 +173,24 @@ private class ComposerTextHolder(
     initialRevision: Int = 0,
     initialAnswersSinceSend: List<String> = emptyList(),
     initialDisplacedAnswers: List<String> = emptyList(),
+    initialClearedEarlyPending: Boolean = false,
+    initialSyncedDraft: String = initialText,
 ) {
     var text: String by mutableStateOf(initialText)
     var editRevision: Int = initialRevision
-    var syncedDraft: String = initialText
+    var syncedDraft: String = initialSyncedDraft
     /** Typed answers appended after a submission in flight; preserved when the sent portion settles. */
     var answersSinceSend: List<String> by mutableStateOf(initialAnswersSinceSend)
     /** Typed answers displaced by selecting an option, waiting for draft load or room in the draft. */
     var displacedAnswers: List<String> by mutableStateOf(initialDisplacedAnswers)
     /** True while sent text was cleared on screen before the correlated send outcome settled. */
-    var clearedEarlyPending: Boolean by mutableStateOf(false)
+    var clearedEarlyPending: Boolean by mutableStateOf(initialClearedEarlyPending)
+    /** True when the user edited the composer before the persisted draft store finished hydrating. */
+    var editedBeforeHydration: Boolean = false
+    /** Latest stored draft snapshot captured before hydration completed, flushed once loaded. */
+    var pendingStoredDraft: String? = null
+    /** Citations added via CiteSheet before draft hydration completed; merged onto persisted draft once loaded. */
+    var pendingCitationsBeforeHydration: List<AssistantCitation> = emptyList()
 }
 
 private val ComposerTextHolderSaver: Saver<ComposerTextHolder, Any> = listSaver(
@@ -188,15 +200,20 @@ private val ComposerTextHolderSaver: Saver<ComposerTextHolder, Any> = listSaver(
             it.editRevision,
             ArrayList(it.answersSinceSend),
             ArrayList(it.displacedAnswers),
+            it.clearedEarlyPending,
+            it.syncedDraft,
         )
     },
     restore = { restored ->
         @Suppress("UNCHECKED_CAST")
+        val text = restored.getOrNull(0) as? String ?: ""
         ComposerTextHolder(
-            initialText = restored.getOrNull(0) as? String ?: "",
+            initialText = text,
             initialRevision = (restored.getOrNull(1) as? Int) ?: 0,
             initialAnswersSinceSend = (restored.getOrNull(2) as? List<String>).orEmpty(),
             initialDisplacedAnswers = (restored.getOrNull(3) as? List<String>).orEmpty(),
+            initialClearedEarlyPending = (restored.getOrNull(4) as? Boolean) ?: false,
+            initialSyncedDraft = (restored.getOrNull(5) as? String) ?: text,
         )
     },
 )
@@ -394,13 +411,7 @@ internal fun Conversation(
     // The store loads asynchronously: a stored draft that arrives later fills an untouched composer, never one the user edited.
     var edited by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(false) }
     if (!isWatchMode) {
-        LaunchedEffect(editorKey, composerDrafts.loaded) {
-            if (composerDrafts.loaded && !edited && textHolder.text == textHolder.syncedDraft) {
-                val loadedText = editorKey?.let { composerDrafts.get(it)?.text }.orEmpty()
-                textHolder.syncedDraft = loadedText
-                if (loadedText.isNotBlank() && textHolder.text.isBlank()) textHolder.text = loadedText
-            }
-        }
+        ComposerDraftHydrationEffect(editorKey, composerDrafts, textHolder, edited)
     }
     // The last `/side` failure (or a reference that did not fit), shown above the composer until the text is edited again.
     var sideNotice by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
@@ -412,10 +423,18 @@ internal fun Conversation(
         textHolder.editRevision++
         sideNotice = null
         commandUi.commandNotice = null
-        if (!isWatchMode && composerDrafts.loaded) {
-            editorKey?.let {
-                composerDrafts.updateText(it, stored)
-                textHolder.syncedDraft = composerDrafts.get(it)?.text.orEmpty()
+        if (!isWatchMode) {
+            if (composerDrafts.loaded) {
+                textHolder.editedBeforeHydration = false
+                textHolder.pendingStoredDraft = null
+                textHolder.pendingCitationsBeforeHydration = emptyList()
+                editorKey?.let {
+                    composerDrafts.updateText(it, stored)
+                    textHolder.syncedDraft = composerDrafts.get(it)?.text.orEmpty()
+                }
+            } else {
+                textHolder.editedBeforeHydration = true
+                textHolder.pendingStoredDraft = stored
             }
         }
     }
@@ -729,8 +748,9 @@ internal fun Conversation(
         if (draft != null) null else state.findThread(state.selectedThreadId)
     }
     val providerSubagent = thread != null && thread.isProviderNativeSubagentThread()
-    val entries = remember(state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents, providerSubagent) {
-        foldConversationWithMemo(foldMemo, state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents, groupUngroupedActivities = providerSubagent)
+    val isChinese = tr("0", "1") == "1"
+    val entries = remember(state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents, providerSubagent, isChinese) {
+        foldConversationWithMemo(foldMemo, state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents, groupUngroupedActivities = providerSubagent, isChinese = isChinese)
     }
     val entranceSnapshot = remember(entranceTracker, entries) { entranceTracker.prepare(entries) }
     SideEffect { entranceTracker.commit(entries, entranceSnapshot) }
@@ -980,17 +1000,16 @@ internal fun Conversation(
     }
     PrefetchEarlierHistoryEffect(list, history, historyRow, following = followingState.value, onPrefetchHistory)
     // A page arrived (the cursor advanced): the older rows land above the reader, so put the row they were looking at back
-    // where it was. The list layout still describes the frame before this state, which is what identifies that row. The
-    // history row is first, so key tracking alone would keep it in place and push the reader's row down.
-    // Restores only if that row actually moved (rows landed above it); otherwise last frame's offset would fight a drag.
+    // where it was, accounting for whether the top "load earlier" / history row appeared or disappeared across the page.
     val liveHeaderAt = liveTurn.headerIndex?.minus(window.hiddenCount)?.coerceIn(0, shown.size)
-    var seenCursorKey by remember(history.threadId) { mutableStateOf(history.cursorKey) }
-    SideEffect {
-        if (seenCursorKey == history.cursorKey) return@SideEffect
-        seenCursorKey = history.cursorKey
-        val anchor = list.layoutInfo.visibleItemsInfo.firstOrNull { item -> shown.any { it.key == item.key } } ?: return@SideEffect
-        historyAnchorRestore(anchor.index, anchor.key, shown.map { it.key }, historyRowShown, liveHeaderAt)?.let { list.requestScrollToItem(it, -anchor.offset) }
-    }
+    ConversationHistoryAnchorEffect(
+        environmentId = currentEnvId,
+        history = history,
+        list = list,
+        shown = shown,
+        hasEarlierRow = window.hasEarlier || historyRowShown,
+        liveHeaderAt = liveHeaderAt,
+    )
     val onRetryHistory = remember { { latestLoadHistory() } }
     // Citing: the assistant message whose "Cite" sheet is open, and the one stable object the rows read their citation actions from.
     val citeEnvironment = state.environment?.id
@@ -1239,10 +1258,15 @@ internal fun Conversation(
             if (citedMessage != null && citeEnvironment != null && citeThread != null) {
                 CiteSheet(remember(citedMessage.text, fileDownloadUi.imageLoader != null) { renderedAssistantText(blankCodexQuestionFences(citedMessage.text), fileDownloadUi.imageLoader != null) }, { citingMessageId = null }) { selector, comment ->
                     val citation = AssistantCitation(citeEnvironment, citeThread, citedMessage.id, selector.text, selector.start.toLong(), selector.end.toLong(), selector.prefix, selector.suffix, comment)
-                    when (val added = addCitation(textHolder.text, citation, ComposerDraftStore.MAX_TEXT)) {
-                        is CitationAdded.Text -> { if (!added.duplicate) editText(added.text); citingMessageId = null; null }
-                        is CitationAdded.Refused -> added.reason
-                    }
+                    appendCitationToComposer(
+                        citation = citation,
+                        textHolder = textHolder,
+                        edited = edited,
+                        composerDrafts = composerDrafts,
+                        editorKey = editorKey,
+                        editText = ::editText,
+                        onAdded = { citingMessageId = null },
+                    )
                 }
             }
             if (headerIconEditorOpen && activeThreadId != null) {
@@ -1453,6 +1477,16 @@ internal fun Conversation(
                     val offlineEmptyNow = conversationOfflineEmpty(state, isDraft = draft != null)
                     val holdLazyForSyncEmpty = entries.isEmpty() && conversationSyncingNow && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null
                     val deferLazyMount = deferSlideTimeline || holdLazyForSyncEmpty
+                    val headerKeyBase = if (headerAt != null) {
+                        state.activeRunId?.let(::workingHeaderKey)?.takeIf { key -> entries.none { it.key == key } } ?: "working-header"
+                    } else null
+                    val uniqueKeys = rememberTimelineUniqueKeys(
+                        shownBefore = shownBefore,
+                        shownAfter = shownAfter,
+                        requests = state.requests,
+                        headerKeyBase = headerKeyBase,
+                        optimisticKeyBase = optimisticMessage?.id,
+                    )
                     if (deferLazyMount) {
                         Box(
                             Modifier
@@ -1563,7 +1597,7 @@ internal fun Conversation(
                         }
                         if (window.hasEarlier) item(key = LOAD_EARLIER_KEY, contentType = "load-earlier") { Box(Modifier.padding(bottom = 14.dp)) { ProseBlock { LoadEarlierTurnsRow(onLoadEarlier) } } }
                         else if (historyRow != null) item(key = LOAD_HISTORY_KEY, contentType = "load-history") { Box(Modifier.padding(bottom = 14.dp)) { ProseBlock { LoadEarlierHistoryRow(historyRow, history.message, onRetryHistory) } } }
-                        itemsIndexed(shownBefore, key = { _, it -> it.key }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
+                        itemsIndexed(shownBefore, key = { idx, _ -> uniqueKeys.before[idx] }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
                             if (entry is ConversationEntry.Message) {
                                 val isAssistant = entry.message.role == "assistant"
                                 val aggregatedFiles = if (isAssistant) assistantTurnArtifacts[entry.message.id].orEmpty() else null
@@ -1622,11 +1656,11 @@ internal fun Conversation(
                             }
                         }
                         if (headerAt != null) {
-                            val headerKey = state.activeRunId?.let(::workingHeaderKey)?.takeIf { key -> entries.none { it.key == key } } ?: "working-header"
+                            val headerKey = uniqueKeys.header ?: "working-header"
                             val headerTop = if (hasVisibleBefore) 18.dp else 0.dp
                             val headerBottom = if (hasVisibleAfter || liveTurn.orphanSubagents.isNotEmpty() || liveTurn.thinkingLabel != null || backgroundWork != null || state.requests.isNotEmpty()) 14.dp else 0.dp
                             item(key = headerKey, contentType = "working-header") { Box(Modifier.padding(top = headerTop, bottom = headerBottom)) { ProseBlock { WorkingTurnHeader(turnStartedAt, startingLabel = conversationStartingLabel, lowPower = isWatchMode) } } }
-                            itemsIndexed(shownAfter, key = { _, it -> it.key }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
+                            itemsIndexed(shownAfter, key = { idx, _ -> uniqueKeys.after[idx] }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
                                 if (entry is ConversationEntry.Message) {
                                     val isAssistant = entry.message.role == "assistant"
                                     val aggregatedFiles = if (isAssistant) assistantTurnArtifacts[entry.message.id].orEmpty() else null
@@ -1686,7 +1720,7 @@ internal fun Conversation(
                             }
                         }
                         optimisticMessage?.let { pendingMsg ->
-                            item(key = pendingMsg.id, contentType = "optimistic-user") {
+                            item(key = uniqueKeys.optimistic ?: pendingMsg.id, contentType = "optimistic-user") {
                                 val topPad = if (hasVisibleEntries || headerAt != null) 18.dp else 0.dp
                                 val pendingEntrance = entranceTracker.optimisticStyleFor(pendingMsg.id)
                                 Box(Modifier.padding(top = topPad).testTag("optimistic-user-message")) {
@@ -1758,7 +1792,7 @@ internal fun Conversation(
                                 }
                             }
                         }
-                        itemsIndexed(state.requests, key = { _, it -> "request:${it.id}" }, contentType = { _, _ -> "request" }) { index, request ->
+                        itemsIndexed(state.requests, key = { idx, _ -> uniqueKeys.requests[idx] }, contentType = { _, _ -> "request" }) { index, request ->
                             val reqTop = when {
                                 index > 0 || backgroundWork != null || liveTurn.thinkingLabel != null || liveTurn.orphanSubagents.isNotEmpty() || hasVisibleAfter -> 18.dp
                                 headerAt != null -> 4.dp // WorkingTurnHeader bottom (14.dp) + 4.dp = 18.dp
@@ -2775,6 +2809,8 @@ internal fun ConversationComposer(
      * narrow view (see [composerView]) that leaves the transcript out, so streaming deltas do not recompose the composer.
      */
     latestState: () -> ClientState = { state },
+    /** Full thread list provider read lazily only while the `@` mention menu is open so streaming triggers 0 extra recompositions. */
+    mentionThreadsProvider: () -> List<ThreadSummary> = { state.threads },
 ) {
     LocalRecompositionProbe.current?.invoke("ConversationComposer")
     val c = Tf.colors
@@ -2862,11 +2898,34 @@ internal fun ConversationComposer(
     val extras = LocalConversationExtras.current
     var dismissedSlash by remember { mutableStateOf<SlashTrigger?>(null) }
     var dismissedMention by remember { mutableStateOf<MentionTrigger?>(null) }
-    fun edited(next: TextFieldValue) { dismissedSlash = null; dismissedMention = null; edit = next; caretStart = next.selection.start; caretEnd = next.selection.end; if (next.text != text) onText(next.text) }
+    val latestEditRef = remember(envId, composerKey) {
+        object {
+            var value: TextFieldValue = edit
+            var split: ComposerParts = split
+            var offerPending: Boolean = false
+        }
+    }
+    latestEditRef.value = value
+    latestEditRef.split = split
+    latestEditRef.offerPending = keyOffer != null
+    fun edited(next: TextFieldValue) {
+        dismissedSlash = null
+        dismissedMention = null
+        val prevText = latestEditRef.value.text
+        latestEditRef.value = next
+        edit = next
+        caretStart = next.selection.start
+        caretEnd = next.selection.end
+        if (next.text != prevText) {
+            val liveSplit = latestEditRef.split
+            onFullText(joinComposerText(next.text, liveSplit.citations, liveSplit.references))
+        }
+    }
     /** Field edits: intercepts pasted API keys before they enter the persisted draft when private storage is available. */
     fun typed(next: TextFieldValue) {
-        if (keyOffer != null) return
-        val paste = if (draft != null || state.selectedThreadId == null || !pastedKeys.canStore) null else pastedSecretsInEdit(value.text, next.text)
+        if (keyOffer != null || latestEditRef.offerPending) return
+        val currentText = latestEditRef.value.text
+        val paste = if (draft != null || state.selectedThreadId == null || !pastedKeys.canStore) null else pastedSecretsInEdit(currentText, next.text)
         if (paste == null) {
             edited(next)
             return
@@ -2880,16 +2939,21 @@ internal fun ConversationComposer(
             secrets = paste.secrets,
             after = after,
         )
+        latestEditRef.offerPending = true
         pastedKeys.onOffer(offer)
         val kept = offer.before + offer.rest + offer.after
-        val same = kept == text
+        val same = kept == currentText
         edited(TextFieldValue(kept, TextRange(offer.before.length + offer.rest.length)))
-        if (same) onText(kept)
+        if (same) {
+            val liveSplit = latestEditRef.split
+            onFullText(joinComposerText(kept, liveSplit.citations, liveSplit.references))
+        }
     }
     LaunchedEffect(keyOffer) {
         if (keyOffer?.status == PastedKeyStatus.Saved && pastedKeys.onTake(keyOffer)) {
-            val (nextText, cursor) = keyOffer.withReferences(value.text)
-            edited(TextFieldValue(nextText, TextRange(cursor)))
+            latestEditRef.offerPending = false
+            val (nextText, cursor) = keyOffer.withReferences(latestEditRef.value.text)
+            edited(TextFieldValue(nextText, TextRange(cursor.coerceIn(0, nextText.length))))
         }
     }
     val slashTrigger = if (state.canWrite && !waiting && keyOffer == null && value.selection.collapsed) detectSlashTrigger(value.text, value.selection.end) else null
@@ -2906,7 +2970,31 @@ internal fun ConversationComposer(
     menuSelection.sync(slashTrigger, slashItems.size, activeMentionTrigger)
     fun selectMentionItem(item: MentionMenuItem) {
         val trigger = activeMentionTrigger ?: return
-        edited(applyMentionSelection(value, trigger, item.insertion))
+        val liveValue = latestEditRef.value
+        when (item) {
+            is MentionMenuItem.ThreadItem -> {
+                val nextValue = applyMentionSelection(liveValue, trigger, "")
+                val liveSplit = latestEditRef.split
+                val ref = threadReferenceFor(item.thread.id, item.label)
+                val nextRefs = if (liveSplit.references.any { it.contextId == ref.contextId }) {
+                    liveSplit.references
+                } else {
+                    liveSplit.references + ref
+                }
+                val nextFull = joinComposerText(nextValue.text, liveSplit.citations, nextRefs)
+                dismissedSlash = null
+                dismissedMention = null
+                latestEditRef.value = nextValue
+                latestEditRef.split = liveSplit.copy(words = nextValue.text, references = nextRefs)
+                edit = nextValue
+                caretStart = nextValue.selection.start
+                caretEnd = nextValue.selection.end
+                onFullText(nextFull)
+            }
+            is MentionMenuItem.FileItem -> {
+                edited(applyMentionSelection(liveValue, trigger, item.insertion))
+            }
+        }
     }
     fun handleSlashFork() {
         val trigger = slashTrigger ?: return
@@ -3067,7 +3155,7 @@ internal fun ConversationComposer(
             dragX = total.coerceIn(-swipeThreshold * 1.5f, swipeThreshold * 1.5f)
         }
     }
-    val fieldIndent by animateDpAsState(
+    val fieldIndentState = animateDpAsState(
         targetValue = if (ghostOn) PromptSuggestionIndent else 0.dp,
         animationSpec = if (reducedMotion) tween(0) else TfMotion.ComposerStageDpSpring,
         label = "suggestion-indent",
@@ -3151,11 +3239,16 @@ internal fun ConversationComposer(
                     onSave = pastedKeys.onSave,
                     onKeepText = {
                         if (pastedKeys.onTake(shownOffer)) {
-                            val (keptText, caret) = shownOffer.pastedAsText(value.text)
-                            edited(TextFieldValue(keptText, TextRange(caret)))
+                            latestEditRef.offerPending = false
+                            val (keptText, caret) = shownOffer.pastedAsText(latestEditRef.value.text)
+                            edited(TextFieldValue(keptText, TextRange(caret.coerceIn(0, keptText.length))))
                         }
                     },
-                    onRemove = { pastedKeys.onTake(shownOffer) },
+                    onRemove = {
+                        if (pastedKeys.onTake(shownOffer)) {
+                            latestEditRef.offerPending = false
+                        }
+                    },
                     modifier = Modifier.padding(bottom = 8.dp),
                 )
             }
@@ -3168,11 +3261,15 @@ internal fun ConversationComposer(
             loading = slashCommandsScanning,
             providerLabel = activeSlashProviderLabel(state, activeSlashProviderId),
             onFork = if (onFork != null) ::handleSlashFork else null,
+            onDismiss = { dismissedSlash = slashTrigger },
         )
+        if (activeMentionTrigger != null) {
+            PlatformBackHandler(enabled = true) { dismissedMention = activeMentionTrigger }
+        }
         ComposerMentionHost(
             trigger = activeMentionTrigger,
             projectPath = activeProjectPath,
-            threads = state.threads,
+            threads = if (activeMentionTrigger != null) mentionThreadsProvider() else emptyList(),
             selectedThreadId = state.selectedThreadId,
             onSelect = ::selectMentionItem,
             selectedIndex = menuSelection.mentionIndex,
@@ -3263,9 +3360,10 @@ internal fun ConversationComposer(
         var toolbarPointerDown by remember(envId, composerKey) { mutableStateOf(false) }
         var toolbarTapHold by remember(envId, composerKey) { mutableStateOf(false) }
         var pickerPopupOpen by remember(envId, composerKey) { mutableStateOf(false) }
+        var attachMenuOpen by remember(envId, composerKey) { mutableStateOf(false) }
         var sawImeInSession by remember(envId, composerKey) { mutableStateOf(false) }
-        var prevImeVisible by remember(envId, composerKey) { mutableStateOf(imeVisible) }
         var manualExpand by remember(envId, composerKey) { mutableStateOf(false) }
+        val anyPopupOpen = modelOpen || pickerPopupOpen || contextDialogOpen || attachMenuOpen
         val wantsFocusExpanded = (fieldFocused || toolbarHasFocus) && !sawImeInSession
         var focusExpanded by remember(envId, composerKey) { mutableStateOf(false) }
         LaunchedEffect(wantsFocusExpanded) {
@@ -3287,51 +3385,74 @@ internal fun ConversationComposer(
                 toolbarTapHold = false
             }
         }
+        val prevFocusAndIme = remember(envId, composerKey) {
+            object {
+                var imeVisible: Boolean = imeVisible
+                var anyFocus: Boolean = false
+            }
+        }
         LaunchedEffect(
             imeVisible,
+            fieldFocused,
+            toolbarHasFocus,
             wantsFocusExpanded,
             focusExpanded,
             toolbarPointerDown,
             toolbarTapHold,
-            modelOpen,
-            pickerPopupOpen,
-            contextDialogOpen,
+            anyPopupOpen,
+            manualExpand,
             fullText.isEmpty(),
+            hasAttachments,
+            slashMenuVisible,
+            activeMentionTrigger != null,
         ) {
             if (imeVisible) sawImeInSession = true
-            val toolbarInteracting = toolbarPointerDown || toolbarTapHold || modelOpen || pickerPopupOpen || contextDialogOpen
-            if ((!wantsFocusExpanded && !focusExpanded && !toolbarInteracting && !imeVisible && fullText.isEmpty()) ||
-                (prevImeVisible && !imeVisible && !toolbarInteracting && fullText.isEmpty())
-            ) {
-                manualExpand = false
+            val toolbarInteracting = toolbarPointerDown || toolbarTapHold || anyPopupOpen
+            val hasActiveContent = fullText.isNotEmpty() || hasAttachments || slashMenuVisible || activeMentionTrigger != null
+            val anyFocusNow = fieldFocused || toolbarHasFocus
+            val imeJustClosed = prevFocusAndIme.imeVisible && !imeVisible
+            val focusJustLost = prevFocusAndIme.anyFocus && !anyFocusNow
+            prevFocusAndIme.imeVisible = imeVisible
+            prevFocusAndIme.anyFocus = anyFocusNow
+            if (!manualExpand) return@LaunchedEffect
+            val canCollapseNow = !toolbarInteracting && !hasActiveContent && !imeVisible && !anyFocusNow && !wantsFocusExpanded && !focusExpanded
+            if (canCollapseNow) {
+                if (imeJustClosed || focusJustLost) {
+                    manualExpand = false
+                } else {
+                    // Brief grace window right after tapping expand so focus/IME can settle before auto-collapsing.
+                    delay(320)
+                    manualExpand = false
+                }
             }
-            prevImeVisible = imeVisible
         }
         val composerExpanded = imeVisible ||
             focusExpanded ||
             toolbarPointerDown ||
             toolbarTapHold ||
             manualExpand ||
-            modelOpen ||
-            pickerPopupOpen ||
-            contextDialogOpen ||
+            anyPopupOpen ||
             fullText.isNotEmpty() ||
             hasAttachments ||
             draft != null ||
             slashMenuVisible ||
             activeMentionTrigger != null
         val expandedToolbarPressGuard = Modifier.pointerInput(envId, composerKey) {
-            awaitPointerEventScope {
-                while (true) {
-                    val event = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
-                    val anyDown = event.changes.any { it.pressed }
-                    if (anyDown) {
-                        toolbarPointerDown = true
-                        toolbarTapHold = true
-                    } else if (toolbarPointerDown) {
+            try {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    toolbarPointerDown = true
+                    toolbarTapHold = true
+                    try {
+                        do {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                        } while (event.changes.any { it.pressed })
+                    } finally {
                         toolbarPointerDown = false
                     }
                 }
+            } finally {
+                toolbarPointerDown = false
             }
         }
         val stageProgressState = animateFloatAsState(
@@ -3496,7 +3617,18 @@ internal fun ConversationComposer(
                                             )
                                         }
                                     }
-                                    Box(Modifier.padding(start = fieldIndent).then(fieldScroll.textModifier)) { inner() }
+                                    Box(
+                                        Modifier
+                                            .layout { measurable, constraints ->
+                                                val startPx = fieldIndentState.value.roundToPx().coerceAtLeast(0)
+                                                val placeable = measurable.measure(constraints.offset(horizontal = -startPx))
+                                                val width = constraints.constrainWidth(placeable.width + startPx)
+                                                layout(width, placeable.height) {
+                                                    placeable.placeRelative(startPx, 0)
+                                                }
+                                            }
+                                            .then(fieldScroll.textModifier),
+                                    ) { inner() }
                                 }
                             },
                         )
@@ -3626,6 +3758,7 @@ internal fun ConversationComposer(
                                 enabled = state.canWrite && !state.busy && !waiting,
                                 modifier = Modifier.size(if (layout.wide) 40.dp else 36.dp),
                                 onPickFiles = pickAttachments,
+                                onMenuOpenChange = { attachMenuOpen = it },
                             )
                             ComposerPickers(
                                 state,
@@ -4410,8 +4543,9 @@ private fun foldConversationWithMemo(
     runs: List<ConversationRun>,
     subagents: List<Subagent>,
     groupUngroupedActivities: Boolean = false,
+    isChinese: Boolean = isChineseLocale(),
 ): List<ConversationEntry> =
-    foldMemo?.fold(threadId, messages, activities, activeRunId, runs, subagents, groupUngroupedActivities)
+    foldMemo?.fold(threadId, messages, activities, activeRunId, runs, subagents, groupUngroupedActivities, isChinese = isChinese)
         ?: foldConversationTimeline(conversationTimeline(messages, activities, groupUngroupedActivities), activeRunId, runs, subagents)
 
 private fun resolveConversationBackgroundWork(
@@ -5316,6 +5450,8 @@ private fun ConversationBottomDock(
                 }
                 val latestState by rememberUpdatedState(state)
                 val latestStateProvider = remember { { latestState } }
+                val latestThreadsState = rememberUpdatedState(state.threads)
+                val mentionThreadsProvider = remember { { latestThreadsState.value } }
                 val latestEditText by rememberUpdatedState(editText)
                 val onComposerText = remember { { value: String -> latestEditText(value) } }
                 val latestInterrupt by rememberUpdatedState(interrupt)
@@ -5415,6 +5551,7 @@ private fun ConversationBottomDock(
                                     }
                                 }) else null,
                                 latestState = latestStateProvider,
+                                mentionThreadsProvider = mentionThreadsProvider,
                             )
                         }
                     }
@@ -6232,51 +6369,42 @@ private class ActiveRunStartOrdinalMemo {
 }
 
 /**
- * Tracks assistant message count across streaming text deltas without scanning `messages` on every frame.
- * Handles steady-state streaming updates and single-message tail appends in O(1).
+ * Tracks assistant message count across streaming text deltas using an identity fast-path and a
+ * rolling structural hash over every item's `(id, role, ordinal)` so mid-list replacements never hit stale cache.
  */
 private class AssistantMessageCountMemo {
+    private var lastMessages: List<ConversationMessage>? = null
     private var lastSize: Int = -1
-    private var lastFirstId: String? = null
-    private var lastTailId: String? = null
-    private var lastTailRole: String? = null
+    private var lastHash: Int = 0
     private var cachedCount: Int = 0
 
     fun resolve(messages: List<ConversationMessage>): Int {
+        if (messages === lastMessages) return cachedCount
         val size = messages.size
         if (size == 0) {
+            lastMessages = messages
             lastSize = 0
-            lastFirstId = null
-            lastTailId = null
-            lastTailRole = null
+            lastHash = 0
             cachedCount = 0
             return 0
         }
-        val firstId = messages[0].id
-        val tail = messages[size - 1]
-        if (size == lastSize && firstId == lastFirstId && tail.id == lastTailId && tail.role == lastTailRole) {
+        var hash = size
+        var count = 0
+        for (i in 0 until size) {
+            val m = messages[i]
+            hash = 31 * hash + m.id.hashCode()
+            hash = 31 * hash + m.role.hashCode()
+            hash = 31 * hash + (m.ordinal ?: Int.MIN_VALUE)
+            if (m.role == "assistant") count++
+        }
+        lastMessages = messages
+        if (size == lastSize && hash == lastHash) {
             return cachedCount
         }
-        val nextCount = if (
-            lastSize >= 0 &&
-            size == lastSize + 1 &&
-            firstId == lastFirstId &&
-            (lastSize == 0 || messages[lastSize - 1].id == lastTailId)
-        ) {
-            if (tail.role == "assistant") cachedCount + 1 else cachedCount
-        } else {
-            var count = 0
-            for (i in 0 until size) {
-                if (messages[i].role == "assistant") count++
-            }
-            count
-        }
         lastSize = size
-        lastFirstId = firstId
-        lastTailId = tail.id
-        lastTailRole = tail.role
-        cachedCount = nextCount
-        return nextCount
+        lastHash = hash
+        cachedCount = count
+        return count
     }
 }
 
@@ -6300,85 +6428,49 @@ private data class UserMessagesFingerprint(
 )
 
 private class UserMessagesFingerprintMemo {
+    private var lastMessages: List<ConversationMessage>? = null
     private var lastSize: Int = -1
-    private var lastFirstId: String? = null
-    private var lastTailId: String? = null
-    private var lastTailRole: String? = null
-    private var lastTailText: String? = null
-    private var lastTailOrdinal: Int? = null
+    private var lastHash: Int = 0
     private var cached: UserMessagesFingerprint = UserMessagesFingerprint(null, null, null)
 
     fun resolve(messages: List<ConversationMessage>): UserMessagesFingerprint {
+        if (messages === lastMessages) return cached
         val size = messages.size
         if (size == 0) {
+            lastMessages = messages
             if (lastSize != 0) {
                 lastSize = 0
-                lastFirstId = null
-                lastTailId = null
-                lastTailRole = null
-                lastTailText = null
-                lastTailOrdinal = null
+                lastHash = 0
                 cached = UserMessagesFingerprint(null, null, null)
             }
             return cached
         }
-        val firstId = messages[0].id
-        val tail = messages[size - 1]
-        if (size == lastSize &&
-            firstId == lastFirstId &&
-            tail.id == lastTailId &&
-            tail.role == lastTailRole &&
-            (tail.role != "user" || (tail.text == lastTailText && tail.ordinal == lastTailOrdinal))
-        ) {
-            return cached
-        }
-        if (lastSize >= 0 &&
-            size == lastSize + 1 &&
-            firstId == lastFirstId &&
-            (lastSize == 0 || messages[lastSize - 1].id == lastTailId)
-        ) {
-            val next = if (tail.role == "user") {
-                val prevMax = cached.maxUserOrdinal
-                val ord = tail.ordinal
-                val nextMax = when {
-                    ord == null -> prevMax
-                    prevMax == null -> ord
-                    else -> maxOf(prevMax, ord)
-                }
-                UserMessagesFingerprint(tail.id, tail.text, nextMax)
-            } else {
-                cached
-            }
-            lastSize = size
-            lastFirstId = firstId
-            lastTailId = tail.id
-            lastTailRole = tail.role
-            lastTailText = if (tail.role == "user") tail.text else null
-            lastTailOrdinal = if (tail.role == "user") tail.ordinal else null
-            cached = next
-            return next
-        }
+        var hash = size
         var lastUser: ConversationMessage? = null
         var maxUserOrd: Int? = null
         for (i in 0 until size) {
             val msg = messages[i]
+            hash = 31 * hash + msg.id.hashCode()
+            hash = 31 * hash + msg.role.hashCode()
+            val ord = msg.ordinal
+            hash = 31 * hash + (ord ?: Int.MIN_VALUE)
             if (msg.role == "user") {
+                hash = 31 * hash + msg.text.hashCode()
                 lastUser = msg
-                val ord = msg.ordinal
                 if (ord != null && (maxUserOrd == null || ord > maxUserOrd)) {
                     maxUserOrd = ord
                 }
             }
         }
+        lastMessages = messages
+        if (size == lastSize && hash == lastHash) {
+            return cached
+        }
         val next = UserMessagesFingerprint(lastUser?.id, lastUser?.text, maxUserOrd)
         lastSize = size
-        lastFirstId = firstId
-        lastTailId = tail.id
-        lastTailRole = tail.role
-        lastTailText = if (tail.role == "user") tail.text else null
-        lastTailOrdinal = if (tail.role == "user") tail.ordinal else null
-        cached = next
-        return next
+        lastHash = hash
+        if (next != cached) cached = next
+        return cached
     }
 }
 
@@ -6551,4 +6643,189 @@ private fun ConversationBottomFollowEffect(
             lastHeight = sample.height
         }
     }
+}
+
+/**
+ * Isolated draft hydration handler so `Conversation(...)` avoids extra top-level branches/effects.
+ * Preserves any user input typed before the persisted store finishes loading and flushes it back
+ * immediately once hydrated; merges pre-hydration CiteSheet quotes onto any persisted draft.
+ */
+@Composable
+private fun ComposerDraftHydrationEffect(
+    editorKey: ComposerDraftKey?,
+    composerDrafts: ComposerDraftUi,
+    textHolder: ComposerTextHolder,
+    edited: Boolean,
+) {
+    LaunchedEffect(editorKey, composerDrafts.loaded) {
+        if (!composerDrafts.loaded) return@LaunchedEffect
+        val key = editorKey ?: return@LaunchedEffect
+        val loadedText = composerDrafts.get(key)?.text.orEmpty()
+        if (textHolder.pendingCitationsBeforeHydration.isNotEmpty()) {
+            val pendingCitations = textHolder.pendingCitationsBeforeHydration
+            textHolder.pendingCitationsBeforeHydration = emptyList()
+            var merged = if (loadedText.isNotBlank()) loadedText else textHolder.text
+            if (loadedText.isNotBlank()) {
+                for (citation in pendingCitations) {
+                    val added = addCitation(merged, citation, ComposerDraftStore.MAX_TEXT)
+                    if (added is CitationAdded.Text) merged = added.text
+                }
+                val extraWords = splitComposerText(textHolder.text).words
+                if (extraWords.isNotBlank()) {
+                    val mergedParts = splitComposerText(merged)
+                    val combinedWords = if (mergedParts.words.isBlank()) extraWords else "${mergedParts.words}\n\n$extraWords"
+                    val candidate = joinComposerText(combinedWords, mergedParts.citations, mergedParts.references)
+                    if (candidate.length <= ComposerDraftStore.MAX_TEXT) merged = candidate
+                }
+            }
+            textHolder.text = merged
+            textHolder.editedBeforeHydration = false
+            textHolder.pendingStoredDraft = null
+            composerDrafts.updateText(key, merged)
+            textHolder.syncedDraft = composerDrafts.get(key)?.text.orEmpty()
+            return@LaunchedEffect
+        }
+        if (textHolder.editedBeforeHydration) {
+            val toPersist = textHolder.pendingStoredDraft ?: textHolder.text
+            textHolder.editedBeforeHydration = false
+            textHolder.pendingStoredDraft = null
+            composerDrafts.updateText(key, toPersist)
+            textHolder.syncedDraft = composerDrafts.get(key)?.text.orEmpty()
+            return@LaunchedEffect
+        }
+        if (!edited && textHolder.text == textHolder.syncedDraft) {
+            textHolder.syncedDraft = loadedText
+            if (loadedText.isNotBlank() && textHolder.text.isBlank()) textHolder.text = loadedText
+        }
+    }
+}
+
+private fun appendCitationToComposer(
+    citation: AssistantCitation,
+    textHolder: ComposerTextHolder,
+    edited: Boolean,
+    composerDrafts: ComposerDraftUi,
+    editorKey: ComposerDraftKey?,
+    editText: (String) -> Unit,
+    onAdded: () -> Unit,
+): CiteResult {
+    val unhydratedUntouched = !composerDrafts.loaded && !edited && textHolder.text.isBlank()
+    val baseText = if (!edited && textHolder.text.isBlank() && composerDrafts.loaded) {
+        editorKey?.let { composerDrafts.get(it)?.text }.orEmpty()
+    } else {
+        textHolder.text
+    }
+    return when (val added = addCitation(baseText, citation, ComposerDraftStore.MAX_TEXT)) {
+        is CitationAdded.Text -> {
+            if (!added.duplicate) {
+                if (unhydratedUntouched) {
+                    textHolder.pendingCitationsBeforeHydration = textHolder.pendingCitationsBeforeHydration + citation
+                }
+                editText(added.text)
+            }
+            onAdded()
+            null
+        }
+        is CitationAdded.Refused -> added.reason
+    }
+}
+
+private class HistoryAnchorTracker(
+    var seenCursorKey: Int,
+    var hadEarlierRow: Boolean,
+)
+
+/**
+ * Restores the reader's visible anchor row when an older history page arrives, compensating for
+ * whether the top "load earlier" / server-history row appeared or disappeared across the page.
+ * Scoped by both [environmentId] and [ThreadHistoryState.threadId] to avoid cross-machine bleed.
+ */
+@Composable
+private fun ConversationHistoryAnchorEffect(
+    environmentId: String?,
+    history: ThreadHistoryState,
+    list: LazyListState,
+    shown: List<ConversationEntry>,
+    hasEarlierRow: Boolean,
+    liveHeaderAt: Int?,
+) {
+    val tracker = remember(environmentId, history.threadId) {
+        HistoryAnchorTracker(history.cursorKey, hasEarlierRow)
+    }
+    SideEffect {
+        if (tracker.seenCursorKey == history.cursorKey) {
+            tracker.hadEarlierRow = hasEarlierRow
+            return@SideEffect
+        }
+        val prevHadEarlierRow = tracker.hadEarlierRow
+        tracker.seenCursorKey = history.cursorKey
+        tracker.hadEarlierRow = hasEarlierRow
+        val anchor = list.layoutInfo.visibleItemsInfo.firstOrNull { item -> shown.any { it.key == item.key } } ?: return@SideEffect
+        val entryKeys = shown.map { it.key }
+        val targetIndex = historyAnchorIndex(anchor.key, entryKeys, hasEarlierRow, liveHeaderAt) ?: return@SideEffect
+        val topRowShifted = prevHadEarlierRow != hasEarlierRow
+        if (targetIndex != anchor.index || topRowShifted) {
+            list.requestScrollToItem(targetIndex, -anchor.offset)
+        }
+    }
+}
+
+private val TIMELINE_RESERVED_KEYS: Set<String> = setOf(
+    "loading-bar",
+    "syncing-empty-state",
+    "offline-empty-state",
+    "empty-state",
+    LOAD_EARLIER_KEY,
+    LOAD_HISTORY_KEY,
+    "orphan-subagents",
+    "synthetic-compacting",
+    "thinking",
+    "background-work",
+    "bottom",
+)
+
+private class TimelineUniqueKeys(
+    val before: List<String>,
+    val after: List<String>,
+    val requests: List<String>,
+    val header: String?,
+    val optimistic: String?,
+)
+
+private fun allocateUniqueTimelineKey(base: String, used: MutableSet<String>): String {
+    if (used.add(base)) return base
+    var suffix = 2
+    while (true) {
+        val candidate = "$base#dup$suffix"
+        if (used.add(candidate)) return candidate
+        suffix++
+    }
+}
+
+/** Precomputes globally unique, stable LazyColumn item keys so duplicate backend IDs can never crash LazyColumn. */
+@Composable
+private fun rememberTimelineUniqueKeys(
+    shownBefore: List<ConversationEntry>,
+    shownAfter: List<ConversationEntry>,
+    requests: List<RuntimeRequest>,
+    headerKeyBase: String?,
+    optimisticKeyBase: String?,
+): TimelineUniqueKeys = remember(shownBefore, shownAfter, requests, headerKeyBase, optimisticKeyBase) {
+    val used = HashSet<String>(shownBefore.size + shownAfter.size + requests.size + TIMELINE_RESERVED_KEYS.size + 4)
+    used.addAll(TIMELINE_RESERVED_KEYS)
+    val before = ArrayList<String>(shownBefore.size)
+    for (i in shownBefore.indices) {
+        before.add(allocateUniqueTimelineKey(shownBefore[i].key, used))
+    }
+    val header = headerKeyBase?.let { allocateUniqueTimelineKey(it, used) }
+    val after = ArrayList<String>(shownAfter.size)
+    for (i in shownAfter.indices) {
+        after.add(allocateUniqueTimelineKey(shownAfter[i].key, used))
+    }
+    val optimistic = optimisticKeyBase?.let { allocateUniqueTimelineKey(it, used) }
+    val reqKeys = ArrayList<String>(requests.size)
+    for (i in requests.indices) {
+        reqKeys.add(allocateUniqueTimelineKey("request:${requests[i].id}", used))
+    }
+    TimelineUniqueKeys(before, after, reqKeys, header, optimistic)
 }

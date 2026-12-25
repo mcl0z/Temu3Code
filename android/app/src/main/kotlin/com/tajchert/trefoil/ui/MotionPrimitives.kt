@@ -14,6 +14,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -28,13 +29,14 @@ import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.MeasureResult
 import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.layout.boundsInParent
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
 import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.node.GlobalPositionAwareModifierNode
 import androidx.compose.ui.node.LayoutModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.PointerInputModifierNode
@@ -345,20 +347,46 @@ private fun rectApproximatelyEqual(a: Rect?, b: Rect?): Boolean {
  */
 @Stable
 internal class SlidingPillIndicatorState<K : Any> {
-    private val boundsByKey = HashMap<K, Rect>()
+    private class BoundsEntry(var rect: Rect, var owner: Any?)
+
+    private val boundsByKey = HashMap<K, BoundsEntry>()
     private var trackedKey: K? = null
     private var listener: ((Rect?) -> Unit)? = null
     private var lastNotified: Rect? = null
     private var hasNotified: Boolean = false
 
     fun record(key: K, rect: Rect) {
-        val prev = boundsByKey.put(key, rect)
+        record(key, rect, owner = null)
+    }
+
+    internal fun record(key: K, rect: Rect, owner: Any?) {
+        val existing = boundsByKey[key]
+        val prev = existing?.rect
+        if (existing != null) {
+            existing.rect = rect
+            existing.owner = owner
+        } else {
+            boundsByKey[key] = BoundsEntry(rect, owner)
+        }
         if (key == trackedKey && !rectApproximatelyEqual(prev, rect)) {
             notifyIfChanged(rect)
         }
     }
 
-    fun boundsFor(key: K?): Rect? = if (key == null) null else boundsByKey[key]
+    fun remove(key: K) {
+        remove(key, owner = null)
+    }
+
+    internal fun remove(key: K, owner: Any?) {
+        val existing = boundsByKey[key] ?: return
+        if (owner != null && existing.owner !== owner) return
+        boundsByKey.remove(key)
+        if (key == trackedKey) {
+            notifyIfChanged(null)
+        }
+    }
+
+    fun boundsFor(key: K?): Rect? = if (key == null) null else boundsByKey[key]?.rect
 
     internal fun attach(selectedKey: K?, onTargetChanged: (Rect?) -> Unit) {
         trackedKey = selectedKey
@@ -395,12 +423,57 @@ internal class SlidingPillIndicatorState<K : Any> {
 internal fun <K : Any> rememberSlidingPillIndicatorState(): SlidingPillIndicatorState<K> =
     remember { SlidingPillIndicatorState() }
 
-/** Registers a chip's parent-relative bounds into [state]. */
+/** Registers a chip's parent-relative bounds into [state] and cleans up stale entries on detach. */
 internal fun <K : Any> Modifier.slidingPillItem(
     state: SlidingPillIndicatorState<K>,
     key: K,
-): Modifier = this.onGloballyPositioned { coords ->
-    state.record(key, coords.boundsInParent())
+): Modifier = this.then(SlidingPillItemElement(state = state, key = key))
+
+private data class SlidingPillItemElement<K : Any>(
+    val state: SlidingPillIndicatorState<K>,
+    val key: K,
+) : ModifierNodeElement<SlidingPillItemNode<K>>() {
+    override fun create(): SlidingPillItemNode<K> = SlidingPillItemNode(state = state, key = key)
+
+    override fun update(node: SlidingPillItemNode<K>) {
+        node.update(state = state, key = key)
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "slidingPillItem"
+        properties["key"] = key
+    }
+}
+
+private class SlidingPillItemNode<K : Any>(
+    private var state: SlidingPillIndicatorState<K>,
+    private var key: K,
+) : Modifier.Node(), GlobalPositionAwareModifierNode {
+    private var lastCoordinates: LayoutCoordinates? = null
+
+    fun update(state: SlidingPillIndicatorState<K>, key: K) {
+        if (this.state !== state || this.key != key) {
+            this.state.remove(this.key, owner = this)
+            this.state = state
+            this.key = key
+            val coords = lastCoordinates
+            if (isAttached && coords != null && coords.isAttached) {
+                state.record(key, coords.boundsInParent(), owner = this)
+            }
+        }
+    }
+
+    override fun onGloballyPositioned(coordinates: LayoutCoordinates) {
+        lastCoordinates = coordinates
+        if (coordinates.isAttached) {
+            state.record(key, coordinates.boundsInParent(), owner = this)
+        }
+    }
+
+    override fun onDetach() {
+        lastCoordinates = null
+        state.remove(key, owner = this)
+    }
 }
 
 private val SlidingPillRectSpring: SpringSpec<Rect> = spring(
@@ -471,6 +544,9 @@ private class SlidingPillIndicatorNode<K : Any>(
     private val rectAnim = Animatable<Rect, AnimationVector4D>(Rect.Zero, Rect.VectorConverter)
     private val alphaAnim = Animatable(0f)
     private var initialized: Boolean = false
+    private var initialSyncInProgress: Boolean = false
+    private var pendingSnapRect: Rect? = null
+    private var pendingSnapAlpha: Float? = null
     private var targetVisible: Boolean? = null
     private var rectJob: Job? = null
     private var alphaJob: Job? = null
@@ -478,7 +554,12 @@ private class SlidingPillIndicatorNode<K : Any>(
 
     override fun onAttach() {
         targetVisible = null
-        state.attach(selectedKey, targetListener)
+        initialSyncInProgress = true
+        try {
+            state.attach(selectedKey, targetListener)
+        } finally {
+            initialSyncInProgress = false
+        }
     }
 
     fun update(
@@ -492,7 +573,12 @@ private class SlidingPillIndicatorNode<K : Any>(
             this.state = state
             this.selectedKey = selectedKey
             if (isAttached) {
-                state.attach(selectedKey, targetListener)
+                initialSyncInProgress = true
+                try {
+                    state.attach(selectedKey, targetListener)
+                } finally {
+                    initialSyncInProgress = false
+                }
             }
         } else if (this.selectedKey != selectedKey) {
             this.selectedKey = selectedKey
@@ -514,6 +600,10 @@ private class SlidingPillIndicatorNode<K : Any>(
         alphaJob?.cancel()
         alphaJob = null
         targetVisible = null
+        initialized = false
+        initialSyncInProgress = false
+        pendingSnapRect = null
+        pendingSnapAlpha = null
     }
 
     private fun isAnimationsOff(): Boolean =
@@ -528,34 +618,47 @@ private class SlidingPillIndicatorNode<K : Any>(
         val animationsOff = isAnimationsOff()
         val visible = validTarget != null
         val targetAlpha = if (visible) 1f else 0f
-        if (targetVisible != visible || (animationsOff && alphaAnim.value != targetAlpha)) {
+        val snapAlpha = animationsOff || (visible && initialSyncInProgress)
+        if (targetVisible != visible || (snapAlpha && (pendingSnapAlpha ?: alphaAnim.value) != targetAlpha)) {
             targetVisible = visible
             alphaJob?.cancel()
-            alphaJob = coroutineScope.launch {
-                if (animationsOff) {
+            if (snapAlpha) {
+                pendingSnapAlpha = targetAlpha
+                invalidateDraw()
+                alphaJob = coroutineScope.launch {
                     alphaAnim.snapTo(targetAlpha)
-                } else {
+                    if (pendingSnapAlpha == targetAlpha) pendingSnapAlpha = null
+                }
+            } else {
+                pendingSnapAlpha = null
+                alphaJob = coroutineScope.launch {
                     alphaAnim.animateTo(targetAlpha, TfMotion.RevealSpring)
                 }
             }
         }
         if (validTarget == null) return
         rectJob?.cancel()
-        rectJob = coroutineScope.launch {
-            if (animationsOff || !initialized) {
-                initialized = true
+        if (animationsOff || !initialized) {
+            initialized = true
+            pendingSnapRect = validTarget
+            invalidateDraw()
+            rectJob = coroutineScope.launch {
                 rectAnim.snapTo(validTarget)
-            } else {
+                if (pendingSnapRect == validTarget) pendingSnapRect = null
+            }
+        } else {
+            pendingSnapRect = null
+            rectJob = coroutineScope.launch {
                 rectAnim.animateTo(validTarget, SlidingPillRectSpring)
             }
         }
     }
 
     override fun ContentDrawScope.draw() {
-        val rect = rectAnim.value
+        val rect = pendingSnapRect ?: rectAnim.value
         val width = rect.width
         val measuredHeight = rect.height
-        val alpha = alphaAnim.value
+        val alpha = pendingSnapAlpha ?: alphaAnim.value
         if (width > 0.5f && measuredHeight > 0.5f && alpha > 0.01f) {
             // Material3 interactive Surfaces inflate touch targets to 48dp; centre the visible pill to its true height.
             val visibleHeight = minOf(measuredHeight, pillHeight.toPx())
@@ -584,8 +687,11 @@ internal fun Modifier.riseFromBottomEntrance(
     durationMs: Int = 220,
     startScale: Float = 0.97f,
 ): Modifier {
-    val active = remember { enabled }
-    if (!active) return this
+    val animationsOff = rememberAnimationsOff()
+    val active = remember { enabled && !animationsOff }
+    if (!active || animationsOff) return this
+    var settled by remember { mutableStateOf(false) }
+    if (settled) return this
     val progress = remember { Animatable(0f) }
     val alpha = remember { Animatable(0f) }
     val offsetPx = with(LocalDensity.current) { offsetDp.toPx() }
@@ -603,6 +709,14 @@ internal fun Modifier.riseFromBottomEntrance(
                     animationSpec = tween(durationMillis = durationMs, easing = ComposerEmphasizedDecelerate),
                 )
             }
+        }
+        val offset = (1f - progress.value) * offsetPx
+        if (abs(offset) <= 0.5f && alpha.value >= 0.999f) {
+            settled = true
+        } else {
+            progress.snapTo(1f)
+            alpha.snapTo(1f)
+            settled = true
         }
     }
     return this.graphicsLayer {

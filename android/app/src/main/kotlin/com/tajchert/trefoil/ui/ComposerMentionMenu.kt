@@ -49,6 +49,7 @@ import com.tajchert.trefoil.core.model.threadReferenceMarker
 import com.tajchert.trefoil.core.session.ProjectEntryMatch
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.handPointer
+import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import java.time.Instant
 
 /** An active `@` mention token at the cursor in the composer text field. */
@@ -80,17 +81,15 @@ fun applyMentionSelection(
 ): TextFieldValue {
     val start = trigger.range.first.coerceIn(0, value.text.length)
     val exclusiveEnd = (trigger.range.last + 1).coerceIn(start, value.text.length)
-    val effectiveEnd = if (
-        insertion.endsWith(' ') &&
-        exclusiveEnd < value.text.length &&
-        value.text[exclusiveEnd] == ' '
-    ) {
-        exclusiveEnd + 1
-    } else {
-        exclusiveEnd
+    val hasTrailingSpace = exclusiveEnd < value.text.length && value.text[exclusiveEnd] == ' '
+    val hasLeadingSpace = start > 0 && value.text[start - 1] == ' '
+    val effectiveEnd = when {
+        insertion.endsWith(' ') && hasTrailingSpace -> exclusiveEnd + 1
+        insertion.isEmpty() && hasTrailingSpace && (hasLeadingSpace || start == 0) -> exclusiveEnd + 1
+        else -> exclusiveEnd
     }
     val nextText = value.text.replaceRange(start, effectiveEnd, insertion)
-    val nextCursor = start + insertion.length
+    val nextCursor = (start + insertion.length).coerceIn(0, nextText.length)
     return TextFieldValue(nextText, TextRange(nextCursor))
 }
 
@@ -337,7 +336,11 @@ internal fun MentionCompletionMenu(
     modifier: Modifier = Modifier,
     selectedIndex: Int = 0,
     onHoverIndex: ((Int) -> Unit)? = null,
+    onDismiss: (() -> Unit)? = null,
 ) {
+    if (onDismiss != null) {
+        PlatformBackHandler(enabled = true) { onDismiss() }
+    }
     val c = Tf.colors
     val shape = RoundedCornerShape(16.dp)
     val listState = rememberLazyListState()

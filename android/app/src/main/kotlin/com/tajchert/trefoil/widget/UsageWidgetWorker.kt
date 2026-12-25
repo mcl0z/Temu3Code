@@ -82,8 +82,6 @@ class UsageWidgetWorker(context: Context, parameters: WorkerParameters) : Corout
         catch (_: Exception) {
             store.update { if (it?.environmentId == targetId && it != null) it.copy(lastError = "Could not refresh usage.",
                 lastErrorAtMillis = System.currentTimeMillis()) else it }
-        } finally {
-            withContext(NonCancellable) { UsageWidgets.updateAll(applicationContext) }
         }
         return Result.success()
     }
