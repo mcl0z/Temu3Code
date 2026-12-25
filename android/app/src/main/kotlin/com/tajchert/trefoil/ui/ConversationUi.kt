@@ -751,7 +751,7 @@ internal fun Conversation(
     val foldMemo = LocalTimelineFoldMemo.current
     val activitiesFilterMemo = remember(currentEnvId, composerKey) { TimelineActivitiesFilterMemo() }
     val dockedTodo = rememberDockedTodo(
-        enabled = !deferSlideTimeline,
+        deferSlideSlice = deferSlideTimeline,
         userFpMemo = userFpMemo,
         draft = draft,
         activities = state.activities,
@@ -760,7 +760,12 @@ internal fun Conversation(
         runs = state.runs,
     )
     val suppressedTodoIds = remember(deferSlideTimeline, state.activities, dockedTodo) {
-        if (deferSlideTimeline) emptySet() else suppressedTodoActivityIds(state.activities, dockedTodo)
+        val activityScope = if (deferSlideTimeline && state.activities.size > 32) {
+            state.activities.subList(state.activities.size - 32, state.activities.size)
+        } else {
+            state.activities
+        }
+        suppressedTodoActivityIds(activityScope, dockedTodo)
     }
     val timelineActivities = remember(deferSlideTimeline, activitiesFilterMemo, state.activities, suppressedTodoIds) {
         if (deferSlideTimeline) emptyList() else activitiesFilterMemo.filter(state.activities, suppressedTodoIds)
@@ -830,8 +835,8 @@ internal fun Conversation(
     val liveTurn = remember(entries, state.activeRunId, roster, effectiveAgents, streaming, state.requests.isNotEmpty(), turnEnded) {
         liveTurnLayout(entries, state.activeRunId, roster, effectiveAgents, streaming, state.requests.isNotEmpty(), turnEnded)
     }
-    val backgroundWork = remember(deferSlideTimeline, draft, state.backgroundWork, liveTurn.thinkingLabel, state.requests.isNotEmpty(), streaming, state.activeRunId, entries, effectiveAgents) {
-        if (deferSlideTimeline) null else resolveConversationBackgroundWork(draft, state.backgroundWork, liveTurn.thinkingLabel, state.requests.isNotEmpty(), streaming, state.activeRunId, entries, effectiveAgents)
+    val backgroundWork = remember(draft, state.backgroundWork, liveTurn.thinkingLabel, state.requests.isNotEmpty(), streaming, state.activeRunId, entries, effectiveAgents) {
+        resolveConversationBackgroundWork(draft, state.backgroundWork, liveTurn.thinkingLabel, state.requests.isNotEmpty(), streaming, state.activeRunId, entries, effectiveAgents)
     }
     // Client-side window over the fully loaded timeline. Deliberately not saveable (like T3, expanded history is not
     // persisted): the shell's per-thread SaveableStateProvider would otherwise reopen a thread with old pages showing, so
@@ -1229,8 +1234,7 @@ internal fun Conversation(
     )
     val activeThreadId = if (draft == null) state.selectedThreadId else null
     var headerIconEditorOpen by rememberSaveable(currentEnvId, activeThreadId) { mutableStateOf(false) }
-    val artifactsReady = rememberArtifactsReadyAfterSlide(currentEnvId, composerKey, deferSlideTimeline)
-    val artifactGroups = rememberThreadArtifactGroups(draft == null && artifactsReady, state.environment?.id, activeThreadId, state.messages)
+    val artifactGroups = rememberThreadArtifactGroups(draft == null && !deferSlideTimeline, state.environment?.id, activeThreadId, state.messages)
     val artifactCount = remember(artifactGroups) { artifactGroups.sumOf { it.files.size } }
     var artifactsSheetOpen by rememberSaveable(currentEnvId, activeThreadId) { mutableStateOf(false) }
     var lastHandledArtifactsSignal by rememberSaveable(currentEnvId, activeThreadId) { mutableIntStateOf(openArtifactsSignal) }
@@ -1293,28 +1297,44 @@ internal fun Conversation(
     val conversationWorking = conversationIsWorking(state.activeRunId, providerStartingUi, compactionUi.isCompacting, providerSubagentLive)
     val trailingTurnWorking = conversationWorking || backgroundWork != null || state.backgroundWork.isNotEmpty() ||
         (roster?.liveCount ?: 0) > 0 || state.requests.isNotEmpty()
+    // Settled turns that outlive into background commands / PR monitors must still surface their deliverable cards immediately.
+    val trailingArtifactTurnActive = conversationWorking || state.requests.isNotEmpty()
     val drawsInlineArtifacts = fileDownloadUi.imageLoader != null
     val assistantArtifactMemo = remember(currentEnvId, composerKey) { AssistantTurnArtifactMemo() }
     val assistantTurnArtifacts = remember(
         assistantArtifactMemo,
-        artifactsReady,
+        deferSlideTimeline,
         state.messages,
-        trailingTurnWorking,
+        trailingArtifactTurnActive,
         state.activeRunId,
         state.runs,
         drawsInlineArtifacts,
     ) {
-        if (!artifactsReady) {
-            emptyMap()
+        val artifactMessages = if (deferSlideTimeline && state.messages.size > 16) {
+            state.messages.subList(state.messages.size - 16, state.messages.size)
         } else {
-            assistantArtifactMemo.resolve(
-                messages = state.messages,
-                trailingTurnWorking = trailingTurnWorking,
-                activeRunId = state.activeRunId,
-                runs = state.runs,
-                drawsInline = drawsInlineArtifacts,
-            )
+            state.messages
         }
+        assistantArtifactMemo.resolve(
+            messages = artifactMessages,
+            trailingTurnWorking = trailingArtifactTurnActive,
+            activeRunId = state.activeRunId,
+            runs = state.runs,
+            drawsInline = drawsInlineArtifacts,
+        )
+    }
+    val trailingArtifactAnchorId = remember(state.messages, assistantTurnArtifacts) {
+        state.messages.lastOrNull { it.role == "assistant" && assistantTurnArtifacts[it.id]?.isNotEmpty() == true }?.id
+    }
+    val trailingArtifactFileCount = trailingArtifactAnchorId?.let { assistantTurnArtifacts[it]?.size } ?: 0
+    val artifactFollowMounted = remember(list) { booleanArrayOf(false) }
+    remember(trailingArtifactAnchorId, trailingArtifactFileCount) {
+        if (!artifactFollowMounted[0]) {
+            artifactFollowMounted[0] = true
+        } else if (!deferLazyMount && trailingArtifactFileCount > 0 && followingState.value && !showJumpToLatest && !awaitingRows[0]) {
+            autoFollowSignals.trySend(Unit)
+        }
+        Unit
     }
     val conversationStartingLabel = resolveStartingLabelText(compactionUi.isCompacting, providerStartingUi)
     val sharedAnimations = rememberSharedConversationAnimations(
@@ -6915,31 +6935,6 @@ private fun PrewarmTimelineDuringSlideEffect(
     }
 }
 
-/**
- * Keeps artifact scanning disabled during slide-in (`deferSlideTimeline == true`) and delays it by
- * one frame (`withFrameNanos`) right after `deferSlideTimeline` flips from `true` -> `false` so
- * `LazyColumn`'s cold-mount frame spends zero main-thread time scanning deliverable patterns.
- * When initially mounted with `deferSlideTimeline == false` (tests, two-pane desktop/tablet),
- * returns `true` immediately without deferral.
- */
-@Composable
-private fun rememberArtifactsReadyAfterSlide(
-    envId: String?,
-    composerKey: String?,
-    deferSlideTimeline: Boolean,
-): Boolean {
-    var ready by remember(envId, composerKey) { mutableStateOf(!deferSlideTimeline) }
-    LaunchedEffect(envId, composerKey, deferSlideTimeline) {
-        if (deferSlideTimeline) {
-            ready = false
-        } else if (!ready) {
-            withFrameNanos { }
-            ready = true
-        }
-    }
-    return ready
-}
-
 @Composable
 private fun rememberCompactionUi(
     enabled: Boolean,
@@ -6960,7 +6955,7 @@ private fun rememberCompactionUi(
 
 @Composable
 private fun rememberDockedTodo(
-    enabled: Boolean,
+    deferSlideSlice: Boolean,
     userFpMemo: UserMessagesFingerprintMemo,
     draft: ThreadDraft?,
     activities: List<ToolActivity>,
@@ -6968,10 +6963,19 @@ private fun rememberDockedTodo(
     activeRunId: String?,
     runs: List<ConversationRun>,
 ): ToolActivity? {
-    if (!enabled) return null
-    val userFp = userFpMemo.resolve(messages)
-    return remember(draft, activities, userFp, activeRunId, runs) {
-        if (draft != null) null else resolveDockedTodoActivity(activities, messages, activeRunId, runs)
+    val activityScope = if (deferSlideSlice && activities.size > 32) {
+        activities.subList(activities.size - 32, activities.size)
+    } else {
+        activities
+    }
+    val messageScope = if (deferSlideSlice && messages.size > 16) {
+        messages.subList(messages.size - 16, messages.size)
+    } else {
+        messages
+    }
+    val userFp = if (deferSlideSlice) messageScope.size.toLong() else userFpMemo.resolve(messageScope)
+    return remember(deferSlideSlice, draft, activityScope, userFp, activeRunId, runs) {
+        if (draft != null) null else resolveDockedTodoActivity(activityScope, messageScope, activeRunId, runs)
     }
 }
 

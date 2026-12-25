@@ -246,4 +246,18 @@ class PresentationCoalescingTest {
             assertEquals(1, h.derived.get())
         }
     }
+
+    @Test fun concurrentTailRequestsAtFrameExitNeverStrandDirtySource() = runBlocking {
+        Harness(window = 0).use { h ->
+            repeat(300) { round ->
+                val base = round * 2 + 1
+                h.push(base)
+                // Race a second push right as the 0ms worker finishes publishing `base` and exits its loop.
+                kotlinx.coroutines.yield()
+                h.push(base + 1)
+                h.settle()
+                assertEquals(base + 1, synchronized(h.lock) { h.published.last() })
+            }
+        }
+    }
 }

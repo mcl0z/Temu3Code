@@ -237,30 +237,57 @@ internal class FramePresenter<S : Any, D>(
     private suspend fun frames(firstWait: Long) {
         val self = kotlin.coroutines.coroutineContext[Job]
         var wait = firstWait
+        var failedFrame = false
         try {
             while (true) {
                 if (wait > 0) delay(wait)
                 val source = synchronized(lock) {
                     if (job !== self) return
                     dirty = false
-                    capture() ?: return
+                    val captured = capture()
+                    if (captured == null) {
+                        job = null
+                        return
+                    }
+                    captured
                 }
                 val derived = try { derive(source) } catch (error: CancellationException) { throw error } catch (error: Exception) {
                     // A derivation that throws publishes nothing; the client repairs the source, and its next request retries.
-                    synchronized(lock) { if (job === self) failed(source, error) }
+                    synchronized(lock) {
+                        if (job === self) {
+                            failedFrame = true
+                            job = null
+                            failed(source, error)
+                        }
+                    }
                     return
                 }
                 synchronized(lock) {
                     if (job !== self) return
                     // A throwing publish must not escape into the client's scope (it would cancel it); it is a failed frame.
-                    try { publish(source, derived) } catch (error: CancellationException) { throw error } catch (error: Exception) { failed(source, error); return }
-                    if (!dirty || paused) return
+                    try {
+                        publish(source, derived)
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        failedFrame = true
+                        job = null
+                        failed(source, error)
+                        return
+                    }
+                    if (!dirty || paused) {
+                        job = null
+                        return
+                    }
                 }
                 wait = windowMillis
             }
         } finally {
-            // However the loop ends (done, stale, a throwing publish, cancellation), a current job no longer runs.
-            synchronized(lock) { if (job === self) job = null }
+            // Clear `job` if cancelled mid-flight, and rescue any tail `request()` that raced with an orderly exit.
+            synchronized(lock) {
+                if (job === self) job = null
+                if (!failedFrame && dirty && !paused && job == null) start(0)
+            }
         }
     }
 }

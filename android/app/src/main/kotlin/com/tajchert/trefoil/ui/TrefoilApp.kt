@@ -2558,16 +2558,30 @@ fun TrefoilApp(
                                 mutableStateOf(
                                     target != ShellRoute.Conversation ||
                                         animationsOff ||
-                                        itemTransition.currentState == androidx.compose.animation.EnterExitState.Visible,
+                                        itemTransition.currentState == androidx.compose.animation.EnterExitState.Visible ||
+                                        (!itemTransition.isRunning && itemTransition.targetState == androidx.compose.animation.EnterExitState.Visible),
                                 )
                             }
                             if (!detailPushSettled) {
-                                LaunchedEffect(target, animationsOff, itemTransition, itemVisibility) {
-                                    snapshotFlow {
-                                        itemTransition.currentState == androidx.compose.animation.EnterExitState.Visible ||
-                                            itemVisibility.value >= 0.97f
-                                    }.first { it }
+                                // Eagerly read itemVisibility during composition so Compose's DeferredAnimation attaches
+                                // to itemTransition on frame 0 even on non-backdrop themes where only draw modifiers read it.
+                                val currentVisibility = itemVisibility.value
+                                if (currentVisibility >= 0.97f ||
+                                    itemTransition.currentState == androidx.compose.animation.EnterExitState.Visible ||
+                                    (!itemTransition.isRunning && itemTransition.targetState == androidx.compose.animation.EnterExitState.Visible)
+                                ) {
                                     detailPushSettled = true
+                                } else {
+                                    LaunchedEffect(target, animationsOff, itemTransition, itemVisibility) {
+                                        withTimeoutOrNull(240L) {
+                                            snapshotFlow {
+                                                itemTransition.currentState == androidx.compose.animation.EnterExitState.Visible ||
+                                                    (!itemTransition.isRunning && itemTransition.targetState == androidx.compose.animation.EnterExitState.Visible) ||
+                                                    itemVisibility.value >= 0.97f
+                                            }.first { it }
+                                        }
+                                        detailPushSettled = true
+                                    }
                                 }
                             }
                             val bgMod = if (target == ShellRoute.Conversation) Modifier else Modifier.background(c.screenBg)
