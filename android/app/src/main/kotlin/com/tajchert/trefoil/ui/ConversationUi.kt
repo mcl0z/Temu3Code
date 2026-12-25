@@ -981,19 +981,31 @@ internal fun Conversation(
             if (pendingSentEcho === echo) pendingSentEcho = null
         }
     }
-    val sendStarting = rememberSendStartingBridge(
+    val effectiveOptimisticStartsTurn = if (submitted != null) submittedStartsTurn else (pendingSentEcho?.startsTurn ?: submittedStartsTurn)
+    val sendStartingBridge = rememberSendStartingBridge(
         submitted = (submitted != null || pendingSentEcho != null) && !uploadingSubmittedAttachments,
+        startsTurn = effectiveOptimisticStartsTurn,
         activeRunId = state.activeRunId,
         hasRequests = state.requests.isNotEmpty(),
         error = state.error,
         assistantMessageCount = rememberAssistantMessageCount(!deferSlideTimeline, currentEnvId, composerKey, state.messages),
         scopeKey = "$currentEnvId:$composerKey",
     )
-    val providerStartingUi = remember(activeRun, sendStarting, fallbackInstanceId, state.providers, uploadingSubmittedAttachments) {
-        if (uploadingSubmittedAttachments) null else resolveProviderStartingUi(activeRun, sendStarting, fallbackInstanceId, state.providers)
+    val sendStarting = sendStartingBridge.active
+    val hasWarmProviderSession = state.runs.isNotEmpty() &&
+        !(submitted != null && submittedFreshContext) &&
+        pendingSentEcho?.freshContext != true
+    val providerStartingUi = remember(activeRun, sendStarting, fallbackInstanceId, state.providers, uploadingSubmittedAttachments, hasWarmProviderSession) {
+        if (uploadingSubmittedAttachments) null
+        else resolveProviderStartingUi(
+            activeRun = activeRun,
+            sendBusy = sendStarting,
+            fallbackInstanceId = fallbackInstanceId,
+            providers = state.providers,
+            hasWarmSession = hasWarmProviderSession,
+        )
     }
     val optimisticDeliveryStatus = if (submitted != null) UserMessageDeliveryStatus.Sending else UserMessageDeliveryStatus.SentToServer
-    val effectiveOptimisticStartsTurn = if (submitted != null) submittedStartsTurn else (pendingSentEcho?.startsTurn ?: submittedStartsTurn)
     val optimisticMessage = remember(submitted, submittedAt, submittedFreshContext, submissionId, pendingSentEcho, state.messages, state.queuedMessages, idsAtSend) {
         val pending = submitted?.takeIf { it.isNotBlank() }
         if (pending != null) {
@@ -1633,6 +1645,7 @@ internal fun Conversation(
                         state.activeRunId,
                         streaming,
                         providerStartingUi,
+                        sendStarting,
                         uploadingAttachmentStatusLabel,
                         entries,
                         liveTurn.thinkingLabel,
@@ -1649,6 +1662,7 @@ internal fun Conversation(
                             thinkingLabel = liveTurn.thinkingLabel,
                             providerSubagent = providerSubagent,
                             uploadingAttachmentsLabel = uploadingAttachmentStatusLabel,
+                            sendStarting = sendStarting,
                         )
                     }
                     val userDeliveryStatusMemo = remember(currentEnvId, composerKey) { UserMessageDeliveryStatusMemo() }
@@ -1672,15 +1686,15 @@ internal fun Conversation(
                     }
                     val threadShareTitle = remember(thread) { threadTitleOf(thread) }
                     val optimisticStartsTurn = optimisticMessage != null && effectiveOptimisticStartsTurn
-                    val preallocateWorkingHeader = optimisticStartsTurn &&
+                    val preallocateWorkingHeader = (optimisticStartsTurn || (sendStarting && sendStartingBridge.startsTurn)) &&
                         !uploadingSubmittedAttachments &&
                         state.activeRunId == null &&
                         !compactionUi.isCompacting &&
                         draft == null
                     val headerAt = remember(liveTurn.headerIndex, window.hiddenCount, shown.size, optimisticStartsTurn, preallocateWorkingHeader) {
                         if (preallocateWorkingHeader) {
-                            // Mount WorkingTurnHeader on frame 0 alongside the turn-starting optimistic bubble
-                            // so `activeRunId` arriving ~180ms later causes 0px vertical list displacement.
+                            // Hold WorkingTurnHeader continuously across the gap between `sendAccepted` clearing
+                            // `optimisticMessage` and `activeRunId` arriving so the list never dips or remounts.
                             shown.size
                         } else {
                             liveTurn.headerIndex?.let { idx ->
@@ -1724,9 +1738,9 @@ internal fun Conversation(
                     val canInteractRequests = !readOnly && rawState.canWriteThreads
                     val connectedNow = state.connection == ConnectionStatus.Connected
                     val offlineEmptyNow = conversationOfflineEmpty(state, isDraft = draft != null)
-                    val headerKeyBase = if (headerAt != null) {
-                        state.activeRunId?.let(::workingHeaderKey)?.takeIf { key -> entries.none { it.key == key } } ?: "working-header"
-                    } else null
+                    // Keep a single stable LazyColumn key across preallocation (`activeRunId == null`) and live run
+                    // handover (`activeRunId != null`) so LazyColumn never tears down and replays WorkingTurnHeader.
+                    val headerKeyBase = if (headerAt != null) "working-header" else null
                     val uniqueKeys = rememberTimelineUniqueKeys(
                         enabled = true,
                         shownBefore = shownBefore,
@@ -1935,8 +1949,9 @@ internal fun Conversation(
                             val headerKey = uniqueKeys.header ?: "working-header"
                             val headerTop = if (hasVisibleBefore || optimisticPreHeader != null) 18.dp else 0.dp
                             val headerBottom = if (hasVisibleAfter || optimisticPostTurn != null || liveTurn.orphanSubagents.isNotEmpty() || liveTurn.thinkingLabel != null || unifiedLiveStatus != null || backgroundWork != null || state.requests.isNotEmpty()) 14.dp else 0.dp
-                            val headerStartingLabel = if (preallocateWorkingHeader) null else conversationStartingLabel
-                            item(key = headerKey, contentType = "working-header") { Box(Modifier.padding(top = headerTop, bottom = headerBottom)) { ProseBlock { WorkingTurnHeader(turnStartedAt, startingLabel = headerStartingLabel, lowPower = isWatchMode) } } }
+                            // Keep WorkingTurnHeader as a calm "Working…" -> "Working for 0s" divider; provider-starting
+                            // branding lives exclusively in the ThinkingRow directly below, preventing duplicate labels & flips.
+                            item(key = headerKey, contentType = "working-header") { Box(Modifier.padding(top = headerTop, bottom = headerBottom)) { ProseBlock { WorkingTurnHeader(turnStartedAt, startingLabel = null, lowPower = isWatchMode) } } }
                             itemsIndexed(shownAfter, key = { idx, _ -> uniqueKeys.after[idx] }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
                                 if (entry is ConversationEntry.Message) {
                                     val isAssistant = entry.message.role == "assistant"
@@ -5093,21 +5108,31 @@ private fun resolveOptimisticHandoff(
  * Bridges the short gap between server send-ACK clearing `submitted` and the new `activeRunId` arriving,
  * preventing the trailing `ThinkingRow` from flashing out and immediately re-entering.
  */
+private data class SendStartingBridgeState(
+    val active: Boolean,
+    val startsTurn: Boolean,
+)
+
 @Composable
 private fun rememberSendStartingBridge(
     submitted: Boolean,
+    startsTurn: Boolean,
     activeRunId: String?,
     hasRequests: Boolean,
     error: String?,
     assistantMessageCount: Int,
     scopeKey: String,
-): Boolean {
+): SendStartingBridgeState {
     var bridged by remember(scopeKey) { mutableStateOf(false) }
+    var bridgedStartsTurn by remember(scopeKey) { mutableStateOf(true) }
     var baselineAssistantCount by remember(scopeKey) { mutableStateOf(assistantMessageCount) }
     val rawStarting = submitted && activeRunId == null && !hasRequests
-    if (rawStarting && !bridged) {
-        bridged = true
-        baselineAssistantCount = assistantMessageCount
+    if (rawStarting) {
+        if (!bridged) {
+            bridged = true
+            baselineAssistantCount = assistantMessageCount
+        }
+        bridgedStartsTurn = startsTurn
     }
     LaunchedEffect(rawStarting, activeRunId, hasRequests, error, assistantMessageCount, scopeKey) {
         if (rawStarting) return@LaunchedEffect
@@ -5115,11 +5140,15 @@ private fun rememberSendStartingBridge(
         if (activeRunId != null || hasRequests || error != null || assistantMessageCount > baselineAssistantCount) {
             bridged = false
         } else {
-            delay(1_200L)
+            delay(2_500L)
             bridged = false
         }
     }
-    return rawStarting || (bridged && activeRunId == null && !hasRequests && error == null)
+    val active = rawStarting || (bridged && activeRunId == null && !hasRequests && error == null)
+    return SendStartingBridgeState(
+        active = active,
+        startsTurn = if (rawStarting) startsTurn else bridgedStartsTurn,
+    )
 }
 
 /** Narrow-parameter leaf for timeline message rows so streaming/run churn skips all settled history rows. */
@@ -5161,6 +5190,7 @@ private fun TimelineMessageEntryItem(
                     shareTitle = shareTitle,
                     deferArtifacts = deferArtifacts,
                     overrideArtifactFiles = overrideArtifactFiles,
+                    freshAssistantEntrance = entranceStyle == MessageEntranceStyle.AssistantReply,
                 )
             }
         }
@@ -5370,6 +5400,7 @@ private fun resolveConversationLiveStatus(
     thinkingLabel: String?,
     providerSubagent: Boolean,
     uploadingAttachmentsLabel: String? = null,
+    sendStarting: Boolean = false,
 ): LiveStatusSnapshot? {
     if (compacting || turnEnded || hasRequests) return null
     val lastActivities = entries.lastOrNull() as? ConversationEntry.Activities
@@ -5391,7 +5422,9 @@ private fun resolveConversationLiveStatus(
         )
         activeRunId == null -> providerStartingUi?.let {
             LiveStatusSnapshot(label = it.label, icon = TfIcons.Reasoning, providerDriver = it.driver)
-        }
+        } ?: if (sendStarting) {
+            LiveStatusSnapshot(label = l10n("Thinking", "思考中"), icon = TfIcons.Reasoning)
+        } else null
         providerStartingUi != null -> LiveStatusSnapshot(
             label = providerStartingUi.label,
             icon = TfIcons.Reasoning,
@@ -7437,6 +7470,7 @@ private val TIMELINE_RESERVED_KEYS: Set<String> = setOf(
     "synthetic-compacting",
     "thinking",
     "background-work",
+    "working-header",
     "bottom",
 )
 

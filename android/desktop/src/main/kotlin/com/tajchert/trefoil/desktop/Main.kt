@@ -1112,7 +1112,7 @@ private fun DesktopAppContent(
             appVersionLabel = System.getProperty("jpackage.app-version")
                 ?.takeIf { it.isNotBlank() }
                 ?.let { if (it.startsWith("v")) it else "v$it" }
-                ?: "v0.42.3",
+                ?: "v0.42.4",
         )
     }
 

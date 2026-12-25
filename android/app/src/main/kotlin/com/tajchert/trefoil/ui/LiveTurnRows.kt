@@ -136,13 +136,15 @@ internal fun providerStartingLabel(phase: String?, driverName: String?): String 
 /**
  * 解析当前轮次是否处于原版 `providerStarting` 阶段：
  * 1) 服务端 `activeRun.providerStarting == true`（尚未开启 providerTurn，或处于插件/MCP/钩子等启动阶段且未产出输出）；
- * 2) 客户端刚点发送（[sendBusy] == true）但服务端尚未下发活跃 run，此时立即展示即将启动的供应商而非“处理中”。
+ * 2) 客户端在冷会话中刚点发送（[sendBusy] == true && ![hasWarmSession]）但服务端尚未下发活跃 run，此时立即展示即将启动的供应商；
+ *    若当前会话已热启动过（[hasWarmSession] == true），则跳过 120ms 的假“正在启动”闪切，直接稳定进入“思考中”。
  */
 internal fun resolveProviderStartingUi(
     activeRun: ConversationRun?,
     sendBusy: Boolean,
     fallbackInstanceId: String?,
     providers: List<ProviderInstance>,
+    hasWarmSession: Boolean = false,
 ): ProviderStartingUi? {
     fun buildUi(instanceId: String?, explicitDriver: String?, phase: String?): ProviderStartingUi {
         val matched = instanceId?.let { id -> providers.firstOrNull { it.instanceId == id } }
@@ -160,7 +162,7 @@ internal fun resolveProviderStartingUi(
             phase = activeRun.providerStartupPhase,
         )
     }
-    if (sendBusy && activeRun == null) {
+    if (sendBusy && activeRun == null && !hasWarmSession) {
         return buildUi(
             instanceId = fallbackInstanceId,
             explicitDriver = null,
@@ -179,14 +181,12 @@ internal fun resolveProviderStartingUi(
 internal fun WorkingTurnHeader(startedAt: Long?, startingLabel: String? = null, lowPower: Boolean = false) {
     val c = Tf.colors
     val animateEntrance = !lowPower && LocalWatchConversationChrome.current == null && !rememberAnimationsOff()
-    val threadScope = LocalActiveThreadId.current.orEmpty()
-    val headerEntranceKey = remember(threadScope, startedAt) {
-        if (startedAt != null) "working-header:$threadScope:$startedAt" else null
-    }
+    // Never key on `startedAt`: when `startedAt` transitions from `null` to an epoch timestamp ~180ms after send,
+    // the already-mounted header must stay rock-steady in place rather than replaying a second entrance bounce.
     Column(
         Modifier
             .fillMaxWidth()
-            .riseFromBottomEntrance(enabled = animateEntrance, offsetDp = 14.dp, durationMs = 180, entranceKey = headerEntranceKey)
+            .riseFromBottomEntrance(enabled = animateEntrance, offsetDp = 4.dp, durationMs = 200, startScale = 1f)
             .testTag("working-header"),
     ) {
         Row(Modifier.fillMaxWidth().heightIn(min = 32.dp).padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -245,7 +245,7 @@ internal fun ThinkingRow(
         Modifier
             .fillMaxWidth()
             .heightIn(min = 32.dp)
-            .riseFromBottomEntrance(enabled = animateEntrance, offsetDp = 12.dp, durationMs = 170)
+            .riseFromBottomEntrance(enabled = animateEntrance, offsetDp = 4.dp, durationMs = 200, startScale = 1f)
             .testTag("thinking-row")
             .semantics(mergeDescendants = true) {}
             .padding(vertical = 4.dp),

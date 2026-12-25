@@ -52,8 +52,8 @@ import kotlin.math.roundToInt
 /** 常态流光循环周期（毫秒）。 */
 internal const val LIVE_STATUS_SHIMMER_CYCLE_MS = 1_650
 
-/** 状态切换扫光过渡时长（毫秒）：让流光清晰地从左向右划过并带出新状态，避免瞬间跳变。 */
-internal const val LIVE_STATUS_WIPE_DURATION_MS = 680
+/** 状态切换柔和交叉溶解时长（毫秒）：避免两串文本硬切拼接或长时间重影。 */
+internal const val LIVE_STATUS_WIPE_DURATION_MS = 260
 
 /** 常态循环中光带实际扫过内容的占比，末尾留出短暂停歇以保持自然呼吸节奏。 */
 private const val SHIMMER_ACTIVE_FRACTION = 0.80f
@@ -328,7 +328,7 @@ internal fun LiveStatusShimmerRow(
         startedGenerationState.intValue = gen
         wipeAnim.animateTo(
             targetValue = 1f,
-            animationSpec = tween(durationMillis = LIVE_STATUS_WIPE_DURATION_MS, easing = LinearEasing),
+            animationSpec = tween(durationMillis = LIVE_STATUS_WIPE_DURATION_MS, easing = FastOutSlowInEasing),
         )
         val completed = completeLiveStatusWipe(stateHolder.value, gen)
         if (completed != stateHolder.value) {
@@ -462,22 +462,14 @@ internal fun LiveStatusShimmerRow(
     Layout(
         content = {
             if (activePrevious != null) {
-                // 旧状态仅做视觉过渡残影，屏蔽语义避免重复播报或干扰文本断言
+                // 旧状态仅做柔和交叉淡出与微上浮残影，屏蔽语义避免重复播报或干扰文本断言
                 Box(
                     Modifier
                         .clearAndSetSemantics {}
-                        .drawWithCache {
-                            val minBandWidthPx = 72.dp.toPx()
-                            onDrawWithContent {
-                                val totalW = sharedBounds.widthPx
-                                val band = shimmerBandWidthPx(totalW, minBandWidthPx)
-                                val sweepX = shimmerSweepCenterX(totalW, band, readWipeProgress())
-                                if (sweepX < totalW) {
-                                    clipRect(left = sweepX.coerceIn(0f, size.width)) {
-                                        this@onDrawWithContent.drawContent()
-                                    }
-                                }
-                            }
+                        .graphicsLayer {
+                            val p = readWipeProgress().coerceIn(0f, 1f)
+                            alpha = (1f - p) * (1f - p * 0.35f)
+                            translationY = -p * 2.dp.toPx()
                         },
                 ) {
                     LiveStatusRowContent(
@@ -495,21 +487,14 @@ internal fun LiveStatusShimmerRow(
                 }
             }
             Box(
-                Modifier.drawWithCache {
-                    val minBandWidthPx = 72.dp.toPx()
-                    onDrawWithContent {
-                        if (hasPrevious) {
-                            val totalW = sharedBounds.widthPx
-                            val band = shimmerBandWidthPx(totalW, minBandWidthPx)
-                            val sweepX = shimmerSweepCenterX(totalW, band, readWipeProgress())
-                            if (sweepX > 0f) {
-                                clipRect(right = sweepX.coerceIn(0f, size.width)) {
-                                    this@onDrawWithContent.drawContent()
-                                }
-                            }
-                        } else {
-                            drawContent()
-                        }
+                Modifier.graphicsLayer {
+                    if (hasPrevious) {
+                        val p = readWipeProgress().coerceIn(0f, 1f)
+                        alpha = p
+                        translationY = (1f - p) * 2.dp.toPx()
+                    } else {
+                        alpha = 1f
+                        translationY = 0f
                     }
                 },
             ) {

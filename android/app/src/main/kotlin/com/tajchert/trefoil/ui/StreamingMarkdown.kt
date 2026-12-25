@@ -24,11 +24,11 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
-private val STREAMING_BLOCK_OFFSET_Y_DP = 14.dp
-private const val STREAMING_FEATHER_CHARS = 10f
-private const val STREAMING_BASE_CHARS_PER_SEC = 34f
-private const val STREAMING_CATCHUP_GAIN = 7.5f
-private const val STREAMING_MAX_CHARS_PER_SEC = 900f
+private val STREAMING_BLOCK_OFFSET_Y_DP = 5.dp
+private const val STREAMING_FEATHER_CHARS = 16f
+private const val STREAMING_BASE_CHARS_PER_SEC = 52f
+private const val STREAMING_CATCHUP_GAIN = 9.0f
+private const val STREAMING_MAX_CHARS_PER_SEC = 960f
 private const val STREAMING_MAX_TAIL_FADE_BASE_LENGTH = 4_000
 
 /**
@@ -313,13 +313,17 @@ internal fun rememberStreamingAnnotatedString(
     base: AnnotatedString,
     active: Boolean,
     textColor: Color = Tf.colors.text,
+    revealFromStartOnMount: Boolean = false,
 ): AnnotatedString {
     val currentText = base.text
     val latestTextState = rememberUpdatedState(currentText)
-    var revealHead by remember { mutableFloatStateOf(currentText.length.toFloat() + STREAMING_FEATHER_CHARS) }
+    val startFromZero = remember { revealFromStartOnMount && active && currentText.isNotEmpty() && currentText.length <= STREAMING_MAX_TAIL_FADE_BASE_LENGTH }
+    var revealHead by remember {
+        mutableFloatStateOf(if (startFromZero) 0f else currentText.length.toFloat() + STREAMING_FEATHER_CHARS)
+    }
     val tracking = remember {
         object {
-            var lastText: String = currentText
+            var lastText: String = if (startFromZero) "" else currentText
         }
     }
 

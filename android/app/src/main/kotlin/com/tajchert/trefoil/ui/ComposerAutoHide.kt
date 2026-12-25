@@ -162,7 +162,9 @@ internal fun newlyAppendedMessageStyles(
 ): Map<String, MessageEntranceStyle> {
     if (!hadInitialSnapshot && !expectingSend) return emptyMap()
     if (entries.isEmpty()) return emptyMap()
-    val tailStart = (entries.size - 2).coerceAtLeast(0)
+    // Scan the last 6 entries so a fresh assistant message accompanied by parallel tool activities in the
+    // same frame still receives its smooth [MessageEntranceStyle.AssistantReply] entrance.
+    val tailStart = (entries.size - 6).coerceAtLeast(0)
     return buildMap {
         for (i in tailStart until entries.size) {
             val entry = entries[i]
@@ -190,8 +192,8 @@ private val USER_SEND_OFFSET_Y_DP = 54.dp
 private val USER_SEND_OFFSET_X_DP = (-48).dp
 private const val USER_SEND_START_SCALE = 0.90f
 private const val USER_SEND_START_ALPHA = 0.74f
-private val ASSISTANT_REPLY_OFFSET_Y_DP = 34.dp
-private const val ASSISTANT_REPLY_DURATION_MS = 240
+private val ASSISTANT_REPLY_OFFSET_Y_DP = 5.dp
+private const val ASSISTANT_REPLY_DURATION_MS = 200
 
 /**
  * Pure GPU-layer entrance for freshly appended timeline messages:
@@ -285,11 +287,8 @@ internal fun SentMessageReveal(
                     this.alpha = (USER_SEND_START_ALPHA + (1f - USER_SEND_START_ALPHA) * py).coerceIn(0f, 1f)
                 }
                 MessageEntranceStyle.AssistantReply -> {
+                    // Calm, zero-scale-distortion micro-lift aligned with Claude/Streamdown prose appearance.
                     translationY = (1f - p) * replyOffsetY
-                    val s = 0.965f + 0.035f * p
-                    scaleX = s
-                    scaleY = s
-                    transformOrigin = TransformOrigin(0.5f, 1f)
                     this.alpha = replyAlpha.value
                 }
             }

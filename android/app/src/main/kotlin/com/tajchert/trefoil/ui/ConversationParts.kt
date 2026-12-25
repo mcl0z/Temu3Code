@@ -369,6 +369,7 @@ internal fun MessageRow(
     shareTitle: String? = null,
     deferArtifacts: Boolean = false,
     overrideArtifactFiles: List<RemoteFileReference>? = null,
+    freshAssistantEntrance: Boolean = false,
 ) {
     val c = Tf.colors
     val user = message.role == "user"
@@ -415,7 +416,13 @@ internal fun MessageRow(
                 )
             }
         } else {
-            MarkdownContent(shownText, Modifier.fillMaxWidth(), streaming = message.streaming, streamingId = message.id)
+            MarkdownContent(
+                text = shownText,
+                modifier = Modifier.fillMaxWidth(),
+                streaming = message.streaming,
+                streamingId = message.id,
+                freshEntrance = freshAssistantEntrance,
+            )
         }
         MessageFileCards(
             message = message,

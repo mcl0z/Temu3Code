@@ -744,7 +744,7 @@ internal fun Modifier.riseFromBottomEntrance(
     var settled by remember(entranceKey) { mutableStateOf(false) }
     if (settled) return this
     val progress = remember(entranceKey) { Animatable(0f) }
-    val alpha = remember(entranceKey) { Animatable(0.25f) }
+    val alpha = remember(entranceKey) { Animatable(0f) }
     val offsetPx = with(LocalDensity.current) { offsetDp.toPx() }
     LaunchedEffect(entranceKey) {
         coroutineScope {

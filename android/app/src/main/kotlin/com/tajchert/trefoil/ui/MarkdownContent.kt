@@ -1007,23 +1007,31 @@ internal fun MarkdownContent(
     renderDepth: Int = 0,
     textColor: Color = Color.Unspecified,
     baseTextStyle: androidx.compose.ui.text.TextStyle? = null,
+    freshEntrance: Boolean = false,
 ) {
     val reducedMotion = rememberAnimationsOff()
     val textAtMount = remember(streamingId) { text }
     val remounted = remember(streamingId) { streamingId != null && ShownStreamingIds.has(streamingId) }
-    LaunchedEffect(streaming, streamingId) {
-        if (streaming && streamingId != null) ShownStreamingIds.mark(streamingId)
+    val entranceArmedProvider = LocalConversationEntranceArmed.current
+    val liveArmedAtMount = remember(streamingId) { entranceArmedProvider?.invoke() != false }
+    val freshLiveMount = remember(streamingId) {
+        !reducedMotion && !remounted && liveArmedAtMount && (streaming || (freshEntrance && text.length in 1..800))
+    }
+    LaunchedEffect(streaming, freshLiveMount, streamingId) {
+        if ((streaming || freshLiveMount) && streamingId != null) ShownStreamingIds.mark(streamingId)
     }
 
     val nodes = rememberStreamingMarkdownNodes(text = text, streaming = streaming)
-    val initialNodeCount = remember(streamingId) { if (textAtMount.isEmpty()) 0 else nodes.size }
+    val initialNodeCount = remember(streamingId) {
+        if (textAtMount.isEmpty() || freshLiveMount) 0 else nodes.size
+    }
     val streamingAnimActive = shouldAnimateStreaming(
         streaming = streaming,
         reducedMotion = reducedMotion,
         remounted = remounted,
         text = text,
         textAtMount = textAtMount,
-    )
+    ) || freshLiveMount
 
     SelectionContainer(modifier) {
         Column(verticalArrangement = Arrangement.spacedBy(if (textColor != Color.Unspecified) 8.dp else 10.dp)) {
@@ -1031,12 +1039,14 @@ internal fun MarkdownContent(
                 key(index) {
                     val isNewBlock = index >= initialNodeCount
                     val isLastBlock = index == nodes.lastIndex
+                    val animateTail = streamingAnimActive && (isLastBlock || (freshLiveMount && isNewBlock))
                     StreamingBlockReveal(animate = streamingAnimActive && isNewBlock) {
                         MdNodeView(
                             node = node,
                             streaming = streaming,
-                            trackTail = streaming && isLastBlock,
-                            tailFadeActive = streamingAnimActive && isLastBlock,
+                            trackTail = (streaming && isLastBlock) || animateTail,
+                            tailFadeActive = animateTail,
+                            revealFromStart = isNewBlock && streamingAnimActive,
                             renderDepth = renderDepth,
                             textColor = textColor,
                             baseTextStyle = baseTextStyle,
@@ -1054,8 +1064,16 @@ private fun rememberOptionalTailText(
     trackTail: Boolean,
     tailFadeActive: Boolean,
     textColor: Color,
+    revealFromStart: Boolean = false,
 ): AnnotatedString =
-    if (trackTail) rememberStreamingAnnotatedString(base, active = tailFadeActive, textColor = textColor) else base
+    if (trackTail) {
+        rememberStreamingAnnotatedString(
+            base = base,
+            active = tailFadeActive,
+            textColor = textColor,
+            revealFromStartOnMount = revealFromStart,
+        )
+    } else base
 
 @Composable
 private fun MdNodeView(
@@ -1063,6 +1081,7 @@ private fun MdNodeView(
     streaming: Boolean = false,
     trackTail: Boolean = false,
     tailFadeActive: Boolean = false,
+    revealFromStart: Boolean = false,
     renderDepth: Int = 0,
     textColor: Color = Color.Unspecified,
     baseTextStyle: androidx.compose.ui.text.TextStyle? = null,
@@ -1107,17 +1126,17 @@ private fun MdNodeView(
             } else {
                 when (node.level) { 1 -> 21; 2 -> 19; 3 -> 17; else -> 15 }
             }
-            val headingText = rememberOptionalTailText(rememberInline(node.text, (size - 2).sp, mutedTone = mutedTone), trackTail, tailFadeActive, bodyColor)
+            val headingText = rememberOptionalTailText(rememberInline(node.text, (size - 2).sp, mutedTone = mutedTone), trackTail, tailFadeActive, bodyColor, revealFromStart = revealFromStart)
             val headingWeight = adjustFontWeight(FontWeight.SemiBold, LocalFontWeightOffset.current)
             Text(headingText, prose, style = bodyStyle.copy(fontSize = size.sp, lineHeight = (size + 7).sp, fontWeight = headingWeight), color = bodyColor)
         }
-        is MdNode.Paragraph -> Text(rememberOptionalTailText(rememberInline(node.text, codeSize = codeSizeSp.sp, mutedTone = mutedTone), trackTail, tailFadeActive, bodyColor), prose, style = bodyStyle, color = bodyColor)
+        is MdNode.Paragraph -> Text(rememberOptionalTailText(rememberInline(node.text, codeSize = codeSizeSp.sp, mutedTone = mutedTone), trackTail, tailFadeActive, bodyColor, revealFromStart = revealFromStart), prose, style = bodyStyle, color = bodyColor)
         is MdNode.Image -> MdImage(node, prose)
         MdNode.Rule -> Box(prose.fillMaxWidth().padding(vertical = 4.dp).height(1.dp).background(c.line))
         is MdNode.Quote -> {
             val barColor = c.line
             Text(
-                rememberOptionalTailText(rememberInline(node.text, codeSize = codeSizeSp.sp, mutedTone = mutedTone), trackTail, tailFadeActive, quoteColor),
+                rememberOptionalTailText(rememberInline(node.text, codeSize = codeSizeSp.sp, mutedTone = mutedTone), trackTail, tailFadeActive, quoteColor, revealFromStart = revealFromStart),
                 prose
                     .drawBehind {
                         val barWidth = 3.dp.toPx()
@@ -1147,6 +1166,7 @@ private fun MdNodeView(
                         mutedTone = mutedTone,
                         trackTail = trackTail && isLastItem,
                         tailFadeActive = tailFadeActive && isLastItem,
+                        revealFromStart = revealFromStart,
                     )
                 }
             }
@@ -1167,6 +1187,7 @@ private fun MdListItemRow(
     mutedTone: Boolean,
     trackTail: Boolean,
     tailFadeActive: Boolean,
+    revealFromStart: Boolean = false,
 ) {
     val c = Tf.colors
     Row(Modifier.padding(start = (item.depth * 20).dp), verticalAlignment = Alignment.Top) {
@@ -1191,6 +1212,7 @@ private fun MdListItemRow(
             trackTail = trackTail,
             tailFadeActive = tailFadeActive,
             textColor = itemColor,
+            revealFromStart = revealFromStart,
         )
         Text(itemText, Modifier.weight(1f), style = bodyStyle, color = itemColor)
     }
