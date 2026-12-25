@@ -913,7 +913,7 @@ private fun FileDiffDetailSection(
     ultraNarrow: Boolean,
 ) {
     val c = Tf.colors
-    val stats = remember(activity.diffStr) { diffStats(activity.diffStr) }
+    val stats = remember(activity) { fileChangeStats(activity) }
     Row(
         Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -974,6 +974,19 @@ private fun FileDiffDetailSection(
                 watchMode = watchMode,
                 ultraNarrow = ultraNarrow,
             )
+        }
+        if (oldText == null && newText == null) {
+            val summaryText = activity.failure?.takeIf { it.isNotBlank() }
+                ?: activity.output?.takeIf { it.isNotBlank() }
+                ?: activity.detail.takeIf { it.isNotBlank() && it != activity.fileName }
+            if (summaryText != null) {
+                CollapsibleMonoBox(
+                    text = summaryText,
+                    stateKey = "${activity.id}:file-summary",
+                    maxCollapsedLines = if (watchMode) 8 else 14,
+                    ultraNarrow = ultraNarrow,
+                )
+            }
         }
     }
 }

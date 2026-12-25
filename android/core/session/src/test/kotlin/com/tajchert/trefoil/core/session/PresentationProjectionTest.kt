@@ -540,4 +540,43 @@ class PresentationProjectionTest {
         assertTrue(settings.sidebarThreadGroupTint)
         assertFalse(parseServerSettings(fixture("""{"threadGroupsEnabled":true}""")).sidebarThreadGroupTint)
     }
+
+    @Test fun fileChangeStatsSurviveStrippedSnapshotsAndBackfillFromUniqueCheckpoints() {
+        val liveProjection = fixture("""{"turnItems":[
+            {"id":"f1","type":"file_change","fileName":"App.kt","status":"completed","updatedAt":"2026-12-25T10:00:00Z",
+             "changes":[{"oldStr":"val a = 1\nval b = 2","newStr":"val a = 1\nval b = 3\nval c = 4"}]}
+        ]}""")
+        val liveItem = toolActivities(liveProjection).single()
+        assertEquals(2, liveItem.additions)
+        assertEquals(1, liveItem.deletions)
+
+        val strippedIncoming = fixture("""{"turnItems":[
+            {"id":"f1","type":"file_change","fileName":"App.kt","status":"completed","updatedAt":"2026-12-25T10:00:00Z"}
+        ]}""")
+        val retained = retainHydratedActivities(strippedIncoming, liveProjection)
+        val retainedActivity = toolActivities(retained).single()
+        assertNull(retainedActivity.diffStr)
+        assertTrue(retainedActivity.detailsOmitted)
+        assertEquals(2, retainedActivity.additions)
+        assertEquals(1, retainedActivity.deletions)
+
+        // Cold stripped snapshot without prior live stream: unique file per run backfills from checkpoint, ambiguous multi-edit does not double-count.
+        val coldCheckpointProjection = fixture("""{
+            "runs":[{"id":"r1","ordinal":1,"status":"completed"}],
+            "checkpoints":[{"id":"cp1","appRunOrdinal":1,"status":"ready","files":[
+                {"path":"android/app/Main.kt","kind":"modified","additions":18,"deletions":4},
+                {"path":"android/app/Repeated.kt","kind":"modified","additions":30,"deletions":10}
+            ]}],
+            "turnItems":[
+                {"id":"u1","type":"file_change","runId":"r1","fileName":"/repo/android/app/Main.kt","status":"completed"},
+                {"id":"m1","type":"file_change","runId":"r1","fileName":"/repo/android/app/Repeated.kt","status":"completed"},
+                {"id":"m2","type":"file_change","runId":"r1","fileName":"/repo/android/app/Repeated.kt","status":"completed"}
+            ]
+        }""")
+        val backfilled = toolActivities(coldCheckpointProjection)
+        assertEquals(18, backfilled[0].additions)
+        assertEquals(4, backfilled[0].deletions)
+        assertNull(backfilled[1].additions)
+        assertNull(backfilled[2].additions)
+    }
 }

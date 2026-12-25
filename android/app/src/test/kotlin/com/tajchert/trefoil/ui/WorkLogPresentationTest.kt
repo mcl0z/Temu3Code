@@ -328,7 +328,7 @@ class WorkLogPresentationTest {
                         ),
                     ),
                     WorkGroupBranchLine(
-                        "edit", WorkIcon.Edit, "Edited ", 2, " files", addedLines = 5, removedLines = 3,
+                        "edit", WorkIcon.Edit, "Edited ", 2, " files", addedLines = 3, removedLines = 1,
                         recentItems = listOf(
                             WorkGroupBranchPreviewItem(editWithStrings.id, "Reader.kt"),
                             WorkGroupBranchPreviewItem(editWithDiff.id, "DetailScreen.kt"),
@@ -426,5 +426,34 @@ class WorkLogPresentationTest {
         } finally {
             java.util.Locale.setDefault(prevLocale)
         }
+    }
+
+    @Test fun fileChangeStatsCoversBatchEditsOutputSummariesGroupsAndRejectsFailedEdits() {
+        val failedEdit = edit("ConversationUi.kt").copy(
+            output = "Encountered error in step execution: no edits were applied:\n- edit 8's Target is inside edit 7's Target",
+            diffStr = "Encountered error in step execution: no edits were applied:\n- edit 8's Target is inside edit 7's Target",
+        )
+        assertTrue(failedEdit.displayFailure)
+        assertNull(fileChangeStats(failedEdit))
+        assertNull(diffStats(failedEdit.diffStr))
+
+        val batchEdit1 = edit("ConversationUi.kt").copy(
+            output = "Applied 8 edits (8 replacements) in /repo/ConversationUi.kt (+86/-30 lines).",
+        )
+        val batchEdit2 = edit("ConversationUi.kt").copy(
+            output = "Applied 12 edits (13 replacements) in /repo/ConversationUi.kt (+49/-16 lines).",
+        )
+        val dynamicEdit = ToolActivity(
+            id = "dyn-edit",
+            title = "edit_file",
+            kind = "dynamic_tool",
+            status = "completed",
+            input = """{"Path":"/repo/Helper.kt","Target":"val a = 1","Replacement":"val a = 2\nval b = 3"}""",
+        )
+        assertEquals(86 to 30, fileChangeStats(batchEdit1))
+        assertEquals(49 to 16, fileChangeStats(batchEdit2))
+        assertEquals(2 to 1, fileChangeStats(dynamicEdit))
+        assertEquals("/repo/Helper.kt", workEntryLabel(dynamicEdit))
+        assertEquals(137 to 47, workGroupFileChangeStats(listOf(failedEdit, batchEdit1, batchEdit2, dynamicEdit, read())))
     }
 }

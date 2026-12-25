@@ -616,51 +616,149 @@ internal fun fileDetailsOmitted(item: JsonObject): Boolean = item.string("type")
     FILE_DETAIL_KEYS.none { item[it] is JsonPrimitive && item[it] != JsonNull } &&
     item.objects("changes").none { change -> FILE_DETAIL_KEYS.any { change[it] is JsonPrimitive && change[it] != JsonNull } }
 
-private fun hasLoadedActivity(projection: JsonObject): Boolean {
+private fun JsonObject.optionalNonNegativeInt(vararg keys: String): Int? {
+    for (k in keys) {
+        val v = (get(k) as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
+        if (v != null && v >= 0) return v
+    }
+    return null
+}
+
+private fun extractWireFileChangeCounts(item: JsonObject, changes: List<JsonObject>): Pair<Int, Int>? {
+    val directAdd = item.optionalNonNegativeInt("additions", "addedLines", "_trefoilAdditions")
+    val directDel = item.optionalNonNegativeInt("deletions", "removedLines", "_trefoilDeletions")
+    if (directAdd != null || directDel != null) {
+        val a = directAdd ?: 0
+        val d = directDel ?: 0
+        if (a + d > 0) return a to d
+    }
+    if (changes.isEmpty()) return null
+    var totalAdd = 0
+    var totalDel = 0
+    for (change in changes) {
+        val cAdd = change.optionalNonNegativeInt("additions", "addedLines")
+        val cDel = change.optionalNonNegativeInt("deletions", "removedLines")
+        if (cAdd != null || cDel != null) {
+            totalAdd += cAdd ?: 0
+            totalDel += cDel ?: 0
+            continue
+        }
+        val diffCounts = parseUnifiedDiffLineCounts(change.normalizedDetailText("diffStr"))
+        if (diffCounts != null) {
+            totalAdd += diffCounts.first
+            totalDel += diffCounts.second
+            continue
+        }
+        val pairCounts = textPairLineDelta(
+            change.normalizedDetailText("oldStr"),
+            change.normalizedDetailText("newStr"),
+        )
+        if (pairCounts != null) {
+            totalAdd += pairCounts.first
+            totalDel += pairCounts.second
+        }
+    }
+    return if (totalAdd + totalDel > 0) totalAdd to totalDel else null
+}
+
+private fun extractRetainableFileStats(item: JsonObject): Pair<Int, Int>? {
+    if (item.string("type") != "file_change") return null
+    val status = item.string("status")
+    if (status in setOf("error", "failed", "failure", "declined", "stopped", "interrupted", "cancelled", "canceled")) return null
+    if ((item["outputIndicatesFailure"] as? JsonPrimitive)?.booleanOrNull == true) return null
+    val failure = (item["failure"] as? JsonObject)?.optionalText("message") ?: item.normalizedDetailText("failure")
+    if (!failure.isNullOrBlank()) return null
+    val output = item.normalizedDetailText("output")
+    if (toolTextIndicatesEditFailure(output)) return null
+    val diffDirect = item.normalizedDetailText("diffStr")
+    if (toolTextIndicatesEditFailure(diffDirect)) return null
+    parseUnifiedDiffLineCounts(diffDirect)?.let { return it }
+    parseToolOutputLineCounts(output)?.let { return it }
+    extractWireFileChangeCounts(item, item.objects("changes"))?.let { return it }
+    textPairLineDelta(item.normalizedDetailText("oldStr"), item.normalizedDetailText("newStr"))?.let { return it }
+    parseToolInputLineCounts(item.normalizedDetailText("input"))?.let { return it }
+    return null
+}
+
+private fun JsonObject.hasRetainableFileStatsCandidate(): Boolean =
+    string("type") == "file_change" && (
+        !fileDetailsOmitted(this) ||
+            this["_trefoilAdditions"] is JsonPrimitive ||
+            this["_trefoilDeletions"] is JsonPrimitive ||
+            this["input"] is JsonPrimitive ||
+            this["output"] is JsonPrimitive
+        )
+
+private fun hasLoadedOrStatBearingActivity(projection: JsonObject): Boolean {
     val rows = projection["visibleTurnItems"] as? JsonArray
     if (rows != null) {
         for (i in 0 until rows.size) {
             val item = (rows[i] as? JsonObject)?.get("item") as? JsonObject ?: continue
-            if (item.detailsLoaded()) return true
+            if (item.detailsLoaded() || item.hasRetainableFileStatsCandidate()) return true
         }
         return false
     }
     val items = projection["turnItems"] as? JsonArray ?: return false
     for (i in 0 until items.size) {
         val item = items[i] as? JsonObject ?: continue
-        if (item.detailsLoaded()) return true
+        if (item.detailsLoaded() || item.hasRetainableFileStatsCandidate()) return true
     }
     return false
 }
 
-/** Keep fetched bodies while the server repeats the same stripped revision, never after an update. */
+/** Keep fetched bodies (and lightweight line counts of stripped `file_change` items) while the server repeats the same revision. */
 internal fun retainHydratedActivities(incoming: JsonObject, previous: JsonObject): JsonObject {
     // Most refreshes have no fetched bodies to keep: a zero-allocation scan skips materializing either projection's rows.
-    if (!hasLoadedActivity(previous)) return incoming
-    val loaded = presentationItems(previous).filter { it.detailsLoaded() }
-    if (loaded.isEmpty()) return incoming
+    if (!hasLoadedOrStatBearingActivity(previous)) return incoming
+    val prevItems = presentationItems(previous)
+    val candidates = prevItems.filter { it.detailsLoaded() || it.hasRetainableFileStatsCandidate() }
+    if (candidates.isEmpty()) return incoming
     val incomingItems = presentationItems(incoming).associateBy { it.string("id") }
-    val hydratedById = HashMap<String, JsonObject>(loaded.size * 2)
-    for (old in loaded) {
+    val hydratedById = HashMap<String, JsonObject>(candidates.size * 2)
+    val retainedStatsById = HashMap<String, Pair<Int, Int>>(candidates.size)
+    for (old in candidates) {
         val id = old.string("id")
         val current = incomingItems[id] ?: continue
-        val compactInput = old["_trefoilCompactInput"] as? JsonObject ?: old
-        if (HYDRATE_IDENTITY_KEYS.all { (if (it == "input") compactInput else old)[it] == current[it] } &&
-            // A body read before the server deleted it stays readable.
-            (activityDetailsOmitted(current) || current.jsonLiteralTrue("outputExpired"))) {
-            hydratedById[id] = old
+        if (old.detailsLoaded()) {
+            val compactInput = old["_trefoilCompactInput"] as? JsonObject ?: old
+            if (HYDRATE_IDENTITY_KEYS.all { (if (it == "input") compactInput else old)[it] == current[it] } &&
+                // A body read before the server deleted it stays readable.
+                (activityDetailsOmitted(current) || current.jsonLiteralTrue("outputExpired"))
+            ) {
+                hydratedById[id] = old
+            }
+        } else if (current.string("type") == "file_change" &&
+            fileDetailsOmitted(current) &&
+            old["status"] == current["status"] &&
+            old["updatedAt"] == current["updatedAt"] &&
+            extractRetainableFileStats(current) == null
+        ) {
+            extractRetainableFileStats(old)?.let { retainedStatsById[id] = it }
         }
     }
-    if (hydratedById.isEmpty()) return incoming
+    if (hydratedById.isEmpty() && retainedStatsById.isEmpty()) return incoming
+    fun mergeItem(item: JsonObject): JsonObject? {
+        val id = item.string("id")
+        hydratedById[id]?.let { return hydrateActivityItem(item, it) }
+        retainedStatsById[id]?.let { (add, del) ->
+            return JsonObject(
+                item + mapOf(
+                    "_trefoilAdditions" to JsonPrimitive(add),
+                    "_trefoilDeletions" to JsonPrimitive(del),
+                ),
+            )
+        }
+        return null
+    }
     val updates = buildMap<String, JsonElement> {
         (incoming["visibleTurnItems"] as? JsonArray)?.let { rows ->
             var changed = false
             val mapped = rows.map { element ->
                 val row = element as? JsonObject ?: return@map element
                 val item = row["item"] as? JsonObject ?: return@map row
-                val fullItem = hydratedById[item.string("id")] ?: return@map row
+                val merged = mergeItem(item) ?: return@map row
                 changed = true
-                JsonObject(row + ("item" to hydrateActivityItem(item, fullItem)))
+                JsonObject(row + ("item" to merged))
             }
             if (changed) put("visibleTurnItems", JsonArray(mapped))
         }
@@ -668,9 +766,9 @@ internal fun retainHydratedActivities(incoming: JsonObject, previous: JsonObject
             var changed = false
             val mapped = items.map { element ->
                 val item = element as? JsonObject ?: return@map element
-                val fullItem = hydratedById[item.string("id")] ?: return@map item
+                val merged = mergeItem(item) ?: return@map item
                 changed = true
-                hydrateActivityItem(item, fullItem)
+                merged
             }
             if (changed) put("turnItems", JsonArray(mapped))
         }
@@ -1105,11 +1203,18 @@ internal fun projectToolActivity(
         )) }
     }
     val failure = (normalized["failure"] as? JsonObject)?.optionalText("message") ?: normalized.normalizedDetailText("failure")
+    val changesList = if (kind == "file_change") normalized.objects("changes") else emptyList()
     val diffStrDirect = normalized.normalizedDetailText("diffStr")
-    val oldStrText = normalized.normalizedDetailText("oldStr")
-    val newStrText = normalized.normalizedDetailText("newStr")
+    val resolvedDiffStr = diffStrDirect
+        ?: changesList.mapNotNull { it.normalizedDetailText("diffStr") }.takeIf { it.isNotEmpty() }?.joinToString("\n\n")
+    val singleChange = changesList.singleOrNull()
+    val oldStrText = normalized.normalizedDetailText("oldStr") ?: singleChange?.normalizedDetailText("oldStr")
+    val newStrText = normalized.normalizedDetailText("newStr") ?: singleChange?.normalizedDetailText("newStr")
+    val resolvedFileName = item.optionalText("fileName")
+        ?: changesList.firstNotNullOfOrNull { it.optionalText("fileName") ?: it.optionalText("path") }
+    val wireLineCounts = if (kind == "file_change") extractWireFileChangeCounts(normalized, changesList) else null
     val resultsText = normalized.normalizedDetailText("results")
-    val diff = diffStrDirect ?: listOfNotNull(oldStrText, newStrText)
+    val diff = resolvedDiffStr ?: listOfNotNull(oldStrText, newStrText)
         .joinToString("\n\n").takeIf { it.isNotBlank() }
     val compactionInfo = if (kind == "compaction") parseCompactionInfo(normalized) else null
     return ToolActivity(
@@ -1136,8 +1241,9 @@ internal fun projectToolActivity(
         outputExpired = item.jsonLiteralTrue("outputExpired"),
         description = if (kind == "command_execution") item.optionalText("description")?.trim()?.takeIf(String::isNotEmpty) else null,
         detailsOmitted = fileDetailsOmitted(item),
-        fileName = item.optionalText("fileName"), diffStr = diffStrDirect ?: normalized.objects("changes").mapNotNull { it.normalizedDetailText("diffStr") }.takeIf { it.isNotEmpty() }?.joinToString("\n\n"),
+        fileName = resolvedFileName, diffStr = resolvedDiffStr,
         oldStr = oldStrText, newStr = newStrText,
+        additions = wireLineCounts?.first, deletions = wireLineCounts?.second,
         searchResults = resultsText, failure = failure,
         sourceThreadId = item.optionalText("sourceThreadId"), sourceItemId = item.optionalText("sourceItemId"),
         images = images, htmlRender = htmlRender,
@@ -1171,9 +1277,110 @@ internal fun toolActivities(
     val threadObj = projection.obj("thread")
     val threadIdOpt = threadObj.optionalText("id")
     val threadIdStr = threadObj.string("id")
-    return items
+    val raw = items
         .filter(::isToolActivityItem)
         .map { item -> projectToolActivity(item, threadIdOpt, threadIdStr, resolver.resolve(item)) }
+    return backfillStrippedFileStatsFromCheckpoints(projection, raw)
+}
+
+private fun normalizeMatchPath(raw: String): String =
+    raw.trim().replace('\\', '/').removePrefix("./").trimStart('/')
+
+private fun pathsMatchCheckpointFile(activityFileName: String, checkpointPath: String): Boolean {
+    val a = normalizeMatchPath(activityFileName)
+    val c = normalizeMatchPath(checkpointPath)
+    if (a.isEmpty() || c.isEmpty()) return false
+    if (a == c) return true
+    if (a.endsWith("/$c") || c.endsWith("/$a")) return true
+    return false
+}
+
+/**
+ * When a snapshot strips `file_change` diff bodies (`detailsOmitted == true`) and neither output nor wire counts
+ * remain on the item, backfills `(additions, deletions)` from the turn's [ThreadCheckpoint] whenever that run
+ * has a single unambiguous non-failed `file_change` matching the checkpoint file.
+ */
+private fun backfillStrippedFileStatsFromCheckpoints(
+    projection: JsonObject,
+    activities: List<ToolActivity>,
+): List<ToolActivity> {
+    if (activities.isEmpty()) return activities
+    val hasCandidate = activities.any { activity ->
+        activity.kind == "file_change" &&
+            !activity.runId.isNullOrBlank() &&
+            !activity.fileName.isNullOrBlank() &&
+            computeFileChangeLineCounts(activity) == null
+    }
+    if (!hasCandidate) return activities
+    val checkpointsArray = projection["checkpoints"] as? JsonArray ?: return activities
+    if (checkpointsArray.isEmpty()) return activities
+
+    val checkpointsByTurn = HashMap<Int, List<CheckpointFile>>(checkpointsArray.size * 2)
+    for (cp in threadCheckpoints(projection)) {
+        if (cp.files.isNotEmpty()) {
+            checkpointsByTurn[cp.turnCount] = cp.files
+        }
+    }
+    if (checkpointsByTurn.isEmpty()) return activities
+
+    val runOrdinalById = HashMap<String, Int>()
+    for (run in projection.objects("runs")) {
+        val id = run.optionalText("id") ?: continue
+        val ord = run.ordinal() ?: continue
+        runOrdinalById[id] = ord
+    }
+    if (runOrdinalById.isEmpty()) return activities
+
+    val failedStatuses = setOf("error", "failed", "failure", "declined", "stopped", "interrupted", "cancelled", "canceled")
+    fun isEligibleFileEdit(a: ToolActivity): Boolean =
+        a.kind == "file_change" &&
+            a.status !in failedStatuses &&
+            a.failure.isNullOrBlank() &&
+            a.outputIndicatesFailure != true &&
+            !toolTextIndicatesEditFailure(a.output)
+
+    fun matchCheckpointFile(fileName: String, files: List<CheckpointFile>): CheckpointFile? {
+        val exactOrSuffix = files.filter { pathsMatchCheckpointFile(fileName, it.path) }
+        if (exactOrSuffix.size == 1) return exactOrSuffix[0]
+        val base = normalizeMatchPath(fileName).substringAfterLast('/')
+        if (base.isEmpty()) return null
+        val byBase = files.filter { normalizeMatchPath(it.path).substringAfterLast('/') == base }
+        return byBase.singleOrNull()
+    }
+
+    // Count how many eligible file_change activities in each run resolve to the same checkpoint file path.
+    val matchCountByRunAndPath = HashMap<Pair<String, String>, Int>()
+    val matchedFileByActivityIndex = arrayOfNulls<CheckpointFile>(activities.size)
+    for (i in activities.indices) {
+        val a = activities[i]
+        if (!isEligibleFileEdit(a)) continue
+        val runId = a.runId?.takeIf(String::isNotBlank) ?: continue
+        val fileName = a.fileName?.takeIf(String::isNotBlank) ?: continue
+        val turn = runOrdinalById[runId] ?: continue
+        val files = checkpointsByTurn[turn] ?: continue
+        val matched = matchCheckpointFile(fileName, files) ?: continue
+        matchedFileByActivityIndex[i] = matched
+        val key = runId to matched.path
+        matchCountByRunAndPath[key] = (matchCountByRunAndPath[key] ?: 0) + 1
+    }
+
+    var changed = false
+    val out = ArrayList<ToolActivity>(activities.size)
+    for (i in activities.indices) {
+        val a = activities[i]
+        val matched = matchedFileByActivityIndex[i]
+        if (matched != null &&
+            computeFileChangeLineCounts(a) == null &&
+            (matched.additions > 0 || matched.deletions > 0) &&
+            matchCountByRunAndPath[a.runId!! to matched.path] == 1
+        ) {
+            changed = true
+            out.add(a.copy(additions = matched.additions, deletions = matched.deletions))
+        } else {
+            out.add(a)
+        }
+    }
+    return if (changed) out else activities
 }
 
 private fun parseTodoListItem(item: JsonObject): TodoListItem? {

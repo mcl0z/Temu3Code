@@ -1088,23 +1088,39 @@ internal fun WorkGroup(
             val base = effectiveRunning?.let(::liveWorkLabel) ?: summary.label
             val unknownOutcome = tr("outcome unknown", "结果未知")
             val label = if (stale) "$base · $unknownOutcome" else base
-            val description = listOfNotNull(
-                if (summary.hasFailure) tr("tool call failed", "工具调用失败") else null,
-                if (stale) unknownOutcome else null,
-            )
+            val groupStats = remember(visible) { workGroupFileChangeStats(visible) }
             val isBranchExpandedStage = if (animationsOff) wantBranch else (branchStage == LiveBranchStage.BranchExpanded)
             val branchLines = remember(visible, isBranchExpandedStage, isChinese) {
                 if (isBranchExpandedStage) summarizeWorkGroupBranch(visible) else emptyList()
             }
             // Hard invariant: never display the live branch while the header shows the static count summary.
             val showLiveBranch = isBranchExpandedStage && effectiveRunning != null && !expanded && branchLines.isNotEmpty()
+            val showHeaderStats = !expanded && !showLiveBranch && effectiveRunning == null && groupStats != null
+            val description = listOfNotNull(
+                if (summary.hasFailure) tr("tool call failed", "工具调用失败") else null,
+                if (stale) unknownOutcome else null,
+                if (showHeaderStats) "+${groupStats.first} −${groupStats.second}" else null,
+            )
             val branchSnapshot = remember(activities.first().id) {
                 object { var lines: List<WorkGroupBranchLine> = branchLines }
             }
             if (branchLines.isNotEmpty()) branchSnapshot.lines = branchLines
-            WorkRow(summary.icon.vector, c.muted.copy(alpha = .7f), label, c.muted, expanded, { expanded = !expanded },
+            WorkRow(
+                summary.icon.vector,
+                c.muted.copy(alpha = .7f),
+                label,
+                c.muted,
+                expanded,
+                { expanded = !expanded },
                 if (expanded) tr("Collapse work details", "折叠工作详情") else tr("Expand work details", "展开工作详情"),
-                spinner = effectiveRunning != null, description = if (description.isEmpty()) null else (listOf(base) + description).joinToString(tr(", ", "，")))
+                spinner = effectiveRunning != null,
+                description = if (description.isEmpty()) null else (listOf(base) + description).joinToString(tr(", ", "，")),
+            ) {
+                if (showHeaderStats) {
+                    RollingNumberText(value = groupStats.first, style = TrefoilType.mono, color = c.green, prefix = "+")
+                    RollingNumberText(value = groupStats.second, style = TrefoilType.mono, color = c.red, prefix = "−")
+                }
+            }
             DisclosureAnimatedContent(visible = showLiveBranch, expandFrom = Alignment.Bottom) {
                 val shownLines = branchLines.ifEmpty { branchSnapshot.lines }
                 if (shownLines.isNotEmpty()) {
@@ -1285,15 +1301,13 @@ private fun WorkGroupBranchRow(
                 )
             }
         }
-        if (item.addedLines > 0) {
+        if (item.addedLines > 0 || item.removedLines > 0) {
             RollingNumberText(
                 value = item.addedLines,
                 style = statStyle,
                 color = c.green,
                 prefix = "+",
             )
-        }
-        if (item.removedLines > 0) {
             RollingNumberText(
                 value = item.removedLines,
                 style = statStyle,
@@ -1630,7 +1644,9 @@ private fun WorkEntry(activity: ToolActivity, single: Boolean, live: Boolean, ca
     val label = presentation.label
     val failed = presentation.failed
     val icon = presentation.icon
-    val stats = remember(activity.diffStr) { if (activity.kind == "file_change") diffStats(activity.diffStr) else null }
+    val stats = remember(activity, failed, icon) {
+        if (icon == WorkIcon.Edit || activity.kind == "file_change") fileChangeStats(activity) else null
+    }
     // T3 `mcpSignIn` notice: with `providers:manage`, the row opens the sign-in until it is signed in, then reads "Signed in".
     val mcp = LocalMcpSignIn.current
     val mcpConversation = mcp.conversationThreadId
@@ -1766,17 +1782,9 @@ private fun WorkEntryDetail(activity: ToolActivity, live: Boolean = false, canLo
     )
 }
 
-/** Added/removed line counts from a unified diff, or null when there is no diff to count. */
-internal fun diffStats(diff: String?): Pair<Int, Int>? {
-    if (diff.isNullOrBlank()) return null
-    var added = 0
-    var removed = 0
-    diff.lineSequence().forEach { line ->
-        if (line.startsWith("+") && !line.startsWith("+++")) added++
-        else if (line.startsWith("-") && !line.startsWith("---")) removed++
-    }
-    return if (added + removed == 0) null else added to removed
-}
+/** Added/removed line counts from a unified diff, or null when there is no valid diff to count. */
+internal fun diffStats(diff: String?): Pair<Int, Int>? =
+    com.tajchert.trefoil.core.model.parseUnifiedDiffLineCounts(diff)
 
 internal fun activityHeadline(activity: ToolActivity): String {
     if (activity.kind == "dynamic_tool") when {

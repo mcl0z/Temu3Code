@@ -184,6 +184,9 @@ data class ToolActivity(
     val outputExpired: Boolean = false,
     /** `command_execution` items only: the agent's own short description of the command. */
     val description: String? = null,
+    /** `file_change` items: added/removed line counts from wire stats, retained stream bodies, or unique run checkpoints. */
+    val additions: Int? = null,
+    val deletions: Int? = null,
 )
 /**
  * The MCP server a `system_notice` asks to sign in to (T3 `mcpSignIn.server`), with the notice's thread and provider

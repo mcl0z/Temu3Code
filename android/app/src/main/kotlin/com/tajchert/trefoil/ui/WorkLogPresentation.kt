@@ -5,6 +5,8 @@ package com.tajchert.trefoil.ui
 
 import com.tajchert.trefoil.core.model.RemoteFileReference
 import com.tajchert.trefoil.core.model.ToolActivity
+import com.tajchert.trefoil.core.model.computeFileChangeLineCounts
+import com.tajchert.trefoil.core.model.toolTextIndicatesEditFailure
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -242,12 +244,97 @@ private enum class BranchBucketKind(val priority: Int) {
     Other(8),
 }
 
-private fun editLineDelta(activity: ToolActivity): Pair<Int, Int> {
-    diffStats(activity.diffStr)?.let { return it }
-    val added = activity.newStr?.takeIf { it.isNotEmpty() }?.let { it.count { ch -> ch == '\n' } + 1 } ?: 0
-    val removed = activity.oldStr?.takeIf { it.isNotEmpty() }?.let { it.count { ch -> ch == '\n' } + 1 } ?: 0
-    return added to removed
+private const val FILE_STATS_CACHE_CAPACITY = 1024
+private val NULL_FILE_STATS = -1 to -1
+
+private class FileStatsByIdEntry(
+    val status: String,
+    val outputIndicatesFailure: Boolean?,
+    val failure: String?,
+    val additions: Int?,
+    val deletions: Int?,
+    val diffRef: String?,
+    val oldRef: String?,
+    val newRef: String?,
+    val inputRef: String?,
+    val outputRef: String?,
+    val result: Pair<Int, Int>,
+)
+
+private object FileChangeStatsCache {
+    private val lock = Any()
+    private val byId = object : LinkedHashMap<String, FileStatsByIdEntry>(FILE_STATS_CACHE_CAPACITY, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FileStatsByIdEntry>?): Boolean =
+            size > FILE_STATS_CACHE_CAPACITY
+    }
+
+    fun getOrCompute(activity: ToolActivity, compute: () -> Pair<Int, Int>?): Pair<Int, Int>? {
+        synchronized(lock) {
+            val fast = byId[activity.id]
+            if (fast != null &&
+                fast.status == activity.status &&
+                fast.outputIndicatesFailure == activity.outputIndicatesFailure &&
+                fast.failure == activity.failure &&
+                fast.additions == activity.additions &&
+                fast.deletions == activity.deletions &&
+                fast.diffRef === activity.diffStr &&
+                fast.oldRef === activity.oldStr &&
+                fast.newRef === activity.newStr &&
+                fast.inputRef === activity.input &&
+                fast.outputRef === activity.output
+            ) {
+                return if (fast.result === NULL_FILE_STATS) null else fast.result
+            }
+        }
+        val computed = compute()
+        val stored = computed ?: NULL_FILE_STATS
+        synchronized(lock) {
+            byId[activity.id] = FileStatsByIdEntry(
+                status = activity.status,
+                outputIndicatesFailure = activity.outputIndicatesFailure,
+                failure = activity.failure,
+                additions = activity.additions,
+                deletions = activity.deletions,
+                diffRef = activity.diffStr,
+                oldRef = activity.oldStr,
+                newRef = activity.newStr,
+                inputRef = activity.input,
+                outputRef = activity.output,
+                result = stored,
+            )
+        }
+        return computed
+    }
 }
+
+/**
+ * Authoritative `(added, removed)` line counts for a file-edit [activity], or null when the activity
+ * is not a file edit, failed without applying edits, or carries zero line changes.
+ */
+internal fun fileChangeStats(activity: ToolActivity): Pair<Int, Int>? {
+    if (activity.workAction != WorkAction.Edit) return null
+    return FileChangeStatsCache.getOrCompute(activity) {
+        computeFileChangeLineCounts(activity, failed = activity.displayFailure)
+    }
+}
+
+/** Cumulative `(added, removed)` line counts across all applied file edits in [activities], or null when none. */
+internal fun workGroupFileChangeStats(activities: List<ToolActivity>): Pair<Int, Int>? {
+    if (activities.isEmpty()) return null
+    var added = 0
+    var removed = 0
+    var hasEditStats = false
+    for (activity in activities) {
+        val (a, r) = fileChangeStats(activity) ?: continue
+        added += a
+        removed += r
+        hasEditStats = true
+    }
+    return if (hasEditStats && (added > 0 || removed > 0)) added to removed else null
+}
+
+private fun editLineDelta(activity: ToolActivity): Pair<Int, Int> =
+    fileChangeStats(activity) ?: (0 to 0)
 
 private fun shortToolDisplayName(activity: ToolActivity): String? {
     val raw = activity.t3ToolName
@@ -380,11 +467,11 @@ internal fun summarizeWorkGroupBranch(
 
     fun enCount(n: Int, one: String, many: String) = "$n ${if (n == 1) one else many}"
 
-    val lines = selected.map { (_, kind, list) ->
+        val lines = selected.map { (_, kind, list) ->
         val n = list.size
         when (kind) {
             BranchBucketKind.Edit -> {
-                val named = list.mapNotNull { it.fileName?.takeIf(String::isNotBlank) }
+                val named = list.mapNotNull { it.editPath }
                 val fileCount = named.toSet().size + list.size - named.size
                 var added = 0
                 var removed = 0
@@ -623,7 +710,7 @@ internal fun workEntryLabel(activity: ToolActivity): String {
     val action = activity.workAction
     if (action == WorkAction.CodeSearch || action == WorkAction.WebSearch) searchLabel(activity)?.let { return it }
     if (action == WorkAction.Read) return activity.readPath?.let { l10n("Read $it", "读取 $it") } ?: l10n("Read file", "读取文件")
-    if (activity.kind == "file_change") activity.fileName?.takeIf { it.isNotBlank() }?.let { return it }
+    if (action == WorkAction.Edit) activity.editPath?.let { return it }
     activity.meaningfulTitle?.let { title -> return normalizeCompactToolLabel(title).replaceFirstChar { it.uppercaseChar() } }
     return when (activity.kind) {
         "command_execution" -> l10n("Command", "命令")
@@ -697,6 +784,7 @@ internal fun resolveWorkEntryPresentation(
                 "file_search" -> WorkAction.CodeSearch
                 "web_search" -> if (grepWord.containsMatchIn(activity.title)) WorkAction.CodeSearch else WorkAction.WebSearch
                 else -> when {
+                    editToolTitle.matches(activity.title.trim()) -> WorkAction.Edit
                     readTitle.matches(activity.title.trim()) || activity.title.startsWith("Read ") || activity.images.any { it.path != null } -> WorkAction.Read
                     searchToolTitle.matches(activity.title.trim()) || activity.title.startsWith("Searched ") -> WorkAction.CodeSearch
                     else -> WorkAction.Other
@@ -737,7 +825,7 @@ internal fun resolveWorkEntryPresentation(
         val action = workActionOnce()
         if (action == WorkAction.CodeSearch || action == WorkAction.WebSearch) searchLabel(activity)?.let { return it }
         if (action == WorkAction.Read) return activity.readPath?.let { l10n("Read $it", "读取 $it") } ?: l10n("Read file", "读取文件")
-        if (activity.kind == "file_change") activity.fileName?.takeIf { it.isNotBlank() }?.let { return it }
+        if (action == WorkAction.Edit) activity.editPath?.let { return it }
         activity.meaningfulTitle?.let { title -> return normalizeCompactToolLabel(title).replaceFirstChar { it.uppercaseChar() } }
         return when (activity.kind) {
             "command_execution" -> l10n("Command", "命令")
@@ -1162,6 +1250,7 @@ private fun t3ToolDisplayName(activity: ToolActivity, status: Lifecycle): String
 }
 
 private val readTitle = Regex("""^(?:read|read_file|read file)$""", RegexOption.IGNORE_CASE)
+private val editToolTitle = Regex("""^(?:edit|edit_file|multi_edit|multiedit|write|write_file|create_file|apply_patch|replace_file_content|multi_replace_file_content)$""", RegexOption.IGNORE_CASE)
 private val searchToolTitle = Regex("""^(?:grep|glob|ls|search|search_files|find)$""", RegexOption.IGNORE_CASE)
 private val grepWord = Regex("""\bgrep\b""", RegexOption.IGNORE_CASE)
 
@@ -1179,6 +1268,7 @@ private val ToolActivity.workAction: WorkAction get() {
         "file_search" -> WorkAction.CodeSearch
         "web_search" -> if (grepWord.containsMatchIn(title)) WorkAction.CodeSearch else WorkAction.WebSearch
         else -> when {
+            editToolTitle.matches(title.trim()) -> WorkAction.Edit
             readTitle.matches(title.trim()) || title.startsWith("Read ") || images.any { it.path != null } -> WorkAction.Read
             searchToolTitle.matches(title.trim()) || title.startsWith("Searched ") -> WorkAction.CodeSearch
             else -> WorkAction.Other
@@ -1192,7 +1282,7 @@ private fun enActionLabel(action: WorkAction, entries: List<ToolActivity>): Stri
         WorkAction.Read -> "Read ${count(entries.size, "file", "files")}"
         WorkAction.Edit -> {
             // T3 counts distinct changed files; edits without a file name count once each.
-            val named = entries.mapNotNull { it.fileName?.takeIf(String::isNotBlank) }
+            val named = entries.mapNotNull { it.editPath }
             "Changed ${count(named.toSet().size + entries.size - named.size, "file", "files")}"
         }
         WorkAction.Command -> "Ran ${count(entries.size, "command", "commands")}"
@@ -1217,7 +1307,7 @@ private fun enActionLabel(action: WorkAction, entries: List<ToolActivity>): Stri
 private fun zhActionLabel(action: WorkAction, entries: List<ToolActivity>): String = when (action) {
     WorkAction.Read -> "读取了 ${entries.size} 个文件"
     WorkAction.Edit -> {
-        val named = entries.mapNotNull { it.fileName?.takeIf(String::isNotBlank) }
+        val named = entries.mapNotNull { it.editPath }
         "修改了 ${named.toSet().size + entries.size - named.size} 个文件"
     }
     WorkAction.Command -> "执行了 ${entries.size} 条命令"
@@ -1253,6 +1343,11 @@ private val ToolActivity.readPath: String? get() =
         ?: input?.let { jsonStrings(it, listOf("file_path", "path", "filePath")) }
         ?: images.firstNotNullOfOrNull { it.path }
 
+/** Edit target: explicit `fileName`, or path extracted from JSON tool input. */
+private val ToolActivity.editPath: String? get() =
+    fileName?.takeIf { it.isNotBlank() }
+        ?: input?.let { jsonStrings(it, listOf("Path", "file_path", "path", "filePath", "target_file", "targetFile")) }
+
 /** First string under one of [keys] in a JSON object, or the first string of a JSON array (web search patterns). */
 private fun jsonStrings(text: String, keys: List<String>): String? {
     val element = text.trim().takeIf { it.startsWith("{") || it.startsWith("[") }?.let { runCatching { Json.parseToJsonElement(it) }.getOrNull() } ?: return null
@@ -1282,10 +1377,11 @@ private val exitCodeText = Regex("""exit code\s*[:\s]\s*[1-9]\d*\b""", RegexOpti
 
 /** Port of T3 shared/toolOutput `toolOutputIndicatesFailure`: providers sometimes report completion for failed output. */
 internal fun toolOutputIndicatesFailure(text: String): Boolean =
-    failureHint.containsMatchIn(text) && (failurePhrase.containsMatchIn(text) ||
-        (cannotFindPath.containsMatchIn(text) && doesNotExist.containsMatchIn(text)) ||
-        (isNotRecognized.containsMatchIn(text) && theTerm.containsMatchIn(text)) ||
-        exitedWithCode.containsMatchIn(text) || exitCodeText.containsMatchIn(text))
+    toolTextIndicatesEditFailure(text) ||
+        (failureHint.containsMatchIn(text) && (failurePhrase.containsMatchIn(text) ||
+            (cannotFindPath.containsMatchIn(text) && doesNotExist.containsMatchIn(text)) ||
+            (isNotRecognized.containsMatchIn(text) && theTerm.containsMatchIn(text)) ||
+            exitedWithCode.containsMatchIn(text) || exitCodeText.containsMatchIn(text)))
 
 private val errorTag = Regex("""(?:Error|Failure)$""")
 
