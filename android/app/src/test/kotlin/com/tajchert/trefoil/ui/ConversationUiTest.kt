@@ -922,11 +922,8 @@ class ConversationUiTest {
                 Conversation(state, { sent += it }, {}, { _, _, _ -> })
             }
         }
-        // Stage 1 (collapsed single-line): context ring wraps the primary button as a concentric halo.
-        compose.onNodeWithTag("composer-context-halo", useUnmergedTree = true).assertExists()
-        // Focus the input to expand Stage 2 toolbar, then tap the context pill to open details & compact.
-        compose.onNode(hasSetTextAction()).performClick()
-        compose.onNodeWithTag("composer-context-ring", useUnmergedTree = true).assertExists().performClick()
+        // Header leading split-pill segment renders the context ring; tapping opens the detail sheet/popover & compacts.
+        compose.onNodeWithTag("header-context-ring", useUnmergedTree = true).assertExists().performClick()
         compose.onNodeWithTag("context-window-detail-dialog", useUnmergedTree = true).assertExists()
         compose.onNodeWithText("84k / 200k", useUnmergedTree = true).assertExists()
         compose.onNodeWithTag("context-window-compact-button", useUnmergedTree = true).assertIsEnabled().performClick()
@@ -946,8 +943,7 @@ class ConversationUiTest {
                 Conversation(state, {}, {}, { _, _, _ -> })
             }
         }
-        compose.onNodeWithTag("composer-context-halo", useUnmergedTree = true).assertDoesNotExist()
-        compose.onNodeWithTag("composer-context-ring", useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithTag("header-context-ring", useUnmergedTree = true).assertDoesNotExist()
     }
 
     private class ReplyDraft(initial: String) {

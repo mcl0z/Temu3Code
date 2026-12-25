@@ -953,55 +953,56 @@ private fun ThreadContextSidebarContent(
                     ContextWindowTone.Warning -> c.amber
                     ContextWindowTone.Critical -> c.red
                 }
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp))
-                        .then(
-                            if (usage != null) {
-                                Modifier.handPointer().clickable(role = Role.Button) { showContextDialog = true }
-                            } else Modifier,
+                val dialogUsage = slice.contextWindow
+                Box(Modifier.fillMaxWidth()) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp))
+                            .then(
+                                if (usage != null) {
+                                    Modifier.handPointer().clickable(role = Role.Button) { showContextDialog = true }
+                                } else Modifier,
+                            )
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                            .testTag("thread-context-sidebar-meter"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            tr("Context", "上下文"),
+                            style = TrefoilType.meta.copy(fontSize = 12.sp),
+                            color = c.muted,
                         )
-                        .padding(horizontal = 14.dp, vertical = 12.dp)
-                        .testTag("thread-context-sidebar-meter"),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text(
-                        tr("Context", "上下文"),
-                        style = TrefoilType.meta.copy(fontSize = 12.sp),
-                        color = c.muted,
-                    )
-                    ContextSidebarProgressBar(
-                        targetFraction = targetFraction,
-                        barColor = barColor,
-                        trackColor = c.line.copy(alpha = 0.75f),
-                        animationsOff = animationsOff,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        ratioText,
-                        style = TrefoilType.mono.copy(fontSize = 11.5.sp),
-                        color = if (usage != null) c.text.copy(alpha = 0.86f) else c.muted,
-                        maxLines = 1,
-                    )
+                        ContextSidebarProgressBar(
+                            targetFraction = targetFraction,
+                            barColor = barColor,
+                            trackColor = c.line.copy(alpha = 0.75f),
+                            animationsOff = animationsOff,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            ratioText,
+                            style = TrefoilType.mono.copy(fontSize = 11.5.sp),
+                            color = if (usage != null) c.text.copy(alpha = 0.86f) else c.muted,
+                            maxLines = 1,
+                        )
+                    }
+                    if (showContextDialog && dialogUsage != null) {
+                        ContextWindowDetailDialog(
+                            usage = dialogUsage,
+                            canCompact = slice.canCompactContext,
+                            compacting = false,
+                            onCompact = {
+                                showContextDialog = false
+                                actions.onCompactContext?.invoke()
+                            },
+                            onDismiss = { showContextDialog = false },
+                        )
+                    }
                 }
             }
         }
-    }
-
-    val dialogUsage = slice.contextWindow
-    if (showContextDialog && dialogUsage != null) {
-        ContextWindowDetailDialog(
-            usage = dialogUsage,
-            canCompact = slice.canCompactContext,
-            compacting = false,
-            onCompact = {
-                showContextDialog = false
-                actions.onCompactContext?.invoke()
-            },
-            onDismiss = { showContextDialog = false },
-        )
     }
 }
 

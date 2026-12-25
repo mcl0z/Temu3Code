@@ -121,6 +121,8 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
@@ -1347,6 +1349,10 @@ internal fun Conversation(
     // Subtract the docked trailing sidebar width so timeline padding and ReadingDock align with the real reading column.
     val chatWidth = com.tajchert.trefoil.ui.settings.LocalClientAppearance.current.chatWidth
     val reservedTrailingWidth = if (!isWatchMode && trailingSidebar != null) com.tajchert.trefoil.ui.shell.ThreadContextSidebarWidth else 0.dp
+    val composerLaunchBounds = remember(currentEnvId, composerKey) { ComposerLaunchBoundsHolder() }
+    val headerContextModelLabel: String? = remember(state.selectedModel, state.models) {
+        state.selectedModel?.let { sel -> catalogModel(sel, state.models)?.label ?: sel.label.ifBlank { sel.model } }
+    }
     ConversationViewportContainer(
         isWatchMode = isWatchMode,
         chatWidth = chatWidth,
@@ -1357,6 +1363,7 @@ internal fun Conversation(
             LocalFileDownloadUi provides fileDownloadUi,
             LocalContentColor provides c.text,
             LocalConversationLayout provides layout,
+            LocalComposerLaunchBounds provides composerLaunchBounds,
             LocalAssistantCiting provides assistantCiting,
             LocalAssistantForking provides assistantForking,
             LocalForkReply provides waveBridge.forkReply,
@@ -1477,6 +1484,16 @@ internal fun Conversation(
                                 threadId = activeThreadId,
                                 onClickIcon = if (activeThreadId != null && !readOnly) ({ headerIconEditorOpen = true }) else null,
                                 availableWidth = availableWidthDp.dp,
+                                contextUsage = if (draft == null) state.contextWindow else null,
+                                canCompactContext = !readOnly && contextWindowCompactAvailable(
+                                    state = state,
+                                    draft = draft,
+                                    waiting = submitted != null,
+                                    compacting = compactionUi.isCompacting,
+                                ),
+                                compactingContext = compactionUi.isCompacting,
+                                onCompactContext = if (!readOnly && draft == null) ({ submit("/compact", null, false) }) else null,
+                                contextModelLabel = headerContextModelLabel,
                             )
                         }
                         AnimatedVisibility(
@@ -2337,6 +2354,11 @@ private fun ConversationHeader(
     threadId: String? = null,
     onClickIcon: (() -> Unit)? = null,
     availableWidth: Dp = Dp.Unspecified,
+    contextUsage: ContextWindowUsage? = null,
+    canCompactContext: Boolean = false,
+    compactingContext: Boolean = false,
+    onCompactContext: (() -> Unit)? = null,
+    contextModelLabel: String? = null,
 ) {
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
@@ -2351,6 +2373,11 @@ private fun ConversationHeader(
     val pillBorder = BorderStroke(0.5.dp, c.line.copy(alpha = 0.55f))
     val activePillBorder = BorderStroke(0.5.dp, c.accent.copy(alpha = 0.45f))
     var moreMenuOpen by remember(environmentId, threadId, isDraft) { mutableStateOf(false) }
+    var contextSheetOpen by remember(environmentId, threadId, isDraft) { mutableStateOf(false) }
+    val showContextRing = !isDraft && contextUsage != null
+    LaunchedEffect(showContextRing) {
+        if (!showContextRing && contextSheetOpen) contextSheetOpen = false
+    }
 
     val artifactsLabel = tr("Deliverables ($artifactCount)", "本轮产物（$artifactCount）")
     val filesLabel = tr("Files", "工作区文件")
@@ -2457,7 +2484,8 @@ private fun ConversationHeader(
     }
     val navReserve = if (leading) 54.dp else 4.dp
     val horizontalPad = if (wide) 28.dp else 24.dp
-    val trailingReserve = if (moreMenuItems != null) pillHeight + 2.dp else 44.dp
+    val contextReserve = if (showContextRing) pillHeight + 2.dp else 0.dp
+    val trailingReserve = (if (moreMenuItems != null) pillHeight + 2.dp else 44.dp) + contextReserve
     var remainingWidth = (headerWidth - horizontalPad - navReserve - titleFloor - trailingReserve).coerceAtLeast(0.dp)
 
     val visibleQuickActions = if (moreMenuItems != null) {
@@ -2592,10 +2620,37 @@ private fun ConversationHeader(
                 }
             },
             actions = {
-                val totalSegments = visibleQuickActions.size + 1
+                val contextOffset = if (showContextRing) 1 else 0
+                val totalSegments = contextOffset + visibleQuickActions.size + 1
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (showContextRing && contextUsage != null) {
+                        Box {
+                            HeaderContextRingSegment(
+                                usage = contextUsage,
+                                pillHeight = pillHeight,
+                                shape = segmentShape(0, totalSegments),
+                                active = contextSheetOpen,
+                                pillBg = pillBg,
+                                activePillBg = activePillBg,
+                                pillBorder = pillBorder,
+                                activePillBorder = activePillBorder,
+                                onClick = { contextSheetOpen = !contextSheetOpen },
+                            )
+                            if (contextSheetOpen) {
+                                ContextWindowDetailOverlay(
+                                    usage = contextUsage,
+                                    canCompact = canCompactContext && onCompactContext != null,
+                                    compacting = compactingContext,
+                                    onCompact = { onCompactContext?.invoke() },
+                                    onDismiss = { contextSheetOpen = false },
+                                    modelLabel = contextModelLabel,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(2.dp))
+                    }
                     visibleQuickActions.forEachIndexed { idx, action ->
-                        val shape = segmentShape(idx, totalSegments)
+                        val shape = segmentShape(idx + contextOffset, totalSegments)
                         val hasCount = action.badgeCount != null
                         val hasText = !action.badgeText.isNullOrEmpty()
                         val hasBadge = hasCount || hasText
@@ -3070,7 +3125,6 @@ internal fun ConversationComposer(
     val value = if (edit.text == text) edit else TextFieldValue(text, TextRange(text.length))
     // An explicit key: the picker's saved state must not depend on where the composer sits in the (wide or narrow) layout tree.
     var modelOpen by rememberSaveable(envId, composerKey, key = "composer-model-open") { mutableStateOf(false) }
-    var contextDialogOpen by remember(envId, composerKey) { mutableStateOf(false) }
     // Ctrl+Shift+L stays registered even while the composer is collapsed in single-line pill state.
     val modelPickerWriteEnabled = state.canWrite && !state.busy
     RegisterShortcut(
@@ -3545,7 +3599,7 @@ internal fun ConversationComposer(
         var attachMenuOpen by remember(envId, composerKey) { mutableStateOf(false) }
         var sawImeInSession by remember(envId, composerKey) { mutableStateOf(false) }
         var manualExpand by remember(envId, composerKey) { mutableStateOf(false) }
-        val anyPopupOpen = modelOpen || pickerPopupOpen || contextDialogOpen || attachMenuOpen
+        val anyPopupOpen = modelOpen || pickerPopupOpen || attachMenuOpen
         val wantsFocusExpanded = (fieldFocused || toolbarHasFocus) && !sawImeInSession
         var focusExpanded by remember(envId, composerKey) { mutableStateOf(false) }
         LaunchedEffect(wantsFocusExpanded) {
@@ -3647,14 +3701,34 @@ internal fun ConversationComposer(
         }
         val composerShape = if (fusedTopHeader != null) RoundedCornerShape(24.dp) else interpolatedComposerShape
         val hasTopChips = split.citations.isNotEmpty() || split.references.isNotEmpty() || pendingAttachments.isNotEmpty()
-        val expandedContextUsage = if (draft == null) state.contextWindow else null
+        val launchBounds = LocalComposerLaunchBounds.current
+        val focusManager = LocalFocusManager.current
+        val triggerButtonSend: (FollowUpMode?) -> Unit = { mode ->
+            toolbarPointerDown = false
+            toolbarTapHold = false
+            manualExpand = false
+            if (!layout.wide && sideQuestion == null && !forkTyped) {
+                softwareKeyboard?.hide()
+                focusManager.clearFocus()
+            }
+            send(mode)
+        }
         val targetFieldTop = when {
             compactHeight -> if (showAnyBorderPill && !hasTopChips && fusedTopHeader == null) 12.dp else 10.dp
             else -> if (showAnyBorderPill && !hasTopChips && fusedTopHeader == null) 16.dp else 14.dp
         }
         Box(Modifier.fillMaxWidth()) {
             Surface(
-                Modifier.fillMaxWidth().padding(top = pillTopOverhang),
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = pillTopOverhang)
+                    .then(
+                        if (launchBounds != null) {
+                            Modifier.onGloballyPositioned { coords ->
+                                if (coords.isAttached) launchBounds.composerTopInRootPx = coords.positionInRoot().y
+                            }
+                        } else Modifier,
+                    ),
                 shape = composerShape,
                 color = c.s1,
                 contentColor = c.text,
@@ -3724,7 +3798,7 @@ internal fun ConversationComposer(
                                 startTop = 3.dp,
                                 endTop = 0.dp,
                                 startEnd = 4.dp,
-                                endEnd = if (expandedContextUsage != null) 6.dp else 0.dp,
+                                endEnd = 0.dp,
                                 startBottom = 3.dp,
                                 endBottom = 0.dp,
                             ),
@@ -3768,17 +3842,25 @@ internal fun ConversationComposer(
                                 .onFocusChanged { fieldFocused = it.hasFocus },
                             decorationBox = { inner ->
                                 Box(
-                                    Modifier.interpolatedPadding(
-                                        progress = stageProgressState,
-                                        startStart = 4.dp,
-                                        endStart = 16.dp,
-                                        startTop = 10.dp,
-                                        endTop = targetFieldTop,
-                                        startEnd = 4.dp,
-                                        endEnd = if (expandedContextUsage != null) 8.dp else 16.dp,
-                                        startBottom = 10.dp,
-                                        endBottom = 2.dp,
-                                    ),
+                                    Modifier
+                                        .then(
+                                            if (launchBounds != null) {
+                                                Modifier.onGloballyPositioned { coords ->
+                                                    if (coords.isAttached) launchBounds.textStartLeftInRootPx = coords.positionInRoot().x
+                                                }
+                                            } else Modifier,
+                                        )
+                                        .interpolatedPadding(
+                                            progress = stageProgressState,
+                                            startStart = 4.dp,
+                                            endStart = 16.dp,
+                                            startTop = 10.dp,
+                                            endTop = targetFieldTop,
+                                            startEnd = 4.dp,
+                                            endEnd = 16.dp,
+                                            startBottom = 10.dp,
+                                            endBottom = 2.dp,
+                                        ),
                                 ) {
                                     if (text.isEmpty()) Text(
                                         composerPlaceholder(state, draft != null, compacting = compacting),
@@ -3814,25 +3896,6 @@ internal fun ConversationComposer(
                                 }
                             },
                         )
-                        AnimatedVisibility(
-                            visible = composerExpanded && expandedContextUsage != null,
-                            modifier = Modifier.align(Alignment.Top),
-                            enter = if (reducedMotion) EnterTransition.None else expandHorizontally(TfMotion.ComposerStageSizeSpring, expandFrom = Alignment.End) +
-                                fadeIn(TfMotion.ComposerStageFloatSpring) +
-                                scaleIn(TfMotion.ComposerStageFloatSpring, initialScale = 0.90f),
-                            exit = if (reducedMotion) ExitTransition.None else shrinkHorizontally(TfMotion.ComposerStageSizeSpring, shrinkTowards = Alignment.End) +
-                                fadeOut(tween(80)) +
-                                scaleOut(TfMotion.ComposerStageFloatSpring, targetScale = 0.90f),
-                        ) {
-                            expandedContextUsage?.let { usage ->
-                                ComposerContextRingButton(
-                                    usage = usage,
-                                    buttonSize = if (layout.wide) 48.dp else 44.dp,
-                                    onClick = { contextDialogOpen = true },
-                                    modifier = expandedToolbarPressGuard.padding(top = if (showAnyBorderPill && !hasTopChips) 10.dp else 6.dp),
-                                )
-                            }
-                        }
                         AnimatedVisibility(
                             visible = !composerExpanded,
                             enter = if (reducedMotion) EnterTransition.None else fadeIn(TfMotion.ComposerStageFloatSpring) + expandHorizontally(TfMotion.ComposerStageSizeSpring),
@@ -3879,7 +3942,6 @@ internal fun ConversationComposer(
                                     }
                                     Icon(TfIcons.ChevronDown, null, Modifier.size(12.dp), tint = c.muted)
                                 }
-                                val compactContextUsage = if (draft == null) state.contextWindow else null
                                 val showAuxStopCompact = showsAuxiliaryStopButton(state, draft != null, button.action)
                                 AnimatedVisibility(
                                     visible = showAuxStopCompact,
@@ -3892,15 +3954,12 @@ internal fun ConversationComposer(
                                         stop = stop,
                                     )
                                 }
-                                ContextRingHalo(
-                                    usage = compactContextUsage,
-                                    outerSize = 44.dp,
-                                ) {
+                                Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
                                     PrimaryComposerButton(
                                         button = button,
                                         canSteer = state.canSteer,
                                         stop = stop,
-                                        onSend = send,
+                                        onSend = triggerButtonSend,
                                         onResume = { onResume?.invoke() },
                                         onSendAndMoveOn = if (sideQuestion == null && !forkTyped) onSendAndMoveOn else null,
                                         compactSize = 36.dp,
@@ -3980,7 +4039,7 @@ internal fun ConversationComposer(
                                 button = button,
                                 canSteer = state.canSteer,
                                 stop = stop,
-                                onSend = send,
+                                onSend = triggerButtonSend,
                                 onResume = { onResume?.invoke() },
                                 onSendAndMoveOn = if (sideQuestion == null && !forkTyped) onSendAndMoveOn else null,
                             )
@@ -4001,16 +4060,6 @@ internal fun ConversationComposer(
                 lastTuckedTodo = pillSnapshot.tuckedTodo,
                 onUntuckTodo = onUntuckTodo,
             )
-            val dialogContextUsage = if (draft == null) state.contextWindow else null
-            if (contextDialogOpen && dialogContextUsage != null) {
-                ContextWindowDetailDialog(
-                    usage = dialogContextUsage,
-                    canCompact = contextWindowCompactAvailable(state, draft, waiting, compacting),
-                    compacting = compacting,
-                    onCompact = { onSendDirect("/compact") },
-                    onDismiss = { contextDialogOpen = false },
-                )
-            }
         }
     }
 }
@@ -4221,6 +4270,7 @@ private fun PrimaryComposerButton(
     val expandOnTap = !button.enabled && button.action != ComposerPrimary.Stop && button.action != ComposerPrimary.Resume && onExpandFocus != null
     val expandDescription = tr("Expand input", "展开输入框")
     val buttonSize = compactSize ?: if (LocalConversationLayout.current.wide) 48.dp else 44.dp
+    val buttonSizePx = with(LocalDensity.current) { buttonSize.toPx() }
     val buttonAlpha = if (button.enabled) 1f else if (expandOnTap) .65f else .4f
     Box {
         Surface(shape = CircleShape, color = animatedContainer, contentColor = animatedContent,
@@ -4231,6 +4281,7 @@ private fun PrimaryComposerButton(
                     scaleY = combinedScale
                     alpha = buttonAlpha
                 }
+                .clip(CircleShape)
                 .semantics { contentDescription = if (expandOnTap) expandDescription else actionDescription; role = Role.Button }
                 .focusRing().handPointer().combinedClickable(
                     interactionSource = interaction,
@@ -4245,13 +4296,16 @@ private fun PrimaryComposerButton(
                         }
                         if (!reducedMotion && button.action != ComposerPrimary.Stop) {
                             scope.launch {
-                                pressScale.snapTo(if (button.action == ComposerPrimary.Resume) 0.86f else 0.82f)
-                                pressScale.animateTo(1f, spring(dampingRatio = 0.52f, stiffness = Spring.StiffnessMedium))
+                                pressScale.snapTo(if (button.action == ComposerPrimary.Resume) 0.88f else 0.86f)
+                                pressScale.animateTo(1f, spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium))
                             }
                             if (button.action != ComposerPrimary.Resume) {
                                 scope.launch {
-                                    sendLift.snapTo(-6f)
-                                    sendLift.animateTo(0f, spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium))
+                                    // Rocket-launch impulse upward through the top of the circle; if the button stays in
+                                    // Send/Queue state instead of morphing into Stop, a fresh arrow glides up from below.
+                                    sendLift.animateTo(-buttonSizePx * 0.72f, tween(115, easing = ComposerEmphasizedAccelerate))
+                                    sendLift.snapTo(buttonSizePx * 0.48f)
+                                    sendLift.animateTo(0f, spring(dampingRatio = 0.78f, stiffness = 460f))
                                 }
                             }
                         }
@@ -4266,14 +4320,37 @@ private fun PrimaryComposerButton(
                 AnimatedContent(
                     targetState = button.action,
                     transitionSpec = {
-                        if (reducedMotion) ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
-                        else ContentTransform(
-                            targetContentEnter = fadeIn(TfMotion.ComposerStageFloatSpring) +
-                                scaleIn(TfMotion.SpatialSpring, initialScale = 0.72f),
-                            initialContentExit = fadeOut(tween(80)) +
-                                scaleOut(TfMotion.ComposerStageFloatSpring, targetScale = 0.72f),
-                            sizeTransform = null,
-                        )
+                        if (reducedMotion) {
+                            ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
+                        } else if (initialState != ComposerPrimary.Stop && targetState == ComposerPrimary.Stop) {
+                            // Claude-style launch morph: the send arrow blasts out through the top edge of the
+                            // circular button while the stop square expands elastically from the center.
+                            ContentTransform(
+                                targetContentEnter = fadeIn(tween(130, delayMillis = 45, easing = ComposerEmphasizedDecelerate)) +
+                                    scaleIn(spring(dampingRatio = 0.74f, stiffness = 520f), initialScale = 0.32f),
+                                initialContentExit = slideOutVertically(tween(135, easing = ComposerEmphasizedAccelerate)) { fullHeight ->
+                                    -(fullHeight + fullHeight / 3)
+                                } + fadeOut(tween(110)),
+                                sizeTransform = null,
+                            )
+                        } else if (initialState == ComposerPrimary.Stop && targetState != ComposerPrimary.Stop) {
+                            ContentTransform(
+                                targetContentEnter = slideInVertically(TfMotion.SpatialIntOffsetSpring) { fullHeight -> fullHeight / 2 } +
+                                    fadeIn(tween(130, easing = ComposerEmphasizedDecelerate)) +
+                                    scaleIn(TfMotion.SpatialSpring, initialScale = 0.78f),
+                                initialContentExit = scaleOut(tween(110, easing = ComposerEmphasizedAccelerate), targetScale = 0.45f) +
+                                    fadeOut(tween(95)),
+                                sizeTransform = null,
+                            )
+                        } else {
+                            ContentTransform(
+                                targetContentEnter = fadeIn(TfMotion.ComposerStageFloatSpring) +
+                                    scaleIn(TfMotion.SpatialSpring, initialScale = 0.72f),
+                                initialContentExit = fadeOut(tween(80)) +
+                                    scaleOut(TfMotion.ComposerStageFloatSpring, targetScale = 0.72f),
+                                sizeTransform = null,
+                            )
+                        }
                     },
                     label = "composer-btn-icon",
                 ) { action ->
@@ -4284,7 +4361,8 @@ private fun PrimaryComposerButton(
                         ComposerPrimary.Send -> TfIcons.Send
                         ComposerPrimary.Resume -> TfIcons.Play
                     }
-                    Icon(actionIcon, null, Modifier.size(22.dp).graphicsLayer { translationY = sendLift.value })
+                    val liftY = if (action == ComposerPrimary.Stop) 0f else sendLift.value
+                    Icon(actionIcon, null, Modifier.size(22.dp).graphicsLayer { translationY = liftY })
                 }
             }
         }
@@ -5685,12 +5763,9 @@ private fun ConversationBottomDock(
                         ReadingDock(phoneHorizontal = 12.dp, top = 4.dp) { SideChatsRow(shownChats, onOpenThread, onDelete = deleteSideChat) }
                     }
                 }
-                // Narrow state view and stable callbacks: streaming text deltas change the transcript, not the composer's
-                // view (keeping contextWindow for the composer ring), so the composer skips recomposition during streaming.
-                val composerState = remember(state) {
-                    val narrow = state.composerView()
-                    if (narrow.contextWindow == state.contextWindow) narrow else narrow.copy(contextWindow = state.contextWindow)
-                }
+                // Narrow state view and stable callbacks: streaming text deltas and context-window updates change the
+                // transcript/header, not the composer's view, so the composer skips recomposition during streaming.
+                val composerState = remember(state) { state.composerView() }
                 val latestState by rememberUpdatedState(state)
                 val latestStateProvider = remember { { latestState } }
                 val latestThreadsState = rememberUpdatedState(state.threads)
