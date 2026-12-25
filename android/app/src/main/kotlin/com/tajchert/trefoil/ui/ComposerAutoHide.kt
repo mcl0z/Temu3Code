@@ -10,7 +10,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
-import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -22,8 +21,6 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.coroutineScope
@@ -189,40 +186,19 @@ internal fun newlySentUserMessageKeys(
     .filterValues { it == MessageEntranceStyle.UserSend }
     .keys
 
-private val USER_SEND_FALLBACK_OFFSET_Y_DP = 76.dp
-private val USER_SEND_MIN_OFFSET_Y_DP = 52.dp
-private val USER_SEND_MAX_OFFSET_Y_DP = 460.dp
-private val USER_SEND_FALLBACK_OFFSET_X_DP = (-96).dp
-private val USER_SEND_MIN_OFFSET_X_DP = (-360).dp
-private val USER_SEND_MAX_OFFSET_X_DP = (-16).dp
-private const val USER_SEND_START_SCALE = 0.90f
-private const val USER_SEND_START_ALPHA = 0.82f
-private const val USER_SEND_FADE_MS = 75
+private val USER_SEND_OFFSET_Y_DP = 46.dp
+private val USER_SEND_OFFSET_X_DP = (-36).dp
+private const val USER_SEND_START_SCALE = 0.92f
+private const val USER_SEND_START_ALPHA = 0.80f
 private val ASSISTANT_REPLY_OFFSET_Y_DP = 34.dp
 private const val ASSISTANT_REPLY_DURATION_MS = 240
 
 /**
- * Snapshot-free coordinate holder tracking the live composer input text start X and surface top Y
- * in root coordinates so a freshly sent user bubble launches straight out of the composer's text
- * field along a Claude-style 2D spring arc without triggering any recompositions on layout passes.
- */
-@Stable
-internal class ComposerLaunchBoundsHolder {
-    var textStartLeftInRootPx: Float = Float.NaN
-    var composerTopInRootPx: Float = Float.NaN
-
-    val hasValidBounds: Boolean
-        get() = !textStartLeftInRootPx.isNaN() && !composerTopInRootPx.isNaN() && composerTopInRootPx > 0f
-}
-
-internal val LocalComposerLaunchBounds = compositionLocalOf<ComposerLaunchBoundsHolder?> { null }
-
-/**
- * GPU-layer entrance for freshly appended timeline messages:
- * - [MessageEntranceStyle.UserSend]: Claude-style 2D decoupled spring launch from the composer's
- *   left text-entry origin upward and rightward into the settled user bubble slot (fast vertical
- *   lift + slightly softer horizontal settle producing a natural parabolic trajectory), supporting
- *   seamless mid-flight handoff via [initialProgress] when an optimistic bubble swaps to server ACK.
+ * Pure GPU-layer entrance for freshly appended timeline messages:
+ * - [MessageEntranceStyle.UserSend]: Claude-style parabolic arc from the lower-left input direction
+ *   into the end-aligned bubble slot driven by a single critically-damped spring `progress` (zero
+ *   layout callbacks, zero dual-animatable desync), guaranteeing sub-pixel identical continuity when
+ *   an optimistic bubble hands off mid-flight to the server-acknowledged message via [initialProgress].
  * - [MessageEntranceStyle.AssistantReply]: calm lift and fade-in as the assistant begins replying.
  */
 @Composable
@@ -243,72 +219,33 @@ internal fun SentMessageReveal(
     }
     val latestOnRevealed by rememberUpdatedState(onRevealed)
     val latestOnProgress by rememberUpdatedState(onProgressChanged)
-    val launchBounds = LocalComposerLaunchBounds.current
     val density = LocalDensity.current
-    val fallbackOffsetY = with(density) { USER_SEND_FALLBACK_OFFSET_Y_DP.toPx() }
-    val minOffsetY = with(density) { USER_SEND_MIN_OFFSET_Y_DP.toPx() }
-    val maxOffsetY = with(density) { USER_SEND_MAX_OFFSET_Y_DP.toPx() }
-    val fallbackOffsetX = with(density) { USER_SEND_FALLBACK_OFFSET_X_DP.toPx() }
-    val minOffsetX = with(density) { USER_SEND_MIN_OFFSET_X_DP.toPx() }
-    val maxOffsetX = with(density) { USER_SEND_MAX_OFFSET_X_DP.toPx() }
-    val launchGapY = with(density) { 8.dp.toPx() }
+    val userOffsetY = with(density) { USER_SEND_OFFSET_Y_DP.toPx() }
+    val userOffsetX = with(density) { USER_SEND_OFFSET_X_DP.toPx() }
     val replyOffsetY = with(density) { ASSISTANT_REPLY_OFFSET_Y_DP.toPx() }
 
-    val measuredGeometry = remember {
-        object {
-            var bubbleLeftInRootPx: Float = Float.NaN
-            var bubbleTopInRootPx: Float = Float.NaN
-            var bubbleHeightPx: Float = 0f
-            var lockedOffsetX: Float = Float.NaN
-            var lockedOffsetY: Float = Float.NaN
-        }
-    }
-
     val startProgress = initialProgress.coerceIn(0f, 1f)
-    val startAlpha = when (style) {
-        MessageEntranceStyle.UserSend -> (USER_SEND_START_ALPHA + (1f - USER_SEND_START_ALPHA) * startProgress).coerceIn(0f, 1f)
-        MessageEntranceStyle.AssistantReply -> if (startProgress > 0f) (0.35f + 0.65f * startProgress).coerceAtMost(1f) else 0f
-    }
-    val progressY = remember { Animatable(startProgress) }
-    val progressX = remember { Animatable(startProgress) }
-    val alpha = remember { Animatable(startAlpha) }
+    val startReplyAlpha = if (startProgress > 0f) (0.35f + 0.65f * startProgress).coerceAtMost(1f) else 0f
+    val progress = remember { Animatable(startProgress) }
+    val replyAlpha = remember { Animatable(startReplyAlpha) }
     DisposableEffect(Unit) {
         onDispose { latestOnRevealed?.invoke() }
     }
     LaunchedEffect(Unit) {
         try {
-            coroutineScope {
-                when (style) {
-                    MessageEntranceStyle.UserSend -> {
-                        // Faster vertical lift clears the collapsing composer immediately, while slightly softer
-                        // horizontal spring glides rightward into the end-aligned slot along a smooth arc.
-                        launch {
-                            progressY.animateTo(
-                                targetValue = 1f,
-                                animationSpec = spring(dampingRatio = 0.94f, stiffness = 440f),
-                            ) {
-                                latestOnProgress?.invoke(value)
-                            }
-                        }
-                        launch {
-                            progressX.animateTo(
-                                targetValue = 1f,
-                                animationSpec = spring(dampingRatio = 0.92f, stiffness = 330f),
-                            )
-                        }
-                        launch {
-                            val fadeMs = ((1f - startAlpha) / (1f - USER_SEND_START_ALPHA).coerceAtLeast(0.05f) * USER_SEND_FADE_MS)
-                                .toInt()
-                                .coerceAtLeast(32)
-                            alpha.animateTo(
-                                targetValue = 1f,
-                                animationSpec = tween(fadeMs, easing = ComposerEmphasizedDecelerate),
-                            )
-                        }
+            when (style) {
+                MessageEntranceStyle.UserSend -> {
+                    progress.animateTo(
+                        targetValue = 1f,
+                        animationSpec = spring(dampingRatio = 0.96f, stiffness = 420f),
+                    ) {
+                        latestOnProgress?.invoke(value)
                     }
-                    MessageEntranceStyle.AssistantReply -> {
+                }
+                MessageEntranceStyle.AssistantReply -> {
+                    coroutineScope {
                         launch {
-                            progressY.animateTo(
+                            progress.animateTo(
                                 targetValue = 1f,
                                 animationSpec = TfMotion.RevealSpring,
                             ) {
@@ -316,8 +253,8 @@ internal fun SentMessageReveal(
                             }
                         }
                         launch {
-                            val fadeMs = ((1f - startAlpha) * ASSISTANT_REPLY_DURATION_MS).toInt().coerceAtLeast(60)
-                            alpha.animateTo(
+                            val fadeMs = ((1f - startReplyAlpha) * ASSISTANT_REPLY_DURATION_MS).toInt().coerceAtLeast(60)
+                            replyAlpha.animateTo(
                                 targetValue = 1f,
                                 animationSpec = tween(fadeMs, easing = ComposerEmphasizedDecelerate),
                             )
@@ -330,50 +267,32 @@ internal fun SentMessageReveal(
             latestOnRevealed?.invoke()
         }
     }
-    val placementModifier = if (style == MessageEntranceStyle.UserSend) {
-        Modifier.onGloballyPositioned { coords ->
-            if (!coords.isAttached) return@onGloballyPositioned
-            val pos = coords.positionInRoot()
-            measuredGeometry.bubbleLeftInRootPx = pos.x
-            measuredGeometry.bubbleTopInRootPx = pos.y
-            measuredGeometry.bubbleHeightPx = coords.size.height.toFloat()
-            // Lock launch deltas on the first valid layout frame so subsequent keyboard/composer
-            // collapse frames do not shift the origin mid-flight.
-            if (measuredGeometry.lockedOffsetY.isNaN() && launchBounds != null && launchBounds.hasValidBounds) {
-                val rawDx = launchBounds.textStartLeftInRootPx - pos.x
-                val rawDy = (launchBounds.composerTopInRootPx - measuredGeometry.bubbleHeightPx - launchGapY) - pos.y
-                measuredGeometry.lockedOffsetX = if (rawDx < 0f) rawDx.coerceIn(minOffsetX, maxOffsetX) else 0f
-                measuredGeometry.lockedOffsetY = rawDy.coerceIn(minOffsetY, maxOffsetY)
-            }
-        }
-    } else {
-        Modifier
-    }
     Box(
-        placementModifier.graphicsLayer {
+        Modifier.graphicsLayer {
+            val p = progress.value.coerceIn(0f, 1f)
             when (style) {
                 MessageEntranceStyle.UserSend -> {
-                    val py = progressY.value
-                    val px = progressX.value
-                    val dy = if (!measuredGeometry.lockedOffsetY.isNaN()) measuredGeometry.lockedOffsetY else fallbackOffsetY
-                    val dx = if (!measuredGeometry.lockedOffsetX.isNaN()) measuredGeometry.lockedOffsetX else fallbackOffsetX
-                    translationY = (1f - py) * dy
-                    translationX = (1f - px) * dx
+                    // Quadratic vertical lead lifts the bubble swiftly out of the composer line while
+                    // linear-spring horizontal travel glides rightward along a smooth parabolic arc.
+                    val inv = 1f - p
+                    val py = 1f - inv * inv
+                    translationY = (1f - py) * userOffsetY
+                    translationX = inv * userOffsetX
                     val s = USER_SEND_START_SCALE + (1f - USER_SEND_START_SCALE) * py
                     scaleX = s
                     scaleY = s
-                    transformOrigin = TransformOrigin(0.15f + 0.80f * px, 1f)
+                    transformOrigin = TransformOrigin(0.35f + 0.60f * p, 1f)
+                    this.alpha = (USER_SEND_START_ALPHA + (1f - USER_SEND_START_ALPHA) * py).coerceIn(0f, 1f)
                 }
                 MessageEntranceStyle.AssistantReply -> {
-                    val py = progressY.value
-                    translationY = (1f - py) * replyOffsetY
-                    val s = 0.965f + 0.035f * py
+                    translationY = (1f - p) * replyOffsetY
+                    val s = 0.965f + 0.035f * p
                     scaleX = s
                     scaleY = s
                     transformOrigin = TransformOrigin(0.5f, 1f)
+                    this.alpha = replyAlpha.value
                 }
             }
-            this.alpha = alpha.value
         }
     ) {
         content()

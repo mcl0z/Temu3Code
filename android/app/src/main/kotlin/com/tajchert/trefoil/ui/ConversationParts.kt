@@ -994,10 +994,19 @@ internal fun WorkGroup(
     val c = Tf.colors
     val images = remember(activities) { viewedImages(activities) }
     val animateEntrance = live && !rememberAnimationsOff()
+    val workGroupThreadScope = LocalActiveThreadId.current.orEmpty()
+    val workGroupEntranceKey = remember(workGroupThreadScope, activities.first().id) {
+        "work-group:$workGroupThreadScope:${activities.first().id}"
+    }
     Column(
         Modifier
             .fillMaxWidth()
-            .riseFromBottomEntrance(enabled = animateEntrance, offsetDp = 32.dp, durationMs = 220),
+            .riseFromBottomEntrance(
+                enabled = animateEntrance,
+                offsetDp = 14.dp,
+                durationMs = 180,
+                entranceKey = workGroupEntranceKey,
+            ),
     ) {
         if (visible.size == 1) WorkEntry(visible.single(), single = true, live = live, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity, initiallyExpanded = initiallyExpanded)
         else {

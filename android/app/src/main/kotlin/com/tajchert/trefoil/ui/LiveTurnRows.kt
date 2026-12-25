@@ -179,10 +179,14 @@ internal fun resolveProviderStartingUi(
 internal fun WorkingTurnHeader(startedAt: Long?, startingLabel: String? = null, lowPower: Boolean = false) {
     val c = Tf.colors
     val animateEntrance = !lowPower && LocalWatchConversationChrome.current == null && !rememberAnimationsOff()
+    val threadScope = LocalActiveThreadId.current.orEmpty()
+    val headerEntranceKey = remember(threadScope, startedAt) {
+        if (startedAt != null) "working-header:$threadScope:$startedAt" else null
+    }
     Column(
         Modifier
             .fillMaxWidth()
-            .riseFromBottomEntrance(enabled = animateEntrance, offsetDp = 30.dp, durationMs = 220)
+            .riseFromBottomEntrance(enabled = animateEntrance, offsetDp = 14.dp, durationMs = 180, entranceKey = headerEntranceKey)
             .testTag("working-header"),
     ) {
         Row(Modifier.fillMaxWidth().heightIn(min = 32.dp).padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -241,7 +245,7 @@ internal fun ThinkingRow(
         Modifier
             .fillMaxWidth()
             .heightIn(min = 32.dp)
-            .riseFromBottomEntrance(enabled = animateEntrance, offsetDp = 34.dp, durationMs = 220)
+            .riseFromBottomEntrance(enabled = animateEntrance, offsetDp = 12.dp, durationMs = 170)
             .testTag("thinking-row")
             .semantics(mergeDescendants = true) {}
             .padding(vertical = 4.dp),
@@ -710,10 +714,16 @@ internal fun BackgroundWorkRow(
         animationSpec = if (animationsOff) tween(0) else TfMotion.SpatialSpring,
         label = "bg-card-chevron",
     )
+    val bgThreadScope = LocalActiveThreadId.current.orEmpty()
     Surface(
         Modifier
             .fillMaxWidth()
-            .riseFromBottomEntrance(enabled = !animationsOff && !inWatch, offsetDp = 24.dp, durationMs = 220)
+            .riseFromBottomEntrance(
+                enabled = !animationsOff && !inWatch,
+                offsetDp = 14.dp,
+                durationMs = 180,
+                entranceKey = "$bgThreadScope:$cardGroupKey",
+            )
             .testTag("background-work-row"),
         shape = RoundedCornerShape(14.dp),
         color = cardColor,

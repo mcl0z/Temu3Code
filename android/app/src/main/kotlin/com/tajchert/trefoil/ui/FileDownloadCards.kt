@@ -617,6 +617,7 @@ internal fun ArtifactTray(files: List<RemoteFileReference>, partition: FileCardP
         label = "hero-overflow-chevron",
     )
 
+    val hasCollapsibleHeroes = orderedHeroes.size > HERO_COLLAPSE_LIMIT
     Surface(
         modifier.fillMaxWidth().testTag("file-tray"),
         shape = RoundedCornerShape(16.dp),
@@ -625,7 +626,7 @@ internal fun ArtifactTray(files: List<RemoteFileReference>, partition: FileCardP
         border = BorderStroke(1.dp, c.line.copy(alpha = 0.75f)),
     ) {
         Column(
-            if (animationsOff) Modifier else Modifier.animateContentSize(TfMotion.SpatialIntSizeSpring),
+            if (animationsOff || !hasCollapsibleHeroes) Modifier else Modifier.animateContentSize(TfMotion.SpatialIntSizeSpring),
         ) {
             // Compact unified header
             Row(
@@ -847,7 +848,7 @@ internal fun CompactFileGroupCard(
                 exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(170, easing = ComposerEmphasizedAccelerate)) + fadeOut(tween(110)),
             ) {
                 Column(
-                    if (animationsOff) Modifier else Modifier.animateContentSize(TfMotion.SpatialIntSizeSpring),
+                    if (animationsOff || files.size <= COMPACT_GROUP_PREVIEW_LIMIT) Modifier else Modifier.animateContentSize(TfMotion.SpatialIntSizeSpring),
                 ) {
                     HorizontalDivider(color = c.line.copy(alpha = 0.48f))
                     val visibleFiles = if (showAll || files.size <= COMPACT_GROUP_PREVIEW_LIMIT) files else files.take(COMPACT_GROUP_PREVIEW_LIMIT)

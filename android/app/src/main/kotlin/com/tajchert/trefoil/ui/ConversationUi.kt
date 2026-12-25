@@ -121,8 +121,6 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
@@ -482,6 +480,7 @@ internal fun Conversation(
     var revisionAtSend by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(0) }
     // The text of the submission in flight: restored into an emptied, unedited composer if the send turns out to have failed.
     var sentText by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf("") }
+    var submittedStartsTurn by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(true) }
     val stopPending = stopKey(state.environment?.id, state.selectedThreadId) in stopPendingKeys
     val canSend = state.canWrite && !state.busy
     // The thread's folder is gone: messages (and side chats) wait until it is back or the thread moves; answers to requests do not.
@@ -636,6 +635,7 @@ internal fun Conversation(
         sentText = value
         submittedAt = java.time.Instant.now().toString()
         submittedFreshContext = useFreshContext
+        submittedStartsTurn = route !is SendRoute.FollowUp
         // Speculatively clear the on-screen composer while keeping the persisted draft intact until settlement.
         textHolder.text = ""
         textHolder.clearedEarlyPending = true
@@ -1002,6 +1002,18 @@ internal fun Conversation(
     val backgroundWorkItemCount = backgroundWork?.items?.size ?: 0
     val providerStartingShown = providerStartingUi != null
     val optimisticMessageId = optimisticMessage?.id
+    // Anchor to the trailing item before measure on the exact frame a new optimistic send appears,
+    // avoiding a 1-frame unscrolled flash followed by a late scroll jump.
+    val lastAnchoredOptimisticId = remember(list) { arrayOf<String?>(null) }
+    SideEffect {
+        if (!deferLazyMount && optimisticMessageId != null && lastAnchoredOptimisticId[0] != optimisticMessageId) {
+            lastAnchoredOptimisticId[0] = optimisticMessageId
+            followingState.value = true
+            list.requestScrollToItem(endIndex + 2, Int.MAX_VALUE / 2)
+        } else if (optimisticMessageId == null) {
+            lastAnchoredOptimisticId[0] = null
+        }
+    }
     // Submitting a new message always re-engages bottom follow so the reader jumps straight to the latest turn.
     LaunchedEffect(optimisticMessageId) {
         if (optimisticMessageId != null) {
@@ -1349,7 +1361,13 @@ internal fun Conversation(
     // Subtract the docked trailing sidebar width so timeline padding and ReadingDock align with the real reading column.
     val chatWidth = com.tajchert.trefoil.ui.settings.LocalClientAppearance.current.chatWidth
     val reservedTrailingWidth = if (!isWatchMode && trailingSidebar != null) com.tajchert.trefoil.ui.shell.ThreadContextSidebarWidth else 0.dp
-    val composerLaunchBounds = remember(currentEnvId, composerKey) { ComposerLaunchBoundsHolder() }
+    val entranceArmedRef = remember(currentEnvId, composerKey) { booleanArrayOf(false) }
+    val entranceArmedProvider = remember(entranceArmedRef) { { entranceArmedRef[0] } }
+    SideEffect {
+        if (!deferLazyMount && !deferSlideTimeline) {
+            entranceArmedRef[0] = true
+        }
+    }
     val headerContextModelLabel: String? = remember(state.selectedModel, state.models) {
         state.selectedModel?.let { sel -> catalogModel(sel, state.models)?.label ?: sel.label.ifBlank { sel.model } }
     }
@@ -1363,7 +1381,7 @@ internal fun Conversation(
             LocalFileDownloadUi provides fileDownloadUi,
             LocalContentColor provides c.text,
             LocalConversationLayout provides layout,
-            LocalComposerLaunchBounds provides composerLaunchBounds,
+            LocalConversationEntranceArmed provides entranceArmedProvider,
             LocalAssistantCiting provides assistantCiting,
             LocalAssistantForking provides assistantForking,
             LocalForkReply provides waveBridge.forkReply,
@@ -1598,8 +1616,14 @@ internal fun Conversation(
                         )
                     }
                     val threadShareTitle = remember(thread) { threadTitleOf(thread) }
-                    val headerAt = remember(liveTurn.headerIndex, window.hiddenCount, shown.size) {
-                        liveTurn.headerIndex?.minus(window.hiddenCount)?.coerceIn(0, shown.size)
+                    val optimisticStartsTurn = optimisticMessage != null && submittedStartsTurn
+                    val headerAt = remember(liveTurn.headerIndex, window.hiddenCount, shown.size, optimisticStartsTurn) {
+                        liveTurn.headerIndex?.let { idx ->
+                            // While the new turn-starting optimistic prompt has not landed in `entries` yet,
+                            // keep WorkingTurnHeader pinned after `shown` (below the optimistic prompt) rather
+                            // than inserting it above the previous turn's settled assistant reply for 1-2 frames.
+                            if (optimisticStartsTurn) shown.size else (idx - window.hiddenCount).coerceIn(0, shown.size)
+                        }
                     }
                     val shownBeforeMemo = remember(currentEnvId, composerKey) { TimelineSliceMemo() }
                     val shownBefore = remember(shownBeforeMemo, shown, headerAt) {
@@ -1817,10 +1841,37 @@ internal fun Conversation(
                                 )
                             }
                         }
+                        val optimisticPreHeader = optimisticMessage?.takeIf { submittedStartsTurn }
+                        val optimisticPostTurn = optimisticMessage?.takeUnless { submittedStartsTurn }
+                        val hasAnyAboveTail = hasVisibleEntries || optimisticMessage != null
+                        optimisticPreHeader?.let { pendingMsg ->
+                            item(key = uniqueKeys.optimistic ?: pendingMsg.id, contentType = "optimistic-user") {
+                                val topPad = if (hasVisibleBefore) 18.dp else 0.dp
+                                val pendingEntrance = entranceTracker.optimisticStyleFor(pendingMsg.id)
+                                Box(Modifier.padding(top = topPad).testTag("optimistic-user-message")) {
+                                    SentMessageReveal(
+                                        style = pendingEntrance,
+                                        reducedMotion = reducedMotion,
+                                        onRevealed = if (pendingEntrance != null) ({ entranceTracker.markPlayed(pendingMsg.id) }) else null,
+                                        onProgressChanged = if (pendingEntrance != null) entranceTracker::onOptimisticProgress else null,
+                                    ) {
+                                        MessageRow(
+                                            message = pendingMsg,
+                                            stacked = false,
+                                            showMetadata = true,
+                                            showStreamingIndicator = false,
+                                            deliveryStatus = UserMessageDeliveryStatus.Sending,
+                                            shareTitle = threadShareTitle,
+                                            deferArtifacts = false,
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         if (headerAt != null) {
                             val headerKey = uniqueKeys.header ?: "working-header"
-                            val headerTop = if (hasVisibleBefore) 18.dp else 0.dp
-                            val headerBottom = if (hasVisibleAfter || liveTurn.orphanSubagents.isNotEmpty() || liveTurn.thinkingLabel != null || backgroundWork != null || state.requests.isNotEmpty()) 14.dp else 0.dp
+                            val headerTop = if (hasVisibleBefore || optimisticPreHeader != null) 18.dp else 0.dp
+                            val headerBottom = if (hasVisibleAfter || optimisticPostTurn != null || liveTurn.orphanSubagents.isNotEmpty() || liveTurn.thinkingLabel != null || backgroundWork != null || state.requests.isNotEmpty()) 14.dp else 0.dp
                             item(key = headerKey, contentType = "working-header") { Box(Modifier.padding(top = headerTop, bottom = headerBottom)) { ProseBlock { WorkingTurnHeader(turnStartedAt, startingLabel = conversationStartingLabel, lowPower = isWatchMode) } } }
                             itemsIndexed(shownAfter, key = { idx, _ -> uniqueKeys.after[idx] }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
                                 if (entry is ConversationEntry.Message) {
@@ -1882,9 +1933,14 @@ internal fun Conversation(
                                 }
                             }
                         }
-                        optimisticMessage?.let { pendingMsg ->
+                        optimisticPostTurn?.let { pendingMsg ->
                             item(key = uniqueKeys.optimistic ?: pendingMsg.id, contentType = "optimistic-user") {
-                                val topPad = if (hasVisibleEntries || headerAt != null) 18.dp else 0.dp
+                                val topPad = when {
+                                    hasVisibleAfter -> 18.dp
+                                    headerAt != null -> 4.dp // WorkingTurnHeader bottom (14.dp) + 4.dp = 18.dp
+                                    hasVisibleEntries -> 18.dp
+                                    else -> 0.dp
+                                }
                                 val pendingEntrance = entranceTracker.optimisticStyleFor(pendingMsg.id)
                                 Box(Modifier.padding(top = topPad).testTag("optimistic-user-message")) {
                                     SentMessageReveal(
@@ -1908,9 +1964,9 @@ internal fun Conversation(
                         }
                         if (liveTurn.orphanSubagents.isNotEmpty()) {
                             val orphanTop = when {
-                                hasVisibleAfter -> 16.dp
+                                optimisticPostTurn != null || hasVisibleAfter -> 16.dp
                                 headerAt != null -> 0.dp // WorkingTurnHeader bottom already provides 14.dp
-                                hasVisibleEntries -> 16.dp
+                                hasAnyAboveTail -> 16.dp
                                 else -> 0.dp
                             }
                             item(key = "orphan-subagents", contentType = "orphan-subagents") {
@@ -1922,8 +1978,8 @@ internal fun Conversation(
                         if (compactionUi.needsSyntheticDivider) {
                             item(key = "synthetic-compacting", contentType = "synthetic-compacting") {
                                 SyntheticCompactionDivider(
-                                    hasVisibleEntries = hasVisibleEntries,
-                                    hasVisibleAfter = hasVisibleAfter,
+                                    hasVisibleEntries = hasAnyAboveTail,
+                                    hasVisibleAfter = hasVisibleAfter || optimisticPostTurn != null,
                                     headerVisible = headerAt != null,
                                 )
                             }
@@ -1931,9 +1987,9 @@ internal fun Conversation(
                         unifiedLiveStatus?.let { status ->
                             val thinkingTop = when {
                                 liveTurn.orphanSubagents.isNotEmpty() -> 12.dp
-                                hasVisibleAfter -> 16.dp
+                                optimisticPostTurn != null || hasVisibleAfter -> 16.dp
                                 headerAt != null -> 0.dp // WorkingTurnHeader bottom already provides 14.dp
-                                hasVisibleEntries -> 16.dp
+                                hasAnyAboveTail -> 16.dp
                                 else -> 0.dp
                             }
                             item(key = "thinking", contentType = "thinking") {
@@ -1944,9 +2000,9 @@ internal fun Conversation(
                         }
                         backgroundWork?.let { work ->
                             val bgTop = when {
-                                liveTurn.thinkingLabel != null || liveTurn.orphanSubagents.isNotEmpty() || hasVisibleAfter -> 16.dp
+                                liveTurn.thinkingLabel != null || liveTurn.orphanSubagents.isNotEmpty() || optimisticPostTurn != null || hasVisibleAfter -> 16.dp
                                 headerAt != null -> 2.dp // WorkingTurnHeader bottom (14.dp) + 2.dp = 16.dp
-                                hasVisibleEntries -> 18.dp
+                                hasAnyAboveTail -> 18.dp
                                 else -> 0.dp
                             }
                             item(key = "background-work", contentType = "background-work") {
@@ -1957,9 +2013,9 @@ internal fun Conversation(
                         }
                         itemsIndexed(state.requests, key = { idx, _ -> uniqueKeys.requests[idx] }, contentType = { _, _ -> "request" }) { index, request ->
                             val reqTop = when {
-                                index > 0 || backgroundWork != null || liveTurn.thinkingLabel != null || liveTurn.orphanSubagents.isNotEmpty() || hasVisibleAfter -> 18.dp
+                                index > 0 || backgroundWork != null || liveTurn.thinkingLabel != null || liveTurn.orphanSubagents.isNotEmpty() || optimisticPostTurn != null || hasVisibleAfter -> 18.dp
                                 headerAt != null -> 4.dp // WorkingTurnHeader bottom (14.dp) + 4.dp = 18.dp
-                                hasVisibleEntries -> 18.dp
+                                hasAnyAboveTail -> 18.dp
                                 else -> 0.dp
                             }
                             Box(if (reqTop > 0.dp) Modifier.padding(top = reqTop) else Modifier) {
@@ -3553,43 +3609,11 @@ internal fun ConversationComposer(
         val imeDensity = LocalDensity.current
         val softwareKeyboard = LocalSoftwareKeyboardController.current
         val imeInsets = WindowInsets.ime
-        val imeTracker = remember(imeDensity) {
-            object {
-                var peakPx = 0
-                var lastBottomPx = 0
-                var closingEarly = false
-            }
-        }
-        val imeVisible by remember(imeDensity, imeInsets, imeTracker) {
-            val minKeyboardPx = with(imeDensity) { 120.dp.roundToPx() }
-            val earlyCollapseCapPx = with(imeDensity) { 110.dp.roundToPx() }
-            derivedStateOf {
-                val bottom = imeInsets.getBottom(imeDensity)
-                when {
-                    bottom <= 0 -> {
-                        imeTracker.peakPx = 0
-                        imeTracker.lastBottomPx = 0
-                        imeTracker.closingEarly = false
-                        false
-                    }
-                    bottom > imeTracker.lastBottomPx -> {
-                        if (bottom > imeTracker.peakPx) imeTracker.peakPx = bottom
-                        imeTracker.lastBottomPx = bottom
-                        imeTracker.closingEarly = false
-                        true
-                    }
-                    bottom < imeTracker.lastBottomPx -> {
-                        imeTracker.lastBottomPx = bottom
-                        if (imeTracker.peakPx >= minKeyboardPx &&
-                            bottom <= minOf((imeTracker.peakPx * 0.52f).toInt(), earlyCollapseCapPx)
-                        ) {
-                            imeTracker.closingEarly = true
-                        }
-                        !imeTracker.closingEarly
-                    }
-                    else -> !imeTracker.closingEarly
-                }
-            }
+        // Wait until the system IME window inset fully reaches 0 before collapsing the composer's
+        // stage-2 toolbar, so the 4-way composer size spring never collides mid-flight with the
+        // final 100ms of Android's WindowInsets.ime full-screen relayout.
+        val imeVisible by remember(imeDensity, imeInsets) {
+            derivedStateOf { imeInsets.getBottom(imeDensity) > 0 }
         }
         var fieldFocused by remember(envId, composerKey) { mutableStateOf(false) }
         var toolbarHasFocus by remember(envId, composerKey) { mutableStateOf(false) }
@@ -3642,10 +3666,14 @@ internal fun ConversationComposer(
             slashMenuVisible,
             activeMentionTrigger != null,
         ) {
-            if (imeVisible) sawImeInSession = true
+            val anyFocusNow = fieldFocused || toolbarHasFocus
+            if (imeVisible) {
+                sawImeInSession = true
+            } else if (!anyFocusNow) {
+                sawImeInSession = false
+            }
             val toolbarInteracting = toolbarPointerDown || toolbarTapHold || anyPopupOpen
             val hasActiveContent = fullText.isNotEmpty() || hasAttachments || slashMenuVisible || activeMentionTrigger != null
-            val anyFocusNow = fieldFocused || toolbarHasFocus
             val imeJustClosed = prevFocusAndIme.imeVisible && !imeVisible
             val focusJustLost = prevFocusAndIme.anyFocus && !anyFocusNow
             prevFocusAndIme.imeVisible = imeVisible
@@ -3701,34 +3729,13 @@ internal fun ConversationComposer(
         }
         val composerShape = if (fusedTopHeader != null) RoundedCornerShape(24.dp) else interpolatedComposerShape
         val hasTopChips = split.citations.isNotEmpty() || split.references.isNotEmpty() || pendingAttachments.isNotEmpty()
-        val launchBounds = LocalComposerLaunchBounds.current
-        val focusManager = LocalFocusManager.current
-        val triggerButtonSend: (FollowUpMode?) -> Unit = { mode ->
-            toolbarPointerDown = false
-            toolbarTapHold = false
-            manualExpand = false
-            if (!layout.wide && sideQuestion == null && !forkTyped) {
-                softwareKeyboard?.hide()
-                focusManager.clearFocus()
-            }
-            send(mode)
-        }
         val targetFieldTop = when {
             compactHeight -> if (showAnyBorderPill && !hasTopChips && fusedTopHeader == null) 12.dp else 10.dp
             else -> if (showAnyBorderPill && !hasTopChips && fusedTopHeader == null) 16.dp else 14.dp
         }
         Box(Modifier.fillMaxWidth()) {
             Surface(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(top = pillTopOverhang)
-                    .then(
-                        if (launchBounds != null) {
-                            Modifier.onGloballyPositioned { coords ->
-                                if (coords.isAttached) launchBounds.composerTopInRootPx = coords.positionInRoot().y
-                            }
-                        } else Modifier,
-                    ),
+                Modifier.fillMaxWidth().padding(top = pillTopOverhang),
                 shape = composerShape,
                 color = c.s1,
                 contentColor = c.text,
@@ -3842,32 +3849,24 @@ internal fun ConversationComposer(
                                 .onFocusChanged { fieldFocused = it.hasFocus },
                             decorationBox = { inner ->
                                 Box(
-                                    Modifier
-                                        .then(
-                                            if (launchBounds != null) {
-                                                Modifier.onGloballyPositioned { coords ->
-                                                    if (coords.isAttached) launchBounds.textStartLeftInRootPx = coords.positionInRoot().x
-                                                }
-                                            } else Modifier,
-                                        )
-                                        .interpolatedPadding(
-                                            progress = stageProgressState,
-                                            startStart = 4.dp,
-                                            endStart = 16.dp,
-                                            startTop = 10.dp,
-                                            endTop = targetFieldTop,
-                                            startEnd = 4.dp,
-                                            endEnd = 16.dp,
-                                            startBottom = 10.dp,
-                                            endBottom = 2.dp,
-                                        ),
+                                    Modifier.interpolatedPadding(
+                                        progress = stageProgressState,
+                                        startStart = 4.dp,
+                                        endStart = 16.dp,
+                                        startTop = 10.dp,
+                                        endTop = targetFieldTop,
+                                        startEnd = 4.dp,
+                                        endEnd = 16.dp,
+                                        startBottom = 10.dp,
+                                        endBottom = 2.dp,
+                                    ),
                                 ) {
                                     if (text.isEmpty()) Text(
                                         composerPlaceholder(state, draft != null, compacting = compacting),
                                         Modifier.graphicsLayer { alpha = placeholderAlphaState.value }.then(if (ghostOn) Modifier.clearAndSetSemantics {} else Modifier),
                                         style = MaterialTheme.typography.bodyLarge,
                                         color = c.muted,
-                                        maxLines = if (composerExpanded) 2 else 1,
+                                        maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     PromptSuggestionPresence(ghostOn, reducedMotion) {
@@ -3959,7 +3958,7 @@ internal fun ConversationComposer(
                                         button = button,
                                         canSteer = state.canSteer,
                                         stop = stop,
-                                        onSend = triggerButtonSend,
+                                        onSend = send,
                                         onResume = { onResume?.invoke() },
                                         onSendAndMoveOn = if (sideQuestion == null && !forkTyped) onSendAndMoveOn else null,
                                         compactSize = 36.dp,
@@ -4039,7 +4038,7 @@ internal fun ConversationComposer(
                                 button = button,
                                 canSteer = state.canSteer,
                                 stop = stop,
-                                onSend = triggerButtonSend,
+                                onSend = send,
                                 onResume = { onResume?.invoke() },
                                 onSendAndMoveOn = if (sideQuestion == null && !forkTyped) onSendAndMoveOn else null,
                             )
@@ -5685,11 +5684,26 @@ private fun ConversationBottomDock(
             )
             return@Column
         }
-        if (deferSlideTimeline && !providerSubagent && answerRequest == null) {
+        val canUseStaticSlideShell = deferSlideTimeline &&
+            !providerSubagent &&
+            answerRequest == null &&
+            draft == null &&
+            dockedTodoList == null &&
+            sideChats.isEmpty() &&
+            textHolder.text.isEmpty() &&
+            pendingAttachments.isEmpty() &&
+            state.activeRunId == null &&
+            (roster == null || roster.subagents.isEmpty()) &&
+            state.queuedMessages.isEmpty() &&
+            !state.queueHeld &&
+            state.requests.isEmpty() &&
+            !commandUi.freshSessionArmed &&
+            !workspaceHold
+        if (canUseStaticSlideShell) {
             if (!isComposerCollapsed()) {
                 ComposerSlideShell(
                     state = state,
-                    draft = draft,
+                    draft = null,
                     textHolder = textHolder,
                     stopPending = stopPending,
                 )

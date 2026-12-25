@@ -12,6 +12,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -676,26 +677,76 @@ private class SlidingPillIndicatorNode<K : Any>(
 }
 
 /**
- * One-shot GPU-layer entrance that lifts newly mounted live rows (thinking status, working header,
+ * Bounded LRU set remembering timeline row keys whose one-shot entrance has already been shown
+ * (or existed on initial thread mount), preventing `LazyColumn` scroll recycling from re-flashing
+ * live rows from `alpha = 0` every time the reader scrolls up and back down.
+ */
+internal object ShownEntranceKeys {
+    private const val MAX_ENTRIES = 512
+    private val lock = Any()
+    private val keys = LinkedHashSet<String>()
+
+    fun has(key: String): Boolean = synchronized(lock) { key in keys }
+
+    fun mark(key: String) {
+        synchronized(lock) {
+            if (key in keys) {
+                keys.remove(key)
+            } else if (keys.size >= MAX_ENTRIES) {
+                val eldest = keys.iterator().next()
+                keys.remove(eldest)
+            }
+            keys.add(key)
+        }
+    }
+}
+
+/**
+ * Snapshot-free provider returning `false` on a conversation's initial cold-mount frame and `true`
+ * on subsequent live updates, so pre-existing working headers / background cards paint steadily in
+ * place when opening a thread instead of jumping upward on mount.
+ */
+internal val LocalConversationEntranceArmed = compositionLocalOf<(() -> Boolean)?> { null }
+
+/**
+ * One-shot GPU-layer entrance that lifts genuinely new live rows (thinking status, working header,
  * live tool groups) smoothly upward from below with a gentle fade-in.
- * Returns the receiver [Modifier] untouched with zero allocations when [enabled] is false.
+ * Skips animation on initial thread mount and across `LazyColumn` scroll-recycle remounts when
+ * [entranceKey] has already been seen.
  */
 @Composable
 internal fun Modifier.riseFromBottomEntrance(
     enabled: Boolean,
-    offsetDp: Dp = 32.dp,
-    durationMs: Int = 220,
-    startScale: Float = 0.97f,
+    offsetDp: Dp = 14.dp,
+    durationMs: Int = 180,
+    startScale: Float = 0.985f,
+    entranceKey: String? = null,
 ): Modifier {
     val animationsOff = rememberAnimationsOff()
-    val active = remember { enabled && !animationsOff }
+    val armedProvider = LocalConversationEntranceArmed.current
+    val active = remember(entranceKey) {
+        if (!enabled || animationsOff) {
+            false
+        } else {
+            val armed = armedProvider?.invoke() ?: true
+            if (!armed) {
+                if (entranceKey != null) ShownEntranceKeys.mark(entranceKey)
+                false
+            } else if (entranceKey != null && ShownEntranceKeys.has(entranceKey)) {
+                false
+            } else {
+                if (entranceKey != null) ShownEntranceKeys.mark(entranceKey)
+                true
+            }
+        }
+    }
     if (!active || animationsOff) return this
-    var settled by remember { mutableStateOf(false) }
+    var settled by remember(entranceKey) { mutableStateOf(false) }
     if (settled) return this
-    val progress = remember { Animatable(0f) }
-    val alpha = remember { Animatable(0f) }
+    val progress = remember(entranceKey) { Animatable(0f) }
+    val alpha = remember(entranceKey) { Animatable(0.25f) }
     val offsetPx = with(LocalDensity.current) { offsetDp.toPx() }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(entranceKey) {
         coroutineScope {
             launch {
                 progress.animateTo(
