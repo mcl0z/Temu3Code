@@ -36,15 +36,20 @@ import org.jetbrains.skia.Image as SkiaImage
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
+import androidx.compose.ui.window.WindowPlacement
+import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import com.tajchert.trefoil.core.model.ConnectionStatus
+import com.tajchert.trefoil.core.model.InboxFilter
 import com.tajchert.trefoil.core.model.ThreadForkPoint
 import com.tajchert.trefoil.core.model.ThreadTarget
 import com.tajchert.trefoil.core.model.closesComposer
 import com.tajchert.trefoil.core.model.selectedHandoff
+import com.tajchert.trefoil.core.session.ComposerDraftKey
 import com.tajchert.trefoil.handoffUi
 import com.tajchert.trefoil.mcpSignInUi
+import com.tajchert.trefoil.notifications.OpenThreadRequest
 import com.tajchert.trefoil.pastedKeysBlockedReason
 import com.tajchert.trefoil.threadAdoption
 import com.tajchert.trefoil.ui.*
@@ -56,35 +61,253 @@ import com.tajchert.trefoil.ui.platform.DesktopBackDispatcher
 import com.tajchert.trefoil.ui.platform.DesktopWindowMetrics
 import com.tajchert.trefoil.ui.platform.LocalDesktopBackDispatcher
 import com.tajchert.trefoil.ui.platform.LocalDesktopWindowMetrics
+import com.tajchert.trefoil.ui.platform.desktopSaveFeedbackHandler
 import com.tajchert.trefoil.ui.pr.PullRequestUi
 import com.tajchert.trefoil.ui.settings.ClientAppearanceSettings
 import com.tajchert.trefoil.ui.settings.SettingsActions
 import java.awt.AWTKeyStroke
+import java.awt.CheckboxMenuItem
+import java.awt.Color as AwtColor
+import java.awt.Dimension
+import java.awt.Font as AwtFont
+import java.awt.Frame
+import java.awt.GraphicsEnvironment
+import java.awt.Image
 import java.awt.KeyboardFocusManager
+import java.awt.MenuItem
+import java.awt.PopupMenu
+import java.awt.Rectangle
+import java.awt.RenderingHints
+import java.awt.SystemTray
+import java.awt.Toolkit
+import java.awt.TrayIcon
 import java.awt.datatransfer.DataFlavor
-import java.awt.event.InputEvent
 import java.awt.dnd.DnDConstants
 import java.awt.dnd.DropTarget
 import java.awt.dnd.DropTargetAdapter
 import java.awt.dnd.DropTargetDragEvent
 import java.awt.dnd.DropTargetDropEvent
 import java.awt.dnd.DropTargetEvent
+import java.awt.event.ComponentAdapter
+import java.awt.event.ComponentEvent
+import java.awt.event.InputEvent
+import java.awt.event.WindowAdapter
+import java.awt.event.WindowEvent
+import java.awt.event.WindowFocusListener
+import java.awt.event.WindowStateListener
+import java.awt.image.BufferedImage
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import javax.imageio.ImageIO
+import javax.swing.SwingUtilities
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private val NoOpBooleanCallback: (Boolean) -> Unit = {}
 private val DropOverlayCardShape = RoundedCornerShape(18.dp)
+private const val DEFAULT_WINDOW_WIDTH = 1280
+private const val DEFAULT_WINDOW_HEIGHT = 840
+private const val MIN_WINDOW_WIDTH = 760
+private const val MIN_WINDOW_HEIGHT = 540
+private const val WINDOW_GEOMETRY_DEBOUNCE_MS = 400L
+
+private data class ResolvedWindowGeometry(
+    val width: Int,
+    val height: Int,
+    val position: WindowPosition,
+    val savedX: Int?,
+    val savedY: Int?,
+    val maximized: Boolean,
+)
+
+private fun resolveInitialWindowGeometry(saved: DesktopWindowGeometry): ResolvedWindowGeometry {
+    val usableScreens = runCatching {
+        val toolkit = Toolkit.getDefaultToolkit()
+        GraphicsEnvironment.getLocalGraphicsEnvironment().screenDevices.map { device ->
+            val config = device.defaultConfiguration
+            val bounds = Rectangle(config.bounds)
+            val insets = runCatching { toolkit.getScreenInsets(config) }.getOrNull()
+            if (insets != null) {
+                bounds.x += insets.left
+                bounds.y += insets.top
+                bounds.width = (bounds.width - insets.left - insets.right).coerceAtLeast(320)
+                bounds.height = (bounds.height - insets.top - insets.bottom).coerceAtLeast(240)
+            }
+            bounds
+        }
+    }.getOrDefault(emptyList())
+
+    val rawW = saved.width.coerceAtLeast(MIN_WINDOW_WIDTH)
+    val rawH = saved.height.coerceAtLeast(MIN_WINDOW_HEIGHT)
+
+    if (saved.x != null && saved.y != null && usableScreens.isNotEmpty()) {
+        val candidate = Rectangle(saved.x, saved.y, rawW, rawH)
+        val matchingScreen = usableScreens.firstOrNull { screen ->
+            val inter = screen.intersection(candidate)
+            !inter.isEmpty && inter.width >= 160 && inter.height >= 100
+        }
+        if (matchingScreen != null) {
+            val clampedW = rawW.coerceIn(MIN_WINDOW_WIDTH, matchingScreen.width.coerceAtLeast(MIN_WINDOW_WIDTH))
+            val clampedH = rawH.coerceIn(MIN_WINDOW_HEIGHT, matchingScreen.height.coerceAtLeast(MIN_WINDOW_HEIGHT))
+            val maxX = (matchingScreen.x + matchingScreen.width - clampedW).coerceAtLeast(matchingScreen.x)
+            val maxY = (matchingScreen.y + matchingScreen.height - clampedH).coerceAtLeast(matchingScreen.y)
+            val clampedX = saved.x.coerceIn(matchingScreen.x, maxX)
+            val clampedY = saved.y.coerceIn(matchingScreen.y, maxY)
+            return ResolvedWindowGeometry(
+                width = clampedW,
+                height = clampedH,
+                position = WindowPosition(clampedX.dp, clampedY.dp),
+                savedX = clampedX,
+                savedY = clampedY,
+                maximized = saved.maximized,
+            )
+        }
+        // Saved coordinates are off-screen (e.g. disconnected external monitor): fall back to centered default.
+        return ResolvedWindowGeometry(
+            width = DEFAULT_WINDOW_WIDTH,
+            height = DEFAULT_WINDOW_HEIGHT,
+            position = WindowPosition.Aligned(Alignment.Center),
+            savedX = null,
+            savedY = null,
+            maximized = saved.maximized,
+        )
+    }
+
+    val primary = usableScreens.firstOrNull()
+    val fallbackW = primary?.let { rawW.coerceIn(MIN_WINDOW_WIDTH, it.width.coerceAtLeast(MIN_WINDOW_WIDTH)) } ?: rawW
+    val fallbackH = primary?.let { rawH.coerceIn(MIN_WINDOW_HEIGHT, it.height.coerceAtLeast(MIN_WINDOW_HEIGHT)) } ?: rawH
+    return ResolvedWindowGeometry(
+        width = fallbackW,
+        height = fallbackH,
+        position = WindowPosition.Aligned(Alignment.Center),
+        savedX = null,
+        savedY = null,
+        maximized = saved.maximized,
+    )
+}
+
+private fun loadOrRenderTrayIconImage(): Image {
+    val resourceImg = runCatching {
+        Thread.currentThread().contextClassLoader
+            ?.getResourceAsStream("icons/temu3code.png")
+            ?.use { ImageIO.read(it) }
+    }.getOrNull()
+    if (resourceImg != null) return resourceImg
+    return renderFallbackTrayIconImage(64)
+}
+
+private fun renderFallbackTrayIconImage(size: Int): BufferedImage {
+    val img = BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB)
+    val g = img.createGraphics()
+    try {
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+        g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+        g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY)
+        val pad = (size * 0.06f).toInt().coerceAtLeast(1)
+        val boxSize = size - pad * 2
+        val arc = (size * 0.28f).toInt()
+        g.color = AwtColor(0x16, 0x1B, 0x26)
+        g.fillRoundRect(pad, pad, boxSize, boxSize, arc, arc)
+        g.color = AwtColor(0x5B, 0x8C, 0xFF)
+        g.drawRoundRect(pad, pad, boxSize - 1, boxSize - 1, arc, arc)
+        val fontSize = (size * 0.44f).toInt().coerceAtLeast(10)
+        g.font = AwtFont(AwtFont.SANS_SERIF, AwtFont.BOLD, fontSize)
+        val fm = g.fontMetrics
+        val label = "T3"
+        val tx = (size - fm.stringWidth(label)) / 2
+        val ty = (size - fm.height) / 2 + fm.ascent
+        g.color = AwtColor(0xF5, 0xF7, 0xFA)
+        g.drawString(label, tx, ty)
+    } finally {
+        g.dispose()
+    }
+    return img
+}
+
+private fun formatFolderPathForComposer(dir: File): String {
+    val path = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+    return if (path.any(Char::isWhitespace)) "\"$path\"" else path
+}
 
 fun main() {
     System.setProperty("awt.useSystemAAFontSettings", "on")
     System.setProperty("swing.aatext", "true")
     val model = DesktopAppModel()
+    val initialGeometry = resolveInitialWindowGeometry(model.loadWindowGeometry())
     application {
-        val windowState = rememberWindowState(size = DpSize(1280.dp, 840.dp))
+        val windowState = rememberWindowState(
+            placement = if (initialGeometry.maximized) WindowPlacement.Maximized else WindowPlacement.Floating,
+            position = initialGeometry.position,
+            size = DpSize(initialGeometry.width.dp, initialGeometry.height.dp),
+        )
         var appIcon by remember { mutableStateOf<Painter?>(null) }
+        var isWindowVisible by remember { mutableStateOf(true) }
+        var trayIcon by remember { mutableStateOf<TrayIcon?>(null) }
+        val isWindowVisibleRef = remember { AtomicBoolean(true) }
+        val trayAvailableRef = remember { AtomicBoolean(false) }
+        val trayIconRef = remember { AtomicReference<TrayIcon?>(null) }
+        val awtWindowRef = remember { AtomicReference<Frame?>(null) }
+        val geometryRef = remember {
+            AtomicReference(
+                DesktopWindowGeometry(
+                    width = initialGeometry.width,
+                    height = initialGeometry.height,
+                    x = initialGeometry.savedX,
+                    y = initialGeometry.savedY,
+                    maximized = initialGeometry.maximized,
+                ),
+            )
+        }
+        val appScope = rememberCoroutineScope()
+
+        fun syncForeground() {
+            val frame = awtWindowRef.get()
+            val visible = isWindowVisibleRef.get() && (frame?.isShowing == true)
+            val iconified = frame != null && (frame.extendedState and Frame.ICONIFIED) != 0
+            val focused = frame?.isFocused == true
+            model.foreground = visible && !iconified && focused
+        }
+
+        fun persistGeometryNow() {
+            model.saveWindowGeometry(geometryRef.get())
+        }
+
+        fun restoreMainWindow() {
+            isWindowVisibleRef.set(true)
+            isWindowVisible = true
+            SwingUtilities.invokeLater {
+                val frame = awtWindowRef.get()
+                if (frame != null) {
+                    if ((frame.extendedState and Frame.ICONIFIED) != 0) {
+                        frame.extendedState = frame.extendedState and Frame.ICONIFIED.inv()
+                    }
+                    if (!frame.isVisible) {
+                        frame.isVisible = true
+                    }
+                    frame.toFront()
+                    frame.requestFocus()
+                }
+                syncForeground()
+            }
+        }
+
+        fun quitApplication() {
+            persistGeometryNow()
+            val icon = trayIconRef.getAndSet(null)
+            trayAvailableRef.set(false)
+            model.alertSink.detachTrayIcon()
+            if (icon != null && runCatching { SystemTray.isSupported() }.getOrDefault(false)) {
+                runCatching { SystemTray.getSystemTray().remove(icon) }
+            }
+            desktopSaveFeedbackHandler = null
+            model.close()
+            exitApplication()
+        }
+
         LaunchedEffect(Unit) {
             appIcon = withContext(Dispatchers.IO) {
                 runCatching {
@@ -98,11 +321,123 @@ fun main() {
                 }.getOrNull()
             }
         }
+
+        // Register native system tray icon once for the application lifetime.
+        DisposableEffect(model) {
+            var installedIcon: TrayIcon? = null
+            if (runCatching { SystemTray.isSupported() }.getOrDefault(false)) {
+                runCatching {
+                    val tray = SystemTray.getSystemTray()
+                    val trayImage = loadOrRenderTrayIconImage()
+                    val icon = TrayIcon(trayImage, "Temu3Code").apply {
+                        isImageAutoSize = true
+                    }
+                    tray.add(icon)
+                    installedIcon = icon
+                    trayIconRef.set(icon)
+                    trayIcon = icon
+                    trayAvailableRef.set(true)
+                    model.alertSink.attachTrayIcon(
+                        trayIcon = icon,
+                        onRestoreWindow = ::restoreMainWindow,
+                        onOpenThread = { req -> model.openAlertThread(req.environmentId, req.threadId) },
+                    )
+                }
+            }
+            onDispose {
+                trayAvailableRef.set(false)
+                model.alertSink.detachTrayIcon()
+                val icon = installedIcon ?: trayIconRef.getAndSet(null)
+                if (icon != null && runCatching { SystemTray.isSupported() }.getOrDefault(false)) {
+                    runCatching { SystemTray.getSystemTray().remove(icon) }
+                }
+                if (trayIconRef.get() === installedIcon) trayIconRef.set(null)
+                if (trayIcon === installedIcon) trayIcon = null
+            }
+        }
+
+        // Keep tray tooltip & popup menu synchronized with multi-machine needs-you status and preferences.
+        val trayInbox by model.inbox.collectAsState()
+        val trayState by model.state.collectAsState()
+        val trayMinimizeToTray by model.minimizeToTrayOnClose.collectAsState()
+        val trayAppearance by model.appearance.collectAsState()
+        LaunchedEffect(trayIcon, trayInbox, trayState.environment?.id, trayState.environment?.name, trayState.connection, trayState.threads, trayMinimizeToTray, trayAppearance.language) {
+            val icon = trayIcon ?: return@LaunchedEffect
+            val inboxNeedsYouEntries = trayInbox.entriesFor(InboxFilter.NeedsYou)
+            val localNeedsYou = needsYouThreads(trayState.threads)
+            val needsYouCount = if (inboxNeedsYouEntries.isNotEmpty()) inboxNeedsYouEntries.size else localNeedsYou.size
+            val firstNeedsYouTarget: OpenThreadRequest? = inboxNeedsYouEntries.firstOrNull()
+                ?.let { OpenThreadRequest(it.environmentId, it.threadId) }
+                ?: trayState.environment?.id?.let { envId ->
+                    localNeedsYou.firstOrNull()?.let { OpenThreadRequest(envId, it.id) }
+                }
+            val tooltip = when {
+                needsYouCount > 0 -> "Temu3Code · " + l10n("$needsYouCount Needs You", "$needsYouCount 需要处理")
+                trayState.connection == ConnectionStatus.Connected ->
+                    "Temu3Code · " + (trayState.environment?.name?.takeIf { it.isNotBlank() } ?: l10n("Connected", "已连接"))
+                else -> "Temu3Code"
+            }
+            val showLabel = l10n("Show Window", "显示主窗口")
+            val needsYouLabel = if (needsYouCount > 0) {
+                l10n("Open Needs-You Thread ($needsYouCount)", "跳转到待处理对话 ($needsYouCount)")
+            } else {
+                null
+            }
+            val minimizeLabel = l10n("Minimize to tray on close", "关闭窗口最小化到托盘")
+            val quitLabel = l10n("Quit", "退出")
+
+            SwingUtilities.invokeLater {
+                runCatching {
+                    icon.toolTip = tooltip
+                    val menu = PopupMenu("Temu3Code")
+                    menu.add(
+                        MenuItem(showLabel).apply {
+                            addActionListener { restoreMainWindow() }
+                        },
+                    )
+                    if (needsYouLabel != null && firstNeedsYouTarget != null) {
+                        menu.add(
+                            MenuItem(needsYouLabel).apply {
+                                addActionListener {
+                                    restoreMainWindow()
+                                    model.openAlertThread(firstNeedsYouTarget.environmentId, firstNeedsYouTarget.threadId)
+                                }
+                            },
+                        )
+                    }
+                    menu.addSeparator()
+                    menu.add(
+                        CheckboxMenuItem(minimizeLabel, trayMinimizeToTray).apply {
+                            addItemListener {
+                                model.setMinimizeToTrayOnClose(state)
+                            }
+                        },
+                    )
+                    menu.addSeparator()
+                    menu.add(
+                        MenuItem(quitLabel).apply {
+                            addActionListener {
+                                appScope.launch { quitApplication() }
+                            }
+                        },
+                    )
+                    icon.popupMenu = menu
+                }
+            }
+        }
+
         Window(
             onCloseRequest = {
-                model.close()
-                exitApplication()
+                if (model.minimizeToTrayOnClose.value && trayAvailableRef.get()) {
+                    persistGeometryNow()
+                    isWindowVisibleRef.set(false)
+                    isWindowVisible = false
+                    model.foreground = false
+                } else {
+                    quitApplication()
+                }
             },
+            visible = isWindowVisible,
             state = windowState,
             title = "Temu3Code",
             icon = appIcon,
@@ -110,6 +445,76 @@ fun main() {
             val draggingFilesState = remember { mutableStateOf(false) }
             val threadVisibleOnScreenRef = remember { AtomicBoolean(false) }
             val scope = rememberCoroutineScope()
+
+            // Track window focus/state for real-time foreground awareness, enforce minimum size, and persist geometry.
+            DisposableEffect(window, model, scope) {
+                awtWindowRef.set(window)
+                window.minimumSize = Dimension(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+                desktopSaveFeedbackHandler = { message -> model.showNotice(message) }
+                var saveGeometryJob: Job? = null
+
+                fun scheduleGeometrySave() {
+                    val isMaximized = (window.extendedState and Frame.MAXIMIZED_BOTH) != 0
+                    val isIconified = (window.extendedState and Frame.ICONIFIED) != 0
+                    val prev = geometryRef.get()
+                    val next = if (!isMaximized && !isIconified && window.isShowing && window.width >= MIN_WINDOW_WIDTH && window.height >= MIN_WINDOW_HEIGHT) {
+                        DesktopWindowGeometry(
+                            width = window.width,
+                            height = window.height,
+                            x = window.x,
+                            y = window.y,
+                            maximized = false,
+                        )
+                    } else {
+                        prev.copy(maximized = isMaximized)
+                    }
+                    geometryRef.set(next)
+                    saveGeometryJob?.cancel()
+                    saveGeometryJob = scope.launch {
+                        delay(WINDOW_GEOMETRY_DEBOUNCE_MS)
+                        model.saveWindowGeometry(geometryRef.get())
+                    }
+                }
+
+                val focusListener = object : WindowFocusListener {
+                    override fun windowGainedFocus(e: WindowEvent) = syncForeground()
+                    override fun windowLostFocus(e: WindowEvent) = syncForeground()
+                }
+                val stateListener = WindowStateListener {
+                    syncForeground()
+                    scheduleGeometrySave()
+                }
+                val windowListener = object : WindowAdapter() {
+                    override fun windowActivated(e: WindowEvent) = syncForeground()
+                    override fun windowDeactivated(e: WindowEvent) = syncForeground()
+                    override fun windowIconified(e: WindowEvent) = syncForeground()
+                    override fun windowDeiconified(e: WindowEvent) = syncForeground()
+                }
+                val componentListener = object : ComponentAdapter() {
+                    override fun componentMoved(e: ComponentEvent) = scheduleGeometrySave()
+                    override fun componentResized(e: ComponentEvent) = scheduleGeometrySave()
+                    override fun componentShown(e: ComponentEvent) = syncForeground()
+                    override fun componentHidden(e: ComponentEvent) = syncForeground()
+                }
+
+                window.addWindowFocusListener(focusListener)
+                window.addWindowStateListener(stateListener)
+                window.addWindowListener(windowListener)
+                window.addComponentListener(componentListener)
+                syncForeground()
+
+                onDispose {
+                    saveGeometryJob?.cancel()
+                    persistGeometryNow()
+                    desktopSaveFeedbackHandler = null
+                    window.removeWindowFocusListener(focusListener)
+                    window.removeWindowStateListener(stateListener)
+                    window.removeWindowListener(windowListener)
+                    window.removeComponentListener(componentListener)
+                    if (awtWindowRef.get() === window) awtWindowRef.set(null)
+                }
+            }
+
             DisposableEffect(window, model, scope, threadVisibleOnScreenRef) {
                 val draggingRef = AtomicBoolean(false)
                 fun setDragging(active: Boolean) {
@@ -168,17 +573,55 @@ fun main() {
                         dtde.acceptDrop(DnDConstants.ACTION_COPY)
                         val handled = runCatching {
                             val raw = dtde.transferable.getTransferData(DataFlavor.javaFileListFlavor) as? List<*>
-                            val paths = raw.orEmpty()
+                            val dropped = raw.orEmpty()
                                 .filterIsInstance<File>()
-                                .filter { it.exists() && it.isFile }
+                                .filter { it.exists() }
+                            val regularFilePaths = dropped
+                                .filter { it.isFile }
                                 .map { it.absolutePath }
+                            val directories = dropped.filter { it.isDirectory }
                             val currentState = model.state.value
                             val currentDraft = model.draft.value
+                            val envId = currentState.environment?.id
                             val composerKey = currentDraft?.let { draftComposerKey(it) } ?: currentState.selectedThreadId
-                            if (composerKey != null && paths.isNotEmpty() && canAcceptFileDrop()) {
-                                val attachmentKey = currentState.environment?.id?.let { "$it:$composerKey" } ?: composerKey
-                                model.addComposerAttachments(attachmentKey, paths)
-                                true
+                            if (composerKey != null && (regularFilePaths.isNotEmpty() || directories.isNotEmpty()) && canAcceptFileDrop()) {
+                                var didSomething = false
+                                if (regularFilePaths.isNotEmpty()) {
+                                    val attachmentKey = envId?.let { "$it:$composerKey" } ?: composerKey
+                                    model.addComposerAttachments(attachmentKey, regularFilePaths)
+                                    didSomething = true
+                                }
+                                if (directories.isNotEmpty() && envId != null) {
+                                    val draftKey = when {
+                                        currentDraft != null -> ComposerDraftKey.NewThread(envId, currentDraft.projectId)
+                                        currentState.selectedThreadId != null -> ComposerDraftKey.Reply(envId, currentState.selectedThreadId!!)
+                                        else -> null
+                                    }
+                                    if (draftKey != null) {
+                                        val formatted = directories.joinToString(" ") { formatFolderPathForComposer(it) }
+                                        val existing = model.composerDraft(draftKey)?.text.orEmpty()
+                                        val separator = when {
+                                            existing.isEmpty() -> ""
+                                            existing.last().isWhitespace() -> ""
+                                            else -> " "
+                                        }
+                                        model.updateComposerDraftText(draftKey, existing + separator + formatted)
+                                        val noticeText = if (directories.size == 1) {
+                                            l10n(
+                                                "Inserted folder path into composer: ${directories.first().name}",
+                                                "已将目录路径插入输入框：${directories.first().name}",
+                                            )
+                                        } else {
+                                            l10n(
+                                                "Inserted ${directories.size} folder paths into composer",
+                                                "已将 ${directories.size} 个目录路径插入输入框",
+                                            )
+                                        }
+                                        model.showNotice(noticeText)
+                                        didSomething = true
+                                    }
+                                }
+                                didSomething
                             } else {
                                 false
                             }
@@ -617,14 +1060,31 @@ private fun DesktopAppContent(
     val settingsNotice by model.settingsNotice.collectAsState()
     val peerLinksState by model.peerLinks.state.collectAsState()
     val openedThread by model.openedThread.collectAsState()
-    val settingsActions = remember(hideTestFiles, providerActionBusy, settingsNotice, peerLinksState, environments, model) {
+    val agentNotifications by model.agentNotifications.collectAsState()
+    val agentNotificationsOnlyWhenNeeded by model.agentNotificationsOnlyWhenNeeded.collectAsState()
+    val minimizeToTrayOnClose by model.minimizeToTrayOnClose.collectAsState()
+    val settingsActions = remember(
+        hideTestFiles,
+        agentNotifications,
+        agentNotificationsOnlyWhenNeeded,
+        minimizeToTrayOnClose,
+        providerActionBusy,
+        settingsNotice,
+        peerLinksState,
+        environments,
+        model,
+    ) {
         SettingsActions(
             onUpdateAppearance = model::updateAppearance,
             onResetAppearance = model::resetAppearance,
             keepConnected = false,
             onKeepConnectedChange = NoOpBooleanCallback,
-            agentNotifications = false,
-            onAgentNotificationsChange = NoOpBooleanCallback,
+            agentNotifications = agentNotifications,
+            onAgentNotificationsChange = model::setAgentNotifications,
+            agentNotificationsOnlyWhenNeeded = agentNotificationsOnlyWhenNeeded,
+            onAgentNotificationsOnlyWhenNeededChange = model::setAgentNotificationsOnlyWhenNeeded,
+            minimizeToTrayOnClose = minimizeToTrayOnClose,
+            onMinimizeToTrayOnCloseChange = model::setMinimizeToTrayOnClose,
             hideTestFiles = hideTestFiles,
             onHideTestFilesChange = model::setHideTestFiles,
             isDesktop = true,
@@ -652,7 +1112,7 @@ private fun DesktopAppContent(
             appVersionLabel = System.getProperty("jpackage.app-version")
                 ?.takeIf { it.isNotBlank() }
                 ?.let { if (it.startsWith("v")) it else "v$it" }
-                ?: "v0.40.1",
+                ?: "v0.41.0",
         )
     }
 
@@ -888,8 +1348,10 @@ private fun DesktopAppContent(
                 onAllowLocalNetworkHttp = model::allowLocalNetworkHttp,
                 keepConnected = false,
                 onKeepConnectedChange = NoOpBooleanCallback,
-                agentNotifications = false,
-                onAgentNotificationsChange = NoOpBooleanCallback,
+                agentNotifications = agentNotifications,
+                onAgentNotificationsChange = model::setAgentNotifications,
+                agentNotificationsOnlyWhenNeeded = agentNotificationsOnlyWhenNeeded,
+                onAgentNotificationsOnlyWhenNeededChange = model::setAgentNotificationsOnlyWhenNeeded,
                 limitOrder = limitOrder,
                 onLimitOrderChange = model::setLimitOrder,
                 onUpdateThreadGroup = model::updateThreadGroup,
@@ -917,6 +1379,7 @@ private fun DesktopAppContent(
                         onServer = model.mcpSettings::setServer,
                         onAgentServer = model.mcpSettings::setAgentServer,
                         onClose = model.mcpSettings::close,
+                        onEagerServer = model.mcpSettings::setServerEager,
                     )
                 }
                 McpSettingsSheet(
@@ -975,7 +1438,10 @@ private fun DesktopDropFilesOverlay() {
                     modifier = Modifier.size(28.dp),
                 )
                 Text(
-                    text = tr("Drop files to attach", "松手添加文件为附件"),
+                    text = tr(
+                        "Drop files to attach or folders to insert path",
+                        "松手添加文件为附件，或插入目录路径",
+                    ),
                     style = MaterialTheme.typography.titleMedium,
                     color = c.text,
                 )

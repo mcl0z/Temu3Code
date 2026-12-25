@@ -21,6 +21,8 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.test.junit4.createComposeRule
 import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.core.session.ThreadSearchHit
+import java.time.Instant
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -52,6 +54,22 @@ class ConversationUiTest {
         compose.onNodeWithText(liveWorkLabel(running)).assertExists()
         compose.runOnIdle { live.value = false }
         compose.onNodeWithText(liveWorkLabel(running)).assertDoesNotExist()
+    }
+
+    @Test fun commandRowShowsItsLabelAndOpensTheFullCommand() {
+        val read = ToolActivity("one", "Run", kind = "command_execution", status = "completed", input = "cd /x && cat notes.md", exitCode = 1)
+        compose.setContent { MaterialTheme { WorkGroup(listOf(read)) } }
+        compose.onNode(hasContentDescription("Ran cat, tool call failed")).assertExists()
+        compose.onNode(clickLabeled("Expand details")).performClick()
+        compose.onNodeWithText("$ cd /x && cat notes.md").assertIsDisplayed()
+    }
+
+    @Test fun runningCommandInAnOpenLiveGroupDoesNotReadAsDone() {
+        val done = ToolActivity("one", "Run", kind = "command_execution", status = "completed", input = "make", exitCode = 0)
+        val running = ToolActivity("two", "Run", kind = "command_execution", status = "running", input = "ls")
+        compose.setContent { MaterialTheme { WorkGroup(listOf(done, running), live = true, initiallyExpanded = true) } }
+        compose.onAllNodesWithText("Running ls").assertCountEquals(2)
+        compose.onNodeWithText("Ran ls").assertDoesNotExist()
     }
 
     @Test fun failedGroupHeaderHasNoAutoExpansionAndDescribesTheFailure() {
@@ -154,7 +172,7 @@ class ConversationUiTest {
         var openedThread: String? = null
         compose.setContent { MaterialTheme { Conversation(state, {}, {}, { _, _, _ -> }, onOpenThread = { openedThread = it }) } }
         compose.onNodeWithTag("working-header").assertExists()
-        compose.onNodeWithText("Running ./gradlew lint").assertExists()
+        compose.onNodeWithText("Running gradlew").assertExists()
         compose.onNodeWithText("Waiting on a subagent").assertExists()
         compose.onNode(hasText("1 subagent")).assertDoesNotExist()
         compose.onNode(clickLabeled("Open Investigate crash")).performClick()
@@ -1140,5 +1158,162 @@ class ConversationUiTest {
         } finally {
             appLanguageOverride = prevLang
         }
+    }
+
+    @Test fun commandBridgeOpensFindBarAndHighlightsActiveMessage() {
+        val prevLang = appLanguageOverride
+        appLanguageOverride = AppLanguageMode.English
+        try {
+            val triggers = ConversationCommandTriggers()
+            val state = ClientState(
+                environment = SavedEnvironment("env", "Fixture", "https://example.test", "fixture"),
+                selectedThreadId = "t1",
+                threads = listOf(ThreadSummary("t1", "p1", "Search thread")),
+                projects = listOf(Project("p1", "Trefoil")),
+                messages = listOf(
+                    ConversationMessage("m1", "user", "First hello message", ordinal = 1),
+                    ConversationMessage("m2", "assistant", "Second needle response", ordinal = 2),
+                ),
+            )
+            compose.setContent {
+                CompositionLocalProvider(LocalConversationCommandTriggers provides triggers) {
+                    MaterialTheme { Conversation(state, {}, {}, { _, _, _ -> }) }
+                }
+            }
+            compose.onNodeWithTag("thread-find-bar").assertDoesNotExist()
+            compose.runOnIdle { triggers.requestOpenFind() }
+            compose.onNodeWithTag("thread-find-bar").assertIsDisplayed()
+            compose.onNodeWithTag("thread-find-input").performTextInput("needle")
+            compose.waitUntil(timeoutMillis = 3_000L) {
+                compose.onAllNodesWithTag("thread-find-hit-0").fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithTag("thread-find-hit-0").assertIsDisplayed()
+            compose.onNodeWithTag("search-active-message-m2").assertExists()
+        } finally {
+            appLanguageOverride = prevLang
+        }
+    }
+
+    @Test fun findBarAutoLoadsEarlierHistoryWhenRemoteHitNotYetLoaded() {
+        val prevLang = appLanguageOverride
+        appLanguageOverride = AppLanguageMode.English
+        try {
+            val triggers = ConversationCommandTriggers()
+            var loadEarlierCalls = 0
+            val messages = mutableStateOf(
+                listOf(ConversationMessage("m2", "assistant", "Recent message", ordinal = 2)),
+            )
+            val history = mutableStateOf(
+                ThreadHistoryState(threadId = "t1", supported = true, hasMore = true, load = HistoryLoadState.Idle),
+            )
+            val extras = ConversationExtrasUi(
+                onSearchThreadMessages = { _, _ ->
+                    listOf(ThreadSearchHit(messageId = "m1", snippet = "Older archived match", role = "user"))
+                },
+            )
+            compose.setContent {
+                val state = ClientState(
+                    environment = SavedEnvironment("env", "Fixture", "https://example.test", "fixture"),
+                    selectedThreadId = "t1",
+                    threads = listOf(ThreadSummary("t1", "p1", "Paged thread")),
+                    projects = listOf(Project("p1", "Trefoil")),
+                    messages = messages.value,
+                )
+                CompositionLocalProvider(
+                    LocalConversationCommandTriggers provides triggers,
+                    LocalConversationExtras provides extras,
+                ) {
+                    MaterialTheme {
+                        Conversation(
+                            state,
+                            {},
+                            {},
+                            { _, _, _ -> },
+                            history = history.value,
+                            onLoadEarlierHistory = {
+                                loadEarlierCalls++
+                                messages.value = listOf(
+                                    ConversationMessage("m1", "user", "Older archived match", ordinal = 1),
+                                ) + messages.value
+                                history.value = history.value.copy(hasMore = false)
+                            },
+                        )
+                    }
+                }
+            }
+            compose.runOnIdle { triggers.requestOpenFind() }
+            compose.onNodeWithTag("thread-find-input").performTextInput("archived")
+            compose.waitUntil(timeoutMillis = 3_000L) {
+                loadEarlierCalls > 0 && compose.onAllNodesWithTag("search-active-message-m1").fetchSemanticsNodes().isNotEmpty()
+            }
+            assertEquals(1, loadEarlierCalls)
+            compose.onNodeWithTag("search-active-message-m1").assertExists()
+        } finally {
+            appLanguageOverride = prevLang
+        }
+    }
+
+    @Test fun readOnlyInspectorBarDisplaysSubagentModelWhenProvided() {
+        val prevLang = appLanguageOverride
+        appLanguageOverride = AppLanguageMode.English
+        try {
+            compose.setContent {
+                MaterialTheme {
+                    ReadOnlyInspectorBar(
+                        text = "Read-only here",
+                        agent = InspectorBarAgent(modelLine = "Sonnet · High", driver = "claudeAgent", status = "Working"),
+                    )
+                }
+            }
+            compose.onNodeWithTag("inspector-readonly-bar").assertIsDisplayed()
+            compose.onNodeWithText("Sonnet · High").assertIsDisplayed()
+            compose.onNodeWithText("Working · Read-only here").assertIsDisplayed()
+        } finally {
+            appLanguageOverride = prevLang
+        }
+    }
+
+    @Test fun threadMarkdownExportBuildsCleanDocumentAndSafeEmojiFileName() {
+        val thread = ThreadSummary(
+            id = "t1",
+            projectId = "p1",
+            title = "Release / Plan: 🚀" + "🔥".repeat(50),
+            branch = "feat/v0.41",
+            model = "claude-sonnet-4-5",
+            providerInstanceId = "inst-claude",
+        )
+        val state = ClientState(
+            selectedThreadId = "t1",
+            threads = listOf(thread),
+            projects = listOf(Project("p1", "Temu3Code")),
+            models = listOf(ModelOption("inst-claude", "claude-sonnet-4-5", "Claude Sonnet 4.5")),
+            messages = listOf(
+                ConversationMessage("u1", "user", "Please inspect build.gradle", ordinal = 1, runId = "r1"),
+                ConversationMessage("empty", "assistant", "   ", ordinal = 2, runId = "r1"),
+                ConversationMessage("a1", "assistant", "Found issue:\n```kotlin\nval x = 1", ordinal = 3, runId = "r1"),
+            ),
+            activities = listOf(
+                ToolActivity("act1", "Run", kind = "command_execution", status = "completed", input = "./gradlew test", runId = "r1", exitCode = 0),
+            ),
+        )
+        val exported = buildThreadMarkdownExport(
+            state = state,
+            thread = thread,
+            isChinese = false,
+            exportedAt = Instant.parse("2026-12-24T12:00:00Z"),
+        )
+        assertTrue(exported.suggestedFileName.endsWith(".md"))
+        assertFalse(exported.suggestedFileName.contains('/'))
+        assertFalse(exported.suggestedFileName.contains(':'))
+        // Ensure takeSafeUtf16 did not leave a dangling high surrogate before ".md".
+        val base = exported.suggestedFileName.removeSuffix(".md")
+        assertFalse(base.last().isHighSurrogate())
+        assertTrue(exported.content.contains("- **Project**: Temu3Code"))
+        assertTrue(exported.content.contains("- **Branch**: `feat/v0.41`"))
+        assertTrue(exported.content.contains("## User"))
+        assertTrue(exported.content.contains("## Assistant"))
+        assertTrue(exported.content.contains("Please inspect build.gradle"))
+        assertTrue(exported.content.contains("```kotlin\nval x = 1\n```"))
+        assertTrue(exported.content.contains("Command: `./gradlew test`"))
     }
 }

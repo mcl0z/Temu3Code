@@ -706,6 +706,7 @@ class MainActivity : ComponentActivity() {
                 onServer = model.mcpSettings::setServer,
                 onAgentServer = model.mcpSettings::setAgentServer,
                 onClose = model.mcpSettings::close,
+                onEagerServer = model.mcpSettings::setServerEager,
             )
         }
         val issuesUi = remember(issueList, issueDetail, issueLinkPending, issueStart, issueLinkNotice) {

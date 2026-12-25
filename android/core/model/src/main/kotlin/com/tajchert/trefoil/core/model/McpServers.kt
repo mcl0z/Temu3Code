@@ -1,14 +1,21 @@
 package com.tajchert.trefoil.core.model
 
 /** An MCP server T3 Code itself gives every agent on a machine. [summary] is its command line or URL, never a secret. */
-data class McpServerEntry(val name: String, val enabled: Boolean, val summary: String)
+data class McpServerEntry(val name: String, val enabled: Boolean, val summary: String, val eager: Boolean = false)
 
 /**
  * An MCP server an agent's own config names. [agents] are the agents that name it, [summary] is null when T3 cannot use
  * its transport or no config names it any more, and [off] means agents running in T3 Code skip it. A server with
  * [addedToT3] is switched with T3's own entry of that name instead.
  */
-data class AgentMcpEntry(val name: String, val agents: List<String>, val summary: String?, val off: Boolean, val addedToT3: Boolean)
+data class AgentMcpEntry(
+    val name: String,
+    val agents: List<String>,
+    val summary: String?,
+    val off: Boolean,
+    val addedToT3: Boolean,
+    val eager: Boolean = false,
+)
 
 /**
  * A machine's MCP servers. [agentServers] is null when they were not read: without `providers:manage`, or when the

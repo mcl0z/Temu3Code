@@ -67,8 +67,9 @@ import com.tajchert.trefoil.ui.tr
  * Mirrors [Shortcuts] without Android-only `KeyboardShortcutGroup` or `LocalConfiguration`.
  */
 internal enum class ShortcutId {
-    ShowShortcuts, Dismiss, Refresh,
-    NewThread, SearchThreads, NextThread, PreviousThread, RecentThreadNext, RecentThreadPrevious, NextNeedsYou,
+    CommandPalette, ShowShortcuts, Dismiss, Refresh, OpenSettings,
+    ZoomIn, ZoomOut, ZoomReset,
+    NewThread, FindInThread, SearchThreads, NextThread, PreviousThread, RecentThreadNext, RecentThreadPrevious, NextNeedsYou,
     GoThreads, GoScreens, GoServers, GoUsage, MachineSwitcher,
     ToggleThreadList, ToggleSidePanel, OpenAgents, ModelPicker,
     ComposerSend, ComposerSendAndMoveOn, ComposerNewline, ComposerSendOther, StartThread,
@@ -161,12 +162,18 @@ private fun primary(key: Key, name: String, shift: Boolean = false) = Chord(
 )
 
 internal val ShortcutTable: List<ShortcutEntry> = listOf(
+    ShortcutEntry(ShortcutId.CommandPalette, "Command palette", "命令面板", ShortcutGroup.General, listOf(primary(Key.K, "K"))),
     ShortcutEntry(ShortcutId.ShowShortcuts, "Keyboard shortcuts", "键盘快捷键", ShortcutGroup.General, listOf(primary(Key.Slash, "/"), Chord(Key.F1, "F1"))),
+    ShortcutEntry(ShortcutId.OpenSettings, "Open settings", "打开设置", ShortcutGroup.General, listOf(primary(Key.Comma, ","))),
     ShortcutEntry(ShortcutId.Dismiss, "Close or go back", "关闭或返回", ShortcutGroup.General, listOf(Chord(Key.Escape, "Esc"))),
     ShortcutEntry(ShortcutId.Refresh, "Refresh", "刷新", ShortcutGroup.General, listOf(primary(Key.R, "R"), Chord(Key.F5, "F5"))),
+    ShortcutEntry(ShortcutId.ZoomIn, "Zoom in", "放大界面", ShortcutGroup.General, listOf(primary(Key.Equals, "+"))),
+    ShortcutEntry(ShortcutId.ZoomOut, "Zoom out", "缩小界面", ShortcutGroup.General, listOf(primary(Key.Minus, "-"))),
+    ShortcutEntry(ShortcutId.ZoomReset, "Reset zoom", "重置缩放", ShortcutGroup.General, listOf(primary(Key.Zero, "0"))),
 
     ShortcutEntry(ShortcutId.NewThread, "New thread", "新建对话", ShortcutGroup.Threads, listOf(primary(Key.N, "N"))),
-    ShortcutEntry(ShortcutId.SearchThreads, "Search threads", "搜索对话", ShortcutGroup.Threads, listOf(primary(Key.K, "K"), primary(Key.F, "F"))),
+    ShortcutEntry(ShortcutId.FindInThread, "Find in conversation", "在对话中查找", ShortcutGroup.Threads, listOf(primary(Key.F, "F"))),
+    ShortcutEntry(ShortcutId.SearchThreads, "Search threads", "搜索对话列表", ShortcutGroup.Threads, listOf(primary(Key.F, "F", shift = true))),
     ShortcutEntry(ShortcutId.NextThread, "Next thread", "下一个对话", ShortcutGroup.Threads, listOf(Chord(Key.DirectionDown, "Down", alt = true), primary(Key.RightBracket, "]"))),
     ShortcutEntry(ShortcutId.PreviousThread, "Previous thread", "上一个对话", ShortcutGroup.Threads, listOf(Chord(Key.DirectionUp, "Up", alt = true), primary(Key.LeftBracket, "["))),
     ShortcutEntry(ShortcutId.RecentThreadNext, "Switch recent threads", "切换最近对话", ShortcutGroup.Threads, listOf(Chord(Key.Tab, "Tab", ctrl = true))),

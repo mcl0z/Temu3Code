@@ -239,7 +239,7 @@ private fun ColumnScope.ShellMenuItemsImpl(state: ClientState?, busy: Boolean, a
     if (actions.onSwipeActions != null) DropdownMenuItem(text = { Text(tr("Swipe actions…", "滑动操作…")) },
         leadingIcon = { Icon(TfIcons.Settings, null, Modifier.size(20.dp)) }, onClick = { close(); actions.onSwipeActions.invoke() })
     val showKeepConnected = !actions.isDesktop && actions.onKeepConnectedChange != null
-    val showAgentNotifications = !actions.isDesktop && actions.onAgentNotificationsChange != null
+    val showAgentNotifications = actions.onAgentNotificationsChange != null
     if (showKeepConnected || showAgentNotifications) HorizontalDivider(Modifier.padding(vertical = 4.dp))
     if (showKeepConnected) DropdownMenuItem(text = { Text(tr("Keep connected in background", "后台保持连接")) },
         trailingIcon = { Checkbox(checked = actions.keepConnected, onCheckedChange = null) },

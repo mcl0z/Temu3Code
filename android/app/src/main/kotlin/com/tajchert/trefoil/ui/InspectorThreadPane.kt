@@ -28,6 +28,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.InspectorError
@@ -116,6 +117,7 @@ internal fun InspectorThreadPane(
                     onLoadActivity = onLoadActivity,
                     onOpenThread = onOpenThread,
                     readOnlyNotice = inspectorNotice(kind),
+                    readOnlySubagent = kind != SideThreadKind.SideChat,
                 )
             }
         }
@@ -155,18 +157,29 @@ private fun InspectorRefreshBanner(onRetry: () -> Unit) {
     }
 }
 
+/** The model a subagent in the inspector runs on, shown as [ReadOnlySubagentBar] shows it. */
+internal data class InspectorBarAgent(val modelLine: String, val driver: String?, val status: String)
+
 /** The read-only bar of the inspector, in the composer's place. Stateless, like [ReadOnlySubagentBar]. */
 @Composable
-internal fun ReadOnlyInspectorBar(text: String) {
-    if (LocalConversationLayout.current.wide) ReadingDock(top = 4.dp, bottom = 16.dp) { ReadOnlyInspectorBarCard(text, Modifier) }
-    else ReadOnlyInspectorBarCard(text, Modifier.padding(start = 12.dp, end = 12.dp, bottom = 16.dp, top = 4.dp))
+internal fun ReadOnlyInspectorBar(text: String, agent: InspectorBarAgent? = null) {
+    if (LocalConversationLayout.current.wide) ReadingDock(top = 4.dp, bottom = 16.dp) { ReadOnlyInspectorBarCard(text, agent, Modifier) }
+    else ReadOnlyInspectorBarCard(text, agent, Modifier.padding(start = 12.dp, end = 12.dp, bottom = 16.dp, top = 4.dp))
 }
 
 @Composable
-private fun ReadOnlyInspectorBarCard(text: String, modifier: Modifier) {
+private fun ReadOnlyInspectorBarCard(text: String, agent: InspectorBarAgent?, modifier: Modifier) {
     val c = Tf.colors
     Surface(modifier.fillMaxWidth().testTag("inspector-readonly-bar"), shape = RoundedCornerShape(24.dp), color = c.s1, contentColor = c.text, border = BorderStroke(1.dp, c.line)) {
-        Text(text, Modifier.padding(horizontal = 16.dp, vertical = 14.dp), style = TrefoilType.meta, color = c.muted)
+        if (agent == null) Text(text, Modifier.padding(horizontal = 16.dp, vertical = 14.dp), style = TrefoilType.meta, color = c.muted)
+        else Row(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            SubagentAvatar(agent.driver.orEmpty(), tone = null, circle = 34.dp, mark = 18.dp)
+            Column(Modifier.weight(1f)) {
+                Text(agent.modelLine, style = MaterialTheme.typography.bodyMedium, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                // Two lines: the pane is narrow, and the read-only notice has to survive a long status.
+                Text("${agent.status} \u00B7 $text", style = TrefoilType.meta, color = c.muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
     }
 }
 

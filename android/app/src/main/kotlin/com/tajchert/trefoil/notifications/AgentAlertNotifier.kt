@@ -14,18 +14,6 @@ import com.tajchert.trefoil.R
 import com.tajchert.trefoil.core.model.AgentAlert
 import com.tajchert.trefoil.core.model.AgentAlertKind
 
-/** Where the driver sends alerts; the notifier below is the real one, tests use a fake. */
-internal interface AgentAlertSink {
-    /** Notifications of this app are allowed (the permission on Android 13+ and the app-level switch). */
-    fun canPost(): Boolean
-    fun post(alert: AgentAlert, projectTitle: String?)
-    fun cancel(environmentId: String, threadId: String)
-    fun cancelAll()
-}
-
-/** The thread a notification tap asks the app to open. Untrusted when parsed from an intent: the app validates it against saved machines. */
-data class OpenThreadRequest(val environmentId: String, val threadId: String)
-
 /**
  * Local notifications for threads that need the user or ended. One notification per thread: its tag names the environment and
  * thread ([tag]) and the id is the fixed [NOTIFICATION_ID], so two threads never share a notification. Thread and project titles

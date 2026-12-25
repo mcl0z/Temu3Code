@@ -74,6 +74,7 @@ internal class McpSettingsActions(
     val onServer: (name: String, on: Boolean) -> Unit,
     val onAgentServer: (name: String, on: Boolean) -> Unit,
     val onClose: () -> Unit,
+    val onEagerServer: ((name: String, eager: Boolean) -> Unit)? = null,
 )
 
 /** The app menu's entry; disabled until the machine's state is live. */
@@ -288,6 +289,10 @@ internal fun McpSettingsContent(
                                 enabled = access.canSwitchServers && view.changing == null,
                                 changing = view.changing == McpSwitchKey(server.name, agent = false),
                                 onChange = { actions.onServer(server.name, it) },
+                                eager = server.eager,
+                                eagerEnabled = access.canSwitchAgentServers && view.changing == null,
+                                eagerChanging = view.changing == McpSwitchKey(server.name, agent = false, eager = true),
+                                onEagerChange = actions.onEagerServer?.let { cb -> { next -> cb(server.name, next) } },
                             )
                         }
                     }
@@ -297,6 +302,14 @@ internal fun McpSettingsContent(
                         tr(
                             "This connection may not change T3 Code's servers.",
                             "当前连接没有修改 T3 Code MCP 服务的权限。",
+                        ),
+                    )
+                }
+                if (settings.servers.any { it.enabled } && settings.agentServers.isNullOrEmpty() && actions.onEagerServer != null) {
+                    McpFootnote(
+                        tr(
+                            "Eager loads tool definitions immediately when a thread starts instead of deferring them for search.",
+                            "开启「预热」后，对话启动时即会立即加载该服务的工具定义，而非延迟按需搜索。",
                         ),
                     )
                 }
@@ -349,6 +362,12 @@ internal fun McpSettingsContent(
                                     enabled = access.canSwitchAgentServers && !server.addedToT3 && view.changing == null,
                                     changing = view.changing == McpSwitchKey(server.name, agent = true),
                                     onChange = { actions.onAgentServer(server.name, it) },
+                                    eager = server.eager,
+                                    eagerEnabled = access.canSwitchAgentServers && !server.addedToT3 && view.changing == null,
+                                    eagerChanging = view.changing == McpSwitchKey(server.name, agent = false, eager = true),
+                                    onEagerChange = if (!server.addedToT3) {
+                                        actions.onEagerServer?.let { cb -> { next -> cb(server.name, next) } }
+                                    } else null,
                                 )
                             }
                         }
@@ -358,6 +377,14 @@ internal fun McpSettingsContent(
                                 "关闭后，T3 Code 中的所有 Agent 都不会再加载该服务；原始配置文件不会被改动。",
                             ),
                         )
+                        if (actions.onEagerServer != null) {
+                            McpFootnote(
+                                tr(
+                                    "Eager loads tool definitions immediately when a thread starts instead of deferring them for search.",
+                                    "开启「预热」后，对话启动时即会立即加载该服务的工具定义，而非延迟按需搜索。",
+                                ),
+                            )
+                        }
                     }
                 }
             }
@@ -472,6 +499,10 @@ private fun McpRow(
     enabled: Boolean,
     changing: Boolean,
     onChange: (Boolean) -> Unit,
+    eager: Boolean = false,
+    eagerEnabled: Boolean = false,
+    eagerChanging: Boolean = false,
+    onEagerChange: ((Boolean) -> Unit)? = null,
 ) {
     val c = Tf.colors
     Row(
@@ -482,7 +513,7 @@ private fun McpRow(
             .handPointer(enabled)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(
@@ -527,6 +558,14 @@ private fun McpRow(
                 }
             }
         }
+        if (on && onEagerChange != null) {
+            McpEagerPill(
+                eager = eager,
+                enabled = eagerEnabled,
+                changing = eagerChanging,
+                onToggle = { onEagerChange(!eager) },
+            )
+        }
         Switch(
             checked = on,
             onCheckedChange = null,
@@ -539,6 +578,50 @@ private fun McpRow(
                 uncheckedThumbColor = c.muted,
             ),
         )
+    }
+}
+
+@Composable
+private fun McpEagerPill(
+    eager: Boolean,
+    enabled: Boolean,
+    changing: Boolean,
+    onToggle: () -> Unit,
+) {
+    val c = Tf.colors
+    val container = if (eager) c.accentSoft else c.s2
+    val border = if (eager) c.accent.copy(alpha = 0.55f) else c.line
+    val contentColor = if (eager) c.accent else c.muted
+    Surface(
+        onClick = onToggle,
+        enabled = enabled,
+        shape = RoundedCornerShape(999.dp),
+        color = container,
+        border = BorderStroke(1.dp, border),
+        modifier = Modifier.handPointer(enabled),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            if (changing) {
+                Md3MorphingLoadingIndicator(size = 10.dp, color = contentColor)
+            } else {
+                Box(
+                    Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(if (eager) c.accent else c.muted.copy(alpha = 0.45f)),
+                )
+            }
+            Text(
+                tr("Eager", "预热"),
+                style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+                color = if (enabled || changing) contentColor else contentColor.copy(alpha = 0.55f),
+                maxLines = 1,
+            )
+        }
     }
 }
 

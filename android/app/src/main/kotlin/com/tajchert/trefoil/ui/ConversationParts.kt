@@ -32,6 +32,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
@@ -381,7 +382,20 @@ internal fun MessageRow(
     val inlineImagePaths = remember(if (needsInlineImageExclusion) message.text else "", needsInlineImageExclusion) {
         if (needsInlineImageExclusion) inlineMarkdownImagePaths(message.text) else emptySet()
     }
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = if (user) Alignment.End else Alignment.Start) {
+    val searchHighlight = LocalActiveThreadSearchHighlight.current
+    val isActiveSearchMatch = searchHighlight != null && searchHighlight.activeMessageId == message.id
+    val rowHighlightModifier = if (isActiveSearchMatch) {
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(c.accentSoft.copy(alpha = 0.52f))
+            .border(1.dp, c.accent, RoundedCornerShape(14.dp))
+            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .testTag("search-active-message-${message.id}")
+    } else {
+        Modifier.fillMaxWidth()
+    }
+    Column(rowHighlightModifier, horizontalAlignment = if (user) Alignment.End else Alignment.Start) {
         if (user && message.freshContext) {
             FreshSessionDividerRow(Modifier.padding(bottom = 10.dp))
         }
@@ -910,6 +924,7 @@ private fun WorkRow(
 internal fun CompletedWork(
     work: ConversationEntry.Work, canLoadActivity: Boolean, onLoadActivity: (String) -> Unit, initiallyExpanded: Boolean = false,
     subagents: List<Subagent> = emptyList(), onOpenThread: ((String) -> Unit)? = null, onOpenAgents: (() -> Unit)? = null,
+    models: List<ModelOption> = emptyList(),
 ) {
     var expanded by rememberSaveable(work.key) { mutableStateOf(initiallyExpanded) }
     val c = Tf.colors
@@ -946,7 +961,7 @@ internal fun CompletedWork(
                         Box(if (extraTop > 0.dp) Modifier.padding(top = extraTop) else Modifier) {
                             when (entry) {
                                 is ConversationEntry.Message -> MessageRow(entry.message, false, false)
-                                is ConversationEntry.Activities -> if (entry.isSubagentGroup) SubagentActivityRows(entry.activities, subagents, onOpenThread, onOpenAgents)
+                                is ConversationEntry.Activities -> if (entry.isSubagentGroup) SubagentActivityRows(entry.activities, subagents, onOpenThread, onOpenAgents, models)
                                     else WorkGroup(entry.activities, live = false, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity)
                                 is ConversationEntry.HtmlRender, is ConversationEntry.Work -> Unit
                             }
@@ -1600,7 +1615,7 @@ private fun WorkEntry(activity: ToolActivity, single: Boolean, live: Boolean, ca
         LocalConversationExtras.current.observeCommandOutput != null && activeThreadId != null
     val hasDetail = !notice && (activity.hasExpandableDetail() || canStreamCommand)
     var expanded by rememberSaveable(activity.id) { mutableStateOf(initiallyExpanded) }
-    val label = remember(activity, running, single, isChineseLocale()) { if (running && single) liveWorkLabel(activity) else if (single) singleWorkLabel(activity) else workEntryLabel(activity) }
+    val label = remember(activity, running, single, isChineseLocale()) { if (running && (single || activity.kind == "command_execution")) liveWorkLabel(activity) else if (single) singleWorkLabel(activity) else workEntryLabel(activity) }
     val failed = remember(activity) { activity.displayFailure }
     val icon = remember(activity) { workEntryIcon(activity) }
     val stats = remember(activity.diffStr) { if (activity.kind == "file_change") diffStats(activity.diffStr) else null }

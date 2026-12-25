@@ -73,8 +73,9 @@ import com.tajchert.trefoil.ui.tr
  * are global, so plain typing in a text field is never taken. Allow and Deny of an approval have no entry here, by design.
  */
 internal enum class ShortcutId {
-    ShowShortcuts, Dismiss, Refresh,
-    NewThread, SearchThreads, NextThread, PreviousThread, RecentThreadNext, RecentThreadPrevious, NextNeedsYou,
+    CommandPalette, ShowShortcuts, Dismiss, Refresh, OpenSettings,
+    ZoomIn, ZoomOut, ZoomReset,
+    NewThread, FindInThread, SearchThreads, NextThread, PreviousThread, RecentThreadNext, RecentThreadPrevious, NextNeedsYou,
     GoThreads, GoScreens, GoServers, GoUsage, MachineSwitcher,
     ToggleThreadList, ToggleSidePanel, OpenAgents, ModelPicker,
     ComposerSend, ComposerSendAndMoveOn, ComposerNewline, ComposerSendOther, StartThread,
@@ -125,12 +126,18 @@ private fun ctrl(key: Key, name: String, shift: Boolean = false) = Chord(key, na
  */
 internal val ShortcutTable: List<ShortcutEntry>
     get() = listOf(
+        ShortcutEntry(ShortcutId.CommandPalette, l10n("Command palette", "命令面板"), GroupGeneral, listOf(ctrl(Key.K, "K"))),
         ShortcutEntry(ShortcutId.ShowShortcuts, l10n("Keyboard shortcuts", "键盘快捷键"), GroupGeneral, listOf(ctrl(Key.Slash, "/"), Chord(Key.F1, "F1"))),
+        ShortcutEntry(ShortcutId.OpenSettings, l10n("Open settings", "打开设置"), GroupGeneral, listOf(ctrl(Key.Comma, ","))),
         ShortcutEntry(ShortcutId.Dismiss, l10n("Close or go back", "关闭或返回"), GroupGeneral, listOf(Chord(Key.Escape, "Esc"))),
         ShortcutEntry(ShortcutId.Refresh, l10n("Refresh", "刷新"), GroupGeneral, listOf(ctrl(Key.R, "R"), Chord(Key.F5, "F5"))),
+        ShortcutEntry(ShortcutId.ZoomIn, l10n("Zoom in", "放大界面"), GroupGeneral, listOf(ctrl(Key.Equals, "+"))),
+        ShortcutEntry(ShortcutId.ZoomOut, l10n("Zoom out", "缩小界面"), GroupGeneral, listOf(ctrl(Key.Minus, "-"))),
+        ShortcutEntry(ShortcutId.ZoomReset, l10n("Reset zoom", "重置缩放"), GroupGeneral, listOf(ctrl(Key.Zero, "0"))),
 
         ShortcutEntry(ShortcutId.NewThread, l10n("New thread", "新建对话"), GroupThreads, listOf(ctrl(Key.N, "N"))),
-        ShortcutEntry(ShortcutId.SearchThreads, l10n("Search threads", "搜索对话"), GroupThreads, listOf(ctrl(Key.K, "K"), ctrl(Key.F, "F"))),
+        ShortcutEntry(ShortcutId.FindInThread, l10n("Find in conversation", "在对话中查找"), GroupThreads, listOf(ctrl(Key.F, "F"))),
+        ShortcutEntry(ShortcutId.SearchThreads, l10n("Search threads", "搜索对话列表"), GroupThreads, listOf(ctrl(Key.F, "F", shift = true))),
         ShortcutEntry(ShortcutId.NextThread, l10n("Next thread", "下一个对话"), GroupThreads, listOf(Chord(Key.DirectionDown, "Down", alt = true), ctrl(Key.RightBracket, "]"))),
         ShortcutEntry(ShortcutId.PreviousThread, l10n("Previous thread", "上一个对话"), GroupThreads, listOf(Chord(Key.DirectionUp, "Up", alt = true), ctrl(Key.LeftBracket, "["))),
         ShortcutEntry(ShortcutId.RecentThreadNext, l10n("Switch recent threads", "切换最近对话"), GroupThreads, listOf(ctrl(Key.Tab, "Tab"))),

@@ -5092,6 +5092,10 @@ class T3Client(
         writeMcpSettings(environmentId, { state.value.canWriteSettings && state.value.environment?.id == environmentId }) { settings ->
             if (agentMcpServerUpdates) agentMcpServerOffPatch(name, off) else agentMcpServersOffListPatch(settings, name, off)
         }
+    suspend fun setMcpServerEager(environmentId: String, name: String, eager: Boolean) =
+        writeMcpSettings(environmentId, { state.value.canWriteSettings && state.value.environment?.id == environmentId }) { settings ->
+            eagerMcpServersPatch(settings, name, eager)
+        }
     /** The connected, shell-ready [environmentId]. Caller holds [lifecycleLock] or only reads. */
     private fun mcpFresh(environmentId: String) = shellReady && state.value.connection == ConnectionStatus.Connected && state.value.environment?.id == environmentId
     private suspend fun mcpSettingsObject(tag: String, payload: JsonObject, epoch: Long, environmentId: String): JsonObject {
@@ -7177,8 +7181,20 @@ internal fun parseServerSettings(settings: JsonObject?, fallback: ServerSettings
     if (settings == null) return fallback
     fun bool(key: String, default: Boolean): Boolean =
         (settings[key] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull ?: default
+    fun text(key: String, default: String): String =
+        (settings[key] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: default
     val previewTunnel = (settings["enablePreviewTunnel"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
         ?: fallback.enablePreviewTunnel
+    val mergeMethod = when {
+        "pullRequestMergeMethod" !in settings -> fallback.pullRequestMergeMethod
+        settings["pullRequestMergeMethod"] is JsonNull -> null
+        else -> (settings["pullRequestMergeMethod"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf {
+            it == "merge" || it == "squash" || it == "rebase"
+        }
+    }
+    val writingStyle = settings["sourceControlWritingStyle"] as? JsonObject
+    val customInstructions = (writingStyle?.get("customInstructions") as? JsonPrimitive)?.takeIf { it.isString }?.content
+        ?: fallback.sourceControlCustomInstructions
     return ServerSettingsState(
         promptSuggestionsEnabled = bool("promptSuggestionsEnabled", fallback.promptSuggestionsEnabled),
         enableProviderUpdateChecks = bool("enableProviderUpdateChecks", fallback.enableProviderUpdateChecks),
@@ -7187,6 +7203,18 @@ internal fun parseServerSettings(settings: JsonObject?, fallback: ServerSettings
         snoozeLimitedThreads = bool("snoozeLimitedThreads", fallback.snoozeLimitedThreads),
         enablePreviewTunnel = previewTunnel,
         sidebarThreadGroupTint = bool("sidebarThreadGroupTint", fallback.sidebarThreadGroupTint),
+        backgroundCompactionEnabled = bool("backgroundCompactionEnabled", fallback.backgroundCompactionEnabled),
+        compactIdleThreads = bool("compactIdleThreads", fallback.compactIdleThreads),
+        keepAwakeWhileAgentsWork = bool("keepAwakeWhileAgentsWork", fallback.keepAwakeWhileAgentsWork),
+        fastWorktreeCheckout = bool("fastWorktreeCheckout", fallback.fastWorktreeCheckout),
+        newWorktreesStartFromOrigin = bool("newWorktreesStartFromOrigin", fallback.newWorktreesStartFromOrigin),
+        removeAgentCreditsOnMerge = bool("removeAgentCreditsOnMerge", fallback.removeAgentCreditsOnMerge),
+        sidebarAutoSettleOnMerge = bool("sidebarAutoSettleOnMerge", fallback.sidebarAutoSettleOnMerge),
+        mcpGatewayEnabled = bool("mcpGatewayEnabled", fallback.mcpGatewayEnabled),
+        pullRequestMergeMethod = mergeMethod,
+        branchNamePrefix = text("branchNamePrefix", fallback.branchNamePrefix),
+        threadTitleInstructions = text("threadTitleInstructions", fallback.threadTitleInstructions),
+        sourceControlCustomInstructions = customInstructions,
     )
 }
 

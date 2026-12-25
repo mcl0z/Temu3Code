@@ -1,5 +1,6 @@
 package com.tajchert.trefoil.notifications
 
+import com.tajchert.trefoil.core.model.AgentAlert
 import com.tajchert.trefoil.core.model.AgentAlertKind
 import com.tajchert.trefoil.core.model.AgentAlertStep
 import com.tajchert.trefoil.core.model.AgentAlertTrack
@@ -19,6 +20,18 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+
+/** Where the driver sends alerts; Android and Desktop each provide a platform sink, tests use a fake. */
+internal interface AgentAlertSink {
+    /** Notifications of this app are allowed (e.g. Android 13+ permission and app-level switch, or Desktop availability). */
+    fun canPost(): Boolean
+    fun post(alert: AgentAlert, projectTitle: String?)
+    fun cancel(environmentId: String, threadId: String)
+    fun cancelAll()
+}
+
+/** The thread a notification tap or deep-link asks the app to open. Untrusted when parsed from an intent: validated against saved machines. */
+data class OpenThreadRequest(val environmentId: String, val threadId: String)
 
 /**
  * Turns client state into local notifications. It runs the awareness step ([step], injectable) on every state change and at the

@@ -2,13 +2,16 @@ package com.tajchert.trefoil.ui
 
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -89,6 +92,94 @@ internal data class ProposedPlanUi(
 
 internal val LocalProposedPlanUi = staticCompositionLocalOf { ProposedPlanUi() }
 
+/**
+ * Active in-thread search highlight state. `null` whenever in-thread search is closed or the
+ * query is blank, keeping zero recomposition overhead during normal streaming turns.
+ */
+internal data class ThreadSearchHighlight(
+    val activeMessageId: String?,
+    val query: String,
+)
+
+internal val LocalActiveThreadSearchHighlight = compositionLocalOf<ThreadSearchHighlight?> { null }
+
+/**
+ * Compact state holder for in-thread search (`findOpen`, refocus pulse, active highlight)
+ * so `Conversation()` stays flat for K2 DFA while sharing state with the timeline and header.
+ */
+@Stable
+internal class ConversationFindUiState {
+    var open by mutableStateOf(false)
+    var focusSignal by mutableIntStateOf(0)
+        private set
+    var highlight by mutableStateOf<ThreadSearchHighlight?>(null)
+
+    fun openAndFocus() {
+        open = true
+        focusSignal++
+    }
+
+    fun toggle() {
+        if (open) {
+            close()
+        } else {
+            openAndFocus()
+        }
+    }
+
+    fun close() {
+        open = false
+        highlight = null
+    }
+}
+
+private const val MAX_AUTO_REMOTE_HISTORY_PAGES = 5
+private const val MAX_AUTO_LOCAL_WINDOW_EXPANDS = 12
+
+/**
+ * Isolated shell <-> conversation trigger listener so global shortcuts (`Cmd/Ctrl+F`) and the
+ * `Cmd/Ctrl+K` Command Palette can open in-thread search or export Markdown without adding
+ * branches or effects to `Conversation()`.
+ */
+@Composable
+internal fun ConversationExternalTriggerEffect(
+    enabled: Boolean,
+    canFind: Boolean,
+    canExportMarkdown: Boolean,
+    onOpenFind: () -> Unit,
+    onExportMarkdown: () -> Unit,
+) {
+    val triggers = LocalConversationCommandTriggers.current ?: return
+    val latestEnabled by rememberUpdatedState(enabled)
+    val latestCanFind by rememberUpdatedState(canFind)
+    val latestCanExport by rememberUpdatedState(canExportMarkdown)
+    val latestOnOpenFind by rememberUpdatedState(onOpenFind)
+    val latestOnExport by rememberUpdatedState(onExportMarkdown)
+
+    var lastFindSignal by remember(triggers) { mutableIntStateOf(triggers.openFindSignal) }
+    var lastExportSignal by remember(triggers) { mutableIntStateOf(triggers.exportMarkdownSignal) }
+
+    LaunchedEffect(triggers, triggers.openFindSignal) {
+        val current = triggers.openFindSignal
+        if (current > lastFindSignal) {
+            lastFindSignal = current
+            if (latestEnabled && latestCanFind) {
+                latestOnOpenFind()
+            }
+        }
+    }
+
+    LaunchedEffect(triggers, triggers.exportMarkdownSignal) {
+        val current = triggers.exportMarkdownSignal
+        if (current > lastExportSignal) {
+            lastExportSignal = current
+            if (latestEnabled && latestCanExport) {
+                latestOnExport()
+            }
+        }
+    }
+}
+
 @Composable
 internal fun ConversationFindBarHost(
     open: Boolean,
@@ -96,19 +187,48 @@ internal fun ConversationFindBarHost(
     messages: List<ConversationMessage>,
     onScrollToMessage: (String) -> Unit,
     onClose: () -> Unit,
+    focusSignal: Int = 0,
+    visibleEntryCount: Int = messages.size,
+    hasLocalEarlier: Boolean = false,
+    hasMoreHistory: Boolean = false,
+    historyLoading: Boolean = false,
+    isMessageLoaded: (String) -> Boolean = { true },
+    onExpandLocalWindow: (() -> Unit)? = null,
+    onLoadEarlierHistory: (() -> Unit)? = null,
+    onActiveHighlightChange: ((ThreadSearchHighlight?) -> Unit)? = null,
 ) {
-    if (!open) return
+    val latestHighlightChange by rememberUpdatedState(onActiveHighlightChange)
+    val latestIsLoaded by rememberUpdatedState(isMessageLoaded)
+    val latestScrollTo by rememberUpdatedState(onScrollToMessage)
+    val latestExpandLocal by rememberUpdatedState(onExpandLocalWindow)
+    val latestLoadHistory by rememberUpdatedState(onLoadEarlierHistory)
+
+    if (!open) {
+        LaunchedEffect(Unit) { latestHighlightChange?.invoke(null) }
+        return
+    }
+    DisposableEffect(Unit) {
+        onDispose { latestHighlightChange?.invoke(null) }
+    }
+
     val extras = LocalConversationExtras.current
     var query by rememberSaveable(threadId) { mutableStateOf("") }
     var hits by remember(threadId) { mutableStateOf<List<ThreadSearchHit>>(emptyList()) }
     var index by remember(threadId) { mutableIntStateOf(0) }
+    var scrollTrigger by remember(threadId) { mutableIntStateOf(0) }
     var searching by remember(threadId) { mutableStateOf(false) }
+    var remotePagesRequested by remember(threadId) { mutableIntStateOf(0) }
+    var localExpandsRequested by remember(threadId) { mutableIntStateOf(0) }
+    var waitingForEarlierHit by remember(threadId) { mutableStateOf(false) }
 
     LaunchedEffect(query, threadId, messages.size) {
         if (query.isBlank()) {
             hits = emptyList()
             index = 0
             searching = false
+            waitingForEarlierHit = false
+            remotePagesRequested = 0
+            localExpandsRequested = 0
             return@LaunchedEffect
         }
         searching = true
@@ -124,19 +244,88 @@ internal fun ConversationFindBarHost(
         searching = false
     }
 
-    LaunchedEffect(hits, index) {
-        hits.getOrNull(index)?.let { onScrollToMessage(it.messageId) }
+    val activeHit = hits.getOrNull(index)
+    val activeMessageId = activeHit?.messageId
+
+    LaunchedEffect(activeMessageId, query, searching) {
+        val trimmed = query.trim()
+        latestHighlightChange?.invoke(
+            if (trimmed.isNotEmpty() && !searching) ThreadSearchHighlight(activeMessageId, trimmed) else null,
+        )
+    }
+
+    LaunchedEffect(activeMessageId, scrollTrigger) {
+        remotePagesRequested = 0
+        localExpandsRequested = 0
+        waitingForEarlierHit = false
+    }
+
+    LaunchedEffect(activeMessageId, scrollTrigger, messages.size, visibleEntryCount, hasLocalEarlier, hasMoreHistory, historyLoading) {
+        val targetId = activeMessageId ?: run {
+            waitingForEarlierHit = false
+            return@LaunchedEffect
+        }
+        if (latestIsLoaded(targetId)) {
+            waitingForEarlierHit = false
+            latestScrollTo(targetId)
+            return@LaunchedEffect
+        }
+        if (hasLocalEarlier && localExpandsRequested < MAX_AUTO_LOCAL_WINDOW_EXPANDS && latestExpandLocal != null) {
+            waitingForEarlierHit = true
+            localExpandsRequested++
+            latestExpandLocal?.invoke()
+            return@LaunchedEffect
+        }
+        if (hasMoreHistory && remotePagesRequested < MAX_AUTO_REMOTE_HISTORY_PAGES && latestLoadHistory != null) {
+            waitingForEarlierHit = true
+            if (!historyLoading) {
+                remotePagesRequested++
+                latestLoadHistory?.invoke()
+            }
+            return@LaunchedEffect
+        }
+        waitingForEarlierHit = false
     }
 
     ThreadFindBar(
         query = query,
-        onQueryChange = { query = it; index = 0 },
+        onQueryChange = {
+            query = it
+            index = 0
+            scrollTrigger++
+            remotePagesRequested = 0
+            localExpandsRequested = 0
+        },
         matchIndex = index,
         matchCount = hits.size,
         searching = searching,
-        onPrev = { if (hits.isNotEmpty()) index = (index - 1 + hits.size) % hits.size },
-        onNext = { if (hits.isNotEmpty()) index = (index + 1) % hits.size },
-        onClose = { query = ""; onClose() },
+        onPrev = {
+            if (hits.isNotEmpty()) {
+                index = (index - 1 + hits.size) % hits.size
+                scrollTrigger++
+            }
+        },
+        onNext = {
+            if (hits.isNotEmpty()) {
+                index = (index + 1) % hits.size
+                scrollTrigger++
+            }
+        },
+        onClose = {
+            query = ""
+            waitingForEarlierHit = false
+            latestHighlightChange?.invoke(null)
+            onClose()
+        },
+        hits = hits,
+        onSelectHit = { chosen ->
+            if (chosen in hits.indices) {
+                index = chosen
+                scrollTrigger++
+            }
+        },
+        focusSignal = focusSignal,
+        loadingEarlierHistory = waitingForEarlierHit && (historyLoading || hasMoreHistory || hasLocalEarlier),
     )
 }
 
@@ -278,7 +467,11 @@ internal fun ConversationHeaderWorkLabel(workStartedAt: Long?, startingLabel: St
  * Isolated leaf text for [ReadOnlySubagentBarCard] so active subagent duration ticks recompose only this line.
  */
 @Composable
-internal fun ReadOnlySubagentStatusText(thread: ThreadSummary, fixedNow: Long? = null) {
+internal fun ReadOnlySubagentStatusText(
+    thread: ThreadSummary,
+    fixedNow: Long? = null,
+    hasModelLine: Boolean = false,
+) {
     val c = Tf.colors
     val now = fixedNow ?: run {
         val kind = threadIndicator(thread).kind
@@ -286,12 +479,13 @@ internal fun ReadOnlySubagentStatusText(thread: ThreadSummary, fixedNow: Long? =
             (kind == "waiting" && validThreadInstant(thread.latestRunCompletedAt) != null)
         if (needsTick) rememberThreadWorkClock(true) else 0L
     }
-    val info = listOfNotNull(thread.model?.takeIf { it.isNotBlank() }, threadStatusLabel(thread, now)).joinToString(" · ")
-    RollingNumericText(
+    val status = threadStatusLabel(thread, now)
+    val info = if (hasModelLine) "$status \u00B7 ${tr("Runs on its own", "独立运行中")}" else status
+    Text(
         text = info,
-        style = TrefoilType.meta,
+        style = TrefoilType.meta.copy(fontFeatureSettings = "tnum"),
         color = c.muted,
+        maxLines = 2,
         overflow = TextOverflow.Ellipsis,
-        allowTrailingEllipsis = true,
     )
 }

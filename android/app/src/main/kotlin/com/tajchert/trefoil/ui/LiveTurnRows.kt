@@ -50,11 +50,16 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.ConversationRun
+import com.tajchert.trefoil.core.model.ModelOption
 import com.tajchert.trefoil.core.model.ProviderInstance
 import com.tajchert.trefoil.core.model.Subagent
 import com.tajchert.trefoil.core.model.ToolActivity
@@ -450,6 +455,7 @@ internal fun BackgroundWorkRow(
     onOpenAgents: (() -> Unit)?,
     live: Boolean = true,
     subagents: List<Subagent> = emptyList(),
+    models: List<ModelOption> = emptyList(),
 ) {
     val c = Tf.colors
     val spinning = work.waiting && live
@@ -590,7 +596,7 @@ internal fun BackgroundWorkRow(
                                 val matched = matchedAgents[index]
                                 val threadId = item.childThreadId ?: matched.childThreadId
                                 val open = if (threadId != null && onOpenThread != null) ({ onOpenThread(threadId) }) else openAgents
-                                val row = remember(matched, isChineseLocale()) { subagentTimelineRow(matched, now = 0L) }
+                                val row = remember(matched, models, isChineseLocale()) { subagentTimelineRow(matched, now = 0L, models = models) }
                                 val failedColor = c.red.copy(alpha = .85f)
                                 val trailing = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Normal, fontFeatureSettings = "tnum")
                                 Row(
@@ -619,17 +625,31 @@ internal fun BackgroundWorkRow(
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
-                                        val subline = listOfNotNull(
-                                            row.detail ?: row.statusLabel,
-                                            row.runsOn?.let { tr("on $it", "运行于 $it") },
-                                        ).joinToString(" · ")
+                                        val strong = c.text.copy(alpha = 0.8f)
+                                        val runsOnLabel = row.runsOn?.let { tr("on $it", "运行于 $it") }
+                                        val subline = remember(row.modelLine, row.activity, runsOnLabel, strong) {
+                                            buildAnnotatedString {
+                                                row.modelLine?.let { withStyle(SpanStyle(color = strong)) { append(it) } }
+                                                row.activity?.let {
+                                                    if (length > 0) append(" \u00B7 ")
+                                                    append(it)
+                                                }
+                                                runsOnLabel?.let {
+                                                    if (length > 0) append(" \u00B7 ")
+                                                    append(it)
+                                                }
+                                            }
+                                        }
                                         Text(
                                             text = subline,
                                             style = TrefoilType.meta.copy(fontSize = 11.5.sp, lineHeight = 15.sp, fontWeight = FontWeight.Normal),
-                                            color = if (row.failed) failedColor else c.muted,
+                                            color = if (row.failed && row.modelLine == null) failedColor else c.muted,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
+                                    }
+                                    if (row.showStatus && row.modelLine != null) {
+                                        Text(row.statusLabel, style = trailing, color = if (row.failed) failedColor else c.muted, maxLines = 1)
                                     }
                                     SubagentElapsedLeaf(agent = matched, live = live, style = trailing)
                                     if (open != null) {
@@ -857,6 +877,7 @@ internal fun BackgroundWorkRow(
                                         matched = matched,
                                         open = open,
                                         live = live,
+                                        models = models,
                                     )
                                 } else {
                                     BackgroundWorkTerminalSlot(
@@ -882,9 +903,10 @@ private fun BackgroundWorkSubagentSlot(
     matched: Subagent,
     open: (() -> Unit)?,
     live: Boolean,
+    models: List<ModelOption> = emptyList(),
 ) {
     val c = Tf.colors
-    val row = remember(matched, isChineseLocale()) { subagentTimelineRow(matched, now = 0L) }
+    val row = remember(matched, models, isChineseLocale()) { subagentTimelineRow(matched, now = 0L, models = models) }
     val failedColor = c.red.copy(alpha = 0.85f)
     val trailing = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Normal, fontFeatureSettings = "tnum")
     val slotShape = RoundedCornerShape(10.dp)
@@ -921,17 +943,31 @@ private fun BackgroundWorkSubagentSlot(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            val subline = listOfNotNull(
-                row.detail ?: row.statusLabel,
-                row.runsOn?.let { tr("on $it", "运行于 $it") },
-            ).joinToString(" · ")
+            val strong = c.text.copy(alpha = 0.8f)
+            val runsOnLabel = row.runsOn?.let { tr("on $it", "运行于 $it") }
+            val subline = remember(row.modelLine, row.activity, runsOnLabel, strong) {
+                buildAnnotatedString {
+                    row.modelLine?.let { withStyle(SpanStyle(color = strong)) { append(it) } }
+                    row.activity?.let {
+                        if (length > 0) append(" \u00B7 ")
+                        append(it)
+                    }
+                    runsOnLabel?.let {
+                        if (length > 0) append(" \u00B7 ")
+                        append(it)
+                    }
+                }
+            }
             Text(
                 text = subline,
                 style = TrefoilType.meta.copy(fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.Normal),
-                color = if (row.failed) failedColor else c.muted,
+                color = if (row.failed && row.modelLine == null) failedColor else c.muted,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+        if (row.showStatus && row.modelLine != null) {
+            Text(row.statusLabel, style = trailing, color = if (row.failed) failedColor else c.muted, maxLines = 1)
         }
         SubagentElapsedLeaf(agent = matched, live = live, style = trailing)
         if (open != null) {
@@ -1100,11 +1136,17 @@ private fun BackgroundWorkPulseDot(
  * summary count & live status, total elapsed timer, and tap-to-expand list.
  */
 @Composable
-internal fun SubagentActivityRows(activities: List<ToolActivity>, subagents: List<Subagent>, onOpenThread: ((String) -> Unit)?, onOpenAgents: (() -> Unit)?) {
+internal fun SubagentActivityRows(
+    activities: List<ToolActivity>,
+    subagents: List<Subagent>,
+    onOpenThread: ((String) -> Unit)?,
+    onOpenAgents: (() -> Unit)?,
+    models: List<ModelOption> = emptyList(),
+) {
     val agents = remember(activities, subagents) { subagentsForGroup(activities, subagents) }
     if (agents.isEmpty()) return
     val groupKey = remember(activities, agents) { activities.firstOrNull()?.id ?: agents.first().id }
-    SubagentGroupRows(agents, groupKey, onOpenThread, onOpenAgents)
+    SubagentGroupRows(agents, groupKey, onOpenThread, onOpenAgents, models)
 }
 
 internal fun orphanSubagentGroupKey(activeRunId: String?, agents: List<Subagent>): String =
@@ -1120,10 +1162,11 @@ internal fun SubagentGroupRows(
     groupKey: String,
     onOpenThread: ((String) -> Unit)?,
     onOpenAgents: (() -> Unit)?,
+    models: List<ModelOption> = emptyList(),
 ) {
     if (agents.isEmpty()) return
     if (agents.size == 1) {
-        SubagentTimelineRow(agents.single(), onOpenThread, onOpenAgents)
+        SubagentTimelineRow(agents.single(), onOpenThread, onOpenAgents, models)
         return
     }
     val c = Tf.colors
@@ -1253,7 +1296,7 @@ internal fun SubagentGroupRows(
                                         color = c.line.copy(alpha = 0.55f),
                                     )
                                 }
-                                key(agent.id) { SubagentTimelineRow(agent, onOpenThread, onOpenAgents) }
+                                key(agent.id) { SubagentTimelineRow(agent, onOpenThread, onOpenAgents, models) }
                             }
                         }
                     }
@@ -1313,8 +1356,13 @@ private fun SubagentAvatarStack(agents: List<Subagent>, ringColor: androidx.comp
 
 /** Opens the agent's child thread when it has one, else the Agents sheet; not tappable when neither is available. */
 @Composable
-internal fun SubagentTimelineRow(subagent: Subagent, onOpenThread: ((String) -> Unit)?, onOpenAgents: (() -> Unit)?) {
-    val row = remember(subagent, isChineseLocale()) { subagentTimelineRow(subagent, now = 0L) }
+internal fun SubagentTimelineRow(
+    subagent: Subagent,
+    onOpenThread: ((String) -> Unit)?,
+    onOpenAgents: (() -> Unit)?,
+    models: List<ModelOption> = emptyList(),
+) {
+    val row = remember(subagent, models, isChineseLocale()) { subagentTimelineRow(subagent, now = 0L, models = models) }
     val threadId = row.openThreadId
     val open = remember(threadId, onOpenThread, onOpenAgents) {
         if (threadId != null && onOpenThread != null) ({ onOpenThread(threadId) }) else onOpenAgents
@@ -1366,11 +1414,22 @@ internal fun SubagentTimelineRowContent(
                 }
                 if (row.runsOn != null) Text(tr("on ${row.runsOn}", "运行于 ${row.runsOn}"), style = trailing, color = c.muted, maxLines = 1)
             }
+            val strong = c.text.copy(alpha = 0.8f)
+            val secondLine = remember(row.modelLine, row.activity, strong) {
+                buildAnnotatedString {
+                    row.modelLine?.let { withStyle(SpanStyle(color = strong)) { append(it) } }
+                    row.activity?.let {
+                        if (row.modelLine != null) append(" \u00B7 ")
+                        append(it)
+                    }
+                }
+            }
+            // With a model the trailing word says "Failed" in red; without one the second line carries it.
             Text(
-                row.detail ?: row.statusLabel,
+                secondLine,
                 style = TrefoilType.meta.copy(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Normal),
                 color = when {
-                    row.failed -> failedColor
+                    row.failed && row.modelLine == null -> failedColor
                     pending != null -> c.text.copy(alpha = 0.85f)
                     else -> c.muted
                 },
@@ -1385,56 +1444,61 @@ internal fun SubagentTimelineRowContent(
     }
 }
 
-/** Provider mark in a small circle with a status dot at its corner. */
+/** Provider mark in a small circle, with a status dot at its corner when [tone] is given. */
 @Composable
 internal fun SubagentAvatar(
     driver: String,
-    tone: SubagentTone,
+    tone: SubagentTone?,
     ringColor: androidx.compose.ui.graphics.Color = Tf.colors.s1,
     provider: ProviderInstance? = null,
     isSecretRequest: Boolean = false,
+    circle: Dp = 24.dp,
+    mark: Dp = 14.dp,
 ) {
     val c = Tf.colors
-    val dot = when (tone) {
-        SubagentTone.Working -> c.blue
-        SubagentTone.NeedsAttention -> c.amber
-        SubagentTone.Completed -> c.green
-        SubagentTone.Failed -> c.red
-        SubagentTone.Stopped -> c.muted.copy(alpha = .6f)
-    }
     val sharedPulse = LocalSharedWorkingPulse.current
     val dotAlphaState = if (tone == SubagentTone.Working || tone == SubagentTone.NeedsAttention) {
         sharedPulse ?: rememberWorkingPulseAlphaState(true)
     } else null
-    Box(Modifier.size(26.dp)) {
+    val needsAttention = tone == SubagentTone.NeedsAttention
+    Box(Modifier.size(if (tone == null) circle else circle + 2.dp)) {
         Box(
-            Modifier.size(24.dp)
-                .background(if (tone == SubagentTone.NeedsAttention) c.amberSoft else c.s2, CircleShape)
-                .border(1.dp, if (tone == SubagentTone.NeedsAttention) c.amber.copy(alpha = 0.7f) else c.line, CircleShape),
+            Modifier.size(circle)
+                .background(if (needsAttention) c.amberSoft else c.s2, CircleShape)
+                .border(1.dp, if (needsAttention) c.amber.copy(alpha = 0.7f) else c.line, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
-            ProviderMark(driver, null, Modifier.size(14.dp))
+            ProviderMark(driver, null, Modifier.size(mark))
         }
-        if (isSecretRequest && tone == SubagentTone.NeedsAttention) {
-            Box(
-                Modifier.align(Alignment.BottomEnd)
-                    .size(12.dp)
-                    .background(ringColor, CircleShape)
-                    .padding(1.dp)
-                    .background(c.amber, CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(TfIcons.Lock, contentDescription = null, modifier = Modifier.size(7.dp), tint = c.bg)
+        if (tone != null) {
+            val dot = when (tone) {
+                SubagentTone.Working -> c.blue
+                SubagentTone.NeedsAttention -> c.amber
+                SubagentTone.Completed -> c.green
+                SubagentTone.Failed -> c.red
+                SubagentTone.Stopped -> c.muted.copy(alpha = .6f)
             }
-        } else {
-            Box(
-                Modifier.align(Alignment.BottomEnd)
-                    .size(10.dp)
-                    .background(ringColor, CircleShape)
-                    .padding(1.5.dp)
-                    .graphicsLayer { alpha = dotAlphaState?.value ?: 1f }
-                    .background(dot, CircleShape),
-            )
+            if (isSecretRequest && needsAttention) {
+                Box(
+                    Modifier.align(Alignment.BottomEnd)
+                        .size(12.dp)
+                        .background(ringColor, CircleShape)
+                        .padding(1.dp)
+                        .background(c.amber, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(TfIcons.Lock, contentDescription = null, modifier = Modifier.size(7.dp), tint = c.bg)
+                }
+            } else {
+                Box(
+                    Modifier.align(Alignment.BottomEnd)
+                        .size(10.dp)
+                        .background(ringColor, CircleShape)
+                        .padding(1.5.dp)
+                        .graphicsLayer { alpha = dotAlphaState?.value ?: 1f }
+                        .background(dot, CircleShape),
+                )
+            }
         }
     }
 }

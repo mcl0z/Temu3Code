@@ -318,6 +318,8 @@ class ActiveClientSlot(
         client.setMcpServerEnabled(environmentId, name, enabled)
     override suspend fun setAgentMcpServerOff(environmentId: String, name: String, off: Boolean) =
         client.setAgentMcpServerOff(environmentId, name, off)
+    suspend fun setMcpServerEager(environmentId: String, name: String, eager: Boolean) =
+        client.setMcpServerEager(environmentId, name, eager)
     override suspend fun loadTurnDiff(turnCount: Int) = client.loadTurnDiff(turnCount)
     override fun prPanel(key: PullRequestKey) = client.prPanel(key)
     override suspend fun refreshPullRequest(key: PullRequestKey) = client.refreshPullRequest(key)

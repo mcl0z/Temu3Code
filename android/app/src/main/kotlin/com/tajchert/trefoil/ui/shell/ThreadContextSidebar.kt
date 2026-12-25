@@ -64,6 +64,7 @@ import com.tajchert.trefoil.core.model.ConnectionStatus
 import com.tajchert.trefoil.core.model.ContextWindowUsage
 import com.tajchert.trefoil.core.model.DiscoveredLocalServer
 import com.tajchert.trefoil.core.model.HandoffState
+import com.tajchert.trefoil.core.model.ModelOption
 import com.tajchert.trefoil.core.model.PrState
 import com.tajchert.trefoil.core.model.Project
 import com.tajchert.trefoil.core.model.ProviderInstance
@@ -90,7 +91,10 @@ import com.tajchert.trefoil.ui.formatSubagentDisplayTitle
 import com.tajchert.trefoil.ui.l10n
 import com.tajchert.trefoil.ui.rememberAnimationsOff
 import com.tajchert.trefoil.ui.rememberThreadWorkClock
+import com.tajchert.trefoil.ui.subagentShortModelLine
 import com.tajchert.trefoil.ui.threadIndicator
+import com.tajchert.trefoil.ui.threadProviderDriver
+import com.tajchert.trefoil.ui.threadShortModelLine
 import com.tajchert.trefoil.ui.tr
 import java.time.Instant
 import kotlinx.coroutines.delay
@@ -241,6 +245,7 @@ private data class ThreadContextSidebarSlice(
     val handoff: ThreadHandoff?,
     val contextWindow: ContextWindowUsage?,
     val canCompactContext: Boolean,
+    val models: List<ModelOption> = emptyList(),
 )
 
 /**
@@ -306,6 +311,7 @@ internal fun ThreadContextSidebar(
         handoff,
         state.contextWindow,
         canCompact,
+        state.models,
     ) {
         ThreadContextSidebarSlice(
             environmentName = envName,
@@ -319,6 +325,7 @@ internal fun ThreadContextSidebar(
             handoff = handoff,
             contextWindow = state.contextWindow,
             canCompactContext = canCompact,
+            models = state.models,
         )
     }
     ThreadContextSidebarContent(
@@ -370,7 +377,7 @@ private fun ThreadContextSidebarContent(
     }
     val defaultSubagentTitle = tr("Subagent", "子代理")
     val defaultSideChatTitle = tr("Side chat", "旁支对话")
-    val relationRows = remember(subagents, childThreads, providersById, defaultSubagentTitle, defaultSideChatTitle) {
+    val relationRows = remember(subagents, childThreads, providersById, slice.providers, slice.models, defaultSubagentTitle, defaultSideChatTitle) {
         buildList {
             val childById = childThreads.associateBy { it.id }
             val coveredChildIds = HashSet<String>()
@@ -392,6 +399,9 @@ private fun ThreadContextSidebarContent(
                     ?: linkedChild?.modelInstanceId
                 val driver = agent.driver.takeIf { it.isNotBlank() }
                     ?: providerId?.let(providersById::get)?.driver
+                    ?: linkedChild?.let { threadProviderDriver(it, slice.providers) }
+                val modelLine = subagentShortModelLine(agent, slice.models)
+                    ?: linkedChild?.let { threadShortModelLine(it, slice.models) }
                 val startedMs = parseSidebarIsoMillis(agent.startedAt)
                     ?: parseSidebarIsoMillis(linkedChild?.activityRunStartedAt)
                     ?: parseSidebarIsoMillis(linkedChild?.latestRunStartedAt)
@@ -422,6 +432,7 @@ private fun ThreadContextSidebarContent(
                         startedAtMs = startedMs,
                         completedAtMs = completedMs,
                         sortOrderMs = sortMs,
+                        modelLine = modelLine,
                     ),
                 )
             }
@@ -429,7 +440,8 @@ private fun ThreadContextSidebarContent(
                 if (child.id in coveredChildIds) continue
                 val status = sidebarRelationStatusFromThread(child, ConnectionStatus.Connected)
                 val providerId = child.providerInstanceId ?: child.modelInstanceId
-                val driver = providerId?.let(providersById::get)?.driver
+                val driver = threadProviderDriver(child, slice.providers)
+                val modelLine = threadShortModelLine(child, slice.models)
                 val startedMs = parseSidebarIsoMillis(child.activityRunStartedAt)
                     ?: parseSidebarIsoMillis(child.latestRunStartedAt)
                     ?: parseSidebarIsoMillis(child.createdAt)
@@ -457,6 +469,7 @@ private fun ThreadContextSidebarContent(
                         startedAtMs = startedMs,
                         completedAtMs = completedMs,
                         sortOrderMs = sortMs,
+                        modelLine = modelLine,
                     ),
                 )
             }
@@ -806,6 +819,7 @@ private fun ThreadContextSidebarContent(
                             badgeBorderColor = cardBg,
                             startedAtMs = rel.startedAtMs,
                             completedAtMs = rel.completedAtMs,
+                            subtitle = rel.modelLine,
                             onClick = rel.threadId?.let { targetId -> { actions.onOpenThread(targetId) } },
                         )
                     }
@@ -1008,6 +1022,7 @@ internal data class SidebarRelationEntry(
     val startedAtMs: Long? = null,
     val completedAtMs: Long? = null,
     val sortOrderMs: Long = 0L,
+    val modelLine: String? = null,
 )
 
 internal data class PartitionedSidebarRelations(
@@ -1238,6 +1253,7 @@ private fun SidebarRelationRow(
     badgeBorderColor: Color = Tf.colors.s1,
     startedAtMs: Long? = null,
     completedAtMs: Long? = null,
+    subtitle: String? = null,
     onClick: (() -> Unit)?,
 ) {
     val c = Tf.colors
@@ -1307,17 +1323,43 @@ private fun SidebarRelationRow(
                 }
             }
         }
-        Text(
-            title,
-            style = TrefoilType.meta.copy(
-                fontSize = 12.5.sp,
-                fontWeight = if (highlight) FontWeight.Medium else FontWeight.Normal,
-            ),
-            color = if (highlight) c.text else c.text.copy(alpha = 0.88f),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
+        if (!subtitle.isNullOrBlank()) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(
+                    title,
+                    style = TrefoilType.meta.copy(
+                        fontSize = 12.5.sp,
+                        fontWeight = if (highlight) FontWeight.Medium else FontWeight.Normal,
+                    ),
+                    color = if (highlight) c.text else c.text.copy(alpha = 0.88f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    subtitle,
+                    style = TrefoilType.meta.copy(
+                        fontSize = 10.5.sp,
+                        lineHeight = 13.sp,
+                        fontWeight = FontWeight.Normal,
+                    ),
+                    color = c.muted.copy(alpha = 0.88f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        } else {
+            Text(
+                title,
+                style = TrefoilType.meta.copy(
+                    fontSize = 12.5.sp,
+                    fontWeight = if (highlight) FontWeight.Medium else FontWeight.Normal,
+                ),
+                color = if (highlight) c.text else c.text.copy(alpha = 0.88f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
         if (status == SidebarRelationStatus.Working) {
             Md3MorphingLoadingIndicator(size = 11.dp, color = c.blue)
         }

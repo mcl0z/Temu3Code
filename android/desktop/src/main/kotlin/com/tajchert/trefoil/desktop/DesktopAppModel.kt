@@ -9,6 +9,8 @@ import com.tajchert.trefoil.downloads.CompletedDownload
 import com.tajchert.trefoil.downloads.DesktopDownloadStore
 import com.tajchert.trefoil.downloads.DownloadFileActions
 import com.tajchert.trefoil.downloads.FileDownloadCoordinator
+import com.tajchert.trefoil.notifications.AgentAlertDriver
+import com.tajchert.trefoil.notifications.DesktopAgentAlertSink
 import com.tajchert.trefoil.notifications.OpenThreadRequest
 import com.tajchert.trefoil.notifications.shellFresh
 import com.tajchert.trefoil.security.EnvironmentStore
@@ -76,6 +78,7 @@ internal class DesktopAppModel(
         set(value) {
             foregroundState.value = value
             client.setAppForeground(value)
+            alertDriver.setForeground(value)
         }
     private val clientSlot = ActiveClientSlot(scope) { childScope ->
         T3Client(childScope, tokens = tokens, http = http, clientActivityId = prefs.clientActivityId).apply {
@@ -112,6 +115,20 @@ internal class DesktopAppModel(
     val hideTestFiles: StateFlow<Boolean> = _hideTestFiles.asStateFlow()
     private val _hideViewedFiles = MutableStateFlow(prefs.hideViewedFiles)
     val hideViewedFiles: StateFlow<Boolean> = _hideViewedFiles.asStateFlow()
+    private val _agentNotifications = MutableStateFlow(prefs.getBoolean(KEY_AGENT_NOTIFICATIONS, true))
+    val agentNotifications: StateFlow<Boolean> = _agentNotifications.asStateFlow()
+    private val _agentNotificationsOnlyWhenNeeded = MutableStateFlow(prefs.getBoolean(KEY_AGENT_NOTIFICATIONS_ONLY_WHEN_NEEDED, false))
+    val agentNotificationsOnlyWhenNeeded: StateFlow<Boolean> = _agentNotificationsOnlyWhenNeeded.asStateFlow()
+    private val _minimizeToTrayOnClose = MutableStateFlow(prefs.getBoolean(KEY_MINIMIZE_TO_TRAY_ON_CLOSE, false))
+    val minimizeToTrayOnClose: StateFlow<Boolean> = _minimizeToTrayOnClose.asStateFlow()
+    val alertSink = DesktopAgentAlertSink()
+    private val alertDriver = AgentAlertDriver(
+        scope = scope,
+        clientState = state,
+        sink = alertSink,
+        enabled = _agentNotifications,
+        onlyWhenNeeded = _agentNotificationsOnlyWhenNeeded,
+    )
     private val _limitOrder = MutableStateFlow(decodeLimitOrder(prefs.limitOrder))
     val limitOrder: StateFlow<List<String>> = _limitOrder.asStateFlow()
     private val _appearance = MutableStateFlow(loadAppearanceSettings())
@@ -438,6 +455,58 @@ internal class DesktopAppModel(
 
     fun openInboxThread(environmentId: String, threadId: String) =
         openMachineThread(environmentId, threadId, trackInboxStatus = true)
+
+    fun openAlertThread(environmentId: String, threadId: String) =
+        openMachineThread(environmentId, threadId, trackInboxStatus = false)
+
+    fun showNotice(message: String?) {
+        _notice.value = message
+    }
+
+    fun setAgentNotifications(enabled: Boolean) {
+        _agentNotifications.value = enabled
+        prefs.setBoolean(KEY_AGENT_NOTIFICATIONS, enabled)
+    }
+
+    fun setAgentNotificationsOnlyWhenNeeded(enabled: Boolean) {
+        _agentNotificationsOnlyWhenNeeded.value = enabled
+        prefs.setBoolean(KEY_AGENT_NOTIFICATIONS_ONLY_WHEN_NEEDED, enabled)
+    }
+
+    fun setMinimizeToTrayOnClose(enabled: Boolean) {
+        _minimizeToTrayOnClose.value = enabled
+        prefs.setBoolean(KEY_MINIMIZE_TO_TRAY_ON_CLOSE, enabled)
+    }
+
+    fun loadWindowGeometry(): DesktopWindowGeometry {
+        val width = prefs.getString(KEY_WINDOW_WIDTH)?.toIntOrNull()
+        val height = prefs.getString(KEY_WINDOW_HEIGHT)?.toIntOrNull()
+        val x = prefs.getString(KEY_WINDOW_X)?.toIntOrNull()
+        val y = prefs.getString(KEY_WINDOW_Y)?.toIntOrNull()
+        val maximized = prefs.getBoolean(KEY_WINDOW_MAXIMIZED, false)
+        return DesktopWindowGeometry(
+            width = width ?: DEFAULT_WINDOW_WIDTH,
+            height = height ?: DEFAULT_WINDOW_HEIGHT,
+            x = x,
+            y = y,
+            maximized = maximized,
+        )
+    }
+
+    fun saveWindowGeometry(geometry: DesktopWindowGeometry) {
+        prefs.edit { map ->
+            map[KEY_WINDOW_WIDTH] = geometry.width.toString()
+            map[KEY_WINDOW_HEIGHT] = geometry.height.toString()
+            if (geometry.x != null && geometry.y != null) {
+                map[KEY_WINDOW_X] = geometry.x.toString()
+                map[KEY_WINDOW_Y] = geometry.y.toString()
+            } else {
+                map.remove(KEY_WINDOW_X)
+                map.remove(KEY_WINDOW_Y)
+            }
+            map[KEY_WINDOW_MAXIMIZED] = geometry.maximized.toString()
+        }
+    }
 
     private fun openMachineThread(environmentId: String, threadId: String, trackInboxStatus: Boolean) {
         val request = OpenThreadRequest(environmentId, threadId)
@@ -2409,7 +2478,10 @@ internal class DesktopAppModel(
     fun runPullRequestAction(key: PullRequestKey, action: PrAction, method: PrMergeMethod?) = pullRequestSender.run(key, action, method)
     fun commentOnPullRequest(key: PullRequestKey, body: String) = pullRequestSender.comment(key, body)
     fun dismissPullRequestError(key: PullRequestKey) = pullRequestSender.dismissError(key)
-    fun setThreadShown(shown: Boolean) = client.setThreadViewing(shown)
+    fun setThreadShown(shown: Boolean) {
+        client.setThreadViewing(shown)
+        alertDriver.setThreadShown(shown)
+    }
     fun setHtmlPreviewTheme(theme: HtmlPreviewTheme?) = client.setHtmlPreviewTheme(theme)
 
     fun reconnect() {
@@ -2467,6 +2539,7 @@ internal class DesktopAppModel(
     }
 
     fun disconnect() {
+        alertDriver.cancelAll()
         state.value.environment?.id?.let(pastedKeys::clear)
         dropPendingOpen()
         connectionEpoch++; autoReconnectJob?.cancel(); connectionJob?.cancel()
@@ -2501,7 +2574,10 @@ internal class DesktopAppModel(
         if (pendingOpen?.environmentId == id) dropPendingOpen()
         composerDraftStore.clearEnvironment(id)
         if (drafts.environmentId == id || state.value.environment?.id == id) drafts.clear()
-        if (selectedEnvironment?.id == id || state.value.environment?.id == id) cancelSsh()
+        if (selectedEnvironment?.id == id || state.value.environment?.id == id) {
+            cancelSsh()
+            alertDriver.cancelAll()
+        }
         _machineProbes.update { it - id }
         _composerAttachments.update { map -> map.filterKeys { !it.startsWith("$id:") } }
         restoredThreadSnapshots.removeAll { it.first == id }
@@ -2537,6 +2613,8 @@ internal class DesktopAppModel(
     }
 
     fun close() {
+        alertDriver.cancelAll()
+        alertSink.detachTrayIcon()
         runCatching { runBlocking { withTimeoutOrNull(1_500L) { composerDraftStore.flush() } } }
         prefs.flushSync()
         probeJob?.cancel()
@@ -2557,8 +2635,26 @@ internal class DesktopAppModel(
         const val PROVIDER_UPDATE_ALL_KEY = "update_all"
         const val KEY_SWIPE_RIGHT = "thread_swipe_right"
         const val KEY_SWIPE_LEFT = "thread_swipe_left"
+        const val KEY_AGENT_NOTIFICATIONS = "agent_notifications"
+        const val KEY_AGENT_NOTIFICATIONS_ONLY_WHEN_NEEDED = "agent_notifications_only_when_needed"
+        const val KEY_MINIMIZE_TO_TRAY_ON_CLOSE = "minimize_to_tray_on_close"
+        const val KEY_WINDOW_WIDTH = "window_width"
+        const val KEY_WINDOW_HEIGHT = "window_height"
+        const val KEY_WINDOW_X = "window_x"
+        const val KEY_WINDOW_Y = "window_y"
+        const val KEY_WINDOW_MAXIMIZED = "window_maximized"
+        const val DEFAULT_WINDOW_WIDTH = 1280
+        const val DEFAULT_WINDOW_HEIGHT = 840
     }
 }
+
+internal data class DesktopWindowGeometry(
+    val width: Int,
+    val height: Int,
+    val x: Int? = null,
+    val y: Int? = null,
+    val maximized: Boolean = false,
+)
 
 private class DesktopServerUpdateAutoCheckStore(
     private val prefs: DesktopPrefs,

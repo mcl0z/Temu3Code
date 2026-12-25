@@ -18,9 +18,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -29,14 +31,17 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.ui.Tf
@@ -48,6 +53,7 @@ import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import com.tajchert.trefoil.ui.platform.platformOpenExternalUrl
 import com.tajchert.trefoil.ui.tr
 import java.net.URI
+import kotlinx.coroutines.delay
 
 /** What the in-app browser does with a navigation request. */
 internal sealed interface TunnelNavigation {
@@ -103,14 +109,27 @@ fun TunnelBrowserScreen(
 ) {
     val c = Tf.colors
     val compactHeight = LocalCompactHeight.current
+    val clipboard = LocalClipboardManager.current
     val resolvedTitle = title.ifBlank { tr("Forwarded server", "已转发服务") }
     val addressLabel = tr("Address", "地址")
     var opened by remember(url) { mutableStateOf<Boolean?>(null) }
+    var copied by remember(url) { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_800L)
+            copied = false
+        }
+    }
 
     PlatformBackHandler(enabled = true, onBack = onBack)
 
     val openBrowser: () -> Unit = {
         opened = platformOpenExternalUrl(url)
+    }
+    val copyUrl: () -> Unit = {
+        clipboard.setText(AnnotatedString(url))
+        copied = true
     }
 
     Column(modifier.fillMaxSize().background(c.bg)) {
@@ -207,14 +226,30 @@ fun TunnelBrowserScreen(
                         color = c.s2,
                         border = BorderStroke(1.dp, c.line),
                     ) {
-                        Text(
-                            text = url,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            style = TrefoilType.mono,
-                            color = c.text,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            SelectionContainer(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = url,
+                                    modifier = Modifier.padding(vertical = 4.dp),
+                                    style = TrefoilType.mono,
+                                    color = c.text,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            TfIconButton(
+                                icon = if (copied) TfIcons.Check else Icons.Default.ContentCopy,
+                                label = if (copied) tr("Copied", "已复制") else tr("Copy URL", "复制链接"),
+                                onClick = copyUrl,
+                                tint = if (copied) c.green else c.muted,
+                                iconSize = 18.dp,
+                                tooltip = if (copied) tr("Copied", "已复制") else tr("Copy URL", "复制链接"),
+                            )
+                        }
                     }
 
                     Row(
@@ -224,6 +259,19 @@ fun TunnelBrowserScreen(
                     ) {
                         OutlinedButton(onClick = onBack) {
                             Text(tr("Back", "返回"))
+                        }
+                        OutlinedButton(onClick = copyUrl) {
+                            Icon(
+                                imageVector = if (copied) TfIcons.Check else Icons.Default.ContentCopy,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = if (copied) c.green else c.text,
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = if (copied) tr("Copied", "已复制") else tr("Copy URL", "复制链接"),
+                                color = if (copied) c.green else c.text,
+                            )
                         }
                         if (onStop != null) {
                             OutlinedButton(

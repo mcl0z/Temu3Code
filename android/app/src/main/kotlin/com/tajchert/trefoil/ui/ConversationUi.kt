@@ -329,6 +329,8 @@ internal fun Conversation(
      * can write: no composer, no Stop or steer, no quick replies and no approval buttons (a pending request shows as a notice).
      */
     readOnlyNotice: String? = null,
+    /** The read-only thread is a subagent: its bar names the model it runs on. */
+    readOnlySubagent: Boolean = false,
     /** `/side <question>`: whether a start is in flight, its result, and the calls; see [sideChatQuestion]. */
     sideChat: SideChatUi = SideChatUi(),
     /** A thread reference waiting to be put into this conversation's composer ("Add to chat"); [onThreadReferenceInserted] once it was handled. */
@@ -1118,7 +1120,19 @@ internal fun Conversation(
         keyboardDismissConnection = null
     }
     val extras = LocalConversationExtras.current
-    var findOpen by rememberSaveable(currentEnvId, composerKey) { mutableStateOf(false) }
+    val findUi = remember(currentEnvId, composerKey) { ConversationFindUiState() }
+    val exportMarkdownAction = rememberConversationExportAction(
+        enabled = draft == null && state.messages.isNotEmpty(),
+        state = state,
+        thread = thread,
+    )
+    ConversationCommandBridgeHost(
+        enabled = !readOnly && !isWatchMode && draft == null,
+        canFind = state.messages.isNotEmpty(),
+        canExportMarkdown = exportMarkdownAction != null,
+        findUi = findUi,
+        onExportMarkdown = { exportMarkdownAction?.invoke() },
+    )
     val activeThreadId = if (draft == null) state.selectedThreadId else null
     var headerIconEditorOpen by rememberSaveable(currentEnvId, activeThreadId) { mutableStateOf(false) }
     val artifactGroups = rememberThreadArtifactGroups(draft == null && !deferSlideTimeline, state.environment?.id, activeThreadId, state.messages)
@@ -1237,6 +1251,7 @@ internal fun Conversation(
             LocalMessageRewind provides onRequestRewind,
             LocalProposedPlanUi provides proposedPlanUi,
             LocalActiveThreadId provides state.selectedThreadId,
+            LocalActiveThreadSearchHighlight provides findUi.highlight,
             LocalSharedWorkingSpinnerAngle provides sharedAnimations.spinnerAngle,
             LocalSharedLiveStatusShimmerProgress provides sharedAnimations.shimmerProgress,
             LocalSharedWorkingPulse provides sharedAnimations.workingPulse,
@@ -1337,9 +1352,11 @@ internal fun Conversation(
                                 artifactCount = artifactCount,
                                 onOpenArtifacts = if (draft == null && artifactCount > 0) ({ artifactsSheetOpen = true }) else null,
                                 onOpenFiles = if (draft == null) onOpenFiles else null,
-                                onToggleFind = if (draft == null && state.messages.isNotEmpty()) ({ findOpen = !findOpen }) else null,
-                                findOpen = findOpen,
+                                onToggleFind = if (draft == null && state.messages.isNotEmpty()) findUi::toggle else null,
+                                findOpen = findUi.open,
+                                onExportMarkdown = exportMarkdownAction,
                                 subtitle = subtitle,
+                                subtitleDriver = resolveHeaderSubtitleDriver(thread, state.providers),
                                 otherNeedsYou = otherNeedsYou,
                                 navigationIcon = navigationIcon,
                                 compact = compactHeight,
@@ -1360,18 +1377,18 @@ internal fun Conversation(
                                 height = 5.dp,
                             )
                         }
-                        ConversationFindBarHost(
-                            open = findOpen,
+                        ConversationTimelineFindBar(
+                            findUi = findUi,
                             threadId = state.selectedThreadId,
                             messages = state.messages,
-                            onScrollToMessage = { messageId ->
-                                val headerAt = liveTurn.headerIndex?.minus(window.hiddenCount)?.coerceIn(0, shown.size)
-                                citationScrollIndex(shown, messageId, if (window.hasEarlier) 1 else 0, headerAt)?.let { idx ->
-                                    followingState.value = false
-                                    scope.launch { list.animateScrollToItem(idx) }
-                                }
-                            },
-                            onClose = { findOpen = false },
+                            shown = shown,
+                            window = window,
+                            liveTurnHeaderIndex = liveTurn.headerIndex,
+                            history = history,
+                            list = list,
+                            followingState = followingState,
+                            onExpandLocalWindow = onLoadEarlier,
+                            onLoadEarlierHistory = latestLoadHistory,
                         )
                     }
                 }),
@@ -1651,6 +1668,7 @@ internal fun Conversation(
                                     onLoadActivity = onLoadActivity,
                                     onOpenThread = onOpenThread,
                                     onOpenAgents = onOpenAgents,
+                                    models = state.models,
                                     isTrailingLiveGroup = entry.key == trailingLiveGroupKey,
                                 )
                             }
@@ -1714,6 +1732,7 @@ internal fun Conversation(
                                         onLoadActivity = onLoadActivity,
                                         onOpenThread = onOpenThread,
                                         onOpenAgents = onOpenAgents,
+                                        models = state.models,
                                         isTrailingLiveGroup = entry.key == trailingLiveGroupKey,
                                     )
                                 }
@@ -1752,7 +1771,7 @@ internal fun Conversation(
                             }
                             item(key = "orphan-subagents", contentType = "orphan-subagents") {
                                 Box(if (orphanTop > 0.dp) Modifier.padding(top = orphanTop) else Modifier) {
-                                    ProseBlock { SubagentGroupRows(liveTurn.orphanSubagents, orphanSubagentGroupKey(state.activeRunId, liveTurn.orphanSubagents), onOpenThread, onOpenAgents) }
+                                    ProseBlock { SubagentGroupRows(liveTurn.orphanSubagents, orphanSubagentGroupKey(state.activeRunId, liveTurn.orphanSubagents), onOpenThread, onOpenAgents, state.models) }
                                 }
                             }
                         }
@@ -1915,6 +1934,7 @@ internal fun Conversation(
                     rawState = rawState,
                     readOnly = readOnly,
                     readOnlyNotice = readOnlyNotice,
+                    readOnlySubagent = readOnlySubagent,
                     draft = draft,
                     thread = thread,
                     mcpSignIn = mcpSignIn,
@@ -2041,6 +2061,8 @@ private fun ConversationHandoffAndWorkspaceBars(
     state: ClientState,
     readOnly: Boolean,
     readOnlyNotice: String?,
+    readOnlySubagent: Boolean,
+    thread: ThreadSummary?,
     draft: ThreadDraft?,
     mcpSignIn: McpSignInUi,
     handoff: HandoffUi,
@@ -2051,7 +2073,13 @@ private fun ConversationHandoffAndWorkspaceBars(
 ): Boolean {
     mcpSignIn.sheet?.let { McpSignInSheet(it, mcpSignIn) }
     if (readOnlyNotice != null) {
-        ReadOnlyInspectorBar(readOnlyNotice)
+        InspectorReadOnlyBarSlot(
+            readOnlyNotice = readOnlyNotice,
+            readOnlySubagent = readOnlySubagent,
+            thread = thread,
+            models = state.models,
+            providers = state.providers,
+        )
         return true
     }
     val selectedId = state.selectedThreadId
@@ -2170,7 +2198,9 @@ private fun ConversationHeader(
     onOpenFiles: (() -> Unit)? = null,
     onToggleFind: (() -> Unit)? = null,
     findOpen: Boolean = false,
+    onExportMarkdown: (() -> Unit)? = null,
     subtitle: String? = null,
+    subtitleDriver: String? = null,
     otherNeedsYou: Int = 0,
     navigationIcon: (@Composable () -> Unit)? = null,
     compact: Boolean = false,
@@ -2618,13 +2648,21 @@ private fun ConversationHeader(
                                                 )
                                             }
                                             if (subtitle != null) {
-                                                Text(
-                                                    subtitle,
-                                                    style = TrefoilType.meta.copy(fontSize = 11.5.sp),
-                                                    color = c.muted,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                ) {
+                                                    if (subtitleDriver != null) {
+                                                        ProviderMark(subtitleDriver, null, Modifier.size(13.dp))
+                                                    }
+                                                    Text(
+                                                        subtitle,
+                                                        style = TrefoilType.meta.copy(fontSize = 11.5.sp),
+                                                        color = c.muted,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
                                             }
                                             if (branch != null) {
                                                 BranchLabel(branch)
@@ -2647,7 +2685,8 @@ private fun ConversationHeader(
                                 val showFindInMenu = hasFindAction && "find" !in visibleActionIds
                                 val showFilesInMenu = hasFilesAction && "files" !in visibleActionIds
                                 val showArtifactsInMenu = hasArtifactsAction && "artifacts" !in visibleActionIds
-                                val hasBuiltInTools = showFindInMenu || showFilesInMenu || showArtifactsInMenu
+                                val showExportInMenu = !isDraft && onExportMarkdown != null
+                                val hasBuiltInTools = showFindInMenu || showFilesInMenu || showArtifactsInMenu || showExportInMenu
                                 if (showFindInMenu) {
                                     DropdownMenuItem(
                                         text = { Text(findLabel) },
@@ -2682,6 +2721,16 @@ private fun ConversationHeader(
                                         onClick = {
                                             moreMenuOpen = false
                                             onOpenArtifacts?.invoke()
+                                        },
+                                    )
+                                }
+                                if (showExportInMenu) {
+                                    DropdownMenuItem(
+                                        text = { Text(tr("Export as Markdown", "导出为 Markdown")) },
+                                        leadingIcon = { Icon(TfIcons.File, null, Modifier.size(18.dp), tint = c.muted) },
+                                        onClick = {
+                                            moreMenuOpen = false
+                                            onExportMarkdown?.invoke()
                                         },
                                     )
                                 }
@@ -4207,33 +4256,79 @@ internal fun QueuedMessagesStrip(
 
 /** Provider-native children cannot receive messages: model, status and a way back to the parent replace the composer. */
 @Composable
-internal fun ReadOnlySubagentBar(thread: ThreadSummary, onOpenParent: (() -> Unit)?) {
-    ReadOnlySubagentBarLayout(thread, fixedNow = null, onOpenParent = onOpenParent)
+internal fun ReadOnlySubagentBar(
+    thread: ThreadSummary,
+    models: List<ModelOption> = emptyList(),
+    providers: List<ProviderInstance> = emptyList(),
+    onOpenParent: (() -> Unit)?,
+) {
+    ReadOnlySubagentBarLayout(thread, fixedNow = null, models = models, providers = providers, onOpenParent = onOpenParent)
 }
 
 @Composable
-internal fun ReadOnlySubagentBar(thread: ThreadSummary, now: Long, onOpenParent: (() -> Unit)?) {
-    ReadOnlySubagentBarLayout(thread, fixedNow = now, onOpenParent = onOpenParent)
+internal fun ReadOnlySubagentBar(
+    thread: ThreadSummary,
+    now: Long,
+    models: List<ModelOption> = emptyList(),
+    providers: List<ProviderInstance> = emptyList(),
+    onOpenParent: (() -> Unit)?,
+) {
+    ReadOnlySubagentBarLayout(thread, fixedNow = now, models = models, providers = providers, onOpenParent = onOpenParent)
 }
 
 @Composable
-private fun ReadOnlySubagentBarLayout(thread: ThreadSummary, fixedNow: Long?, onOpenParent: (() -> Unit)?) {
+private fun ReadOnlySubagentBarLayout(
+    thread: ThreadSummary,
+    fixedNow: Long?,
+    models: List<ModelOption>,
+    providers: List<ProviderInstance>,
+    onOpenParent: (() -> Unit)?,
+) {
     // Stateless, so the phone path may keep exactly the old modifiers (the bar then sits directly under its parent's constraints).
-    if (LocalConversationLayout.current.wide) ReadingDock(top = 4.dp, bottom = 16.dp) { ReadOnlySubagentBarCard(thread, fixedNow, onOpenParent, Modifier) }
-    else ReadOnlySubagentBarCard(thread, fixedNow, onOpenParent, Modifier.padding(start = 12.dp, end = 12.dp, bottom = 16.dp, top = 4.dp))
+    val modelLine = remember(thread, models) { threadShortModelLine(thread, models) }
+    val driver = remember(thread, providers) { threadProviderDriver(thread, providers) }
+    if (LocalConversationLayout.current.wide) {
+        ReadingDock(top = 4.dp, bottom = 16.dp) {
+            ReadOnlySubagentBarCard(thread, fixedNow, modelLine, driver, onOpenParent, Modifier)
+        }
+    } else {
+        ReadOnlySubagentBarCard(thread, fixedNow, modelLine, driver, onOpenParent, Modifier.padding(start = 12.dp, end = 12.dp, bottom = 16.dp, top = 4.dp))
+    }
 }
 
 @Composable
-private fun ReadOnlySubagentBarCard(thread: ThreadSummary, fixedNow: Long?, onOpenParent: (() -> Unit)?, modifier: Modifier) {
+private fun ReadOnlySubagentBarCard(
+    thread: ThreadSummary,
+    fixedNow: Long?,
+    modelLine: String?,
+    driver: String?,
+    onOpenParent: (() -> Unit)?,
+    modifier: Modifier,
+) {
     val c = Tf.colors
     Surface(modifier.fillMaxWidth().testTag("readonly-subagent-bar"),
         shape = RoundedCornerShape(24.dp), color = c.s1, contentColor = c.text, border = BorderStroke(1.dp, c.line)) {
-        Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Column(Modifier.weight(1f)) {
-                Text(tr("Runs on its own", "独立运行中"), style = MaterialTheme.typography.bodyMedium, color = c.text)
-                ReadOnlySubagentStatusText(thread, fixedNow)
+        // At a large font the button would squeeze the text to a few letters, so it takes its own full-width row.
+        val stacked = LocalDensity.current.fontScale >= 1.3f
+        Column(
+            Modifier.padding(start = 16.dp, end = if (stacked) 16.dp else 8.dp, top = 10.dp, bottom = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (modelLine != null) SubagentAvatar(driver.orEmpty(), tone = null, circle = 34.dp, mark = 18.dp)
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        modelLine ?: tr("Runs on its own", "独立运行中"),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = c.text,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    ReadOnlySubagentStatusText(thread = thread, fixedNow = fixedNow, hasModelLine = modelLine != null)
+                }
+                if (!stacked && onOpenParent != null) OutlinedButton(onClick = onOpenParent) { Text(tr("Open parent", "返回父对话")) }
             }
-            if (onOpenParent != null) OutlinedButton(onClick = onOpenParent) { Text(tr("Open parent", "返回父对话")) }
+            if (stacked && onOpenParent != null) OutlinedButton(onClick = onOpenParent, modifier = Modifier.fillMaxWidth()) { Text(tr("Open parent", "返回父对话")) }
         }
     }
 }
@@ -4906,6 +5001,7 @@ private fun TimelineEntryItem(
     onLoadActivity: (String) -> Unit,
     onOpenThread: ((String) -> Unit)?,
     onOpenAgents: (() -> Unit)?,
+    models: List<ModelOption> = emptyList(),
     isTrailingLiveGroup: Boolean = false,
 ) {
     val spacingModifier = if (topSpacing > 0.dp && !entry.isInvisibleEmptyWorkGroup()) Modifier.padding(top = topSpacing) else Modifier
@@ -4957,7 +5053,7 @@ private fun TimelineEntryItem(
                             )
                         }
                     else -> ProseBlock {
-                        if (entry.isSubagentGroup) SubagentActivityRows(entry.activities, effectiveAgents, onOpenThread, onOpenAgents)
+                        if (entry.isSubagentGroup) SubagentActivityRows(entry.activities, effectiveAgents, onOpenThread, onOpenAgents, models)
                         else WorkGroup(
                             activities = entry.activities,
                             live = isWorkGroupLive(activeRunId, entry.activities, providerSubagent, isTrailingLiveGroup && providerSubagent),
@@ -4969,7 +5065,7 @@ private fun TimelineEntryItem(
                 }
             }
             is ConversationEntry.HtmlRender -> HtmlRenderRow(entry.activity)
-            is ConversationEntry.Work -> ProseBlock { CompletedWork(entry, canLoadActivity, onLoadActivity, subagents = effectiveAgents, onOpenThread = onOpenThread, onOpenAgents = onOpenAgents) }
+            is ConversationEntry.Work -> ProseBlock { CompletedWork(entry, canLoadActivity, onLoadActivity, subagents = effectiveAgents, onOpenThread = onOpenThread, onOpenAgents = onOpenAgents, models = models) }
         }
     }
 }
@@ -5303,6 +5399,7 @@ private fun ConversationBottomDock(
     rawState: ClientState,
     readOnly: Boolean,
     readOnlyNotice: String?,
+    readOnlySubagent: Boolean,
     draft: ThreadDraft?,
     thread: ThreadSummary?,
     mcpSignIn: McpSignInUi,
@@ -5359,7 +5456,7 @@ private fun ConversationBottomDock(
     answerDraftFullNotice: String? = null,
 ) {
     Column(Modifier.windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))) {
-        if (ConversationHandoffAndWorkspaceBars(state, readOnly, readOnlyNotice, draft, mcpSignIn, handoff, selectedHandoff, workspace, rawState.canWriteThreads, onOpenThread)) return@Column
+        if (ConversationHandoffAndWorkspaceBars(state, readOnly, readOnlyNotice, readOnlySubagent, thread, draft, mcpSignIn, handoff, selectedHandoff, workspace, rawState.canWriteThreads, onOpenThread)) return@Column
         val isArchivedThread = !readOnly && draft == null && thread != null && (thread.archived || thread.archivedAt != null)
         if (isArchivedThread) {
             val envId = state.environment?.id
@@ -5480,7 +5577,7 @@ private fun ConversationBottomDock(
                 val onComposerSendAndMoveOn = remember(canMoveOn) {
                     bindMoveOnSender(canMoveOn) { mode -> latestSendAndMoveOn(mode) }
                 }
-                if (providerSubagent) ReadOnlySubagentBar(thread!!, onOpenParent)
+                if (providerSubagent) ReadOnlySubagentBar(thread!!, state.models, state.providers, onOpenParent)
                 else if (answerRequest != null) {
                     Box(Modifier.zIndex(1f)) {
                         AnswerModeComposerSlot(
@@ -6828,4 +6925,126 @@ private fun rememberTimelineUniqueKeys(
         reqKeys.add(allocateUniqueTimelineKey("request:${requests[i].id}", used))
     }
     TimelineUniqueKeys(before, after, reqKeys, header, optimistic)
+}
+
+/** Side chats and forks keep a plain subtitle: only a subagent runs on a model of its own. */
+private fun resolveHeaderSubtitleDriver(
+    thread: ThreadSummary?,
+    providers: List<ProviderInstance>,
+): String? = thread
+    ?.takeIf { it.relationshipToParent == "subagent" && !it.sideChat }
+    ?.let { threadProviderDriver(it, providers) }
+
+/** Isolated Markdown export callback so `Conversation()` avoids extra branches or platform hooks. */
+@Composable
+private fun rememberConversationExportAction(
+    enabled: Boolean,
+    state: ClientState,
+    thread: ThreadSummary?,
+): (() -> Unit)? {
+    val exporter = rememberThreadMarkdownExporter(state, thread)
+    return remember(enabled, exporter) {
+        if (enabled) ({ exporter(); Unit }) else null
+    }
+}
+
+/** Isolated shell <-> conversation command bridge host (`Cmd/Ctrl+F` & `Cmd/Ctrl+K` Markdown export). */
+@Composable
+private fun ConversationCommandBridgeHost(
+    enabled: Boolean,
+    canFind: Boolean,
+    canExportMarkdown: Boolean,
+    findUi: ConversationFindUiState,
+    onExportMarkdown: () -> Unit,
+) {
+    ConversationExternalTriggerEffect(
+        enabled = enabled,
+        canFind = canFind,
+        canExportMarkdown = canExportMarkdown,
+        onOpenFind = findUi::openAndFocus,
+        onExportMarkdown = onExportMarkdown,
+    )
+}
+
+/**
+ * Isolated in-thread search bar + cross-page auto-paging host so `Conversation()` stays flat
+ * for K2 DFA while supporting smooth scroll, active message highlight, and earlier-history paging.
+ */
+@Composable
+private fun ConversationTimelineFindBar(
+    findUi: ConversationFindUiState,
+    threadId: String?,
+    messages: List<ConversationMessage>,
+    shown: List<ConversationEntry>,
+    window: TimelineWindow,
+    liveTurnHeaderIndex: Int?,
+    history: ThreadHistoryState,
+    list: LazyListState,
+    followingState: MutableState<Boolean>,
+    onExpandLocalWindow: () -> Unit,
+    onLoadEarlierHistory: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val headerAt = liveTurnHeaderIndex?.minus(window.hiddenCount)?.coerceIn(0, shown.size)
+    val historyRowPresent = !window.hasEarlier && threadId != null && historyRowState(window, history, threadId) != null
+    val leadingItems = if (window.hasEarlier || historyRowPresent) 1 else 0
+    val hasMoreRemoteHistory = history.supported && history.hasMore && (history.threadId == null || history.threadId == threadId)
+    val historyLoading = history.load == HistoryLoadState.Loading
+
+    ConversationFindBarHost(
+        open = findUi.open,
+        threadId = threadId,
+        messages = messages,
+        focusSignal = findUi.focusSignal,
+        visibleEntryCount = shown.size,
+        hasLocalEarlier = window.hasEarlier,
+        hasMoreHistory = hasMoreRemoteHistory,
+        historyLoading = historyLoading,
+        isMessageLoaded = { messageId ->
+            citationScrollIndex(shown, messageId, leadingItems, headerAt) != null
+        },
+        onScrollToMessage = { messageId ->
+            citationScrollIndex(shown, messageId, leadingItems, headerAt)?.let { idx ->
+                followingState.value = false
+                scope.launch { list.animateScrollToItem(idx) }
+            }
+        },
+        onExpandLocalWindow = onExpandLocalWindow,
+        onLoadEarlierHistory = {
+            followingState.value = false
+            onLoadEarlierHistory()
+        },
+        onActiveHighlightChange = { highlight -> findUi.highlight = highlight },
+        onClose = findUi::close,
+    )
+}
+
+/**
+ * Isolated read-only inspector bottom bar that resolves the subagent model/driver and scopes
+ * any live elapsed-time clock tick strictly to this leaf.
+ */
+@Composable
+private fun InspectorReadOnlyBarSlot(
+    readOnlyNotice: String,
+    readOnlySubagent: Boolean,
+    thread: ThreadSummary?,
+    models: List<ModelOption>,
+    providers: List<ProviderInstance>,
+) {
+    val agent = if (readOnlySubagent && thread != null) {
+        val modelLine = remember(thread, models) { threadShortModelLine(thread, models) }
+        if (modelLine != null) {
+            val driver = remember(thread, providers) { threadProviderDriver(thread, providers) }
+            val kind = threadIndicator(thread).kind
+            val needsTick = (kind == "working" && threadWorkStartedAt(thread) != null) ||
+                (kind == "waiting" && validThreadInstant(thread.latestRunCompletedAt) != null)
+            val now = if (needsTick) rememberThreadWorkClock(true) else 0L
+            InspectorBarAgent(modelLine, driver, threadStatusLabel(thread, now))
+        } else {
+            null
+        }
+    } else {
+        null
+    }
+    ReadOnlyInspectorBar(readOnlyNotice, agent)
 }

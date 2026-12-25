@@ -166,6 +166,8 @@ internal fun platformIs24HourFormat(): Boolean = true
 internal fun platformBestDateTimePattern(locale: Locale, skeleton: String): String {
     val zh = locale.language.equals("zh", ignoreCase = true)
     return when (skeleton) {
+        "EEE" -> if (zh) "E" else "EEE"
+        "EEEMMMd" -> if (zh) "M月d日 E" else "EEE, MMM d"
         "MMMd" -> if (zh) "M月d日" else "MMM d"
         "yMMMd" -> if (zh) "yyyy年M月d日" else "MMM d, y"
         "Md" -> if (zh) "M/d" else "M/d"
@@ -201,7 +203,12 @@ private fun sanitizeMarkdownFileName(suggestedTitle: String?): String {
     return if (cleaned.endsWith(".md", ignoreCase = true)) cleaned else "$cleaned.md"
 }
 
-private val desktopSaveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+/** Optional lightweight UI feedback callback hooked up by the Desktop shell (e.g. notice banner). */
+@Volatile
+internal var desktopSaveFeedbackHandler: ((String) -> Unit)? = null
+
+private fun activeDesktopFrame(): Frame? =
+    Frame.getFrames().firstOrNull { it.isActive } ?: Frame.getFrames().firstOrNull { it.isDisplayable }
 
 @Composable
 internal fun rememberPlatformSaveMarkdown(): ((text: String, suggestedTitle: String?) -> Boolean)? = remember {
@@ -210,8 +217,9 @@ internal fun rememberPlatformSaveMarkdown(): ((text: String, suggestedTitle: Str
             false
         } else {
             val defaultName = sanitizeMarkdownFileName(suggestedTitle)
-            SwingUtilities.invokeLater {
-                val owner = Frame.getFrames().firstOrNull { it.isActive } ?: Frame.getFrames().firstOrNull()
+            var chosenFile: File? = null
+            val showDialog = Runnable {
+                val owner = activeDesktopFrame()
                 val dialog = FileDialog(owner, l10n("Save Markdown", "保存 Markdown"), FileDialog.SAVE).apply {
                     file = defaultName
                     isVisible = true
@@ -221,13 +229,31 @@ internal fun rememberPlatformSaveMarkdown(): ((text: String, suggestedTitle: Str
                 dialog.dispose()
                 if (!dir.isNullOrBlank() && !chosen.isNullOrBlank()) {
                     val finalName = if (chosen.endsWith(".md", ignoreCase = true)) chosen else "$chosen.md"
-                    val outFile = File(dir, finalName)
-                    desktopSaveScope.launch {
-                        runCatching { outFile.writeText(text, Charsets.UTF_8) }
-                    }
+                    chosenFile = File(dir, finalName)
                 }
             }
-            true
+            val dialogOk = runCatching {
+                if (SwingUtilities.isEventDispatchThread()) {
+                    showDialog.run()
+                } else {
+                    SwingUtilities.invokeAndWait(showDialog)
+                }
+                true
+            }.getOrDefault(false)
+            val target = if (dialogOk) chosenFile else null
+            if (target == null) {
+                false
+            } else {
+                val written = runCatching {
+                    target.writeText(text, Charsets.UTF_8)
+                    true
+                }.getOrDefault(false)
+                desktopSaveFeedbackHandler?.invoke(
+                    if (written) l10n("Saved Markdown: ${target.name}", "已保存 Markdown：${target.name}")
+                    else l10n("Could not save Markdown file.", "保存 Markdown 文件失败。"),
+                )
+                written
+            }
         }
     }
 }
@@ -502,7 +528,7 @@ internal fun rememberPlatformMultiFilePicker(onPicked: (List<String>) -> Unit): 
     return remember {
         {
             SwingUtilities.invokeLater {
-                val dialog = FileDialog(null as Frame?, "Select Files", FileDialog.LOAD).apply {
+                val dialog = FileDialog(activeDesktopFrame(), l10n("Select Files", "选择文件"), FileDialog.LOAD).apply {
                     isMultipleMode = true
                     isVisible = true
                 }
@@ -522,7 +548,7 @@ internal fun rememberPlatformSingleImagePicker(onPicked: (String) -> Unit): () -
     return remember {
         {
             SwingUtilities.invokeLater {
-                val dialog = FileDialog(null as Frame?, "Select Image", FileDialog.LOAD).apply {
+                val dialog = FileDialog(activeDesktopFrame(), l10n("Select Image", "选择图片"), FileDialog.LOAD).apply {
                     isMultipleMode = false
                     filenameFilter = FilenameFilter { _, name ->
                         name.substringAfterLast('.', "").lowercase(Locale.ROOT) in ICON_IMAGE_EXTENSIONS
@@ -594,7 +620,7 @@ internal fun rememberPlatformSingleTextFilePicker(
         {
             currentOnReading(true)
             SwingUtilities.invokeLater {
-                val dialog = FileDialog(null as Frame?, "Select Key File", FileDialog.LOAD).apply {
+                val dialog = FileDialog(activeDesktopFrame(), l10n("Select Key File", "选择密钥文件"), FileDialog.LOAD).apply {
                     isMultipleMode = false
                     isVisible = true
                 }
@@ -808,7 +834,7 @@ internal fun rememberPlatformCustomFontPicker(onResult: (Result<String>) -> Unit
     return remember(scope) {
         {
             SwingUtilities.invokeLater {
-                val dialog = FileDialog(null as Frame?, l10n("Import Font (.ttf / .otf)", "导入自定义字体 (.ttf / .otf)"), FileDialog.LOAD).apply {
+                val dialog = FileDialog(activeDesktopFrame(), l10n("Import Font (.ttf / .otf)", "导入自定义字体 (.ttf / .otf)"), FileDialog.LOAD).apply {
                     filenameFilter = FilenameFilter { _, name ->
                         val lower = name.lowercase(Locale.ROOT)
                         lower.endsWith(".ttf") || lower.endsWith(".otf") || lower.endsWith(".ttc")
@@ -922,7 +948,7 @@ internal fun rememberPlatformCustomBackgroundPicker(onResult: (Result<String>) -
         {
             SwingUtilities.invokeLater {
                 val dialog = FileDialog(
-                    null as Frame?,
+                    activeDesktopFrame(),
                     l10n("Choose Background Image", "选择背景图片"),
                     FileDialog.LOAD,
                 ).apply {
@@ -1098,19 +1124,35 @@ internal fun platformProviderMonoPainter(driver: String): Painter? {
     return rememberDesktopProviderPainter(path)
 }
 
-internal fun platformOpenExternalUrl(url: String): Boolean = runCatching {
-    if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
-        Desktop.getDesktop().browse(URI(url))
+internal fun platformOpenExternalUrl(url: String): Boolean {
+    val parsed = runCatching { URI(url) }.getOrNull() ?: return false
+    val scheme = parsed.scheme?.lowercase(Locale.ROOT)
+    if (scheme != "http" && scheme != "https" && scheme != "file") return false
+    val openedViaDesktop = runCatching {
+        if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
+            Desktop.getDesktop().browse(parsed)
+            true
+        } else false
+    }.getOrDefault(false)
+    if (openedViaDesktop) return true
+    val os = System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT)
+    val command = when {
+        "mac" in os || "darwin" in os -> listOf("open", parsed.toASCIIString())
+        "win" !in os -> listOf("xdg-open", parsed.toASCIIString())
+        else -> return false
+    }
+    return runCatching {
+        ProcessBuilder(command)
+            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
         true
-    } else false
-}.getOrDefault(false)
+    }.getOrDefault(false)
+}
 
 internal fun platformOpenLocalHtml(title: String, html: String): Boolean = runCatching {
     val safeName = title.replace(HTML_FILENAME_INVALID_CHARS, "_").take(32).ifBlank { "preview" }
     val temp = File.createTempFile("trefoil-$safeName-", ".html", desktopTempDir())
-    temp.writeText(html)
-    if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
-        Desktop.getDesktop().browse(temp.toURI())
-        true
-    } else false
+    temp.writeText(html, Charsets.UTF_8)
+    platformOpenExternalUrl(temp.toURI().toString())
 }.getOrDefault(false)

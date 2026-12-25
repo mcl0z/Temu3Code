@@ -102,6 +102,7 @@ import com.tajchert.trefoil.core.model.ProviderInstance
 import com.tajchert.trefoil.core.model.RouteKind
 import com.tajchert.trefoil.core.model.RuntimeMode
 import com.tajchert.trefoil.core.model.SavedEnvironment
+import com.tajchert.trefoil.core.model.ThreadEnvMode
 import com.tajchert.trefoil.core.model.ThreadTarget
 import com.tajchert.trefoil.ui.BackgroundLivePreviewCard
 import com.tajchert.trefoil.ui.CurrentMachineUpdateDialog
@@ -196,6 +197,8 @@ data class SettingsActions(
     val providerActionBusy: Set<String> = emptySet(),
     val settingsNotice: String? = null,
     val appVersionLabel: String = "v0.28.0-custom.18",
+    val minimizeToTrayOnClose: Boolean = false,
+    val onMinimizeToTrayOnCloseChange: ((Boolean) -> Unit)? = null,
 )
 
 internal enum class SettingsGroup {
@@ -1012,6 +1015,7 @@ private fun <T> SettingsSegmentedSelector(
     selected: T,
     onSelect: (T) -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     val c = Tf.colors
     Surface(
@@ -1028,10 +1032,11 @@ private fun <T> SettingsSegmentedSelector(
                 val isSelected = value == selected
                 Surface(
                     onClick = { onSelect(value) },
+                    enabled = enabled,
                     shape = RoundedCornerShape(8.dp),
                     color = if (isSelected) c.s1 else Color.Transparent,
                     border = if (isSelected) BorderStroke(1.dp, c.line) else null,
-                    modifier = Modifier.weight(1f).focusRing(RoundedCornerShape(8.dp)).handPointer(),
+                    modifier = Modifier.weight(1f).focusRing(RoundedCornerShape(8.dp)).handPointer(enabled),
                 ) {
                     Box(
                         Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
@@ -1042,7 +1047,12 @@ private fun <T> SettingsSegmentedSelector(
                             style = TrefoilType.meta.copy(
                                 fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                             ),
-                            color = if (isSelected) c.text else c.muted,
+                            color = when {
+                                isSelected && enabled -> c.text
+                                isSelected -> c.text.copy(alpha = 0.65f)
+                                enabled -> c.muted
+                                else -> c.muted.copy(alpha = 0.55f)
+                            },
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -1117,9 +1127,9 @@ private fun GeneralSettingsSection(
         }
     }
 
-    if (!actions.isDesktop) {
-        SectionLabel(tr("Background & alerts", "后台与通知"))
-        SettingsCard {
+    SectionLabel(tr("Background & alerts", "后台与通知"))
+    SettingsCard {
+        if (!actions.isDesktop) {
             SettingsSwitchRow(
                 title = tr("No background mode", "不挂后台（省电）"),
                 subtitle = tr("Disconnect and exit immediately when leaving the app.", "切到后台或熄屏时立即断开连接并退出，不驻留后台。"),
@@ -1134,21 +1144,32 @@ private fun GeneralSettingsSection(
                 onCheckedChange = actions.onKeepConnectedChange,
             )
             HorizontalDivider(color = c.line)
+        }
+        val onMinimizeToTray = actions.onMinimizeToTrayOnCloseChange
+        if (onMinimizeToTray != null) {
             SettingsSwitchRow(
-                title = tr("Agent notifications", "代理状态通知"),
-                subtitle = tr("Notify when a turn needs approval or finishes.", "当任务需要确认或执行完成时推送提醒。"),
-                checked = actions.agentNotifications,
-                onCheckedChange = actions.onAgentNotificationsChange,
+                title = tr("Minimize to system tray on close", "关闭窗口时最小化到系统托盘"),
+                subtitle = tr("Keep running in the background tray when closing the window.", "点击关闭按钮时隐藏到系统托盘并保持后台通知运行。"),
+                checked = actions.minimizeToTrayOnClose,
+                onCheckedChange = onMinimizeToTray,
             )
-            if (actions.agentNotifications) {
-                HorizontalDivider(color = c.line)
-                SettingsSwitchRow(
-                    title = tr("Only when a thread needs me", "仅在需要我处理时提醒"),
-                    subtitle = tr("Stay quiet when a turn finishes; only notify when approval or input is needed.", "任务正常完成时保持静默，仅在需要批准或输入时推送提醒。"),
-                    checked = actions.agentNotificationsOnlyWhenNeeded,
-                    onCheckedChange = { actions.onAgentNotificationsOnlyWhenNeededChange?.invoke(it) },
-                )
-            }
+            HorizontalDivider(color = c.line)
+        }
+        SettingsSwitchRow(
+            title = tr("Agent notifications", "代理状态通知"),
+            subtitle = tr("Notify when a turn needs approval or finishes.", "当任务需要确认或执行完成时推送提醒。"),
+            checked = actions.agentNotifications,
+            onCheckedChange = actions.onAgentNotificationsChange,
+        )
+        val onOnlyWhenNeeded = actions.onAgentNotificationsOnlyWhenNeededChange
+        if (actions.agentNotifications && onOnlyWhenNeeded != null) {
+            HorizontalDivider(color = c.line)
+            SettingsSwitchRow(
+                title = tr("Only when a thread needs me", "仅在需要我处理时提醒"),
+                subtitle = tr("Stay quiet when a turn finishes; only notify when approval or input is needed.", "任务正常完成时保持静默，仅在需要批准或输入时推送提醒。"),
+                checked = actions.agentNotificationsOnlyWhenNeeded,
+                onCheckedChange = onOnlyWhenNeeded,
+            )
         }
     }
 
@@ -3221,6 +3242,206 @@ private fun ServerSettingsSection(
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+
+    SectionLabel(tr("Default new thread environment", "默认新建对话环境"))
+    SettingsCard {
+        val currentEnvMode = state.defaultThreadEnvMode ?: ThreadEnvMode.Local
+        Text(
+            tr(
+                "Choose whether new threads work directly in the project folder or in an isolated Git worktree.",
+                "选择新建对话时默认直接在本地项目目录工作，还是在独立分支的隔离 Worktree 中启动。",
+            ),
+            style = TrefoilType.meta,
+            color = c.muted,
+        )
+        SettingsSegmentedSelector(
+            options = listOf(
+                ThreadEnvMode.Local to tr("Local directory", "本地目录"),
+                ThreadEnvMode.Worktree to tr("Isolated worktree", "隔离工作树"),
+            ),
+            selected = currentEnvMode,
+            enabled = canWriteSettings,
+            onSelect = { mode ->
+                actions.onUpdateServerSettings(mapOf("defaultThreadEnvMode" to mode.wire))
+            },
+        )
+    }
+
+    SectionLabel(tr("Context & runtime", "上下文与运行"))
+    SettingsCard {
+        SettingsSwitchRow(
+            title = tr("Background compaction", "后台自动压缩上下文"),
+            subtitle = tr("Automatically compact growing thread contexts in the background.", "在后台自动压缩不断增长的对话上下文以保持响应流畅。"),
+            checked = serverSettings.backgroundCompactionEnabled,
+            enabled = canWriteSettings,
+            onCheckedChange = { actions.onUpdateServerSettings(mapOf("backgroundCompactionEnabled" to it)) },
+        )
+        HorizontalDivider(color = c.line)
+        SettingsSwitchRow(
+            title = tr("Compact idle threads", "空闲对话自动压缩"),
+            subtitle = tr("Compact inactive threads to reduce token and memory footprint.", "对长时间空闲的对话执行压缩，降低令牌与内存占用。"),
+            checked = serverSettings.compactIdleThreads,
+            enabled = canWriteSettings,
+            onCheckedChange = { actions.onUpdateServerSettings(mapOf("compactIdleThreads" to it)) },
+        )
+        HorizontalDivider(color = c.line)
+        SettingsSwitchRow(
+            title = tr("Keep awake while agents work", "代理工作时防休眠"),
+            subtitle = tr("Prevent the host machine from sleeping during active runs.", "在有代理任务执行时阻止主机进入休眠。"),
+            checked = serverSettings.keepAwakeWhileAgentsWork,
+            enabled = canWriteSettings,
+            onCheckedChange = { actions.onUpdateServerSettings(mapOf("keepAwakeWhileAgentsWork" to it)) },
+        )
+        HorizontalDivider(color = c.line)
+        SettingsSwitchRow(
+            title = tr("MCP gateway", "MCP 网关服务"),
+            subtitle = tr("Expose configured MCP servers through the host's unified gateway.", "通过主机上的统一网关代理已配置的 MCP 工具服务。"),
+            checked = serverSettings.mcpGatewayEnabled,
+            enabled = canWriteSettings,
+            onCheckedChange = { actions.onUpdateServerSettings(mapOf("mcpGatewayEnabled" to it)) },
+        )
+    }
+
+    SectionLabel(tr("Git worktrees & PR policy", "Git Worktree 与 PR 策略"))
+    SettingsCard {
+        SettingsSwitchRow(
+            title = tr("Start new worktrees from origin", "新工作树基于远端分支"),
+            subtitle = tr("Base new worktrees on the remote tracking branch when available.", "创建新 Worktree 时优先基于远端跟踪分支切出。"),
+            checked = serverSettings.newWorktreesStartFromOrigin,
+            enabled = canWriteSettings,
+            onCheckedChange = { actions.onUpdateServerSettings(mapOf("newWorktreesStartFromOrigin" to it)) },
+        )
+        HorizontalDivider(color = c.line)
+        SettingsSwitchRow(
+            title = tr("Fast worktree checkout", "快速检出 Worktree"),
+            subtitle = tr("Use faster checkout strategies when preparing isolated worktrees.", "准备隔离 Worktree 时启用更快的检出策略。"),
+            checked = serverSettings.fastWorktreeCheckout,
+            enabled = canWriteSettings,
+            onCheckedChange = { actions.onUpdateServerSettings(mapOf("fastWorktreeCheckout" to it)) },
+        )
+        HorizontalDivider(color = c.line)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                tr("Default PR merge method", "PR 默认合并方式"),
+                style = TrefoilType.rowTitle.copy(fontSize = 15.sp),
+                color = if (canWriteSettings) c.text else c.muted,
+            )
+            Text(
+                tr("Preselect how pull requests are merged from this machine.", "为本机发起的 PR 合并操作预设默认策略。"),
+                style = TrefoilType.meta,
+                color = c.muted,
+            )
+            SettingsSegmentedSelector(
+                options = listOf(
+                    null to tr("Default", "默认"),
+                    "squash" to tr("Squash", "压缩合并"),
+                    "merge" to tr("Merge", "常规合并"),
+                    "rebase" to tr("Rebase", "变基合并"),
+                ),
+                selected = serverSettings.pullRequestMergeMethod,
+                enabled = canWriteSettings,
+                onSelect = { method ->
+                    actions.onUpdateServerSettings(mapOf("pullRequestMergeMethod" to method))
+                },
+            )
+        }
+        HorizontalDivider(color = c.line)
+        SettingsSwitchRow(
+            title = tr("Remove agent credits on merge", "合并时移除 Agent 署名"),
+            subtitle = tr("Strip automated co-author trailers when merging pull requests.", "合并 PR 时自动移除提交信息中的 Agent 协作署名。"),
+            checked = serverSettings.removeAgentCreditsOnMerge,
+            enabled = canWriteSettings,
+            onCheckedChange = { actions.onUpdateServerSettings(mapOf("removeAgentCreditsOnMerge" to it)) },
+        )
+        HorizontalDivider(color = c.line)
+        SettingsSwitchRow(
+            title = tr("Auto-settle thread on PR merge", "PR 合并后自动归档收拢对话"),
+            subtitle = tr("Automatically settle threads once their linked pull request merges.", "关联的 PR 合并后自动将对应对话收拢到已处理列表。"),
+            checked = serverSettings.sidebarAutoSettleOnMerge,
+            enabled = canWriteSettings,
+            onCheckedChange = { actions.onUpdateServerSettings(mapOf("sidebarAutoSettleOnMerge" to it)) },
+        )
+    }
+
+    SectionLabel(tr("Naming & instructions", "命名与自定义指令"))
+    SettingsCard {
+        val textFieldColors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = c.accent,
+            unfocusedBorderColor = c.line,
+            focusedTextColor = c.text,
+            unfocusedTextColor = c.text,
+            focusedLabelColor = c.accent,
+            unfocusedLabelColor = c.muted,
+            disabledBorderColor = c.line.copy(alpha = 0.6f),
+            disabledTextColor = c.muted,
+            disabledLabelColor = c.muted,
+        )
+        var branchPrefixDraft by remember(serverSettings.branchNamePrefix) {
+            mutableStateOf(serverSettings.branchNamePrefix)
+        }
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedTextField(
+                value = branchPrefixDraft,
+                onValueChange = { branchPrefixDraft = it },
+                singleLine = true,
+                enabled = canWriteSettings,
+                label = { Text(tr("Branch name prefix", "分支名前缀")) },
+                placeholder = { Text("t3") },
+                colors = textFieldColors,
+                modifier = Modifier.weight(1f),
+            )
+            Button(
+                onClick = {
+                    actions.onUpdateServerSettings(mapOf("branchNamePrefix" to branchPrefixDraft.trim()))
+                },
+                enabled = canWriteSettings && branchPrefixDraft.trim() != serverSettings.branchNamePrefix,
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
+            ) {
+                Text(tr("Save", "保存"))
+            }
+        }
+        HorizontalDivider(color = c.line)
+        var titleInstructionsDraft by remember(serverSettings.threadTitleInstructions) {
+            mutableStateOf(serverSettings.threadTitleInstructions)
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = titleInstructionsDraft,
+                onValueChange = { titleInstructionsDraft = it },
+                minLines = 2,
+                maxLines = 5,
+                enabled = canWriteSettings,
+                label = { Text(tr("Thread title instructions", "对话标题生成指令")) },
+                placeholder = {
+                    Text(
+                        tr(
+                            "Optional guidance for how new thread titles are generated.",
+                            "可选：指导服务端如何自动生成新对话标题。",
+                        ),
+                    )
+                },
+                colors = textFieldColors,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                Button(
+                    onClick = {
+                        actions.onUpdateServerSettings(mapOf("threadTitleInstructions" to titleInstructionsDraft))
+                    },
+                    enabled = canWriteSettings && titleInstructionsDraft != serverSettings.threadTitleInstructions,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
+                ) {
+                    Text(tr("Save instructions", "保存指令"))
                 }
             }
         }

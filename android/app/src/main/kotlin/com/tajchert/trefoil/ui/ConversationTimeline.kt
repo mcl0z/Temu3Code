@@ -142,12 +142,14 @@ internal fun conversationTimeline(
                     activity.runId != null && previousActivity.runId == activity.runId &&
                         (activity.kind == "subagent" || previousActivity.runAttemptId == activity.runAttemptId)
                 activity.providerTurnId != null || previousActivity.providerTurnId != null ->
-                    activity.providerTurnId != null && previousActivity.providerTurnId == activity.providerTurnId
-                else -> groupUngroupedActivities
+                    activity.providerTurnId != null && previousActivity.providerTurnId == activity.providerTurnId &&
+                        previousActivity.sourceThreadId == activity.sourceThreadId
+                else -> groupUngroupedActivities && previousActivity.sourceThreadId == activity.sourceThreadId
             }
             if (current != null && previousActivity != null && !activity.standalone && !previousActivity.standalone &&
                 sameExecutionGroup &&
-                (previousActivity.kind == "subagent") == (activity.kind == "subagent")) {
+                (previousActivity.kind == "subagent") == (activity.kind == "subagent") &&
+                (activity.kind != "subagent" || previousActivity.providerTurnId == activity.providerTurnId)) {
                 current += activity
             } else {
                 flushActivities()
@@ -157,6 +159,16 @@ internal fun conversationTimeline(
     }
     flushActivities()
     return result
+}
+
+/**
+ * Whether [group] is current work, so its running entry shows a live label. Without a run that is the timeline's last entry
+ * while the thread itself still works: T3 sets `activityRunStatus` of a provider-native subagent thread only until it ends.
+ */
+internal fun workGroupIsLive(group: ConversationEntry.Activities, last: ConversationEntry?, activeRunId: String?, activityRunStatus: String?): Boolean {
+    val activity = group.activities.first()
+    return if (activity.runId != null) activity.runId == activeRunId
+    else activeRunId == null && activityRunStatus != null && activity.providerTurnId != null && last?.key == group.key
 }
 
 private const val TIMELINE_INSTANT_CACHE_LIMIT = 1_024

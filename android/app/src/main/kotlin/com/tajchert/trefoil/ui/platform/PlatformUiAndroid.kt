@@ -156,8 +156,69 @@ internal fun rememberPlatformShareText(): (String) -> Boolean {
     return remember(context) { { text -> shareText(context, text) } }
 }
 
+private val ANDROID_MARKDOWN_INVALID_CHARS = Regex("[<>:\"/\\\\|?*\\p{Cntrl}]")
+private val ANDROID_MARKDOWN_WHITESPACE = Regex("\\s+")
+
+private fun sanitizeAndroidMarkdownFileName(suggestedTitle: String?): String {
+    val cleaned = suggestedTitle.orEmpty()
+        .replace(ANDROID_MARKDOWN_INVALID_CHARS, "_")
+        .replace(ANDROID_MARKDOWN_WHITESPACE, " ")
+        .trim()
+        .trim('.')
+        .take(60)
+        .ifBlank { "response" }
+    return if (cleaned.endsWith(".md", ignoreCase = true)) cleaned else "$cleaned.md"
+}
+
 @Composable
-internal fun rememberPlatformSaveMarkdown(): ((text: String, suggestedTitle: String?) -> Boolean)? = null
+internal fun rememberPlatformSaveMarkdown(): ((text: String, suggestedTitle: String?) -> Boolean)? {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val pendingMarkdownRef = remember { java.util.concurrent.atomic.AtomicReference<String?>(null) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) { uri ->
+        val content = pendingMarkdownRef.getAndSet(null)
+        if (uri == null || content == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                runCatching {
+                    val stream = context.contentResolver.openOutputStream(uri)
+                        ?: error("Could not open output stream")
+                    stream.use { out ->
+                        out.write(content.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
+                    true
+                }.getOrDefault(false)
+            }
+            android.widget.Toast.makeText(
+                context,
+                if (saved) l10n("Markdown saved", "已保存 Markdown") else l10n("Could not save Markdown", "保存 Markdown 失败"),
+                android.widget.Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+    return remember(context, launcher) {
+        { text, suggestedTitle ->
+            if (text.isBlank()) {
+                false
+            } else {
+                pendingMarkdownRef.set(text)
+                try {
+                    launcher.launch(sanitizeAndroidMarkdownFileName(suggestedTitle))
+                    true
+                } catch (_: Exception) {
+                    pendingMarkdownRef.set(null)
+                    android.widget.Toast.makeText(
+                        context,
+                        l10n("Could not open file picker", "无法打开文件保存选择器"),
+                        android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                    false
+                }
+            }
+        }
+    }
+}
 
 @Composable
 internal fun rememberPlatformShareTextWithTitle(): (text: String, suggestedTitle: String?) -> Boolean {

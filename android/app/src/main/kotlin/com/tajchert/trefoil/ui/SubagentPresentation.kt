@@ -10,6 +10,7 @@ import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.ConnectionStatus
 import com.tajchert.trefoil.core.model.ConversationRun
 import com.tajchert.trefoil.core.model.ModelOption
+import com.tajchert.trefoil.core.model.ModelOptionDescriptor
 import com.tajchert.trefoil.core.model.ProviderInstance
 import com.tajchert.trefoil.core.model.Subagent
 import com.tajchert.trefoil.core.model.ThreadSummary
@@ -466,6 +467,40 @@ internal fun subagentModelLine(subagent: Subagent, providers: List<ProviderInsta
             ?.replaceFirstChar { it.uppercase() }
     } else null
     return listOfNotNull(provider?.let(::providerDisplayName), modelLabel, effort).filter { it.isNotEmpty() }.joinToString(" \u00B7 ").ifEmpty { null }
+}
+
+private fun shortLine(slug: String, instanceIds: List<String>, options: Map<String, String>, models: List<ModelOption>): String {
+    val name = shortModelName(slug, instanceIds, models)
+    val (optionId, value) = REASONING_EFFORT_OPTION_IDS.firstNotNullOfOrNull { id ->
+        options[id]?.trim()?.takeIf { it.isNotEmpty() }?.let { id to it }
+    } ?: return name
+    val choice = (catalogEntry(slug, instanceIds, models)?.descriptor(optionId) as? ModelOptionDescriptor.Select)
+        ?.choices?.firstOrNull { it.id == value }
+    val effortText = choice?.label?.takeIf { it.isNotBlank() }
+        ?: value.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }
+    return "$name \u00B7 $effortText"
+}
+
+/** "Model · Effort" for an agent row; null when no model is known. */
+internal fun subagentShortModelLine(subagent: Subagent, models: List<ModelOption>): String? {
+    val selectionModel = subagent.selectionModel?.trim()?.takeIf { it.isNotEmpty() }
+    val slug = subagent.model?.trim()?.takeIf { it.isNotEmpty() } ?: selectionModel ?: return null
+    // The selection's effort only describes the reported model when both name the same one.
+    val options = if (selectionModel == slug) subagent.selectionOptions else emptyMap()
+    return shortLine(slug, listOfNotNull(subagent.selectionInstanceId, subagent.providerInstanceId), options, models)
+}
+
+/** "Model · Effort" of a thread's own model selection; null when no model is known. */
+internal fun threadShortModelLine(thread: ThreadSummary, models: List<ModelOption>): String? {
+    val slug = thread.model?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return shortLine(slug, listOfNotNull(thread.modelInstanceId, thread.providerInstanceId), thread.modelOptions, models)
+}
+
+/** The provider mark's driver for [thread]; null when neither instance id resolves. */
+internal fun threadProviderDriver(thread: ThreadSummary, providers: List<ProviderInstance>): String? {
+    val ids = listOfNotNull(thread.modelInstanceId, thread.providerInstanceId)
+    return ids.firstNotNullOfOrNull { id -> providers.firstOrNull { it.instanceId == id }?.driver }
+        ?: ids.firstOrNull { hasKnownProviderMark(it) }
 }
 
 /** "k/n agents done" for a workflow coordinator; null for plain subagents. */

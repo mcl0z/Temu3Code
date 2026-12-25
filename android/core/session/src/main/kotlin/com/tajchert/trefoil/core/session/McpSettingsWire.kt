@@ -45,10 +45,19 @@ private fun urlSummary(value: String): String {
 }
 
 /** The settings' own servers by name, or null when the server does not have the field (too old for this screen). */
-internal fun mcpServerEntries(settings: JsonObject): List<McpServerEntry>? = settings["mcpServers"].asObject()?.mapNotNull { (name, value) ->
-    val config = value.asObject() ?: return@mapNotNull null
-    McpServerEntry(name, config["enabled"].asFlag() ?: true, config["transport"].asObject()?.let(::mcpTransportSummary).orEmpty())
-}?.sortedBy { it.name.lowercase() }
+internal fun mcpServerEntries(settings: JsonObject): List<McpServerEntry>? {
+    val servers = settings["mcpServers"].asObject() ?: return null
+    val eager = eagerMcpServers(settings).toSet()
+    return servers.mapNotNull { (name, value) ->
+        val config = value.asObject() ?: return@mapNotNull null
+        McpServerEntry(
+            name = name,
+            enabled = config["enabled"].asFlag() ?: true,
+            summary = config["transport"].asObject()?.let(::mcpTransportSummary).orEmpty(),
+            eager = name in eager,
+        )
+    }.sortedBy { it.name.lowercase() }
+}
 
 /** Whether T3 itself gives agents a server named [name], on the environment or in any project (T3 `isT3McpServer`). */
 private fun isT3McpServer(settings: JsonObject, name: String): Boolean =
@@ -60,6 +69,9 @@ private fun isT3McpServer(settings: JsonObject, name: String): Boolean =
 /** The switched-off agent server names, as stored. */
 internal fun disabledAgentMcpServers(settings: JsonObject): List<String> = settings["disabledAgentMcpServers"].asTexts()
 
+/** The MCP server names configured to load eagerly on thread start, as stored. */
+internal fun eagerMcpServers(settings: JsonObject): List<String> = settings["eagerMcpServers"].asTexts()
+
 /**
  * `tools.agentMcpServers` joined with the settings: what agents configure, plus names switched off that no config names
  * (they can come from a file T3 does not read), so they can be turned back on. Null when [reply] is not that shape.
@@ -67,9 +79,10 @@ internal fun disabledAgentMcpServers(settings: JsonObject): List<String> = setti
 internal fun agentMcpEntries(reply: JsonObject, settings: JsonObject): List<AgentMcpEntry>? {
     val servers = reply["servers"] as? JsonArray ?: return null
     val disabled = disabledAgentMcpServers(settings).toSet()
+    val eager = eagerMcpServers(settings).toSet()
     fun entry(name: String, agents: List<String>, summary: String?): AgentMcpEntry {
         val ofT3 = isT3McpServer(settings, name)
-        return AgentMcpEntry(name, agents, summary, off = name in disabled && !ofT3, addedToT3 = ofT3)
+        return AgentMcpEntry(name, agents, summary, off = name in disabled && !ofT3, addedToT3 = ofT3, eager = name in eager)
     }
     // A name configured in several places is one switch, so it is one row.
     val found = servers.mapNotNull { it.asObject() }.filter { it["name"].asText() != null }.groupBy { it["name"].asText()!! }.map { (name, rows) ->
@@ -97,5 +110,13 @@ internal fun agentMcpServersOffListPatch(settings: JsonObject, name: String, off
     val others = disabledAgentMcpServers(settings).filterNot { it == name }
     return buildJsonObject { put("patch", buildJsonObject {
         put("disabledAgentMcpServers", JsonArray((if (off) others + name else others).map(::JsonPrimitive)))
+    }) }
+}
+
+/** The patch that adds or removes [name] in `eagerMcpServers`, built from [settings] read just before. */
+internal fun eagerMcpServersPatch(settings: JsonObject, name: String, eager: Boolean): JsonObject {
+    val others = eagerMcpServers(settings).filterNot { it == name }
+    return buildJsonObject { put("patch", buildJsonObject {
+        put("eagerMcpServers", JsonArray((if (eager) others + name else others).map(::JsonPrimitive)))
     }) }
 }

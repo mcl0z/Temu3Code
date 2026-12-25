@@ -148,7 +148,7 @@ class LiveTurnPresentationTest {
     @Test fun subagentRowShowsActivityStatusAndElapsedLikeT3() {
         val now = java.time.Instant.parse("2026-01-01T10:00:43Z").toEpochMilli()
         val running = subagentTimelineRow(agent("s", "running").copy(progress = "Running cd /repo && ./gradlew lint", startedAt = "2026-01-01T10:00:00Z", childThreadId = "child"), now)
-        assertEquals("Running cd /repo && ./gradlew lint", running.detail)
+        assertEquals("Running gradlew", running.detail)
         assertEquals("Running", running.statusLabel)
         assertTrue(running.showStatus)
         assertEquals("43s", running.elapsed)
@@ -167,9 +167,93 @@ class LiveTurnPresentationTest {
         assertEquals("2m 05s", failed.elapsed)
         val completedWithDetail = subagentTimelineRow(agent("s", "completed").copy(result = "All checks passed"), now)
         assertEquals("All checks passed", completedWithDetail.detail)
-        assertFalse(completedWithDetail.showStatus)
+        assertTrue(completedWithDetail.showStatus)
         assertEquals("Stopped", subagentTimelineStatusLabel("interrupted"))
         assertEquals("Idle · resumable", subagentTimelineStatusLabel("idle"))
+    }
+
+    @Test fun subagentRowLeadsWithTheModelAndDropsRunningAndCompleted() {
+        val now = java.time.Instant.parse("2026-01-01T10:00:43Z").toEpochMilli()
+        fun row(status: String, progress: String? = null, result: String? = null) = subagentTimelineRow(
+            agent("s", status).copy(
+                model = "claude-sonnet-5-6",
+                progress = progress,
+                result = result,
+                startedAt = "2026-01-01T10:00:00Z",
+                completedAt = "2026-01-01T10:00:43Z",
+            ),
+            now,
+        )
+        val running = row("running", progress = "Running cd /repo && python3 bench.py")
+        assertEquals("Sonnet 5.6", running.modelLine)
+        assertEquals("Running python3", running.activity)
+        assertFalse(running.showStatus)
+        assertNull(row("running").activity)
+        // Any other status says so at the trailing edge, or it would look like a running agent.
+        for (status in listOf("pending", "waiting", "idle")) {
+            val other = row(status, progress = "Reading")
+            assertEquals("Reading", other.activity)
+            assertTrue(status, other.showStatus)
+            assertNull(status, row(status).activity)
+            assertTrue(status, row(status).showStatus)
+        }
+        val done = row("completed", result = "All good")
+        assertNull(done.activity)
+        assertFalse(done.showStatus)
+        val failed = row("failed", result = "No build slot")
+        assertEquals("No build slot", failed.activity)
+        assertTrue(failed.showStatus)
+        val stopped = row("interrupted")
+        assertNull(stopped.activity)
+        assertTrue(stopped.showStatus)
+        // The status stays in words for screen readers, with the model.
+        assertEquals("Agent s, Completed, 43s, Sonnet 5.6, All good", done.accessibilityLabel)
+        assertEquals("Agent s, Running, 43s, Sonnet 5.6, Running python3", running.accessibilityLabel)
+    }
+
+    @Test fun subagentRowShowStatusRemainsLocaleIndependent() {
+        val original = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.SIMPLIFIED_CHINESE)
+            val running = subagentTimelineRow(agent("s", "running").copy(model = "claude-sonnet-5-6"), 0L)
+            val waiting = subagentTimelineRow(agent("s", "waiting").copy(model = "claude-sonnet-5-6"), 0L)
+            val queued = subagentTimelineRow(agent("s", "pending").copy(model = "claude-sonnet-5-6"), 0L)
+            val completed = subagentTimelineRow(agent("s", "completed").copy(model = "claude-sonnet-5-6"), 0L)
+            assertFalse(running.showStatus)
+            assertTrue(waiting.showStatus)
+            assertTrue(queued.showStatus)
+            assertFalse(completed.showStatus)
+        } finally {
+            java.util.Locale.setDefault(original)
+        }
+    }
+
+    @Test fun subagentRowWithoutAModelKeepsStatusAsBefore() {
+        val done = subagentTimelineRow(agent("s", "completed").copy(result = "All good"), 0L)
+        assertNull(done.modelLine)
+        assertEquals("All good", done.activity)
+        assertTrue(done.showStatus)
+        assertEquals("Completed", subagentTimelineRow(agent("s", "completed"), 0L).activity)
+    }
+
+    @Test fun rawCommandsInProgressTextAreShortened() {
+        fun detail(progress: String) = subagentTimelineRow(agent("s", "running").copy(progress = progress), 0L).detail
+        assertEquals("Running python3", detail("Running S=/tmp/x; cd \$S && python3 a.py"))
+        assertEquals("Running ls", detail("Running zsh -lc 'ls -la'"))
+        assertEquals("Running gradlew", detail("Running ./gradlew test"))
+        assertEquals("Running command", detail("Running cd /home/dev/project"))
+        assertEquals("Running the unit tests", detail("Running the unit tests"))
+        assertEquals("Reading ui/ThreadList.kt", detail("Reading ui/ThreadList.kt"))
+    }
+
+    @Test fun onlyLiveProgressIsShortened() {
+        val text = "Running ./gradlew lint failed: 3 errors"
+        fun detail(status: String, progress: String? = null, result: String? = null) =
+            subagentTimelineRow(agent("s", status).copy(progress = progress, result = result), 0L).detail
+        assertEquals(text, detail("failed", result = text))
+        assertEquals(text, detail("completed", result = text))
+        assertEquals(text, detail("failed", progress = text))
+        assertEquals(text, detail("running", result = text))
     }
 
     @Test fun timersFollowT3Formats() {

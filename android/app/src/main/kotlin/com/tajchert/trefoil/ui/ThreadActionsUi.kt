@@ -70,6 +70,8 @@ internal fun ThreadActionsMenu(
     onChangeProject: (() -> Unit)? = null,
     /** Opens the workspace Files browser; null hides the item (no workspace root, or the browser is unavailable). */
     onOpenFiles: (() -> Unit)? = null,
+    /** Exports the active conversation to Markdown; null falls back to built-in export when viewing the active thread. */
+    onExportMarkdown: (() -> Unit)? = null,
     onAction: (ThreadTarget, ThreadAction, String?) -> Unit,
 ) {
     val environmentId = state.environment?.id ?: return
@@ -77,7 +79,7 @@ internal fun ThreadActionsMenu(
         var open by remember { mutableStateOf(false) }
         Box {
             TfIconButton(TfIcons.More, tr("Thread actions for ${thread.title}", "${thread.title} 的对话操作"), { open = true }, iconSize = 22.dp, tooltip = tr("Thread actions", "对话操作"))
-            ThreadActionsDropdown(state, thread, onAction, open, { open = it }, onOpenAgents = onOpenAgents, onOpenChanges = onOpenChanges, leadingItems = leadingItems, onContinueElsewhere = onContinueElsewhere, onChangeProject = onChangeProject, onOpenFiles = onOpenFiles)
+            ThreadActionsDropdown(state, thread, onAction, open, { open = it }, onOpenAgents = onOpenAgents, onOpenChanges = onOpenChanges, leadingItems = leadingItems, onContinueElsewhere = onContinueElsewhere, onChangeProject = onChangeProject, onOpenFiles = onOpenFiles, onExportMarkdown = onExportMarkdown)
         }
     }
 }
@@ -95,6 +97,7 @@ internal fun ThreadActionsDropdown(
     onContinueElsewhere: (() -> Unit)? = null,
     onChangeProject: (() -> Unit)? = null,
     onOpenFiles: (() -> Unit)? = null,
+    onExportMarkdown: (() -> Unit)? = null,
 ) {
     val environmentId = state.environment?.id ?: return
     val target = ThreadTarget(environmentId, thread.id)
@@ -108,6 +111,9 @@ internal fun ThreadActionsDropdown(
         var forking by remember(thread.id) { mutableStateOf(false) }
         val scope = rememberCoroutineScope()
         val clipboard = LocalClipboardManager.current
+        val defaultExportMarkdown = rememberThreadMarkdownExporter(state, thread)
+        val canExportActiveThread = thread.id == state.selectedThreadId && state.messages.isNotEmpty()
+        val exportMarkdownAction: (() -> Unit)? = onExportMarkdown ?: if (canExportActiveThread) ({ defaultExportMarkdown(); Unit }) else null
         val isArchived = thread.archived || thread.archivedAt != null
         val canManageDeleted = threadsWritable(state) && thread.deletedAt == null
         val writable = threadRowWritable(state, thread)
@@ -221,6 +227,13 @@ internal fun ThreadActionsDropdown(
                 onClick = { act(if (isArchived) ThreadAction.Unarchive else ThreadAction.Archive) },
             )
             HorizontalDivider()
+            if (exportMarkdownAction != null) {
+                DropdownMenuItem(
+                    text = { Text(tr("Export as Markdown", "导出为 Markdown")) },
+                    leadingIcon = { Icon(TfIcons.File, null, Modifier.size(18.dp), tint = Tf.colors.muted) },
+                    onClick = { close(); exportMarkdownAction() },
+                )
+            }
             DropdownMenuItem(text = { Text(tr("Copy thread", "复制对话")) }, onClick = { clipboard.setText(AnnotatedString(threadCopyReference(target))); close() })
             DropdownMenuItem(text = { Text(tr("Copy thread ID", "复制对话 ID")) }, onClick = { clipboard.setText(AnnotatedString(target.threadId)); close() })
             HorizontalDivider()

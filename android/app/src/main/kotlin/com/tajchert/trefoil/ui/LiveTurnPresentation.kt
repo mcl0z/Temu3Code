@@ -6,6 +6,7 @@
 package com.tajchert.trefoil.ui
 
 import com.tajchert.trefoil.core.model.ConversationMessage
+import com.tajchert.trefoil.core.model.ModelOption
 import com.tajchert.trefoil.core.model.Subagent
 import com.tajchert.trefoil.core.model.ToolActivity
 import com.tajchert.trefoil.core.model.isSubagentTerminalStatus
@@ -191,24 +192,62 @@ internal fun subagentTimelineStatusLabel(status: String): String = when (status)
     else -> l10n("Stopped", "已停止")
 }
 
-/** One inline agent row (T3 `SubagentTimelineLink`): the second line is the agent's activity, or its status when it has none. */
+/** Progress such as "Running cd /repo && ./gradlew lint": the text after "Running" is a shell command, not prose. */
+private val RAW_COMMAND = Regex("^(?:cd |export |[A-Za-z_][A-Za-z0-9_]*=|(?:ba|z)?sh -l?c |\\.{0,2}/)|&&| \\| ")
+
+private fun shortenRunningCommand(detail: String): String {
+    val command = detail.removePrefix("Running ")
+    if (command == detail || !RAW_COMMAND.containsMatchIn(command)) return detail
+    return "Running ${commandProgramName(command) ?: "command"}"
+}
+
+/**
+ * One inline agent row (T3 `SubagentTimelineLink`): the second line is [modelLine] and [activity]; without a model it is the
+ * agent's activity, or its status when it has none.
+ */
 internal data class SubagentTimelineRowUi(
     val id: String, val title: String, val detail: String?, val statusLabel: String, val elapsed: String?,
     val tone: SubagentTone, val driver: String, val openThreadId: String?, val runsOn: String?,
     val pendingRequest: SubagentPendingRequest? = null,
+    val modelLine: String? = null,
+    val status: String = "",
 ) {
-    /** The trailing status label; hidden when no detail exists (status fills line 2), completed with detail, or badge already shown. */
-    val showStatus: Boolean get() = detail != null && tone != SubagentTone.Completed && pendingRequest == null
+    /** The second line after the model. A completed agent with a model shows the model alone. */
+    val activity: String? get() = when {
+        modelLine == null -> detail ?: statusLabel
+        tone == SubagentTone.Completed -> null
+        else -> detail
+    }
+    /**
+     * The trailing status label. Uses [status] (never localized [statusLabel]) so Chinese and English behave identically.
+     * Hidden when a [pendingRequest] badge is already shown. With a model, the avatar dot and timer already say running
+     * and completed; without one it is redundant when there is no detail (the second line holds it then).
+     */
+    val showStatus: Boolean get() = when {
+        pendingRequest != null -> false
+        modelLine == null -> detail != null
+        else -> status != "running" && tone != SubagentTone.Completed
+    }
     val failed: Boolean get() = tone == SubagentTone.Failed
-    val accessibilityLabel: String get() = listOfNotNull(title, statusLabel, elapsed, detail).joinToString(l10n(", ", "，"))
+    val accessibilityLabel: String get() = listOfNotNull(title, statusLabel, elapsed, modelLine, detail).joinToString(l10n(", ", "，"))
 }
 
-internal fun subagentTimelineRow(subagent: Subagent, now: Long): SubagentTimelineRowUi {
+/** Only live progress is a command in flight; a result or failure text that starts with "Running" stays whole. */
+private fun subagentRowDetail(subagent: Subagent): String? {
+    val detail = subagentDetail(subagent) ?: return null
+    return if (!subagent.isTerminal && !subagent.progress.isNullOrBlank()) shortenRunningCommand(detail) else detail
+}
+
+internal fun subagentTimelineRow(
+    subagent: Subagent,
+    now: Long,
+    models: List<ModelOption> = emptyList(),
+): SubagentTimelineRowUi {
     val pending = subagentPendingRequest(subagent)
     return SubagentTimelineRowUi(
         id = subagent.id,
         title = subagentRowTitle(subagent),
-        detail = pending?.summary ?: subagentWorkflowSummary(subagent) ?: subagentDetail(subagent) ?: pending?.let { subagentPendingRequestHint(it.kind) },
+        detail = pending?.summary ?: subagentWorkflowSummary(subagent) ?: subagentRowDetail(subagent) ?: pending?.let { subagentPendingRequestHint(it.kind) },
         statusLabel = pending?.let { subagentPendingRequestLabel(it.kind) } ?: subagentTimelineStatusLabel(subagent.status),
         elapsed = subagentElapsedMs(subagent, now)?.let(::formatAgentElapsed),
         tone = subagentTone(subagent),
@@ -216,5 +255,7 @@ internal fun subagentTimelineRow(subagent: Subagent, now: Long): SubagentTimelin
         openThreadId = subagentOpenThreadId(subagent),
         runsOn = subagent.remoteChild?.let { it.label.ifBlank { it.environmentId } },
         pendingRequest = pending,
+        modelLine = subagentShortModelLine(subagent, models),
+        status = subagent.status.lowercase(Locale.ROOT),
     )
 }

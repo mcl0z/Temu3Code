@@ -558,7 +558,12 @@ internal fun workEntryLabel(activity: ToolActivity): String {
     if (activity.kind == "reasoning") return thoughtPreview(activity.reasoningText).ifBlank { l10n("Thought", "已思考") }
     t3ToolDisplayName(activity, activity.lifecycle)?.let { return it }
     val command = activity.input?.takeIf { activity.kind == "command_execution" && it.isNotBlank() }
-    if (command != null) return commandDisplayText(command)
+    if (command != null) return activity.commandDescription ?: when (activity.lifecycle) {
+        // It did not run, or not to the end, so it must not read "Ran …".
+        Lifecycle.Declined -> commandStatusLabel(Lifecycle.Declined, command)
+        Lifecycle.Stopped -> commandStatusLabel(Lifecycle.Stopped, command)
+        else -> activity.derivedCommandLabel?.text ?: commandDisplayText(command)
+    }
     val action = activity.workAction
     if (action == WorkAction.CodeSearch || action == WorkAction.WebSearch) searchLabel(activity)?.let { return it }
     if (action == WorkAction.Read) return activity.readPath?.let { l10n("Read $it", "读取 $it") } ?: l10n("Read file", "读取文件")
@@ -612,7 +617,7 @@ internal fun workEntryIcon(activity: ToolActivity): WorkIcon {
 
 /**
  * Live row label for the latest in-progress activity (T3 `workLiveLabel`): the current thought line (or "Thinking"),
- * a T3 tool's present tense ("Previewing an HTML page"), "Running gradlew" for commands, else the entry label.
+ * a T3 tool's present tense ("Previewing an HTML page"), a command's description or "Running gradlew", else the entry label.
  */
 internal fun liveWorkLabel(activity: ToolActivity): String {
     if (activity.kind == "reasoning") return thoughtPreview(activity.reasoningText).ifBlank { l10n("Thinking", "思考中") }
@@ -620,17 +625,31 @@ internal fun liveWorkLabel(activity: ToolActivity): String {
     t3ToolDisplayName(activity, status)?.let { return it }
     val command = activity.input?.trim()?.takeIf { activity.kind == "command_execution" && it.isNotEmpty() }
     if (command != null) {
-        val program = commandProgramName(command)
-        val enVerb = when (status) { Lifecycle.Failed -> "Failed"; Lifecycle.Declined -> "Declined"; Lifecycle.Stopped -> "Stopped"; else -> "Running" }
-        val zhLabel = when (status) {
-            Lifecycle.Failed -> if (program != null) "$program 执行失败" else "命令执行失败"
-            Lifecycle.Declined -> if (program != null) "已拒绝执行 $program" else "已拒绝执行命令"
-            Lifecycle.Stopped -> if (program != null) "已停止 $program" else "已停止执行命令"
-            else -> if (program != null) "正在运行 $program" else "正在执行命令"
-        }
-        return l10n("$enVerb ${program ?: "command"}", zhLabel)
+        if (status == Lifecycle.InProgress) activity.commandDescription?.let { return it }
+        return commandStatusLabel(status, command)
     }
     return workEntryLabel(activity)
+}
+
+/** What the agent said the command does (Claude's Bash `description`). */
+private val ToolActivity.commandDescription: String? get() = description?.let(::boundedLabel)?.takeIf { it.isNotEmpty() }
+
+/** Label derived from the command, or null while it has no outcome: a command still marked running may never have finished. */
+private val ToolActivity.derivedCommandLabel: CommandLabel? get() = when (lifecycle) {
+    Lifecycle.InProgress, Lifecycle.Declined, Lifecycle.Stopped -> null
+    else -> input?.let { commandLabel(it, failed = displayFailure, exitCode = exitCode) }
+}
+
+private fun commandStatusLabel(status: Lifecycle, command: String): String {
+    val program = commandProgramName(command)
+    val enVerb = when (status) { Lifecycle.Failed -> "Failed"; Lifecycle.Declined -> "Declined"; Lifecycle.Stopped -> "Stopped"; else -> "Running" }
+    val zhLabel = when (status) {
+        Lifecycle.Failed -> if (program != null) "$program 执行失败" else "命令执行失败"
+        Lifecycle.Declined -> if (program != null) "已拒绝执行 $program" else "已拒绝执行命令"
+        Lifecycle.Stopped -> if (program != null) "已停止 $program" else "已停止执行命令"
+        else -> if (program != null) "正在运行 $program" else "正在执行命令"
+    }
+    return l10n("$enVerb ${program ?: "command"}", zhLabel)
 }
 
 private val liveStatusFilePathRegex = Regex("""(?i)"(?:path|file_path|filePath|target_file|targetFile)"\s*:\s*"([^"]+)"""")
@@ -954,7 +973,11 @@ private val grepWord = Regex("""\bgrep\b""", RegexOption.IGNORE_CASE)
 private val ToolActivity.workAction: WorkAction get() {
     t3Tool?.let { return it.action }
     return when (kind) {
-        "command_execution" -> WorkAction.Command
+        "command_execution" -> when (derivedCommandLabel?.action) {
+            CommandAction.Read -> WorkAction.Read
+            CommandAction.Search -> WorkAction.CodeSearch
+            else -> WorkAction.Command
+        }
         "file_change" -> WorkAction.Edit
         "file_read", "read" -> WorkAction.Read
         "file_search" -> WorkAction.CodeSearch
@@ -1129,7 +1152,7 @@ private val envAssignment = Regex("""^[A-Za-z_][A-Za-z0-9_]*=.*""")
 private val controlCharacters = Regex("""[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]""")
 
 /** T3 `withoutShellWrapper`: `/bin/zsh -lc "script"` → `script` when the script is the only remaining argument. */
-private fun withoutShellWrapper(command: String): String {
+internal fun withoutShellWrapper(command: String): String {
     val trimmed = command.trim()
     if (shellSegments(trimmed)?.size != 1) return trimmed
     val tokens = shellTokens(trimmed) ?: return trimmed

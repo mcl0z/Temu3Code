@@ -26,8 +26,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
@@ -58,8 +60,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -92,6 +96,7 @@ import com.tajchert.trefoil.ui.tr
 import java.net.URI
 import java.net.URLEncoder
 import java.util.Locale
+import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -197,12 +202,26 @@ fun StreamWebView(
     onExternalLaunchChanged: (Boolean) -> Unit = {},
 ) {
     val c = Tf.colors
+    val clipboard = LocalClipboardManager.current
     val statusCallback by rememberUpdatedState(onStatus)
     val externalLaunchCallback by rememberUpdatedState(onExternalLaunchChanged)
     val allowed = connected && target == access.target && validateScreenAccess(access, environment)
     var openError by remember(access) { mutableStateOf(false) }
     var launchedExternal by remember(access) { mutableStateOf(false) }
+    var copied by remember(access) { mutableStateOf(false) }
     val streamUrl = remember(access) { buildStreamBrowserUrl(access) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_800L)
+            copied = false
+        }
+    }
+
+    val copyStreamUrl: () -> Unit = {
+        clipboard.setText(AnnotatedString(streamUrl))
+        copied = true
+    }
 
     val launchInBrowser: () -> Boolean = {
         val ok = platformOpenExternalUrl(streamUrl)
@@ -291,14 +310,30 @@ fun StreamWebView(
                     color = c.s2,
                     border = BorderStroke(1.dp, c.line),
                 ) {
-                    Text(
-                        text = access.httpBase,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        style = TrefoilType.mono,
-                        color = c.text,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        SelectionContainer(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = access.httpBase,
+                                modifier = Modifier.padding(vertical = 4.dp),
+                                style = TrefoilType.mono,
+                                color = c.text,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TfIconButton(
+                            icon = if (copied) TfIcons.Check else Icons.Default.ContentCopy,
+                            label = if (copied) tr("Copied", "已复制") else tr("Copy URL", "复制链接"),
+                            onClick = copyStreamUrl,
+                            tint = if (copied) c.green else c.muted,
+                            iconSize = 18.dp,
+                            tooltip = if (copied) tr("Copied", "已复制") else tr("Copy URL", "复制链接"),
+                        )
+                    }
                 }
 
                 Text(
@@ -327,9 +362,22 @@ fun StreamWebView(
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    OutlinedButton(onClick = copyStreamUrl) {
+                        Icon(
+                            imageVector = if (copied) TfIcons.Check else Icons.Default.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = if (copied) c.green else c.text,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (copied) tr("Copied", "已复制") else tr("Copy URL", "复制链接"),
+                            color = if (copied) c.green else c.text,
+                        )
+                    }
                     Button(
                         onClick = { launchInBrowser() },
                         colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),

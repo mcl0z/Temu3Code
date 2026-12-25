@@ -70,9 +70,132 @@ import kotlinx.coroutines.withContext
 
 internal const val CODE_BLOCK_COLLAPSE_THRESHOLD = 18
 internal const val CODE_HIGHLIGHT_ASYNC_THRESHOLD = 700
+internal const val CODE_LINE_HIGHLIGHT_MAX_CHARS = 1_000
 private const val CODE_HIGHLIGHT_CACHE_CAPACITY = 128
 private const val CODE_STREAMING_FADE_MAX_CHARS = 420
 private const val CODE_STREAMING_FADE_MAX_LINES = 16
+
+private val FILE_NAME_TO_LANGUAGE = mapOf(
+    "dockerfile" to "dockerfile",
+    "containerfile" to "dockerfile",
+    "makefile" to "makefile",
+    "gnumakefile" to "makefile",
+    "cmakelists.txt" to "cmake",
+    "gemfile" to "ruby",
+    "rakefile" to "ruby",
+    "podfile" to "ruby",
+    "vagrantfile" to "ruby",
+    "jenkinsfile" to "groovy",
+    "procfile" to "yaml",
+    "justfile" to "makefile",
+    "build.gradle" to "groovy",
+    "settings.gradle" to "groovy",
+    ".gitignore" to "sh",
+    ".gitattributes" to "sh",
+    ".editorconfig" to "ini",
+    ".env" to "sh",
+    ".env.example" to "sh",
+    ".env.local" to "sh",
+    ".bashrc" to "sh",
+    ".zshrc" to "sh",
+    ".profile" to "sh",
+)
+
+private val FILE_EXT_TO_LANGUAGE = mapOf(
+    "kt" to "kotlin",
+    "kts" to "kotlin",
+    "java" to "java",
+    "ts" to "typescript",
+    "tsx" to "tsx",
+    "mts" to "typescript",
+    "cts" to "typescript",
+    "js" to "javascript",
+    "jsx" to "jsx",
+    "mjs" to "javascript",
+    "cjs" to "javascript",
+    "py" to "python",
+    "pyi" to "python",
+    "rs" to "rust",
+    "go" to "go",
+    "c" to "c",
+    "h" to "c",
+    "cpp" to "cpp",
+    "cc" to "cpp",
+    "cxx" to "cpp",
+    "hpp" to "cpp",
+    "hh" to "cpp",
+    "hxx" to "cpp",
+    "swift" to "swift",
+    "rb" to "ruby",
+    "cs" to "csharp",
+    "sh" to "sh",
+    "zsh" to "zsh",
+    "bash" to "bash",
+    "fish" to "sh",
+    "json" to "json",
+    "jsonc" to "json",
+    "yaml" to "yaml",
+    "yml" to "yaml",
+    "toml" to "toml",
+    "xml" to "xml",
+    "svg" to "xml",
+    "html" to "html",
+    "htm" to "html",
+    "css" to "css",
+    "scss" to "scss",
+    "sass" to "scss",
+    "less" to "less",
+    "sql" to "sql",
+    "md" to "markdown",
+    "mdx" to "markdown",
+    "markdown" to "markdown",
+    "gradle" to "groovy",
+    "groovy" to "groovy",
+    "properties" to "ini",
+    "ini" to "ini",
+    "conf" to "ini",
+    "cfg" to "ini",
+    "proto" to "proto",
+    "graphql" to "graphql",
+    "gql" to "graphql",
+    "lua" to "lua",
+    "php" to "php",
+    "scala" to "scala",
+    "dart" to "dart",
+    "ex" to "elixir",
+    "exs" to "elixir",
+    "zig" to "zig",
+    "nix" to "nix",
+    "vue" to "html",
+    "svelte" to "html",
+    "tf" to "hcl",
+    "tfvars" to "hcl",
+)
+
+/** Infers a syntax-highlighter language identifier from a workspace file [path]; null for unknown/plain files. */
+internal fun languageFromFilePath(path: String): String? {
+    val fileName = path.trim().substringAfterLast('/').substringAfterLast('\\')
+    if (fileName.isEmpty()) return null
+    val lower = fileName.lowercase(java.util.Locale.ROOT)
+    FILE_NAME_TO_LANGUAGE[lower]?.let { return it }
+    if (lower.startsWith("dockerfile.") || lower.startsWith("containerfile.")) return "dockerfile"
+    if (lower.startsWith(".env.")) return "sh"
+    val dot = lower.lastIndexOf('.')
+    if (dot <= 0 || dot == lower.lastIndex) return null
+    return FILE_EXT_TO_LANGUAGE[lower.substring(dot + 1)]
+}
+
+/** Lightweight single-line syntax highlighter for virtualized code previews. */
+internal fun highlightCodeLine(
+    line: String,
+    language: String?,
+    colors: TrefoilColors,
+): AnnotatedString {
+    if (line.isEmpty() || language.isNullOrBlank() || line.length > CODE_LINE_HIGHLIGHT_MAX_CHARS) {
+        return AnnotatedString(line)
+    }
+    return highlightCodeBlock(line, language, colors)
+}
 
 private val CodeBlockFadeWidth = 24.dp
 

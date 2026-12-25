@@ -164,12 +164,27 @@ internal fun HtmlRenderCardContent(
     // Saveable so a rotation does not close the full-screen page.
     var fullScreen by rememberSaveable(reference) { mutableStateOf(false) }
     val ready = state as? HtmlRenderState.Ready
+    val expandAction: () -> Unit = {
+        val current = ready
+        if (current != null) {
+            if (MERMAID_PLATFORM_IS_DESKTOP) {
+                openHtmlInDesktopBrowser(reference.title, current.html)
+            } else {
+                fullScreen = true
+            }
+        }
+    }
+    val expandLabel = if (MERMAID_PLATFORM_IS_DESKTOP) {
+        tr("Open “${reference.title}” in browser", "在浏览器中打开“${reference.title}”")
+    } else {
+        tr("Open “${reference.title}” full screen", "全屏打开“${reference.title}”")
+    }
     Surface(modifier.fillMaxWidth(), shape = shape, color = c.s1, contentColor = c.text, border = BorderStroke(1.dp, c.line)) {
         Column {
             Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 2.dp).heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.Code, null, Modifier.size(16.dp), tint = c.muted)
                 Text(reference.title, Modifier.weight(1f).padding(horizontal = 8.dp), style = TrefoilType.meta, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                TfIconButton(Icons.Default.OpenInFull, "Open “${reference.title}” full screen", { fullScreen = true }, Modifier.size(40.dp), enabled = ready != null,
+                TfIconButton(Icons.Default.OpenInFull, expandLabel, expandAction, Modifier.size(40.dp), enabled = ready != null,
                     iconSize = 18.dp, tint = if (ready != null) c.muted else c.muted.copy(alpha = .4f))
             }
             HorizontalDivider(color = c.line)
@@ -205,7 +220,12 @@ internal fun HtmlRenderCardContent(
                                         .background(Brush.verticalGradient(listOf(Color.Transparent, c.bg))),
                                     contentAlignment = Alignment.BottomCenter,
                                 ) {
-                                    TextButton(onClick = { fullScreen = true }, Modifier.padding(bottom = 4.dp)) { Text("Open full screen", style = TrefoilType.meta) }
+                                    TextButton(onClick = expandAction, Modifier.padding(bottom = 4.dp)) {
+                                        Text(
+                                            if (MERMAID_PLATFORM_IS_DESKTOP) tr("Open in browser", "在浏览器中打开") else tr("Open full screen", "全屏打开"),
+                                            style = TrefoilType.meta,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -229,10 +249,20 @@ internal fun HtmlRenderCardContent(
             }
         }
     }
-    if (fullScreen && ready != null) {
+    if (fullScreen && ready != null && !MERMAID_PLATFORM_IS_DESKTOP) {
         HtmlRenderFullScreen(reference, ready.html, theme, network, networkKey) { fullScreen = false }
     }
 }
+
+/**
+ * Invokes Desktop's `platformOpenLocalHtml` via reflection when running on JVM Desktop so this
+ * shared Compose card avoids a nested placeholder Dialog without touching `PlatformUi*.kt`.
+ */
+private fun openHtmlInDesktopBrowser(title: String, html: String): Boolean = runCatching {
+    val clazz = Class.forName("com.tajchert.trefoil.ui.platform.PlatformUiDesktopKt")
+    val method = clazz.getMethod("platformOpenLocalHtml", String::class.java, String::class.java)
+    method.invoke(null, title, html) as? Boolean ?: false
+}.getOrDefault(false)
 
 @Composable
 private fun StateMessage(text: String, action: @Composable () -> Unit = {}) {

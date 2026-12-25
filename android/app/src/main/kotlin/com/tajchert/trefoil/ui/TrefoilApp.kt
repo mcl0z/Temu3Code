@@ -157,6 +157,8 @@ import com.tajchert.trefoil.ui.shell.destination
 import com.tajchert.trefoil.ui.shell.navChrome
 import com.tajchert.trefoil.ui.shell.rememberShellListState
 import com.tajchert.trefoil.ui.shell.shellBack
+import com.tajchert.trefoil.ui.shell.CommandPaletteActions
+import com.tajchert.trefoil.ui.shell.CommandPaletteOverlay
 import com.tajchert.trefoil.ui.shell.KeyboardShortcutsDialog
 import com.tajchert.trefoil.ui.shell.ShortcutHost
 import com.tajchert.trefoil.ui.shell.ShortcutId
@@ -200,9 +202,13 @@ internal val LocalDeferConversationTimeline = androidx.compose.runtime.compositi
 private val EmptyListBanner: @Composable () -> Unit = {}
 
 private class StableShortcutHandlers(
+    val commandPalette: () -> Boolean,
     val showShortcuts: () -> Boolean,
+    val openSettings: () -> Boolean,
     val dismiss: () -> Boolean,
     val newThread: () -> Boolean,
+    val findInThread: () -> Boolean,
+    val searchThreads: () -> Boolean,
     val nextThread: () -> Boolean,
     val previousThread: () -> Boolean,
     val nextNeedsYou: () -> Boolean,
@@ -218,10 +224,14 @@ private class StableShortcutHandlers(
     val modalOpen: () -> Boolean,
     val onKeyEvent: (KeyEvent) -> Boolean,
 ) {
-    fun buildBindings(mask: Int): Map<ShortcutId, () -> Boolean> = buildMap(14) {
+    fun buildBindings(mask: Int): Map<ShortcutId, () -> Boolean> = buildMap(18) {
+        put(ShortcutId.CommandPalette, commandPalette)
         put(ShortcutId.ShowShortcuts, showShortcuts)
+        put(ShortcutId.OpenSettings, openSettings)
         put(ShortcutId.Dismiss, dismiss)
         if ((mask and (1 shl 0)) != 0) put(ShortcutId.NewThread, newThread)
+        put(ShortcutId.FindInThread, findInThread)
+        put(ShortcutId.SearchThreads, searchThreads)
         put(ShortcutId.NextThread, nextThread)
         put(ShortcutId.PreviousThread, previousThread)
         if ((mask and (1 shl 1)) != 0) put(ShortcutId.NextNeedsYou, nextNeedsYou)
@@ -370,10 +380,21 @@ fun TrefoilApp(
         val timelineFolds = remember(state.environment?.id) { TimelineFoldMemo() }
         val shellContentState = rememberSaveableStateHolder()
         var adding by rememberSaveable { mutableStateOf(false) }
+        var commandPaletteOpen by rememberSaveable { mutableStateOf(false) }
         var shortcutsOpen by rememberSaveable { mutableStateOf(false) }
         var swipeSettings by rememberSaveable { mutableStateOf(false) }
+        val conversationTriggers = remember { ConversationCommandTriggers() }
+        var pendingSearchListFocus by remember { mutableIntStateOf(0) }
         // The root key handler reads this at key time; the bindings are rebuilt after each composition (below) from the same actions the buttons call.
         val shortcutHost = remember { ShortcutHost() }
+        LaunchedEffect(pendingSearchListFocus) {
+            if (pendingSearchListFocus == 0) return@LaunchedEffect
+            var attempts = 0
+            do {
+                withFrameNanos { }
+                val focused = shortcutHost.registry.action(ShortcutId.SearchThreads)?.invoke() == true
+            } while (!focused && ++attempts < 6)
+        }
         // Key events only reach a window whose Compose tree holds focus, so the root takes focus once when nothing else has (a tap, Tab or a field keeps its own).
         val rootFocus = remember { FocusRequester() }
         var rootHasFocus by remember { mutableStateOf(false) }
@@ -898,7 +919,11 @@ fun TrefoilApp(
                 snackbarBounds.value = if (showing) snackbarRawBounds.raw else null
             }
         }
-        CompositionLocalProvider(LocalSnackbarBounds provides snackbarBounds, LocalShortcutRegistry provides shortcutHost.registry) {
+        CompositionLocalProvider(
+            LocalSnackbarBounds provides snackbarBounds,
+            LocalShortcutRegistry provides shortcutHost.registry,
+            LocalConversationCommandTriggers provides conversationTriggers,
+        ) {
         // The snackbar host is drawn inside the window box below, last, so it can follow a hinge.
         Box(Modifier.fillMaxSize()) {
         AppBackgroundBackdrop(appearance = appearance, modifier = Modifier.fillMaxSize())
@@ -1292,7 +1317,8 @@ fun TrefoilApp(
                     (showPorts && portsAvailable && !besideChrome) ||
                     (showScreens && (!besideChrome || screenFullscreen || screenViewer.target != null)) ||
                     (nav == NavChrome.Drawer && drawerState.isOpen) ||
-                    recentSwitcher != null
+                    recentSwitcher != null ||
+                    commandPaletteOpen
                 // Refresh follows the screen in front and the same enabled rule as its refresh button.
                 val refreshMode = when {
                     machines || browserHosted || (showPorts && portsAvailable) -> 0
@@ -1355,10 +1381,22 @@ fun TrefoilApp(
                 val latestThreadWriteReport = rememberUpdatedState(threadWriteReport)
                 val latestShowFiles = rememberUpdatedState(showFiles)
                 val latestShowPullRequestList = rememberUpdatedState(showPullRequestList)
+                val latestCommandPaletteOpen = rememberUpdatedState(commandPaletteOpen)
+                val latestDestination = rememberUpdatedState(destination)
+                val latestTwoPane = rememberUpdatedState(twoPane)
+                val latestShowThread = rememberUpdatedState(showThread)
+                val latestPaletteCancelDraft = rememberUpdatedState(cancelDraft)
+                val activeConversationForFind = draft == null &&
+                    state.selectedThreadId != null &&
+                    connected &&
+                    !secondaryHosted &&
+                    (twoPane || showThread)
+                val latestActiveConversationForFind = rememberUpdatedState(activeConversationForFind)
 
                 val stableShortcuts = remember(shortcutHost) {
                     val modalOpenCheck: () -> Boolean = {
                         creating || latestProjectAddFlow.value || adding || sshConnecting || latestSshLogin.value != null || latestSshHostKey.value != null || pairing ||
+                            latestCommandPaletteOpen.value ||
                             shortcutsOpen || latestSwipeSettings.value || latestThreadWriteReport.value != null || showAgents || latestShowFiles.value || latestShowPullRequestList.value ||
                             (latestShowIssueLinks.value && latestShortcutIssueLinks.value.isNotEmpty()) ||
                             (latestPresentation.value.agentsSheet && latestHasRoster.value) ||
@@ -1366,10 +1404,37 @@ fun TrefoilApp(
                             (latestNav.value == NavChrome.Drawer && latestDrawerState.value.isOpen) || latestRecentSwitcher.value?.shown == true
                     }
                     StableShortcutHandlers(
+                        commandPalette = { commandPaletteOpen = !commandPaletteOpen; true },
                         showShortcuts = { shortcutsOpen = true; true },
+                        openSettings = { latestNavigate(ShellDestination.Settings); true },
                         // Escape is system Back: the same dispatcher, so the same stack. With nothing enabled the activity would finish, so Escape stays unhandled.
                         dismiss = { if (latestCanNavigateBack.value) latestBackAction.value?.let { it(); true } ?: false else false },
                         newThread = { if (latestNewThreadEnabled.value) { creatingProject = null; creating = true; true } else false },
+                        findInThread = {
+                            if (latestActiveConversationForFind.value) {
+                                conversationTriggers.requestOpenFind()
+                                true
+                            } else {
+                                if (latestDestination.value != ShellDestination.Threads) onNavThreads()
+                                if (latestTwoPane.value && latestListHidden.value) latestShowList.value()
+                                val handled = shortcutHost.registry.action(ShortcutId.SearchThreads)?.invoke() == true
+                                if (!handled) pendingSearchListFocus++
+                                true
+                            }
+                        },
+                        searchThreads = {
+                            if (latestDestination.value != ShellDestination.Threads) onNavThreads()
+                            if (latestTwoPane.value) {
+                                if (latestListHidden.value) latestShowList.value()
+                            } else if (latestShowThread.value) {
+                                latestPaletteCancelDraft.value()
+                                openingThreadId = null
+                                showThread = false
+                            }
+                            val handled = shortcutHost.registry.action(ShortcutId.SearchThreads)?.invoke() == true
+                            if (!handled) pendingSearchListFocus++
+                            true
+                        },
                         nextThread = { latestShortcutStepThread.value(1) },
                         previousThread = { latestShortcutStepThread.value(-1) },
                         nextNeedsYou = {
@@ -2689,6 +2754,67 @@ fun TrefoilApp(
                 }
                 // Registered after drawer and route handlers so Back closes the quick switcher first.
                 PlatformBackHandler(enabled = recentSwitcher != null) { recentSwitcher = null }
+                if (commandPaletteOpen) {
+                    val openMcpServers = LocalMcpSettings.current
+                    val paletteHasActiveThread = draft == null && state.selectedThreadId != null && connected
+                    val paletteOpenFiles: (() -> Unit)? = if (
+                        paletteHasActiveThread &&
+                        workspaceFiles != null &&
+                        state.canReadFiles &&
+                        selectedWorkspaceCwd != null
+                    ) ({ showFiles = true }) else null
+                    val paletteStartSideChat: ((String) -> Unit)? = if (
+                        paletteHasActiveThread &&
+                        sideChatsAvailable(state, draft != null)
+                    ) ({ question ->
+                        navigate(ShellDestination.Threads)
+                        onClosePortBrowser()
+                        showThread = true
+                        sideChat.start(question)
+                    }) else null
+                    val paletteActions = CommandPaletteActions(
+                        onFindInConversation = if (paletteHasActiveThread) ({
+                            if (destination != ShellDestination.Threads) navigate(ShellDestination.Threads)
+                            onClosePortBrowser()
+                            showThread = true
+                            conversationTriggers.requestOpenFind()
+                        }) else null,
+                        onExportMarkdown = if (paletteHasActiveThread && state.messages.isNotEmpty()) ({
+                            if (destination != ShellDestination.Threads) navigate(ShellDestination.Threads)
+                            onClosePortBrowser()
+                            showThread = true
+                            conversationTriggers.requestExportMarkdown()
+                        }) else null,
+                        onOpenChanges = if (paletteHasActiveThread && hasCheckpoints) ({ openChanges(null) }) else null,
+                        onOpenFiles = paletteOpenFiles,
+                        onOpenPullRequests = if (paletteHasActiveThread && hasPullRequests) openPullRequest else if (pullRequestsOpenable) ({ showPullRequestList = true }) else null,
+                        onOpenIssues = if (issuesAvailable) ({ issueDetailOpen = false; navigate(ShellDestination.Issues) }) else null,
+                        onStartSideChat = paletteStartSideChat,
+                        onNewThread = if (navModel.entries.newThreadEnabled) ({ creatingProject = null; creating = true }) else null,
+                        onNewThreadInProject = { projectId -> creatingProject = projectId; creating = true },
+                        onOpenInbox = { navigate(ShellDestination.Inbox) },
+                        onOpenScreens = if (entries.screens && entries.screensEnabled) shell.onScreens else null,
+                        onOpenServers = if (entries.servers && entries.serversEnabled) shell.onDevServers else null,
+                        onOpenUsage = if (entries.usage) shell.onUsage else null,
+                        onOpenMcpServers = openMcpServers,
+                        onOpenSettings = { navigate(ShellDestination.Settings) },
+                        onOpenShortcuts = { shortcutsOpen = true },
+                        onSelectThread = { targetId ->
+                            if (split) listState.collapsed = false
+                            navigate(ShellDestination.Threads)
+                            onClosePortBrowser()
+                            select(targetId)
+                        },
+                        onSwitchMachine = onNavSelectMachine,
+                    )
+                    CommandPaletteOverlay(
+                        state = state,
+                        savedEnvironments = savedEnvironments.pinnedFirst(),
+                        hasActiveThread = paletteHasActiveThread,
+                        actions = paletteActions,
+                        onDismiss = { commandPaletteOpen = false },
+                    )
+                }
             }
         }
         }

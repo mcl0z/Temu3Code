@@ -1,7 +1,10 @@
 package com.tajchert.trefoil
 
 import com.tajchert.trefoil.core.model.McpSettings
+import com.tajchert.trefoil.core.model.McpSettingsException
 import com.tajchert.trefoil.core.model.TrefoilClient
+import com.tajchert.trefoil.core.session.ActiveClientSlot
+import com.tajchert.trefoil.core.session.T3Client
 import com.tajchert.trefoil.ui.l10n
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -14,8 +17,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-/** One switch of the MCP screen: a server of T3's own, or (with [agent]) one an agent configures. */
-data class McpSwitchKey(val name: String, val agent: Boolean)
+/** One switch of the MCP screen: a server of T3's own, or (with [agent]) one an agent configures, or its [eager] preload toggle. */
+data class McpSwitchKey(val name: String, val agent: Boolean, val eager: Boolean = false)
 
 /** The MCP servers screen; closed while [environmentId] is null. [settings] stay shown while a newer read runs. */
 data class McpSettingsViewState(
@@ -100,6 +103,17 @@ class McpSettingsController(
     /** [on] is what the switch shows: agents in T3 Code load the server they configure themselves. */
     fun setAgentServer(name: String, on: Boolean) = change(McpSwitchKey(name, agent = true)) {
         client.setAgentMcpServerOff(it, name, off = !on)
+    }
+
+    /** Toggles whether [name] loads its tool definitions eagerly at thread start (`eagerMcpServers`). */
+    fun setServerEager(name: String, eager: Boolean) = change(McpSwitchKey(name, agent = false, eager = true)) {
+        when (client) {
+            is ActiveClientSlot -> client.setMcpServerEager(it, name, eager)
+            is T3Client -> client.setMcpServerEager(it, name, eager)
+            else -> throw McpSettingsException(
+                l10n("Eager MCP server setting is unavailable.", "当前客户端不支持设置 MCP 预热。"),
+            )
+        }
     }
 
     /** One change at a time; a tap while another is in flight is dropped, not queued. */
