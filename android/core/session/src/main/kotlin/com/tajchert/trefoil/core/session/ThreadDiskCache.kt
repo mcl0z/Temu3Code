@@ -263,7 +263,13 @@ class ThreadDiskCache(
         var job: Job? = null
     }
 
-    private class RememberedWrite(val hash: String, val projectionRef: WeakReference<JsonObject>, val revision: Long = 0L)
+    private class RememberedWrite(
+        @Volatile var hash: String?,
+        val projectionRef: WeakReference<JsonObject>,
+        val revision: Long = 0L,
+        /** Held only for freshly read entries until hashed or replaced, avoiding synchronous JSON re-serialization on [read]. */
+        @Volatile var unhashedProjection: JsonObject? = null,
+    )
     private class KeyWriteLock {
         val mutex = Mutex()
         var refs = 0
@@ -341,13 +347,41 @@ class ThreadDiskCache(
         val window = try { store.read(environmentId, threadId) } catch (error: CancellationException) { throw error } catch (_: Exception) { null }
         if (window == null) { synchronized(lock) { written.remove(key) }; return null }
         if (!store.valid(environmentId, threadId, ticket)) return null
-        val hash = contentHash(window.projection)
+        var trimCandidate: Pair<RememberedWrite, JsonObject>? = null
         // Checked in the same section that records it: a delete clears [written] after its store call too (see [forget]).
+        // Avoids synchronous JSON re-serialization + SHA-256 before painting; [persist] compares identity/equality lazily.
         synchronized(lock) {
             if (!store.valid(environmentId, threadId, ticket)) return null
             val existing = written[key]
             if (existing == null || ticket.revision >= existing.revision) {
-                written[key] = RememberedWrite(hash, WeakReference(window.projection), ticket.revision)
+                written[key] = RememberedWrite(
+                    hash = null,
+                    projectionRef = WeakReference(window.projection),
+                    revision = ticket.revision,
+                    unhashedProjection = window.projection,
+                )
+            }
+            var unhashedCount = 0
+            for (entry in written.values) {
+                val pendingProjection = entry.unhashedProjection
+                if (entry.hash == null && pendingProjection != null) {
+                    unhashedCount++
+                    if (trimCandidate == null && entry !== written[key]) {
+                        trimCandidate = entry to pendingProjection
+                    }
+                }
+            }
+            if (unhashedCount <= MAX_UNHASHED_REMEMBERED) trimCandidate = null
+        }
+        trimCandidate?.let { (entry, proj) ->
+            scope.launch {
+                val computed = runCatching { contentHash(proj) }.getOrNull() ?: return@launch
+                synchronized(lock) {
+                    if (entry.hash == null) {
+                        entry.hash = computed
+                        entry.unhashedProjection = null
+                    }
+                }
             }
         }
         return window
@@ -445,10 +479,34 @@ class ThreadDiskCache(
                     if (attempt { present = store.contains(env, thread) } && present) {
                         synchronized(lock) {
                             if (store.valid(env, thread, ticket) && written[key] === remembered) {
-                                written[key] = RememberedWrite(remembered.hash, remembered.projectionRef, maxOf(remembered.revision, ticket.revision))
+                                written[key] = RememberedWrite(
+                                    hash = remembered.hash,
+                                    projectionRef = remembered.projectionRef,
+                                    revision = maxOf(remembered.revision, ticket.revision),
+                                    unhashedProjection = remembered.unhashedProjection,
+                                )
                             }
                         }
                         return
+                    }
+                }
+                if (remembered != null && remembered.hash == null) {
+                    val previousProjection = remembered.unhashedProjection ?: remembered.projectionRef.get()
+                    if (previousProjection != null && previousProjection == window.projection) {
+                        var present = false
+                        if (attempt { present = store.contains(env, thread) } && present) {
+                            synchronized(lock) {
+                                if (store.valid(env, thread, ticket) && written[key] === remembered) {
+                                    written[key] = RememberedWrite(
+                                        hash = null,
+                                        projectionRef = WeakReference(window.projection),
+                                        revision = maxOf(remembered.revision, ticket.revision),
+                                        unhashedProjection = window.projection,
+                                    )
+                                }
+                            }
+                            return
+                        }
                     }
                 }
                 if (!store.valid(env, thread, ticket)) return
@@ -456,7 +514,7 @@ class ThreadDiskCache(
                 val hash = ThreadDiskCodec.sha256Hex(projectionBytes)
                 val last = synchronized(lock) { written[key] }
                 var present = false
-                if (last?.hash == hash && attempt { present = store.contains(env, thread) } && present) {
+                if (last?.hash != null && last.hash == hash && attempt { present = store.contains(env, thread) } && present) {
                     synchronized(lock) {
                         if (store.valid(env, thread, ticket) && written[key]?.hash == hash) {
                             written[key] = RememberedWrite(hash, WeakReference(window.projection), maxOf(last.revision, ticket.revision))
@@ -489,6 +547,8 @@ class ThreadDiskCache(
     private companion object {
         /** Hashes remembered; more than any store keeps, so only threads long gone from disk are forgotten. */
         const val MAX_REMEMBERED = 64
+        /** Bound on strong references kept for freshly read projections before lazy hashing. */
+        const val MAX_UNHASHED_REMEMBERED = 8
 
         /** SHA-256 of [projection]'s JSON: equal windows hash equal, and no content is kept. */
         fun contentHash(projection: JsonObject): String =

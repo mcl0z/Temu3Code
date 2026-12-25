@@ -20,7 +20,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.ImeAction
@@ -68,7 +68,7 @@ fun McpSignInUi.forConversation(threadId: String?): McpSignInUi =
     if (threadId == null) copy(canSignIn = false, sheet = null, conversationThreadId = null)
     else copy(sheet = sheet?.takeIf { it.conversationThreadId == threadId }, conversationThreadId = threadId)
 
-val LocalMcpSignIn = staticCompositionLocalOf { McpSignInUi() }
+val LocalMcpSignIn = compositionLocalOf { McpSignInUi() }
 
 /** T3 keys a sign-in by thread and server (the provider thread may change between notices). */
 fun mcpSignInKey(threadId: String, server: String): String = "$threadId\u0000$server"

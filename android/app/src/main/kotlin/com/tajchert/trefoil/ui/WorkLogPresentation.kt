@@ -52,7 +52,7 @@ internal data class WorkGroupBranchLine(
     val text: String get() = if (count != null) "$prefix$count$suffix" else prefix
 }
 
-private const val DISPLAY_FAILURE_CACHE_CAPACITY = 128
+private const val DISPLAY_FAILURE_CACHE_CAPACITY = 1024
 
 private data class DisplayFailureCacheKey(
     val id: String,
@@ -67,8 +67,24 @@ private data class DisplayFailureCacheKey(
     val outputHash: Int,
 )
 
+private class DisplayFailureByIdEntry(
+    val kind: String,
+    val status: String,
+    val title: String,
+    val exitCode: Int?,
+    val outputIndicatesFailure: Boolean?,
+    val failure: String?,
+    val inputRef: String?,
+    val outputRef: String?,
+    val result: Boolean,
+)
+
 private object DisplayFailureCache {
     private val lock = Any()
+    private val byId = object : LinkedHashMap<String, DisplayFailureByIdEntry>(DISPLAY_FAILURE_CACHE_CAPACITY, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DisplayFailureByIdEntry>?): Boolean =
+            size > DISPLAY_FAILURE_CACHE_CAPACITY
+    }
     private val map = object : LinkedHashMap<DisplayFailureCacheKey, Boolean>(DISPLAY_FAILURE_CACHE_CAPACITY, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<DisplayFailureCacheKey, Boolean>?): Boolean =
             size > DISPLAY_FAILURE_CACHE_CAPACITY
@@ -76,6 +92,22 @@ private object DisplayFailureCache {
 
     fun getOrCompute(activity: ToolActivity, compute: () -> Boolean): Boolean {
         val out = activity.output
+        val input = activity.input
+        synchronized(lock) {
+            val fast = byId[activity.id]
+            if (fast != null &&
+                fast.outputRef === out &&
+                fast.inputRef === input &&
+                fast.kind == activity.kind &&
+                fast.status == activity.status &&
+                fast.title == activity.title &&
+                fast.exitCode == activity.exitCode &&
+                fast.outputIndicatesFailure == activity.outputIndicatesFailure &&
+                fast.failure == activity.failure
+            ) {
+                return fast.result
+            }
+        }
         val key = DisplayFailureCacheKey(
             id = activity.id,
             kind = activity.kind,
@@ -84,16 +116,40 @@ private object DisplayFailureCache {
             exitCode = activity.exitCode,
             outputIndicatesFailure = activity.outputIndicatesFailure,
             failure = activity.failure,
-            inputHash = activity.input?.hashCode() ?: 0,
+            inputHash = input?.hashCode() ?: 0,
             outputLength = out?.length ?: -1,
             outputHash = out?.hashCode() ?: 0,
         )
         synchronized(lock) {
-            map[key]?.let { return it }
+            map[key]?.let { cached ->
+                byId[activity.id] = DisplayFailureByIdEntry(
+                    kind = activity.kind,
+                    status = activity.status,
+                    title = activity.title,
+                    exitCode = activity.exitCode,
+                    outputIndicatesFailure = activity.outputIndicatesFailure,
+                    failure = activity.failure,
+                    inputRef = input,
+                    outputRef = out,
+                    result = cached,
+                )
+                return cached
+            }
         }
         val computed = compute()
         synchronized(lock) {
             map[key] = computed
+            byId[activity.id] = DisplayFailureByIdEntry(
+                kind = activity.kind,
+                status = activity.status,
+                title = activity.title,
+                exitCode = activity.exitCode,
+                outputIndicatesFailure = activity.outputIndicatesFailure,
+                failure = activity.failure,
+                inputRef = input,
+                outputRef = out,
+                result = computed,
+            )
         }
         return computed
     }
@@ -595,6 +651,146 @@ private val pullRequestToolNames = setOf(
 private val agentToolNames = setOf(
     "delegate_task", "task_status", "task_cancel", "t3_workflow", "t3_workflow_stop",
 )
+
+internal data class WorkEntryPresentation(
+    val label: String,
+    val failed: Boolean,
+    val icon: WorkIcon,
+)
+
+/**
+ * Resolves a row's display label, failure state and icon in one pass so `derivedCommandLabel`,
+ * `workAction`, `lifecycle` and `displayFailure` are never evaluated repeatedly for the same entry.
+ */
+internal fun resolveWorkEntryPresentation(
+    activity: ToolActivity,
+    running: Boolean,
+    single: Boolean,
+): WorkEntryPresentation {
+    val failed = activity.displayFailure
+    val lifecycle = activity.lifecycle
+    var commandLabelComputed = false
+    var cachedCommandLabel: CommandLabel? = null
+    fun commandLabelOnce(): CommandLabel? {
+        if (!commandLabelComputed) {
+            cachedCommandLabel = when (lifecycle) {
+                Lifecycle.InProgress, Lifecycle.Declined, Lifecycle.Stopped -> null
+                else -> activity.input?.let { commandLabel(it, failed = failed, exitCode = activity.exitCode) }
+            }
+            commandLabelComputed = true
+        }
+        return cachedCommandLabel
+    }
+
+    var actionComputed = false
+    var cachedAction: WorkAction? = null
+    fun workActionOnce(): WorkAction {
+        if (!actionComputed) {
+            cachedAction = activity.t3Tool?.action ?: when (activity.kind) {
+                "command_execution" -> when (commandLabelOnce()?.action) {
+                    CommandAction.Read -> WorkAction.Read
+                    CommandAction.Search -> WorkAction.CodeSearch
+                    else -> WorkAction.Command
+                }
+                "file_change" -> WorkAction.Edit
+                "file_read", "read" -> WorkAction.Read
+                "file_search" -> WorkAction.CodeSearch
+                "web_search" -> if (grepWord.containsMatchIn(activity.title)) WorkAction.CodeSearch else WorkAction.WebSearch
+                else -> when {
+                    readTitle.matches(activity.title.trim()) || activity.title.startsWith("Read ") || activity.images.any { it.path != null } -> WorkAction.Read
+                    searchToolTitle.matches(activity.title.trim()) || activity.title.startsWith("Searched ") -> WorkAction.CodeSearch
+                    else -> WorkAction.Other
+                }
+            }
+            actionComputed = true
+        }
+        return cachedAction!!
+    }
+
+    fun entryLabelOnce(): String {
+        if (activity.kind == "system_notice") return activity.noticeMessage
+        if (activity.kind == "run_interrupt_request") {
+            if (activity.isRunning) return l10n("Stopping…", "正在请求中断…")
+            val reason = activity.inlineInterruptReason()
+            return if (reason != null) {
+                l10n("Interrupt requested · $reason", "已请求中断 · $reason")
+            } else {
+                l10n("Interrupt requested", "已请求中断")
+            }
+        }
+        if (activity.kind == "run_interrupt_result") {
+            val reason = activity.inlineInterruptReason()
+            return if (reason != null) {
+                l10n("Interrupted · $reason", "已中断 · $reason")
+            } else {
+                l10n("Interrupted", "已中断")
+            }
+        }
+        if (activity.kind == "reasoning") return thoughtPreview(activity.reasoningText).ifBlank { l10n("Thought", "已思考") }
+        t3ToolDisplayName(activity, lifecycle)?.let { return it }
+        val command = activity.input?.takeIf { activity.kind == "command_execution" && it.isNotBlank() }
+        if (command != null) return activity.commandDescription ?: when (lifecycle) {
+            Lifecycle.Declined -> commandStatusLabel(Lifecycle.Declined, command)
+            Lifecycle.Stopped -> commandStatusLabel(Lifecycle.Stopped, command)
+            else -> commandLabelOnce()?.text ?: commandDisplayText(command)
+        }
+        val action = workActionOnce()
+        if (action == WorkAction.CodeSearch || action == WorkAction.WebSearch) searchLabel(activity)?.let { return it }
+        if (action == WorkAction.Read) return activity.readPath?.let { l10n("Read $it", "读取 $it") } ?: l10n("Read file", "读取文件")
+        if (activity.kind == "file_change") activity.fileName?.takeIf { it.isNotBlank() }?.let { return it }
+        activity.meaningfulTitle?.let { title -> return normalizeCompactToolLabel(title).replaceFirstChar { it.uppercaseChar() } }
+        return when (activity.kind) {
+            "command_execution" -> l10n("Command", "命令")
+            "file_change" -> l10n("File change", "文件更改")
+            "file_search" -> l10n("Searched files", "已搜索文件")
+            "web_search" -> l10n("Web search", "网页搜索")
+            else -> normalizeCompactToolLabel(activity.title).replaceFirstChar { it.uppercaseChar() }
+        }
+    }
+
+    val label = when {
+        running && (single || activity.kind == "command_execution") -> {
+            if (activity.kind == "reasoning") thoughtPreview(activity.reasoningText).ifBlank { l10n("Thinking", "思考中") }
+            else {
+                val status = lifecycle.let { if (it == Lifecycle.Failed || it == Lifecycle.Declined || it == Lifecycle.Stopped) it else Lifecycle.InProgress }
+                t3ToolDisplayName(activity, status) ?: run {
+                    val command = activity.input?.trim()?.takeIf { activity.kind == "command_execution" && it.isNotEmpty() }
+                    if (command != null) {
+                        if (status == Lifecycle.InProgress) activity.commandDescription ?: commandStatusLabel(status, command)
+                        else commandStatusLabel(status, command)
+                    } else {
+                        entryLabelOnce()
+                    }
+                }
+            }
+        }
+        single -> {
+            if (activity.kind == "system_notice") activity.noticeMessage
+            else if (activity.kind == "reasoning") thoughtPreview(activity.reasoningText).ifBlank { l10n("Thought", "已思考") }
+            else if (workActionOnce() == WorkAction.Edit) summarizeWorkGroup(listOf(activity)).label
+            else t3ToolDisplayName(activity, lifecycle)
+                ?: if (activity.kind == "web_search") activity.meaningfulTitle?.let(::boundedLabel) ?: l10n("Web search", "网页搜索")
+                else entryLabelOnce()
+        }
+        else -> entryLabelOnce()
+    }
+
+    val icon = when (activity.kind) {
+        "error" -> WorkIcon.Error
+        "reasoning" -> WorkIcon.Reasoning
+        "subagent" -> WorkIcon.Agent
+        "todo_list" -> WorkIcon.Todo
+        "system_notice" -> if (activity.isWarningNotice) WorkIcon.Error else WorkIcon.Notice
+        "run_interrupt_request", "run_interrupt_result" -> WorkIcon.Stop
+        else -> when (activity.t3ToolName) {
+            in pullRequestToolNames -> WorkIcon.PullRequest
+            in agentToolNames -> WorkIcon.Agent
+            else -> workActionOnce().icon
+        }
+    }
+
+    return WorkEntryPresentation(label = label, failed = failed, icon = icon)
+}
 
 internal fun workEntryIcon(activity: ToolActivity): WorkIcon {
     when (activity.kind) {

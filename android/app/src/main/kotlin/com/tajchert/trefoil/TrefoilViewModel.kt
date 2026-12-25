@@ -93,7 +93,6 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
-import kotlinx.coroutines.channels.Channel
 import kotlin.coroutines.coroutineContext
 
 internal const val BACKGROUND_CONNECTION_GRACE_MS = 60_000L
@@ -943,19 +942,6 @@ class TrefoilViewModel internal constructor(
         scheduleThreadReadPersist()
     }
 
-    private fun markVisibleThreadReadIfNeeded() {
-        if (!foreground || !threadShown) return
-        val snapshot = state.value
-        val envId = snapshot.environment?.id ?: return
-        val threadId = snapshot.selectedThreadId ?: return
-        val thread = snapshot.threads.firstOrNull { it.id == threadId } ?: return
-        val serverTs = maxOf(
-            com.tajchert.trefoil.ui.parseThreadTimestampMillis(thread.latestRunCompletedAt),
-            com.tajchert.trefoil.ui.parseThreadTimestampMillis(thread.updatedAt),
-        )
-        if (serverTs > 0L) markThreadRead(envId, threadId, serverTs)
-    }
-
     fun dismissInboxOpenError() {
         _inboxOpenError.value = null
     }
@@ -1534,34 +1520,14 @@ class TrefoilViewModel internal constructor(
     private val shellCacheRead = mutableSetOf<String>()
     /** Machines whose cache read is running. Main thread. */
     private val shellCacheReading = mutableSetOf<String>()
-    /** Encrypted snapshots of the most recently viewed threads for 0ms cold-start / reopen rendering. */
+    /** Legacy snapshot store retained only to clear stale files when an environment is removed/forgotten. */
     private val threadSnapshotStore = EncryptedThreadSnapshotStore.get(application)
-    private data class ThreadSnapshotSaveRequest(val environmentId: String, val threadId: String, val generation: Long)
-    private val threadSnapshotSaveChannel = Channel<ThreadSnapshotSaveRequest>(Channel.CONFLATED)
-    private val threadSnapshotGeneration = AtomicLong(0L)
-    @Volatile private var lastObservedSnapshotTarget: Pair<String, String>? = null
-    private val restoredThreadSnapshots = mutableSetOf<Pair<String, String>>()
-
-    private fun restoreThreadSnapshotInBackground(environmentId: String, threadId: String) {
-        val key = environmentId to threadId
-        if (!restoredThreadSnapshots.add(key)) return
-        viewModelScope.launch {
-            try {
-                val payload = withContext(Dispatchers.IO) { threadSnapshotStore.read(environmentId, threadId) } ?: return@launch
-                withContext(Dispatchers.Default) { client.restoreThreadSnapshot(environmentId, threadId, payload) }
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { /* Best-effort local snapshot restore. */ }
-        }
-    }
 
     init {
         // The cold start shows the last-used machine's cached rows as soon as they and the vault are loaded; nothing waits
         // for the file (see [readShellCacheInBackground]).
         prefs.getString(LAST_ENVIRONMENT, null)?.let { envId ->
             readShellCacheInBackground(envId)
-            prefs.getString("$LAST_THREAD_PREFIX$envId", null)?.let { threadId ->
-                restoreThreadSnapshotInBackground(envId, threadId)
-            }
         }
     }
 
@@ -1572,41 +1538,6 @@ class TrefoilViewModel internal constructor(
                 val savedIds = _environments.value.mapTo(HashSet()) { it.id }
                 shellCacheWriter.retainOnly(savedIds)
                 threadDiskCache.retainOnly(savedIds)
-            }
-        }
-        // Persist the active thread's lightweight bounded projection off-thread (debounced 1.5s) for instant cold-start reopen.
-        viewModelScope.launch(Dispatchers.Default) {
-            for (first in threadSnapshotSaveChannel) {
-                var latest = first
-                while (true) {
-                    delay(THREAD_SNAPSHOT_SAVE_DEBOUNCE_MS)
-                    val newer = threadSnapshotSaveChannel.tryReceive().getOrNull()
-                    if (newer != null) {
-                        latest = newer
-                        continue
-                    }
-                    break
-                }
-                if (threadSnapshotGeneration.get() != latest.generation) continue
-                if (_environments.value.none { it.id == latest.environmentId }) continue
-                val bytes = runCatching { client.exportThreadSnapshot(latest.environmentId, latest.threadId) }.getOrNull() ?: continue
-                if (threadSnapshotGeneration.get() != latest.generation) continue
-                if (_environments.value.none { it.id == latest.environmentId }) continue
-                threadSnapshotStore.writeAsync(latest.environmentId, latest.threadId, bytes)
-            }
-        }
-        viewModelScope.launch {
-            clientSlot.threadSnapshotUpdated.collect { target ->
-                val (environmentId, threadId) = target
-                if (_environments.value.none { it.id == environmentId }) return@collect
-                if (lastObservedSnapshotTarget != target) {
-                    lastObservedSnapshotTarget = target
-                    val prefKey = "$LAST_THREAD_PREFIX$environmentId"
-                    if (prefs.getString(prefKey, null) != threadId) {
-                        prefs.edit().putString(prefKey, threadId).apply()
-                    }
-                }
-                threadSnapshotSaveChannel.trySend(ThreadSnapshotSaveRequest(environmentId, threadId, threadSnapshotGeneration.get()))
             }
         }
         // Only synchronized shell state is cached: a checkpoint schedules a write, and a dropped connection writes the
@@ -1795,12 +1726,10 @@ class TrefoilViewModel internal constructor(
         _environments.value = stored
         // A forgotten machine, or a new pairing over a vault never readable here: its rows must not stay on the device.
         if (removed || newPairing) {
-            threadSnapshotGeneration.incrementAndGet()
             val savedIds = stored.mapTo(HashSet()) { it.id }
             shellCacheWriter.retainOnly(savedIds)
             threadDiskCache.retainOnly(savedIds)
             removedIds.forEach { id ->
-                if (lastObservedSnapshotTarget?.first == id) lastObservedSnapshotTarget = null
                 threadSnapshotStore.clearAsync(id)
                 prefs.edit().remove("$LAST_THREAD_PREFIX$id").apply()
             }
@@ -2263,9 +2192,16 @@ class TrefoilViewModel internal constructor(
         dropPendingOpen()
         clearDraft()
         val originEnvId = state.value.environment?.id
+        // Synchronous in-memory cache fast path: populates selectedThreadId and cached messages on frame 0.
+        clientSlot.trySelectCachedThread(id)
         originEnvId?.let { envId ->
-            prefs.edit().putString("$LAST_THREAD_PREFIX$envId", id).apply()
-            restoreThreadSnapshotInBackground(envId, id)
+            viewModelScope.launch(Dispatchers.IO) {
+                if (selectThreadIntentSeq.get() != intentSeq) return@launch
+                val prefKey = "$LAST_THREAD_PREFIX$envId"
+                if (prefs.getString(prefKey, null) != id) {
+                    prefs.edit().putString(prefKey, id).apply()
+                }
+            }
         }
         selectThreadJob = viewModelScope.launch {
             _notice.value = null
@@ -3466,10 +3402,8 @@ class TrefoilViewModel internal constructor(
         }
     }
     fun forget(environment: SavedEnvironment) = action("Could not remove saved credentials.") {
-        // Before anything suspends: a cache read or debounced snapshot write for this machine is cancelled immediately.
+        // Before anything suspends: a cache read for this machine is cancelled immediately.
         shellCacheRead += environment.id
-        threadSnapshotGeneration.incrementAndGet()
-        if (lastObservedSnapshotTarget?.first == environment.id) lastObservedSnapshotTarget = null
         threadSnapshotStore.clearAsync(environment.id)
         purgeWatchCacheForEnvironment(environment.id)
         val envPrefix = "${environment.id}:"
@@ -3524,7 +3458,7 @@ class TrefoilViewModel internal constructor(
     }
     private var threadShown = false
     /** The conversation is on screen (reported by the UI); a visit is recorded only while it is shown in the foreground. */
-    fun setThreadShown(shown: Boolean) { threadShown = shown; updateThreadViewing(); agentAlerts.setThreadShown(shown); if (shown) markVisibleThreadReadIfNeeded() }
+    fun setThreadShown(shown: Boolean) { threadShown = shown; updateThreadViewing(); agentAlerts.setThreadShown(shown) }
     private fun updateThreadViewing() = client.setThreadViewing(foreground && threadShown)
     /** The device's `html_render` palette (null when the UI leaves); the client sends it only for servers that advertise `htmlPreviewTheme`. */
     fun setHtmlPreviewTheme(theme: HtmlPreviewTheme?) = client.setHtmlPreviewTheme(theme)
@@ -3572,7 +3506,6 @@ class TrefoilViewModel internal constructor(
         val epoch = connectionEpoch
         backgroundDisconnectJob?.cancel()
         if (_noBackgroundMode.value) {
-            threadSnapshotGeneration.incrementAndGet()
             backgroundDisconnectJob = viewModelScope.launch(Dispatchers.Main) {
                 connectionMutex.withLock {
                     if (!foreground && epoch == connectionEpoch) {
@@ -4026,7 +3959,6 @@ class TrefoilViewModel internal constructor(
         const val THREAD_READ_WATERMARKS_KEY = "thread_read_watermarks"
         const val THREAD_RECENT_PROMOTIONS_KEY = "thread_recent_promotions"
         const val THREAD_ICON_PREFIX = "thread_icon_"
-        const val THREAD_SNAPSHOT_SAVE_DEBOUNCE_MS = 1_500L
         const val KEEP_CONNECTED = "keepConnectedInBackground"
         const val NO_BACKGROUND_MODE = "noBackgroundMode"
         const val WATCH_HIGH_REFRESH_RATE = "watchHighRefreshRate"

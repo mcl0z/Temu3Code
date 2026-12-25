@@ -34,12 +34,15 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layout
+import com.tajchert.trefoil.ui.platform.platformScreenWidthDp
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
@@ -716,7 +719,14 @@ internal object InlineAnnotatedCache {
         val fontWeightOffset: Int = 0,
     )
 
-    internal data class LinkSpan(val start: Int, val end: Int, val url: String)
+    internal data class LinkSpan(
+        val start: Int,
+        val end: Int,
+        val url: String,
+        val isSafe: Boolean = true,
+        val fallbackCodeLabel: String? = null,
+        val fallbackLabelHasSyntax: Boolean = false,
+    )
 
     internal class Template(
         val annotated: AnnotatedString,
@@ -749,22 +759,61 @@ internal object InlineAnnotatedCache {
     }
 }
 
+private fun tonedInlineCodeStyle(
+    raw: String,
+    c: TrefoilColors,
+    codeSize: TextUnit,
+    codeBg: Color,
+    codeFont: FontFamily,
+    mutedTone: Boolean,
+): SpanStyle {
+    val base = inlineCodeSpanStyle(raw, c, codeSize, codeBg, codeFont)
+    return if (!mutedTone) base else base.copy(
+        color = base.color.copy(alpha = base.color.alpha * 0.78f),
+        background = if (base.background != Color.Transparent) base.background.copy(alpha = base.background.alpha * 0.72f) else base.background,
+    )
+}
+
 private fun attachInlineLinks(
     template: InlineAnnotatedCache.Template,
-    accent: Color,
+    c: TrefoilColors,
+    codeSize: TextUnit,
+    codeBg: Color,
+    codeFont: FontFamily,
+    mutedTone: Boolean,
+    files: FileLinks?,
     onLink: (String) -> Unit,
-): AnnotatedString {
+): AnnotatedString? {
     if (template.links.isEmpty()) return template.annotated
-    val linkStyle = TextLinkStyles(SpanStyle(color = accent))
-    return AnnotatedString.Builder(template.annotated).apply {
-        for (link in template.links) {
-            addLink(
+    val linkStyle = TextLinkStyles(SpanStyle(color = c.accent))
+    val builder = AnnotatedString.Builder(template.annotated)
+    for (link in template.links) {
+        if (link.isSafe) {
+            builder.addLink(
                 LinkAnnotation.Clickable(link.url, linkStyle) { onLink(link.url) },
                 start = link.start,
                 end = link.end,
             )
+        } else {
+            val file = files?.resolve?.invoke(link.url)
+            // A file link opens in the app; it never reaches [onLink], which hands links to the platform.
+            if (file != null) {
+                builder.addLink(
+                    LinkAnnotation.Clickable(file, linkStyle) { files.open(file) },
+                    start = link.start,
+                    end = link.end,
+                )
+            } else if (link.fallbackCodeLabel != null) {
+                if (link.fallbackLabelHasSyntax) return null
+                builder.addStyle(
+                    tonedInlineCodeStyle(link.fallbackCodeLabel, c, codeSize, codeBg, codeFont, mutedTone),
+                    start = link.start,
+                    end = link.end,
+                )
+            }
         }
-    }.toAnnotatedString()
+    }
+    return builder.toAnnotatedString()
 }
 
 private fun AnnotatedString.Builder.appendInline(
@@ -782,13 +831,8 @@ private fun AnnotatedString.Builder.appendInline(
         append(text)
         return
     }
-    fun tonedCodeStyle(raw: String): SpanStyle {
-        val base = inlineCodeSpanStyle(raw, c, codeSize, codeBg, codeFont)
-        return if (!mutedTone) base else base.copy(
-            color = base.color.copy(alpha = base.color.alpha * 0.78f),
-            background = if (base.background != Color.Transparent) base.background.copy(alpha = base.background.alpha * 0.72f) else base.background,
-        )
-    }
+    fun tonedCodeStyle(raw: String): SpanStyle =
+        tonedInlineCodeStyle(raw, c, codeSize, codeBg, codeFont, mutedTone)
     fun recordOrAppendLink(url: String, content: AnnotatedString.Builder.() -> Unit) {
         if (linkRanges != null) {
             val start = length
@@ -814,6 +858,24 @@ private fun AnnotatedString.Builder.appendInline(
                 val url = unwrapLinkDestination((g[4] ?: g[5])!!.value)
                 if (isSafeLink(url)) {
                     recordOrAppendLink(url) { inner(label) }
+                } else if (linkRanges != null) {
+                    // Defer file-link resolution to materialize() so every paragraph reuses the parsed cache template.
+                    val fallbackAsCode = url.startsWith("/") || url.startsWith("file://", true) || (label.contains('.') && fileExtensionPattern.matches(label.trim()))
+                    val start = length
+                    inner(label)
+                    val end = length
+                    if (end > start) {
+                        linkRanges.add(
+                            InlineAnnotatedCache.LinkSpan(
+                                start = start,
+                                end = end,
+                                url = url,
+                                isSafe = false,
+                                fallbackCodeLabel = if (fallbackAsCode) label else null,
+                                fallbackLabelHasSyntax = fallbackAsCode && hasInlineSyntax(label),
+                            ),
+                        )
+                    }
                 } else {
                     val file = files?.resolve?.invoke(url)
                     // A file link opens in the app; it never reaches [onLink], which hands links to the platform.
@@ -875,9 +937,7 @@ private fun rememberInline(
     val codeFontHash = remember(codeFont) { codeFont.hashCode() }
     return remember(text, paletteHash, codeSizeSp, codeBgArgb, codeFontHash, mutedTone, weightOffset, files) {
         val openLink: (String) -> Unit = { url -> runCatching { currentUri.openUri(url) } }
-        // Bypass the shared inline template cache when file links could resolve differently per conversation.
-        val mayContainFileLinks = files != null && text.contains("](")
-        val cacheKey = if (!mayContainFileLinks && text.length <= INLINE_ANNOTATED_CACHE_MAX_LENGTH) {
+        val cacheKey = if (text.length <= INLINE_ANNOTATED_CACHE_MAX_LENGTH) {
             InlineAnnotatedCache.Key(
                 text = text,
                 paletteHash = paletteHash,
@@ -891,41 +951,40 @@ private fun rememberInline(
             null
         }
         if (cacheKey != null) {
-            InlineAnnotatedCache.getTemplate(cacheKey)?.let { cached ->
-                return@remember attachInlineLinks(cached, c.accent, openLink)
+            val template = InlineAnnotatedCache.getTemplate(cacheKey) ?: run {
+                val links = mutableListOf<InlineAnnotatedCache.LinkSpan>()
+                val base = buildAnnotatedString {
+                    appendInline(
+                        text = text,
+                        c = c,
+                        codeSize = codeSize,
+                        codeBg = codeBg,
+                        codeFont = codeFont,
+                        mutedTone = mutedTone,
+                        linkRanges = links,
+                        onLink = {},
+                    )
+                }
+                InlineAnnotatedCache.Template(
+                    annotated = base,
+                    links = if (links.isEmpty()) emptyList() else links,
+                ).also { InlineAnnotatedCache.putTemplate(cacheKey, it) }
             }
-            val links = mutableListOf<InlineAnnotatedCache.LinkSpan>()
-            val base = buildAnnotatedString {
-                appendInline(
-                    text = text,
-                    c = c,
-                    codeSize = codeSize,
-                    codeBg = codeBg,
-                    codeFont = codeFont,
-                    mutedTone = mutedTone,
-                    linkRanges = links,
-                    onLink = {},
-                )
+            attachInlineLinks(template, c, codeSize, codeBg, codeFont, mutedTone, files, openLink)?.let {
+                return@remember it
             }
-            val template = InlineAnnotatedCache.Template(
-                annotated = base,
-                links = if (links.isEmpty()) emptyList() else links,
+        }
+        buildAnnotatedString {
+            appendInline(
+                text = text,
+                c = c,
+                codeSize = codeSize,
+                codeBg = codeBg,
+                codeFont = codeFont,
+                mutedTone = mutedTone,
+                files = files,
+                onLink = openLink,
             )
-            InlineAnnotatedCache.putTemplate(cacheKey, template)
-            attachInlineLinks(template, c.accent, openLink)
-        } else {
-            buildAnnotatedString {
-                appendInline(
-                    text = text,
-                    c = c,
-                    codeSize = codeSize,
-                    codeBg = codeBg,
-                    codeFont = codeFont,
-                    mutedTone = mutedTone,
-                    files = files,
-                    onLink = openLink,
-                )
-            }
         }
     }
 }
@@ -1055,9 +1114,25 @@ private fun MdNodeView(
         is MdNode.Paragraph -> Text(rememberOptionalTailText(rememberInline(node.text, codeSize = codeSizeSp.sp, mutedTone = mutedTone), trackTail, tailFadeActive, bodyColor), prose, style = bodyStyle, color = bodyColor)
         is MdNode.Image -> MdImage(node, prose)
         MdNode.Rule -> Box(prose.fillMaxWidth().padding(vertical = 4.dp).height(1.dp).background(c.line))
-        is MdNode.Quote -> Row(prose.height(IntrinsicSize.Min)) {
-            Box(Modifier.width(3.dp).fillMaxHeight().background(c.line, RoundedCornerShape(2.dp)))
-            Text(rememberOptionalTailText(rememberInline(node.text, codeSize = codeSizeSp.sp, mutedTone = mutedTone), trackTail, tailFadeActive, quoteColor), Modifier.padding(start = 12.dp), style = bodyStyle, color = quoteColor)
+        is MdNode.Quote -> {
+            val barColor = c.line
+            Text(
+                rememberOptionalTailText(rememberInline(node.text, codeSize = codeSizeSp.sp, mutedTone = mutedTone), trackTail, tailFadeActive, quoteColor),
+                prose
+                    .drawBehind {
+                        val barWidth = 3.dp.toPx()
+                        val radius = 2.dp.toPx()
+                        drawRoundRect(
+                            color = barColor,
+                            topLeft = Offset.Zero,
+                            size = Size(barWidth, size.height),
+                            cornerRadius = CornerRadius(radius, radius),
+                        )
+                    }
+                    .padding(start = 15.dp),
+                style = bodyStyle,
+                color = quoteColor,
+            )
         }
         is MdNode.ListBlock -> Column(prose, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             node.items.forEachIndexed { itemIndex, item ->
@@ -1392,7 +1467,12 @@ private const val TABLE_COLLAPSE_THRESHOLD = 14
 private const val TABLE_COLLAPSED_ROWS = 12
 private val TableOuterShape = RoundedCornerShape(10.dp)
 
+private class TableAvailableWidthHolder {
+    var available: Int = Constraints.Infinity
+}
+
 private class TableMeasureCache {
+    var lastAvailable: Int = -1
     var naturalWidths: IntArray? = null
     var widths: IntArray? = null
     var heights: IntArray? = null
@@ -1490,246 +1570,261 @@ private fun MdTable(
         }
     }
 
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val available = constraints.maxWidth
-        val compactHeader = maxWidth < 360.dp
-        val currentDensity = LocalDensity.current
-        val codeFont = LocalCodeFontFamily.current
-        val codeFontSizeSp = LocalCodeFontSizeSp.current
-        val cacheKey = if (streaming) table.header else table
-        val measureCache = remember(cacheKey, cols, wide, available, currentDensity, codeFont, codeFontSizeSp) { TableMeasureCache() }
+    val compactHeader = !wide && platformScreenWidthDp() < 360
+    val currentDensity = LocalDensity.current
+    val codeFont = LocalCodeFontFamily.current
+    val codeFontSizeSp = LocalCodeFontSizeSp.current
+    val cacheKey = if (streaming) table.header else table
+    val widthHolder = remember { TableAvailableWidthHolder() }
+    val measureCache = remember(cacheKey, cols, wide, currentDensity, codeFont, codeFontSizeSp) { TableMeasureCache() }
 
-        Column(
-            Modifier
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(c.s1.copy(alpha = 0.32f))
+            .border(1.dp, c.line, shape),
+    ) {
+        Row(
+            modifier = Modifier
                 .fillMaxWidth()
-                .clip(shape)
-                .background(c.s1.copy(alpha = 0.32f))
-                .border(1.dp, c.line, shape),
+                .background(c.s2.copy(alpha = 0.58f))
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(c.s2.copy(alpha = 0.58f))
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = tr("Table", "表格"),
-                        style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
-                        color = c.text,
-                        maxLines = 1,
-                    )
-                    Text(
-                        text = tr("${table.rows.size}×$cols", "${table.rows.size}行×${cols}列"),
-                        style = TrefoilType.mono.copy(fontSize = 11.sp),
-                        color = c.muted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                CodeHeaderActionButton(
-                    icon = if (copiedKind == "aligned") TfIcons.Check else Icons.Default.ContentCopy,
-                    label = if (compactHeader) tr("Text", "文本") else tr("Aligned", "对齐文本"),
-                    selected = copiedKind == "aligned",
-                    onClick = {
-                        clipboard.setText(AnnotatedString(formatMarkdownTableAsAlignedText(table)))
-                        copiedKind = "aligned"
-                    },
+                Text(
+                    text = tr("Table", "表格"),
+                    style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                    color = c.text,
+                    maxLines = 1,
                 )
-                CodeHeaderActionButton(
-                    icon = if (copiedKind == "gfm") TfIcons.Check else Icons.Default.ContentCopy,
-                    label = if (compactHeader) "MD" else "Markdown",
-                    selected = copiedKind == "gfm",
-                    onClick = {
-                        clipboard.setText(AnnotatedString(formatMarkdownTableAsGfm(table)))
-                        copiedKind = "gfm"
-                    },
+                Text(
+                    text = tr("${table.rows.size}×$cols", "${table.rows.size}行×${cols}列"),
+                    style = TrefoilType.mono.copy(fontSize = 11.sp),
+                    color = c.muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-            Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
-            Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                Layout(content = {
-                    for (r in 0 until rowCount) key(r) {
-                        for (col in 0 until cols) {
-                            val header = r == 0
-                            val raw = if (header) table.header[col] else table.rows[r - 1][col]
-                            val align = table.align.getOrElse(col) { MdAlign.Start }
-                            MdTableCell(
-                                raw = raw,
-                                header = header,
-                                stripedRow = !header && r % 2 == 0,
-                                align = align,
-                                lastCol = col == cols - 1,
-                                lastRow = r == rowCount - 1,
-                                cellStyle = cellStyle,
-                                resolvedCellColor = resolvedCellColor,
-                                mutedTone = mutedTone,
-                            )
+            CodeHeaderActionButton(
+                icon = if (copiedKind == "aligned") TfIcons.Check else Icons.Default.ContentCopy,
+                label = if (compactHeader) tr("Text", "文本") else tr("Aligned", "对齐文本"),
+                selected = copiedKind == "aligned",
+                onClick = {
+                    clipboard.setText(AnnotatedString(formatMarkdownTableAsAlignedText(table)))
+                    copiedKind = "aligned"
+                },
+            )
+            CodeHeaderActionButton(
+                icon = if (copiedKind == "gfm") TfIcons.Check else Icons.Default.ContentCopy,
+                label = if (compactHeader) "MD" else "Markdown",
+                selected = copiedKind == "gfm",
+                onClick = {
+                    clipboard.setText(AnnotatedString(formatMarkdownTableAsGfm(table)))
+                    copiedKind = "gfm"
+                },
+            )
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
+        // Capture available pixel width before horizontalScroll replaces maxWidth with Constraints.Infinity.
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .layout { measurable, constraints ->
+                    widthHolder.available = constraints.maxWidth
+                    val placeable = measurable.measure(constraints)
+                    layout(placeable.width, placeable.height) {
+                        placeable.placeRelative(0, 0)
+                    }
+                }
+                .horizontalScroll(rememberScrollState()),
+        ) {
+            Layout(content = {
+                for (r in 0 until rowCount) key(r) {
+                    for (col in 0 until cols) {
+                        val header = r == 0
+                        val raw = if (header) table.header[col] else table.rows[r - 1][col]
+                        val align = table.align.getOrElse(col) { MdAlign.Start }
+                        MdTableCell(
+                            raw = raw,
+                            header = header,
+                            stripedRow = !header && r % 2 == 0,
+                            align = align,
+                            lastCol = col == cols - 1,
+                            lastRow = r == rowCount - 1,
+                            cellStyle = cellStyle,
+                            resolvedCellColor = resolvedCellColor,
+                            mutedTone = mutedTone,
+                        )
+                    }
+                }
+            }) { measurables, layoutConstraints ->
+                val available = if (layoutConstraints.hasBoundedWidth) layoutConstraints.maxWidth else widthHolder.available
+                val availableChanged = measureCache.lastAvailable != available
+                val prevNatural = measureCache.naturalWidths
+                val prevWidths = measureCache.widths
+                val prevHeights = measureCache.heights
+                val prevRowCount = measureCache.rowCount
+                val prevRows = measureCache.lastRows
+                val canIncremental = streaming &&
+                    !availableChanged &&
+                    measureCache.measuredStreaming &&
+                    prevNatural != null &&
+                    prevWidths != null &&
+                    prevHeights != null &&
+                    prevNatural.size == cols &&
+                    prevWidths.size == cols &&
+                    prevRowCount > 0 &&
+                    rowCount >= prevRowCount
+
+                val widths: IntArray
+                val heights: IntArray
+                if (canIncremental) {
+                    var dirtyStartRow = prevRowCount
+                    val checkCount = minOf(prevRows.size, visibleDataRowCount)
+                    for (i in 0 until checkCount) {
+                        if (prevRows[i] !== table.rows[i] && prevRows[i] != table.rows[i]) {
+                            dirtyStartRow = i + 1
+                            break
                         }
                     }
-                }) { measurables, _ ->
-                    val prevNatural = measureCache.naturalWidths
-                    val prevWidths = measureCache.widths
-                    val prevHeights = measureCache.heights
-                    val prevRowCount = measureCache.rowCount
-                    val prevRows = measureCache.lastRows
-                    val canIncremental = streaming &&
-                        measureCache.measuredStreaming &&
-                        prevNatural != null &&
-                        prevWidths != null &&
-                        prevHeights != null &&
-                        prevNatural.size == cols &&
-                        prevWidths.size == cols &&
-                        prevRowCount > 0 &&
-                        rowCount >= prevRowCount
-
-                    val widths: IntArray
-                    val heights: IntArray
-                    if (canIncremental) {
-                        var dirtyStartRow = prevRowCount
-                        val checkCount = minOf(prevRows.size, visibleDataRowCount)
-                        for (i in 0 until checkCount) {
-                            if (prevRows[i] !== table.rows[i] && prevRows[i] != table.rows[i]) {
-                                dirtyStartRow = i + 1
-                                break
-                            }
-                        }
-                        if (dirtyStartRow >= rowCount && prevRowCount == rowCount) {
-                            widths = prevWidths!!
-                            heights = prevHeights!!
-                        } else {
-                            val minW = TableMinColumn.roundToPx()
-                            val maxW = tableMaxColumnPx(wide, available, density).coerceAtLeast(minW)
-                            val updatedNatural = prevNatural!!.copyOf()
-                            var naturalChanged = false
-                            for (col in 0 until cols) {
-                                var colMax = updatedNatural[col]
-                                for (r in dirtyStartRow until rowCount) {
-                                    val w = measurables[r * cols + col].maxIntrinsicWidth(Int.MAX_VALUE).coerceIn(minW, maxW)
-                                    if (w > colMax) colMax = w
-                                }
-                                if (colMax > updatedNatural[col]) {
-                                    updatedNatural[col] = colMax
-                                    naturalChanged = true
-                                }
-                            }
-                            val fitted = if (!naturalChanged) {
-                                prevWidths!!
-                            } else if (available == Constraints.Infinity || updatedNatural.sum() <= available) {
-                                expandTableColumnWidthsToFill(updatedNatural, available)
-                            } else {
-                                // Streaming tables always skip expensive per-cell minIntrinsicWidth scans.
-                                val tightest = IntArray(cols) { col -> minW.coerceAtMost(updatedNatural[col]) }
-                                tableColumnWidths(updatedNatural, tightest, available)
-                            }
-                            val widthsChanged = naturalChanged && !fitted.contentEquals(prevWidths!!)
-                            val updatedHeights = if (!widthsChanged && prevHeights!!.size >= dirtyStartRow) {
-                                IntArray(rowCount) { r ->
-                                    if (r < dirtyStartRow) prevHeights[r]
-                                    else (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(fitted[col]) }
-                                }
-                            } else if (widthsChanged) {
-                                IntArray(rowCount) { r ->
-                                    (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(fitted[col]) }
-                                }
-                            } else {
-                                IntArray(rowCount) { r ->
-                                    if (r < prevHeights!!.size) prevHeights[r]
-                                    else (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(fitted[col]) }
-                                }
-                            }
-                            measureCache.naturalWidths = updatedNatural
-                            measureCache.widths = fitted
-                            measureCache.heights = updatedHeights
-                            measureCache.rowCount = rowCount
-                            measureCache.lastRows = if (isCollapsed) table.rows.take(visibleDataRowCount) else table.rows
-                            measureCache.measuredStreaming = true
-                            widths = fitted
-                            heights = updatedHeights
-                        }
-                    } else if (!streaming && prevWidths != null && prevHeights != null && prevWidths.size == cols && prevRowCount == rowCount) {
-                        widths = prevWidths
-                        heights = prevHeights
+                    if (dirtyStartRow >= rowCount && prevRowCount == rowCount) {
+                        widths = prevWidths!!
+                        heights = prevHeights!!
                     } else {
                         val minW = TableMinColumn.roundToPx()
                         val maxW = tableMaxColumnPx(wide, available, density).coerceAtLeast(minW)
-                        val natural = IntArray(cols) { col ->
-                            (0 until rowCount).maxOf { r -> measurables[r * cols + col].maxIntrinsicWidth(Int.MAX_VALUE) }.coerceIn(minW, maxW)
-                        }
-                        val fitted = if (available == Constraints.Infinity || natural.sum() <= available) {
-                            expandTableColumnWidthsToFill(natural, available)
-                        } else {
-                            // Streaming tables always skip minIntrinsicWidth scans; large settled tables skip past threshold.
-                            val tightest = if (streaming || rowCount * cols > TABLE_SKIP_MIN_INTRINSIC_CELLS) {
-                                IntArray(cols) { col -> minW.coerceAtMost(natural[col]) }
-                            } else {
-                                IntArray(cols) { col ->
-                                    (0 until rowCount).maxOf { r -> measurables[r * cols + col].minIntrinsicWidth(Int.MAX_VALUE) }.coerceIn(minW, natural[col])
-                                }
+                        val updatedNatural = prevNatural!!.copyOf()
+                        var naturalChanged = false
+                        for (col in 0 until cols) {
+                            var colMax = updatedNatural[col]
+                            for (r in dirtyStartRow until rowCount) {
+                                val w = measurables[r * cols + col].maxIntrinsicWidth(Int.MAX_VALUE).coerceIn(minW, maxW)
+                                if (w > colMax) colMax = w
                             }
-                            tableColumnWidths(natural, tightest, available)
+                            if (colMax > updatedNatural[col]) {
+                                updatedNatural[col] = colMax
+                                naturalChanged = true
+                            }
                         }
-                        val measuredHeights = IntArray(rowCount) { r ->
-                            (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(fitted[col]) }
+                        val fitted = if (!naturalChanged) {
+                            prevWidths!!
+                        } else if (available == Constraints.Infinity || updatedNatural.sum() <= available) {
+                            expandTableColumnWidthsToFill(updatedNatural, available)
+                        } else {
+                            // Streaming tables always skip expensive per-cell minIntrinsicWidth scans.
+                            val tightest = IntArray(cols) { col -> minW.coerceAtMost(updatedNatural[col]) }
+                            tableColumnWidths(updatedNatural, tightest, available)
                         }
-                        measureCache.naturalWidths = natural
+                        val widthsChanged = naturalChanged && !fitted.contentEquals(prevWidths!!)
+                        val updatedHeights = if (!widthsChanged && prevHeights!!.size >= dirtyStartRow) {
+                            IntArray(rowCount) { r ->
+                                if (r < dirtyStartRow) prevHeights[r]
+                                else (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(fitted[col]) }
+                            }
+                        } else if (widthsChanged) {
+                            IntArray(rowCount) { r ->
+                                (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(fitted[col]) }
+                            }
+                        } else {
+                            IntArray(rowCount) { r ->
+                                if (r < prevHeights!!.size) prevHeights[r]
+                                else (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(fitted[col]) }
+                            }
+                        }
+                        measureCache.lastAvailable = available
+                        measureCache.naturalWidths = updatedNatural
                         measureCache.widths = fitted
-                        measureCache.heights = measuredHeights
+                        measureCache.heights = updatedHeights
                         measureCache.rowCount = rowCount
                         measureCache.lastRows = if (isCollapsed) table.rows.take(visibleDataRowCount) else table.rows
-                        measureCache.measuredStreaming = streaming
+                        measureCache.measuredStreaming = true
                         widths = fitted
-                        heights = measuredHeights
+                        heights = updatedHeights
                     }
-                    val placeables = measurables.mapIndexed { index, m -> m.measure(Constraints.fixed(widths[index % cols], heights[index / cols])) }
-                    layout(widths.sum(), heights.sum()) {
-                        var y = 0
-                        for (r in 0 until rowCount) {
-                            var x = 0
-                            for (col in 0 until cols) { placeables[r * cols + col].placeRelative(x, y); x += widths[col] }
-                            y += heights[r]
+                } else if (!streaming && !availableChanged && prevWidths != null && prevHeights != null && prevWidths.size == cols && prevRowCount == rowCount) {
+                    widths = prevWidths
+                    heights = prevHeights
+                } else {
+                    val minW = TableMinColumn.roundToPx()
+                    val maxW = tableMaxColumnPx(wide, available, density).coerceAtLeast(minW)
+                    val natural = IntArray(cols) { col ->
+                        (0 until rowCount).maxOf { r -> measurables[r * cols + col].maxIntrinsicWidth(Int.MAX_VALUE) }.coerceIn(minW, maxW)
+                    }
+                    val fitted = if (available == Constraints.Infinity || natural.sum() <= available) {
+                        expandTableColumnWidthsToFill(natural, available)
+                    } else {
+                        // Streaming tables always skip minIntrinsicWidth scans; large settled tables skip past threshold.
+                        val tightest = if (streaming || rowCount * cols > TABLE_SKIP_MIN_INTRINSIC_CELLS) {
+                            IntArray(cols) { col -> minW.coerceAtMost(natural[col]) }
+                        } else {
+                            IntArray(cols) { col ->
+                                (0 until rowCount).maxOf { r -> measurables[r * cols + col].minIntrinsicWidth(Int.MAX_VALUE) }.coerceIn(minW, natural[col])
+                            }
                         }
+                        tableColumnWidths(natural, tightest, available)
+                    }
+                    val measuredHeights = IntArray(rowCount) { r ->
+                        (0 until cols).maxOf { col -> measurables[r * cols + col].maxIntrinsicHeight(fitted[col]) }
+                    }
+                    measureCache.lastAvailable = available
+                    measureCache.naturalWidths = natural
+                    measureCache.widths = fitted
+                    measureCache.heights = measuredHeights
+                    measureCache.rowCount = rowCount
+                    measureCache.lastRows = if (isCollapsed) table.rows.take(visibleDataRowCount) else table.rows
+                    measureCache.measuredStreaming = streaming
+                    widths = fitted
+                    heights = measuredHeights
+                }
+                val placeables = measurables.mapIndexed { index, m -> m.measure(Constraints.fixed(widths[index % cols], heights[index / cols])) }
+                layout(widths.sum(), heights.sum()) {
+                    var y = 0
+                    for (r in 0 until rowCount) {
+                        var x = 0
+                        for (col in 0 until cols) { placeables[r * cols + col].placeRelative(x, y); x += widths[col] }
+                        y += heights[r]
                     }
                 }
             }
-            if (shouldCollapse) {
-                Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
-                val chevronRotation = animateFloatAsState(
-                    targetValue = if (expanded) 180f else 0f,
-                    animationSpec = tween(durationMillis = if (animationsOff) 0 else 180, easing = ComposerEmphasizedDecelerate),
-                    label = "table-collapse-chevron",
-                )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 36.dp)
-                        .background(c.s2.copy(alpha = 0.4f))
-                        .handPointer()
-                        .clickable(role = Role.Button) { expanded = !expanded }
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val toggleText = if (expanded) {
-                        tr("Collapse table", "收起表格")
-                    } else {
-                        tr("Show $hiddenRowCount more rows", "展开剩余 $hiddenRowCount 行")
-                    }
-                    Text(toggleText, style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.accent)
-                    Spacer(Modifier.width(4.dp))
-                    Icon(
-                        imageVector = TfIcons.ChevronDown,
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp).graphicsLayer { rotationZ = chevronRotation.value },
-                        tint = c.accent,
-                    )
+        }
+        if (shouldCollapse) {
+            Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
+            val chevronRotation = animateFloatAsState(
+                targetValue = if (expanded) 180f else 0f,
+                animationSpec = tween(durationMillis = if (animationsOff) 0 else 180, easing = ComposerEmphasizedDecelerate),
+                label = "table-collapse-chevron",
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 36.dp)
+                    .background(c.s2.copy(alpha = 0.4f))
+                    .handPointer()
+                    .clickable(role = Role.Button) { expanded = !expanded }
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val toggleText = if (expanded) {
+                    tr("Collapse table", "收起表格")
+                } else {
+                    tr("Show $hiddenRowCount more rows", "展开剩余 $hiddenRowCount 行")
                 }
+                Text(toggleText, style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.accent)
+                Spacer(Modifier.width(4.dp))
+                Icon(
+                    imageVector = TfIcons.ChevronDown,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp).graphicsLayer { rotationZ = chevronRotation.value },
+                    tint = c.accent,
+                )
             }
         }
     }

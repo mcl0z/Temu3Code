@@ -501,14 +501,14 @@ private fun AssistantMessageActionBar(
     var shared by remember(message.id) { mutableStateOf(false) }
     var shareMenuOpen by remember(message.id) { mutableStateOf(false) }
 
-    LaunchedEffect(copied) {
-        if (copied) {
+    if (copied) {
+        LaunchedEffect(Unit) {
             delay(1500L)
             copied = false
         }
     }
-    LaunchedEffect(shared) {
-        if (shared) {
+    if (shared) {
+        LaunchedEffect(Unit) {
             delay(1500L)
             shared = false
         }
@@ -571,9 +571,9 @@ private fun AssistantMessageActionBar(
                         tint = if (shared) c.green else c.muted,
                         tooltip = tr("Share response", "分享回复"),
                     )
-                    if (saveMarkdown != null) {
+                    if (saveMarkdown != null && shareMenuOpen) {
                         DropdownMenu(
-                            expanded = shareMenuOpen,
+                            expanded = true,
                             onDismissRequest = { shareMenuOpen = false },
                         ) {
                             DropdownMenuItem(
@@ -1615,9 +1615,12 @@ private fun WorkEntry(activity: ToolActivity, single: Boolean, live: Boolean, ca
         LocalConversationExtras.current.observeCommandOutput != null && activeThreadId != null
     val hasDetail = !notice && (activity.hasExpandableDetail() || canStreamCommand)
     var expanded by rememberSaveable(activity.id) { mutableStateOf(initiallyExpanded) }
-    val label = remember(activity, running, single, isChineseLocale()) { if (running && (single || activity.kind == "command_execution")) liveWorkLabel(activity) else if (single) singleWorkLabel(activity) else workEntryLabel(activity) }
-    val failed = remember(activity) { activity.displayFailure }
-    val icon = remember(activity) { workEntryIcon(activity) }
+    val presentation = remember(activity, running, single, isChineseLocale()) {
+        resolveWorkEntryPresentation(activity, running, single)
+    }
+    val label = presentation.label
+    val failed = presentation.failed
+    val icon = presentation.icon
     val stats = remember(activity.diffStr) { if (activity.kind == "file_change") diffStats(activity.diffStr) else null }
     // T3 `mcpSignIn` notice: with `providers:manage`, the row opens the sign-in until it is signed in, then reads "Signed in".
     val mcp = LocalMcpSignIn.current

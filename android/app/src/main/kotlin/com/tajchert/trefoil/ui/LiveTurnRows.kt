@@ -40,7 +40,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -67,7 +67,7 @@ import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.watch.LocalWatchConversationChrome
 
-internal val LocalSharedWorkingPulse = staticCompositionLocalOf<State<Float>?> { null }
+internal val LocalSharedWorkingPulse = compositionLocalOf<State<Float>?> { null }
 
 @Composable
 internal fun rememberSharedWorkingPulse(active: Boolean): State<Float>? {

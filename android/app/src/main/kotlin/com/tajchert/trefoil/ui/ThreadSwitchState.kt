@@ -15,7 +15,8 @@ import com.tajchert.trefoil.core.model.ToolActivity
  * rebuilding it on the main thread; a streaming delta only replaces its own thread's entry. The budget mirrors the
  * session's thread cache (`ThreadProjectionCache`: [maxThreads] threads and [maxRows] rows, least recently shown evicted
  * first), so a thread the session no longer keeps is not kept here either. Memory only; the shell provides one per
- * environment ([LocalTimelineFoldMemo]), so nothing outlives an environment switch. Main thread only.
+ * environment ([LocalTimelineFoldMemo]), so nothing outlives an environment switch. Thread-safe so a slide-in transition
+ * can prewarm folds on `Dispatchers.Default` and hand off O(1) cache hits to the main thread on the settle frame.
  */
 internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val maxRows: Int = 6_000) {
     private class Entry(
@@ -26,9 +27,42 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
     ) {
         val rows get() = messages.size + activities.size
     }
+    private val lock = Any()
     private val threads = linkedMapOf<String, Entry>() // least recently shown first
 
-    val threadIds: Set<String> get() = threads.keys
+    val threadIds: Set<String> get() = synchronized(lock) { threads.keys.toSet() }
+
+    private fun Entry.matches(
+        messages: List<ConversationMessage>,
+        activities: List<ToolActivity>,
+        activeRunId: String?,
+        runs: List<ConversationRun>,
+        activeSubagentIds: Set<String>,
+        groupUngroupedActivities: Boolean,
+        isChinese: Boolean,
+    ): Boolean =
+        this.messages === messages && this.activities === activities && this.runs === runs &&
+            this.activeRunId == activeRunId && this.activeSubagentIds == activeSubagentIds &&
+            this.groupUngroupedActivities == groupUngroupedActivities &&
+            this.isChinese == isChinese
+
+    /**
+     * Computes and caches the folded timeline on a background dispatcher (e.g. `Dispatchers.Default`)
+     * while the conversation is sliding in, so the first settled main-thread frame hits O(1).
+     */
+    fun prewarm(
+        threadId: String?,
+        messages: List<ConversationMessage>,
+        activities: List<ToolActivity>,
+        activeRunId: String?,
+        runs: List<ConversationRun>,
+        subagents: List<Subagent> = emptyList(),
+        groupUngroupedActivities: Boolean = false,
+        isChinese: Boolean = isChineseLocale(),
+    ) {
+        if (threadId == null) return
+        fold(threadId, messages, activities, activeRunId, runs, subagents, groupUngroupedActivities, isChinese)
+    }
 
     fun fold(
         threadId: String?, messages: List<ConversationMessage>, activities: List<ToolActivity>,
@@ -43,33 +77,45 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
             subagents,
         )
         val activeSubagentIds = subagents.asSequence().filter { it.isActive }.map { it.id }.toSet()
-        val prev = threads.remove(threadId)
-        val hit = prev?.takeIf {
-            it.messages === messages && it.activities === activities && it.runs === runs &&
-                it.activeRunId == activeRunId && it.activeSubagentIds == activeSubagentIds &&
-                it.groupUngroupedActivities == groupUngroupedActivities &&
-                it.isChinese == isChinese
+        val prev = synchronized(lock) {
+            val existing = threads[threadId]
+            if (existing != null && existing.matches(messages, activities, activeRunId, runs, activeSubagentIds, groupUngroupedActivities, isChinese)) {
+                threads.remove(threadId)
+                threads[threadId] = existing
+                return existing.folded
+            }
+            existing
         }
-        val fastTailFolded = if (hit == null && prev != null && prev.groupUngroupedActivities == groupUngroupedActivities && prev.isChinese == isChinese) {
+        val fastTailFolded = if (prev != null && prev.groupUngroupedActivities == groupUngroupedActivities && prev.isChinese == isChinese) {
             fastPatchStreamingTail(prev, messages, activities, activeRunId, runs, activeSubagentIds)
                 ?: fastPatchStreamingActivity(prev, messages, activities, activeRunId, runs, activeSubagentIds)
         } else null
-        val entry = hit ?: Entry(
-            messages, activities, activeRunId, runs, activeSubagentIds, groupUngroupedActivities, isChinese,
-            fastTailFolded ?: foldConversationTimeline(
-                conversationTimeline(messages, activities, groupUngroupedActivities),
-                activeRunId,
-                runs,
-                subagents,
-            ),
+        val computed = fastTailFolded ?: foldConversationTimeline(
+            conversationTimeline(messages, activities, groupUngroupedActivities),
+            activeRunId,
+            runs,
+            subagents,
         )
-        threads[threadId] = entry
-        var rows = threads.values.sumOf { it.rows }
-        while (threads.size > 1 && (threads.size > maxThreads || rows > maxRows)) {
-            val eldest = threads.keys.first()
-            rows -= threads.remove(eldest)!!.rows
+        val entry = Entry(
+            messages, activities, activeRunId, runs, activeSubagentIds, groupUngroupedActivities, isChinese,
+            computed,
+        )
+        return synchronized(lock) {
+            val latest = threads[threadId]
+            if (latest != null && latest.matches(messages, activities, activeRunId, runs, activeSubagentIds, groupUngroupedActivities, isChinese)) {
+                threads.remove(threadId)
+                threads[threadId] = latest
+                return@synchronized latest.folded
+            }
+            threads.remove(threadId)
+            threads[threadId] = entry
+            var rows = threads.values.sumOf { it.rows }
+            while (threads.size > 1 && (threads.size > maxThreads || rows > maxRows)) {
+                val eldest = threads.keys.first()
+                rows -= threads.remove(eldest)!!.rows
+            }
+            entry.folded
         }
-        return entry.folded
     }
 
     /**
@@ -214,7 +260,7 @@ internal val LocalTimelineFoldMemo = staticCompositionLocalOf<TimelineFoldMemo?>
  */
 internal fun followingListSaver(followEnd: () -> Int?): Saver<LazyListState, *> = listSaver(
     save = { listOf(it.firstVisibleItemIndex, it.firstVisibleItemScrollOffset) },
-    restore = { saved -> followEnd()?.let { LazyListState(it) } ?: LazyListState(saved[0], saved[1]) },
+    restore = { saved -> followEnd()?.let { LazyListState(it, Int.MAX_VALUE / 2) } ?: LazyListState(saved[0], saved[1]) },
 )
 
 /** Lets LazyColumn reuse a row's layout only for a row of the same kind. */

@@ -180,6 +180,21 @@ class ActiveClientSlot(
     override suspend fun verifyLink(timeoutMillis: Long) = client.verifyLink(timeoutMillis)
     override suspend fun verifyResumedLink(timeoutMillis: Long) = client.verifyResumedLink(timeoutMillis)
     override suspend fun disconnect() = client.disconnect()
+    override fun trySelectCachedThread(threadId: String): Boolean {
+        val target = synchronized(lock) {
+            if (closed) return false
+            currentHandle
+        }
+        val selected = target.client.trySelectCachedThread(threadId)
+        if (selected) {
+            synchronized(lock) {
+                if (!closed && currentHandle === target) {
+                    _state.value = target.client.state.value
+                }
+            }
+        }
+        return selected
+    }
     override suspend fun selectThread(threadId: String) = client.selectThread(threadId)
     override suspend fun selectThreadIn(environmentId: String, threadId: String) = client.selectThreadIn(environmentId, threadId)
     override fun setThreadViewing(viewing: Boolean) = client.setThreadViewing(viewing)

@@ -55,7 +55,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -104,7 +104,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** Active conversation thread id for leaf composables (e.g. live command output streaming). */
-internal val LocalActiveThreadId = staticCompositionLocalOf<String?> { null }
+internal val LocalActiveThreadId = compositionLocalOf<String?> { null }
 
 /* ---------- 1. Docked Todo Progress Bar & TodoListCard ---------- */
 

@@ -152,12 +152,14 @@ import androidx.compose.ui.zIndex
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.core.session.ComposerDraftKey
 import com.tajchert.trefoil.core.session.ComposerDraftStore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.tajchert.trefoil.ui.adaptive.focusRing
 
 /**
@@ -233,15 +235,27 @@ private fun ConversationViewportContainer(
     isWatchMode: Boolean,
     chatWidth: com.tajchert.trefoil.ui.settings.ChatWidthMode,
     reservedTrailingWidth: Dp = 0.dp,
-    content: @Composable (ConversationLayout) -> Unit,
+    content: @Composable (ConversationLayout, Float) -> Unit,
 ) {
     if (isWatchMode) {
         val watchMetrics = LocalWatchScreenMetrics.current
-        val layout = remember(watchMetrics.widthDp, chatWidth) {
-            conversationLayoutFor(watchMetrics.widthDp.value, chatWidth)
+        val widthDp = watchMetrics.widthDp.value
+        val layout = remember(widthDp, chatWidth) {
+            conversationLayoutFor(widthDp, chatWidth)
         }
         Box(Modifier.fillMaxSize()) {
-            content(layout)
+            content(layout, widthDp)
+        }
+        return
+    }
+    val knownWidthDp = LocalKnownConversationWidthDp.current
+    if (!knownWidthDp.isNaN() && knownWidthDp > 0f) {
+        val effectiveWidth = conversationContentWidthDp(knownWidthDp, reservedTrailingWidth.value)
+        val layout = remember(effectiveWidth, chatWidth) {
+            conversationLayoutFor(effectiveWidth, chatWidth)
+        }
+        Box(Modifier.fillMaxSize()) {
+            content(layout, effectiveWidth)
         }
     } else {
         BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -249,7 +263,7 @@ private fun ConversationViewportContainer(
             val layout = remember(effectiveWidth, chatWidth) {
                 conversationLayoutFor(effectiveWidth, chatWidth)
             }
-            content(layout)
+            content(layout, effectiveWidth)
         }
     }
 }
@@ -570,7 +584,18 @@ internal fun Conversation(
     val turnEnded = remember(state.runs, state.activeRunId) {
         state.runs.firstOrNull { it.id == state.activeRunId }?.turnEnded == true
     }
-    val compactionUi = rememberCompactionUi(currentEnvId, composerKey, draft, state.activities, state.messages, state.activeRunId, submitted, turnEnded)
+    // Shared across compaction & docked-todo resolvers so state.messages is fingerprinted once per frame.
+    val userFpMemo = remember(currentEnvId, composerKey) { UserMessagesFingerprintMemo() }
+    val compactionUi = rememberCompactionUi(
+        enabled = !deferSlideTimeline,
+        userFpMemo = userFpMemo,
+        draft = draft,
+        activities = state.activities,
+        messages = state.messages,
+        activeRunId = state.activeRunId,
+        submitted = submitted,
+        turnEnded = turnEnded,
+    )
     /**
      * The one send path: the Send button and the seeded first prompt both go through here. [requested] is the delivery the
      * user chose (the button's label or the menu entry); it is revalidated against the live state, never downgraded to a plain send.
@@ -724,12 +749,21 @@ internal fun Conversation(
         LaunchedEffect(sendFailed) { sendFailed.collect { if (submissionId == null && submitted != null) failSubmission() } }
     }
     val foldMemo = LocalTimelineFoldMemo.current
-    val dockedTodo = rememberDockedTodo(currentEnvId, composerKey, draft, state.activities, state.messages, state.activeRunId, state.runs)
-    val suppressedTodoIds = remember(state.activities, dockedTodo) {
-        suppressedTodoActivityIds(state.activities, dockedTodo)
+    val activitiesFilterMemo = remember(currentEnvId, composerKey) { TimelineActivitiesFilterMemo() }
+    val dockedTodo = rememberDockedTodo(
+        enabled = !deferSlideTimeline,
+        userFpMemo = userFpMemo,
+        draft = draft,
+        activities = state.activities,
+        messages = state.messages,
+        activeRunId = state.activeRunId,
+        runs = state.runs,
+    )
+    val suppressedTodoIds = remember(deferSlideTimeline, state.activities, dockedTodo) {
+        if (deferSlideTimeline) emptySet() else suppressedTodoActivityIds(state.activities, dockedTodo)
     }
-    val timelineActivities = remember(state.activities, suppressedTodoIds) {
-        if (suppressedTodoIds.isEmpty()) state.activities else state.activities.filterNot { it.id in suppressedTodoIds }
+    val timelineActivities = remember(deferSlideTimeline, activitiesFilterMemo, state.activities, suppressedTodoIds) {
+        if (deferSlideTimeline) emptyList() else activitiesFilterMemo.filter(state.activities, suppressedTodoIds)
     }
     val childSubagentIds = remember(state.subagents) {
         if (state.subagents.isEmpty()) emptySet()
@@ -751,37 +785,61 @@ internal fun Conversation(
     }
     val providerSubagent = thread != null && thread.isProviderNativeSubagentThread()
     val isChinese = tr("0", "1") == "1"
-    val entries = remember(state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents, providerSubagent, isChinese) {
-        foldConversationWithMemo(foldMemo, state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents, groupUngroupedActivities = providerSubagent, isChinese = isChinese)
+    PrewarmTimelineDuringSlideEffect(
+        deferSlideTimeline = deferSlideTimeline,
+        foldMemo = foldMemo,
+        activitiesFilterMemo = activitiesFilterMemo,
+        threadId = state.selectedThreadId,
+        isDraft = draft != null,
+        messages = state.messages,
+        activities = state.activities,
+        activeRunId = state.activeRunId,
+        runs = state.runs,
+        effectiveAgents = effectiveAgents,
+        groupUngroupedActivities = providerSubagent,
+        isChinese = isChinese,
+    )
+    val entries = remember(deferSlideTimeline, state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents, providerSubagent, isChinese) {
+        if (deferSlideTimeline) {
+            emptyList()
+        } else {
+            foldConversationWithMemo(foldMemo, state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents, groupUngroupedActivities = providerSubagent, isChinese = isChinese)
+        }
     }
-    val entranceSnapshot = remember(entranceTracker, entries) { entranceTracker.prepare(entries) }
-    SideEffect { entranceTracker.commit(entries, entranceSnapshot) }
-    val roster = remember(state.runs, effectiveAgents, draft) { if (draft == null) subagentRoster(state.runs, effectiveAgents) else null }
-    val streaming = remember(state.messages) {
-        state.messages.lastOrNull()?.streaming == true || state.messages.any { it.streaming }
+    val entranceSnapshot = remember(deferSlideTimeline, entranceTracker, entries) {
+        if (deferSlideTimeline) EmptyOptimisticHandoffResult else entranceTracker.prepare(entries)
     }
-    val liveTurn = remember(entries, state.activeRunId, roster, effectiveAgents, streaming, state.requests.isNotEmpty(), turnEnded) {
-        liveTurnLayout(entries, state.activeRunId, roster, effectiveAgents, streaming, state.requests.isNotEmpty(), turnEnded)
+    SideEffect { if (!deferSlideTimeline) entranceTracker.commit(entries, entranceSnapshot) }
+    val roster = remember(deferSlideTimeline, state.runs, effectiveAgents, draft) {
+        if (deferSlideTimeline || draft != null) null else subagentRoster(state.runs, effectiveAgents)
     }
-    val backgroundWork = remember(draft, state.backgroundWork, liveTurn.thinkingLabel, state.requests.isNotEmpty(), streaming, state.activeRunId, entries, effectiveAgents) {
-        resolveConversationBackgroundWork(draft, state.backgroundWork, liveTurn.thinkingLabel, state.requests.isNotEmpty(), streaming, state.activeRunId, entries, effectiveAgents)
+    val streaming = remember(deferSlideTimeline, state.messages) {
+        if (deferSlideTimeline) false else (state.messages.lastOrNull()?.streaming == true || state.messages.any { it.streaming })
+    }
+    val liveTurn = remember(deferSlideTimeline, entries, state.activeRunId, roster, effectiveAgents, streaming, state.requests.isNotEmpty(), turnEnded) {
+        if (deferSlideTimeline) EmptyLiveTurnLayout else liveTurnLayout(entries, state.activeRunId, roster, effectiveAgents, streaming, state.requests.isNotEmpty(), turnEnded)
+    }
+    val backgroundWork = remember(deferSlideTimeline, draft, state.backgroundWork, liveTurn.thinkingLabel, state.requests.isNotEmpty(), streaming, state.activeRunId, entries, effectiveAgents) {
+        if (deferSlideTimeline) null else resolveConversationBackgroundWork(draft, state.backgroundWork, liveTurn.thinkingLabel, state.requests.isNotEmpty(), streaming, state.activeRunId, entries, effectiveAgents)
     }
     // Client-side window over the fully loaded timeline. Deliberately not saveable (like T3, expanded history is not
     // persisted): the shell's per-thread SaveableStateProvider would otherwise reopen a thread with old pages showing, so
     // entering or re-entering a thread starts from the latest turns.
     var turnWindow by remember(currentEnvId, composerKey) { mutableStateOf(TurnWindowState()) }
     val turnCountMemo = remember(currentEnvId, composerKey) { TurnCountMemo() }
-    val turnCount = remember(turnCountMemo, entries) { turnCountMemo.resolve(entries) }
+    val turnCount = remember(deferSlideTimeline, turnCountMemo, entries) {
+        if (deferSlideTimeline) 0 else turnCountMemo.resolve(entries)
+    }
     val liveIndexMemo = remember(currentEnvId, composerKey) { LiveTimelineIndexMemo() }
-    val liveIndex = remember(liveIndexMemo, entries, state.activeRunId, liveTurn.headerIndex) {
-        liveIndexMemo.resolve(entries, state.activeRunId, liveTurn.headerIndex)
+    val liveIndex = remember(deferSlideTimeline, liveIndexMemo, entries, state.activeRunId, liveTurn.headerIndex) {
+        if (deferSlideTimeline) null else liveIndexMemo.resolve(entries, state.activeRunId, liveTurn.headerIndex)
     }
     val timelineWindowMemo = remember(currentEnvId, composerKey) { TimelineWindowMemo() }
-    val window = remember(timelineWindowMemo, entries, turnWindow, turnCount, liveIndex) {
-        timelineWindowMemo.resolve(entries, turnWindow.visibleTurns(turnCount), liveIndex)
+    val window = remember(deferSlideTimeline, timelineWindowMemo, entries, turnWindow, turnCount, liveIndex) {
+        if (deferSlideTimeline) EmptyTimelineWindow else timelineWindowMemo.resolve(entries, turnWindow.visibleTurns(turnCount), liveIndex)
     }
     // Record what is on screen: the first load, rewinds, and live work that widened the window (so it stays put after).
-    SideEffect { turnWindow.settled(turnCount, window).let { if (it != turnWindow) turnWindow = it } }
+    SideEffect { if (!deferSlideTimeline) turnWindow.settled(turnCount, window).let { if (it != turnWindow) turnWindow = it } }
     val shown = window.visible
     val followingState = rememberSaveable(currentEnvId, composerKey) { mutableStateOf(true) }
     // At least the index of the list's last item (rows plus the fixed extras below); LazyColumn clamps it to the last one.
@@ -793,7 +851,9 @@ internal fun Conversation(
         composerKey,
         saver = followingListSaver { Snapshot.withoutReadObservation { endIndex.takeIf { followingState.value } } },
     ) {
-        LazyListState(Snapshot.withoutReadObservation { if (followingState.value) endIndex else 0 })
+        Snapshot.withoutReadObservation {
+            if (followingState.value) LazyListState(endIndex, Int.MAX_VALUE / 2) else LazyListState(0, 0)
+        }
     }
     val scope = rememberCoroutineScope()
     val nearBottomThresholdPx = with(LocalDensity.current) { if (isWatchMode) 24 else 48.dp.roundToPx() }
@@ -837,10 +897,10 @@ internal fun Conversation(
             }
         }
     }
-    // A thread opened without cached rows: its first rows land at the end in the measure that shows them, not a frame after
-    // the top. Applied before that measure (a side effect runs before layout) and only into an empty list, so no reader
-    // gesture is cancelled.
-    val awaitingRows = remember(currentEnvId, composerKey) { booleanArrayOf(entries.isEmpty()) }
+    // A thread opened without cached rows (or whose LazyColumn mount is deferred during a slide-in transition):
+    // its first rows land at the end in the measure that shows them, not a frame after the top. Applied before that
+    // measure (a side effect runs before layout) and only once LazyColumn is actually mounted, so no reader gesture is cancelled.
+    val awaitingRows = remember(currentEnvId, composerKey) { booleanArrayOf(entries.isEmpty() || deferSlideTimeline) }
     LaunchedEffect(list) {
         snapshotFlow { list.isScrollInProgress to nearBottom }.collect { (scrolling, bottom) ->
             if (scrolling && !programmaticScroll[0]) {
@@ -867,7 +927,7 @@ internal fun Conversation(
         activeRunId = state.activeRunId,
         hasRequests = state.requests.isNotEmpty(),
         error = state.error,
-        assistantMessageCount = rememberAssistantMessageCount(currentEnvId, composerKey, state.messages),
+        assistantMessageCount = rememberAssistantMessageCount(!deferSlideTimeline, currentEnvId, composerKey, state.messages),
         scopeKey = "$currentEnvId:$composerKey",
     )
     val providerStartingUi = remember(activeRun, sendStarting, fallbackInstanceId, state.providers) {
@@ -890,9 +950,13 @@ internal fun Conversation(
     SideEffect {
         if (optimisticMessage != null) entranceTracker.onOptimisticShown(optimisticMessage.text)
     }
+    val conversationSyncingNow = conversationSyncing(state, isDraft = draft != null)
+    val conversationSyncLabelNow = conversationSyncLabel(state)
+    val holdLazyForSyncEmpty = entries.isEmpty() && conversationSyncingNow && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null
+    val deferLazyMount = deferSlideTimeline || holdLazyForSyncEmpty
     val activeRunStartOrdinalMemo = remember(currentEnvId, composerKey) { ActiveRunStartOrdinalMemo() }
-    val activeRunStartOrdinal = remember(activeRunStartOrdinalMemo, state.activeRunId, state.runs, state.messages, state.activities) {
-        activeRunStartOrdinalMemo.resolve(state.activeRunId, state.runs, state.messages, state.activities)
+    val activeRunStartOrdinal = remember(deferSlideTimeline, activeRunStartOrdinalMemo, state.activeRunId, state.runs, state.messages, state.activities) {
+        if (deferSlideTimeline) null else activeRunStartOrdinalMemo.resolve(state.activeRunId, state.runs, state.messages, state.activities)
     }
     val lastMessage = state.messages.lastOrNull()
     val lastMessageId = lastMessage?.id
@@ -900,11 +964,10 @@ internal fun Conversation(
     val lastMessageStreaming = lastMessage?.streaming == true
     val autoFollowSignals = remember(list) { Channel<Unit>(Channel.CONFLATED) }
     SideEffect {
-        if (awaitingRows[0] && entries.isNotEmpty()) {
+        if (!deferLazyMount && awaitingRows[0] && entries.isNotEmpty()) {
             awaitingRows[0] = false
             if (followingState.value) {
-                list.requestScrollToItem(endIndex, 0)
-                autoFollowSignals.trySend(Unit)
+                list.requestScrollToItem(endIndex, Int.MAX_VALUE / 2)
             }
         }
     }
@@ -925,7 +988,10 @@ internal fun Conversation(
     }
     // Keyed only on tail signals (including streaming body growth, never total entriesSize), so prepending older
     // history pages never yanks to the bottom while streaming assistant prose always stays pinned when following.
+    // Skip the very first mounted frame because LazyListState / awaitingRows already lands at the bottom on that measure.
+    val initialMountSettled = remember(list) { booleanArrayOf(false) }
     remember(
+        deferLazyMount,
         lastEntryKey,
         lastMessageId,
         lastMessageTextLength,
@@ -940,7 +1006,13 @@ internal fun Conversation(
         providerStartingShown,
         optimisticMessageId,
     ) {
-        if (followingState.value && !showJumpToLatest) autoFollowSignals.trySend(Unit)
+        if (!deferLazyMount) {
+            if (!initialMountSettled[0]) {
+                initialMountSettled[0] = true
+            } else if (followingState.value && !showJumpToLatest && !awaitingRows[0]) {
+                autoFollowSignals.trySend(Unit)
+            }
+        }
         Unit
     }
     LaunchedEffect(list) {
@@ -970,8 +1042,8 @@ internal fun Conversation(
     )
     // Once per timeline change instead of a scan of every row for each composed message row.
     val metadataIdsMemo = remember(currentEnvId, composerKey) { StableSetMemo<String>() }
-    val metadataIds = remember(metadataIdsMemo, entries, state.messages, state.activeRunId) {
-        metadataIdsMemo.stabilize(messageMetadataIds(entries, state.messages, state.activeRunId))
+    val metadataIds = remember(deferSlideTimeline, metadataIdsMemo, entries, state.messages, state.activeRunId) {
+        if (deferSlideTimeline) emptySet() else metadataIdsMemo.stabilize(messageMetadataIds(entries, state.messages, state.activeRunId))
     }
     /** Reveals [TURN_WINDOW_PAGE] more turns and keeps the entry the reader was looking at in place (prepend anchoring). */
     fun loadEarlier() {
@@ -1122,7 +1194,7 @@ internal fun Conversation(
     val extras = LocalConversationExtras.current
     val findUi = remember(currentEnvId, composerKey) { ConversationFindUiState() }
     val exportMarkdownAction = rememberConversationExportAction(
-        enabled = draft == null && state.messages.isNotEmpty(),
+        enabled = !deferSlideTimeline && draft == null && state.messages.isNotEmpty(),
         state = state,
         thread = thread,
     )
@@ -1135,7 +1207,8 @@ internal fun Conversation(
     )
     val activeThreadId = if (draft == null) state.selectedThreadId else null
     var headerIconEditorOpen by rememberSaveable(currentEnvId, activeThreadId) { mutableStateOf(false) }
-    val artifactGroups = rememberThreadArtifactGroups(draft == null && !deferSlideTimeline, state.environment?.id, activeThreadId, state.messages)
+    val artifactsReady = rememberArtifactsReadyAfterSlide(currentEnvId, composerKey, deferSlideTimeline)
+    val artifactGroups = rememberThreadArtifactGroups(draft == null && artifactsReady, state.environment?.id, activeThreadId, state.messages)
     val artifactCount = remember(artifactGroups) { artifactGroups.sumOf { it.files.size } }
     var artifactsSheetOpen by rememberSaveable(currentEnvId, activeThreadId) { mutableStateOf(false) }
     var lastHandledArtifactsSignal by rememberSaveable(currentEnvId, activeThreadId) { mutableIntStateOf(openArtifactsSignal) }
@@ -1202,14 +1275,14 @@ internal fun Conversation(
     val assistantArtifactMemo = remember(currentEnvId, composerKey) { AssistantTurnArtifactMemo() }
     val assistantTurnArtifacts = remember(
         assistantArtifactMemo,
-        deferSlideTimeline,
+        artifactsReady,
         state.messages,
         trailingTurnWorking,
         state.activeRunId,
         state.runs,
         drawsInlineArtifacts,
     ) {
-        if (deferSlideTimeline) {
+        if (!artifactsReady) {
             emptyMap()
         } else {
             assistantArtifactMemo.resolve(
@@ -1236,7 +1309,7 @@ internal fun Conversation(
         isWatchMode = isWatchMode,
         chatWidth = chatWidth,
         reservedTrailingWidth = reservedTrailingWidth,
-    ) { layout ->
+    ) { layout, availableWidthDp ->
         val compactHeight = LocalCompactHeight.current
         CompositionLocalProvider(
             LocalFileDownloadUi provides fileDownloadUi,
@@ -1303,8 +1376,6 @@ internal fun Conversation(
                     }) else null,
                 )
             }
-            val conversationSyncingNow = conversationSyncing(state, isDraft = draft != null)
-            val conversationSyncLabelNow = conversationSyncLabel(state)
             ConversationChromeScaffold(
                 watchChrome = watchChrome,
                 title = conversationTitle,
@@ -1363,6 +1434,7 @@ internal fun Conversation(
                                 environmentId = state.environment?.id,
                                 threadId = activeThreadId,
                                 onClickIcon = if (activeThreadId != null && !readOnly) ({ headerIconEditorOpen = true }) else null,
+                                availableWidth = availableWidthDp.dp,
                             )
                         }
                         AnimatedVisibility(
@@ -1448,35 +1520,43 @@ internal fun Conversation(
                         )
                     }
                     val userDeliveryStatusMemo = remember(currentEnvId, composerKey) { UserMessageDeliveryStatusMemo() }
-                    val userDeliveryStatuses = remember(userDeliveryStatusMemo, state.messages, state.runs, state.activeRunId, state.activities) {
-                        userDeliveryStatusMemo.resolve(
-                            messages = state.messages,
-                            runs = state.runs,
-                            activeRunId = state.activeRunId,
-                            activities = state.activities,
-                        )
+                    val userDeliveryStatuses = remember(deferSlideTimeline, userDeliveryStatusMemo, state.messages, state.runs, state.activeRunId, state.activities) {
+                        if (deferSlideTimeline) {
+                            emptyMap()
+                        } else {
+                            userDeliveryStatusMemo.resolve(
+                                messages = state.messages,
+                                runs = state.runs,
+                                activeRunId = state.activeRunId,
+                                activities = state.activities,
+                            )
+                        }
                     }
                     val threadShareTitle = remember(thread) { threadTitleOf(thread) }
-                    val headerAt = remember(liveTurn.headerIndex, window.hiddenCount, shown.size) {
-                        liveTurn.headerIndex?.minus(window.hiddenCount)?.coerceIn(0, shown.size)
+                    val headerAt = remember(deferSlideTimeline, liveTurn.headerIndex, window.hiddenCount, shown.size) {
+                        if (deferSlideTimeline) null else liveTurn.headerIndex?.minus(window.hiddenCount)?.coerceIn(0, shown.size)
                     }
                     val shownBeforeMemo = remember(currentEnvId, composerKey) { TimelineSliceMemo() }
-                    val shownBefore = remember(shownBeforeMemo, shown, headerAt) {
-                        shownBeforeMemo.slice(shown, 0, headerAt ?: shown.size)
+                    val shownBefore = remember(deferSlideTimeline, shownBeforeMemo, shown, headerAt) {
+                        if (deferSlideTimeline) emptyList() else shownBeforeMemo.slice(shown, 0, headerAt ?: shown.size)
                     }
                     val shownAfterMemo = remember(currentEnvId, composerKey) { TimelineSliceMemo() }
-                    val shownAfter = remember(shownAfterMemo, shown, headerAt) {
-                        if (headerAt != null) shownAfterMemo.slice(shown, headerAt, shown.size) else emptyList()
+                    val shownAfter = remember(deferSlideTimeline, shownAfterMemo, shown, headerAt) {
+                        if (deferSlideTimeline || headerAt == null) emptyList() else shownAfterMemo.slice(shown, headerAt, shown.size)
                     }
                     val beforeSpacingsMemo = remember(currentEnvId, composerKey) { TimelineTopSpacingsMemo() }
                     val afterSpacingsMemo = remember(currentEnvId, composerKey) { TimelineTopSpacingsMemo() }
-                    val beforeSpacings = remember(beforeSpacingsMemo, shownBefore) { beforeSpacingsMemo.resolve(shownBefore) }
-                    val afterSpacings = remember(afterSpacingsMemo, shownAfter) { afterSpacingsMemo.resolve(shownAfter) }
+                    val beforeSpacings = remember(deferSlideTimeline, beforeSpacingsMemo, shownBefore) {
+                        if (deferSlideTimeline) emptyList() else beforeSpacingsMemo.resolve(shownBefore)
+                    }
+                    val afterSpacings = remember(deferSlideTimeline, afterSpacingsMemo, shownAfter) {
+                        if (deferSlideTimeline) emptyList() else afterSpacingsMemo.resolve(shownAfter)
+                    }
                     val hasVisibleBefore = remember(shownBefore) { shownBefore.any { !it.isInvisibleEmptyWorkGroup() } }
                     val hasVisibleAfter = remember(shownAfter) { shownAfter.any { !it.isInvisibleEmptyWorkGroup() } }
                     val hasVisibleEntries = hasVisibleBefore || hasVisibleAfter
-                    val trailingLiveGroupKey = remember(shownBefore, shownAfter, state.activeRunId, turnEnded, providerSubagent, providerSubagentWorking) {
-                        if (turnEnded) null
+                    val trailingLiveGroupKey = remember(deferSlideTimeline, shownBefore, shownAfter, state.activeRunId, turnEnded, providerSubagent, providerSubagentWorking) {
+                        if (deferSlideTimeline || turnEnded) null
                         else {
                             val lastVisible = shownAfter.lastOrNull { !it.isInvisibleEmptyWorkGroup() }
                                 ?: shownBefore.lastOrNull { !it.isInvisibleEmptyWorkGroup() }
@@ -1492,12 +1572,11 @@ internal fun Conversation(
                     val canInteractRequests = !readOnly && rawState.canWriteThreads
                     val connectedNow = state.connection == ConnectionStatus.Connected
                     val offlineEmptyNow = conversationOfflineEmpty(state, isDraft = draft != null)
-                    val holdLazyForSyncEmpty = entries.isEmpty() && conversationSyncingNow && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null
-                    val deferLazyMount = deferSlideTimeline || holdLazyForSyncEmpty
-                    val headerKeyBase = if (headerAt != null) {
+                    val headerKeyBase = if (!deferSlideTimeline && headerAt != null) {
                         state.activeRunId?.let(::workingHeaderKey)?.takeIf { key -> entries.none { it.key == key } } ?: "working-header"
                     } else null
                     val uniqueKeys = rememberTimelineUniqueKeys(
+                        enabled = !deferSlideTimeline,
                         shownBefore = shownBefore,
                         shownAfter = shownAfter,
                         requests = state.requests,
@@ -1948,6 +2027,8 @@ internal fun Conversation(
                     turnEnded = turnEnded,
                     turnStartedAt = turnStartedAt,
                     effectiveAgents = effectiveAgents,
+                    roster = roster,
+                    deferSlideTimeline = deferSlideTimeline,
                     onOpenAgents = onOpenAgents,
                     onOpenThread = onOpenThread,
                     onOpenParent = onOpenParent,
@@ -2207,11 +2288,13 @@ private fun ConversationHeader(
     environmentId: String? = null,
     threadId: String? = null,
     onClickIcon: (() -> Unit)? = null,
+    availableWidth: Dp = Dp.Unspecified,
 ) {
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     val leading = onBack != null || navigationIcon != null
-    val wide = LocalConversationLayout.current.wide
+    val layout = LocalConversationLayout.current
+    val wide = layout.wide
     val pillHeight = if (compact) 36.dp else 40.dp
     val outerRadius = pillHeight / 2f
     val innerRadius = 4.dp
@@ -2304,51 +2387,54 @@ private fun ConversationHeader(
         else -> RoundedCornerShape(innerRadius)
     }
 
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val headerWidth = maxWidth
-        // Adaptive button budget (including trailing `⋮`): 2 on phones, scaling up to 6 on wide desktop windows.
-        val maxTotalButtons = when {
-            headerWidth < 460.dp -> 2
-            headerWidth < 580.dp -> 3
-            headerWidth < 720.dp -> 4
-            headerWidth < 880.dp -> 5
-            else -> 6
-        }
-        val maxQuickActions = if (moreMenuItems != null) (maxTotalButtons - 1).coerceAtLeast(0) else 1
-        val titleFloor = when {
-            headerWidth >= 720.dp -> 240.dp
-            headerWidth >= 560.dp -> 180.dp
-            wide -> HeaderTitleMinWidth
-            else -> PhoneHeaderTitleMinWidth
-        }
-        val navReserve = if (leading) 54.dp else 4.dp
-        val horizontalPad = if (wide) 28.dp else 24.dp
-        val trailingReserve = if (moreMenuItems != null) pillHeight + 2.dp else 44.dp
-        var remainingWidth = (headerWidth - horizontalPad - navReserve - titleFloor - trailingReserve).coerceAtLeast(0.dp)
+    val headerWidth = when {
+        availableWidth != Dp.Unspecified && availableWidth > 0.dp -> availableWidth
+        layout.containerWidth > 0f -> layout.containerWidth.dp
+        else -> 390.dp
+    }
+    // Adaptive button budget (including trailing `⋮`): 2 on phones, scaling up to 6 on wide desktop windows.
+    val maxTotalButtons = when {
+        headerWidth < 460.dp -> 2
+        headerWidth < 580.dp -> 3
+        headerWidth < 720.dp -> 4
+        headerWidth < 880.dp -> 5
+        else -> 6
+    }
+    val maxQuickActions = if (moreMenuItems != null) (maxTotalButtons - 1).coerceAtLeast(0) else 1
+    val titleFloor = when {
+        headerWidth >= 720.dp -> 240.dp
+        headerWidth >= 560.dp -> 180.dp
+        wide -> HeaderTitleMinWidth
+        else -> PhoneHeaderTitleMinWidth
+    }
+    val navReserve = if (leading) 54.dp else 4.dp
+    val horizontalPad = if (wide) 28.dp else 24.dp
+    val trailingReserve = if (moreMenuItems != null) pillHeight + 2.dp else 44.dp
+    var remainingWidth = (headerWidth - horizontalPad - navReserve - titleFloor - trailingReserve).coerceAtLeast(0.dp)
 
-        val visibleQuickActions = if (moreMenuItems != null) {
-            val picked = ArrayList<HeaderQuickAction>(maxQuickActions)
-            for (candidate in allCandidates.sortedBy { it.priority }) {
-                if (picked.size >= maxQuickActions) break
-                val hasBadge = candidate.badgeCount != null || !candidate.badgeText.isNullOrEmpty()
-                val estWidth = if (hasBadge) pillHeight + 26.dp + 2.dp else pillHeight + 2.dp
-                // Always keep the highest-priority primary pill (Artifacts/Files) even on very narrow phones.
-                if (picked.isEmpty() && candidate.priority <= 10) {
-                    picked += candidate
-                    remainingWidth = (remainingWidth - estWidth).coerceAtLeast(0.dp)
-                } else if (remainingWidth >= estWidth) {
-                    picked += candidate
-                    remainingWidth -= estWidth
-                }
+    val visibleQuickActions = if (moreMenuItems != null) {
+        val picked = ArrayList<HeaderQuickAction>(maxQuickActions)
+        for (candidate in allCandidates.sortedBy { it.priority }) {
+            if (picked.size >= maxQuickActions) break
+            val hasBadge = candidate.badgeCount != null || !candidate.badgeText.isNullOrEmpty()
+            val estWidth = if (hasBadge) pillHeight + 26.dp + 2.dp else pillHeight + 2.dp
+            // Always keep the highest-priority primary pill (Artifacts/Files) even on very narrow phones.
+            if (picked.isEmpty() && candidate.priority <= 10) {
+                picked += candidate
+                remainingWidth = (remainingWidth - estWidth).coerceAtLeast(0.dp)
+            } else if (remainingWidth >= estWidth) {
+                picked += candidate
+                remainingWidth -= estWidth
             }
-            picked.sortedBy { it.displayOrder }
-        } else {
-            // Legacy compatibility: keep at most the primary Artifacts/Files left pill when callers use inline `actions`.
-            allCandidates.filter { it.priority <= 10 }.take(1)
         }
-        val visibleActionIds = visibleQuickActions.mapTo(HashSet()) { it.id }
+        picked.sortedBy { it.displayOrder }
+    } else {
+        // Legacy compatibility: keep at most the primary Artifacts/Files left pill when callers use inline `actions`.
+        allCandidates.filter { it.priority <= 10 }.take(1)
+    }
+    val visibleActionIds = visibleQuickActions.mapTo(HashSet()) { it.id }
 
-        HeaderLayout(
+    HeaderLayout(
             Modifier
                 .fillMaxWidth()
                 .heightIn(min = pillHeight + if (compact) 8.dp else 14.dp)
@@ -2770,7 +2856,6 @@ private fun ConversationHeader(
                 }
             },
         )
-    }
 }
 
 /** Narrowest the header title may be squeezed to by trailing actions before the actions give way instead. */
@@ -5275,7 +5360,7 @@ internal data class SendMoveOnUi(
     val onMoveNext: (() -> Unit)? = null,
 )
 
-internal val LocalSendMoveOn = staticCompositionLocalOf { SendMoveOnUi() }
+internal val LocalSendMoveOn = compositionLocalOf { SendMoveOnUi() }
 
 private class MoveOnSubmissionHolder {
     var submissionId: String? = null
@@ -5413,6 +5498,8 @@ private fun ConversationBottomDock(
     turnEnded: Boolean,
     turnStartedAt: Long?,
     effectiveAgents: List<Subagent>,
+    roster: SubagentRoster? = null,
+    deferSlideTimeline: Boolean = false,
     onOpenAgents: (() -> Unit)?,
     onOpenThread: ((String) -> Unit)?,
     onOpenParent: (() -> Unit)?,
@@ -5472,6 +5559,17 @@ private fun ConversationBottomDock(
             )
             return@Column
         }
+        if (deferSlideTimeline && !providerSubagent && answerRequest == null) {
+            if (!isComposerCollapsed()) {
+                ComposerSlideShell(
+                    state = state,
+                    draft = draft,
+                    textHolder = textHolder,
+                    stopPending = stopPending,
+                )
+            }
+            return@Column
+        }
         val appearance = com.tajchert.trefoil.ui.settings.LocalClientAppearance.current
         val onSetTodoTucked = LocalConversationExtras.current.onSetTodoBarTucked
         var localTodoTucked by rememberSaveable { mutableStateOf(appearance.todoBarTucked) }
@@ -5491,7 +5589,7 @@ private fun ConversationBottomDock(
         ) {
             Column {
                 val activeWorkStartedAt = if (state.activeRunId != null && !turnEnded && draft == null) turnStartedAt else null
-                val composerRoster = remember(state.runs, effectiveAgents) { subagentRoster(state.runs, effectiveAgents) }
+                val composerRoster = roster
                 val composerAgentsPill = remember(composerRoster) { subagentPill(composerRoster) }
                 val composerAgentsRunning = (composerRoster?.liveCount ?: 0) > 0
                 val todoBarShown = draft == null && dockedTodoList != null && (!todoTucked || providerSubagent)
@@ -5650,6 +5748,134 @@ private fun ConversationBottomDock(
                                 latestState = latestStateProvider,
                                 mentionThreadsProvider = mentionThreadsProvider,
                             )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Ultra-lightweight static composer placeholder rendered exclusively during the ~220ms single-pane
+ * slide-in transition (`deferSlideTimeline == true`). Matches Stage 1 [ConversationComposer] pixel
+ * geometry (outer margins, 50dp capsule height, 28dp corners, `c.s1` fill, 0.5dp border, attach icon,
+ * draft first line / bilingual placeholder, provider mark, and primary action circle) with zero
+ * `BasicTextField`, zero file-picker registration, zero `LaunchedEffect`, and zero `AnimatedVisibility`.
+ */
+@Composable
+private fun ComposerSlideShell(
+    state: ClientState,
+    draft: ThreadDraft?,
+    textHolder: ComposerTextHolder,
+    stopPending: Boolean,
+) {
+    val c = Tf.colors
+    val compactHeight = LocalCompactHeight.current
+    val rawDraftText = textHolder.text
+    val firstDraftLine = if (rawDraftText.isNotEmpty()) {
+        splitComposerText(rawDraftText).words.lineSequence().firstOrNull()?.trim().orEmpty()
+    } else ""
+    val attachEnabled = state.canWrite && !state.busy
+    val compactModel = if (draft != null) draft.model else state.selectedModel
+    val compactShown = catalogModel(compactModel, state.models)
+    val compactInstanceId = compactShown?.instanceId ?: compactModel?.instanceId
+    val compactProvider = compactInstanceId?.let { id -> state.providers.firstOrNull { it.instanceId == id } }
+    val compactDriver = compactProvider?.driver ?: compactInstanceId
+    val compactPickerLoading = modelPickerLoading(state.models, state.connection)
+    val compactPickerEnabled = compactPickerLoading || (state.canWrite && !state.busy && state.models.isNotEmpty())
+    val button = resolveComposerButton(state, draft != null, rawDraftText, waiting = false, stopPending = stopPending)
+    val (container, content) = if (button.action == ComposerPrimary.Stop) c.text to c.bg else c.accent to c.onAccent
+    val expandOnTap = !button.enabled && button.action != ComposerPrimary.Stop && button.action != ComposerPrimary.Resume
+    val buttonAlpha = if (button.enabled) 1f else if (expandOnTap) 0.65f else 0.4f
+    val actionIcon = when (button.action) {
+        ComposerPrimary.Stop -> TfIcons.Stop
+        ComposerPrimary.Steer -> TfIcons.Steer
+        ComposerPrimary.Queue -> TfIcons.Queue
+        ComposerPrimary.Send -> TfIcons.Send
+        ComposerPrimary.Resume -> TfIcons.Play
+    }
+    ReadingDock(
+        phoneHorizontal = 12.dp,
+        top = if (compactHeight) 2.dp else 4.dp,
+        bottom = if (compactHeight) 8.dp else 16.dp,
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(28.dp),
+            color = c.s1,
+            contentColor = c.text,
+            border = BorderStroke(0.5.dp, c.line),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 8.dp, top = 3.dp, end = 4.dp, bottom = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier.padding(end = 2.dp).size(36.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        TfIcons.Attach,
+                        null,
+                        Modifier.size(18.dp),
+                        tint = c.muted.copy(alpha = if (attachEnabled) 1f else 0.4f),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 4.dp, top = 10.dp, end = 4.dp, bottom = 10.dp),
+                ) {
+                    Text(
+                        text = firstDraftLine.ifEmpty { composerPlaceholder(state, draft != null) },
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = if (firstDraftLine.isNotEmpty()) c.text else c.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(
+                    modifier = Modifier.padding(start = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .height(36.dp)
+                            .alpha(if (compactPickerEnabled) 1f else 0.45f)
+                            .padding(horizontal = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        if (compactDriver != null) {
+                            ProviderAccountMark(
+                                driver = compactDriver,
+                                provider = compactProvider,
+                                catalog = state.providers,
+                                iconSize = 20.dp,
+                                badgeBorderColor = c.s1,
+                            )
+                        } else {
+                            Icon(TfIcons.Sparkle, null, Modifier.size(16.dp), tint = c.muted)
+                        }
+                        Icon(TfIcons.ChevronDown, null, Modifier.size(12.dp), tint = c.muted)
+                    }
+                    Box(
+                        modifier = Modifier.size(44.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = container,
+                            contentColor = content,
+                            modifier = Modifier.size(36.dp).alpha(buttonAlpha),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(actionIcon, null, Modifier.size(22.dp))
+                            }
                         }
                     }
                 }
@@ -6507,12 +6733,13 @@ private class AssistantMessageCountMemo {
 
 @Composable
 private fun rememberAssistantMessageCount(
+    enabled: Boolean,
     environmentId: String?,
     composerKey: String?,
     messages: List<ConversationMessage>,
 ): Int {
     val memo = remember(environmentId, composerKey) { AssistantMessageCountMemo() }
-    return remember(memo, messages) { memo.resolve(messages) }
+    return remember(enabled, memo, messages) { if (enabled) memo.resolve(messages) else 0 }
 }
 
 /**
@@ -6571,10 +6798,124 @@ private class UserMessagesFingerprintMemo {
     }
 }
 
+private val EmptyCompactionUiState = CompactionUiState(isCompacting = false, needsSyntheticDivider = false)
+private val EmptyOptimisticHandoffResult = OptimisticHandoffResult(emptyMap(), null, false, 0f)
+private val EmptyLiveTurnLayout = LiveTurnLayout(headerIndex = null, orphanSubagents = emptyList(), thinkingLabel = null)
+private val EmptyTimelineWindow = TimelineWindow(emptyList(), 0, 0)
+
+/**
+ * Thread-safe memo for todo-suppressed timeline activity lists so `Dispatchers.Default` prewarm
+ * and the subsequent main-thread settle frame share the exact same `List` reference (`===`),
+ * guaranteeing an O(1) cache hit in [TimelineFoldMemo].
+ */
+private class TimelineActivitiesFilterMemo {
+    private val lock = Any()
+    private var lastActivities: List<ToolActivity>? = null
+    private var lastSuppressedIds: Set<String> = emptySet()
+    private var lastFiltered: List<ToolActivity> = emptyList()
+
+    fun filter(activities: List<ToolActivity>, suppressedIds: Set<String>): List<ToolActivity> {
+        if (suppressedIds.isEmpty()) return activities
+        synchronized(lock) {
+            if (lastActivities === activities && lastSuppressedIds == suppressedIds) {
+                return lastFiltered
+            }
+        }
+        val filtered = activities.filterNot { it.id in suppressedIds }
+        synchronized(lock) {
+            lastActivities = activities
+            lastSuppressedIds = suppressedIds
+            lastFiltered = filtered
+        }
+        return filtered
+    }
+}
+
+/**
+ * Runs timeline sorting and folding on `Dispatchers.Default` during the ~220ms slide-in window so
+ * the main thread stays completely free for 120fps animation and hits [TimelineFoldMemo] in 0ms
+ * on the exact frame `deferSlideTimeline` flips to `false`.
+ */
+@Composable
+private fun PrewarmTimelineDuringSlideEffect(
+    deferSlideTimeline: Boolean,
+    foldMemo: TimelineFoldMemo?,
+    activitiesFilterMemo: TimelineActivitiesFilterMemo,
+    threadId: String?,
+    isDraft: Boolean,
+    messages: List<ConversationMessage>,
+    activities: List<ToolActivity>,
+    activeRunId: String?,
+    runs: List<ConversationRun>,
+    effectiveAgents: List<Subagent>,
+    groupUngroupedActivities: Boolean,
+    isChinese: Boolean,
+) {
+    if (!deferSlideTimeline || foldMemo == null || threadId == null || (messages.isEmpty() && activities.isEmpty())) return
+    LaunchedEffect(
+        deferSlideTimeline,
+        foldMemo,
+        threadId,
+        isDraft,
+        messages,
+        activities,
+        activeRunId,
+        runs,
+        effectiveAgents,
+        groupUngroupedActivities,
+        isChinese,
+    ) {
+        withContext(Dispatchers.Default) {
+            val timelineActivities = if (isDraft) {
+                activities
+            } else {
+                val dockedTodo = resolveDockedTodoActivity(activities, messages, activeRunId, runs)
+                val suppressed = suppressedTodoActivityIds(activities, dockedTodo)
+                activitiesFilterMemo.filter(activities, suppressed)
+            }
+            foldMemo.prewarm(
+                threadId = threadId,
+                messages = messages,
+                activities = timelineActivities,
+                activeRunId = activeRunId,
+                runs = runs,
+                subagents = effectiveAgents,
+                groupUngroupedActivities = groupUngroupedActivities,
+                isChinese = isChinese,
+            )
+        }
+    }
+}
+
+/**
+ * Keeps artifact scanning disabled during slide-in (`deferSlideTimeline == true`) and delays it by
+ * one frame (`withFrameNanos`) right after `deferSlideTimeline` flips from `true` -> `false` so
+ * `LazyColumn`'s cold-mount frame spends zero main-thread time scanning deliverable patterns.
+ * When initially mounted with `deferSlideTimeline == false` (tests, two-pane desktop/tablet),
+ * returns `true` immediately without deferral.
+ */
+@Composable
+private fun rememberArtifactsReadyAfterSlide(
+    envId: String?,
+    composerKey: String?,
+    deferSlideTimeline: Boolean,
+): Boolean {
+    var ready by remember(envId, composerKey) { mutableStateOf(!deferSlideTimeline) }
+    LaunchedEffect(envId, composerKey, deferSlideTimeline) {
+        if (deferSlideTimeline) {
+            ready = false
+        } else if (!ready) {
+            withFrameNanos { }
+            ready = true
+        }
+    }
+    return ready
+}
+
 @Composable
 private fun rememberCompactionUi(
-    environmentId: String?,
-    composerKey: String?,
+    enabled: Boolean,
+    userFpMemo: UserMessagesFingerprintMemo,
     draft: ThreadDraft?,
     activities: List<ToolActivity>,
     messages: List<ConversationMessage>,
@@ -6582,7 +6923,7 @@ private fun rememberCompactionUi(
     submitted: String?,
     turnEnded: Boolean,
 ): CompactionUiState {
-    val userFpMemo = remember(environmentId, composerKey) { UserMessagesFingerprintMemo() }
+    if (!enabled) return EmptyCompactionUiState
     val userFp = userFpMemo.resolve(messages)
     return remember(draft, activities, userFp, activeRunId, submitted, turnEnded) {
         resolveCompactionUiState(draft, activities, messages, activeRunId, submitted, turnEnded)
@@ -6591,15 +6932,15 @@ private fun rememberCompactionUi(
 
 @Composable
 private fun rememberDockedTodo(
-    environmentId: String?,
-    composerKey: String?,
+    enabled: Boolean,
+    userFpMemo: UserMessagesFingerprintMemo,
     draft: ThreadDraft?,
     activities: List<ToolActivity>,
     messages: List<ConversationMessage>,
     activeRunId: String?,
     runs: List<ConversationRun>,
 ): ToolActivity? {
-    val userFpMemo = remember(environmentId, composerKey) { UserMessagesFingerprintMemo() }
+    if (!enabled) return null
     val userFp = userFpMemo.resolve(messages)
     return remember(draft, activities, userFp, activeRunId, runs) {
         if (draft != null) null else resolveDockedTodoActivity(activities, messages, activeRunId, runs)
@@ -6899,32 +7240,38 @@ private fun allocateUniqueTimelineKey(base: String, used: MutableSet<String>): S
     }
 }
 
+private val EmptyTimelineUniqueKeys = TimelineUniqueKeys(emptyList(), emptyList(), emptyList(), null, null)
+
 /** Precomputes globally unique, stable LazyColumn item keys so duplicate backend IDs can never crash LazyColumn. */
 @Composable
 private fun rememberTimelineUniqueKeys(
+    enabled: Boolean = true,
     shownBefore: List<ConversationEntry>,
     shownAfter: List<ConversationEntry>,
     requests: List<RuntimeRequest>,
     headerKeyBase: String?,
     optimisticKeyBase: String?,
-): TimelineUniqueKeys = remember(shownBefore, shownAfter, requests, headerKeyBase, optimisticKeyBase) {
-    val used = HashSet<String>(shownBefore.size + shownAfter.size + requests.size + TIMELINE_RESERVED_KEYS.size + 4)
-    used.addAll(TIMELINE_RESERVED_KEYS)
-    val before = ArrayList<String>(shownBefore.size)
-    for (i in shownBefore.indices) {
-        before.add(allocateUniqueTimelineKey(shownBefore[i].key, used))
+): TimelineUniqueKeys {
+    if (!enabled) return EmptyTimelineUniqueKeys
+    return remember(shownBefore, shownAfter, requests, headerKeyBase, optimisticKeyBase) {
+        val used = HashSet<String>(shownBefore.size + shownAfter.size + requests.size + TIMELINE_RESERVED_KEYS.size + 4)
+        used.addAll(TIMELINE_RESERVED_KEYS)
+        val before = ArrayList<String>(shownBefore.size)
+        for (i in shownBefore.indices) {
+            before.add(allocateUniqueTimelineKey(shownBefore[i].key, used))
+        }
+        val header = headerKeyBase?.let { allocateUniqueTimelineKey(it, used) }
+        val after = ArrayList<String>(shownAfter.size)
+        for (i in shownAfter.indices) {
+            after.add(allocateUniqueTimelineKey(shownAfter[i].key, used))
+        }
+        val optimistic = optimisticKeyBase?.let { allocateUniqueTimelineKey(it, used) }
+        val reqKeys = ArrayList<String>(requests.size)
+        for (i in requests.indices) {
+            reqKeys.add(allocateUniqueTimelineKey("request:${requests[i].id}", used))
+        }
+        TimelineUniqueKeys(before, after, reqKeys, header, optimistic)
     }
-    val header = headerKeyBase?.let { allocateUniqueTimelineKey(it, used) }
-    val after = ArrayList<String>(shownAfter.size)
-    for (i in shownAfter.indices) {
-        after.add(allocateUniqueTimelineKey(shownAfter[i].key, used))
-    }
-    val optimistic = optimisticKeyBase?.let { allocateUniqueTimelineKey(it, used) }
-    val reqKeys = ArrayList<String>(requests.size)
-    for (i in requests.indices) {
-        reqKeys.add(allocateUniqueTimelineKey("request:${requests[i].id}", used))
-    }
-    TimelineUniqueKeys(before, after, reqKeys, header, optimistic)
 }
 
 /** Side chats and forks keep a plain subtitle: only a subagent runs on a model of its own. */

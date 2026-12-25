@@ -12,8 +12,53 @@ internal data class CommandLabel(val text: String, val action: CommandAction)
  * an option this file does not know is "Ran <program>". A [failed] command only claims which programs ran, except a search with
  * [exitCode] 1, which found nothing. Option values are never shown. Runs during composition: one forward pass, no recursion.
  */
+private const val COMMAND_LABEL_CACHE_CAPACITY = 1024
+private const val COMMAND_LABEL_CACHE_MAX_LENGTH = 8_192
+
+private object CommandLabelCache {
+    data class Key(
+        val command: String,
+        val failed: Boolean,
+        val exitCode: Int?,
+        val isChinese: Boolean,
+    )
+
+    // Sentinel value so negative (null) parse results are cached without extra wrapper allocation.
+    private val NULL_LABEL = Any()
+    private val lock = Any()
+    private val map = object : LinkedHashMap<Key, Any>(COMMAND_LABEL_CACHE_CAPACITY, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, Any>?): Boolean =
+            size > COMMAND_LABEL_CACHE_CAPACITY
+    }
+
+    fun getOrCompute(
+        command: String,
+        failed: Boolean,
+        exitCode: Int?,
+        compute: () -> CommandLabel?,
+    ): CommandLabel? {
+        if (command.length > COMMAND_LABEL_CACHE_MAX_LENGTH) return compute()
+        val key = Key(command, failed, exitCode, isChineseLocale())
+        synchronized(lock) {
+            val cached = map[key]
+            if (cached != null) return if (cached === NULL_LABEL) null else cached as CommandLabel
+        }
+        val computed = compute()
+        synchronized(lock) {
+            map[key] = computed ?: NULL_LABEL
+        }
+        return computed
+    }
+}
+
 internal fun commandLabel(command: String, failed: Boolean = false, exitCode: Int? = null): CommandLabel? {
     if (command.length > maxParsedCommand) return null
+    return CommandLabelCache.getOrCompute(command, failed, exitCode) {
+        computeCommandLabel(command, failed, exitCode)
+    }
+}
+
+private fun computeCommandLabel(command: String, failed: Boolean, exitCode: Int?): CommandLabel? {
     val lexer = ShellLexer(withoutShellWrapper(command))
     if (!lexer.run()) return null
     val script = parseScript(lexer.tokens) ?: return null

@@ -23,7 +23,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -204,7 +204,7 @@ private fun hasAnyAsciiDigit(text: String): Boolean {
 }
 
 /** Optional shared ambient shimmer clock so multiple live rows share one InfiniteTransition. */
-internal val LocalSharedLiveStatusShimmerProgress = staticCompositionLocalOf<State<Float>?> { null }
+internal val LocalSharedLiveStatusShimmerProgress = compositionLocalOf<State<Float>?> { null }
 
 @Composable
 internal fun rememberSharedLiveStatusShimmerProgress(active: Boolean): State<Float>? =

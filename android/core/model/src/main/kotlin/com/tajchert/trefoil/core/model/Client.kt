@@ -762,6 +762,13 @@ interface TrefoilClient {
      */
     suspend fun verifyResumedLink(timeoutMillis: Long): Boolean = verifyLink(timeoutMillis)
     suspend fun disconnect()
+    /**
+     * Non-blocking fast path for thread opening: when [threadId] is already warm in memory (and requires no blocking IO),
+     * switches [state]'s `selectedThreadId` and cached projection immediately on the caller thread so the very first transition
+     * frame mounts with the real cached state instead of an empty placeholder. Callers must still invoke [selectThread]
+     * afterwards to complete subscription wiring.
+     */
+    fun trySelectCachedThread(threadId: String): Boolean = false
     suspend fun selectThread(threadId: String)
     /**
      * Selects [threadId] only while [environmentId] is the current, connected environment and its live (synchronized, see

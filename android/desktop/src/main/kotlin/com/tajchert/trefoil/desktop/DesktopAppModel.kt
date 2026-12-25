@@ -1835,9 +1835,14 @@ internal class DesktopAppModel(
     fun selectThread(id: String) {
         dropPendingOpen()
         drafts.clear()
-        state.value.environment?.id?.let { envId ->
-            if (prefs.getLastThreadId(envId) != id) {
-                prefs.setLastThreadId(envId, id)
+        // Synchronous in-memory cache fast path: populates selectedThreadId and cached messages on frame 0.
+        clientSlot.trySelectCachedThread(id)
+        val envId = state.value.environment?.id
+        if (envId != null) {
+            scope.launch(Dispatchers.IO) {
+                if (prefs.getLastThreadId(envId) != id) {
+                    prefs.setLastThreadId(envId, id)
+                }
             }
             restoreThreadSnapshotInBackground(envId, id)
         }

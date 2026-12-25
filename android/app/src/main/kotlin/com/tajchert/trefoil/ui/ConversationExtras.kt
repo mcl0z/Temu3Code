@@ -90,7 +90,7 @@ internal data class ProposedPlanUi(
     val onRevise: (() -> Unit)? = null,
 )
 
-internal val LocalProposedPlanUi = staticCompositionLocalOf { ProposedPlanUi() }
+internal val LocalProposedPlanUi = compositionLocalOf { ProposedPlanUi() }
 
 /**
  * Active in-thread search highlight state. `null` whenever in-thread search is closed or the

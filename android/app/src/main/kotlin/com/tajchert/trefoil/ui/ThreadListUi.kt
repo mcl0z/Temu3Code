@@ -62,6 +62,7 @@ import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import java.time.Instant
 import java.util.Locale
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
 import kotlinx.coroutines.isActive
 import kotlin.coroutines.coroutineContext
@@ -909,6 +910,8 @@ internal fun ThreadList(
     recentSearches: RecentSearchesUi? = null,
     /** Threads selected when first composed, useful for tests and screenshots. */
     initialSelection: List<String> = emptyList(),
+    /** True in single-pane layouts where tapping a thread immediately slides the list off-screen. */
+    exitsOnSelect: Boolean = false,
 ) {
     val hasModels = state.models.isNotEmpty()
     val sidebarThreadGroupTint = state.serverSettings.sidebarThreadGroupTint
@@ -959,6 +962,7 @@ internal fun ThreadList(
         onWrite = onWrite,
         recentSearches = recentSearches,
         initialSelection = initialSelection,
+        exitsOnSelect = exitsOnSelect,
     )
 }
 
@@ -1207,6 +1211,13 @@ internal class ThreadListDerivedCache {
     }
 }
 
+private data class PendingExitReadAction(
+    val envId: String,
+    val thread: ThreadSummary,
+    val unread: Boolean,
+    val floorMillis: Long,
+)
+
 internal val LocalThreadListDerivedCache = staticCompositionLocalOf<ThreadListDerivedCache?> { null }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1232,6 +1243,7 @@ internal fun ThreadList(
     onWrite: ((List<ThreadWrite>) -> Unit)? = null,
     recentSearches: RecentSearchesUi? = null,
     initialSelection: List<String> = emptyList(),
+    exitsOnSelect: Boolean = false,
 ) {
     LocalRecompositionProbe.current?.invoke("ThreadList")
     val envId = slice.environment?.id
@@ -1954,6 +1966,34 @@ internal fun ThreadList(
             movedFromUnreadKey = null
         }
     }
+    val latestExitsOnSelect = rememberUpdatedState(exitsOnSelect)
+    val exitReadScope = rememberCoroutineScope()
+    val pendingExitReadRef = remember { arrayOfNulls<PendingExitReadAction>(1) }
+    val flushPendingExitRead: () -> Unit = remember {
+        {
+            val pending = pendingExitReadRef[0]
+            if (pending != null) {
+                pendingExitReadRef[0] = null
+                if (pending.unread) {
+                    latestReadUi.value.onPromoteUnreadToRecent(
+                        pending.envId,
+                        pending.thread.id,
+                        threadReadMarkTimestamp(pending.thread),
+                        pending.floorMillis,
+                    )
+                } else {
+                    latestReadUi.value.onMarkRead(
+                        pending.envId,
+                        pending.thread.id,
+                        threadReadMarkTimestamp(pending.thread),
+                    )
+                }
+            }
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { flushPendingExitRead() }
+    }
     fun promoteUnreadEntry(targetEnvId: String, thread: ThreadSummary, floorMillis: Long) {
         if ("Recent" !in latestExpanded.value) {
             latestOnToggleSection.value("Recent")
@@ -1969,6 +2009,25 @@ internal fun ThreadList(
             val currentBulk = latestBulkSelection.value
             if (currentBulk.active) {
                 bulkSelection = currentBulk.toggle(thread.id, latestSelectableIdSet.value)
+            } else if (latestExitsOnSelect.value) {
+                // Single-pane exit: defer unread promotion / read watermark write until the list leaves
+                // composition (or past the push spring) so frame 0 never re-sorts or jumps rows mid-slide.
+                val currentEnvId = latestEnvId.value
+                if (currentEnvId != null) {
+                    val isUnread = thread.id in latestRecentUnreadIds.value
+                    pendingExitReadRef[0] = PendingExitReadAction(
+                        envId = currentEnvId,
+                        thread = thread,
+                        unread = isUnread,
+                        floorMillis = latestSingleRecentFloor.value,
+                    )
+                    exitReadScope.launch {
+                        delay(380L)
+                        flushPendingExitRead()
+                    }
+                }
+                latestRememberSearch.value(latestQuery.value)
+                latestSelect.value(thread.id)
             } else {
                 val currentEnvId = latestEnvId.value
                 if (currentEnvId != null) {
@@ -1999,14 +2058,26 @@ internal fun ThreadList(
         { targetEnvId: String?, thread: ThreadSummary ->
             if (targetEnvId != null) {
                 val key = scopedKey(targetEnvId, thread.id)
-                if (key in latestMultiRecentUnreadKeys.value) {
+                if (latestExitsOnSelect.value) {
+                    val isUnread = key in latestMultiRecentUnreadKeys.value
+                    pendingExitReadRef[0] = PendingExitReadAction(
+                        envId = targetEnvId,
+                        thread = thread,
+                        unread = isUnread,
+                        floorMillis = latestMultiRecentFloor.value,
+                    )
+                    exitReadScope.launch {
+                        delay(380L)
+                        flushPendingExitRead()
+                    }
+                } else if (key in latestMultiRecentUnreadKeys.value) {
                     promoteUnreadEntry(targetEnvId, thread, latestMultiRecentFloor.value)
                 } else {
                     latestReadUi.value.onMarkRead(targetEnvId, thread.id, threadReadMarkTimestamp(thread))
                 }
                 if (targetEnvId == latestEnvId.value) {
                     latestRememberSearch.value(latestQuery.value)
-                latestSelect.value(thread.id)
+                    latestSelect.value(thread.id)
                 } else {
                     latestInboxUi.value.onOpenEntry(targetEnvId, thread.id)
                 }

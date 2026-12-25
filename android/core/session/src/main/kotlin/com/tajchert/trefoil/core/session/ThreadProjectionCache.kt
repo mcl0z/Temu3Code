@@ -37,7 +37,34 @@ internal data class ThreadPresentation(
     val rows: Int get() = messages.size + activities.size
 }
 
-internal class CachedThread(val projection: JsonObject, val presentation: ThreadPresentation)
+internal class CachedThread(
+    val projection: JsonObject,
+    val presentation: ThreadPresentation,
+    val checkpoints: List<ThreadCheckpoint>? = null,
+    val threadPullRequests: List<ThreadPullRequest>? = null,
+    val pullRequestsProjectId: String? = null,
+    val contextWindow: ContextWindowUsage? = null,
+    val hasContextWindow: Boolean = false,
+)
+
+/** Builds a [CachedThread] with pre-derived presentation and small lists off the main/lock critical path. */
+internal fun buildCachedThread(
+    projection: JsonObject,
+    presentation: ThreadPresentation = threadPresentation(projection),
+    projectId: String? = null,
+): CachedThread {
+    val thread = projection.obj("thread")
+    val resolvedProjectId = thread.string("projectId").ifBlank { projectId.orEmpty() }
+    return CachedThread(
+        projection = projection,
+        presentation = presentation,
+        checkpoints = threadCheckpoints(projection),
+        threadPullRequests = threadPullRequestLinks(thread, resolvedProjectId),
+        pullRequestsProjectId = resolvedProjectId,
+        contextWindow = deriveContextWindowUsage(projection),
+        hasContextWindow = true,
+    )
+}
 
 private val IGNORED_RUNTIME_REQUEST_KINDS = setOf("dynamic_tool_call")
 private val VALID_APPROVAL_DECISIONS = setOf("accept", "acceptForSession", "acceptAlways", "decline", "cancel")

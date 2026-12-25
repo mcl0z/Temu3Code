@@ -69,7 +69,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 internal const val CODE_BLOCK_COLLAPSE_THRESHOLD = 18
-internal const val CODE_HIGHLIGHT_ASYNC_THRESHOLD = 700
+internal const val CODE_HIGHLIGHT_ASYNC_THRESHOLD = 180
 internal const val CODE_LINE_HIGHLIGHT_MAX_CHARS = 1_000
 private const val CODE_HIGHLIGHT_CACHE_CAPACITY = 128
 private const val CODE_STREAMING_FADE_MAX_CHARS = 420
@@ -597,8 +597,8 @@ internal object CodeHighlightCache {
  * Highlights [code] following the performance budget:
  * - Unclosed streaming fence -> plain [AnnotatedString] immediately.
  * - Cached `(code, language, paletteKey)` -> immediate hit.
- * - `<= 700` chars -> synchronous highlight + cache.
- * - `> 700` chars -> immediate plain monospace text, then highlighted on [Dispatchers.Default] + cached.
+ * - `<= 180` chars -> synchronous highlight + cache.
+ * - `> 180` chars -> immediate plain monospace text, then highlighted on [Dispatchers.Default] + cached.
  */
 @Composable
 internal fun rememberHighlightedCode(

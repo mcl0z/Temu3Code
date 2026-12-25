@@ -244,14 +244,102 @@ internal fun resolveAssistantTurnArtifacts(
     return result
 }
 
+private const val MESSAGE_ARTIFACT_CACHE_CAPACITY = 512
+private const val MESSAGE_ARTIFACT_CACHE_MAX_TEXT_LENGTH = 65_536
+
+/**
+ * Shared thread-safe bounded LRU cache for settled message artifact extraction (`remoteFiles()`
+ * and `inlineMarkdownImagePaths()`), preventing `ThreadArtifactIndex` and `AssistantTurnArtifactMemo`
+ * from scanning the same conversation history twice when opening a thread.
+ */
+internal object MessageArtifactExtractionCache {
+    private data class Key(
+        val messageId: String,
+        val textLength: Int,
+        val textHash: Int,
+    )
+
+    private class Entry(
+        val role: String,
+        val text: String,
+        val attachments: List<RemoteFileReference>,
+        val rawFiles: List<RemoteFileReference>?,
+        val inlineImagePaths: Set<String>?,
+    ) {
+        fun matches(message: ConversationMessage): Boolean =
+            role == message.role &&
+                (text === message.text || text == message.text) &&
+                attachments == message.attachments
+    }
+
+    private val lock = Any()
+    private val map = object : LinkedHashMap<Key, Entry>(MESSAGE_ARTIFACT_CACHE_CAPACITY, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, Entry>?): Boolean =
+            size > MESSAGE_ARTIFACT_CACHE_CAPACITY
+    }
+
+    fun remoteFiles(message: ConversationMessage): List<RemoteFileReference> {
+        if (message.streaming || message.text.length > MESSAGE_ARTIFACT_CACHE_MAX_TEXT_LENGTH) {
+            return message.remoteFiles()
+        }
+        val key = Key(message.id, message.text.length, message.text.hashCode())
+        synchronized(lock) {
+            val cached = map[key]
+            if (cached != null && cached.matches(message) && cached.rawFiles != null) {
+                return cached.rawFiles
+            }
+        }
+        val extracted = message.remoteFiles()
+        synchronized(lock) {
+            val existing = map[key]
+            val preservedImages = if (existing != null && existing.matches(message)) existing.inlineImagePaths else null
+            map[key] = Entry(
+                role = message.role,
+                text = message.text,
+                attachments = message.attachments,
+                rawFiles = extracted,
+                inlineImagePaths = preservedImages,
+            )
+        }
+        return extracted
+    }
+
+    fun inlineImagePaths(message: ConversationMessage): Set<String> {
+        if (!message.text.contains("![")) return emptySet()
+        if (message.streaming || message.text.length > MESSAGE_ARTIFACT_CACHE_MAX_TEXT_LENGTH) {
+            return inlineMarkdownImagePaths(message.text)
+        }
+        val key = Key(message.id, message.text.length, message.text.hashCode())
+        synchronized(lock) {
+            val cached = map[key]
+            if (cached != null && cached.matches(message) && cached.inlineImagePaths != null) {
+                return cached.inlineImagePaths
+            }
+        }
+        val extracted = inlineMarkdownImagePaths(message.text)
+        synchronized(lock) {
+            val existing = map[key]
+            val preservedFiles = if (existing != null && existing.matches(message)) existing.rawFiles else null
+            map[key] = Entry(
+                role = message.role,
+                text = message.text,
+                attachments = message.attachments,
+                rawFiles = preservedFiles,
+                inlineImagePaths = extracted,
+            )
+        }
+        return extracted
+    }
+}
+
 private fun extractAssistantMessageArtifacts(
     msg: ConversationMessage,
     drawsInline: Boolean,
 ): List<RemoteFileReference> {
-    val rawFiles = msg.remoteFiles()
+    val rawFiles = MessageArtifactExtractionCache.remoteFiles(msg)
     if (rawFiles.isEmpty()) return emptyList()
-    val excluded = if (drawsInline && msg.text.contains("![")) {
-        inlineMarkdownImagePaths(msg.text)
+    val excluded = if (drawsInline) {
+        MessageArtifactExtractionCache.inlineImagePaths(msg)
     } else emptySet()
     if (excluded.isEmpty()) return rawFiles
     return rawFiles.filterNot { ref ->
@@ -439,20 +527,21 @@ internal fun MessageFileCards(
     ) {
         if (overrideFiles != null) overrideFiles
         else if (message.streaming) emptyList()
-        else if (!drawsInline || message.role != "assistant") message.remoteFiles()
+        else if (!drawsInline || message.role != "assistant") MessageArtifactExtractionCache.remoteFiles(message)
         else {
             val normalizedExcluded = if (excludePathsResolved) {
                 excludePaths
             } else {
                 buildSet {
                     excludePaths.forEach { add(markdownImageHostPath(it) ?: it) }
-                    addAll(inlineMarkdownImagePaths(message.text))
+                    addAll(MessageArtifactExtractionCache.inlineImagePaths(message))
                 }
             }
+            val rawFiles = MessageArtifactExtractionCache.remoteFiles(message)
             if (normalizedExcluded.isEmpty()) {
-                message.remoteFiles()
+                rawFiles
             } else {
-                message.remoteFiles().filterNot { ref ->
+                rawFiles.filterNot { ref ->
                     if (!ref.isInlineImage()) return@filterNot false
                     val normalizedPath = ref.path?.let { markdownImageHostPath(it) ?: it }
                     normalizedPath != null && normalizedPath in normalizedExcluded

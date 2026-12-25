@@ -33,7 +33,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.ConversationMessage
 import com.tajchert.trefoil.core.model.RemoteFileReference
-import com.tajchert.trefoil.core.model.remoteFiles
 import com.tajchert.trefoil.ui.adaptive.TfAdaptiveSheet
 import com.tajchert.trefoil.ui.adaptive.handPointer
 
@@ -101,7 +100,7 @@ internal class ThreadArtifactIndex {
             ) {
                 cached.files
             } else {
-                message.remoteFiles().also { extracted ->
+                MessageArtifactExtractionCache.remoteFiles(message).also { extracted ->
                     cache[message.id] = CachedMessageFiles(
                         messageRef = message,
                         text = message.text,

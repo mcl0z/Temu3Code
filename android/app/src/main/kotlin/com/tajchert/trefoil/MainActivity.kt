@@ -407,10 +407,10 @@ class MainActivity : ComponentActivity() {
         }
         val dismissedSuggestions by model.dismissedPromptSuggestions.collectAsStateWithLifecycle()
         val promptSuggestionUi = remember(dismissedSuggestions) { PromptSuggestionUi(dismissedSuggestions, model::dismissPromptSuggestion) }
-        var threadVisibleOnScreen by remember { mutableStateOf(false) }
+        val threadVisibleState = remember { mutableStateOf(false) }
         ActiveThreadReadTracker(
             state = state,
-            threadVisibleOnScreen = threadVisibleOnScreen,
+            threadVisibleState = threadVisibleState,
             onMarkRead = model::markThreadRead,
         )
         val canDownload = state.connection == com.tajchert.trefoil.core.model.ConnectionStatus.Connected && (state.canRead || state.canWrite)
@@ -448,9 +448,9 @@ class MainActivity : ComponentActivity() {
             if (effectiveError == state.error && effectiveBusy == state.busy) state
             else state.copy(error = effectiveError, busy = effectiveBusy)
         }
-        val onThreadShown = remember(model) {
+        val onThreadShown = remember(model, threadVisibleState) {
             { shown: Boolean ->
-                threadVisibleOnScreen = shown
+                threadVisibleState.value = shown
                 model.setThreadShown(shown)
             }
         }
@@ -807,10 +807,10 @@ class MainActivity : ComponentActivity() {
                 model.workspaceMoves::openSheet, model.workspaceMoves::move, model.workspaceMoves::closeSheet)
         }
         val promptSuggestionUi = remember(dismissedSuggestions) { PromptSuggestionUi(dismissedSuggestions, model::dismissPromptSuggestion) }
-        var threadVisibleOnScreen by remember { mutableStateOf(false) }
+        val threadVisibleState = remember { mutableStateOf(false) }
         ActiveThreadReadTracker(
             state = state,
-            threadVisibleOnScreen = threadVisibleOnScreen,
+            threadVisibleState = threadVisibleState,
             onMarkRead = model::markThreadRead,
         )
         val providerActionBusy by model.providerActionBusy.collectAsStateWithLifecycle()
@@ -886,9 +886,9 @@ class MainActivity : ComponentActivity() {
                 htmlLoader = model.fileDownloads.htmlRenders,
             )
         }
-        val onThreadShown = remember(model) {
+        val onThreadShown = remember(model, threadVisibleState) {
             { shown: Boolean ->
-                threadVisibleOnScreen = shown
+                threadVisibleState.value = shown
                 model.setThreadShown(shown)
             }
         }
@@ -1591,9 +1591,10 @@ private fun ProvideWatchLocals(
 @Composable
 private fun ActiveThreadReadTracker(
     state: com.tajchert.trefoil.core.model.ClientState,
-    threadVisibleOnScreen: Boolean,
+    threadVisibleState: androidx.compose.runtime.State<Boolean>,
     onMarkRead: (String, String, Long) -> Unit,
 ) {
+    val threadVisibleOnScreen = threadVisibleState.value
     val envId = state.environment?.id
     val tid = state.selectedThreadId
     val activeThread = remember(tid, state.threads) {
@@ -1612,9 +1613,9 @@ private fun ActiveThreadReadTracker(
     }
     LaunchedEffect(threadVisibleOnScreen, anchor) {
         if (threadVisibleOnScreen && anchor != null) {
-            // Defer watermark write past PUSH_DURATION_MS (260ms) so the entering transition does not
+            // Defer watermark write past the entering push spring (~350ms) so the transition does not
             // invalidate LocalThreadReadUi and force a second recomposition of the exiting ThreadList.
-            kotlinx.coroutines.delay(300L)
+            kotlinx.coroutines.delay(360L)
             onMarkRead(anchor.first, anchor.second, anchor.third)
         }
     }
