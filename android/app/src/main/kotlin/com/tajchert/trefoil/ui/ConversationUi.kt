@@ -799,9 +799,20 @@ internal fun Conversation(
         groupUngroupedActivities = providerSubagent,
         isChinese = isChinese,
     )
-    val entries = remember(deferSlideTimeline, state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents, providerSubagent, isChinese) {
+    val entries = remember(deferSlideTimeline, state.selectedThreadId, state.messages, state.activities, timelineActivities, state.activeRunId, state.runs, effectiveAgents, providerSubagent, draft != null, isChinese) {
         if (deferSlideTimeline) {
-            emptyList()
+            foldSlidePreviewTimeline(
+                foldMemo = foldMemo,
+                threadId = state.selectedThreadId,
+                messages = state.messages,
+                activities = state.activities,
+                activeRunId = state.activeRunId,
+                runs = state.runs,
+                subagents = effectiveAgents,
+                groupUngroupedActivities = providerSubagent,
+                suppressTodoLists = draft == null,
+                isChinese = isChinese,
+            )
         } else {
             foldConversationWithMemo(foldMemo, state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents, groupUngroupedActivities = providerSubagent, isChinese = isChinese)
         }
@@ -810,14 +821,14 @@ internal fun Conversation(
         if (deferSlideTimeline) EmptyOptimisticHandoffResult else entranceTracker.prepare(entries)
     }
     SideEffect { if (!deferSlideTimeline) entranceTracker.commit(entries, entranceSnapshot) }
-    val roster = remember(deferSlideTimeline, state.runs, effectiveAgents, draft) {
-        if (deferSlideTimeline || draft != null) null else subagentRoster(state.runs, effectiveAgents)
+    val roster = remember(state.runs, effectiveAgents, draft) {
+        if (draft != null) null else subagentRoster(state.runs, effectiveAgents)
     }
-    val streaming = remember(deferSlideTimeline, state.messages) {
-        if (deferSlideTimeline) false else (state.messages.lastOrNull()?.streaming == true || state.messages.any { it.streaming })
+    val streaming = remember(state.messages) {
+        state.messages.lastOrNull()?.streaming == true || state.messages.any { it.streaming }
     }
-    val liveTurn = remember(deferSlideTimeline, entries, state.activeRunId, roster, effectiveAgents, streaming, state.requests.isNotEmpty(), turnEnded) {
-        if (deferSlideTimeline) EmptyLiveTurnLayout else liveTurnLayout(entries, state.activeRunId, roster, effectiveAgents, streaming, state.requests.isNotEmpty(), turnEnded)
+    val liveTurn = remember(entries, state.activeRunId, roster, effectiveAgents, streaming, state.requests.isNotEmpty(), turnEnded) {
+        liveTurnLayout(entries, state.activeRunId, roster, effectiveAgents, streaming, state.requests.isNotEmpty(), turnEnded)
     }
     val backgroundWork = remember(deferSlideTimeline, draft, state.backgroundWork, liveTurn.thinkingLabel, state.requests.isNotEmpty(), streaming, state.activeRunId, entries, effectiveAgents) {
         if (deferSlideTimeline) null else resolveConversationBackgroundWork(draft, state.backgroundWork, liveTurn.thinkingLabel, state.requests.isNotEmpty(), streaming, state.activeRunId, entries, effectiveAgents)
@@ -827,16 +838,21 @@ internal fun Conversation(
     // entering or re-entering a thread starts from the latest turns.
     var turnWindow by remember(currentEnvId, composerKey) { mutableStateOf(TurnWindowState()) }
     val turnCountMemo = remember(currentEnvId, composerKey) { TurnCountMemo() }
-    val turnCount = remember(deferSlideTimeline, turnCountMemo, entries) {
-        if (deferSlideTimeline) 0 else turnCountMemo.resolve(entries)
+    val turnCount = remember(turnCountMemo, entries) {
+        turnCountMemo.resolve(entries)
     }
     val liveIndexMemo = remember(currentEnvId, composerKey) { LiveTimelineIndexMemo() }
-    val liveIndex = remember(deferSlideTimeline, liveIndexMemo, entries, state.activeRunId, liveTurn.headerIndex) {
-        if (deferSlideTimeline) null else liveIndexMemo.resolve(entries, state.activeRunId, liveTurn.headerIndex)
+    val liveIndex = remember(liveIndexMemo, entries, state.activeRunId, liveTurn.headerIndex) {
+        liveIndexMemo.resolve(entries, state.activeRunId, liveTurn.headerIndex)
     }
     val timelineWindowMemo = remember(currentEnvId, composerKey) { TimelineWindowMemo() }
     val window = remember(deferSlideTimeline, timelineWindowMemo, entries, turnWindow, turnCount, liveIndex) {
-        if (deferSlideTimeline) EmptyTimelineWindow else timelineWindowMemo.resolve(entries, turnWindow.visibleTurns(turnCount), liveIndex)
+        val visibleTurnLimit = if (deferSlideTimeline) {
+            minOf(SLIDE_PREVIEW_TURNS, turnWindow.visibleTurns(turnCount))
+        } else {
+            turnWindow.visibleTurns(turnCount)
+        }
+        timelineWindowMemo.resolve(entries, visibleTurnLimit, liveIndex)
     }
     // Record what is on screen: the first load, rewinds, and live work that widened the window (so it stays put after).
     SideEffect { if (!deferSlideTimeline) turnWindow.settled(turnCount, window).let { if (it != turnWindow) turnWindow = it } }
@@ -897,10 +913,10 @@ internal fun Conversation(
             }
         }
     }
-    // A thread opened without cached rows (or whose LazyColumn mount is deferred during a slide-in transition):
-    // its first rows land at the end in the measure that shows them, not a frame after the top. Applied before that
-    // measure (a side effect runs before layout) and only once LazyColumn is actually mounted, so no reader gesture is cancelled.
-    val awaitingRows = remember(currentEnvId, composerKey) { booleanArrayOf(entries.isEmpty() || deferSlideTimeline) }
+    // A thread opened without cached rows: its first rows land at the end in the measure that shows them, not a frame after
+    // the top. Applied before that measure (a side effect runs before layout) and only once LazyColumn is actually mounted,
+    // so no reader gesture is cancelled.
+    val awaitingRows = remember(currentEnvId, composerKey) { booleanArrayOf(entries.isEmpty()) }
     LaunchedEffect(list) {
         snapshotFlow { list.isScrollInProgress to nearBottom }.collect { (scrolling, bottom) ->
             if (scrolling && !programmaticScroll[0]) {
@@ -953,7 +969,7 @@ internal fun Conversation(
     val conversationSyncingNow = conversationSyncing(state, isDraft = draft != null)
     val conversationSyncLabelNow = conversationSyncLabel(state)
     val holdLazyForSyncEmpty = entries.isEmpty() && conversationSyncingNow && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null
-    val deferLazyMount = deferSlideTimeline || holdLazyForSyncEmpty
+    val deferLazyMount = holdLazyForSyncEmpty
     val activeRunStartOrdinalMemo = remember(currentEnvId, composerKey) { ActiveRunStartOrdinalMemo() }
     val activeRunStartOrdinal = remember(deferSlideTimeline, activeRunStartOrdinalMemo, state.activeRunId, state.runs, state.messages, state.activities) {
         if (deferSlideTimeline) null else activeRunStartOrdinalMemo.resolve(state.activeRunId, state.runs, state.messages, state.activities)
@@ -989,6 +1005,7 @@ internal fun Conversation(
     // Keyed only on tail signals (including streaming body growth, never total entriesSize), so prepending older
     // history pages never yanks to the bottom while streaming assistant prose always stays pinned when following.
     // Skip the very first mounted frame because LazyListState / awaitingRows already lands at the bottom on that measure.
+    val liveHeaderAnchorKey = liveTurn.headerIndex?.let { entries.getOrNull(it)?.key }
     val initialMountSettled = remember(list) { booleanArrayOf(false) }
     remember(
         deferLazyMount,
@@ -999,7 +1016,7 @@ internal fun Conversation(
         requestsSize,
         lastRequestId,
         state.activeRunId,
-        liveTurn.headerIndex,
+        liveHeaderAnchorKey,
         orphanSubagentCount,
         thinkingShown,
         backgroundWorkItemCount,
@@ -1043,7 +1060,12 @@ internal fun Conversation(
     // Once per timeline change instead of a scan of every row for each composed message row.
     val metadataIdsMemo = remember(currentEnvId, composerKey) { StableSetMemo<String>() }
     val metadataIds = remember(deferSlideTimeline, metadataIdsMemo, entries, state.messages, state.activeRunId) {
-        if (deferSlideTimeline) emptySet() else metadataIdsMemo.stabilize(messageMetadataIds(entries, state.messages, state.activeRunId))
+        val msgScope = if (deferSlideTimeline && state.messages.size > 16) {
+            state.messages.subList(state.messages.size - 16, state.messages.size)
+        } else {
+            state.messages
+        }
+        metadataIdsMemo.stabilize(messageMetadataIds(entries, msgScope, state.activeRunId))
     }
     /** Reveals [TURN_WINDOW_PAGE] more turns and keeps the entry the reader was looking at in place (prepend anchoring). */
     fun loadEarlier() {
@@ -1521,42 +1543,48 @@ internal fun Conversation(
                     }
                     val userDeliveryStatusMemo = remember(currentEnvId, composerKey) { UserMessageDeliveryStatusMemo() }
                     val userDeliveryStatuses = remember(deferSlideTimeline, userDeliveryStatusMemo, state.messages, state.runs, state.activeRunId, state.activities) {
-                        if (deferSlideTimeline) {
-                            emptyMap()
+                        val msgScope = if (deferSlideTimeline && state.messages.size > 12) {
+                            state.messages.subList(state.messages.size - 12, state.messages.size)
                         } else {
-                            userDeliveryStatusMemo.resolve(
-                                messages = state.messages,
-                                runs = state.runs,
-                                activeRunId = state.activeRunId,
-                                activities = state.activities,
-                            )
+                            state.messages
                         }
+                        val actScope = if (deferSlideTimeline && state.activities.size > 32) {
+                            state.activities.subList(state.activities.size - 32, state.activities.size)
+                        } else {
+                            state.activities
+                        }
+                        userDeliveryStatusMemo.resolve(
+                            messages = msgScope,
+                            runs = state.runs,
+                            activeRunId = state.activeRunId,
+                            activities = actScope,
+                        )
                     }
                     val threadShareTitle = remember(thread) { threadTitleOf(thread) }
-                    val headerAt = remember(deferSlideTimeline, liveTurn.headerIndex, window.hiddenCount, shown.size) {
-                        if (deferSlideTimeline) null else liveTurn.headerIndex?.minus(window.hiddenCount)?.coerceIn(0, shown.size)
+                    val headerAt = remember(liveTurn.headerIndex, window.hiddenCount, shown.size) {
+                        liveTurn.headerIndex?.minus(window.hiddenCount)?.coerceIn(0, shown.size)
                     }
                     val shownBeforeMemo = remember(currentEnvId, composerKey) { TimelineSliceMemo() }
-                    val shownBefore = remember(deferSlideTimeline, shownBeforeMemo, shown, headerAt) {
-                        if (deferSlideTimeline) emptyList() else shownBeforeMemo.slice(shown, 0, headerAt ?: shown.size)
+                    val shownBefore = remember(shownBeforeMemo, shown, headerAt) {
+                        shownBeforeMemo.slice(shown, 0, headerAt ?: shown.size)
                     }
                     val shownAfterMemo = remember(currentEnvId, composerKey) { TimelineSliceMemo() }
-                    val shownAfter = remember(deferSlideTimeline, shownAfterMemo, shown, headerAt) {
-                        if (deferSlideTimeline || headerAt == null) emptyList() else shownAfterMemo.slice(shown, headerAt, shown.size)
+                    val shownAfter = remember(shownAfterMemo, shown, headerAt) {
+                        if (headerAt == null) emptyList() else shownAfterMemo.slice(shown, headerAt, shown.size)
                     }
                     val beforeSpacingsMemo = remember(currentEnvId, composerKey) { TimelineTopSpacingsMemo() }
                     val afterSpacingsMemo = remember(currentEnvId, composerKey) { TimelineTopSpacingsMemo() }
-                    val beforeSpacings = remember(deferSlideTimeline, beforeSpacingsMemo, shownBefore) {
-                        if (deferSlideTimeline) emptyList() else beforeSpacingsMemo.resolve(shownBefore)
+                    val beforeSpacings = remember(beforeSpacingsMemo, shownBefore) {
+                        beforeSpacingsMemo.resolve(shownBefore)
                     }
-                    val afterSpacings = remember(deferSlideTimeline, afterSpacingsMemo, shownAfter) {
-                        if (deferSlideTimeline) emptyList() else afterSpacingsMemo.resolve(shownAfter)
+                    val afterSpacings = remember(afterSpacingsMemo, shownAfter) {
+                        afterSpacingsMemo.resolve(shownAfter)
                     }
                     val hasVisibleBefore = remember(shownBefore) { shownBefore.any { !it.isInvisibleEmptyWorkGroup() } }
                     val hasVisibleAfter = remember(shownAfter) { shownAfter.any { !it.isInvisibleEmptyWorkGroup() } }
                     val hasVisibleEntries = hasVisibleBefore || hasVisibleAfter
-                    val trailingLiveGroupKey = remember(deferSlideTimeline, shownBefore, shownAfter, state.activeRunId, turnEnded, providerSubagent, providerSubagentWorking) {
-                        if (deferSlideTimeline || turnEnded) null
+                    val trailingLiveGroupKey = remember(shownBefore, shownAfter, state.activeRunId, turnEnded, providerSubagent, providerSubagentWorking) {
+                        if (turnEnded) null
                         else {
                             val lastVisible = shownAfter.lastOrNull { !it.isInvisibleEmptyWorkGroup() }
                                 ?: shownBefore.lastOrNull { !it.isInvisibleEmptyWorkGroup() }
@@ -1572,11 +1600,11 @@ internal fun Conversation(
                     val canInteractRequests = !readOnly && rawState.canWriteThreads
                     val connectedNow = state.connection == ConnectionStatus.Connected
                     val offlineEmptyNow = conversationOfflineEmpty(state, isDraft = draft != null)
-                    val headerKeyBase = if (!deferSlideTimeline && headerAt != null) {
+                    val headerKeyBase = if (headerAt != null) {
                         state.activeRunId?.let(::workingHeaderKey)?.takeIf { key -> entries.none { it.key == key } } ?: "working-header"
                     } else null
                     val uniqueKeys = rememberTimelineUniqueKeys(
-                        enabled = !deferSlideTimeline,
+                        enabled = true,
                         shownBefore = shownBefore,
                         shownAfter = shownAfter,
                         requests = state.requests,
@@ -1589,7 +1617,7 @@ internal fun Conversation(
                                 .fillMaxSize()
                                 .padding(start = sidePadding, end = sidePadding, top = listTopPad, bottom = listBottomPad),
                         ) {
-                            if (!deferSlideTimeline && holdLazyForSyncEmpty) {
+                            if (holdLazyForSyncEmpty) {
                                 Column(
                                     Modifier.fillMaxWidth().padding(vertical = 56.dp).testTag("conversation-syncing-empty"),
                                     horizontalAlignment = Alignment.CenterHorizontally,

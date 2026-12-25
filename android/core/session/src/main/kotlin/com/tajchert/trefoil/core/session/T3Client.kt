@@ -1095,12 +1095,69 @@ class T3Client(
                 applyScratchRoot(scratchWorkspaceRoot(config))
                 addProjectSource = config
                 settingsProviderInstances = providerInstanceSettings(config["settings"] as? JsonObject)
-                update { it.copy(canManageProviders = mayManageProviders, usageAccessAnswers = settingsProviderInstances?.let(::usageAccessAnswers)) }
+                val initialUsageAnswers = settingsProviderInstances?.let(::usageAccessAnswers)
+                val initialHostPressure = if (configSubscription != null) parseHostPressure(config["hostPressure"]) else null
                 // An early shell synchronized before its origin was known has a checkpoint without its cursor.
                 if (shellSynced) checkpointShell(marker = false)
-                update { it.copy(connection = ConnectionStatus.Connected, threadActionsConfigured = true, activeRoute = route, canReadUsage = mayReadUsage, models = models, providers = providers, providerCommands = commands, defaultRuntimeMode = defaultMode, defaultThreadEnvMode = defaultEnvMode, defaultModelSelection = defaultModel, projectDefaults = projectDefaults, modelPreferences = preferences, serverSettings = parsedServerSettings, serverVersion = serverVer, serverDatabaseMigration = serverDbMigration, npmReleaseLookupSupported = npmReleaseLookup, serverSelfUpdateCapability = serverSelfUpdateCap, addProjectConfig = addProject, canReadFiles = mayReadFiles, threadStopSupported = threadStop, sideChatsSupported = sideChats, threadWorkspaceMovesSupported = workspaceMoves, pastedSecretFilesSupported = pastedSecretFiles, issuesSupported = issues, issueLinkedThreadsSupported = issueLinkedThreads, pullRequestsSupported = pullRequestsCapable, pullRequestChecksSupported = pullRequestChecksCapable, threadHandoffSupported = handoffSupported, peerLinksSupported = peerLinksCapable, peerLinkPairingCodesSupported = peerLinkPairingCodesCapable, directEndpointUrls = endpoints.orEmpty().map { e -> e.httpBaseUrl }, canWriteSourceControl = mayWriteSourceControl, canReadAccess = mayReadAccess, canWriteAccess = mayWriteAccess, previewTunnelSetting = tunnel.capability, previewTunnelDisabled = tunnel.disabled,
-                    threadGroupsSupported = threadGroupsSupported, threadGroupsEnabled = groupsEnabled, threads = shownShellThreads(rawShellThreads, groupsEnabled),
-                    selectedModel = it.selectedModel?.let { selected -> models.firstOrNull { m -> m.instanceId == selected.instanceId && m.model == selected.model } ?: selected }) }
+                update {
+                    val nextThreads = shownShellThreads(rawShellThreads, groupsEnabled)
+                    val fresh = shellReady && (it.selectedThreadId == null || threadReady)
+                    val selectedArchived = nextThreads.firstOrNull { t -> t.id == it.selectedThreadId }
+                        ?.let { t -> t.archived || t.archivedAt != null }
+                        ?: it.archived.threads.firstOrNull { t -> t.id == it.selectedThreadId }
+                            ?.let { t -> t.archived || t.archivedAt != null }
+                        ?: false
+                    it.copy(
+                        canManageProviders = mayManageProviders,
+                        usageAccessAnswers = initialUsageAnswers,
+                        hostPressure = if (configSubscription != null) initialHostPressure else it.hostPressure,
+                        connection = ConnectionStatus.Connected,
+                        threadActionsConfigured = true,
+                        activeRoute = route,
+                        canReadUsage = mayReadUsage,
+                        models = models,
+                        providers = providers,
+                        providerCommands = commands,
+                        defaultRuntimeMode = defaultMode,
+                        defaultThreadEnvMode = defaultEnvMode,
+                        defaultModelSelection = defaultModel,
+                        projectDefaults = projectDefaults,
+                        modelPreferences = preferences,
+                        serverSettings = parsedServerSettings,
+                        serverVersion = serverVer,
+                        serverDatabaseMigration = serverDbMigration,
+                        npmReleaseLookupSupported = npmReleaseLookup,
+                        serverSelfUpdateCapability = serverSelfUpdateCap,
+                        addProjectConfig = addProject,
+                        canReadFiles = mayReadFiles,
+                        threadStopSupported = threadStop,
+                        sideChatsSupported = sideChats,
+                        threadWorkspaceMovesSupported = workspaceMoves,
+                        pastedSecretFilesSupported = pastedSecretFiles,
+                        issuesSupported = issues,
+                        issueLinkedThreadsSupported = issueLinkedThreads,
+                        pullRequestsSupported = pullRequestsCapable,
+                        pullRequestChecksSupported = pullRequestChecksCapable,
+                        threadHandoffSupported = handoffSupported,
+                        peerLinksSupported = peerLinksCapable,
+                        peerLinkPairingCodesSupported = peerLinkPairingCodesCapable,
+                        directEndpointUrls = endpoints.orEmpty().map { e -> e.httpBaseUrl },
+                        canWriteSourceControl = mayWriteSourceControl,
+                        canReadAccess = mayReadAccess,
+                        canWriteAccess = mayWriteAccess,
+                        previewTunnelSetting = tunnel.capability,
+                        previewTunnelDisabled = tunnel.disabled,
+                        threadGroupsSupported = threadGroupsSupported,
+                        threadGroupsEnabled = groupsEnabled,
+                        threads = nextThreads,
+                        canRead = fresh,
+                        canWrite = mayOperate && fresh && !selectedArchived,
+                        canWriteThreads = mayOperate && shellReady,
+                        canWriteSettings = mayWriteSettings && shellReady,
+                        shellLive = shellReady,
+                        selectedModel = it.selectedModel?.let { selected -> models.firstOrNull { m -> m.instanceId == selected.instanceId && m.model == selected.model } ?: selected },
+                    )
+                }
                 // Route hints (a second config snapshot and the link-state read) would compete with the snapshot on a slow
                 // link; they wait for the shell's synchronized marker.
                 pendingRouteHints = { startRouteHints(epoch, environment, base) }
@@ -1109,7 +1166,7 @@ class T3Client(
                 activityEpoch = epoch; activityRejected = false; activityLeased = false
                 scheduleActivityReports()
                 // Without a live config stream (rejected, or ended), nothing keeps the setting and policy current.
-                if (configSubscription == null) configStreamLost() else parseHostPressure(config["hostPressure"])?.let(::applyHostPressure)
+                if (configSubscription == null) configStreamLost()
                 // Stream events that followed the first snapshot apply on top of it, in order.
                 configPublished = true
                 earlyConfigEvents.toList().also { earlyConfigEvents.clear() }.forEach { serverConfigEvent(epoch, environment.id, it) }
@@ -3095,10 +3152,27 @@ class T3Client(
     private fun updateWritable() = update {
         val fresh = shellReady && (it.selectedThreadId == null || threadReady) && it.connection == ConnectionStatus.Connected
         val selectedArchived = it.findThread(it.selectedThreadId)?.let { t -> t.archived || t.archivedAt != null } == true
-        it.copy(canRead = fresh, canWrite = authorized && fresh && !selectedArchived,
-            canWriteThreads = authorized && shellReady && it.connection == ConnectionStatus.Connected,
-            canWriteSettings = settingsAuthorized && shellReady && it.connection == ConnectionStatus.Connected,
-            shellLive = shellReady && it.connection == ConnectionStatus.Connected)
+        val nextCanRead = fresh
+        val nextCanWrite = authorized && fresh && !selectedArchived
+        val nextCanWriteThreads = authorized && shellReady && it.connection == ConnectionStatus.Connected
+        val nextCanWriteSettings = settingsAuthorized && shellReady && it.connection == ConnectionStatus.Connected
+        val nextShellLive = shellReady && it.connection == ConnectionStatus.Connected
+        if (it.canRead == nextCanRead &&
+            it.canWrite == nextCanWrite &&
+            it.canWriteThreads == nextCanWriteThreads &&
+            it.canWriteSettings == nextCanWriteSettings &&
+            it.shellLive == nextShellLive
+        ) {
+            it
+        } else {
+            it.copy(
+                canRead = nextCanRead,
+                canWrite = nextCanWrite,
+                canWriteThreads = nextCanWriteThreads,
+                canWriteSettings = nextCanWriteSettings,
+                shellLive = nextShellLive,
+            )
+        }
     }
     /** Memory-only shell cursors; see [ShellResume]. */
     private val shellResume = ShellResume()
@@ -3335,7 +3409,7 @@ class T3Client(
         val slimMatches = preparedChunk != null && preparedChunk.slimShell == slimShell
         val items = preparedChunk?.items ?: rawValues.map { PreparedShellItem(ShellWire.expandStreamItem(it)) }
         val deltas = mutableListOf<PreparedShellItem>()
-        for (entry in items) {
+        for ((entryIndex, entry) in items.withIndex()) {
             if (streamId != shellSubscription) return
             val item = entry.item
             when (item.string("kind")) {
@@ -3369,7 +3443,32 @@ class T3Client(
                         // On-demand rows are read again for this snapshot; a complete shell has no cut.
                         shellExtras.clear(); familyReads.clear(); familyRetries.clear(); olderCountJob?.cancel(); olderCountJob = null; shellSnapshots++
                         val cut = if (slimMatches) entry.olderSettled else if (slimShell) olderSettledCut(snapshot) else null
-                        update { it.copy(projects = projects, threads = visibleShellThreads(parsedThreads), shellLoaded = true, olderSettled = cut, familiesRead = if (slimShell) emptySet() else null) }
+                        val syncFollowsImmediately = items.getOrNull(entryIndex + 1)?.item?.string("kind") == "synchronized"
+                        if (syncFollowsImmediately) {
+                            shellReady = true; shellSynced = true; shellRefreshTimedOut = false; shellReplaying = false
+                        }
+                        val nextVisibleThreads = visibleShellThreads(parsedThreads)
+                        update {
+                            val connected = it.connection == ConnectionStatus.Connected
+                            val fresh = shellReady && (it.selectedThreadId == null || threadReady) && connected
+                            val selectedArchived = nextVisibleThreads.firstOrNull { t -> t.id == it.selectedThreadId }
+                                ?.let { t -> t.archived || t.archivedAt != null }
+                                ?: it.archived.threads.firstOrNull { t -> t.id == it.selectedThreadId }
+                                    ?.let { t -> t.archived || t.archivedAt != null }
+                                ?: false
+                            it.copy(
+                                projects = projects,
+                                threads = nextVisibleThreads,
+                                shellLoaded = true,
+                                olderSettled = cut,
+                                familiesRead = if (slimShell) emptySet() else null,
+                                canRead = if (syncFollowsImmediately) fresh else it.canRead,
+                                canWrite = if (syncFollowsImmediately) (authorized && fresh && !selectedArchived) else it.canWrite,
+                                canWriteThreads = if (syncFollowsImmediately) (authorized && shellReady && connected) else it.canWriteThreads,
+                                canWriteSettings = if (syncFollowsImmediately) (settingsAuthorized && shellReady && connected) else it.canWriteSettings,
+                                shellLive = if (syncFollowsImmediately) (shellReady && connected) else it.shellLive,
+                            )
+                        }
                         // A complete shell lists every thread, so persisted windows of the others belong to deleted threads.
                         // A slim one leaves threads out on purpose and deletes nothing.
                         if (!slimShell) state.value.environment?.id?.let { environmentId ->
@@ -3379,7 +3478,10 @@ class T3Client(
                         }
                     }
                     shellResume.applied(item, ShellRows(state.value.projects, rawShellThreads))
-                    if (shellSynced) { checkpointShell(marker = false); inspector.shellChanged(state.value.threads) }
+                    if (shellSynced && items.getOrNull(entryIndex + 1)?.item?.string("kind") != "synchronized") {
+                        checkpointShell(marker = false)
+                        inspector.shellChanged(state.value.threads)
+                    }
                 }
                 "synchronized" -> {
                     if (!flushShellDeltas(deltas, scratchMatches)) { triggerShellSnapshotReload(); return }
@@ -7255,7 +7357,11 @@ class T3Client(
         if (targets.isEmpty()) return
         diskWarmupJob?.cancel()
         diskWarmupJob = scope.launch(Dispatchers.Default) {
+            // Stagger past the initial connected ThreadList layout/paint burst so 6 AES-GCM + GZIP + JSON
+            // reads never contend with Home's first live render frame.
+            delay(260L)
             for ((id, projectId) in targets) {
+                yield()
                 val skip = synchronized(lifecycleLock) {
                     state.value.environment?.id != environmentId ||
                         state.value.selectedThreadId == id ||

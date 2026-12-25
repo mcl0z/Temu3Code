@@ -276,6 +276,7 @@ fun TrefoilApp(
     draft: ThreadDraft?, onStartDraft: (ThreadDraft) -> Unit, onCancelDraft: () -> Unit,
     onSetRuntimeMode: (RuntimeMode) -> Unit, onSetModel: (ModelOption) -> Unit,
     onReconnect: () -> Unit, onDisconnect: () -> Unit, onForget: (SavedEnvironment) -> Unit,
+    onSelectThreadFast: ((String) -> ClientState?)? = null,
     onThreadShown: (Boolean) -> Unit = {},
     onHtmlPreviewTheme: (HtmlPreviewTheme?) -> Unit = {},
     onSubmitMessage: (ComposerSubmission, FollowUpMode?) -> Unit = { submission, _ -> onSend(submission.text) },
@@ -625,17 +626,27 @@ fun TrefoilApp(
         var pushedChildPair by remember { mutableStateOf<Pair<String, String>?>(null) }
         // Holds the clicked thread id across the async gap before client.selectThread publishes it, so the opened page
         // immediately renders "Loading…" instead of flashing the previous thread or an empty-history placeholder.
+        // When [onSelectThreadFast] hits the in-memory projection cache on frame 0, [instantOpenState] carries the real
+        // cached messages in the exact same Compose snapshot as `showThread = true` (zero 1-frame `combine` lag).
         var openingThreadId by remember(state.environment?.id) { mutableStateOf<String?>(null) }
-        LaunchedEffect(state.selectedThreadId, draft, openingThreadId) {
+        var instantOpenState by remember(state.environment?.id) { mutableStateOf<ClientState?>(null) }
+        LaunchedEffect(state.selectedThreadId, draft, openingThreadId, instantOpenState) {
             if (openingThreadId != null && (state.selectedThreadId == openingThreadId || draft != null)) {
                 openingThreadId = null
+            }
+            if (instantOpenState != null && (state.selectedThreadId == instantOpenState?.selectedThreadId || draft != null)) {
+                instantOpenState = null
             }
         }
         val select: (String) -> Unit = { id ->
             if (pushedChildPair?.second != id) pushedChildPair = null
             cancelDraft()
-            onSelectThread(id)
-            openingThreadId = if (state.selectedThreadId != id) id else null
+            val fast = onSelectThreadFast?.invoke(id) ?: run {
+                onSelectThread(id)
+                null
+            }
+            instantOpenState = fast
+            openingThreadId = if (fast == null && state.selectedThreadId != id) id else null
             showThread = true
         }
         var showAgents by rememberSaveable { mutableStateOf(false) }
@@ -1645,10 +1656,13 @@ fun TrefoilApp(
                         .then(if (twoPane) Modifier.paneGroup(detailPaneTitle(destination, detailTitle), PaneOrder.Detail).then(trackFocus(PaneFocus.Conversation)) else Modifier)) {
                         if (!twoPane || split) ConnectionBanner(shellState, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
                         Box(Modifier.weight(1f)) {
-                            val pendingOpenId = if (draft == null && openingThreadId != null && state.selectedThreadId != openingThreadId) openingThreadId else null
-                            val detailState = remember(state, pendingOpenId) {
-                                if (pendingOpenId == null) state
-                                else state.copy(
+                            val effectiveBaseState = instantOpenState
+                                ?.takeIf { draft == null && state.selectedThreadId != it.selectedThreadId }
+                                ?: state
+                            val pendingOpenId = if (draft == null && openingThreadId != null && effectiveBaseState.selectedThreadId != openingThreadId) openingThreadId else null
+                            val detailState = remember(effectiveBaseState, pendingOpenId) {
+                                if (pendingOpenId == null) effectiveBaseState
+                                else effectiveBaseState.copy(
                                     selectedThreadId = pendingOpenId,
                                     messages = emptyList(),
                                     activities = emptyList(),
@@ -1693,7 +1707,7 @@ fun TrefoilApp(
                             val clearReferenceInsert = remember { { referenceInsert = null } }
                             val clearFileInsert = remember { { fileInsert = null } }
                             val consumeSeedPrompt = remember { { seedPrompt = null } }
-                            val closeConversationToList = remember { { latestCancelDraft(); openingThreadId = null; showThread = false } }
+                            val closeConversationToList = remember { { latestCancelDraft(); instantOpenState = null; openingThreadId = null; showThread = false } }
                             val stableOpenAgents = remember { { latestOpenAgents() } }
                             val stableOpenSideThread = remember { { id: String -> latestOpenSideThread(id) } }
                             val conversationOpenIssueLink: ((String) -> Boolean)? = remember(issuesAvailable, environmentId, draft != null, canDock) {
@@ -2551,7 +2565,7 @@ fun TrefoilApp(
                                 LaunchedEffect(target, animationsOff, itemTransition, itemVisibility) {
                                     snapshotFlow {
                                         itemTransition.currentState == androidx.compose.animation.EnterExitState.Visible ||
-                                            itemVisibility.value >= 0.996f
+                                            itemVisibility.value >= 0.97f
                                     }.first { it }
                                     detailPushSettled = true
                                 }

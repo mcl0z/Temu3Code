@@ -1112,7 +1112,7 @@ private fun DesktopAppContent(
             appVersionLabel = System.getProperty("jpackage.app-version")
                 ?.takeIf { it.isNotBlank() }
                 ?.let { if (it.startsWith("v")) it else "v$it" }
-                ?: "v0.41.1",
+                ?: "v0.41.2",
         )
     }
 
@@ -1277,6 +1277,7 @@ private fun DesktopAppContent(
                 onPair = model::pair,
                 onConnect = model::selectMachine,
                 onSelectThread = model::selectThread,
+                onSelectThreadFast = model::selectThreadFast,
                 onSend = model::send,
                 onSubmitMessage = model::submitMessage,
                 onConsumeSendOutcome = model::consumeSendOutcome,

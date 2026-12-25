@@ -47,6 +47,35 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
             this.isChinese == isChinese
 
     /**
+     * Non-blocking O(1) lookup used during the slide-in transition before `suppressedTodoIds` is
+     * computed on the main thread: hits whenever this thread was previously folded or prewarmed
+     * with the same message/run snapshots.
+     */
+    fun peekForSlide(
+        threadId: String?,
+        messages: List<ConversationMessage>,
+        activeRunId: String?,
+        runs: List<ConversationRun>,
+        subagents: List<Subagent>,
+        groupUngroupedActivities: Boolean,
+        isChinese: Boolean,
+    ): List<ConversationEntry>? {
+        if (threadId == null) return null
+        val activeSubagentIds = if (subagents.isEmpty()) emptySet() else subagents.asSequence().filter { it.isActive }.map { it.id }.toSet()
+        return synchronized(lock) {
+            val existing = threads[threadId] ?: return@synchronized null
+            if (existing.messages === messages && existing.runs === runs &&
+                existing.activeRunId == activeRunId && existing.activeSubagentIds == activeSubagentIds &&
+                existing.groupUngroupedActivities == groupUngroupedActivities && existing.isChinese == isChinese
+            ) {
+                existing.folded
+            } else {
+                null
+            }
+        }
+    }
+
+    /**
      * Computes and caches the folded timeline on a background dispatcher (e.g. `Dispatchers.Default`)
      * while the conversation is sliding in, so the first settled main-thread frame hits O(1).
      */
@@ -252,6 +281,108 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
 }
 
 internal val LocalTimelineFoldMemo = staticCompositionLocalOf<TimelineFoldMemo?> { null }
+
+internal const val SLIDE_PREVIEW_TURNS = 4
+private const val SLIDE_PREVIEW_SHORT_MESSAGES = 16
+private const val SLIDE_PREVIEW_SHORT_ACTIVITIES = 48
+private const val SLIDE_PREVIEW_MIN_TAIL_MESSAGES = 10
+private const val SLIDE_PREVIEW_FALLBACK_ACTIVITIES = 36
+
+/**
+ * Ultra-fast (`< 0.2ms`) tail slice folder for the ~200ms page slide-in animation when [TimelineFoldMemo]
+ * does not yet hold a full fold for [threadId]. Cuts cleanly on the 4th-from-last user turn boundary so
+ * every bottom item visible in the viewport has the exact same `LazyColumn` key, folded work summary, and
+ * height as the full timeline that replaces it off-screen once the slide settles.
+ */
+internal fun foldSlidePreviewTimeline(
+    foldMemo: TimelineFoldMemo?,
+    threadId: String?,
+    messages: List<ConversationMessage>,
+    activities: List<ToolActivity>,
+    activeRunId: String?,
+    runs: List<ConversationRun>,
+    subagents: List<Subagent>,
+    groupUngroupedActivities: Boolean = false,
+    suppressTodoLists: Boolean = true,
+    isChinese: Boolean = isChineseLocale(),
+): List<ConversationEntry> {
+    if (messages.isEmpty() && activities.isEmpty()) return emptyList()
+    foldMemo?.peekForSlide(threadId, messages, activeRunId, runs, subagents, groupUngroupedActivities, isChinese)?.let {
+        return it
+    }
+    if (messages.size <= SLIDE_PREVIEW_SHORT_MESSAGES && activities.size <= SLIDE_PREVIEW_SHORT_ACTIVITIES) {
+        val filtered = if (suppressTodoLists && activities.any { it.kind == "todo_list" }) {
+            activities.filterNot { it.kind == "todo_list" }
+        } else {
+            activities
+        }
+        return foldConversationTimeline(
+            conversationTimeline(messages, filtered, groupUngroupedActivities),
+            activeRunId,
+            runs,
+            subagents,
+        )
+    }
+    var userTurns = 0
+    var msgStart = messages.size
+    var idx = messages.lastIndex
+    while (idx >= 0) {
+        val m = messages[idx]
+        val keptCount = messages.size - idx
+        if (m.role == "user") {
+            // Keep stacked consecutive user prompts together as one turn boundary.
+            val prevIsUser = idx > 0 && messages[idx - 1].role == "user"
+            if (!prevIsUser) {
+                userTurns++
+                msgStart = idx
+                if (userTurns >= SLIDE_PREVIEW_TURNS && keptCount >= SLIDE_PREVIEW_MIN_TAIL_MESSAGES) break
+            }
+        }
+        msgStart = idx
+        idx--
+    }
+    val tailMessages = messages.subList(msgStart.coerceIn(0, messages.size), messages.size)
+    val tailRunIds = HashSet<String>(8)
+    var minOrdinal: Int? = null
+    for (i in tailMessages.indices) {
+        val m = tailMessages[i]
+        m.runId?.let(tailRunIds::add)
+        val ord = m.ordinal
+        if (ord != null && (minOrdinal == null || ord < minOrdinal)) {
+            minOrdinal = ord
+        }
+    }
+    activeRunId?.let(tailRunIds::add)
+    val tailActivities = if (activities.isEmpty()) {
+        emptyList()
+    } else if (tailRunIds.isEmpty() && minOrdinal == null) {
+        val start = (activities.size - SLIDE_PREVIEW_FALLBACK_ACTIVITIES).coerceAtLeast(0)
+        activities.subList(start, activities.size).let { slice ->
+            if (suppressTodoLists) slice.filterNot { it.kind == "todo_list" } else slice
+        }
+    } else {
+        val picked = ArrayList<ToolActivity>(32)
+        val floorOrdinal = minOrdinal
+        for (i in activities.indices) {
+            val a = activities[i]
+            if (suppressTodoLists && a.kind == "todo_list") continue
+            val inTailRun = a.runId != null && a.runId in tailRunIds
+            val actOrd = a.ordinal
+            val afterFloor = floorOrdinal != null && actOrd != null && actOrd >= floorOrdinal
+            if (inTailRun || afterFloor) {
+                picked.add(a)
+            }
+        }
+        picked
+    }
+    val tailRuns = if (tailRunIds.isEmpty() || runs.size <= 12) runs else runs.filter { it.id in tailRunIds }
+    return foldConversationTimeline(
+        conversationTimeline(tailMessages, tailActivities, groupUngroupedActivities),
+        activeRunId,
+        tailRuns,
+        subagents,
+    )
+}
 
 /**
  * Saves a conversation's scroll position with its thread. Restored while the conversation follows its end ([followEnd]

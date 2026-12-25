@@ -2186,6 +2186,12 @@ class TrefoilViewModel internal constructor(
     private val selectThreadIntentSeq = AtomicLong(0L)
     private var selectThreadJob: Job? = null
 
+    fun selectThreadFast(id: String): ClientState? {
+        selectThread(id)
+        val latest = state.value
+        return if (latest.selectedThreadId == id) withUiOverlays(latest, null, working.value) else null
+    }
+
     fun selectThread(id: String) {
         val intentSeq = selectThreadIntentSeq.incrementAndGet()
         selectThreadJob?.cancel()

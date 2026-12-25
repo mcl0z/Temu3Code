@@ -184,7 +184,33 @@ internal fun ThreadSwipeRow(
         }
     }
 
-    SwipeableRow(right = rowSwipe(swipes.right), left = rowSwipe(swipes.left), content = content)
+    val isChineseSwipe = isChineseLocale()
+    val rightSwipe = remember(
+        swipes.right,
+        writable,
+        configured,
+        target,
+        thread.settledOverride,
+        thread.pinnedAt,
+        snoozedUntilInstant,
+        thread.status,
+        thread.activeRunId,
+        isChineseSwipe,
+    ) { rowSwipe(swipes.right) }
+    val leftSwipe = remember(
+        swipes.left,
+        writable,
+        configured,
+        target,
+        thread.settledOverride,
+        thread.pinnedAt,
+        snoozedUntilInstant,
+        thread.status,
+        thread.activeRunId,
+        isChineseSwipe,
+    ) { rowSwipe(swipes.left) }
+
+    SwipeableRow(right = rightSwipe, left = leftSwipe, content = content)
 
     if (rename) {
         val c = Tf.colors

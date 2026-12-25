@@ -929,6 +929,7 @@ class MainActivity : ComponentActivity() {
                     onPair = model::pair,
                     onConnect = model::selectMachine,
                     onSelectThread = model::selectThread,
+                    onSelectThreadFast = model::selectThreadFast,
                     onSend = model::send,
                     onSubmitMessage = model::submitMessage,
                     onConsumeSendOutcome = model::consumeSendOutcome,

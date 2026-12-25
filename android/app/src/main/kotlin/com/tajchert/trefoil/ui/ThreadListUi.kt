@@ -992,6 +992,32 @@ internal class ThreadListDerivedCache {
         return parsed
     }
 
+    private var lastProjectsIn: List<Project>? = null
+    private var lastProjectsById: Map<String, Project> = emptyMap()
+
+    fun projectsById(projects: List<Project>): Map<String, Project> {
+        if (lastProjectsIn === projects || lastProjectsIn == projects) return lastProjectsById
+        val next = projects.associateBy { it.id }
+        lastProjectsIn = projects
+        lastProjectsById = next
+        return next
+    }
+
+    private var lastListedThreadsIn: List<ThreadSummary>? = null
+    private var lastListedEnvId: String? = null
+    private var lastListedRows: List<ThreadSummary> = emptyList()
+
+    fun listedRows(threads: List<ThreadSummary>, envId: String?, compute: () -> List<ThreadSummary>): List<ThreadSummary> {
+        if (lastListedEnvId == envId && (lastListedThreadsIn === threads || lastListedThreadsIn == threads)) {
+            return lastListedRows
+        }
+        val next = compute()
+        lastListedThreadsIn = threads
+        lastListedEnvId = envId
+        lastListedRows = next
+        return next
+    }
+
     private var lastSnoozeFiltered: List<ThreadSummary>? = null
     private var lastSnoozeDeadlines: List<Long> = emptyList()
 
@@ -1279,10 +1305,14 @@ internal fun ThreadList(
     }
     var projectId by rememberSaveable(envId) { mutableStateOf<String?>(null) }
     var filter by rememberSaveable(envId) { mutableStateOf(ThreadFilter.All) }
-    val projects = remember(slice.projects) { slice.projects.associateBy { it.id } }
+    val projects = remember(slice.projects, derivedCache) { derivedCache.projectsById(slice.projects) }
     LaunchedEffect(projects, projectId) { if (projectId != null && projectId !in projects) projectId = null }
-    val listed = remember(slice.threads, envId) { threadListRows(slice.threads, envId) }
-    val inProject = remember(listed, projectId) { listed.filter { projectId == null || it.projectId == projectId } }
+    val listed = remember(slice.threads, envId, derivedCache) {
+        derivedCache.listedRows(slice.threads, envId) { threadListRows(slice.threads, envId) }
+    }
+    val inProject = remember(listed, projectId) {
+        if (projectId == null) listed else listed.filter { it.projectId == projectId }
+    }
     var effectiveQuery by remember(envId) { mutableStateOf(query.trim()) }
     LaunchedEffect(query) {
         val next = query.trim()
@@ -1400,32 +1430,36 @@ internal fun ThreadList(
     val counts = remember(shelves, olderUnloaded, trimmedQuery) {
         threadFilterCounts(shelves).let { if (olderUnloaded > 0 && trimmedQuery.isEmpty()) it + (ThreadFilter.All to it.getValue(ThreadFilter.All) + olderUnloaded) else it }
     }
-    val multiModel = remember(
-        multiMachineMode,
-        slice,
-        effectiveScopeIds,
-        inboxUi.savedEnvironments,
-        inboxUi.aggregation,
-        scopedProjectKey,
-        trimmedQuery,
-        filter,
-        fixedClock,
-        snoozeTick,
-        isRefreshing,
-    ) {
-        if (!multiMachineMode) null
-        else mergeMultiMachineThreads(
-            currentSlice = slice,
-            effectiveScopeIds = effectiveScopeIds,
-            savedEnvironments = inboxUi.savedEnvironments,
-            aggregation = inboxUi.aggregation,
-            selectedProjectKey = scopedProjectKey,
-            query = trimmedQuery,
-            filter = filter,
-            nowMillis = fixedClock ?: System.currentTimeMillis(),
-            currentRefreshing = isRefreshing,
-            parseEpoch = derivedCache::parseEpoch,
-        )
+    // Isolate background multi-machine Inbox refreshes from single-machine Home so background machine
+    // polling/streaming never forces single-machine ThreadList to re-evaluate multiModel keys.
+    val multiModel = if (!multiMachineMode) {
+        null
+    } else {
+        remember(
+            slice,
+            effectiveScopeIds,
+            inboxUi.savedEnvironments,
+            inboxUi.aggregation,
+            scopedProjectKey,
+            trimmedQuery,
+            filter,
+            fixedClock,
+            snoozeTick,
+            isRefreshing,
+        ) {
+            mergeMultiMachineThreads(
+                currentSlice = slice,
+                effectiveScopeIds = effectiveScopeIds,
+                savedEnvironments = inboxUi.savedEnvironments,
+                aggregation = inboxUi.aggregation,
+                selectedProjectKey = scopedProjectKey,
+                query = trimmedQuery,
+                filter = filter,
+                nowMillis = fixedClock ?: System.currentTimeMillis(),
+                currentRefreshing = isRefreshing,
+                parseEpoch = derivedCache::parseEpoch,
+            )
+        }
     }
     LaunchedEffect(multiModel?.projects, scopedProjectKey) {
         val list = multiModel?.projects ?: return@LaunchedEffect

@@ -96,21 +96,35 @@ class EncryptedShellCacheStore internal constructor(
     override fun ticket(environmentId: String) = sequencer.ticket(environmentId)
     override fun valid(environmentId: String, ticket: ShellCacheTicket) = sequencer.valid(environmentId, ticket)
 
-    override suspend fun read(environmentId: String): CachedShell? = withContext(Dispatchers.IO) {
-        synchronized(LOCK) {
-            val file = file(environmentId)
-            // openRead restores the backup of an interrupted write; checking baseFile.exists() first would skip that. The
-            // read stops past the cap, so an oversized file never becomes one allocation before authentication.
-            val bytes = try { file.openRead().use { readAtMost(it, maxBytes + ENVELOPE_OVERHEAD) } }
-                catch (_: FileNotFoundException) { return@synchronized null } catch (_: Exception) { return@synchronized null }
-            if (bytes == null) { file.delete(); return@synchronized null }
-            val plaintext = try { cipher.open(bytes, aad(environmentId)) }
-            catch (_: IllegalArgumentException) { file.delete(); return@synchronized null }
-            catch (_: AEADBadTagException) { file.delete(); return@synchronized null }
-            // The Keystore may be briefly unavailable: keep the file for the next start.
-            catch (_: Exception) { return@synchronized null }
-            ShellCacheCodec.decode(plaintext, environmentId) ?: run { file.delete(); null }
+    override suspend fun read(environmentId: String): CachedShell? {
+        var shouldDeleteCorrupt = false
+        val plaintext = withContext(Dispatchers.IO) {
+            synchronized(LOCK) {
+                val file = file(environmentId)
+                // openRead restores the backup of an interrupted write; checking baseFile.exists() first would skip that. The
+                // read stops past the cap, so an oversized file never becomes one allocation before authentication.
+                val bytes = try { file.openRead().use { readAtMost(it, maxBytes + ENVELOPE_OVERHEAD) } }
+                    catch (_: FileNotFoundException) { return@synchronized null } catch (_: Exception) { return@synchronized null }
+                if (bytes == null) { file.delete(); return@synchronized null }
+                try { cipher.open(bytes, aad(environmentId)) }
+                catch (_: IllegalArgumentException) { file.delete(); null }
+                catch (_: AEADBadTagException) { file.delete(); null }
+                // The Keystore may be briefly unavailable: keep the file for the next start.
+                catch (_: Exception) { null }
+            }
+        } ?: return null
+        val decoded = withContext(Dispatchers.Default) {
+            ShellCacheCodec.decode(plaintext, environmentId)
         }
+        if (decoded == null) {
+            shouldDeleteCorrupt = true
+        }
+        if (shouldDeleteCorrupt) {
+            withContext(Dispatchers.IO) {
+                synchronized(LOCK) { file(environmentId).delete() }
+            }
+        }
+        return decoded
     }
 
     /** All of [input], or null when it holds more than [limit] bytes. */
@@ -125,23 +139,28 @@ class EncryptedShellCacheStore internal constructor(
         }
     }
 
-    override suspend fun write(shell: CachedShell, ticket: ShellCacheTicket): Boolean = withContext(Dispatchers.IO) {
-        synchronized(LOCK) {
-            val id = shell.environmentId
-            if (!sequencer.mayCommit(id, ticket)) return@synchronized false
-            // Too large to cache: skipped, and the earlier entry stays usable.
-            val encoded = ShellCacheCodec.encode(shell, maxBytes) ?: return@synchronized false
-            val sealed = cipher.seal(encoded, aad(id))
-            dir.mkdirs()
+    override suspend fun write(shell: CachedShell, ticket: ShellCacheTicket): Boolean {
+        val id = shell.environmentId
+        if (!sequencer.valid(id, ticket)) return false
+        // Encode JSON outside the global file lock so up to 4 MB serialization never blocks concurrent reads.
+        val encoded = withContext(Dispatchers.Default) {
+            ShellCacheCodec.encode(shell, maxBytes)
+        } ?: return false
+        return withContext(Dispatchers.IO) {
+            synchronized(LOCK) {
+                if (!sequencer.mayCommit(id, ticket)) return@synchronized false
+                val sealed = cipher.seal(encoded, aad(id))
+                dir.mkdirs()
             val file = file(id)
             val stream = file.startWrite()
             try { stream.write(sealed); file.finishWrite(stream) } catch (e: Exception) { file.failWrite(stream); throw e }
             // finishWrite logs and returns when its rename fails, leaving the old file: neither the revision nor the caller
             // may take the rows as stored then, so a later flush of the same checkpoint retries (as EnvironmentVault does).
-            val committed = file.baseFile.exists() && file.baseFile.length() == sealed.size.toLong()
-            if (!committed) return@synchronized false
-            sequencer.committed(id, ticket)
-            true
+                val committed = file.baseFile.exists() && file.baseFile.length() == sealed.size.toLong()
+                if (!committed) return@synchronized false
+                sequencer.committed(id, ticket)
+                true
+            }
         }
     }
 

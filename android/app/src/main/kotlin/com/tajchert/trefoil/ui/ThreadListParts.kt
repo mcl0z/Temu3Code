@@ -1922,7 +1922,10 @@ internal fun ThreadRow(
                 } else Modifier,
             ),
         ) {
-            val actionLabel = tr("Thread actions for ${thread.title}", "${thread.title} 的对话操作")
+            val isChineseRow = isChineseLocale()
+            val actionLabel = remember(thread.title, isChineseRow) {
+                if (isChineseRow) "${thread.title} 的对话操作" else "Thread actions for ${thread.title}"
+            }
             val openLabel = if (selectionMode) {
                 if (checked) tr("Deselect thread", "取消选择对话") else tr("Select thread", "选择对话")
             } else {
@@ -1975,7 +1978,9 @@ internal fun ThreadRow(
                 hasMenu -> ({ openMenu() })
                 else -> null
             }
-            val selectActionLabel = tr("Select ${thread.title}", "选择 ${thread.title}")
+            val selectActionLabel = remember(thread.title, isChineseRow) {
+                if (isChineseRow) "选择 ${thread.title}" else "Select ${thread.title}"
+            }
             val rowContent: @Composable () -> Unit = {
             Box(Modifier.fillMaxWidth()
                 .semantics {
@@ -2041,24 +2046,28 @@ internal fun ThreadRow(
                         .padding(horizontal = if (tabletChrome) 10.dp else 10.dp, vertical = rowVerticalPad),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    AnimatedVisibility(
-                        visible = selectionMode,
-                        enter = if (animationsOff) EnterTransition.None
-                        else expandHorizontally(
-                            animationSpec = TfMotion.ComposerStageSizeSpring,
-                            expandFrom = Alignment.Start,
-                        ) + fadeIn(TfMotion.ComposerStageFloatSpring),
-                        exit = if (animationsOff) ExitTransition.None
-                        else shrinkHorizontally(
-                            animationSpec = TfMotion.ComposerStageSizeSpring,
-                            shrinkTowards = Alignment.Start,
-                        ) + fadeOut(tween(90)),
-                    ) {
-                        SelectionMark(
-                            checked = checked,
-                            size = 24.dp,
-                            modifier = Modifier.padding(end = rowGap),
-                        )
+                    var hadSelectionMode by remember { mutableStateOf(selectionMode) }
+                    if (selectionMode) hadSelectionMode = true
+                    if (hadSelectionMode || selectionMode) {
+                        AnimatedVisibility(
+                            visible = selectionMode,
+                            enter = if (animationsOff) EnterTransition.None
+                            else expandHorizontally(
+                                animationSpec = TfMotion.ComposerStageSizeSpring,
+                                expandFrom = Alignment.Start,
+                            ) + fadeIn(TfMotion.ComposerStageFloatSpring),
+                            exit = if (animationsOff) ExitTransition.None
+                            else shrinkHorizontally(
+                                animationSpec = TfMotion.ComposerStageSizeSpring,
+                                shrinkTowards = Alignment.Start,
+                            ) + fadeOut(tween(90)),
+                        ) {
+                            SelectionMark(
+                                checked = checked,
+                                size = 24.dp,
+                                modifier = Modifier.padding(end = rowGap),
+                            )
+                        }
                     }
                     if (tabletChrome) {
                         // Official T3 desktop-inspired airy layout:

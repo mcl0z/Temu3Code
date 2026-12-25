@@ -1832,6 +1832,12 @@ internal class DesktopAppModel(
         _working.value = false; _connectionAttempt.value = ConnectionAttempt()
     }
 
+    fun selectThreadFast(id: String): ClientState? {
+        selectThread(id)
+        val latest = state.value
+        return latest.takeIf { it.selectedThreadId == id }
+    }
+
     fun selectThread(id: String) {
         dropPendingOpen()
         drafts.clear()
