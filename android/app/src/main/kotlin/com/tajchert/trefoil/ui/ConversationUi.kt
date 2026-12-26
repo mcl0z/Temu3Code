@@ -3691,10 +3691,10 @@ internal fun ConversationComposer(
         if (split.citations.isNotEmpty()) chipRowSnapshot.citations = split.citations
         if (split.references.isNotEmpty()) chipRowSnapshot.references = split.references
         if (pendingAttachments.isNotEmpty()) chipRowSnapshot.attachments = pendingAttachments
-        // Reserve a constant 10.dp top border-pill overhang slot (when no fused top header sits above)
-        // so elapsed-timer (`• 0s`) and subagent pills appear/disappear purely via GPU scale+fade with
-        // 0.0px composer height shift and 0px upward yank on the conversation timeline above.
-        val fixedPillOverhang = if (fusedTopHeader != null) 0.dp else 10.dp
+        // Reserve a constant 10.dp top border-pill overhang slot (whether or not a fused todo header sits
+        // inside the card) so elapsed-timer (`• 0s`) and subagent pills always straddle the outer card's top
+        // border centered at y = 10.dp instead of sinking inside the card and colliding with the todo ring.
+        val fixedPillOverhang = 10.dp
         val imeDensity = LocalDensity.current
         val softwareKeyboard = LocalSoftwareKeyboardController.current
         val imeInsets = WindowInsets.ime
@@ -5998,9 +5998,14 @@ private fun ConversationBottomDock(
                                 onReplaceAttachment = onComposerReplaceAttachment,
                                 onSendAndMoveOn = onComposerSendAndMoveOn,
                                 fusedTopHeader = if (fuseTodoWithComposer && dockedTodoList != null) ({
+                                    val pillClearance by animateDpAsState(
+                                        targetValue = if (showTodoWorkTimer || showTodoAgents) 8.dp else 0.dp,
+                                        animationSpec = if (reducedMotion) tween(0) else TfMotion.ComposerStageDpSpring,
+                                        label = "fused-todo-pill-clearance",
+                                    )
                                     Column(Modifier.fillMaxWidth()) {
-                                        if (showTodoWorkTimer || showTodoAgents) {
-                                            Spacer(Modifier.height(8.dp))
+                                        if (pillClearance > 0.dp) {
+                                            Spacer(Modifier.height(pillClearance))
                                         }
                                         DockedTodoProgressBar(
                                             todoList = dockedTodoList,
